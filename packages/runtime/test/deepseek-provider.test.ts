@@ -4,6 +4,9 @@ import type { ModelMessage } from '../src/domain/messages.js';
 import type { ProviderEvent, ProviderRequest } from '../src/ports/provider.js';
 import type { ToolDefinition } from '../src/ports/tools.js';
 import { createDeepSeekProvider } from '../src/provider/deepseek.js';
+import { createRuntime } from '../src/runtime.js';
+import { MemoryStore } from './support/memory-store.js';
+import { ScriptedTools } from './support/scripted-tools.js';
 import {
   type ChatFixture,
   contentChunk,
@@ -367,6 +370,65 @@ describe('DeepSeek Chat Completions adapter', () => {
     await expect(collect(provider(), request())).rejects.toMatchObject({
       code: 'provider_protocol',
     });
+  });
+
+  it('does not expose unknown provider error text containing a fixture secret', async () => {
+    const secret = 'fixture-secret-provider-error-7f3a';
+    fixture.enqueue({
+      status: 418,
+      errorBody: {
+        error: {
+          message: `request failed with ${secret}`,
+          type: 'fixture_error',
+          code: 'fixture_code',
+        },
+      },
+    });
+
+    const caught: unknown = await collect(provider(), request()).catch((error: unknown) => error);
+    if (!(caught instanceof ProviderError)) throw caught;
+    expect(caught.code).toBe('provider_unknown');
+    expect(caught.message).toBe('Provider returned an unrecognized error');
+    expect(caught.details).toBeNull();
+    expect(JSON.stringify(caught)).not.toContain(secret);
+  });
+
+  it('persists only the stable provider error when an unknown HTTP error echoes a secret', async () => {
+    const secret = 'fixture-secret-run-status-9c1';
+    fixture.enqueue({
+      status: 418,
+      errorBody: {
+        error: {
+          message: `upstream leaked ${secret}`,
+          type: 'fixture_error',
+          code: 'fixture_code',
+        },
+      },
+    });
+    const store = new MemoryStore();
+    const runtime = createRuntime({
+      store,
+      provider: provider(),
+      tools: new ScriptedTools(),
+    });
+    try {
+      const handle = await runtime.submit({
+        sessionId: 's1',
+        requestId: 'r1',
+        text: 'hello',
+      });
+      const outcome = await handle.done;
+      expect(outcome.status).toBe('failed');
+      expect(outcome.error).toMatchObject({
+        code: 'provider_unknown',
+        message: 'Provider returned an unrecognized error',
+      });
+      expect(
+        JSON.stringify([...store.events, outcome, store.getRun(handle.runId)]),
+      ).not.toContain(secret);
+    } finally {
+      await runtime.close();
+    }
   });
 
   it('honours abort and reports provider_aborted', async () => {
