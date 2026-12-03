@@ -10,6 +10,7 @@ import { BackendFailure, wireError, type FrontendBackend } from './backend.ts'
 import { jsonValueSchema, type JsonObject, type JsonValue } from './contracts.ts'
 import { createWebFrontend, type AllowRequest, type FrontendEvent, type WebFrontend } from './frontend.ts'
 import { createFixtureBackend, type FixtureBackend } from './fixture-backend.ts'
+import { createProductionRestFixture } from './production-rest-fixture.ts'
 
 export interface FakeHostOptions {
   /** Built shell directory (apps/web/dist). */
@@ -82,6 +83,8 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
     return parsed.success ? parsed.data : null
   }
 
+  const rest = createProductionRestFixture(fixture)
+
   const backend: FrontendBackend = {
     async call(method, payload, callOptions): Promise<JsonValue> {
       try {
@@ -112,7 +115,10 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
   })
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    void frontend.handleHttp(req, res).catch((error: unknown) => {
+    void (async () => {
+      if (await rest.handle(req, res)) return
+      await frontend.handleHttp(req, res)
+    })().catch((error: unknown) => {
       record({ kind: 'http-error', message: String(error) })
       if (!res.headersSent) {
         res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
@@ -146,6 +152,7 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
       })
     },
     async close(): Promise<void> {
+      rest.close()
       await frontend.close()
       detach()
       await new Promise<void>((resolveClose) => { server.close(() => { resolveClose() }) })

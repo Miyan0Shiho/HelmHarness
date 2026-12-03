@@ -188,6 +188,12 @@
       "client": "lib/client.js"
     },
     {
+      "name": "@deepseek-ai/dsh-client-ui-tool",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
       "name": "@deepseek-ai/dsh-client-ui-workspace",
       "version": "0.2.3-alpha.2",
       "license": "MIT",
@@ -212,6 +218,27 @@
       "path": "apps/web/src/brand/client.js",
       "kind": "local client plugin",
       "purpose": "fill the upstream-supported sidebar.brand.mark and sidebar.brand.name slots with the HelmHarness name and a simple helm mark; no upstream package is modified"
+    },
+    {
+      "id": "@helmharness/production",
+      "path": "apps/web/src/production/client.tsx",
+      "built": "apps/web/src/production/client.bundle.js",
+      "kind": "local client plugin",
+      "purpose": "production control plane mounted in shell.overlay; uses the frozen REST contract, native uiWorkspace/sessions for session navigation, and ui-primitives/theme"
+    }
+  ],
+  "buildTools": [
+    {
+      "name": "esbuild",
+      "version": "0.25.0",
+      "license": "MIT",
+      "purpose": "bundle local client plugins into module-loader factories"
+    },
+    {
+      "name": "@esbuild/darwin-arm64",
+      "version": "0.25.0",
+      "license": "MIT",
+      "purpose": "esbuild darwin-arm64 binary, resolved by esbuild"
     }
   ]
 }

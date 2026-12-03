@@ -58,6 +58,17 @@ export const CLIENT_MODULES_ID = '@deepseek-ai/dsh-client-modules'
 /** Local client plugin that fills the supported sidebar brand slots. */
 export const LOCAL_BRAND_ID = '@helmharness/brand'
 
+/** Local production control-plane plugin (REST settings/sessions/approvals). */
+export const LOCAL_PRODUCTION_ID = '@helmharness/production'
+
+/** Local client plugin rows, served from this repository rather than node_modules. */
+export const LOCAL_CLIENT_IDS = [LOCAL_BRAND_ID, LOCAL_PRODUCTION_ID] as const
+
+const LOCAL_CLIENT_FILES: ReadonlyArray<{ id: string; file: string; fileName: string }> = [
+  { id: LOCAL_BRAND_ID, file: 'src/brand/client.js', fileName: 'client.js' },
+  { id: LOCAL_PRODUCTION_ID, file: 'src/production/client.bundle.js', fileName: 'client.bundle.js' },
+]
+
 /** Shell release these published plugin bundles were built for. */
 export const SHELL_VERSION = '0.2.3-alpha.2'
 
@@ -88,6 +99,7 @@ export const CLIENT_PACKAGE_IDS = [
   '@deepseek-ai/dsh-client-ui-renderer',
   '@deepseek-ai/dsh-client-ui-session',
   '@deepseek-ai/dsh-client-ui-session-status',
+  '@deepseek-ai/dsh-client-ui-tool',
   '@deepseek-ai/dsh-client-ui-settings',
   '@deepseek-ai/dsh-client-ui-sidebar',
   '@deepseek-ai/dsh-client-ui-sidebar-right',
@@ -126,7 +138,7 @@ function dshClient(manifest: PackageManifest, id: string): {
   }
 }
 
-/** Load every declared published plugin row, plus the local brand slot plugin. */
+/** Load every declared published plugin row, plus local client plugins. */
 export function loadClientPackages(packageRoot: string, webRoot: string): ClientPackage[] {
   const rows = CLIENT_PACKAGE_IDS.map((id): ClientPackage => {
     const dir = join(packageRoot, id)
@@ -151,19 +163,20 @@ export function loadClientPackages(packageRoot: string, webRoot: string): Client
     }
   })
 
-  const localPath = join(webRoot, 'src', 'brand', 'client.js')
-  if (existsSync(localPath)) {
+  for (const local of LOCAL_CLIENT_FILES) {
+    const localPath = join(webRoot, local.file)
+    if (!existsSync(localPath)) continue
     const stat = statSync(localPath)
     rows.push({
-      id: LOCAL_BRAND_ID,
+      id: local.id,
       kind: 'local',
       dir: webRoot,
       clientPath: localPath,
-      fileName: 'client.js',
+      fileName: local.fileName,
       inject: [],
       external: [],
       immediately: false,
-      rev: shortHash(LOCAL_BRAND_ID + ':' + String(stat.size) + ':' + String(stat.mtimeMs)),
+      rev: shortHash(local.id + ':' + String(stat.size) + ':' + String(stat.mtimeMs)),
     })
   }
   return rows

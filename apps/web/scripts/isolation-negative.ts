@@ -33,8 +33,7 @@ try {
   mkdirSync(join(temp, 'scripts'), { recursive: true })
   cpSync(join(webRoot, 'scripts', 'check-isolation.ts'), join(temp, 'scripts', 'check-isolation.ts'))
   cpSync(join(webRoot, 'package.json'), join(temp, 'package.json'))
-  mkdirSync(join(temp, 'src', 'brand'), { recursive: true })
-  cpSync(join(webRoot, 'src', 'brand', 'client.js'), join(temp, 'src', 'brand', 'client.js'))
+  cpSync(join(webRoot, 'src'), join(temp, 'src'), { recursive: true })
   symlinkSync(join(webRoot, 'node_modules'), join(temp, 'node_modules'), 'dir')
   symlinkSync(join(webRoot, 'dist'), join(temp, 'dist'), 'dir')
 
