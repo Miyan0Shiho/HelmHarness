@@ -16,6 +16,7 @@
 | `8e516b0` | 第二组协议验收修复：tools 请求回传全部历史 reasoning_content、显式 reasoning effort/max_tokens/thinking 与默认有界输出；测试增至 32 项 |
 | `17c0a233` | 主分支集成（fast-forward 合并）：应用服务边界、SQLite/工具、DSH 前端与 `maxOutput 393216` 边界；本 worktree 未改这些文件 |
 | `f30a968` | 自动上下文预算：`contextWindowTokens/reservedOutputTokens/contextSafetyMarginTokens`、投影+system+tools 估算、闭合边界自动压缩、失败明确收尾；测试增至 45 项 |
+| `a03ff68` | Provider 错误脱敏：network/unknown 不再持久化原始 SDK `error.message`，用稳定公开错误；新增 fixture secret 反例；测试增至 47 项 |
 
 回滚点：`git reset --hard 8f2d3e4`（会丢弃本成果）；单独撤销实现用 `git revert b2df78e`，撤销第一组验收修复用 `git revert bbc9987`，撤销第二组用 `git revert 8e516b0`，撤销自动预算用 `git revert f30a968`（或整体 reset 到 `17c0a233` 仅保留集成）。所有提交仅在隔离 worktree/本地分支，未推送。
 
@@ -80,6 +81,7 @@ runtime.subscribe(({ event, seq }) => void): () => void
 | 协议边界 | Zod 校验流 chunk/assistant 终态；要求 finish_reason、完整 JSON 工具参数 | 10 项 loopback HTTP/SSE 协议测试 |
 | DeepSeek 思维上下文与请求预算 | tools 请求回传全部历史 assistant reasoning_content；默认 low/8192/enabled 并允许快照覆盖；非法配置拒绝 | 连续普通回复→工具请求的请求体断言；默认/自定义/非法参数测试 |
 | 自动上下文预算 | 每次 provider 调用前测量投影+system+tools，扣除 reserved output 与 margin；超预算在同一 run 内自动压缩一次 | 低预算 fixture 验证 summary+近期尾部、单步大工具结果、no_shrink、cancel、tool pairing |
+| Provider 错误脱敏 | network/unknown 分支使用固定公开消息，不复制 SDK `error.message`/原始错误体；已分类状态保留 | 418 + fixture secret 的 provider 错误与持久 `run.status` 事件均不含 secret |
 | 预算失败收尾 | plan 不可用/摘要失败/空摘要/未缩小/压缩后仍超预算 → `CONTEXT_BUDGET_EXCEEDED`，不发超限主请求 | 失败 details 含 reason/估算值；provider 主请求 0 次或仅 1 次摘要请求 |
 
 ## 自动上下文预算（f30a968）
@@ -99,13 +101,13 @@ runtime.subscribe(({ event, seq }) => void): () => void
 ```bash
 cd <runtime-worktree>
 PATH=... pnpm --filter @helmharness/runtime typecheck   # exit 0
-PATH=... pnpm --filter @helmharness/runtime test        # 6 files / 45 tests passed
+PATH=... pnpm --filter @helmharness/runtime test        # 6 files / 47 tests passed
 PATH=... pnpm --filter @helmharness/runtime build        # exit 0，dist/ 不提交
 python3 scripts/check_repository.py                     # 通过
 ```
 
 - `typecheck`：`tsc -p tsconfig.json --noEmit`，0 错误。
-- `test`：45/45 通过。6 个文件：`deepseek-provider.test.ts` 10 项、`runtime-run.test.ts` 15 项、`compaction.test.ts` 7 项、`context-budget.test.ts` 9 项、`review-races.test.ts` 2 项、`review-provider.test.ts` 2 项。后两个是主分支已整合的独立审查文件；本轮未改其内容。
+- `test`：47/47 通过。6 个文件：`deepseek-provider.test.ts` 12 项、`runtime-run.test.ts` 15 项、`compaction.test.ts` 7 项、`context-budget.test.ts` 9 项、`review-races.test.ts` 2 项、`review-provider.test.ts` 2 项。后两个是主分支已整合的独立审查文件；本轮未改其内容。
 - `build`：`tsc -p tsconfig.build.json` 通过；已用 Node 26 导入 `dist/index.js` 冒烟，`createRuntime`、`createDeepSeekProvider` 均为 function。
 - 测试全部只使用 loopback HTTP/SSE fixture（`127.0.0.1` 随机端口）与内存 Store/Provider/ToolRegistry 替身；未读取任何凭据，未调用真实/付费模型。
 
@@ -137,6 +139,10 @@ python3 scripts/check_repository.py                     # 通过
    - `createDeepSeekProvider` 新增并快照：`reasoningEffort`（默认 `low`；接受 `low|medium|high|max`）、`maxOutputTokens`（默认 `8192`，Zod 要求正整数且 ≤393216）、`thinking`（默认 `enabled`；`enabled|disabled`）。非法值在构造时被 Zod 拒绝。
    - 出站请求实际发送 `reasoning_effort`、`max_tokens` 与顶层 `thinking:{type}`；后者是当前 OpenAI Node SDK 类型未包含的 DeepSeek wire 扩展，由已校验配置经 `Object.assign` 加入，不使用未经校验的 `as unknown`。
    - 证据：默认值与自定义值均通过 loopback 请求体断言，非法值构造失败；复核方 `review-provider.test.ts` 的 effort/max_tokens 断言通过。
+3. **Provider 错误脱敏（a03ff68）**
+   - 兼容服务可能把请求 URL、header 或密钥原文回显到 SDK `error.message`；network 与 unknown 分支原先把它拼进 `ProviderError.message`，会被 `serializeError` 持久化到 `run.status`。
+   - 修复：`provider_network` 使用固定 `Provider connection failed`；未知 APIError 使用 `Provider returned an unrecognized error`（只保留数字 status）；最终 fallback 使用 `Provider request failed`。不再复制原始 `error.message`。401/403/429/400/404/422/5xx 既有分类保持不变。
+   - 证据：`deepseek-provider.test.ts` 新增两项 loopback 反例——status 418 的错误体带 fixture secret 时，直接 `ProviderError` 与 Runtime `run.status` 事件、`RunOutcome`、`RunRecord` 的 JSON 都不包含 secret；provider 测试增至 12 项。
 
 ## 边界与未验证
 
@@ -147,6 +153,7 @@ python3 scripts/check_repository.py                     # 通过
 - **压缩与预算估算**：token 用字符数近似，不是 provider tokenizer 或账单；用于相对比较与安全边界，不代表精确 usage。手动 `compact` 与运行互斥（有活跃 run 时返回 `COMPACTION_BUSY`）；自动压缩是 run 内部步骤，不注册独立 compaction。
 - **自动压缩的摘要输入**：当前实现一次性把待压缩前缀交给 provider（工具结果按 `maxToolResultChars` 截断），没有分块摘要；若真实 provider 因摘要请求自身超窗而失败，run 以 `CONTEXT_BUDGET_EXCEEDED/summary_failed` 失败，不继续发送主请求。分块摘要是后续增强项。
 - **服务端接线边界**：Runtime 不读取 `settings.contextWindow`；服务端必须把 `settings.contextWindow` 与 `settings.maxOutputTokens` 分别传给 `RuntimeConfig.contextWindowTokens` 与 `reservedOutputTokens`，否则会使用 Runtime 默认值（1,048,576 / 8,192）。本轮只改 Runtime，未改服务端。
+- **Provider 错误脱敏边界**：401/403/429/400/404/422/5xx 仍是稳定分类；network/unknown 不再透出原始 SDK message。Provider 返回体的其他内容（例如自定义 error body）不会被持久化，但运维若自行记录底层 SDK 对象仍可能泄露，项目日志应只记录序列化后的 `SerializedError`。
 - **服务端余量校验**：现有 `ProviderSettings` 只保证 `maxOutputTokens < contextWindow`；Runtime 还要求 `contextWindowTokens > reservedOutputTokens + contextSafetyMarginTokens`（默认余量 512）。服务端接线需保证该条件，否则 `createRuntime` 抛 `INVALID_INPUT`；这是有意的失败早于请求。
 - **内存保留**：已完成 run 保留在 Runtime 的 `runs`/`requestIndex` 中以支持 `getRun` 与去重，长期进程可后续增加清理策略；不影响当前正确性。
 - **模型元数据（脱敏）**：2026-12-03 通过 Agent HUD `list_sessions` 读取本会话自身记录（self=true），model=`deepseek-flash`（对应 DeepSeek Account · DeepSeek-V4.1-Flash 的 DSH 标识）；返回结构只有 model/state/steer 等字段，没有 reasoning effort，**本会话模型 effort 未核实**，不声称 low/high。Provider 的 `reasoningEffort` 默认 `low` 是出站请求参数快照，不等同于本会话模型实际思考强度，两者分开记录。未读取凭据、账户余额或供应商配置。
