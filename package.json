@@ -20,7 +20,8 @@
     "check:compat": "pnpm --dir apps/web verify",
     "check:architecture": "node scripts/check-architecture.mjs && node --test scripts/check-architecture.test.mjs",
     "start": "node scripts/check-runtime.mjs && node apps/server/src/main.ts",
-    "demo": "node scripts/check-runtime.mjs && HELMHARNESS_DEMO=1 node apps/server/src/main.ts"
+    "demo": "node scripts/check-runtime.mjs && HELMHARNESS_DEMO=1 node apps/server/src/main.ts",
+    "verify:real": "node scripts/check-runtime.mjs && node scripts/verify-real-api.ts"
   },
   "devDependencies": {
     "@types/node": "^26.0.0",

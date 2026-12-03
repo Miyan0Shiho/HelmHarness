@@ -28,7 +28,12 @@ pnpm check:compat
 
 新实现使用数据目录中的 `settings-v1.json` 与 `harness-v2.sqlite`，不覆盖清理前的旧 settings.json/harness.sqlite。启动顺序是实例锁、业务库、恢复、监听；不要删除 instance-lock.sqlite 以绕过单实例保护。显式 demo 使用独立默认目录 `.helmharness-demo` 且不加载根 `.env`，受控模型结果不作为真实 API 验收。
 
-生产启动入口与浏览器验收正在整合；本页不把兼容 fixture 的 start 命令当产品启动命令。实际启动、端口与关闭方法在入口验证后补齐。
+运行 `pnpm start` 启动生产入口，默认监听127.0.0.1:4317；在浏览器打开启动输出的URL。`pnpm demo` 是显式无网络示范，默认使用独立数据目录。端口用HELMHARNESS_PORT设置，Ctrl+C/SIGTERM完成取消和关闭。正常入口不会在API错误时回退成假回复。
+
+真实API验收单独运行 `HELMHARNESS_ALLOW_REAL_API=1 pnpm verify:real`，没有标记时在加载凭据前非零退出；不属于任何默认检查。当前先准备、等待付费边界确认，尚未执行。脚本只允许已绑定的官方origin、deepseek-flash/low、最多4个HTTP模型请求、每次JSON体≤16000字节、输出≤512token、SDK不重试、拒绝重定向；用独立临时工作区验证真实read_file、全部旧消息压缩、无重读续行，保存脱敏报告。它不改根.env或用户配置，也不调用余额/计费API。
+
+按2026-12-03[官方峰时牌价](https://api-docs.deepseek.com/quick_start/pricing/)（输入未缓存$0.30/百万、输出$1.20/百万），上述小请求方案预算估计低于US$0.03；这是一组请求与token限制，不是远端账户的硬金额闸。实际账单不由本地报告编造，价格变化需重新核对。
+
 
 ## 状态与来源
 
