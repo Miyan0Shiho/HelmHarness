@@ -78,6 +78,12 @@ test('service executes approved file tool, pairs its result, deduplicates and re
     const final = await until(f.service, id, view => view.activity.kind === 'idle');
     assert.equal(readFileSync(join(f.directory, 'result.txt'), 'utf8'), 'real approved result');
     assert.equal(final.messages.filter(message => message.role === 'tool').length, 1);
+    const journal = await f.service.events({ sessionId: id });
+    const user = journal.find(record => record.event.type === 'message.user')?.event;
+    const assistant = journal.find(record => record.event.type === 'message.assistant')?.event;
+    assert.equal(user?.type === 'message.user' ? user.requestId : null, 'request-1');
+    assert.equal(assistant?.type === 'message.assistant' ? assistant.model : null, 'deepseek-flash');
+    assert.equal(assistant?.type === 'message.assistant' ? assistant.providerId : null, 'controlled-service-test');
     assert.equal(f.provider.requests[1]?.messages.some(message => message.role === 'tool' && message.toolCallId === 'write-1'), true);
     assert.deepEqual(records, [...new Set(records)].sort((a, b) => a - b));
     await f.service.close(); f.db.close();

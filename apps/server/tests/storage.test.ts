@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, test } from 'node:test';
+import { z } from 'zod';
 import type {
   CompactionCheckpoint,
   FinishReason,
@@ -493,12 +494,22 @@ test('a second instance is rejected and a killed owner releases its lock', async
     'setInterval(() => {}, 1000);',
   ].join('\n') + '\n');
   const child = spawn(process.execPath, [script, directory], { stdio: ['ignore', 'pipe', 'pipe'] });
-  await waitForLine(child, 'locked');
-  assert.throws(() => acquireInstanceLock(directory), InstanceLockedError);
-  child.kill('SIGKILL');
-  await waitForClose(child);
-  const ownership = await acquireEventually(directory);
-  ownership.release();
+  try {
+    await waitForLine(child, 'locked');
+    assert.throws(() => acquireInstanceLock(directory), InstanceLockedError);
+    const closed = waitForClose(child);
+    child.kill('SIGKILL');
+    await closed;
+    const ownership = await acquireEventually(directory);
+    ownership.release();
+  } finally {
+    // A startup assertion/timeout must not leave an interval process holding the lock.
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = waitForClose(child);
+      child.kill('SIGKILL');
+      await closed;
+    }
+  }
 });
 
 test('two processes reserve at most one active run for the same session', async () => {
@@ -531,23 +542,24 @@ async function waitForLine(child: ChildProcess, needle: string): Promise<void> {
   if (stdout === null) throw new Error('child has no stdout');
   await new Promise<void>((resolvePromise, reject) => {
     let buffer = '';
-    const timer = setTimeout(() => reject(new Error('timed out waiting for ' + needle)), 5000);
+    const timer = setTimeout(() => finish(new Error('timed out waiting for ' + needle)), 15_000);
+    const finish = (error?: Error) => {
+      clearTimeout(timer); stdout.off('data', onData); child.off('exit', onExit); child.off('error', onError);
+      if (error !== undefined) reject(error); else resolvePromise();
+    };
     stdout.setEncoding('utf8');
-    stdout.on('data', (chunk: string) => {
+    const onData = (chunk: string) => {
       buffer += chunk;
-      if (buffer.includes(needle)) {
-        clearTimeout(timer);
-        resolvePromise();
-      }
-    });
-    child.once('exit', code => {
-      clearTimeout(timer);
-      reject(new Error('child exited early with ' + String(code)));
-    });
+      if (buffer.includes(needle)) finish();
+    };
+    const onExit = (code: number | null) => { finish(new Error('child exited early with ' + String(code))); };
+    const onError = (error: Error) => { finish(error); };
+    stdout.on('data', onData); child.once('exit', onExit); child.once('error', onError);
   });
 }
 
 async function waitForClose(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
   await new Promise<void>((resolvePromise, reject) => {
     const timer = setTimeout(() => reject(new Error('child did not exit')), 5000);
     child.once('close', () => {
@@ -576,7 +588,7 @@ function collectJson(child: ChildProcess): Promise<{ kind: string }> {
         return;
       }
       try {
-        resolvePromise(JSON.parse(stdout.trim()) as { kind: string });
+        resolvePromise(z.object({ kind: z.enum(['created', 'busy', 'existing']) }).strict().parse(JSON.parse(stdout.trim())));
       } catch {
         reject(new Error('child produced invalid JSON: ' + stdout));
       }

@@ -214,7 +214,7 @@ const CompactionCancelledEventSchema = z.object({
 }).strict();
 
 /** Runtime event contract. `appendEvent` validates through this before touching SQL. */
-export const RuntimeEventSchema: z.ZodType<import('@helmharness/runtime').RuntimeEvent> = z.discriminatedUnion('type', [
+const RuntimeEventData = z.discriminatedUnion('type', [
   RunStatusEventSchema,
   UserMessageEventSchema,
   AssistantDeltaEventSchema,
@@ -229,6 +229,18 @@ export const RuntimeEventSchema: z.ZodType<import('@helmharness/runtime').Runtim
   CompactionFailedEventSchema,
   CompactionCancelledEventSchema,
 ]);
+
+export const RuntimeEventSchema: z.ZodType<import('@helmharness/runtime').RuntimeEvent> = RuntimeEventData.transform((event): import('@helmharness/runtime').RuntimeEvent => {
+  if (event.type === 'message.user') {
+    const { requestId, ...rest } = event;
+    return { ...rest, ...(requestId === undefined ? {} : { requestId }) };
+  }
+  if (event.type === 'message.assistant') {
+    const { model, providerId, ...rest } = event;
+    return { ...rest, ...(model === undefined ? {} : { model }), ...(providerId === undefined ? {} : { providerId }) };
+  }
+  return event;
+});
 
 function issueSummary(error: z.ZodError): string {
   return error.issues
