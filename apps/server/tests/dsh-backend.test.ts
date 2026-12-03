@@ -854,11 +854,23 @@ test('a failed run closes its live attempt and turn with an error instead of sta
   }, null);
   await settleBackend(backend, 'ses-1');
 
-  const types = durableTypes(durable(follow));
-  assert.deepEqual(types, ['turn/start', 'user/message', 'step/start', 'step/end', 'turn/end']);
+  const events = durable(follow);
+  assert.deepEqual(durableTypes(events), [
+    'turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end',
+  ]);
+  const assistant = objectOf(events[3]);
+  const assistantData = objectOf(assistant['data']);
+  assert.equal(assistantData['interrupted'], true);
+  assert.equal(textOf(assistant['surfaceOp']), 'append');
+  assert.deepEqual(arrayOf(objectOf(assistantData['message'])['content']), [
+    { type: 'text', text: 'partial' },
+  ]);
+  assert.equal(textOf(objectOf(objectOf(assistantData['message'])['source'])['provider']), 'unknown');
   const endFrame = frames(follow).at(-1);
-  assert.equal(textOf(objectOf(endFrame?.['outcome'])['kind']), 'abandoned');
-  const turnEnd = objectOf(durable(follow).at(-1));
+  assert.equal(textOf(objectOf(endFrame?.['outcome'])['kind']), 'committed');
+  assert.equal(textOf(objectOf(endFrame?.['outcome'])['eventType']), 'assistant/message');
+  assert.equal(numberOf(objectOf(endFrame?.['outcome'])['seq']), 3);
+  const turnEnd = objectOf(events.at(-1));
   const reason = objectOf(objectOf(turnEnd['data'])['reason']);
   assert.equal(textOf(reason['kind']), 'error');
   assert.equal(textOf(objectOf(reason['error'])['code']), 'PROVIDER_ERROR');
@@ -869,8 +881,152 @@ test('a failed run closes its live attempt and turn with an error instead of sta
   }));
   assert.equal(state['running'], false);
 
-  closeCapture(follow);
+  const recordsA = await sessionEvents(backend, 'ses-1');
   await backend.dispose();
+  fake.model = 'settings-after-failure';
+  const backendB = createDshBackend(fake);
+  const recordsB = await sessionEvents(backendB, 'ses-1');
+  assert.deepEqual(recordsB, recordsA);
+  await backendB.dispose();
+  closeCapture(follow);
+});
+
+test('cancel after content deltas keeps the partial text as an interrupted durable message', async () => {
+  const fake = new FakeService();
+  const backendA = createDshBackend(fake);
+  const signal = new AbortController().signal;
+  await backendA.call('session/create', request({ sessionId: 'ses-cancel-partial', cwd: workspace }), { signal });
+  const follow = capture(backendA, 'session/follow', request({
+    address: { kind: 'session', sessionId: 'ses-cancel-partial' },
+    assistantStream: true,
+  }));
+  await waitFor(() => follow.items.some(item => typeOf(item) === 'snapshot'), 'snapshot');
+  await backendA.call('session/prompt', request({
+    sessionId: 'ses-cancel-partial',
+    requestId: 'req-cancel-partial',
+    content: [{ type: 'text', text: 'slow stream' }],
+  }), { signal });
+  const runId = [...fake.runs.keys()][0] ?? '';
+  fake.emitDelta('ses-cancel-partial', runId, 'content', 'hello ');
+  fake.emitDelta('ses-cancel-partial', runId, 'content', 'world!');
+  await backendA.call('session/cancel', request({ sessionId: 'ses-cancel-partial' }), { signal });
+  await settleBackend(backendA, 'ses-cancel-partial');
+
+  const events = durable(follow);
+  assert.deepEqual(durableTypes(events), [
+    'turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end',
+  ]);
+  const assistant = objectOf(events[3]);
+  const data = objectOf(assistant['data']);
+  assert.equal(data['interrupted'], true);
+  assert.equal(textOf(assistant['surfaceOp']), 'append');
+  const content = arrayOf(objectOf(data['message'])['content']);
+  assert.deepEqual(content, [{ type: 'text', text: 'hello world!' }]);
+  assert.deepEqual(objectOf(objectOf(data['message'])['source']), {
+    kind: 'model', provider: 'unknown', model: 'unknown',
+  });
+  const chunkFrames = frames(follow).filter(frame => textOf(frame['type']) === 'chunk');
+  assert.deepEqual(
+    arrayOf(data['stream']),
+    chunkFrames.map(frame => ({ type: 'chunk', time: frame['time'], chunk: frame['chunk'] })),
+  );
+  const endFrame = frames(follow).at(-1);
+  const outcome = objectOf(endFrame?.['outcome']);
+  assert.equal(textOf(outcome['kind']), 'committed');
+  assert.equal(textOf(outcome['eventType']), 'assistant/message');
+  assert.equal(numberOf(outcome['seq']), 3);
+  assert.equal(numberOf(endFrame?.['index']), chunkFrames.length);
+  const turnEnd = objectOf(events.at(-1));
+  const reason = objectOf(objectOf(turnEnd['data'])['reason']);
+  assert.equal(textOf(reason['kind']), 'aborted');
+  assert.equal(textOf(objectOf(reason['reason'])['kind']), 'user');
+
+  const recordsA = await sessionEvents(backendA, 'ses-cancel-partial');
+  await backendA.dispose();
+  fake.model = 'settings-after-cancel';
+  const backendB = createDshBackend(fake);
+  const recordsB = await sessionEvents(backendB, 'ses-cancel-partial');
+  assert.deepEqual(recordsB, recordsA);
+  await backendB.dispose();
+  closeCapture(follow);
+});
+
+test('cancel before any delta does not fabricate a partial message', async () => {
+  const fake = new FakeService();
+  const backend = createDshBackend(fake);
+  const signal = new AbortController().signal;
+  await backend.call('session/create', request({ sessionId: 'ses-cancel-empty', cwd: workspace }), { signal });
+  const follow = capture(backend, 'session/follow', request({
+    address: { kind: 'session', sessionId: 'ses-cancel-empty' },
+    assistantStream: true,
+  }));
+  await waitFor(() => follow.items.some(item => typeOf(item) === 'snapshot'), 'snapshot');
+  await backend.call('session/prompt', request({
+    sessionId: 'ses-cancel-empty',
+    requestId: 'req-cancel-empty',
+    content: [{ type: 'text', text: 'cancel immediately' }],
+  }), { signal });
+  await backend.call('session/cancel', request({ sessionId: 'ses-cancel-empty' }), { signal });
+  await settleBackend(backend, 'ses-cancel-empty');
+
+  const events = durable(follow);
+  assert.deepEqual(durableTypes(events), ['turn/start', 'user/message', 'turn/end']);
+  assert.equal(events.some(event => textOf(event['type']) === 'assistant/message'), false);
+  const turnEnd = objectOf(events.at(-1));
+  assert.equal(textOf(objectOf(objectOf(turnEnd['data'])['reason'])['kind']), 'aborted');
+  assert.equal(frames(follow).length, 0);
+
+  const recordsA = await sessionEvents(backend, 'ses-cancel-empty');
+  await backend.dispose();
+  const backendB = createDshBackend(fake);
+  const recordsB = await sessionEvents(backendB, 'ses-cancel-empty');
+  assert.deepEqual(recordsB, recordsA);
+  await backendB.dispose();
+  closeCapture(follow);
+});
+
+test('an interrupted run preserves its partial text as an interrupted message', async () => {
+  const fake = new FakeService();
+  const backend = createDshBackend(fake);
+  const signal = new AbortController().signal;
+  await backend.call('session/create', request({ sessionId: 'ses-interrupted', cwd: workspace }), { signal });
+  const follow = capture(backend, 'session/follow', request({
+    address: { kind: 'session', sessionId: 'ses-interrupted' },
+    assistantStream: true,
+  }));
+  await waitFor(() => follow.items.some(item => typeOf(item) === 'snapshot'), 'snapshot');
+  await backend.call('session/prompt', request({
+    sessionId: 'ses-interrupted',
+    requestId: 'req-interrupted',
+    content: [{ type: 'text', text: 'interrupt' }],
+  }), { signal });
+  const runId = [...fake.runs.keys()][0] ?? '';
+  fake.emitDelta('ses-interrupted', runId, 'reasoning', 'thinking');
+  fake.emitDelta('ses-interrupted', runId, 'content', 'partial');
+  fake.emitTerminal('ses-interrupted', runId, 'interrupted', null, null);
+  await settleBackend(backend, 'ses-interrupted');
+
+  const events = durable(follow);
+  assert.deepEqual(durableTypes(events), [
+    'turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end',
+  ]);
+  const data = objectOf(objectOf(events[3])['data']);
+  assert.equal(data['interrupted'], true);
+  assert.deepEqual(arrayOf(objectOf(data['message'])['content']), [
+    { type: 'reasoning', text: 'thinking' },
+    { type: 'text', text: 'partial' },
+  ]);
+  const turnEnd = objectOf(events.at(-1));
+  assert.equal(textOf(objectOf(objectOf(turnEnd['data'])['reason'])['kind']), 'interrupted');
+
+  const recordsA = await sessionEvents(backend, 'ses-interrupted');
+  await backend.dispose();
+  fake.model = 'settings-after-interruption';
+  const backendB = createDshBackend(fake);
+  const recordsB = await sessionEvents(backendB, 'ses-interrupted');
+  assert.deepEqual(recordsB, recordsA);
+  await backendB.dispose();
+  closeCapture(follow);
 });
 
 test('cancel passes through the service and ends the wire turn as aborted', async () => {
@@ -1055,6 +1211,7 @@ test('a replay already in flight receives an event appended during the load exac
   closeCapture(follow);
   await backend.dispose();
 });
+
 
 test('workspace list/follow and $events describe the same service Sessions', async () => {
   const fake = new FakeService();

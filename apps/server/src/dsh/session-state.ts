@@ -84,6 +84,12 @@ interface RunState {
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
 
+type TurnEndReason =
+  | { readonly kind: 'completed' }
+  | { readonly kind: 'error'; readonly error: { readonly message: string; readonly code: string } }
+  | { readonly kind: 'aborted'; readonly reason: { readonly kind: 'user' } }
+  | { readonly kind: 'interrupted' };
+
 /**
  * Optional identity fields the main Runtime will persist on future events
  * (message.user.requestId; message.assistant.model/providerId). They are
@@ -612,24 +618,82 @@ export class WireSession {
     run.toolCallSeqs.clear();
   }
 
-  private closeTurn(reason: JsonValue, at: number): void {
+  private closeTurn(reason: TurnEndReason, at: number): void {
     const run = this.run;
     if (run === null || run.closed) return;
-    if (this.attempt !== null) {
-      this.endAttempt({
-        type: 'end',
-        attemptId: this.attempt.attemptId,
-        revision: this.nextRevision(),
-        index: this.attempt.chunkCount,
-        outcome: { kind: 'abandoned' },
-      });
-      this.attempt = null;
-    }
+    if (this.attempt !== null) this.settleAttemptForTerminal(run, reason, at);
     this.closeStep(at);
     this.pushWire('turn/end', { turn: run.turn, reason }, at);
     run.closed = true;
     this.closedRuns.add(run.runId);
     this.run = null;
+  }
+
+  /**
+   * A terminal status can arrive after deltas were persisted and before the
+   * model committed an assistant message. DSH keeps that delivered prefix as
+   * a durable interrupted assistant message: visible surface content without
+   * tool calls, followed by a committed live-stream end. The projection never
+   * writes Runtime message history; a later rebuild derives the same event
+   * from the same deltas and terminal status.
+   */
+  private settleAttemptForTerminal(run: RunState, reason: TurnEndReason, at: number): void {
+    const attempt = this.attempt;
+    if (attempt === null) return;
+    const content = this.partialContent(attempt);
+    const keepPartial = content.length > 0
+      && (reason.kind === 'aborted' || reason.kind === 'error' || reason.kind === 'interrupted');
+    if (!keepPartial) {
+      this.endAttempt({
+        type: 'end',
+        attemptId: attempt.attemptId,
+        revision: this.nextRevision(),
+        index: attempt.chunkCount,
+        outcome: { kind: 'abandoned' },
+      });
+      this.attempt = null;
+      return;
+    }
+    for (const block of attempt.blocks) {
+      if (block.ended) continue;
+      block.ended = true;
+      this.emitChunk(attempt, {
+        type: 'block-end',
+        index: block.index,
+        block: { type: block.type, text: block.text },
+      }, at);
+    }
+    const data: JsonObject = {
+      turn: run.turn,
+      step: run.step,
+      message: {
+        id: 'wire-interrupted:' + run.runId + ':' + String(run.step),
+        role: 'assistant',
+        content,
+        // No model identity was persisted on the delta events.
+        source: { kind: 'model', provider: UNKNOWN_IDENTITY, model: UNKNOWN_IDENTITY },
+      },
+      stream: [...attempt.stream],
+      interrupted: true,
+    };
+    const seq = this.pushWire('assistant/message', data, at, 'append');
+    this.endAttempt({
+      type: 'end',
+      attemptId: attempt.attemptId,
+      revision: this.nextRevision(),
+      index: attempt.chunkCount,
+      outcome: { kind: 'committed', eventType: 'assistant/message', seq },
+    });
+    this.attempt = null;
+  }
+
+  private partialContent(attempt: AttemptState): JsonValue[] {
+    const content: JsonValue[] = [];
+    for (const block of attempt.blocks) {
+      if (block.text.length === 0) continue;
+      content.push({ type: block.type === 'reasoning' ? 'reasoning' : 'text', text: block.text });
+    }
+    return content;
   }
 
   /** Close tool calls the runtime log left dangling when a run stopped early. */
@@ -820,7 +884,7 @@ function recordOf(event: WireEvent): WireRecord {
   return { type: 'event', event };
 }
 
-function endReasonOf(event: RunStatusEvent): JsonValue {
+function endReasonOf(event: RunStatusEvent): TurnEndReason {
   switch (event.status) {
     case 'completed':
       return { kind: 'completed' };
