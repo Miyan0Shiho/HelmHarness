@@ -48,7 +48,7 @@ export type ProviderErrorCode =
   | 'provider_unknown';
 
 export interface ProviderErrorOptions {
-  readonly status?: number;
+  readonly status?: number | null;
   readonly retriable?: boolean;
   readonly details?: JsonObject;
 }

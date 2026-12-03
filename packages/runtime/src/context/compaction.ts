@@ -1,0 +1,181 @@
+import type { CompactionCheckpoint, CompactionSkipReason } from '../domain/compaction.js';
+import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
+import {
+  estimateHistoryTokens,
+  estimateMessagesTokens,
+} from '../internal/estimate.js';
+import { buildModelMessages } from './projection.js';
+
+export interface CompactionConfig {
+  /** Do not compact unless the removed prefix is at least this large. */
+  readonly minPrefixTokens: number;
+  /** Keep at least this many estimated tokens of recent history verbatim. */
+  readonly targetRecentTokens: number;
+  /** Keep at least this many recent messages verbatim. */
+  readonly minRecentMessages: number;
+  /** Bound each tool result included in the summarisation prompt. */
+  readonly maxToolResultChars: number;
+  readonly summaryInstructions: string;
+}
+
+export const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {
+  minPrefixTokens: 200,
+  targetRecentTokens: 400,
+  minRecentMessages: 2,
+  maxToolResultChars: 2_000,
+  summaryInstructions:
+    'You maintain a compact, factual summary of an AI agent conversation. Preserve the user goal, constraints, decisions, file paths, tool outcomes, errors, and open tasks. Never invent facts. Return only the updated summary as plain text.',
+};
+
+export interface CompactionPlanSuccess {
+  readonly ok: true;
+  readonly cutIndex: number;
+  readonly prefix: readonly HistoryMessage[];
+  readonly retained: readonly HistoryMessage[];
+  readonly priorSummary: string | null;
+  readonly estimatedTokensBefore: number;
+  readonly estimatedTokensAfterSummaryPlaceholder: number;
+  readonly estimatedSuffixTokens: number;
+}
+
+export type CompactionPlan =
+  | CompactionPlanSuccess
+  | { readonly ok: false; readonly reason: CompactionSkipReason };
+
+/**
+ * A boundary is a position where a suffix can start without splitting a tool
+ * call/result group. `from` is the previous checkpoint cut (a closed
+ * boundary) or zero.
+ */
+export function findClosedBoundaries(
+  messages: readonly HistoryMessage[],
+  from: number,
+): { readonly boundaries: readonly number[]; readonly incomplete: boolean } {
+  if (!Number.isInteger(from) || from < 0 || from > messages.length) {
+    return { boundaries: [], incomplete: true };
+  }
+  if (from > 0 && messages[from]?.role === 'tool') {
+    return { boundaries: [], incomplete: true };
+  }
+  const boundaries: number[] = [from];
+  const pending = new Set<string>();
+  for (let index = from; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message === undefined) return { boundaries, incomplete: true };
+    if (message.role === 'assistant') {
+      if (pending.size > 0) return { boundaries, incomplete: true };
+      for (const call of message.toolCalls) {
+        if (pending.has(call.id)) return { boundaries, incomplete: true };
+        pending.add(call.id);
+      }
+    } else if (message.role === 'tool') {
+      if (!pending.delete(message.toolCallId)) return { boundaries, incomplete: true };
+    } else if (pending.size > 0) {
+      return { boundaries, incomplete: true };
+    }
+    if (pending.size === 0) {
+      const next = messages[index + 1];
+      if (next === undefined || next.role !== 'tool') boundaries.push(index + 1);
+    }
+  }
+  return { boundaries, incomplete: pending.size > 0 };
+}
+
+/**
+ * Chooses the newest closed boundary that leaves enough recent context and
+ * removes enough old context. The caller still has to prove that the produced
+ * summary is non-empty and actually smaller before replacing anything.
+ */
+export function planCompaction(
+  messages: readonly HistoryMessage[],
+  checkpoint: CompactionCheckpoint | null,
+  config: CompactionConfig,
+): CompactionPlan {
+  const from = checkpoint?.cutIndex ?? 0;
+  if (messages.length === 0) return { ok: false, reason: 'no_history' };
+  if (from >= messages.length) return { ok: false, reason: 'no_history' };
+
+  const { boundaries, incomplete } = findClosedBoundaries(messages, from);
+  if (incomplete) return { ok: false, reason: 'history_incomplete' };
+
+  const effective = messages.slice(from);
+  if (effective.length < config.minRecentMessages + 1) {
+    return { ok: false, reason: 'not_enough_history' };
+  }
+
+  let selected: { cutIndex: number; prefix: HistoryMessage[]; retained: HistoryMessage[] } | null = null;
+  for (const boundary of boundaries) {
+    if (boundary <= from) continue;
+    const prefix = messages.slice(from, boundary);
+    const retained = messages.slice(boundary);
+    if (retained.length < config.minRecentMessages) continue;
+    if (estimateHistoryTokens(prefix) < config.minPrefixTokens) continue;
+    if (estimateHistoryTokens(retained) < config.targetRecentTokens) continue;
+    selected = { cutIndex: boundary, prefix, retained };
+  }
+
+  if (selected === null) {
+    return {
+      ok: false,
+      reason: boundaries.length <= 1 ? 'no_closed_boundary' : 'not_enough_history',
+    };
+  }
+
+  const beforeProjection = buildModelMessages(messages, checkpoint);
+  return {
+    ok: true,
+    cutIndex: selected.cutIndex,
+    prefix: selected.prefix,
+    retained: selected.retained,
+    priorSummary: checkpoint?.summary ?? null,
+    estimatedTokensBefore: estimateMessagesTokens(beforeProjection),
+    // Conservative placeholder: a future summary has non-zero size; the
+    // runtime computes the real after-size and rejects a non-shrinking summary.
+    estimatedTokensAfterSummaryPlaceholder: estimateHistoryTokens(selected.retained),
+    estimatedSuffixTokens: estimateHistoryTokens(selected.retained),
+  };
+}
+
+export function renderSummaryInput(
+  prefix: readonly HistoryMessage[],
+  priorSummary: string | null,
+  config: CompactionConfig,
+): string {
+  const parts: string[] = [];
+  parts.push(
+    priorSummary === null || priorSummary.trim() === ''
+      ? 'There is no previous summary. Create one for the messages below.'
+      : `Update the existing summary with the messages below. Existing summary:\n${priorSummary}`,
+  );
+  parts.push('Messages to merge:');
+  for (const message of prefix) {
+    parts.push(renderMessageForSummary(message, config.maxToolResultChars));
+  }
+  return parts.join('\n\n');
+}
+
+export function buildSummaryMessages(
+  prefix: readonly HistoryMessage[],
+  priorSummary: string | null,
+  config: CompactionConfig,
+): ModelMessage[] {
+  // The system instruction is carried by ProviderRequest.instructions; only
+  // the data-bearing user message belongs here.
+  return [{ role: 'user', content: renderSummaryInput(prefix, priorSummary, config) }];
+}
+
+function renderMessageForSummary(message: HistoryMessage, maxToolResultChars: number): string {
+  if (message.role === 'user') return `USER:\n${message.content}`;
+  if (message.role === 'assistant') {
+    const lines = [`ASSISTANT:\n${message.content}`];
+    for (const call of message.toolCalls) {
+      lines.push(`TOOL CALL ${call.name}(${call.argumentsJson})`);
+    }
+    return lines.join('\n');
+  }
+  const body =
+    message.content.length > maxToolResultChars
+      ? `${message.content.slice(0, maxToolResultChars)}\n[result truncated]`
+      : message.content;
+  return `TOOL RESULT (${message.isError ? 'error' : 'ok'}):\n${body}`;
+}

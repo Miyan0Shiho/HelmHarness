@@ -34,6 +34,7 @@ export type {
   ApprovalResolvedEvent,
   CompactionStartedEvent,
   CompactionCompletedEvent,
+  CompactionSkippedEvent,
   CompactionFailedEvent,
   CompactionCancelledEvent,
 } from './domain/events.js';
@@ -64,3 +65,34 @@ export type {
 export type { ProviderRequest, ProviderEvent, Provider } from './ports/provider.js';
 export type { Clock, IdFactory } from './ports/clock.js';
 export { systemClock, systemIds } from './ports/clock.js';
+
+export { AgentRuntime, createRuntime, DEFAULT_RUNTIME_CONFIG } from './runtime.js';
+export type {
+  RuntimeConfig,
+  RuntimeConfigOverrides,
+  RuntimeDeps,
+  RuntimeEventListener,
+  SubmitInput,
+  RunHandle,
+  CompactInput,
+  CompactionHandle,
+  ApprovalResolution,
+} from './runtime.js';
+
+export { createDeepSeekProvider } from './provider/deepseek.js';
+export type { DeepSeekProviderConfig } from './provider/deepseek.js';
+
+export {
+  DEFAULT_COMPACTION_CONFIG,
+  buildSummaryMessages,
+  findClosedBoundaries,
+  planCompaction,
+  renderSummaryInput,
+} from './context/compaction.js';
+export type { CompactionConfig, CompactionPlan, CompactionPlanSuccess } from './context/compaction.js';
+
+export { SUMMARY_PREAMBLE, buildModelMessages } from './context/projection.js';
+export { estimateHistoryTokens, estimateMessageTokens, estimateMessagesTokens, estimateTokens } from './internal/estimate.js';
+export { AssistantMessageSchema, FinishReasonSchema, ToolCallSchema, assertAssistantMessage } from './domain/assistant-turn.js';
+export { collectHistoricalToolCallIds, validateToolCalls } from './loop/tool-validation.js';
+export type { ToolValidationResult, ValidatedToolCall } from './loop/tool-validation.js';
