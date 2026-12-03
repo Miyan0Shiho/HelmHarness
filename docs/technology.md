@@ -1,5 +1,11 @@
 # 首版技术栈与采用依据
 
+## 2026-12-03 重启后的实际采用
+
+当前为Node 26.14、pnpm 11.7、TypeScript 6、Fastify 5、better-sqlite3 13与OpenAI Node SDK 7.68；内核使用Vitest，服务端使用Node test，浏览器使用Playwright。前端保留DSH alpha.2已验证的React 18.3.1/Vite 6.4.3，在apps/web使用独立锁文件。没有采用Drizzle、Tailwind、ESLint/Prettier或@fastify/sse作为当前实现层；实际命令以开发说明与package清单为准。DSH聊天使用HTTP/WS，REST控制面另用SSE。
+
+以下为清理前的选型与预实验历史，不能覆盖本段的当前采用。
+
 > 历史记录：2026-12-03 对应未跟踪实现、应用配置与生成物已按用户要求清理。下文的路径、命令、测试与实现状态仅对应清理前工作树，不代表当前应用或重写决定。最新要求与停点见[工作状态](work/current.md)。
 
 2026-12-02，为 macOS 本地 Web 首版选定全栈 TypeScript。工具调用与上下文压缩由本项目独立实现。产品范围和期限见[产品说明](product.md)。

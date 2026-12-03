@@ -1,61 +1,71 @@
-# 当前工作
+# 工作状态
 
-更新：2026-12-03。主仓库：`/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`。
+更新：2026-12-03。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`；分支 `codex/harness-foundation`；无远端，未推送或发布。
 
-## 当前目标与授权
+## 目标、授权与当前结论
 
-用户已明确：“可以开始写代码，我这里不分第几段代码。我只看结果，问题和需要我决策的点。”开发前的批准条件已满足；在现有首版范围内按依赖持续推进，不再逐批请示。不推送、不发布、不更改账户或供应商。
+用户已批准：“可以开始写代码，我这里不分第几段代码。我只看结果，问题和需要我决策的点。”现有首版范围持续推进，不再逐批请示。目标为macOS本地Web通用单Agent：独立内核、优先采用真实DSH前端、工具闭环、上下文压缩及续行，同时保留学习和面试依据。原交付上限2026-12-09不自动顺延。
 
-交付 macOS 优先、本地 Web、可直接使用的开源单 Agent Harness；真实工具闭环与压缩后继续工作；内核独立实现，前端优先基于 DeepSeek Harness 前端二次开发。原交付上限为 2026-12-09，不自动顺延。
+目前已有可运行整合应用。受控provider下，真实浏览器、真实服务、Runtime、SQLite、文件/进程工具已接通；117项Runtime/服务端测试与架构正负检查通过。用户已明确批准一次4请求/512输出/low的真实API验收；2026-12-03 16:06:24—16:06:31北京时间实际完成，4次均HTTP200：真实read_file、工具结果回填、覆盖全部旧消息的真实摘要、从摘要恢复CANARY且不重读。无重试，所有请求JSON为2827—5469字节，完整历史保留；此真实核心证据与受控浏览器证据分别记录。
 
-## 输入版本与当前事实
+## 使用与数据
 
-- 清理后基线 `f7730e53d9c4792007d76a45dc988732e1ce9c7f`：53 个跟踪文件；开工前工作树干净，无远端。旧实现已移出工作树，不恢复旧源码。
-- 两项只读研究已完成。上游研究 SHA 为 `4b399c39a6d1479cd84ca591b4d7c88e24d38a96`；实际前端采用 npm alpha.2 发布包并由锁文件固定，不能把研究 SHA 等同于发布包构建身份。B 容器路径在 cdc0e5c 的全新检出上完成 frozen install/build/verify：5 片流、4 个可观察中间态、终止/窄屏/失败通过。截图与 trace 在 review-web 工作树的 test-results/frontend-compat。
-- 前端运行验证已通过 HUD 投递到新会话 `deepseek:session-4bea3aa0-359d-4b97-a448-17b55af18b0b`，回执 delivered:true，随后 HUD 确认 running。结果必须回到当前协调聊天 `01a2398c-3a2d-7eb1-87b2-67147c14f896`。
-- 当前只有前端受控闭环与 Runtime 组件通过独立复验，还没有整合后的真实工具应用。Runtime 原 b2df78e 的 26 项测试通过，但主 Agent 另找到互斥、终态保存、全历史 reasoning 与请求预算四个反例；执行者修正到 59f6e10 后，在 review-runtime 重新 typecheck/build/test，36 项（含四个独立反例）通过。不能把组件证据写成产品或真实 API 已通过。
-- 前端隔离检查曾放过副作用 import 的违规变体，已交原执行者修正 AST 检查并拆分通用传输与 fixture；新提交1058399、生产控制面74c513d及会话同步62d6875均在独立检出通过相应构建/浏览器复验，隔离负对照与HTTP/WS 403通过。主线程请求策略已验证 HTTP Origin/Host 拒绝与握手头策略，但生产 HTTP/WS 接入仍待整合。
+Node 26.14 / pnpm 11.7：`pnpm bootstrap`、`pnpm start`；显式无网络示范用 `pnpm demo`。实际监听地址以终端为准，默认127.0.0.1:4317。Ctrl+C/SIGTERM关闭。完整说明见[开发说明](../development.md)。
 
-## 当前工作与所有权
+正常产品实例已用现有配置启动在 `http://127.0.0.1:4317`，页面可打开，控制台0错误、0警告；自动化只打开页面、不再发送模型请求。受控整合实例原监听 `http://127.0.0.1:62570`，验收后已正常关闭，证据保留在 `output/playwright/full-app/`；其独立数据目录和两个测试工作目录均未使用用户根.env凭据。另一个无凭据正常模式实例已验证“配置模型”入口、零console error后关闭。
 
-| 工作 | 分支与 worktree | 文件范围 | 状态 |
-| --- | --- | --- | --- |
-| 真实 DSH 前端闭环 | `codex/frontend-compat`；`../.worktrees/HelmHarness/frontend`，由 f7730e5 派生 | `apps/web/**`、`vendor/dsh-web/**`、`docs/work/frontend-compat.md` | 74c513d 控制面已独立 frozen install/build/verify；会话切换同步问题修正中，不调用产品模型 API |
-| 内核契约、循环与受控协议 | `codex/runtime-core`；`../.worktrees/HelmHarness/runtime`，由 8f2d3e4 派生 | `packages/runtime/**`、`docs/work/runtime.md` | 新会话 `deepseek:session-427f8c23-91a6-4755-9af1-6f5d708a1fd7`，61c9ba9 自动预算压缩已独立复验56项；正在补齐持久消息身份字段 |
-| SQLite 与本地工具 | `codex/storage-tools`；`../.worktrees/HelmHarness/adapters`，输入 b1952f6 | storage/tools 源码与对应测试、成果文档；server 清单和根锁文件所有权已交回主负责人 | 新会话 `deepseek:session-e404176c-06e6-4b9d-8deb-50ae68212fbe`；848bde9 已独立复验并整合；SQLite/工具真实本地行为通过，会话 idle |
-| 整合、HTTP/DSH wire 与验收 | 主协调聊天及主仓库 | 根工程、其余 `apps/server` 文件、共享文档；不与执行者重叠 | 主 Agent 负责 |
+新实现使用 `settings-v1.json`、`harness-v2.sqlite`；旧settings.json/harness.sqlite不覆盖。凭据绑定origin，公开设置不返回key；原有根.env只读、未改写。明确demo不读取根.env，也不在API错误时替换真实回复。
 
-接口与状态所有权见[架构](../../ARCHITECTURE.md)，执行约定见[实施](implementation.md)。生产 wire 已经 HUD 投递到新会话 `deepseek:session-5073e5fb-39cc-43d8-92fb-0690401cba26`，工作树 `../.worktrees/HelmHarness/dsh-backend`、分支 `codex/dsh-backend`，输入17c0a23，独占 `apps/server/src/dsh/**` 与对应测试。投递 delivered:true 后已核对 running。Runtime 原会话继续同一成果的自动预算压缩及事件身份补齐；前端原会话在新工作树 `../.worktrees/HelmHarness/product-web`、分支 `codex/product-web` 负责真实工具/审批/配置控制面，输入17c0a23。共享 service-contract 冻结，主负责 service/http。
+## 已验收结果
 
-工作 Agent 在自己的分支做本地提交，主负责人复验后整合；保存实际提交、命令、证据与回滚点。
+| 路径 | 实际证据与结论 |
+| --- | --- |
+| 发送与流式 | 真实DSH AppWebEntry、HTTP unary与WS mux；受控5片、多个中间态、终态；完整应用文本回合实际完成 |
+| 工具和审批 | 浏览器审批前文件不存在；批准一次后browser-proof.txt写入52字节；原生工具树可展开write_file；明确拒绝rejected-proof.txt后文件仍不存在 |
+| 停止与恢复 | 已生成正文后停止，部分正文保留且reload后仍在；从旧持久delta也能重建；终态仍为aborted/已停止 |
+| 会话与工作目录 | 真实REST创建第二cwd会话，在原生页面打开；侧栏/控制面使用同一focused/main session；旧请求不能回写新会话 |
+| 压缩与续行 | 实际页面生成检查点，cutIndex=16，完整消息仍为20条；估算1926→1555；随后继续发送完成；短历史明确提示跳过 |
+| 自动预算 | 独立低预算Provider拒绝超限主请求和摘要；分段滚动摘要、失败/取消不替换；9轮真实服务/SQLite受控对话触发自动压缩并保留18条历史 |
+| 设置 | 页面保存虚构key后输入清空、不出现在正文；显式清除后none；正常无凭据模式显示配置入口；origin变更与重启由磁盘回归覆盖 |
+| 本地准入 | 整合进程HTTP外来Origin、外来Host、WS外来Origin均实测403；无鉴权的远程部署不在首版范围 |
+| 窄屏与资源 | 实际390×844，scrollWidth=390，无横向溢出；本次浏览器观察到的161个资源均在localhost，不能据此证明任意代码不联网 |
 
-## 模型、额度与真实调用边界
+以上涉及模型的内容均为受控provider，不证明真实DeepSeek认证、工具生成、reasoning回传或压缩历史兼容。
 
-2026-12-03 13:22 左右 HUD 已发布快照：Codex 5h usedPercent=26（剩余约 74%），Weekly usedPercent=34（剩余约 66%）。DeepSeek 平台余额为 CNY 77.68204786；快照明确没有与该余额精确关联的本机计费来源，不能把余额视为某执行会话剩余额度或编造成本。未为探额度发送产品模型/余额请求。
+## 版本、命令与证据
 
-常规执行使用 DeepSeek Account · DeepSeek-V4.1-Flash。HUD 可指定模型，但不能指定 reasoningEffort；low 仅是默认约定，必须用当前运行元数据核实，不改全局配置或切换供应商。两个执行会话实际 effort 尚待其脱敏证据。主 Codex 当前运行元数据为 gpt-6.1-sol / xhigh，已读取本轮 turn_context 核对。
+- 清理后Git基线 `f7730e53d9c4792007d76a45dc988732e1ce9c7f`：53个文档/入口文件，无旧应用源码。恢复副本 `/Users/liuminxuan/Desktop/job-prep/.backups/HelmHarness/2026-12-03-094030/`；[复盘与真实要求](restart-review.md)。
+- 当前关键实现：Runtime `61c9ba9`预算/摘要修复与`6d30ea0`持久身份断言；前端`1058399`隔离、`74c513d`控制面、`62d6875`活动会话；wire `c5a6bad`、`c551fe0`身份、`3c1ed66`部分正文；主服务`5d4cf9c`、整合`67c978c`及`1b1379f`。
+- 本批完整单元检查：`pnpm check`，Runtime56 + server61 + 架构负对照1通过，类型与文档通过。业务源码在e300ce8与c69584e相同；API门禁脚本3318782另经类型检查与无授权标记的非零退出验证。
+- 前端独立frozen install/build/verify已通过；最终根构建与check:compat完整复验通过（含AST负例、compat和控制面浏览器路径）；字体OFL原文已随public复制到dist。生产运行不依赖fixture。
+- 整合证据目录：`output/playwright/full-app/`，含evidence.json、admission.json、approved-tool.png、cancel-before.png、cancel-restored.png、compacted.png、narrow-settings.png、unconfigured-normal.png。CLI trace在`.playwright-cli/traces/trace-1796281709865.*`，含发现失败及修复过程，不当作纯通过trace。
+- 兼容和控制面证据：`apps/web/test-results/frontend-compat/`、`apps/web/test-results/product-web/`；生成物不进Git。真实API报告：`output/real-api/verification-RzncCE/evidence.json`，关联e300ce8；requests=4、status=passed、4个HTTP200、cutIndex=4、完整最终消息6条、估算948→255。测试工作区和版本化SQLite同目录保留，不含凭据。
 
-首个兼容性验证只用本地假后端，不读取 `.env`、`.helmharness` 或调用付费模型。后续真实模型验收涉及新增付费/外部范围或凭据归属不明时，先明确 origin、请求/费用上限和所需决策；不因此停止可独立推进的本地工作。
+上游研究SHA `4b399c39a6d1479cd84ca591b4d7c88e24d38a96`；实际前端npm `0.2.3-alpha.2`由锁文件固定，两种身份分别记录。27个发布client入口+2个本地插件；不导入上游Host/agent/LLM执行内核。许可与来源在vendor/dsh-web；另保留并随构建提供Montserrat字体OFL原文。
 
-## 当前可重跑检查与接续
+## 真实API验收范围
 
-根 pnpm workspace、Node 26 入口检查和服务端版本化设置已实现。2026-12-03 合并后 `pnpm check` 通过：内核 56 项、服务端新增整合与身份测试通过（完整汇总待重跑），双方与前端类型检查和文档检查。前端独立 pnpm workspace 保留其已验证的 React 18/Vite 6 锁文件，后端与内核使用根锁文件；`pnpm bootstrap` 负责安装两者并构建。尚未提供整合后应用运行证据或真实模型调用证据。
+`HELMHARNESS_ALLOW_REAL_API=1 pnpm verify:real`已按本次明确同意执行；后续使用仍需适用授权，当前入口用于：官方origin、deepseek-flash、出站low，最多4次请求、每次JSON≤16000字节、输出≤512token、0重试、拒绝重定向，独立工作区验证read_file、覆盖全部旧消息的真实摘要与无重读续行。未加标记时在加载凭据前退出，不属于默认check。
 
-服务层契约已冻结在 `apps/server/src/service-contract.ts`，REST 与 DSH wire 通过该边界调用同一服务。单会话共用 Runtime 负责 submit/compact 互斥，前端适配层不得另起内核或直接改 SQLite。服务实现、REST 和显式无网络 demo provider 已接入；自动压缩按配置的 context/output/512余量接线，9轮受控服务对话验证所有请求（含摘要）均在预算内、18条完整历史仍保存。主独立发现61前的summary请求未检查预算，512窗口反例先失败，61c9ba9分段/滚动摘要后通过；中文与emoji估算避免统一按length/4折算，但仍不是精确tokenizer。新增4项整合服务测试和3项实际HTTP测试通过，覆盖真实文件审批/拒绝、请求幂等、取消、设置变更的运行隔离、压缩后续行与SSE重连。官方 Chat Completions max_tokens 上界为 393216，设置与适配器边界已对齐，默认仍为显式 low/8192；边界测试接受上界、拒绝上界加一。系统 Node 23.11.0 被检查拒绝，隔离 Node 26.14.0 通过。
-设置回归覆盖切换 origin、保存后重启、环境来源变化、显式清除、文件权限、错误脱敏与保存文件被改向；不访问真实凭据。事件流验证覆盖分页回放期间追加的去重、游标续接、会话隔离、慢消费者背压和取消。独立反例发现旧流 finally 会删除刚重连订阅，已通过幂等清理修正；该反例先失败后通过。应用启动、构建和其余行为命令随真实代码接入开发说明。
+2026-12-03核对官方峰时输入$0.30/百万、输出$1.20/百万，预估本方案低于US$0.03；这是请求/token限制，不是服务端账户硬金额闸。不请求计费API探余额；本次认证与兼容通过。总账单未查询，不把估算当作实际扣费；本次4请求授权已用完。
 
-前端先证明真实聊天输入、用户回显、分片响应与终止，并给构建依赖和进程归属证据；内核并行验证工具、审批、取消、持久化端口和压缩续行。收到产物立即独立验收并继续整合，不为等待创建定时任务。
+## 本轮问题与工程反馈
 
-旧代码与生成物的恢复副本仍在 `/Users/liuminxuan/Desktop/job-prep/.backups/HelmHarness/2026-12-03-094030/`，仅供恢复/审计。历史复盘见[重启前核对](restart-review.md)。
+主独立反例实际暴露并修复：compact/submit反向互斥、终态落盘失败却成功、全部历史reasoning回传、请求预算缺省、摘要本身超限、SSE旧流删除重连、静态门禁漏副作用import、REST误吞DSH路径、双审批通道自动拒绝、命名SSE与onmessage不匹配、trailing debounce饥饿、取消部分正文消失、fixture配置漂移和旧按钮让异步测试提前通过。失败、修正与再验证按提交记录，未补造旧证据。
 
-## 整合应用验收进行中
+执行者已给工程实践建议，主Codex在[机制与面试追问](../mechanisms.md)审阅项目落地。新一批真实整合反馈由原DSH执行者追加到成果文档dffd7e6，主已审阅适用条件并在机制文档按项目范围采纳；没有修改用户全局规则、skill或插件缓存。
 
-本机生产入口 `apps/server/src/main.ts` 已接真实DSH容器、服务、Runtime、SQLite与工具；正常 `pnpm start` 使用配置模型，`pnpm demo` 显式使用无网络provider。整合页面已实际发送文本、显示回复并在服务重启后恢复历史。尚未宣布完整应用或真实API通过。
+## 执行渠道与可接续入口
 
-实际浏览器发现并修正两处协议接缝：`/api/settings/describe` 被REST前缀误吞，已改精确路由并回归；未装ui-approval时waterfall默认next会自动拒绝，生产改REST审批所有权、waterfall仅显式opt-in，已有回归。控制面同时接收SSE命名record事件，并把debounce改为固定窗口合并，避免连续token使运行状态永远不刷新。当前页面已显示待审批1，文件仍不存在，接续批准/拒绝、取消、重连与压缩验收。浏览器标题保留原生会话名并替换产品后缀为HelmHarness。
+各分支已复验整合，原worker无需重启/重做；长上下文新任务仍按用户新规则另开DeepSeek主会话，只有同一成果必要修正才复用。
 
-主独立复验DSH c551fe0：类型检查与15项wire测试通过，新增跨Backend实例/改设置后records一致、旧事件固定fallback、REST提交身份；准备合入。服务端完整42项曾通过；其中子进程启动5秒超时暴露失败分支未回收进程，已补finally回收与有界启动等待，再跑42项通过；原失败与后续修复分别保留。
+| 成果 | 会话与分支 |
+| --- | --- |
+| 前端 | deepseek:session-4bea3aa0-359d-4b97-a448-17b55af18b0b；codex/frontend-compat、codex/product-web |
+| Runtime | deepseek:session-427f8c23-91a6-4755-9af1-6f5d708a1fd7；codex/runtime-core |
+| 存储/工具 | deepseek:session-e404176c-06e6-4b9d-8deb-50ae68212fbe；codex/storage-tools |
+| DSH wire | deepseek:session-5073e5fb-39cc-43d8-92fb-0690401cba26；codex/dsh-backend |
 
-真实页面已验证：写入审批前文件不存在；批准一次后 `browser-proof.txt` 落盘52字节，原生工具树可展开write_file；明确拒绝 `rejected-proof.txt` 后文件仍不存在；REST创建第二个工作目录会话并在原生页面打开，控制面与活动会话同步。停止可终结运行，但发现持久delta在wire abandoned end后消失；原worker的3c1ed66已独立类型检查与18项wire测试通过，准备合入并再次浏览器验证。
+回报目标始终是当前聊天01a2398c-3a2d-7eb1-87b2-67147c14f896；投递与开工分开核对。常规模型实际HUD显示deepseek-flash；worker提供过profile low配置证据，实际请求effort仍未独立核实，不声称全轮low。产品Provider的出站low另有HTTP fixture证据。
 
-控制面新增压缩结果反馈（短历史跳过/失败/完成/取消）、切换会话的迟到请求防护；不支持的原生目录选择按钮移除，改用明确的绝对路径创建。SQLite首次用户消息在同事务中填充空标题，保留已命名标题，避免控制面用内部ID作名称；已跑存储回归。Demo模型目录按服务configured状态可用，不要求给无网络demo填真实key。
+开工时13:22缓存快照Codex5h剩约74%、周剩约66%；DeepSeek显示平台CNY77.68204786但未精确关联本机worker计费。该历史快照不能冒充当前余额或实际费用。未创建定时任务，未切供应商。

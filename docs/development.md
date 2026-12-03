@@ -18,7 +18,7 @@ pnpm check:compat
 
 `bootstrap` 安装根 workspace 和前端各自的锁定依赖，并构建 Runtime 与真实前端。`check` 运行内核、服务端行为测试，双方与前端的类型检查、架构正负检查及文档检查；`check:compat` 在本地 fixture 上验证真实 DSH 聊天壳的浏览器行为。这些命令不调用真实模型。
 
-当前整合检查包含内核36项、服务端40项行为测试和1项架构负对照测试。自动预算压缩、生产wire与完整应用浏览器验收仍在接续，最终数量与被测版本见工作状态。单独重跑服务端需先 `pnpm --filter @helmharness/runtime build`，再 `pnpm --filter @helmharness/server test`。`node scripts/check-runtime.mjs` 拒绝不支持的 Node。
+当前整合检查包含内核56项、服务端61项行为测试和1项架构负对照测试，均通过。完整应用浏览器已在受控provider下检查审批、取消、恢复、压缩与配置，真实API核心工具与压缩续行也已按批准的4请求上限验收；被测版本见工作状态。单独重跑服务端需先 `pnpm --filter @helmharness/runtime build`，再 `pnpm --filter @helmharness/server test`。`node scripts/check-runtime.mjs` 拒绝不支持的 Node。
 
 `python3 scripts/check_repository.py` 只检查文档结构、入口长度与本地链接。前端隔离检查与根架构检查是静态模块边检查，不代表任意程序不会联网。
 
@@ -30,7 +30,7 @@ pnpm check:compat
 
 运行 `pnpm start` 启动生产入口，默认监听127.0.0.1:4317；在浏览器打开启动输出的URL。`pnpm demo` 是显式无网络示范，默认使用独立数据目录。端口用HELMHARNESS_PORT设置，Ctrl+C/SIGTERM完成取消和关闭。正常入口不会在API错误时回退成假回复。
 
-真实API验收单独运行 `HELMHARNESS_ALLOW_REAL_API=1 pnpm verify:real`，没有标记时在加载凭据前非零退出；不属于任何默认检查。当前先准备、等待付费边界确认，尚未执行。脚本只允许已绑定的官方origin、deepseek-flash/low、最多4个HTTP模型请求、每次JSON体≤16000字节、输出≤512token、SDK不重试、拒绝重定向；用独立临时工作区验证真实read_file、全部旧消息压缩、无重读续行，保存脱敏报告。它不改根.env或用户配置，也不调用余额/计费API。
+真实API验收单独运行 `HELMHARNESS_ALLOW_REAL_API=1 pnpm verify:real`，没有标记时在加载凭据前非零退出；不属于任何默认检查。本次已获得明确批准并执行4次请求全部通过；记录在工作状态，后续调用沿用适用授权边界。脚本只允许已绑定的官方origin、deepseek-flash/low、最多4个HTTP模型请求、每次JSON体≤16000字节、输出≤512token、SDK不重试、拒绝重定向；用独立临时工作区验证真实read_file、全部旧消息压缩、无重读续行，保存脱敏报告。它不改根.env或用户配置，也不调用余额/计费API。
 
 按2026-12-03[官方峰时牌价](https://api-docs.deepseek.com/quick_start/pricing/)（输入未缓存$0.30/百万、输出$1.20/百万），上述小请求方案预算估计低于US$0.03；这是一组请求与token限制，不是远端账户的硬金额闸。实际账单不由本地报告编造，价格变化需重新核对。
 

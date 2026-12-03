@@ -2,26 +2,26 @@
 
 ## 当前状态与选择
 
-2026-12-03 已从清理后基线 f7730e5 恢复开发。当前设计是内核独立、传输适配与真实 DSH 前端复用；模块是否可运行以[工作状态](docs/work/current.md)和实际验收为准。上一轮实现可从 Git 基线查看，不作为新代码来源。
+2026-12-03 已从清理后基线 f7730e5 恢复开发。当前设计是内核独立、传输适配与真实 DSH 前端复用；模块是否可运行以[工作状态](docs/work/current.md)和实际验收为准。清理前实现没有被Git追踪，只在仓库外恢复副本保留；f7730e5基线含53个文档/入口文件，不含旧应用源码。
 
 比较了两种内核结构：由 HTTP/DSH 路由分别维护运行、审批和工具状态，或由独立 Runtime 统一拥有运行状态、路由只适配命令与事件。采用后者，使取消、结果配对、恢复和压缩只有一个负责者，避免浏览器、路由与后台循环竞争状态。
 
-前端比较 B（保留 DSH 前端容器，适配 boot/RPC/流）与 A（保留 ChatView/InputBar 等功能组件，替换服务入口）。先按依赖门禁验证 B，若有具体启动或执行内核耦合阻断，再按证据收敛到 A。两者均允许前端代码二次开发，不复制上游执行内核，不预先宣称兼容。
+前端比较 B（保留 DSH 前端容器，适配 boot/RPC/流）与 A（保留 ChatView/InputBar 等功能组件，替换服务入口）。已通过B的启动、静态隔离和真实浏览器门禁，采用固定alpha.2发布包，当前29行boot graph含27个发布client入口与2个本地插件。A保留为证据驱动的替代路径。模块兼容、内核独立与实际验证分别核对；发布包身份不等同研究源码SHA。
 
 ## 模块与写入边界
 
 | 模块 | 职责与所有权 |
 | --- | --- |
-| `packages/runtime` | 核心工作 Agent：领域类型/端口、运行循环、provider 适配、压缩控制与行为测试；不依赖 DSH/React/Fastify/具体数据库 |
-| `apps/server` | 主整合者：HTTP/DSH wire 适配、SQLite Store、本地工具、设置与启动；实现 Runtime 端口 |
-| `apps/web`、`vendor/dsh-web` | 前端工作 Agent：实际 DSH 功能前端、受控后端/验证入口、来源许可；不接入上游执行内核 |
+| `packages/runtime` | 领域类型/端口、运行循环、provider 适配、压缩控制与行为测试；不依赖 DSH/React/Fastify/具体数据库 |
+| `apps/server` | HTTP/DSH wire 适配、SQLite Store、本地工具、设置与启动；实现 Runtime 端口 |
+| `apps/web`、`vendor/dsh-web` | 实际 DSH 功能前端、受控后端/验证入口、来源许可；不接入上游执行内核 |
 | 根工程与共享文档 | 主整合者：命令、依赖统一、运行说明、决定和整体验收；工作 Agent 不并发改根 lockfile |
 
 外部输入在边界解析成类型，内部使用具名领域对象；非法状态用可区分联合表达。类型来源和具体导出由 Runtime 的单一模块承载，不再另造一套前后端并行定义。DSH wire 只在服务端适配层，不成为内核依赖。
 
 ## 内核端口约定
 
-以下是当前并行开发的接口边界；具体签名在 Runtime 源码形成后由主负责人复核，接口变更先回报再调整调用方。
+当前类型入口为 packages/runtime/src/index.ts，应用操作入口为 apps/server/src/service-contract.ts。REST与DSH通过同一个HarnessService，每个会话复用同一Runtime处理submit与compact；活动运行保留开始时配置，空闲后才替换实例。
 
 - Runtime 接受提交消息（sessionId、requestId、text）、取消（runId）、审批（approvalId、decision）与压缩/继续命令，返回运行身份并提供可等待的执行结果。
 - Provider 接受已经组装的模型历史、工具定义、AbortSignal，输出正文/思考增量及完整 assistant/tool_calls 终态。协议适配器负责流式聚合/终止证据，内核在副作用前校验工具名、唯一 id、完整 JSON/schema；不执行半截工具参数。
@@ -37,3 +37,15 @@
 受控模型/HTTP/SSE fixture 验证边界与行为，不证明真实提供方。DeepSeek 官方提供搜索/抓取/文件解析时按需采用，不自建同类服务。其 Responses 兼容表不支持 context_management/store/conversation，不能依赖静默忽略参数获得压缩；本地负责可见历史投影和恢复。
 
 首个前端兼容性验证不进行任何真实模型调用。工具、持久化、取消、审批和压缩的受控证据与后续真实 API 证据分别记录；未通过的范围不写完成。
+
+## 实际接线与额外约束
+
+DSH聊天通过HTTP unary和 `/api/remote.mux` WebSocket；本地控制面通过REST与SSE命名record事件读取同一服务投影。Fastify在JSON解析前把DSH RPC原始流交给transport；REST的settings精确路径不能吞掉DSH settings/describe。
+
+审批由REST控制面拥有；DSH waterfall仅在明确安装原生审批接管者后opt-in，避免无人接管的next自动拒绝请求。控制面跟随native focused/main session，丢弃旧会话迟到请求，不自行维护run状态机。
+
+Store seq从1起，DSH wire seq从0起；wire是可重建的视图。requestId、model、providerId写在持久消息事件上，重启不从当前设置或内存RPC映射补造历史身份。取消后从已持久delta构造interrupted部分消息，只用于UI，工具参数不从半流执行。
+
+运行前估算system、tools、全部需回传的reasoning和模型投影；输出预算另行预留512余量。摘要自身也受相同预算约束，长前缀分段滚动，全部成功且缩小后才写检查点，最多64段。中文/emoji不再统一按length/4估算；仍是近似，不是提供方tokenizer或账单。
+
+实例锁先于恢复；恢复不重放外部动作。HTTP、WS升级共享loopback Host/Origin准入。根AST门禁与负例阻止Runtime依赖Web/SQLite和生产服务导入fixture；静态门禁不等于任意代码没有网络行为。

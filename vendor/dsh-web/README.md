@@ -70,3 +70,7 @@ The published `0.2.3-alpha.2` artifacts are the same client bundles the upstream
 Host serves, are MIT-licensed, and are pinned by version and integrity in the
 apps/web lockfile. The locally authored browser code is the shell entry, the
 brand slot plugin, and the production control-plane plugin above.
+
+## 字体资产的单独许可
+
+ui-theme的brand-font.css实际带入Montserrat三个woff2文件，字体许可与npm包的MIT元数据不同。保留包内原文 [Montserrat-OFL.txt](../../apps/web/public/third-party/Montserrat-OFL.txt)，Copyright 2024 The Montserrat.Git Project Authors，SIL OFL 1.1；该文件由Vite public复制进构建，随字体提供。复制文本已与alpha.2包内lib/styles/Montserrat-OFL.txt做SHA256一致性核对。npm licenses的包级统计不能替代对内嵌字体等资产的许可核对。
