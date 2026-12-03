@@ -258,6 +258,7 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
   useEffect(() => {
     if (info !== undefined && cwd === '') setCwd(info.defaultWorkspace)
   }, [info, cwd])
+  useEffect(() => { if (info !== undefined) setLauncherInfo(info) }, [info])
   useEffect(() => {
     if (settings !== undefined) setProvider({ ...settings.provider })
   }, [settings])
