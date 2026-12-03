@@ -160,8 +160,7 @@ try {
   assert.ok((await detail.innerText()).includes(approvedContent));
   await page.screenshot({ path: join(directory, 'approval-pending.png') });
   await page.setViewportSize({ width: 390, height: 844 });
-  const sidebarToggle = page.locator('[data-sidebar-toggle]:visible');
-  if (await sidebarToggle.count() > 0) await sidebarToggle.first().click();
+  await page.locator('[data-sidebar-toggle]').waitFor({ state: 'hidden' });
   await detail.scrollIntoViewIfNeeded();
   await page.locator('[data-approval-key]').getByRole('button', { name: '允许一次', exact: true }).click({ trial: true });
   await page.screenshot({ path: join(directory, 'approval-pending-390.png') });
@@ -169,8 +168,7 @@ try {
   await page.locator('[data-approval-key]').getByRole('button', { name: '允许一次', exact: true }).waitFor({ state: 'visible' });
   checks.longApprovalAt390 = true;
   await page.setViewportSize({ width: 1280, height: 900 });
-  const sidebarOpener = page.locator('[data-sidebar-opener]:visible');
-  if (await sidebarOpener.count() > 0) await sidebarOpener.first().click();
+  await page.locator('[data-sidebar-toggle]').waitFor({ state: 'visible' });
   await page.reload();
   await page.locator('[data-approval-key]').waitFor({ state: 'visible' });
   await detail.waitFor({ state: 'visible' });
