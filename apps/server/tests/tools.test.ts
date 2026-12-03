@@ -1,0 +1,315 @@
+import assert from 'node:assert/strict';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, test } from 'node:test';
+import type { JsonObject, PreparedToolCall, ToolExecutionContext } from '@helmharness/runtime';
+import { ToolInputError } from '@helmharness/runtime';
+import { createLocalTools, type LocalToolRegistry } from '../src/tools/local-tools.ts';
+
+const directories: string[] = [];
+
+function tempWorkspace() {
+  const root = mkdtempSync(join(tmpdir(), 'helmharness-tools-'));
+  directories.push(root);
+  const workspace = join(root, 'workspace');
+  const protectedDir = join(root, 'service-data');
+  mkdirSync(workspace);
+  mkdirSync(protectedDir);
+  return { root, workspace, protectedDir };
+}
+
+afterEach(() => {
+  for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+let callSequence = 0;
+
+function context(toolCallId: string, signal: AbortSignal = new AbortController().signal): ToolExecutionContext {
+  return { runId: 'run_1', sessionId: 'ses_1', toolCallId, signal };
+}
+
+async function prepare(
+  registry: LocalToolRegistry,
+  name: string,
+  input: JsonObject,
+  id = 'call_' + String(++callSequence),
+): Promise<PreparedToolCall> {
+  return registry.prepare({ id, name, argumentsJson: JSON.stringify(input) }, input);
+}
+
+async function callTool(
+  registry: LocalToolRegistry,
+  name: string,
+  input: JsonObject,
+  signal: AbortSignal = new AbortController().signal,
+): Promise<{ content: string; isError: boolean }> {
+  const prepared = await prepare(registry, name, input);
+  return registry.execute(prepared, context(prepared.call.id, signal));
+}
+
+function noTemporaryFiles(directory: string): boolean {
+  return readdirSync(directory).every(name => !name.endsWith('.tmp'));
+}
+
+test('tool definitions, schema boundaries and prepare have no side effects', async () => {
+  const { workspace } = tempWorkspace();
+  const registry = createLocalTools({ workspace });
+  assert.deepEqual(registry.list().map(definition => definition.name), ['list', 'read_file', 'write_file', 'shell']);
+  assert.equal(registry.list().find(definition => definition.name === 'write_file')?.requiresApproval, true);
+  assert.equal(registry.list().find(definition => definition.name === 'shell')?.requiresApproval, true);
+  assert.equal(registry.list().find(definition => definition.name === 'read_file')?.requiresApproval, false);
+
+  const preparedWrite = await prepare(registry, 'write_file', { path: 'new/deep/file.txt', content: 'hello' });
+  assert.equal(existsSync(join(workspace, 'new')), false);
+  await assert.rejects(
+    registry.execute(
+      { call: preparedWrite.call, input: { path: 'other.txt', content: 'evil' } },
+      context(preparedWrite.call.id),
+    ),
+    ToolInputError,
+  );
+  assert.equal(existsSync(join(workspace, 'other.txt')), false);
+  const preparedAgain = await prepare(registry, 'write_file', { path: 'new/deep/file.txt', content: 'hello' });
+  const written = await registry.execute(preparedAgain, context(preparedAgain.call.id));
+  assert.equal(written.isError, false);
+  assert.equal(readFileSync(join(workspace, 'new/deep/file.txt'), 'utf8'), 'hello');
+
+  const preparedShell = await prepare(registry, 'shell', { command: 'touch marker' });
+  assert.equal(existsSync(join(workspace, 'marker')), false);
+  const shell = await registry.execute(preparedShell, context(preparedShell.call.id));
+  assert.equal(shell.isError, false);
+  assert.equal(existsSync(join(workspace, 'marker')), true);
+
+  await assert.rejects(
+    registry.prepare({ id: 'bad_1', name: 'write_file', argumentsJson: '{}' }, { path: 'x', content: 'y', extra: true }),
+    ToolInputError,
+  );
+  await assert.rejects(
+    registry.prepare({ id: 'bad_2', name: 'read_file', argumentsJson: '{}' }, { path: 'x', limit: 0 }),
+    ToolInputError,
+  );
+  await assert.rejects(
+    registry.prepare({ id: 'bad_3', name: 'unknown', argumentsJson: '{}' }, {}),
+    ToolInputError,
+  );
+
+  const other = createLocalTools({ workspace });
+  const foreign = await prepare(other, 'list', {});
+  await assert.rejects(registry.execute(foreign, context(foreign.call.id)), ToolInputError);
+});
+
+test('list and read_file work on real files and block protected or escaping paths', async () => {
+  const { root, workspace, protectedDir } = tempWorkspace();
+  const registry = createLocalTools({ workspace, protectedPaths: [protectedDir] });
+  writeFileSync(join(workspace, 'README.md'), 'alpha\nbeta\ngamma\n');
+  mkdirSync(join(workspace, 'src'));
+  writeFileSync(join(workspace, 'src', 'a.ts'), 'export {};\n');
+  writeFileSync(join(workspace, '.env'), 'SECRET=fixture\n');
+  writeFileSync(join(workspace, '.env.example'), 'SECRET=\n');
+  writeFileSync(join(workspace, 'binary.bin'), Buffer.from([0, 1, 2, 3]));
+  writeFileSync(join(workspace, 'big.txt'), 'x'.repeat(2 * 1024 * 1024 + 1));
+  mkdirSync(join(workspace, '.helmharness'));
+  writeFileSync(join(workspace, '.helmharness', 'state.json'), '{}');
+  const outside = join(root, 'outside.txt');
+  writeFileSync(outside, 'outside secret');
+  symlinkSync(outside, join(workspace, 'outside-link'));
+  symlinkSync(join(workspace, 'src', 'a.ts'), join(workspace, 'alias.ts'));
+
+  const rootList = await callTool(registry, 'list', {});
+  assert.equal(rootList.isError, false);
+  assert.match(rootList.content, /^f  README\.md$/m);
+  assert.match(rootList.content, /^d  src\/$/m);
+  assert.match(rootList.content, /^f  \.env\.example$/m);
+  assert.match(rootList.content, /^l  alias\.ts$/m);
+  assert.doesNotMatch(rootList.content, /^f  \.env$/m);
+  assert.doesNotMatch(rootList.content, /\.helmharness/);
+
+  const sourceList = await callTool(registry, 'list', { path: 'src' });
+  assert.match(sourceList.content, /^f  a\.ts$/m);
+
+  const read = await callTool(registry, 'read_file', { path: 'README.md', offset: 1, limit: 1 });
+  assert.match(read.content, /lines 2-2 of 4/);
+  assert.match(read.content, /beta/);
+  assert.doesNotMatch(read.content, /alpha|gamma/);
+
+  const past = await callTool(registry, 'read_file', { path: 'README.md', offset: 99 });
+  assert.match(past.content, /past the end/);
+
+  const binary = await callTool(registry, 'read_file', { path: 'binary.bin' });
+  assert.equal(binary.isError, true);
+  assert.match(binary.content, /binary/);
+
+  const big = await callTool(registry, 'read_file', { path: 'big.txt' });
+  assert.equal(big.isError, true);
+  assert.match(big.content, /larger than/);
+
+  const alias = await callTool(registry, 'read_file', { path: 'alias.ts' });
+  assert.equal(alias.isError, false);
+  assert.match(alias.content, /export/);
+
+  const directoryRead = await callTool(registry, 'read_file', { path: 'src' });
+  assert.equal(directoryRead.isError, true);
+  assert.match(directoryRead.content, /Not a regular file/);
+
+  await assert.rejects(callTool(registry, 'read_file', { path: '.env' }), ToolInputError);
+  await assert.rejects(callTool(registry, 'list', { path: '.helmharness' }), ToolInputError);
+  await assert.rejects(callTool(registry, 'read_file', { path: 'outside-link' }), ToolInputError);
+  await assert.rejects(callTool(registry, 'read_file', { path: '../outside.txt' }), ToolInputError);
+  await assert.rejects(callTool(registry, 'read_file', { path: outside }), ToolInputError);
+  await assert.rejects(callTool(registry, 'write_file', { path: 'outside-link', content: 'x' }), ToolInputError);
+});
+
+test('write_file is atomic, protects secrets and rechecks symlink aliases before executing', async () => {
+  const { workspace, protectedDir } = tempWorkspace();
+  const registry = createLocalTools({ workspace, protectedPaths: [protectedDir] });
+
+  const nested = await callTool(registry, 'write_file', { path: 'nested/dir/note.txt', content: 'first' });
+  assert.equal(nested.isError, false);
+  assert.equal(readFileSync(join(workspace, 'nested/dir/note.txt'), 'utf8'), 'first');
+  assert.equal(statSync(join(workspace, 'nested/dir/note.txt')).mode & 0o777, 0o600);
+  assert.equal(noTemporaryFiles(join(workspace, 'nested/dir')), true);
+
+  const overwritten = await callTool(registry, 'write_file', { path: 'nested/dir/note.txt', content: 'second' });
+  assert.equal(overwritten.isError, false);
+  assert.equal(readFileSync(join(workspace, 'nested/dir/note.txt'), 'utf8'), 'second');
+
+  await assert.rejects(callTool(registry, 'write_file', { path: '.env', content: 'x' }), ToolInputError);
+  await assert.rejects(callTool(registry, 'write_file', { path: 'nested/.env.local', content: 'x' }), ToolInputError);
+  await assert.rejects(callTool(registry, 'write_file', { path: '..', content: 'x' }), ToolInputError);
+  await assert.rejects(callTool(registry, 'write_file', { path: '../escape.txt', content: 'x' }), ToolInputError);
+  const example = await callTool(registry, 'write_file', { path: '.env.example', content: 'SAFE=' });
+  assert.equal(example.isError, false);
+
+  mkdirSync(join(workspace, 'plain'));
+  writeFileSync(join(workspace, 'plain', 'file.txt'), 'x');
+  await assert.rejects(
+    callTool(registry, 'write_file', { path: 'plain/file.txt/child.txt', content: 'x' }),
+    ToolInputError,
+  );
+
+  mkdirSync(join(workspace, 'real'));
+  symlinkSync(join(workspace, 'real'), join(workspace, 'alias'));
+  const aliased = await callTool(registry, 'write_file', { path: 'alias/x.txt', content: 'through alias' });
+  assert.equal(aliased.isError, false);
+  assert.equal(readFileSync(join(workspace, 'real/x.txt'), 'utf8'), 'through alias');
+
+  symlinkSync(protectedDir, join(workspace, 'service-link'));
+  await assert.rejects(
+    callTool(registry, 'write_file', { path: 'service-link/x.txt', content: 'x' }),
+    ToolInputError,
+  );
+
+  mkdirSync(join(workspace, 'swap'));
+  const prepared = await prepare(registry, 'write_file', { path: 'swap/new/file.txt', content: 'x' });
+  renameSync(join(workspace, 'swap'), join(workspace, 'swap-old'));
+  symlinkSync(protectedDir, join(workspace, 'swap'));
+  await assert.rejects(registry.execute(prepared, context(prepared.call.id)), ToolInputError);
+
+  const readOnly = join(workspace, 'readonly');
+  mkdirSync(readOnly);
+  chmodSync(readOnly, 0o500);
+  try {
+    const blocked = await callTool(registry, 'write_file', { path: 'readonly/x.txt', content: 'x' });
+    assert.equal(blocked.isError, true);
+    assert.deepEqual(readdirSync(readOnly), []);
+  } finally {
+    chmodSync(readOnly, 0o700);
+  }
+
+  const tooLarge = 'x'.repeat(2_000_001);
+  await assert.rejects(callTool(registry, 'write_file', { path: 'large.txt', content: tooLarge }), ToolInputError);
+});
+
+test('shell strips provider keys, reports failures and validates its cwd', async () => {
+  const { workspace } = tempWorkspace();
+  mkdirSync(join(workspace, 'src'));
+  const registry = createLocalTools({
+    workspace,
+    environment: {
+      PATH: process.env.PATH ?? '',
+      HELMHARNESS_API_KEY: 'fixture-service-secret',
+      OPENAI_API_KEY: 'fixture-openai-secret',
+      DEEPSEEK_API_KEY: 'fixture-deepseek-secret',
+      SAFE_VALUE: 'visible',
+    },
+    maxOutputBytes: 4096,
+    defaultTimeoutMs: 2000,
+  });
+
+  const environment = await callTool(registry, 'shell', {
+    command: 'printf "%s|%s|%s|%s" "$SAFE_VALUE" "$HELMHARNESS_API_KEY" "$OPENAI_API_KEY" "$DEEPSEEK_API_KEY"',
+  });
+  assert.equal(environment.isError, false);
+  assert.match(environment.content, /visible\|\|\|/);
+  assert.doesNotMatch(environment.content, /fixture-/);
+
+  const failure = await callTool(registry, 'shell', { command: 'printf "problem" >&2; exit 3' });
+  assert.equal(failure.isError, true);
+  assert.match(failure.content, /exit code: 3/);
+  assert.match(failure.content, /--- stderr ---/);
+  assert.match(failure.content, /problem/);
+
+  const cwd = await callTool(registry, 'shell', { command: 'pwd', cwd: 'src' });
+  assert.equal(cwd.isError, false);
+  assert.match(cwd.content, new RegExp(realpathSync(join(workspace, 'src')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  await assert.rejects(callTool(registry, 'shell', { command: 'pwd', cwd: '../..' }), ToolInputError);
+  writeFileSync(join(workspace, 'plain.txt'), 'x');
+  await assert.rejects(callTool(registry, 'shell', { command: 'pwd', cwd: 'plain.txt' }), ToolInputError);
+});
+
+test('shell timeout kills the process group and a late success cannot become success', async () => {
+  const { workspace } = tempWorkspace();
+  const registry = createLocalTools({ workspace, defaultTimeoutMs: 2000, maxOutputBytes: 16_384 });
+  const timed = await callTool(registry, 'shell', {
+    command: 'sleep 30 & child=$!; echo $child; wait',
+    timeoutMs: 250,
+  });
+  assert.equal(timed.isError, true);
+  assert.match(timed.content, /timed out/);
+  const stdout = timed.content.split('--- stdout ---')[1] ?? '';
+  const pid = Number((/^\s*(\d+)/m.exec(stdout) ?? [])[1]);
+  assert.ok(Number.isInteger(pid) && pid > 0, 'expected the background pid in output: ' + timed.content);
+  assert.equal(await waitUntilDead(pid), true);
+
+  const trapped = await callTool(registry, 'shell', {
+    command: "trap 'exit 0' TERM; sleep 30",
+    timeoutMs: 250,
+  });
+  assert.equal(trapped.isError, true);
+  assert.match(trapped.content, /timed out/);
+});
+
+test('shell cancellation and the output cap stop the process promptly', async () => {
+  const { workspace } = tempWorkspace();
+  const registry = createLocalTools({ workspace, defaultTimeoutMs: 5000, maxOutputBytes: 4096 });
+
+  const controller = new AbortController();
+  const prepared = await prepare(registry, 'shell', { command: 'sleep 30' });
+  const startedAt = Date.now();
+  const pending = registry.execute(prepared, context(prepared.call.id, controller.signal));
+  setTimeout(() => controller.abort(), 100);
+  const cancelled = await pending;
+  assert.equal(cancelled.isError, true);
+  assert.match(cancelled.content, /cancelled/);
+  assert.ok(Date.now() - startedAt < 3000, 'cancellation should not wait for the command');
+
+  const cappedAt = Date.now();
+  const capped = await callTool(registry, 'shell', { command: 'yes x' });
+  assert.equal(capped.isError, true);
+  assert.match(capped.content, /output limit/);
+  assert.ok(Date.now() - cappedAt < 3000, 'the output cap should stop the command');
+});
+
+async function waitUntilDead(pid: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 20));
+  }
+  return false;
+}
