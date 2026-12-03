@@ -1,0 +1,119 @@
+{
+  "generatedAt": "2026-12-02T18:19:22.764Z",
+  "verifier": "Primary Codex agent; independent verification after DeepSeek Harness delivery",
+  "platform": "macOS arm64",
+  "runtime": "Node 26.14.0 / pnpm 11.7.0",
+  "codeVersion": {
+    "algorithm": "SHA-256 of sorted (path + NUL + file SHA-256 + LF)",
+    "combinedSha256": "c7bb24572525915b7a3836fa1f5a29208e3948380c761d31cfac8da4ea8d6a02",
+    "fileCount": 56,
+    "files": {
+      ".node-version": "8b63fe5b52bd454d83cf9b49e4327ffdd50378dbf5f7292e3b93c6ba13249743",
+      ".npmrc": "3b88d1057add6f92ec23dc22dd017e312ded13a042deb0ba6f08bad85d936456",
+      ".prettierignore": "31d0b637d614149dc3f6ec1a3654bea377970b76f65693121fe42e23e199f36c",
+      ".prettierrc.json": "f583ff6d8ba542b76af46c4c024a0941b77aee51133bb0f69ec6eb1fa613de7e",
+      "apps/server/drizzle.config.ts": "3e4e03810db651a46a67bec379eb1d0d7003efeda856a265d20c4f4361ff5b00",
+      "apps/server/package.json": "b37ebec0ada2d3d24110bbb9b6ce52cd53dd6fd344639b306386d9582ba59aea",
+      "apps/server/src/app.ts": "6ef3409212a5cfb9f0220aec63dd0bc0bcad66d01bf0ed2f92e0bed3964846e5",
+      "apps/server/src/instructions.ts": "60c7df66dce388f1b8bb4687cf6486c6cde6dc8b8d45193c9e49ee22b7b8f185",
+      "apps/server/src/lock.ts": "d19ee271b13677883e3550078730598d000f8ec0b0bae1cf7cfaf6482bb931a9",
+      "apps/server/src/main.ts": "7fa1d6f1a9d2a5b01da31368c49612b21d1a0e4e15057637c0bfbac82a52b4d0",
+      "apps/server/src/settings.ts": "a663438edb32f0f39f1cd98f595cce94e75e7e02126fc0f17e65bacaef107fc2",
+      "apps/server/src/storage/index.ts": "c74acc908107df21c6d1d1846361f7f4d0d632cfdb8ac66238ebdcf7f4820c12",
+      "apps/server/src/storage/migrations/meta/0000_snapshot.json": "411fd75a5338174da82715d4324a1bf273fd0bb253df03f9927a2c206e365dbe",
+      "apps/server/src/storage/migrations/meta/_journal.json": "79cc3434984260acc681ede0b321cb737b8bbdd9397cc9eefd82849137d590ab",
+      "apps/server/src/storage/schema.ts": "0477b484b8c727845d05eb80a200b2d84c009b9cb234cd4a47fc1b2caab98a45",
+      "apps/server/src/tools/index.ts": "297ab6488c42a7fa8f86e53fe862d98a76850a9c16ae673c5b63c868bfe22fa0",
+      "apps/server/tests/engine-startup.test.ts": "82b089ef4b256fb3e4d7daf98b06efe093479acede926faf2fbf342156ff8e20",
+      "apps/server/tests/lock.test.ts": "5573eb9a484b3b798321f71b872bf5b55b970fd6eb51c2a79f641cd8cee63618",
+      "apps/server/tests/storage.test.ts": "a95fb05dd394790b3a097762eeae161e010805e2dc8333d9432342f422c7ea4f",
+      "apps/server/tests/tools.test.ts": "f8163111a2999e7537b32a5824622466e8602a2f41b213f931006fe95e065b91",
+      "apps/web/index.html": "e417d472a17847b6e9609b5ad7d04039618eca75a58f778dd9149cf54db82af7",
+      "apps/web/package.json": "aff1a61ea2adc9568b6a510f45d191673aea1f609bfdd81676dd626b33a490f9",
+      "apps/web/src/App.tsx": "dbd5dc7dcefc886f37f245b3d228b7daff82269c94be1693c14e5ff9b607370d",
+      "apps/web/src/Markdown.tsx": "7879239e36df64f8d5835cdbf67ff5c7b529d180b9dadd01262cf7bafeadc641",
+      "apps/web/src/api.ts": "ca9bd8cb63158d7383cfd7ce1c11fb4fb460325f00c47adeb67998848904ca1f",
+      "apps/web/src/icons.tsx": "460c0829b7a5437852657e039ae2e74177a5110fbe7aa7f7e284cde9394f95dc",
+      "apps/web/src/main.tsx": "890e5c6280f2f9e12e17718f60628dafadfeb2dcc8cf2815c06a26feeda27aca",
+      "apps/web/src/styles.css": "4e18877b52fa8e8c3f29077e7c5101974d90fff1d1ae98d9b06b91465b94edc6",
+      "apps/web/vite.config.ts": "fff4003641dc61ea82234f9cda66e2f37c38ee2701a9733409798b0e997274e8",
+      "eslint.config.mjs": "226fa29874c3c11263a44e7fd927ee142a5bd2a16b6cd66f04c5281cdd66a48b",
+      "package.json": "c1f0855dff8a3a3133db3dbe0e604cb275fe9b1da10aa69c1d6e06f20e3e2dac",
+      "packages/contracts/package.json": "d68d0dbd9b302922be01c107f1f70484598f3ccafc4a443052b1b0deed36e485",
+      "packages/contracts/src/index.ts": "6fc9486585ef6fa84b9468fa89d1e8060939d0e1c8c49234dfc701323275b4d3",
+      "packages/core/package.json": "896c6641f7b377c8e24ab49720e611b4fb68f9bf105e4fb66b001850ec237ef7",
+      "packages/core/src/context.ts": "9f5f616d5ad77a05e85f4686eafe16e96b1209e5bc1e6b46abaa8e2d864b4d6f",
+      "packages/core/src/engine.ts": "9acdc3a267d545892ca60fc50eb385fe74f5519ac555fbbdd1afb0abdb5d061a",
+      "packages/core/src/errors.ts": "48e385c58a75360542c629ec95d7960cadf93c80267753bd0643395576208c8e",
+      "packages/core/src/index.ts": "c8f4ff2837adfc8bc4e6dff8ae92d7c7d0b27e8ebc75e27989170b09867b3386",
+      "packages/core/src/ports.ts": "419f67bd971bf188e275532666d6ebf48aa17696f916fedba476c39431f2e6ee",
+      "packages/core/src/provider.ts": "2ae2c71bab09d3516736d2c00d78867847cc01316e8fab044f84c897122b2e40",
+      "packages/core/tests/engine.test.ts": "b12d75ea779d42f8df47ca5bf2fb18008df67f7628e1fdf1acc0490b57f60b8b",
+      "packages/core/tests/provider.test.ts": "2c329adb82accf68a875b4bc057612896a3211e3bfa6833ce6c9ced57ed6b0dc",
+      "playwright.config.ts": "6bdfe650dac37248fbd3a2763505f376fddeeee7682577630378f2d3c08e4597",
+      "pnpm-lock.yaml": "77e1f1f52dc4bdc85b7c992e41309706969a2165f203e5eb93dd1dbda64a6c12",
+      "pnpm-workspace.yaml": "b446c5e404885609871dbc8c14d62923ec4743c0f6c331caf33a9795e02e38b6",
+      "scripts/check-runtime.mjs": "238cf9c1962fdc0626cce645d37f6c0c78af10f00723b1df22b7222055f97664",
+      "scripts/check_repository.py": "286927b0a2dc1e502e9278f443ae2845442849e4e96153605d8b481e8b918e39",
+      "scripts/dev.mjs": "e8084e10cb1790c513ec79ba706e430302508a94aa38811a019b8b414b2d368d",
+      "scripts/verify-provider.ts": "49aff50f6561355879dcee53b3cea560589b43a3dc522ec05f07a3916473cafa",
+      "tests/e2e/harness.spec.ts": "1bbcb60936c1bf99c8af91c39b9f6bb031c2f4a703b52607e668d27f1f923165",
+      "tests/e2e/performance.spec.ts": "3d5039cca639f6fca5f7fc91dff645da147d41b626aa82d007a24e0d1f16c128",
+      "tests/integration.test.ts": "26a594c0f120253b05079188836680cc74b50c409c2db8a8ea1635f755984d78",
+      "tests/settings.test.ts": "e1588e3711176e6cfdae6ab02a61771e73c184ed2b2c4805c481ea21916a7c9b",
+      "tests/support/protocol-server.ts": "df9b8f615aec54a34c490ca59099009b5260b035dd43d5fe178671b571f370ce",
+      "tsconfig.json": "d848011de8e8feb418a2fe6abf4793c24c020b1d19e1ad84130d8ff26cb20e5b",
+      "vitest.config.ts": "535499e6b2badb3410967b58ae34450a3bf9a196c93388e92718b0d8424415c3"
+    }
+  },
+  "checks": {
+    "typecheck": "passed",
+    "eslint": "passed",
+    "prettier": "passed (historical research and generated migrations excluded)",
+    "vitest": {
+      "status": "passed",
+      "files": 8,
+      "tests": 79
+    },
+    "build": "passed",
+    "repositoryDocuments": "passed",
+    "playwright": {
+      "status": "passed",
+      "tests": 8,
+      "provider": "controlled loopback HTTP/SSE provider; installed Google Chrome, headless",
+      "durationSeconds": 15.8
+    },
+    "independentRuntimeProbes": {
+      "status": "passed",
+      "cases": [
+        "saved custom-origin config cannot inherit default-origin key on restart",
+        "same-origin environment fallback remains usable",
+        "initial event persistence failure starts no provider/tool and releases session ownership",
+        "failure while publishing failed status still releases ownership; next run succeeds"
+      ]
+    },
+    "realProvider": {
+      "status": "blocked",
+      "origin": "https://cloud.hongqiye.com/v1",
+      "model": "deepseek-v4.1-flash",
+      "modelsHttpStatus": 200,
+      "chatHttpStatus": 403,
+      "code": "insufficient_user_quota",
+      "receipts": [
+        "output/playwright/real-provider-receipt.json",
+        "output/playwright/real-provider-receipt-hongqiye-attempt.json"
+      ]
+    }
+  },
+  "localApplication": {
+    "url": "http://127.0.0.1:4317",
+    "healthHttpStatus": 200,
+    "indexHttpStatus": 200,
+    "settingsHttpStatus": 200,
+    "configuredApiKey": false
+  },
+  "limitations": [
+    "Live model tool loop, reasoning replay and compression continuation remain blocked by gateway quota.",
+    "Offline/reconnected SSE behavior, physical zoom, touch input and real long-task quality are not established by the controlled browser tests."
+  ]
+}

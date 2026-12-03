@@ -1,0 +1,163 @@
+{
+  "date": "2026-12-02",
+  "source_directory": "/Users/liuminxuan/Desktop/job-prep/02-projects/timehelm/research/deepseek-harness-desktop",
+  "notice_added": true,
+  "original_research_retained_in_timehelm": true,
+  "files": [
+    {
+      "file": "01-源码地图与提纲.md",
+      "original_sha256": "a1c85ef86b5693ee5795b2424d89db194bc40fe0abe799dd4d1089693dd44522",
+      "copy_sha256": "c15b5acd6e80aca6b150d65f03130378c94f56a90a5438b0c1ac7f415f6d3545"
+    },
+    {
+      "file": "02-桌面架构.md",
+      "original_sha256": "225fe0d0c9cb08097f2354df2273857c7d16da7822ffbfac8cb669a8f22a3812",
+      "copy_sha256": "d79f063c0fe0aea88a862d6f930f46a5aee9f53283d465b6016b86a57c92c885"
+    },
+    {
+      "file": "03-右侧工作区.md",
+      "original_sha256": "df9eea2aa56ce869cfe6c86a4fd878de2b6160f36abd7d9f3e90adf927e72e56",
+      "copy_sha256": "e849b1826ba215b037b38e6c420ff890f157961fc5d1ff839ad2e3d421936a3e"
+    },
+    {
+      "file": "04-链接与浏览器.md",
+      "original_sha256": "73b9225e823d66deae8e31b59ab8bc6c5396b39c90025e2e7318e0d94d4e51c4",
+      "copy_sha256": "3fd2185a8f337c541e9fecdb3346acd47b8d948ad44724395598e263faca1c75"
+    },
+    {
+      "file": "05-注释与反馈.md",
+      "original_sha256": "eaf80333d90b950de179fdacaf53ca3a7e474f7f5c8f21ca3bb1b30657b6e9a3",
+      "copy_sha256": "f06244b122c5743689fb313f1724f9757ae12191e5593a326c673923c02db13e"
+    },
+    {
+      "file": "06-插件研究.md",
+      "original_sha256": "ba7afc39167d84dbacdaf7a3f4605887958e62ed449e99de79957dda774b80d2",
+      "copy_sha256": "2644aa7d19eeec86788cf67acc9afca94f00fd2ffd8e79a77f35f97ec680a782"
+    },
+    {
+      "file": "07-Agent核心.md",
+      "original_sha256": "5f870240fd468b1cf028d3947d439dff42894e0e9152d62d4ac38c862f965202",
+      "copy_sha256": "989f8e7a1e1ab319c690f4568e9e6964387049a247cdd60dd26cd9962151004f"
+    },
+    {
+      "file": "08-TimeHelm复用评估.md",
+      "original_sha256": "af88bf005af5eefc5c1d1f8bfdc8cad2261cc41c0d7531574fb0138980ca1d75",
+      "copy_sha256": "0a6793e88054bd5d43c41bdba889d590d8521ce80350aa7fa66c47ff81223a88"
+    },
+    {
+      "file": "09-失败路径与验证清单.md",
+      "original_sha256": "6ebd36da485a97836abf5db858028beff8688e7a2d0ebb5d0df2ece05159ca6b",
+      "copy_sha256": "c3861473000a09306ef430ce9fc911d767324f83515f4b4a18803cd32aa6179a"
+    },
+    {
+      "file": "10-外部插件.md",
+      "original_sha256": "71e4db0fe7cd44b663e2adc07acf9d477593a08078d46952af2eabdcb5c4e42a",
+      "copy_sha256": "e004a87a7a0caa49cdf399f69d0564f6b237f90a3a7ce732309c7d059ff7e3bd"
+    },
+    {
+      "file": "11-Agent端到端链路.md",
+      "original_sha256": "0bf591c936bb4c9288cc1fdaaa3cf6adf7b38800eb18e7722e746a8826dea623",
+      "copy_sha256": "1a1065a47a6c43ba7dc6821db30cdbea1eeda6a0279d5ebb1e5417c17c0179c2"
+    },
+    {
+      "file": "12-右侧视图注册清单.md",
+      "original_sha256": "1136b9907ed44fe167e4f22612646853522e7230e591ac1107095c5c697eb4ef",
+      "copy_sha256": "d50acca3a8df2d9f3e8ce602226596615ef8c30dfae090c39c6bc87d9c6ab802"
+    },
+    {
+      "file": "13-持久目标与自动续行.md",
+      "original_sha256": "c82046b79ae3720e93a933db4ae62ace867022bb1eedaf16e6477a3aae2d5e20",
+      "copy_sha256": "d2e269d7d6f2af59c409093497a0e2b623b682aa8819cdb8c63a65c63db041ea"
+    },
+    {
+      "file": "14-通信协议与会话同步.md",
+      "original_sha256": "bbe3408dbb9351ea4671a9b7d0670b5d54f6d7f8ecd96bd0930fe709a4cbb3d0",
+      "copy_sha256": "882fed1edb6f6b9887c81b411f5d16ae562b80b972763e6a0d3b30a2bf02cd2e"
+    },
+    {
+      "file": "15-浏览器实例与人机协同.md",
+      "original_sha256": "edf4c4994f58a4e6995ad6070746b7fc018d3c1d57ca598bc1b9601addf45f4f",
+      "copy_sha256": "429bf0d7e1ba23ee5cf19dc42cc82ed7685d6b8802fe724339e2138fd98baa49"
+    },
+    {
+      "file": "16-桌面退出更新与发布.md",
+      "original_sha256": "ead327fa800c7b14e83a629041438b2e4943f33dcc2c67811138493c29abad48",
+      "copy_sha256": "b193dd1686c2b0fa059ec763046915f4ed051d37e83a1b38c9595920e233c733"
+    },
+    {
+      "file": "17-批注反馈协议与改造边界.md",
+      "original_sha256": "5df7c6286777a82e8b2c7d56590a2700f6bc3ccb877fcc9e8a9aa29221009e9b",
+      "copy_sha256": "bdee770f3b66b3d41855830eab6637e939b9972f7fe637eda7ea68e0f5766363"
+    },
+    {
+      "file": "18-工作树与变更请求关联.md",
+      "original_sha256": "dab53610c4c076375db7f67b52826deccc8dfca80780245f1a56ea57ed5baaef",
+      "copy_sha256": "137af9217081df16debb6ca61a4155f2100aff438490969ace30cc49e0484056"
+    },
+    {
+      "file": "19-管理与执行Agent边界.md",
+      "original_sha256": "c5b9c5313d9cdc121b0983a8acd5772469281c8e541c3ce202ef03c01c821222",
+      "copy_sha256": "f0e1b6d05aba87741970138d2fd83c6790ab61d01e5de7b7d7a577172c05f756"
+    },
+    {
+      "file": "20-数据持久化与恢复.md",
+      "original_sha256": "75a6d4756166c6ca536e3bb800951ef84d945a441366dc2f035835c149560ba1",
+      "copy_sha256": "5622bed7a9f7ce91bb24409f3a74e48ced8a8cc38aea2da7359e20b8f8d2f222"
+    },
+    {
+      "file": "21-模型供应商与凭据.md",
+      "original_sha256": "2840e260ca77c37c97809d8ea8bca3fe851bb553a9322448e217743d4b9e1799",
+      "copy_sha256": "99c5a30708c7dac1f83c7779bc0e5364c2dd617ca6835517560e4f6d009d0d76"
+    },
+    {
+      "file": "22-插件Skills与MCP装配.md",
+      "original_sha256": "5247c96bf48168a021d8a4ff9c344a13badecb6d2e3aa8b13df18fbd09d2116a",
+      "copy_sha256": "35269c9a014232864a5a04ba0af502ff48e1093151d58628c9eb8cf90fefe09a"
+    },
+    {
+      "file": "23-上下文与轨迹诊断.md",
+      "original_sha256": "7504c9e22a737d8b8b37706cb519bd39c0285e7584d8b6617bffafc188ea6eeb",
+      "copy_sha256": "9c3123e815f498946fdb07d57ef5adfe22224ae0ad9e7f1d67d076a7dea2b145"
+    },
+    {
+      "file": "24-时间事件与提醒.md",
+      "original_sha256": "2b6a7596337b6d08f8ebabdd8e0a4294e46841708105ce843ff6b5fdd2bd2eed",
+      "copy_sha256": "03a0e482dab15cc39cbb7eeb047d98907845ca3871cd3afc6ec616fe7b31ea0a"
+    },
+    {
+      "file": "25-已安装插件产物分析.md",
+      "original_sha256": "9a20f53344f8a277bb9211423fe3993376415f549e03e892784ce201fe3230c3",
+      "copy_sha256": "a8fd933606619ae8696e46155a45fbaaa05de86b5e4132de654c0fa14e8f90d7"
+    },
+    {
+      "file": "26-会话搜索数据与权限.md",
+      "original_sha256": "69f72dd4029099d359a245965cc7faaf9d8f39400631540a607720377fb11ae0",
+      "copy_sha256": "e0865b4c317b2098b1afeeb79a18b78530a50b405cb85f15055951a05134d744"
+    },
+    {
+      "file": "27-开发者工具与诊断.md",
+      "original_sha256": "e93e35cc7a6adb9eea97fce39c69b1cd2f5b1674b6b62e9493c3d2056cc0ebaf",
+      "copy_sha256": "ee89f9dc46ef4a186b02cf540b27eebbe065eeee549532c093763039d7476a51"
+    },
+    {
+      "file": "28-OpenMotion集成与批注.md",
+      "original_sha256": "a510aea65aed0d107a7ae8a857edbc6b5d4cc9930005e7e371a33d243d90ba99",
+      "copy_sha256": "309ef8bc0ed8a4322b4f126a1720a979b89071ed329f804ba853beeae54f6873"
+    },
+    {
+      "file": "29-第三方轨迹日志.md",
+      "original_sha256": "72d355c9ebdb286187610560c707c3c8bb34542e5183aa014281994b2fb2f5d2",
+      "copy_sha256": "4dc9e92e6408a6b3fc8580fba5ff247754b7185c4bddd8cd0b911a5d0d3bd5cf"
+    },
+    {
+      "file": "30-OpenMotion反馈进入对话.md",
+      "original_sha256": "f0a6d27e2156aea07fee405585467af25299be4b12386079ba4fbed636f2bab8",
+      "copy_sha256": "c0ad6d1d4be51ce9da68779d220ff47bc8a85e3801eb877e5651e7d572d81b6f"
+    },
+    {
+      "file": "README.md",
+      "original_sha256": "0e5e5cadfabc6f9fa3bb9ebe7f569bcf801fd4844fda5d4bdf8d08675a29bed9",
+      "copy_sha256": "67236905daf647a9cf795fea8c74475226e4a59e670f3a3e1b8c2d57477c49e7"
+    }
+  ]
+}

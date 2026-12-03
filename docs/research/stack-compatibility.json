@@ -1,0 +1,121 @@
+{
+  "date": "2026-12-02",
+  "purpose": "First-release technology compatibility probe, not an application acceptance test",
+  "environment": {
+    "os": "macOS",
+    "macos_version": "15.2",
+    "arch": "arm64",
+    "node": "26.14.0",
+    "pnpm": "11.7.0",
+    "host_default_node": "23.11.0"
+  },
+  "reference_source": {
+    "repository": "https://github.com/deepseek-ai/deepseek-harness",
+    "commit": "4b399c39a6d1479cd84ca591b4d7c88e24d38a96",
+    "use": "read-only architecture and package inspection; no source reused"
+  },
+  "probe_directory": "/var/folders/zf/3t2thms15qn5w9zll5_747900000gn/T/helmharness-stack-probe-f50_a6jf",
+  "versions": {
+    "fastify": "5.12.8",
+    "@fastify/sse": "0.6.2",
+    "better-sqlite3": "13.2.0",
+    "drizzle-orm": "0.45.4",
+    "zod": "4.6.7",
+    "openai": "7.68.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.1",
+    "@vitejs/plugin-react": "6.3.1",
+    "tailwindcss": "4.3.5",
+    "@tailwindcss/vite": "4.3.5",
+    "vitest": "4.1.11",
+    "@playwright/test": "1.65.2",
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0"
+  },
+  "runtime_probe": {
+    "command": "node probe.mjs",
+    "exit_code": 0,
+    "observed": {
+      "sqlite": "persist, reopen, rollback, WAL passed",
+      "transport": "Fastify SSE over real loopback HTTP passed",
+      "schemas": "Zod parse and JSON Schema passed",
+      "llm_sdk": "import and construct only; no model request"
+    }
+  },
+  "build_and_cli_checks": [
+    {
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "--noEmit"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "command": [
+        "node",
+        "node_modules/vite/bin/vite.js",
+        "build"
+      ],
+      "exit_code": 0,
+      "output": "vite v8.4.1 building client environment for production...\ntransforming...\n✓ 15 modules transformed.\nrendering chunks...\ncomputing gzip size...\ndist/index.html                   0.27 kB │ gzip:  0.20 kB\ndist/assets/index-C_surELD.css    4.26 kB │ gzip:  1.43 kB\ndist/assets/index-DUI5hwNq.js   219.03 kB │ gzip: 68.50 kB\n\n✓ built in 109ms\n"
+    },
+    {
+      "command": [
+        "node",
+        "node_modules/vitest/vitest.mjs",
+        "--version"
+      ],
+      "exit_code": 0,
+      "output": "vitest/4.1.11 darwin-arm64 node-v26.14.0\n"
+    },
+    {
+      "command": [
+        "node",
+        "node_modules/@playwright/test/cli.js",
+        "--version"
+      ],
+      "exit_code": 0,
+      "output": "Version 1.65.2\n"
+    }
+  ],
+  "issues_resolved": [
+    {
+      "issue": "npm 10.9.2 failed inside @npmcli/arborist peer dependency resolution with edgesOut TypeError",
+      "resolution": "used pnpm 11.7.0 and the official npm registry in the isolated probe"
+    },
+    {
+      "issue": "pnpm required an explicit build permission for better-sqlite3; onlyBuiltDependencies did not authorize the build in this version",
+      "resolution": "configured allowBuilds.better-sqlite3=true and rebuilt the dependency"
+    },
+    {
+      "issue": "TypeScript required the Vite client declaration for the CSS side-effect import",
+      "resolution": "added the standard vite/client type reference"
+    }
+  ],
+  "input_sha256": {
+    "package.json": "c29bcbf399f3e644c182e4b5900f443021421987fd35db0d1ff51f4b5082e04f",
+    "pnpm-workspace.yaml": "f562fb98de3ba1bfd0f36dee2574f26de34dd38f258ce70f47923e26ed701156",
+    "pnpm-lock.yaml": "0f04ff92662fbff640e7942e5853f4e6515cbcb80eb4895708ed6561dbe3813e",
+    "probe.mjs": "e4ba425b6c75f1b84b3b5661108ddcbc44d1bc1ac1bb4e29dcfc2013694ba8b8",
+    "tsconfig.json": "e0a842c129eb68b748f73fa447bd7c52d1efdcedb9aed6abfce4f50440216a44",
+    "vite.config.ts": "af8b818ebbbabf402e2e8fbeb5f990aea4abce01e7c6f5d93cac2777e706b7ec",
+    "index.html": "414ef420108335261772bc44dd1ce3d50c6bcfd2b1fc868b30b53145934d73b8",
+    "src/main.tsx": "43c5176b0b915e1c065ae530a6adbbefba76ad12829b795c19b4a109b4f1bb92",
+    "src/style.css": "42070e0b45bb201b2b838a52aaaa6e965f964e0b542d97f1fe517fe59c4b75a8",
+    "src/vite-env.d.ts": "65996936fbb042915f7b74a200fcdde7e410f32a669b1ab9597cfaa4b0faddb5"
+  },
+  "not_verified": [
+    "real provider API calls",
+    "Agent loop and actual tool execution",
+    "context compression quality",
+    "application installation or launch",
+    "browser user journeys",
+    "Vitest test suite execution",
+    "Intel macOS or other operating systems"
+  ]
+}
