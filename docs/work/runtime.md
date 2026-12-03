@@ -18,6 +18,7 @@
 | `f30a968` | 自动上下文预算：`contextWindowTokens/reservedOutputTokens/contextSafetyMarginTokens`、投影+system+tools 估算、闭合边界自动压缩、失败明确收尾；测试增至 45 项 |
 | `a03ff68` | Provider 错误脱敏：network/unknown 不再持久化原始 SDK `error.message`，用稳定公开错误；新增 fixture secret 反例；测试增至 47 项 |
 | `61c9ba9` | 摘要请求预算与多语言估算：分块/滚动摘要、超大单条消息/旧 summary 有界、manual 同检查、旧 checkpoint 保留、保守 CJK/emoji 估算；测试增至 56 项 |
+| `6d30ea0` | Journal 身份字段：`message.user.requestId?`、`message.assistant.model?/providerId?`；事件发射点写入，旧 journal 兼容 |
 
 回滚点：`git reset --hard 8f2d3e4`（会丢弃本成果）；单独撤销实现用 `git revert b2df78e`，撤销第一组验收修复用 `git revert bbc9987`，撤销第二组用 `git revert 8e516b0`，撤销自动预算用 `git revert f30a968`（或整体 reset 到 `17c0a233` 仅保留集成）。所有提交仅在隔离 worktree/本地分支，未推送。
 
@@ -27,6 +28,7 @@
 
 - 领域：`JsonValue/JsonObject`；`HistoryMessage = UserMessage | AssistantMessage | ToolMessage`；`AssistantMessage` 含 `content/reasoning/toolCalls/finishReason`；`SystemMessage` 仅用于模型可见投影；`RunStatus/RunOutcome/RunRecord`；`RuntimeEvent` 与 `StoredRuntimeEvent`；`CompactionCheckpoint/CompactionOutcome`；`RuntimeError/ProviderError`。
 - 端口：`Store`（`loadSession/reserveRun/appendEvent`）、`Provider`（`stream`）、`ToolRegistry`（`list/prepare/execute`）、`Clock/IdFactory`。
+- Journal 身份：`UserMessageEvent.requestId?` 在 `executeRun` 追加 user message 时写 `run.requestId`；`AssistantMessageEvent.model?/providerId?` 在 `consumeProvider` 追加 assistant message 时写 `config.model` 与 `provider.id`。字段可选，旧 fixture/journal 不需字段；SQLite Zod schema 由主协调者同步接受。
 - 入口：`createRuntime(deps)` / `AgentRuntime`；`createDeepSeekProvider(config)`；`buildModelMessages`、`planCompaction`（含 `PlanCompactionOptions` 的 `allowEmptyTail/maxRetainedTokens/includeAllReasoning`）、`estimateMessagesTokens`、`estimateToolDefinitionsTokens`、`validateToolCalls` 等可复用纯函数；预算失败使用 `CONTEXT_BUDGET_EXCEEDED`。
 
 关键签名：
@@ -83,6 +85,7 @@ runtime.subscribe(({ event, seq }) => void): () => void
 | DeepSeek 思维上下文与请求预算 | tools 请求回传全部历史 assistant reasoning_content；默认 low/8192/enabled 并允许快照覆盖；非法配置拒绝 | 连续普通回复→工具请求的请求体断言；默认/自定义/非法参数测试 |
 | 自动上下文预算 | 每次 provider 调用前测量投影+system+tools，扣除 reserved output 与 margin；超预算在同一 run 内自动压缩一次 | 低预算 fixture 验证 summary+近期尾部、单步大工具结果、no_shrink、cancel、tool pairing |
 | Provider 错误脱敏 | network/unknown 分支使用固定公开消息，不复制 SDK `error.message`/原始错误体；已分类状态保留 | 418 + fixture secret 的 provider 错误与持久 `run.status` 事件均不含 secret |
+| Journal 身份重建 | user 事件带 requestId；assistant 事件带 model/providerId；字段可选 | runtime-run 简单任务断言 `requestId=r1`、`model=fixture-model`、`providerId=scripted` |
 | 预算失败收尾 | plan 不可用/摘要失败/空摘要/未缩小/压缩后仍超预算 → `CONTEXT_BUDGET_EXCEEDED`，不发超限主请求 | 失败 details 含 reason/估算值；provider 主请求 0 次或仅 1 次摘要请求 |
 
 ## 自动上下文预算（f30a968）
@@ -157,6 +160,7 @@ python3 scripts/check_repository.py                     # 通过
 - **摘要分块边界**：摘要请求按 `instructionTokens + messages` 逐段校验；单条超大消息拆为带续段标记的片段，已有大 summary 在请求中用带 omission 标记的有界摘录，最多 64 段。工具结果仍按 `maxToolResultChars` 截断并标记。Provider 返回的最终摘要本身不做二次截断：若过大，auto 走 `no_shrink/still_over` 失败，manual 走 shrink 检查；旧 checkpoint 保留。该策略覆盖请求预算，不等同于精确摘要质量或无损压缩。
 - **未验证/增强项**：未用真实 tokenizer 校准估算误差；未调用真实模型验证分块摘要的语义质量；摘要输出未做二次摘要/截断；这些不改变本轮“请求不超预算、失败明确、旧 checkpoint 不提前覆盖”的受控结论。
 - **服务端接线边界**：Runtime 不读取 `settings.contextWindow`；服务端必须把 `settings.contextWindow` 与 `settings.maxOutputTokens` 分别传给 `RuntimeConfig.contextWindowTokens` 与 `reservedOutputTokens`，否则会使用 Runtime 默认值（1,048,576 / 8,192）。本轮只改 Runtime，未改服务端。
+- **Journal 字段接线**：Runtime 已发射 `requestId/model/providerId`，但当前主分支 SQLite `RuntimeEventSchema` 仍是 strict；主协调者需同步接受这三个可选字段后才能持久化新事件。Runtime 侧字段可选，旧 journal 不受影响。
 - **Provider 错误脱敏边界**：401/403/429/400/404/422/5xx 仍是稳定分类；network/unknown 不再透出原始 SDK message。Provider 返回体的其他内容（例如自定义 error body）不会被持久化，但运维若自行记录底层 SDK 对象仍可能泄露，项目日志应只记录序列化后的 `SerializedError`。
 - **服务端余量校验**：现有 `ProviderSettings` 只保证 `maxOutputTokens < contextWindow`；Runtime 还要求 `contextWindowTokens > reservedOutputTokens + contextSafetyMarginTokens`（默认余量 512）。服务端接线需保证该条件，否则 `createRuntime` 抛 `INVALID_INPUT`；这是有意的失败早于请求。
 - **内存保留**：已完成 run 保留在 Runtime 的 `runs`/`requestIndex` 中以支持 `getRun` 与去重，长期进程可后续增加清理策略；不影响当前正确性。
