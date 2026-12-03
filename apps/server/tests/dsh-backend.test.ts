@@ -1085,7 +1085,10 @@ test('approval waterfall resolves through service.approve and control exposes pe
   assert.equal(textOf(objectOf(waterfallObject['request'])['toolName']), 'write_file');
   const description = textOf(objectOf(waterfallObject['request'])['reason']);
   assert.match(description, /a\.txt/);
-  assert.match(description, /Review this complete file content before approving\./);
+  assert.match(description, /写入内容：\d+ 字节/);
+  assert.doesNotMatch(description, /Review this complete file content before approving\./);
+  const input = (await fake.getSession({ sessionId: 'ses-1' })).approvals[0]?.input;
+  assert.deepEqual(input, { path: 'a.txt', content: 'Review this complete file content before approving.' });
 
   const control = capture(backend, 'session/control', args({}));
   await waitFor(() => control.items.some(item => typeOf(item) === 'baseline'), 'control baseline');

@@ -157,6 +157,17 @@ function accessGrants(record: SessionRecord): JsonValue[] {
   ];
 }
 
+function approvalDescription(approval: ApprovalRequest): string {
+  const input = approval.input;
+  const lines = ['请求执行工具 ' + approval.toolName + '。'];
+  if (isRecord(input)) {
+    if (typeof input['path'] === 'string') lines.push('路径：' + input['path'].slice(0, 180));
+    if (typeof input['command'] === 'string') lines.push('命令摘要：' + input['command'].slice(0, 180));
+    if (typeof input['content'] === 'string') lines.push('写入内容：' + Buffer.byteLength(input['content']) + ' 字节');
+  }
+  return lines.join('\n');
+}
+
 function isoTime(value: number): string {
   return new Date(value).toISOString();
 }
@@ -978,7 +989,7 @@ class DshBackendImpl implements DshBackend {
       request: {
         toolName: flow.approval.toolName,
         callId: flow.approval.toolCallId,
-        reason: '请求执行工具 ' + flow.approval.toolName + '。\n\n' + JSON.stringify(flow.approval.input, null, 2),
+        reason: approvalDescription(flow.approval),
       },
     });
     } catch {
