@@ -142,6 +142,14 @@ export class MemoryStore implements Store {
     this.sessions.set(sessionId, { messages: [...messages], checkpoint, seq: 0 });
   }
 
+  /** Simulates a run created by another Store owner / process. */
+  seedActiveRun(run: RunRecord): void {
+    this.session(run.sessionId);
+    this.runs.set(run.runId, run);
+    this.requestIndex.set(`${run.sessionId}\u0000${run.requestId}`, run.runId);
+    this.activeBySession.set(run.sessionId, run.runId);
+  }
+
   messagesOf(sessionId: string): readonly HistoryMessage[] {
     return this.sessions.get(sessionId)?.messages ?? [];
   }

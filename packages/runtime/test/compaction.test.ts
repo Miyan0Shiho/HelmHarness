@@ -216,6 +216,26 @@ describe('context compaction', () => {
     expect(replay.messages.some((message) => message.role === 'user' && message.content === conversation[0]!.content)).toBe(true);
   });
 
+  it('rejects a new submission while the same session is compacting', async () => {
+    const { store, provider, runtime } = setup();
+    store.seed('s1', conversation);
+    provider.enqueue({ kind: 'wait-for-abort' });
+
+    const compaction = await runtime.compact({ sessionId: 's1', requestId: 'c1' });
+    await waitFor(() => provider.requests.length === 1, 'summary provider start');
+
+    await expect(
+      runtime.submit({ sessionId: 's1', requestId: 'r2', text: 'continue' }),
+    ).rejects.toMatchObject({ code: 'COMPACTION_BUSY' });
+
+    const outcome = await runtime.cancelCompaction(compaction.compactionId);
+    expect(outcome.status).toBe('cancelled');
+
+    provider.enqueueEvents(textEvents('after cancel'));
+    const run = await runtime.submit({ sessionId: 's1', requestId: 'r2', text: 'continue' });
+    expect((await run.done).status).toBe('completed');
+  });
+
   it('rejects compaction while a run is active', async () => {
     const { provider, runtime } = setup();
     provider.enqueue({ kind: 'wait-for-abort' });

@@ -393,6 +393,62 @@ describe('runtime agent loop', () => {
     expect(eventsOfType(store, 'message.assistant')).toHaveLength(0);
   });
 
+  it('treats an active run reported by the store as foreign ownership', async () => {
+    const { store, provider, runtime } = setup();
+    store.seedActiveRun({
+      runId: 'foreign-run',
+      sessionId: 's1',
+      requestId: 'foreign-request',
+      status: 'running',
+      createdAt: 1,
+      updatedAt: 1,
+      error: null,
+    });
+
+    const duplicate = await runtime.submit({
+      sessionId: 's1',
+      requestId: 'foreign-request',
+      text: 'retry',
+    });
+    expect(duplicate.duplicate).toBe(true);
+    expect(duplicate.owned).toBe(false);
+    expect(duplicate.runId).toBe('foreign-run');
+    expect((await duplicate.done).status).toBe('running');
+
+    await expect(
+      runtime.submit({ sessionId: 's1', requestId: 'other', text: 'x' }),
+    ).rejects.toMatchObject({ code: 'SESSION_BUSY' });
+    await expect(
+      runtime.compact({ sessionId: 's1', requestId: 'compact' }),
+    ).rejects.toMatchObject({ code: 'COMPACTION_BUSY' });
+    expect(provider.requests).toHaveLength(0);
+  });
+
+  it('reports STORE_FAILURE and leaves the store run recoverable when the terminal event fails', async () => {
+    const { store, provider, runtime } = setup();
+    provider.enqueueEvents(textEvents('successful model output'));
+    store.failAppendOnce(
+      (event) => event.type === 'run.status' && event.status === 'completed',
+    );
+
+    const handle = await start(runtime, 's1', 'r1');
+    const outcome = await handle.done;
+    expect(outcome.status).toBe('failed');
+    expect(outcome.error?.code).toBe('STORE_FAILURE');
+    expect(outcome.error?.details).toMatchObject({ intendedStatus: 'completed' });
+    expect(runtime.getRun(handle.runId)?.status).toBe('failed');
+    expect(store.getRun(handle.runId)?.status).toBe('running');
+    expect(
+      store.eventsOfType('run.status').some((event) => event.status === 'completed'),
+    ).toBe(false);
+
+    const snapshot = await store.loadSession('s1');
+    expect(snapshot.activeRun?.runId).toBe(handle.runId);
+    await expect(
+      runtime.submit({ sessionId: 's1', requestId: 'retry', text: 'retry' }),
+    ).rejects.toMatchObject({ code: 'SESSION_BUSY' });
+  });
+
   it('rejects empty submit input without reserving a run', async () => {
     const { runtime } = setup();
     await expect(runtime.submit({ sessionId: 's1', requestId: 'r1', text: '   ' })).rejects.toMatchObject(

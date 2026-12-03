@@ -5,6 +5,7 @@ import type {
   RunRecord,
   RunStatus,
 } from './domain/run.js';
+import { isTerminalStatus } from './domain/run.js';
 import type { CompactionCheckpoint, CompactionOutcome, CompactionSkipReason } from './domain/compaction.js';
 import type { RuntimeEvent, StoredRuntimeEvent } from './domain/events.js';
 import type {
@@ -13,6 +14,7 @@ import type {
   HistoryMessage,
   ToolCall,
   ToolMessage,
+  UserMessage,
 } from './domain/messages.js';
 import { ProviderError, RuntimeError, isAbortError, serializeError } from './domain/errors.js';
 import { assertAssistantMessage } from './domain/assistant-turn.js';
@@ -242,6 +244,38 @@ export class AgentRuntime {
         });
       }
 
+      const activeCompaction = this.activeCompactionBySession.get(sessionId);
+      if (activeCompaction !== undefined) {
+        throw new RuntimeError(
+          'COMPACTION_BUSY',
+          `Session "${sessionId}" is being compacted; wait for compaction to finish`,
+          { compactionId: activeCompaction },
+        );
+      }
+
+      // The Store snapshot is authoritative across processes. A run created by
+      // another owner must never be shadowed by a local run, and a matching
+      // requestId still returns that run's identity instead of starting again.
+      const snapshot = await this.loadSession(sessionId);
+      const storeActive = snapshot.activeRun;
+      if (storeActive !== null && !isTerminalStatus(storeActive.status)) {
+        if (storeActive.requestId === requestId) {
+          return {
+            runId: storeActive.runId,
+            sessionId,
+            requestId,
+            duplicate: true,
+            owned: false,
+            done: Promise.resolve(outcomeFromRecord(storeActive)),
+          };
+        }
+        throw new RuntimeError(
+          'SESSION_BUSY',
+          `Session "${sessionId}" has an active run that is not owned by this runtime`,
+          { activeRunId: storeActive.runId },
+        );
+      }
+
       const runId = this.ids.runId();
       const at = this.clock.now();
       let reservation;
@@ -279,7 +313,7 @@ export class AgentRuntime {
       this.activeBySession.set(sessionId, run);
       this.requestIndex.set(key, run.runId);
 
-      void this.executeRun(run, input.text).catch((error: unknown) => {
+      void this.executeRun(run, input.text, snapshot).catch((error: unknown) => {
         if (run.terminal) return;
         void this.finish(run, 'failed', serializeError(error), null, 'internal_error');
       });
@@ -360,6 +394,15 @@ export class AgentRuntime {
         );
       }
 
+      const snapshot = await this.loadSession(sessionId);
+      if (snapshot.activeRun !== null && !isTerminalStatus(snapshot.activeRun.status)) {
+        throw new RuntimeError(
+          'COMPACTION_BUSY',
+          `Session "${sessionId}" has an active run; compaction must wait until it finishes`,
+          { activeRunId: snapshot.activeRun.runId },
+        );
+      }
+
       const compactionId = this.ids.compactionId();
       const abort = new AbortController();
       const deferred = createDeferred<CompactionOutcome>();
@@ -382,7 +425,7 @@ export class AgentRuntime {
       };
       this.compactionByRequest.set(key, handle);
 
-      void this.executeCompaction(state).catch(() => {
+      void this.executeCompaction(state, snapshot).catch(() => {
         // executeCompaction resolves its completion in all normal paths; this
         // guards only against an unexpected throw after resolution.
         if (!state.terminal) {
@@ -461,16 +504,27 @@ export class AgentRuntime {
     };
   }
 
-  private async executeRun(run: ActiveRun, text: string): Promise<void> {
+  private async executeRun(
+    run: ActiveRun,
+    text: string,
+    snapshot: SessionSnapshot,
+  ): Promise<void> {
     try {
       await this.transition(run, 'running', 'submitted');
+      const userMessage: UserMessage = { role: 'user', content: text };
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
         type: 'message.user',
-        message: { role: 'user', content: text },
+        message: userMessage,
       });
-      const snapshot = await this.loadSession(run.sessionId);
-      await this.runLoop(run, snapshot);
+      // The snapshot was loaded under the same session lock as the atomic
+      // reservation, so appending the user message locally matches the store.
+      const runSnapshot: SessionSnapshot = {
+        ...snapshot,
+        messages: [...snapshot.messages, userMessage],
+        activeRun: null,
+      };
+      await this.runLoop(run, runSnapshot);
     } catch (error) {
       if (run.terminal) return;
       if (!run.stopRequested) run.abort.abort();
@@ -790,9 +844,11 @@ export class AgentRuntime {
   // -------------------------------------------------------------------------
   // Compaction
 
-  private async executeCompaction(state: CompactionState): Promise<void> {
+  private async executeCompaction(
+    state: CompactionState,
+    snapshot: SessionSnapshot,
+  ): Promise<void> {
     try {
-      const snapshot = await this.loadSession(state.sessionId);
       const plan = planCompaction(snapshot.messages, snapshot.checkpoint, this.config.compaction);
       if (!plan.ok) {
         await this.emitCompactionEvent(state, {
@@ -1070,6 +1126,7 @@ export class AgentRuntime {
     this.resolvePendingApprovals(run, 'cancelled', 'Run finished');
     run.pendingApprovals.clear();
 
+    let persistenceFailure: import('./domain/errors.js').SerializedError | null = null;
     try {
       const stored = await this.store.appendEvent({
         ...this.runEventBase(run),
@@ -1086,17 +1143,34 @@ export class AgentRuntime {
           // ignore subscriber failures
         }
       }
-    } catch {
-      // Persisting the terminal event may fail; the in-memory ownership is
-      // still released and the run cannot be resumed or flipped.
+    } catch (cause) {
+      // In-memory ownership is already released above, but the terminal state
+      // is not durable. Never report a persisted completion. The store still
+      // owns the unfinished run and its adapter must recover it; the outcome
+      // must expose the persistence failure instead.
+      const details: { [key: string]: string | null } = {
+        intendedStatus: status,
+        storeError: messageOf(cause),
+        intendedErrorCode: error?.code ?? null,
+      };
+      persistenceFailure = serializeError(
+        new RuntimeError(
+          'STORE_FAILURE',
+          `Failed to persist terminal run status "${status}"; the run remains in the store for recovery`,
+          details,
+        ),
+      );
+      run.status = 'failed';
+      run.error = persistenceFailure;
+      run.finishReason = null;
     }
 
     run.resolveCompletion({
       runId: run.runId,
       sessionId: run.sessionId,
-      status,
-      error,
-      finishReason,
+      status: persistenceFailure === null ? status : 'failed',
+      error: persistenceFailure ?? error,
+      finishReason: persistenceFailure === null ? finishReason : null,
     });
   }
 
