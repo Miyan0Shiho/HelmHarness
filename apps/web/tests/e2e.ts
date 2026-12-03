@@ -203,6 +203,20 @@ async function main(): Promise<void> {
 
     await page.goto(host.info.url + '/', { waitUntil: 'load', timeout: 30_000 })
     await waitForComposer(page)
+    await page.evaluate(() => {
+      const target = document.querySelector('[data-conversation-scroll]')
+      if (target === null) return
+      const states: string[] = []
+      const record = (): void => {
+        const text = target instanceof HTMLElement ? target.innerText : target.textContent ?? ''
+        if (states.length === 0 || states[states.length - 1] !== text) states.push(text)
+      }
+      record()
+      const observer = new MutationObserver(record)
+      observer.observe(target, { subtree: true, childList: true, characterData: true })
+      Reflect.set(window, '__harnessStates', states)
+      Reflect.set(window, '__harnessObserver', observer)
+    })
     const bootBody = normalize(await page.locator('body').innerText())
     assert(bootBody.includes('HelmHarness'), 'the sidebar brand renders HelmHarness')
     assert(!bootBody.includes('DSH 本地构建'), 'the default local-build brand is replaced')
@@ -235,12 +249,21 @@ async function main(): Promise<void> {
       finalSentence,
       { timeout: 15_000 },
     )
+    const recordedStates = await page.evaluate(() => {
+      const value = Reflect.get(window, '__harnessStates')
+      const observer = Reflect.get(window, '__harnessObserver')
+      if (observer instanceof MutationObserver) observer.disconnect()
+      return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+    })
     const finalText = normalize(await conversationText(page))
     assert(finalText.includes(prompt), 'the user message is echoed in the conversation')
     assert(finalText.includes('收到你的消息。这是来自本地受控假后端的流式回复'), 'the assistant reply is rendered')
     assert(finalText.includes(finalSentence), 'the assistant reply reaches its final sentence')
     assert(finalText.includes('已完成'), 'the turn renders the completed state')
-    const partialStates = [...observed].filter(state => !state.includes(finalSentence))
+    const partialStates = [...new Set([
+      ...recordedStates.map(normalize).filter(state => state.includes('收到你的消息')),
+      ...observed,
+    ])].filter(state => !state.includes(finalSentence))
     assert(partialStates.length >= 3, 'at least three distinct partial assistant states were rendered')
     assert(sawStreaming, 'the streaming indicator was observed while chunks arrived')
     await page.screenshot({ path: join(outDir, 'desktop.png'), fullPage: true })

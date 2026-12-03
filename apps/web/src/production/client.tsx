@@ -5,7 +5,7 @@
  * fixture backend, a run state machine, or an upstream Host. Session switching
  * uses the native uiWorkspace/sessions services owned by the DSH client.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
@@ -35,8 +35,21 @@ interface SlotsApi {
   register<P extends object>(options: { name: string; scope?: string; id?: string }, component: (props: P) => JSX.Element): () => void
 }
 
+interface ActiveBinding {
+  readonly key: string | undefined
+  readonly props: Readonly<Record<string, unknown>>
+}
+
 interface HarnessContext {
   readonly slots: SlotsApi
+  readonly uiSession: {
+    readonly adapter: {
+      readonly current: {
+        getSnapshot(): ActiveBinding
+        subscribe(listener: () => void): () => void
+      }
+    }
+  }
   readonly uiWorkspace: {
     openSession(sessionId: string): void
     pickDirectory(): Promise<string | null>
@@ -44,7 +57,19 @@ interface HarnessContext {
   readonly sessions: { refresh(): Promise<void> }
 }
 
-export const inject = ['slots', 'uiWorkspace', 'sessions']
+export const inject = ['slots', 'uiSession', 'uiWorkspace', 'sessions']
+
+/** Follow the native main-pane binding; no local selection state. */
+function useActiveSessionId(ctx: HarnessContext): string | undefined {
+  const current = ctx.uiSession.adapter.current
+  const subscribe = useCallback((listener: () => void) => current.subscribe(listener), [current])
+  const snapshot = useCallback(() => {
+    const binding = current.getSnapshot()
+    const id = binding.key ?? binding.props['sessionId']
+    return typeof id === 'string' && id !== '' ? id : undefined
+  }, [current])
+  return useSyncExternalStore(subscribe, snapshot, snapshot)
+}
 
 const overlayLayer: CSSProperties = {
   position: 'fixed',
@@ -121,6 +146,15 @@ const textarea: CSSProperties = {
   resize: 'vertical',
 }
 const label: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }
+const approvalBadge: CSSProperties = {
+  display: 'inline-block',
+  padding: '2px 8px',
+  borderRadius: 999,
+  fontSize: 11,
+  fontWeight: 600,
+  background: 'var(--dsw-alias-state-error-secondary)',
+  color: 'var(--dsw-alias-label-primary)',
+}
 const badge = (demo: boolean): CSSProperties => ({
   display: 'inline-block',
   padding: '1px 7px',
@@ -194,8 +228,10 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
   const [busy, setBusy] = useState<string>()
   const [notice, setNotice] = useState<string>()
   const [actionError, setActionError] = useState<string>()
-  const [selectedId, setSelectedId] = useState<string>()
   const [launcherInfo, setLauncherInfo] = useState<ServiceInfo>()
+  const activeSessionId = useActiveSessionId(ctx)
+  const control = useSessionControl(activeSessionId, ctx)
+  const approvalCount = control.view?.approvals.length ?? 0
 
   useEffect(() => {
     let active = true
@@ -211,9 +247,6 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
   useEffect(() => {
     if (!open) setKeyInput('')
   }, [open])
-  useEffect(() => {
-    if (selectedId === undefined && sessions.length > 0) setSelectedId(sessions[0].sessionId)
-  }, [sessions, selectedId])
 
   const saveSettings = async (): Promise<void> => {
     if (provider === undefined) return
@@ -272,7 +305,6 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
       await reload()
       setTitle('')
       setNotice('已创建会话 ' + record.sessionId)
-      setSelectedId(record.sessionId)
       ctx.uiWorkspace.openSession(record.sessionId)
     } catch (failure) {
       setActionError(describeError(failure))
@@ -292,14 +324,23 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
   }
 
   const choose = (session: SessionRecord): void => {
-    setSelectedId(session.sessionId)
     ctx.uiWorkspace.openSession(session.sessionId)
   }
 
   return (
-    <div style={overlayLayer} data-helm-control>
+    <div
+      style={overlayLayer}
+      data-helm-control
+      data-helm-active-session={activeSessionId ?? ''}
+      data-helm-approvals={approvalCount}
+    >
       {open && (
-        <section style={panel} aria-label="HelmHarness 控制面板">
+        <section
+          style={panel}
+          aria-label="HelmHarness 控制面板"
+          data-helm-active-session={activeSessionId ?? ''}
+          data-helm-approvals={approvalCount}
+        >
           <div style={{ ...row, justifyContent: 'space-between' }}>
             <strong>HelmHarness 控制</strong>
             <div style={row}>
@@ -330,11 +371,10 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
                   {busy === 'create' ? '创建中…' : '创建会话'}
                 </Button>
               </div>
-              <div style={{ ...muted, marginTop: 2 }}>创建后通过原生会话视图打开；不会切换工作区权限或审批策略。</div>
               <div style={{ ...column, marginTop: 4 }}>
                 {sessions.length === 0 && <div style={muted}>暂无会话</div>}
                 {sessions.map(session => (
-                  <div key={session.sessionId} style={{ ...row, justifyContent: 'space-between', padding: '6px 0', borderTop: '1px solid var(--dsw-alias-border-l1)' }}>
+                  <div key={session.sessionId} data-helm-session-id={session.sessionId} style={{ ...row, justifyContent: 'space-between', padding: '6px 0', borderTop: '1px solid var(--dsw-alias-border-l1)' }}>
                     <div style={{ minWidth: 0 }}>
                       <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {session.title ?? session.sessionId}
@@ -343,15 +383,13 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
                         {shortPath(session.cwd)}
                       </div>
                     </div>
-                    <Button size="sm" variant={selectedId === session.sessionId ? 'primary' : 'ghost'} onClick={() => choose(session)}>
-                      {selectedId === session.sessionId ? '当前' : '打开'}
+                    <Button size="sm" variant={activeSessionId === session.sessionId ? 'primary' : 'ghost'} onClick={() => choose(session)}>
+                      {activeSessionId === session.sessionId ? '当前' : '打开'}
                     </Button>
                   </div>
                 ))}
               </div>
-              {selectedId !== undefined && (
-                <SessionControl ctx={ctx} sessionId={selectedId} />
-              )}
+              <SessionPanel control={control} />
             </div>
           )}
 
@@ -405,9 +443,8 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
               </div>
               <div style={row}>
                 <Button size="sm" variant="primary" disabled={busy === 'save'} onClick={() => { void saveSettings() }}>
-                  {busy === 'save' ? '保存中…' : '显式保存'}
+                  {busy === 'save' ? '保存中…' : '保存设置'}
                 </Button>
-                <span style={muted}>密钥输入在保存成功后清空，不写入浏览器存储。</span>
               </div>
               {notice !== undefined && <div style={successText}>{notice}</div>}
               {actionError !== undefined && <div style={errorText}>{actionError}</div>}
@@ -415,15 +452,26 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
           )}
         </section>
       )}
+      {approvalCount > 0 && (
+        <span data-helm-approval-badge style={approvalBadge}>待审批 {approvalCount}</span>
+      )}
       {launcherInfo?.demo === true && <span data-helm-demo style={badge(true)}>受控模式</span>}
-      <Button size="md" variant="primary" onClick={() => setOpen(value => !value)} aria-expanded={open}>
+      <Button
+        size="md"
+        variant="primary"
+        onClick={() => setOpen(value => !value)}
+        aria-expanded={open}
+        data-helm-active-session={activeSessionId ?? ''}
+        data-helm-approvals={approvalCount}
+      >
         Harness 控制
       </Button>
     </div>
   )
 }
 
-function useSessionControl(sessionId: string, ctx: HarnessContext): {
+function useSessionControl(sessionId: string | undefined, ctx: HarnessContext): {
+  sessionId: string | undefined
   view: SessionView | undefined
   info: ServiceInfo | undefined
   error: string | undefined
@@ -442,6 +490,12 @@ function useSessionControl(sessionId: string, ctx: HarnessContext): {
   const [busy, setBusy] = useState<string>()
   const [actionError, setActionError] = useState<string>()
   const refresh = useCallback(async () => {
+    if (sessionId === undefined) {
+      setView(undefined)
+      setInfo(undefined)
+      setError(undefined)
+      return
+    }
     try {
       const [nextView, nextInfo] = await Promise.all([getSession(sessionId), getInfo()])
       setView(nextView)
@@ -453,6 +507,13 @@ function useSessionControl(sessionId: string, ctx: HarnessContext): {
   }, [sessionId])
 
   useEffect(() => {
+    if (sessionId === undefined) {
+      setView(undefined)
+      setInfo(undefined)
+      setError(undefined)
+      setStreamState('connecting')
+      return
+    }
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
     setView(undefined)
@@ -481,6 +542,7 @@ function useSessionControl(sessionId: string, ctx: HarnessContext): {
   }, [sessionId, refresh])
 
   const runAction = async (key: string, operation: () => Promise<unknown>): Promise<void> => {
+    if (sessionId === undefined) return
     setBusy(key)
     setActionError(undefined)
     try {
@@ -495,6 +557,7 @@ function useSessionControl(sessionId: string, ctx: HarnessContext): {
   }
 
   return {
+    sessionId,
     view,
     info,
     error,
@@ -502,26 +565,34 @@ function useSessionControl(sessionId: string, ctx: HarnessContext): {
     busy,
     actionError,
     refresh,
-    cancel: () => runAction('cancel', () => cancelSession(sessionId)),
-    compact: () => runAction('compact', () => compactSession(sessionId, crypto.randomUUID())),
+    cancel: () => runAction('cancel', () => sessionId === undefined ? Promise.resolve() : cancelSession(sessionId)),
+    compact: () => runAction('compact', () => sessionId === undefined ? Promise.resolve() : compactSession(sessionId, crypto.randomUUID())),
     decide: (approval, decision) => runAction(approval.approvalId, () => decideApproval(approval.approvalId, decision)),
   }
 }
 
-function SessionControl({ ctx, sessionId }: { ctx: HarnessContext; sessionId: string }): JSX.Element {
-  const control = useSessionControl(sessionId, ctx)
+function SessionPanel({ control }: { control: ReturnType<typeof useSessionControl> }): JSX.Element {
+  const active = control.sessionId !== undefined
   const activity = control.view?.activity
-  const activityLabel = activity === undefined ? '读取中' : activity.kind === 'idle' ? '空闲' : activity.kind === 'run' ? '运行中 · ' + activity.run.status : '压缩中'
+  const activityLabel = !active
+    ? '无活动会话'
+    : activity === undefined
+      ? '读取中'
+      : activity.kind === 'idle'
+        ? '空闲'
+        : activity.kind === 'run'
+          ? '运行中 · ' + activity.run.status
+          : '压缩中'
   const approvals = control.view?.approvals ?? []
   return (
-    <section style={aside} data-helm-session-control>
+    <section style={aside} data-helm-session-control data-helm-session-id={control.sessionId ?? ''}>
       <div style={{ ...row, justifyContent: 'space-between' }}>
         <strong>Harness</strong>
         <span style={muted}>{activityLabel}{control.streamState === 'live' ? ' · 已连接' : control.streamState === 'reconnecting' ? ' · 重连中' : ' · 连接中'}</span>
       </div>
       <div style={{ ...muted, marginTop: 2 }}>
-        {control.view === undefined ? '读取会话…' : shortPath(control.view.session.cwd)}
-        {control.info !== undefined ? ' · ' + control.info.model : ''}
+        {!active ? '打开或创建一个会话后显示控制' : control.view === undefined ? '读取会话…' : shortPath(control.view.session.cwd)}
+        {active && control.info !== undefined ? ' · ' + control.info.model : ''}
       </div>
       {control.error !== undefined && <div style={errorText}>{control.error}</div>}
       {approvals.length > 0 && (
@@ -541,13 +612,23 @@ function SessionControl({ ctx, sessionId }: { ctx: HarnessContext; sessionId: st
       )}
       {approvals.length === 0 && control.view !== undefined && <div style={{ ...muted, marginTop: 6 }}>无待审批</div>}
       <div style={{ ...row, marginTop: 8, flexWrap: 'wrap' }}>
-        <Button size="sm" variant="outline" disabled={activity?.kind !== 'run' || control.busy === 'cancel'} onClick={() => { void control.cancel() }}>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!active || activity === undefined || activity.kind === 'idle' || control.busy === 'cancel'}
+          onClick={() => { void control.cancel() }}
+        >
           {control.busy === 'cancel' ? '停止中…' : '停止'}
         </Button>
-        <Button size="sm" variant="outline" disabled={activity?.kind !== 'idle' || control.busy === 'compact'} onClick={() => { void control.compact() }}>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!active || activity?.kind !== 'idle' || control.busy === 'compact'}
+          onClick={() => { void control.compact() }}
+        >
           {control.busy === 'compact' ? '压缩中…' : '压缩'}
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => { void control.refresh() }}>刷新</Button>
+        <Button size="sm" variant="ghost" disabled={!active} onClick={() => { void control.refresh() }}>刷新</Button>
       </div>
       {control.actionError !== undefined && <div style={errorText}>{control.actionError}</div>}
       {control.view?.checkpoint !== null && control.view?.checkpoint !== undefined && (

@@ -28,9 +28,12 @@ model/effort/context/output。控制面在 390 宽下可用；受控模式有独
   `ctx.uiWorkspace.openSession(sessionId)`。安装包中未发现 URL session 路由
   （无 `pushState/replaceState` 或 session pathname 解析），所以使用 native
   Session/Workspace 服务，而不是自行切页。
-- 当前控制面以所选 REST 会话为准；打开会话后可在面板中看到其 cwd 与
-  `/api/info` 的 model。原生侧边栏切换不会自动改面板选择；面板内重新选择
-  即可。
+- 控制面跟随 native active/main-pane binding：`ctx.uiSession.adapter.current`
+  的 `getSnapshot/subscribe`，通过 `useSyncExternalStore` 渲染。创建、原生新
+  会话、侧栏切换、刷新都以该 binding 为准；没有本地 selected session。
+  关闭面板时保留同一订阅，active session 进入 awaiting_approval 时浮层显示
+  “待审批 N”入口。没有活动会话时显示“无活动会话”，停止/压缩/审批/刷新禁用。
+  若存在多 pane，以该 main/focused binding 为准。
 - 控制面不持有 run 状态机：唯一数据源是 `GET /api/sessions/:id` 的
   `activity/approvals/checkpoint` 投影；SSE 事件只触发一次 120ms debounce
   的投影重读，不直接按事件改本地状态。
@@ -40,10 +43,10 @@ model/effort/context/output。控制面在 390 宽下可用；受控模式有独
 | 区域 | 行为 |
 | --- | --- |
 | 会话 | 列出 REST 会话；显示 title/cwd；选择即 native open；输入 cwd/title 创建；原生目录选择器填 cwd |
-| 当前会话 | 显示 cwd、model、activity（idle/run/compaction）、SSE 连接态 |
-| 审批 | `SessionView.approvals` 的 toolName 与完整 input（命令/路径/文件内容），批准一次/拒绝 |
-| 运行 | 停止（仅 run 态可用）、压缩（仅 idle 态可用）、刷新 |
-| 设置 | origin/baseUrl、API key（password，只写）、model、effort（low/high/max）、contextWindow、maxOutputTokens；显式保存；清除密钥 |
+| 当前会话 | 跟随 native active session；显示 cwd、model、activity（idle/run/compaction）、SSE 连接态；关闭面板仍保留订阅 |
+| 审批 | `SessionView.approvals` 的 toolName 与完整 input（命令/路径/文件内容），批准一次/拒绝；关闭面板时浮层显示待审批数量 |
+| 运行 | 停止（run 与 compaction 均可取消）、压缩（仅 idle 态可用）、刷新 |
+| 设置 | origin/baseUrl、API key（password，只写）、model、effort（low/high/max）、contextWindow、maxOutputTokens；保存设置；清除密钥 |
 | 模式 | `/api/info.demo` 为真时面板与浮层按钮旁都显示“受控模式 · demo” |
 
 - API key 从不出现在读取响应中；输入只在组件 state 中存在，保存成功/关闭面板
@@ -90,7 +93,9 @@ $PNPM test:control     # 单独复跑受控 REST 控制面验收
 - 创建会话并在原生会话视图打开；显示 run/awaiting_approval、cwd、model。
 - 待审批 1 条，toolName=`write_file`，input 含
   `/tmp/helmharness-control-e2e/approval-demo.txt` 与文件内容。
-- 批准一次后转 idle；拒绝后另一会话转 idle；停止后 idle；压缩后出现检查点。
+- 批准一次后转 idle；拒绝后另一会话转 idle；压缩后出现检查点；
+  压缩中点击停止可回到 idle；原生侧栏切换 A/B 后审批与停止作用于当前聊天，
+  关闭面板时待审批入口仍可见；原生“新建会话”与页面刷新后控制面仍跟随 active。
 - key 保存后 input 清空、页面不含 key；清除后凭据来源 none/未配置。
 - 390 宽：面板 366px、右边界 378、横向溢出 0。
 - 产物：`apps/web/test-results/product-web/control-host.jsonl`、
@@ -126,7 +131,8 @@ $PNPM test:control     # 单独复跑受控 REST 控制面验收
   当前 fixture 只保持连接，不作为重连验收。
 - 生产浏览器验收、真实模型调用与真实工具/审批闭环由主负责人完成；本轮
   不调用真实 API、不读取凭据、不改账户/供应商。
-- 面板选择与原生侧边栏选择不自动同步；没有 URL session 路由可绑定。
+- 没有 URL session 路由可绑定；active 依赖 native `uiSession.adapter.current`，
+  需主 DSH wire 的 mainView retention 正常（fixture 已验证侧栏切换）。
 
 ## 回滚
 

@@ -333,7 +333,7 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
         chunk,
       })
       timed.push({ type: 'chunk', time, chunk })
-      if (chunk['type'] === 'text-delta') await sleep(140)
+      if (chunk['type'] === 'text-delta') await sleep(300)
       if (index === 0) await sleep(40)
     }
 
