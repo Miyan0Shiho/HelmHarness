@@ -16,6 +16,13 @@ import { ProviderError, isAbortError } from '../domain/errors.js';
 import { assertAssistantMessage } from '../domain/assistant-turn.js';
 import type { Provider, ProviderEvent, ProviderRequest } from '../ports/provider.js';
 
+export type DeepSeekReasoningEffort = 'low' | 'medium' | 'high' | 'max';
+export type DeepSeekThinkingMode = 'enabled' | 'disabled';
+
+export const DEFAULT_DEEPSEEK_REASONING_EFFORT: DeepSeekReasoningEffort = 'low';
+export const DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS = 8_192;
+export const DEFAULT_DEEPSEEK_THINKING: DeepSeekThinkingMode = 'enabled';
+
 export interface DeepSeekProviderConfig {
   /** Passed explicitly; the adapter never reads credentials from the environment. */
   readonly apiKey: string;
@@ -23,14 +30,32 @@ export interface DeepSeekProviderConfig {
   readonly baseURL: string;
   readonly maxRetries?: number;
   readonly timeoutMs?: number;
+  /** Explicit thinking effort; defaults to "low" instead of the provider's "high". */
+  readonly reasoningEffort?: DeepSeekReasoningEffort;
+  /** Bounded output; defaults to 8192 tokens. */
+  readonly maxOutputTokens?: number;
+  /** Explicit DeepSeek thinking toggle; defaults to "enabled". */
+  readonly thinking?: DeepSeekThinkingMode;
 }
+
+const ReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'max']);
+const ThinkingModeSchema = z.enum(['enabled', 'disabled']);
 
 const ConfigSchema = z.object({
   apiKey: z.string().min(1),
   baseURL: z.url(),
   maxRetries: z.number().int().min(0).optional(),
   timeoutMs: z.number().int().positive().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
+  maxOutputTokens: z.number().int().positive().max(131_072).optional(),
+  thinking: ThinkingModeSchema.optional(),
 });
+
+interface WireSettings {
+  readonly reasoningEffort: DeepSeekReasoningEffort;
+  readonly maxOutputTokens: number;
+  readonly thinking: DeepSeekThinkingMode;
+}
 
 const UsageSchema = z
   .object({
@@ -95,11 +120,18 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
     maxRetries: parsedConfig.maxRetries ?? 0,
     timeout: parsedConfig.timeoutMs ?? 120_000,
   });
+  // Snapshot the caller's settings at construction so a later global change
+  // cannot silently alter in-flight or future runs of this provider.
+  const settings: WireSettings = {
+    reasoningEffort: parsedConfig.reasoningEffort ?? DEFAULT_DEEPSEEK_REASONING_EFFORT,
+    maxOutputTokens: parsedConfig.maxOutputTokens ?? DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
+    thinking: parsedConfig.thinking ?? DEFAULT_DEEPSEEK_THINKING,
+  };
 
   return {
     id: 'deepseek-chat-completions',
     async *stream(request, options): AsyncIterable<ProviderEvent> {
-      const params = buildParams(request);
+      const params = buildParams(request, settings);
       let content = '';
       let reasoning = '';
       let usage: TokenUsage | null = null;
@@ -195,13 +227,17 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
   };
 }
 
-function buildParams(request: ProviderRequest): OpenAI.ChatCompletionCreateParamsStreaming {
+function buildParams(
+  request: ProviderRequest,
+  settings: WireSettings,
+): OpenAI.ChatCompletionCreateParamsStreaming {
+  const includeReasoning = request.tools.length > 0;
   const messages: OpenAI.ChatCompletionMessageParam[] = [];
   if (request.instructions.trim() !== '') {
     messages.push({ role: 'system', content: request.instructions });
   }
   for (const message of request.messages) {
-    messages.push(toWireMessage(message));
+    messages.push(toWireMessage(message, includeReasoning));
   }
 
   const params: OpenAI.ChatCompletionCreateParamsStreaming = {
@@ -209,14 +245,23 @@ function buildParams(request: ProviderRequest): OpenAI.ChatCompletionCreateParam
     messages,
     stream: true,
     stream_options: { include_usage: true },
+    reasoning_effort: settings.reasoningEffort,
+    max_tokens: settings.maxOutputTokens,
   };
   if (request.tools.length > 0) {
     params.tools = request.tools.map(toWireTool);
   }
-  return params;
+  // `thinking` is a DeepSeek Chat Completions extension that is not in the
+  // OpenAI Node SDK type at this version. The values come from validated
+  // config; Object.assign keeps it out of the typed literal without an
+  // unchecked cast, and it is serialized at the top level of the request body.
+  return Object.assign(params, { thinking: { type: settings.thinking } });
 }
 
-function toWireMessage(message: ModelMessage): OpenAI.ChatCompletionMessageParam {
+function toWireMessage(
+  message: ModelMessage,
+  includeReasoning: boolean,
+): OpenAI.ChatCompletionMessageParam {
   if (message.role === 'system' || message.role === 'user') {
     return { role: message.role, content: message.content };
   }
@@ -240,10 +285,11 @@ function toWireMessage(message: ModelMessage): OpenAI.ChatCompletionMessageParam
     }));
   }
 
-  // DeepSeek requires reasoning_content to be sent back for assistant messages
-  // that contain tool calls. The SDK type predates this field; the object below
-  // is built from validated domain strings and only adds a wire extension.
-  if (message.toolCalls.length > 0 && message.reasoning !== '') {
+  // When the request carries tools, DeepSeek requires reasoning_content for
+  // ALL previous assistant turns, including turns without tool calls. The SDK
+  // type predates this field; the object is built from validated domain
+  // strings and only adds a wire extension.
+  if (includeReasoning && message.reasoning !== '') {
     const withReasoning = { ...assistant, reasoning_content: message.reasoning };
     return withReasoning;
   }

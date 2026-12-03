@@ -79,8 +79,17 @@ export type {
   ApprovalResolution,
 } from './runtime.js';
 
-export { createDeepSeekProvider } from './provider/deepseek.js';
-export type { DeepSeekProviderConfig } from './provider/deepseek.js';
+export {
+  DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
+  DEFAULT_DEEPSEEK_REASONING_EFFORT,
+  DEFAULT_DEEPSEEK_THINKING,
+  createDeepSeekProvider,
+} from './provider/deepseek.js';
+export type {
+  DeepSeekProviderConfig,
+  DeepSeekReasoningEffort,
+  DeepSeekThinkingMode,
+} from './provider/deepseek.js';
 
 export {
   DEFAULT_COMPACTION_CONFIG,

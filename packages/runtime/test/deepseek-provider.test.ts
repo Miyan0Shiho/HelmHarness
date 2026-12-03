@@ -60,7 +60,7 @@ const history: ModelMessage[] = [
   {
     role: 'assistant',
     content: 'done',
-    reasoning: 'internal note that must not be replayed',
+    reasoning: 'reasoning from a normal answer turn',
     toolCalls: [],
     finishReason: 'stop',
   },
@@ -159,7 +159,7 @@ describe('DeepSeek Chat Completions adapter', () => {
     });
   });
 
-  it('replays reasoning_content only for assistant messages that contain tool calls', async () => {
+  it('replays reasoning_content for every previous assistant turn when tools are present', async () => {
     fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
     await collect(provider(), request());
 
@@ -187,8 +187,116 @@ describe('DeepSeek Chat Completions adapter', () => {
       tool_call_id: 'call_1',
       content: 'wrote 3 bytes',
     });
-    expect(list[4]).toMatchObject({ role: 'assistant', content: 'done' });
-    expect(list[4]!['reasoning_content']).toBeUndefined();
+    expect(list[4]).toMatchObject({
+      role: 'assistant',
+      content: 'done',
+      reasoning_content: 'reasoning from a normal answer turn',
+    });
+  });
+
+  it('replays consecutive normal assistant reasoning before a tool request', async () => {
+    fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
+    await collect(
+      provider(),
+      request({
+        messages: [
+          { role: 'user', content: 'question 1' },
+          {
+            role: 'assistant',
+            content: 'answer 1',
+            reasoning: 'thought 1',
+            toolCalls: [],
+            finishReason: 'stop',
+          },
+          { role: 'user', content: 'question 2' },
+          {
+            role: 'assistant',
+            content: 'answer 2',
+            reasoning: 'thought 2',
+            toolCalls: [],
+            finishReason: 'stop',
+          },
+          { role: 'user', content: 'question 3' },
+          {
+            role: 'assistant',
+            content: 'checking now',
+            reasoning: 'thought 3',
+            toolCalls: [
+              { id: 'call_3', name: 'write_file', argumentsJson: '{"path":"x.txt"}' },
+            ],
+            finishReason: 'tool_calls',
+          },
+          { role: 'tool', toolCallId: 'call_3', content: 'wrote x.txt', isError: false },
+        ],
+      }),
+    );
+
+    const messages = fixture.requests[0]!.body['messages'];
+    expect(Array.isArray(messages)).toBe(true);
+    const assistants = (messages as Array<Record<string, unknown>>).filter(
+      (message) => message['role'] === 'assistant',
+    );
+    expect(assistants.map((message) => message['reasoning_content'])).toEqual([
+      'thought 1',
+      'thought 2',
+      'thought 3',
+    ]);
+  });
+
+  it('does not replay reasoning_content when the request has no tools', async () => {
+    fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
+    await collect(provider(), request({ tools: [] }));
+
+    const messages = fixture.requests[0]!.body['messages'];
+    const assistants = (messages as Array<Record<string, unknown>>).filter(
+      (message) => message['role'] === 'assistant',
+    );
+    expect(assistants.length).toBeGreaterThan(0);
+    expect(assistants.every((message) => message['reasoning_content'] === undefined)).toBe(true);
+  });
+
+  it('sends explicit low effort, 8192 max tokens and thinking by default, with overrides and validation', async () => {
+    fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
+    await collect(provider(), request({ messages: [{ role: 'user', content: 'hi' }], tools: [] }));
+    const defaults = fixture.requests[0]!.body;
+    expect(defaults['reasoning_effort']).toBe('low');
+    expect(defaults['max_tokens']).toBe(8_192);
+    expect(defaults['thinking']).toEqual({ type: 'enabled' });
+
+    fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
+    const custom = createDeepSeekProvider({
+      apiKey: 'fixture-key',
+      baseURL: fixture.baseURL,
+      maxRetries: 0,
+      reasoningEffort: 'high',
+      maxOutputTokens: 4_096,
+      thinking: 'disabled',
+    });
+    await collect(custom, request({ messages: [{ role: 'user', content: 'hi' }], tools: [] }));
+    const overridden = fixture.requests[1]!.body;
+    expect(overridden['reasoning_effort']).toBe('high');
+    expect(overridden['max_tokens']).toBe(4_096);
+    expect(overridden['thinking']).toEqual({ type: 'disabled' });
+
+    await expect(async () => {
+      createDeepSeekProvider({
+        apiKey: 'fixture-key',
+        baseURL: fixture.baseURL,
+        // @ts-expect-error invalid effort must be rejected by the Zod boundary
+        reasoningEffort: 'turbo',
+      });
+    }).rejects.toThrow();
+    expect(() =>
+      createDeepSeekProvider({ apiKey: 'fixture-key', baseURL: fixture.baseURL, maxOutputTokens: 0 }),
+    ).toThrow();
+    expect(() =>
+      createDeepSeekProvider({
+        apiKey: 'fixture-key',
+        baseURL: fixture.baseURL,
+        // @ts-expect-error invalid thinking mode must be rejected
+        thinking: 'maybe',
+      }),
+    ).toThrow();
   });
 
   it('maps authentication and quota HTTP failures to distinct provider errors', async () => {
