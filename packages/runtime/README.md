@@ -1,0 +1,69 @@
+# @helmharness/runtime
+
+HelmHarness 的独立 Agent 内核。包含领域类型、Store/Provider/ToolRegistry 端口、单 Agent 工具循环、DeepSeek Chat Completions 适配与上下文压缩。
+
+不依赖 React、DSH、Fastify 或具体数据库。DeepSeek 适配使用官方 `openai` SDK（Chat Completions 兼容层），所有外部边界用 Zod / Ajv 校验。
+
+## 命令
+
+需要 Node 26（本机路径见项目 `docs/development.md`）与 pnpm 11：
+
+```bash
+pnpm install
+pnpm typecheck   # tsc --noEmit
+pnpm test        # vitest run
+pnpm build       # tsc -p tsconfig.build.json -> dist/
+```
+
+## 创建 Runtime
+
+```ts
+import { createDeepSeekProvider, createRuntime } from '@helmharness/runtime';
+
+// Provider settings are snapshotted at construction; defaults are explicit.
+const provider = createDeepSeekProvider({
+  apiKey,
+  baseURL,
+  reasoningEffort: 'low',   // low | medium | high | max
+  maxOutputTokens: 8192,
+  thinking: 'enabled',      // enabled | disabled
+});
+
+const runtime = createRuntime({
+  store,      // Store 端口：SQLite 或测试替身
+  provider,
+  tools,      // ToolRegistry 端口：本地文件 / shell 等
+  config: { model: 'deepseek-chat' },
+});
+
+const handle = await runtime.submit({ sessionId, requestId, text });
+const outcome = await handle.done; // completed | failed | cancelled | interrupted
+
+runtime.subscribe(({ event, seq }) => {
+  // 事件已持久化；这里只做 SSE/UI 发布
+});
+
+await runtime.resolveApproval({ approvalId, decision: 'approve' });
+await runtime.cancel(runId);          // 传递到 provider / 工具
+const compaction = await runtime.compact({ sessionId, requestId });
+await compaction.done;
+```
+
+服务端适配层的职责：把 `StoredRuntimeEvent` 映射成 wire 事件、把审批/取消命令转给 Runtime、启动时由 Store 适配器恢复未完成运行。Runtime 不会自动重放外部动作。
+
+## 端口约定
+
+- **Store**：`reserveRun` 必须原子地处理 `(sessionId, requestId)` 去重与单会话单活跃 run；`appendEvent` 返回即代表持久化完成，Runtime 之后才发布。适配器负责重启恢复：标记 `interrupted`、闭合不完整工具组、过期审批。
+- **会话互斥**：`submit` 会检查本会话的活跃 compaction 与 `loadSession().activeRun`；压缩中提交返回 `COMPACTION_BUSY`，其他 owner 的活跃 run 返回 `SESSION_BUSY`（同 requestId 返回 `owned:false` 的既有身份）。`compact` 也拒绝活跃 run。
+- **终态持久化**：`finish` 的终态事件 append 失败时，不发布事件、立即释放内存归属，并以 `failed` + `STORE_FAILURE` 返回；未完成 run 留在 Store 等适配器恢复，不宣布已完成。
+- **Provider**：`stream` 输出 `content` / `reasoning` / `usage` 增量，并以唯一 `turn` 终态携带完整 assistant `content`、`reasoning`、`toolCalls`。DeepSeek 适配要求 `finish_reason` 与完整 JSON 工具参数，否则报 `provider_protocol`。
+- **DeepSeek 请求参数**：`createDeepSeekProvider` 快照 `reasoningEffort`（默认 `low`）、`maxOutputTokens`（默认 `8192`）与 `thinking`（默认 `enabled`），并以 `reasoning_effort`、`max_tokens`、顶层 `thinking:{type}` 发送；非法值在构造时被 Zod 拒绝。请求携带 tools 时，所有历史 assistant 轮（包括没有工具调用的轮次）的 `reasoning_content` 都会回传；不带 tools 时不回传。
+- **ToolRegistry**：`list` 声明 `inputSchema` 与 `requiresApproval`；`prepare` 只做无副作用归一化。Runtime 在副作用前校验工具名、唯一 id、完整 JSON、JSON Schema，持久化 `tool.started`，然后执行。
+- **事件**：`message.user`、`message.assistant`、`tool.finished` 是完整历史；`assistant.delta` 仅用于流式展示；`run.status` 终态后迟到结果被丢弃。
+- **Compaction**：完整历史保留在 Store，`compaction.completed` 事件携带检查点；模型可见历史 = 摘要 system message + `cutIndex` 之后的最近消息。摘要失败/为空/未缩小/取消都不替换检查点。
+
+写文件与 shell 是否逐次审批由 ToolRegistry 的 `requiresApproval` 决定；服务端定义本地工具时必须为这两类工具设为 `true`。
+
+## 依赖（锁定）
+
+`openai@7.68.0`、`zod@4.6.7`、`ajv@8.20.0`；开发依赖 `typescript@6.0.3`、`vitest@4.1.11`、`@types/node@26.6.11`。版本记录在 `pnpm-lock.yaml`。

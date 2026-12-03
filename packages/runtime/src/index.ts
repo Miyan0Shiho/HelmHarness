@@ -1,0 +1,107 @@
+/**
+ * Public boundary of the HelmHarness runtime package.
+ *
+ * The package owns domain types, ports, the agent loop, the DeepSeek Chat
+ * Completions adapter and context compaction. It intentionally depends on no
+ * web framework, database, React or DSH code.
+ */
+
+export type { JsonPrimitive, JsonValue, JsonObject } from './domain/json.js';
+export { isJsonObject } from './domain/json.js';
+
+export type { FinishReason, ToolCall, UserMessage, AssistantMessage, ToolMessage, HistoryMessage, SystemMessage, ModelMessage, TokenUsage } from './domain/messages.js';
+export { EMPTY_USAGE } from './domain/messages.js';
+
+export type { RunStatus, RunRecord, RunOutcome, ApprovalDecision, ApprovalRequest } from './domain/run.js';
+export { isTerminalStatus } from './domain/run.js';
+
+export type {
+  CompactionCheckpoint,
+  CompactionSkipReason,
+  CompactionOutcome,
+} from './domain/compaction.js';
+
+export type {
+  RuntimeEvent,
+  StoredRuntimeEvent,
+  RunStatusEvent,
+  UserMessageEvent,
+  AssistantDeltaEvent,
+  AssistantMessageEvent,
+  ToolStartedEvent,
+  ToolFinishedEvent,
+  ApprovalRequestedEvent,
+  ApprovalResolvedEvent,
+  CompactionStartedEvent,
+  CompactionCompletedEvent,
+  CompactionSkippedEvent,
+  CompactionFailedEvent,
+  CompactionCancelledEvent,
+} from './domain/events.js';
+
+export type {
+  RuntimeErrorCode,
+  ProviderErrorCode,
+  SerializedError,
+  ProviderErrorOptions,
+} from './domain/errors.js';
+export {
+  RuntimeError,
+  ProviderError,
+  ToolInputError,
+  isAbortError,
+  serializeError,
+  toRuntimeError,
+} from './domain/errors.js';
+
+export type { SessionSnapshot, ReserveRunInput, ReserveRunResult, Store } from './ports/store.js';
+export type {
+  ToolDefinition,
+  PreparedToolCall,
+  ToolExecutionContext,
+  ToolResult,
+  ToolRegistry,
+} from './ports/tools.js';
+export type { ProviderRequest, ProviderEvent, Provider } from './ports/provider.js';
+export type { Clock, IdFactory } from './ports/clock.js';
+export { systemClock, systemIds } from './ports/clock.js';
+
+export { AgentRuntime, createRuntime, DEFAULT_RUNTIME_CONFIG } from './runtime.js';
+export type {
+  RuntimeConfig,
+  RuntimeConfigOverrides,
+  RuntimeDeps,
+  RuntimeEventListener,
+  SubmitInput,
+  RunHandle,
+  CompactInput,
+  CompactionHandle,
+  ApprovalResolution,
+} from './runtime.js';
+
+export {
+  DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
+  DEFAULT_DEEPSEEK_REASONING_EFFORT,
+  DEFAULT_DEEPSEEK_THINKING,
+  createDeepSeekProvider,
+} from './provider/deepseek.js';
+export type {
+  DeepSeekProviderConfig,
+  DeepSeekReasoningEffort,
+  DeepSeekThinkingMode,
+} from './provider/deepseek.js';
+
+export {
+  DEFAULT_COMPACTION_CONFIG,
+  buildSummaryMessages,
+  findClosedBoundaries,
+  planCompaction,
+  renderSummaryInput,
+} from './context/compaction.js';
+export type { CompactionConfig, CompactionPlan, CompactionPlanSuccess } from './context/compaction.js';
+
+export { SUMMARY_PREAMBLE, buildModelMessages } from './context/projection.js';
+export { estimateHistoryTokens, estimateMessageTokens, estimateMessagesTokens, estimateTokens } from './internal/estimate.js';
+export { AssistantMessageSchema, FinishReasonSchema, ToolCallSchema, assertAssistantMessage } from './domain/assistant-turn.js';
+export { collectHistoricalToolCallIds, validateToolCalls } from './loop/tool-validation.js';
+export type { ToolValidationResult, ValidatedToolCall } from './loop/tool-validation.js';
