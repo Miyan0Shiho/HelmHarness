@@ -49,7 +49,7 @@ export async function createApplication(options: ApplicationOptions) {
       },
     };
     const frontend = createWebFrontend({
-      packageRoot: resolve(options.webRoot), distDir: resolve(options.webRoot, 'dist'),
+      packageRoot: resolve(options.webRoot, 'node_modules'), distDir: resolve(options.webRoot, 'dist'),
       backend: transportBackend,
       allowRequest: request => {
         if (request.secFetchSite === 'cross-site') return false;

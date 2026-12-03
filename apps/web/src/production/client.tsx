@@ -523,17 +523,20 @@ function useSessionControl(sessionId: string | undefined, ctx: HarnessContext): 
     const source = new EventSource(streamPath(sessionId))
     source.onopen = () => { if (active) setStreamState('live') }
     source.onerror = () => { if (active) setStreamState('reconnecting') }
-    source.onmessage = (event) => {
+    const onRecord = (event: Event) => {
       if (!active) return
+      if (!(event instanceof MessageEvent)) return
       try {
         const parsed = streamRecordSchema.parse(JSON.parse(event.data))
         void parsed
       } catch {
         // A malformed frame still triggers a projection re-read below.
       }
-      if (timer !== undefined) clearTimeout(timer)
-      timer = setTimeout(() => { if (active) void refresh() }, 120)
+      if (timer !== undefined) return
+      timer = setTimeout(() => { timer = undefined; if (active) void refresh() }, 120)
     }
+    source.onmessage = onRecord
+    source.addEventListener('record', onRecord)
     return () => {
       active = false
       if (timer !== undefined) clearTimeout(timer)

@@ -763,7 +763,7 @@ test('cancel passes through the service and ends the wire turn as aborted', asyn
 
 test('approval waterfall resolves through service.approve and control exposes pending approvals', async () => {
   const fake = new FakeService();
-  const backend = createDshBackend(fake);
+  const backend = createDshBackend(fake, { approvalTransport: 'waterfall' });
   const events = capture(backend, '$events', args({}));
   await backend.call('session/create', request({ sessionId: 'ses-1', cwd: workspace }), {
     signal: new AbortController().signal,
@@ -1033,3 +1033,24 @@ test('control streams a baseline and live projection updates', async () => {
 function tokenOf(change: JsonValue | undefined): JsonObject {
   return objectOf(objectOf(change)['val']);
 }
+
+test('REST-owned approval stays pending when native client has no waterfall approval plugin', async () => {
+  const fake = new FakeService();
+  const backend = createDshBackend(fake);
+  const events = capture(backend, '$events', args({}));
+  try {
+    await backend.call('session/create', request({ sessionId: 'rest-approval', cwd: workspace }), { signal: new AbortController().signal });
+    await waitFor(() => events.items.some(item => typeOf(item) === 'ready'), 'native event connection');
+    await backend.call('session/prompt', request({ sessionId: 'rest-approval', requestId: 'rest-request', content: [{ type: 'text', text: 'write' }] }), { signal: new AbortController().signal });
+    const runId = [...fake.runs.keys()][0] ?? '';
+    fake.requestApproval('rest-approval', runId, {
+      approvalId: 'rest-approval-1', toolCallId: 'rest-call', toolName: 'write_file', input: { path: 'proof.txt' },
+    });
+    await settleBackend(backend, 'rest-approval');
+    assert.equal(events.items.some(item => typeOf(item) === 'waterfall'), false);
+    assert.equal(fake.approveCalls.length, 0);
+    assert.equal((await fake.getSession({ sessionId: 'rest-approval' })).approvals.length, 1);
+    await fake.approve({ approvalId: 'rest-approval-1', decision: 'approve' });
+    assert.deepEqual(fake.approveCalls, [{ approvalId: 'rest-approval-1', decision: 'approve' }]);
+  } finally { closeCapture(events); await backend.dispose(); }
+});

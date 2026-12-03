@@ -44,6 +44,21 @@
       }
 
       function apply(ctx) {
+        ctx.effect(function () {
+          // Published alpha.2 embeds its product title; keep native session titles
+          // while replacing that suffix through the local brand adapter.
+          function updateTitle() {
+            var current = document.title
+            var next = current === 'DeepSeek Harness' ? 'HelmHarness'
+              : current.replace(/ — DeepSeek Harness$/, ' — HelmHarness')
+            if (next !== current) document.title = next
+          }
+          var title = document.querySelector('title')
+          var observer = new MutationObserver(updateTitle)
+          if (title) observer.observe(title, { childList: true, characterData: true, subtree: true })
+          updateTitle()
+          return function () { observer.disconnect() }
+        })
         ctx.slots.inject('sidebar.brand.mark', function () {
           return ctx.slots.inject('sidebar.brand.name', function* () {
             yield ctx.slots.register({ name: 'sidebar.brand.mark' }, HelmBrandMark)

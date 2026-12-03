@@ -21,7 +21,7 @@ const Approval = z.object({ decision: z.enum(['approve', 'deny']) }).strict();
 const EventCursor = z.coerce.number().int().nonnegative();
 const Cursor = z.object({ after: EventCursor.optional() });
 const Empty = z.object({}).strict();
-const restPath = /^\/api\/(?:info|settings|sessions|approvals|health)(?:\/|\?|$)/;
+const restPath = /^\/api\/(?:(?:sessions|approvals)(?:\/|\?|$)|(?:info|settings|health)(?:\?|$))/;
 
 /** REST and DSH share one service and one loopback admission rule. */
 export function createHttpServer({ service, frontend }: { service: HarnessService; frontend?: FrontendTransport }) {

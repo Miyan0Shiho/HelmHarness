@@ -54,6 +54,10 @@ test('native DSH RPC receives its unconsumed request body while REST keeps Fasti
     const response = await f.app.inject({ method: 'POST', url: '/api/session/prompt', payload });
     assert.equal(response.statusCode, 200);
     assert.deepEqual(JSON.parse(received), payload);
+    received = '';
+    const describe = await f.app.inject({ method: 'POST', url: '/api/settings/describe', payload });
+    assert.equal(describe.statusCode, 200);
+    assert.deepEqual(JSON.parse(received), payload);
     assert.equal((await f.app.inject({ method: 'POST', url: '/api/sessions', payload: {} })).statusCode, 200);
   } finally { await f.close(); }
 });

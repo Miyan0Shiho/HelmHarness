@@ -18,4 +18,5 @@ coverage/
 
 # Generated local verification artifacts
 .artifacts/
+.playwright-cli/
 output/

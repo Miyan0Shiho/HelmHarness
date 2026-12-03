@@ -18,7 +18,9 @@
     "check": "pnpm test && pnpm typecheck && pnpm check:architecture && pnpm check:docs",
     "bootstrap": "pnpm install && pnpm --dir apps/web install --frozen-lockfile && pnpm build",
     "check:compat": "pnpm --dir apps/web verify",
-    "check:architecture": "node scripts/check-architecture.mjs && node --test scripts/check-architecture.test.mjs"
+    "check:architecture": "node scripts/check-architecture.mjs && node --test scripts/check-architecture.test.mjs",
+    "start": "node scripts/check-runtime.mjs && node apps/server/src/main.ts",
+    "demo": "node scripts/check-runtime.mjs && HELMHARNESS_DEMO=1 node apps/server/src/main.ts"
   },
   "devDependencies": {
     "@types/node": "^26.0.0",

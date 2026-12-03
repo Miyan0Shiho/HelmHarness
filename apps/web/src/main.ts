@@ -2,8 +2,8 @@
  * Browser entry: the real DeepSeek Harness client-web shell.
  *
  * This is the same AppWebEntry the upstream apps/web entry uses; the boot graph
- * and the plugin bundles are served by this repository's local fake Host, not by
- * an upstream Host or execution kernel.
+ * and the plugin bundles are served by this repository's local transport.
+ * Production and the explicit compatibility fixture supply separate backends.
  */
 import '@deepseek-ai/dsh-client-ui-theme/brand-font.css'
 import { AppWebEntry } from '@deepseek-ai/dsh-client-web'

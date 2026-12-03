@@ -848,6 +848,7 @@ class DshBackendImpl implements DshBackend {
   }
 
   private startApprovalFlow(approval: ApprovalRequest): void {
+    if (this.options.approvalTransport !== 'waterfall') return;
     if (this.approvalFlows.has(approval.approvalId)) return;
     const flow: ApprovalFlow = {
       approval,

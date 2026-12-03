@@ -121,6 +121,8 @@ export interface DshCallOptions {
 
 /** Integration options for the Web host's own failure class. */
 export interface DshBackendOptions {
+  /** REST control plane owns approvals unless a native approval plugin is explicitly installed. */
+  readonly approvalTransport?: 'rest' | 'waterfall';
   /**
    * Build the host's wire error from the adapter's controlled failure. The Web
    * frontend passes its BackendFailure constructor so wireError() preserves

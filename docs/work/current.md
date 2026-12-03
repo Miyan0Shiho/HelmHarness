@@ -14,7 +14,7 @@
 - 两项只读研究已完成。上游研究 SHA 为 `4b399c39a6d1479cd84ca591b4d7c88e24d38a96`；实际前端采用 npm alpha.2 发布包并由锁文件固定，不能把研究 SHA 等同于发布包构建身份。B 容器路径在 cdc0e5c 的全新检出上完成 frozen install/build/verify：5 片流、4 个可观察中间态、终止/窄屏/失败通过。截图与 trace 在 review-web 工作树的 test-results/frontend-compat。
 - 前端运行验证已通过 HUD 投递到新会话 `deepseek:session-4bea3aa0-359d-4b97-a448-17b55af18b0b`，回执 delivered:true，随后 HUD 确认 running。结果必须回到当前协调聊天 `01a2398c-3a2d-7eb1-87b2-67147c14f896`。
 - 当前只有前端受控闭环与 Runtime 组件通过独立复验，还没有整合后的真实工具应用。Runtime 原 b2df78e 的 26 项测试通过，但主 Agent 另找到互斥、终态保存、全历史 reasoning 与请求预算四个反例；执行者修正到 59f6e10 后，在 review-runtime 重新 typecheck/build/test，36 项（含四个独立反例）通过。不能把组件证据写成产品或真实 API 已通过。
-- 前端隔离检查曾放过副作用 import 的违规变体，已交原执行者修正 AST 检查并拆分通用传输与 fixture；新提交 1058399 已在独立检出完成 frozen install/build/verify，隔离负对照和 HTTP/WS 403 均通过。主线程请求策略已验证 HTTP Origin/Host 拒绝与握手头策略，但生产 HTTP/WS 接入仍待整合。
+- 前端隔离检查曾放过副作用 import 的违规变体，已交原执行者修正 AST 检查并拆分通用传输与 fixture；新提交1058399、生产控制面74c513d及会话同步62d6875均在独立检出通过相应构建/浏览器复验，隔离负对照与HTTP/WS 403通过。主线程请求策略已验证 HTTP Origin/Host 拒绝与握手头策略，但生产 HTTP/WS 接入仍待整合。
 
 ## 当前工作与所有权
 
@@ -47,3 +47,11 @@
 前端先证明真实聊天输入、用户回显、分片响应与终止，并给构建依赖和进程归属证据；内核并行验证工具、审批、取消、持久化端口和压缩续行。收到产物立即独立验收并继续整合，不为等待创建定时任务。
 
 旧代码与生成物的恢复副本仍在 `/Users/liuminxuan/Desktop/job-prep/.backups/HelmHarness/2026-12-03-094030/`，仅供恢复/审计。历史复盘见[重启前核对](restart-review.md)。
+
+## 整合应用验收进行中
+
+本机生产入口 `apps/server/src/main.ts` 已接真实DSH容器、服务、Runtime、SQLite与工具；正常 `pnpm start` 使用配置模型，`pnpm demo` 显式使用无网络provider。整合页面已实际发送文本、显示回复并在服务重启后恢复历史。尚未宣布完整应用或真实API通过。
+
+实际浏览器发现并修正两处协议接缝：`/api/settings/describe` 被REST前缀误吞，已改精确路由并回归；未装ui-approval时waterfall默认next会自动拒绝，生产改REST审批所有权、waterfall仅显式opt-in，已有回归。控制面同时接收SSE命名record事件，并把debounce改为固定窗口合并，避免连续token使运行状态永远不刷新。当前页面已显示待审批1，文件仍不存在，接续批准/拒绝、取消、重连与压缩验收。浏览器标题保留原生会话名并替换产品后缀为HelmHarness。
+
+主独立复验DSH c551fe0：类型检查与15项wire测试通过，新增跨Backend实例/改设置后records一致、旧事件固定fallback、REST提交身份；准备合入。服务端完整42项曾通过；其中子进程启动5秒超时暴露失败分支未回收进程，已补finally回收与有界启动等待，再跑42项通过；原失败与后续修复分别保留。
