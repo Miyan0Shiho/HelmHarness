@@ -1,6 +1,8 @@
 import { resolve } from 'node:path';
+import { z } from 'zod';
 import { createWebFrontend } from '../../web/server/frontend.ts';
-import type { FrontendBackend } from '../../web/server/backend.ts';
+import { BackendFailure, type FrontendBackend } from '../../web/server/backend.ts';
+import { jsonValueSchema } from '../../web/server/contracts.ts';
 import { createDemoProvider } from './demo-provider.ts';
 import { createHttpServer } from './http.ts';
 import { createLocalRequestPolicy } from './request-policy.ts';
@@ -15,7 +17,7 @@ export interface ApplicationOptions {
   readonly webRoot: string;
   readonly demo?: boolean;
   readonly environment?: NodeJS.ProcessEnv;
-  readonly backendFactory: (service: HarnessService) => FrontendBackend;
+  readonly backendFactory: (service: HarnessService) => FrontendBackend & { dispose?(): Promise<void> };
 }
 
 /** Composition root: one store, one service, multiple transport adapters, no upstream execution kernel. */
@@ -23,6 +25,7 @@ export async function createApplication(options: ApplicationOptions) {
   const dataDir = resolve(options.dataDir);
   const database = await openHarnessStore({ dataDir });
   let service: HarnessService | undefined;
+  let backend: ReturnType<ApplicationOptions['backendFactory']> | undefined;
   try {
     const settings = new SettingsStore({
       dataDir, environment: options.demo ? {} : options.environment ?? process.env,
@@ -33,9 +36,21 @@ export async function createApplication(options: ApplicationOptions) {
       ...(options.demo ? { providerFactory: createDemoProvider } : {}),
     });
     const permitted = createLocalRequestPolicy();
+    backend = options.backendFactory(service);
+    const activeBackend = backend;
+    const transportBackend: FrontendBackend = {
+      async call(method, payload, callOptions) {
+        try { return await activeBackend.call(method, payload, callOptions); }
+        catch (error) { throw transportFailure(error); }
+      },
+      openStream(method, payload, streamOptions) {
+        try { return activeBackend.openStream(method, payload, streamOptions); }
+        catch (error) { throw transportFailure(error); }
+      },
+    };
     const frontend = createWebFrontend({
       packageRoot: resolve(options.webRoot), distDir: resolve(options.webRoot, 'dist'),
-      backend: options.backendFactory(service),
+      backend: transportBackend,
       allowRequest: request => {
         if (request.secFetchSite === 'cross-site') return false;
         return permitted({ headers: {
@@ -56,14 +71,31 @@ export async function createApplication(options: ApplicationOptions) {
         closing ??= (async () => {
           try { await app.close(); }
           finally {
-            try { await activeService.close(); }
-            finally { database.close(); }
+            try { await activeBackend.dispose?.(); }
+            finally {
+              try { await activeService.close(); }
+              finally { database.close(); }
+            }
           }
         })();
         return closing;
       },
     };
   } catch (error) {
-    await service?.close(); database.close(); throw error;
+    try { await backend?.dispose?.(); }
+    finally {
+      try { await service?.close(); }
+      finally { database.close(); }
+    }
+    throw error;
   }
+}
+
+const WireFailure = z.object({ code: z.string(), message: z.string(), details: jsonValueSchema });
+function transportFailure(error: unknown): BackendFailure {
+  const parsed = WireFailure.safeParse(error);
+  if (parsed.success && !parsed.data.code.endsWith('/internal')) {
+    return new BackendFailure(parsed.data.code, parsed.data.message, parsed.data.details);
+  }
+  return new BackendFailure('backend/internal', 'Application request failed.');
 }
