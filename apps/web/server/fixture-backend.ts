@@ -185,6 +185,11 @@ function settingsDescribe(): JsonObject {
   return { writable: false, hasDocument: false, namespaces: [] }
 }
 
+/** Fixture grants mirror the actions the controlled UI actually exercises. */
+const GLOBAL_ACCESS_ACTIONS = ['settings/describe'] as const
+const SESSION_ACCESS_ACTIONS = ['session/prompt', 'session/cancel', 'fileUploads/upload'] as const
+const WORKSPACE_ACCESS_ACTIONS = ['session/create'] as const
+
 function logEvent(log: ((event: JsonObject) => void) | undefined, event: JsonObject): void {
   log?.(event)
 }
@@ -201,6 +206,7 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
   const eventClients = new Set<Sink>()
   const statusClients = new Set<Sink>()
   const workspaceClients = new Set<Sink>()
+  const remoteAccessClients = new Set<Sink>()
   const pendingApprovals = new Map<string, JsonObject>()
   const approvalResultListeners = new Set<(eventId: string, value: unknown) => void>()
   const seededToolCalls = new Map<string, { sessionId: string; turn: number; step: number }>()
@@ -215,6 +221,26 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
     updatedAt: new Date().toISOString(),
   }
   workspaces.push(defaultWorkspace)
+
+  function accessGrant(kind: 'global' | 'session' | 'workspace', id: string | undefined, actions: readonly string[]): JsonObject {
+    return {
+      resource: kind === 'global' ? { kind } : { kind, id: id ?? '' },
+      actions: [...actions],
+    }
+  }
+
+  function emitAccessUpsert(grant: JsonObject): void {
+    const frame: JsonValue = { type: 'upsert', grant }
+    for (const sink of remoteAccessClients) sink(frame)
+  }
+
+  function accessBaseline(): JsonObject[] {
+    return [
+      accessGrant('global', undefined, GLOBAL_ACCESS_ACTIONS),
+      ...[...sessions.keys()].map(id => accessGrant('session', id, SESSION_ACCESS_ACTIONS)),
+      ...workspaces.map(workspace => accessGrant('workspace', workspace.workspaceId, WORKSPACE_ACCESS_ACTIONS)),
+    ]
+  }
 
   function createSession(id?: string, cwd?: string): SessionState {
     const sessionId = id ?? 'demo-session-' + String(nextSession++)
@@ -236,6 +262,7 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
     if (!workspace.sessionIds.includes(sessionId)) workspace.sessionIds.unshift(sessionId)
     workspace.updatedAt = new Date().toISOString()
     if (!workspaces.includes(workspace)) workspaces.push(workspace)
+    emitAccessUpsert(accessGrant('session', sessionId, SESSION_ACCESS_ACTIONS))
     logEvent(log, { kind: 'session-created', sessionId })
     return session
   }
@@ -585,6 +612,7 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
             updatedAt: now,
           }
           workspaces.unshift(workspace)
+          emitAccessUpsert(accessGrant('workspace', workspace.workspaceId, WORKSPACE_ACCESS_ACTIONS))
           emitWorkspaceUpsert()
           return { workspace, created: true }
         }
@@ -711,8 +739,13 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
             return cleanup
           }
         case 'remoteAccess/follow':
-          stream.emit({ type: 'baseline', owner: true })
-          return () => {}
+          stream.emit({ type: 'baseline', owner: false, grants: accessBaseline() })
+          remoteAccessClients.add(stream.emit)
+          {
+            const cleanup = (): void => { remoteAccessClients.delete(stream.emit) }
+            stream.signal.addEventListener('abort', cleanup, { once: true })
+            return cleanup
+          }
         case 'terminal/watch':
           stream.emit([])
           return () => {}
@@ -755,6 +788,7 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
       eventClients.clear()
       statusClients.clear()
       workspaceClients.clear()
+      remoteAccessClients.clear()
       if (ownsWorkspace) {
         try { rmSync(workspacePath, { recursive: true, force: true }) } catch { /* best effort */ }
       }

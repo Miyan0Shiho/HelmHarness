@@ -81,7 +81,7 @@ async function createNativeSession(page: Page, url: string, cwd: string): Promis
 
 async function openNativeSettings(page: Page): Promise<void> {
   await page.locator('[data-helm-no-key-guide] button').click()
-  await page.locator('[data-helm-settings]').waitFor({ timeout: 10_000 })
+  await page.getByRole('heading', { name: 'HelmHarness 模型' }).waitFor({ timeout: 10_000 })
 }
 
 async function main(): Promise<void> {
@@ -106,6 +106,12 @@ async function main(): Promise<void> {
     await page.goto(host.url + '/', { waitUntil: 'load', timeout: 30_000 })
     await page.locator('[data-composer-input][contenteditable="true"]').last().waitFor({ timeout: 25_000 })
     await page.waitForTimeout(600)
+    const indexHtml = await page.content()
+    assert(indexHtml.includes('"owner":false') && indexHtml.includes('"grants":[]'), 'product index injects a conservative non-owner baseline')
+    assert(!indexHtml.includes('"owner":true'), 'product index never claims owner access')
+    const nativeNew = page.locator('button[aria-label*="新建会话"]').first()
+    await nativeNew.waitFor({ state: 'attached', timeout: 10_000 })
+    assert(await nativeNew.isEnabled(), 'fixture workspace grant keeps the native New Session action enabled')
 
     // 1. No-key guidance is native, and the native settings page is reachable from it.
     await page.locator('[data-helm-no-key-guide]').waitFor({ timeout: 10_000 })
@@ -174,6 +180,9 @@ async function main(): Promise<void> {
     assert(await page.locator('[data-approval-key]').count() === 1, 'second session owns its own pending approval')
     await page.reload({ waitUntil: 'load', timeout: 30_000 })
     await page.locator('[data-approval-key]').waitFor({ timeout: 20_000 })
+    // The restored active session can race the replayed waterfall; target B
+    // explicitly before asserting its re-delivered detail.
+    await page.locator('[data-row-key="session:' + sessionB + '"]').click()
     await page.waitForFunction(
       () => (document.querySelector('[data-helm-approval-detail]')?.textContent ?? '').includes('/tmp/helm-native-approval-b'),
       null,
@@ -284,7 +293,7 @@ async function main(): Promise<void> {
     screenshots.push('native-no-key-prompt-390.png')
     await normalPage.screenshot({ path: join(outDir, 'native-no-key-prompt-390.png'), fullPage: true })
     await normalPage.locator('[data-helm-narrow-settings]').getByRole('button').click()
-    await normalPage.locator('[data-helm-settings]').waitFor({ timeout: 10_000 })
+    await normalPage.getByText('尚未配置 API key').waitFor({ timeout: 10_000 })
     assert((await normalPage.locator('[data-helm-settings]').innerText()).includes('尚未配置 API key'), 'narrow prompt opens the native model settings page')
     screenshots.push('native-no-key-390.png')
     await normalPage.screenshot({ path: join(outDir, 'native-no-key-390.png'), fullPage: true })
