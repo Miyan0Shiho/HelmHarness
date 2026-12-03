@@ -6,7 +6,7 @@ import { jsonValueSchema } from '../../web/server/contracts.ts';
 import { createDemoProvider } from './demo-provider.ts';
 import { createHttpServer } from './http.ts';
 import { createLocalRequestPolicy } from './request-policy.ts';
-import { createHarnessService } from './service.ts';
+import { createHarnessService, type CreateServiceOptions } from './service.ts';
 import type { HarnessService } from './service-contract.ts';
 import { SettingsStore } from './settings.ts';
 import { openHarnessStore } from './storage/index.ts';
@@ -17,6 +17,7 @@ export interface ApplicationOptions {
   readonly webRoot: string;
   readonly demo?: boolean;
   readonly environment?: NodeJS.ProcessEnv;
+  readonly providerFactory?: CreateServiceOptions['providerFactory'];
   readonly backendFactory: (service: HarnessService) => FrontendBackend & { dispose?(): Promise<void> };
 }
 
@@ -33,7 +34,8 @@ export async function createApplication(options: ApplicationOptions) {
     service = createHarnessService({
       store: database.store, settings, dataDir, defaultWorkspace: resolve(options.workspace),
       demo: options.demo ?? false,
-      ...(options.demo ? { providerFactory: createDemoProvider } : {}),
+      ...(options.providerFactory !== undefined ? { providerFactory: options.providerFactory }
+        : options.demo ? { providerFactory: createDemoProvider } : {}),
     });
     const permitted = createLocalRequestPolicy();
     backend = options.backendFactory(service);

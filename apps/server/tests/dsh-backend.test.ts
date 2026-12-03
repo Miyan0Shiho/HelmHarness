@@ -155,6 +155,7 @@ class FakeService implements HarnessService {
     const approvals = [...this.pendingApprovals.values()].filter(item => item.sessionId === input.sessionId);
     return {
       session: record,
+      lastSeq: this.logs.get(input.sessionId)?.at(-1)?.seq ?? 0,
       messages,
       checkpoint: null,
       approvals,
@@ -1405,9 +1406,20 @@ test('native shell access and reading metadata follow actual completions without
   const reading = capture(backend, 'sessionStatus/follow', args({}));
   let reconnect: Capture | undefined;
   try {
-    assert.deepEqual(access.items[0], { type: 'baseline', owner: true });
+    await waitFor(() => access.items.length > 0, 'access baseline');
+    const baseline = objectOf(access.items[0]);
+    assert.equal(baseline['owner'], false);
+    assert.match(JSON.stringify(baseline), /settings\/describe/);
+    assert.doesNotMatch(JSON.stringify(baseline), /workspace\/(rename|delete|create)/);
     assert.deepEqual(reading.items[0], { type: 'baseline', items: [] });
     await fake.createSession({ sessionId: 'reading', cwd: workspace });
+    await waitFor(() => access.items.some(item => typeOf(item) === 'upsert'), 'new session access');
+    const grants = access.items.filter(item => typeOf(item) === 'upsert').map(item => objectOf(objectOf(item)['grant']));
+    const sessionGrant = grants.find(grant => objectOf(grant['resource'])['id'] === 'reading');
+    assert.ok(sessionGrant);
+    assert.ok(arrayOf(sessionGrant['actions']).includes('session/prompt'));
+    assert.ok(arrayOf(sessionGrant['actions']).includes('session/cancel'));
+    assert.doesNotMatch(JSON.stringify(grants), /session\/fork|session\/rename|workspace\/(rename|delete|pin)/);
     const { run } = await fake.submit({ sessionId: 'reading', requestId: 'reading-request', text: 'hello' });
     fake.emitAssistant('reading', run.runId, { content: 'complete' });
     fake.emitTerminal('reading', run.runId, 'completed', null, 'stop');

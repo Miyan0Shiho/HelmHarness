@@ -138,11 +138,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     async getSession({ sessionId }): Promise<SessionView> {
       ensureOpen();
       const record = await session(sessionId);
+      const lastSeq = await store.lastEventSeq(sessionId);
       const snapshot = await store.loadSession(sessionId);
       const approvals = await store.listPendingApprovals(sessionId);
       const compaction = entries.get(sessionId)?.compaction;
       return {
-        session: record, messages: snapshot.messages, checkpoint: snapshot.checkpoint, approvals,
+        session: record, lastSeq, messages: snapshot.messages, checkpoint: snapshot.checkpoint, approvals,
         activity: snapshot.activeRun !== null ? { kind: 'run', run: snapshot.activeRun }
           : compaction != null ? { kind: 'compaction', compactionId: compaction.compactionId }
           : { kind: 'idle' },

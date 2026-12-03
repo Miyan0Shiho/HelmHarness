@@ -25,6 +25,7 @@ test('journal preserves request and historical model identity without changing t
   const store = storeAt(tempDir());
   try {
     await store.createSession({ sessionId: 'metadata-session', cwd: '/tmp' });
+    assert.equal(await store.lastEventSeq('metadata-session'), 0);
     await store.reserveRun({ sessionId: 'metadata-session', runId: 'metadata-run', requestId: 'durable-request', at: 1 });
     const user = await store.appendEvent(parseRuntimeEvent({
       ...userEvent('metadata-session', 'metadata-run', 'metadata-user', 2), requestId: 'durable-request',
@@ -37,6 +38,7 @@ test('journal preserves request and historical model identity without changing t
     assert.equal(Reflect.get(assistant.event, 'providerId'), 'historical-provider');
     const reloaded = await store.listEvents({ sessionId: 'metadata-session' });
     assert.deepEqual(reloaded, [user, assistant]);
+    assert.equal(await store.lastEventSeq('metadata-session'), assistant.seq);
     assert.equal((await store.loadSession('metadata-session')).messages.length, 2);
     assert.equal((await store.getSession('metadata-session'))?.title, 'hello');
   } finally { store.close(); }

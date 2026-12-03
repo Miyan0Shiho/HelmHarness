@@ -145,6 +145,18 @@ function workspaceIdOf(path: string): string {
   return 'ws-' + createHash('sha1').update(path).digest('hex').slice(0, 16);
 }
 
+function accessGrants(record: SessionRecord): JsonValue[] {
+  return [
+    { resource: { kind: 'session', id: record.sessionId }, actions: [
+      'session/prompt', 'session/cancel', 'session/page', 'session/events', 'session/follow',
+      'session/state', 'session/wait', 'session/control', 'session/projections',
+      'session/observeEvent', 'session/observeState', 'session/observeProjections',
+      'session/modelCatalog', 'sessionStatus/mark',
+    ] },
+    { resource: { kind: 'workspace', id: workspaceIdOf(record.cwd) }, actions: ['session/create'] },
+  ];
+}
+
 function isoTime(value: number): string {
   return new Date(value).toISOString();
 }
@@ -167,6 +179,7 @@ class DshBackendImpl implements DshBackend {
   private readonly approvalFlows = new Map<string, ApprovalFlow>();
   private readonly readingStates = new Map<string, SessionReadingState>();
   private readonly readingClients = new Set<DshStreamOptions>();
+  private readonly accessClients = new Set<ControlClient>();
   private readonly streamCleanups = new Set<() => void>();
   private readonly unsubscribeService: () => void;
   private readonly startedAt = new Date();
@@ -248,9 +261,7 @@ class DshBackendImpl implements DshBackend {
           cleanup = this.openEvents(payload, options);
           break;
         case 'remoteAccess/follow':
-          parsePayload(emptyRequestSchema, payload, method);
-          options.emit({ type: 'baseline', owner: true });
-          cleanup = () => {};
+          cleanup = this.openAccess(payload, options);
           break;
         case 'sessionStatus/follow':
           parsePayload(emptyRequestSchema, payload, method);
@@ -319,6 +330,7 @@ class DshBackendImpl implements DshBackend {
     this.approvalFlows.clear();
     this.readingStates.clear();
     this.readingClients.clear();
+    this.accessClients.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -852,10 +864,42 @@ class DshBackendImpl implements DshBackend {
   }
 
   private async sessionAdded(record: SessionRecord): Promise<void> {
+    for (const grant of accessGrants(record)) {
+      for (const client of this.accessClients) {
+        const frame: JsonValue = { type: 'upsert', grant };
+        if (client.ready) client.emit(frame);
+        else client.buffer.push(frame);
+      }
+    }
     const state = await this.stateForRecord(record);
     await state.ready();
     this.emitEvent('api-session/added', [this.summaryOf(state)]);
     void this.broadcastWorkspace(record.cwd);
+  }
+
+  private openAccess(payload: unknown, options: DshStreamOptions): () => void {
+    parsePayload(emptyRequestSchema, payload, 'remoteAccess/follow');
+    const client: ControlClient = { emit: options.emit, ready: false, buffer: [] };
+    this.accessClients.add(client);
+    void (async () => {
+      try {
+        const sessions = await this.service.listSessions();
+        if (options.signal.aborted || !this.accessClients.has(client)) return;
+        options.emit({ type: 'baseline', owner: false, grants: [
+          { resource: { kind: 'global' }, actions: [
+            'settings/describe', 'session/create', 'session/list', 'workspace/list',
+          ] },
+          { resource: { kind: 'workspace', id: workspaceIdOf(this.service.info().defaultWorkspace) }, actions: ['session/create'] },
+          ...sessions.flatMap(accessGrants),
+        ] });
+        client.ready = true;
+        for (const frame of client.buffer.splice(0)) options.emit(frame);
+      } catch {
+        options.end({ code: 'gateway/service-unavailable', message: 'Access snapshot is unavailable.' });
+        this.accessClients.delete(client);
+      }
+    })();
+    return () => { this.accessClients.delete(client); };
   }
 
   private hooks(): {

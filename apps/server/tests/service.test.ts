@@ -79,6 +79,8 @@ test('service executes approved file tool, pairs its result, deduplicates and re
     assert.equal(readFileSync(join(f.directory, 'result.txt'), 'utf8'), 'real approved result');
     assert.equal(final.messages.filter(message => message.role === 'tool').length, 1);
     const journal = await f.service.events({ sessionId: id });
+    assert.equal(final.lastSeq, journal.at(-1)?.seq);
+    assert.deepEqual(await f.service.events({ sessionId: id, afterSeq: final.lastSeq }), []);
     const user = journal.find(record => record.event.type === 'message.user')?.event;
     const assistant = journal.find(record => record.event.type === 'message.assistant')?.event;
     assert.equal(user?.type === 'message.user' ? user.requestId : null, 'request-1');

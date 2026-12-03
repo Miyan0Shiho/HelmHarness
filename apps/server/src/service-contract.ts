@@ -13,6 +13,8 @@ export type SessionActivity =
 
 export interface SessionView {
   readonly session: SessionRecord;
+  /** Durable cursor captured before reading the projection; resume streams after this value. */
+  readonly lastSeq: number;
   readonly messages: readonly HistoryMessage[];
   readonly checkpoint: CompactionCheckpoint | null;
   readonly approvals: readonly ApprovalRequest[];

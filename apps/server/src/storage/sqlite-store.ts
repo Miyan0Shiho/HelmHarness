@@ -657,6 +657,16 @@ export class SqliteStore implements Store {
     };
   }
 
+  async lastEventSeq(sessionId: string): Promise<number> {
+    const id = parseInput(IdSchema, 'lastEventSeq', sessionId);
+    this.#assertOpen();
+    const row = this.#db.prepare<[string], { seq: number }>(
+      'SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?',
+    ).get(id);
+    if (row === undefined) throw new RuntimeError('STORE_FAILURE', 'Could not read session cursor.');
+    return row.seq;
+  }
+
   async listEvents(options: ListEventsOptions): Promise<StoredRuntimeEvent[]> {
     const parsed = parseInput(ListEventsSchema, 'listEvents', options);
     this.#assertOpen();
