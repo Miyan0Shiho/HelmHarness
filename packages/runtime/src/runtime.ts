@@ -1,0 +1,1191 @@
+import type {
+  ApprovalDecision,
+  ApprovalRequest,
+  RunOutcome,
+  RunRecord,
+  RunStatus,
+} from './domain/run.js';
+import type { CompactionCheckpoint, CompactionOutcome, CompactionSkipReason } from './domain/compaction.js';
+import type { RuntimeEvent, StoredRuntimeEvent } from './domain/events.js';
+import type {
+  AssistantMessage,
+  FinishReason,
+  HistoryMessage,
+  ToolCall,
+  ToolMessage,
+} from './domain/messages.js';
+import { ProviderError, RuntimeError, isAbortError, serializeError } from './domain/errors.js';
+import { assertAssistantMessage } from './domain/assistant-turn.js';
+import type { SessionSnapshot, Store } from './ports/store.js';
+import type { Provider, ProviderRequest } from './ports/provider.js';
+import type { ToolDefinition, ToolRegistry, PreparedToolCall, ToolResult } from './ports/tools.js';
+import type { Clock, IdFactory } from './ports/clock.js';
+import { systemClock, systemIds } from './ports/clock.js';
+import {
+  DEFAULT_COMPACTION_CONFIG,
+  buildSummaryMessages,
+  planCompaction,
+  type CompactionConfig,
+} from './context/compaction.js';
+import { buildModelMessages } from './context/projection.js';
+import { estimateTokens } from './internal/estimate.js';
+import {
+  collectHistoricalToolCallIds,
+  validateToolCalls,
+} from './loop/tool-validation.js';
+
+export interface RuntimeConfig {
+  readonly model: string;
+  readonly systemPrompt: string;
+  readonly maxSteps: number;
+  /** Cancel waits this long for in-flight tools, then finalizes anyway. */
+  readonly cancelTimeoutMs: number;
+  readonly compaction: CompactionConfig;
+}
+
+export interface RuntimeConfigOverrides {
+  readonly model?: string;
+  readonly systemPrompt?: string;
+  readonly maxSteps?: number;
+  readonly cancelTimeoutMs?: number;
+  readonly compaction?: Partial<CompactionConfig>;
+}
+
+export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
+  model: 'deepseek-chat',
+  systemPrompt:
+    'You are HelmHarness, a local general-purpose agent. Use tools when they are useful, keep answers concise and accurate, and never claim a tool succeeded unless its result says so.',
+  maxSteps: 32,
+  cancelTimeoutMs: 10_000,
+  compaction: DEFAULT_COMPACTION_CONFIG,
+};
+
+export interface SubmitInput {
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly text: string;
+}
+
+export interface RunHandle {
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly requestId: string;
+  /** True when (sessionId, requestId) was already reserved. */
+  readonly duplicate: boolean;
+  /** False when the duplicate belongs to another process and cannot be awaited locally. */
+  readonly owned: boolean;
+  readonly done: Promise<RunOutcome>;
+}
+
+export interface CompactInput {
+  readonly sessionId: string;
+  readonly requestId: string;
+}
+
+export interface CompactionHandle {
+  readonly compactionId: string;
+  readonly sessionId: string;
+  readonly done: Promise<CompactionOutcome>;
+}
+
+export interface ApprovalResolution {
+  readonly approvalId: string;
+  readonly decision: 'approve' | 'deny';
+  readonly reason?: string | null;
+}
+
+export type RuntimeEventListener = (event: StoredRuntimeEvent) => void;
+
+export interface RuntimeDeps {
+  readonly store: Store;
+  readonly provider: Provider;
+  readonly tools: ToolRegistry;
+  readonly clock?: Clock;
+  readonly ids?: IdFactory;
+  readonly config?: RuntimeConfigOverrides;
+}
+
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolver) => {
+    resolve = resolver;
+  });
+  return { promise, resolve };
+}
+
+interface ApprovalDecisionResult {
+  readonly approvalId: string;
+  readonly decision: ApprovalDecision;
+  readonly reason: string | null;
+}
+
+interface PendingApproval {
+  readonly request: ApprovalRequest;
+  readonly run: ActiveRun;
+  decided: boolean;
+  readonly resolve: (result: { decision: ApprovalDecision; reason: string | null }) => void;
+}
+
+interface ActiveRun {
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly createdAt: number;
+  status: RunStatus;
+  terminal: boolean;
+  stopRequested: boolean;
+  readonly abort: AbortController;
+  readonly completion: Promise<RunOutcome>;
+  readonly resolveCompletion: (outcome: RunOutcome) => void;
+  eventCounter: number;
+  finishReason: FinishReason | null;
+  error: import('./domain/errors.js').SerializedError | null;
+  readonly pendingApprovals: Map<string, PendingApproval>;
+}
+
+interface CompactionState {
+  readonly compactionId: string;
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly abort: AbortController;
+  readonly completion: Promise<CompactionOutcome>;
+  readonly resolveCompletion: (outcome: CompactionOutcome) => void;
+  eventCounter: number;
+  terminal: boolean;
+}
+
+/**
+ * Owns every run's lifecycle: reserve/dedupe, provider streaming, tool
+ * approval and execution, cancellation and compaction. Transports (HTTP/SSE)
+ * only invoke these methods and observe published events.
+ */
+export class AgentRuntime {
+  private readonly store: Store;
+  private readonly provider: Provider;
+  private readonly tools: ToolRegistry;
+  private readonly clock: Clock;
+  private readonly ids: IdFactory;
+  private readonly config: RuntimeConfig;
+
+  private readonly runs = new Map<string, ActiveRun>();
+  private readonly activeBySession = new Map<string, ActiveRun>();
+  private readonly requestIndex = new Map<string, string>();
+  private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private readonly listeners = new Set<RuntimeEventListener>();
+  private readonly sessionLocks = new Map<string, Promise<void>>();
+
+  private readonly compactions = new Map<string, CompactionState>();
+  private readonly activeCompactionBySession = new Map<string, string>();
+  private readonly compactionByRequest = new Map<string, CompactionHandle>();
+
+  constructor(deps: RuntimeDeps) {
+    this.store = deps.store;
+    this.provider = deps.provider;
+    this.tools = deps.tools;
+    this.clock = deps.clock ?? systemClock;
+    this.ids = deps.ids ?? systemIds;
+    const overrides = deps.config ?? {};
+    this.config = {
+      model: overrides.model ?? DEFAULT_RUNTIME_CONFIG.model,
+      systemPrompt: overrides.systemPrompt ?? DEFAULT_RUNTIME_CONFIG.systemPrompt,
+      maxSteps: overrides.maxSteps ?? DEFAULT_RUNTIME_CONFIG.maxSteps,
+      cancelTimeoutMs: overrides.cancelTimeoutMs ?? DEFAULT_RUNTIME_CONFIG.cancelTimeoutMs,
+      compaction: { ...DEFAULT_COMPACTION_CONFIG, ...overrides.compaction },
+    };
+  }
+
+  subscribe(listener: RuntimeEventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  getRun(runId: string): RunRecord | null {
+    const run = this.runs.get(runId);
+    if (run === undefined) return null;
+    return {
+      runId: run.runId,
+      sessionId: run.sessionId,
+      requestId: run.requestId,
+      status: run.status,
+      createdAt: run.createdAt,
+      updatedAt: this.clock.now(),
+      error: run.error,
+    };
+  }
+
+  async submit(input: SubmitInput): Promise<RunHandle> {
+    requireNonEmpty(input.sessionId, 'sessionId');
+    requireNonEmpty(input.requestId, 'requestId');
+    requireNonEmpty(input.text, 'text');
+    const sessionId = input.sessionId;
+    const requestId = input.requestId;
+
+    return this.withSessionLock(sessionId, async () => {
+      const key = requestKey(sessionId, requestId);
+      const indexed = this.requestIndex.get(key);
+      if (indexed !== undefined) {
+        const existing = this.runs.get(indexed);
+        if (existing !== undefined) return this.handleFor(existing, true);
+      }
+
+      const busy = this.activeBySession.get(sessionId);
+      if (busy !== undefined) {
+        throw new RuntimeError('SESSION_BUSY', `Session "${sessionId}" already has an active run`, {
+          activeRunId: busy.runId,
+        });
+      }
+
+      const runId = this.ids.runId();
+      const at = this.clock.now();
+      let reservation;
+      try {
+        reservation = await this.store.reserveRun({ runId, sessionId, requestId, at });
+      } catch (error) {
+        throw new RuntimeError(
+          'STORE_FAILURE',
+          `Failed to reserve run: ${messageOf(error)}`,
+          null,
+        );
+      }
+
+      if (reservation.kind === 'busy') {
+        throw new RuntimeError('SESSION_BUSY', `Session "${sessionId}" already has an active run`, {
+          activeRunId: reservation.activeRun.runId,
+        });
+      }
+
+      if (reservation.kind === 'existing') {
+        const local = this.runs.get(reservation.run.runId);
+        if (local !== undefined) return this.handleFor(local, true);
+        return {
+          runId: reservation.run.runId,
+          sessionId,
+          requestId,
+          duplicate: true,
+          owned: false,
+          done: Promise.resolve(outcomeFromRecord(reservation.run)),
+        };
+      }
+
+      const run = this.createActiveRun(reservation.run);
+      this.runs.set(run.runId, run);
+      this.activeBySession.set(sessionId, run);
+      this.requestIndex.set(key, run.runId);
+
+      void this.executeRun(run, input.text).catch((error: unknown) => {
+        if (run.terminal) return;
+        void this.finish(run, 'failed', serializeError(error), null, 'internal_error');
+      });
+
+      return this.handleFor(run, false);
+    });
+  }
+
+  async cancel(runId: string): Promise<RunOutcome> {
+    const run = this.runs.get(runId);
+    if (run === undefined) {
+      throw new RuntimeError('RUN_NOT_FOUND', `Run "${runId}" was not created by this runtime`);
+    }
+    if (run.terminal) {
+      return run.completion;
+    }
+
+    run.stopRequested = true;
+    run.abort.abort();
+    this.resolvePendingApprovals(run, 'cancelled', 'Run cancelled');
+    run.pendingApprovals.clear();
+
+    const timedOut = await raceWithTimeout(run.completion, this.config.cancelTimeoutMs);
+    if (timedOut === TIMED_OUT) {
+      // A tool may ignore AbortSignal. Finalize anyway; late results are
+      // dropped by the terminal guard and are never recorded as success.
+      await this.finish(run, 'cancelled', null, null, 'cancelled_after_timeout');
+    }
+    return run.completion;
+  }
+
+  async resolveApproval(input: ApprovalResolution): Promise<void> {
+    requireNonEmpty(input.approvalId, 'approvalId');
+    const pending = this.pendingApprovals.get(input.approvalId);
+    if (pending === undefined) {
+      throw new RuntimeError('APPROVAL_NOT_FOUND', `Approval "${input.approvalId}" is not pending`);
+    }
+    if (pending.decided) {
+      throw new RuntimeError(
+        'APPROVAL_ALREADY_RESOLVED',
+        `Approval "${input.approvalId}" was already resolved`,
+      );
+    }
+    if (pending.run.terminal) {
+      throw new RuntimeError(
+        'RUN_ALREADY_FINISHED',
+        `Run "${pending.run.runId}" has already finished`,
+      );
+    }
+    pending.decided = true;
+    pending.resolve({
+      decision: input.decision === 'approve' ? 'approved' : 'denied',
+      reason: input.reason ?? null,
+    });
+  }
+
+  async compact(input: CompactInput): Promise<CompactionHandle> {
+    requireNonEmpty(input.sessionId, 'sessionId');
+    requireNonEmpty(input.requestId, 'requestId');
+    const sessionId = input.sessionId;
+    const requestId = input.requestId;
+
+    return this.withSessionLock(sessionId, async () => {
+      const key = requestKey(sessionId, requestId);
+      const existing = this.compactionByRequest.get(key);
+      if (existing !== undefined) return existing;
+
+      if (this.activeBySession.has(sessionId)) {
+        throw new RuntimeError(
+          'COMPACTION_BUSY',
+          `Session "${sessionId}" has an active run; compaction must wait until it finishes`,
+        );
+      }
+      if (this.activeCompactionBySession.has(sessionId)) {
+        throw new RuntimeError(
+          'COMPACTION_BUSY',
+          `Session "${sessionId}" already has an active compaction`,
+        );
+      }
+
+      const compactionId = this.ids.compactionId();
+      const abort = new AbortController();
+      const deferred = createDeferred<CompactionOutcome>();
+      const state: CompactionState = {
+        compactionId,
+        sessionId,
+        requestId,
+        abort,
+        completion: deferred.promise,
+        resolveCompletion: deferred.resolve,
+        eventCounter: 0,
+        terminal: false,
+      };
+      this.compactions.set(compactionId, state);
+      this.activeCompactionBySession.set(sessionId, compactionId);
+      const handle: CompactionHandle = {
+        compactionId,
+        sessionId,
+        done: deferred.promise,
+      };
+      this.compactionByRequest.set(key, handle);
+
+      void this.executeCompaction(state).catch(() => {
+        // executeCompaction resolves its completion in all normal paths; this
+        // guards only against an unexpected throw after resolution.
+        if (!state.terminal) {
+          this.completeCompaction(state, {
+            status: 'failed',
+            compactionId,
+            sessionId,
+            error: serializeError(new RuntimeError('INTERNAL', 'Compaction failed unexpectedly')),
+          });
+        }
+      });
+
+      return handle;
+    });
+  }
+
+  async cancelCompaction(compactionId: string): Promise<CompactionOutcome> {
+    const state = this.compactions.get(compactionId);
+    if (state === undefined) {
+      throw new RuntimeError(
+        'COMPACTION_NOT_FOUND',
+        `Compaction "${compactionId}" was not created by this runtime`,
+      );
+    }
+    if (!state.terminal) state.abort.abort();
+    return state.completion;
+  }
+
+  async close(): Promise<void> {
+    const runOutcomes: Promise<RunOutcome>[] = [];
+    for (const run of [...this.activeBySession.values()]) {
+      run.stopRequested = true;
+      run.abort.abort();
+      this.resolvePendingApprovals(run, 'cancelled', 'Runtime closed');
+      runOutcomes.push(run.completion);
+    }
+    for (const state of this.compactions.values()) {
+      if (!state.terminal) state.abort.abort();
+    }
+    await Promise.allSettled(runOutcomes);
+    await Promise.allSettled([...this.compactions.values()].map((state) => state.completion));
+    this.listeners.clear();
+  }
+
+  // -------------------------------------------------------------------------
+  // Run lifecycle
+
+  private createActiveRun(record: RunRecord): ActiveRun {
+    const deferred = createDeferred<RunOutcome>();
+    return {
+      runId: record.runId,
+      sessionId: record.sessionId,
+      requestId: record.requestId,
+      createdAt: record.createdAt,
+      status: record.status,
+      terminal: false,
+      stopRequested: false,
+      abort: new AbortController(),
+      completion: deferred.promise,
+      resolveCompletion: deferred.resolve,
+      eventCounter: 0,
+      finishReason: null,
+      error: null,
+      pendingApprovals: new Map(),
+    };
+  }
+
+  private handleFor(run: ActiveRun, duplicate: boolean): RunHandle {
+    return {
+      runId: run.runId,
+      sessionId: run.sessionId,
+      requestId: run.requestId,
+      duplicate,
+      owned: true,
+      done: run.completion,
+    };
+  }
+
+  private async executeRun(run: ActiveRun, text: string): Promise<void> {
+    try {
+      await this.transition(run, 'running', 'submitted');
+      await this.appendRunEvent(run, {
+        ...this.runEventBase(run),
+        type: 'message.user',
+        message: { role: 'user', content: text },
+      });
+      const snapshot = await this.loadSession(run.sessionId);
+      await this.runLoop(run, snapshot);
+    } catch (error) {
+      if (run.terminal) return;
+      if (!run.stopRequested) run.abort.abort();
+      if (run.stopRequested) {
+        await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
+      } else {
+        await this.finish(run, 'failed', serializeError(error), null, 'run_failed');
+      }
+    }
+  }
+
+  private async runLoop(run: ActiveRun, snapshot: SessionSnapshot): Promise<void> {
+    const tools = this.tools.list();
+    const history: HistoryMessage[] = [...snapshot.messages];
+    const checkpoint = snapshot.checkpoint;
+    const existingToolCallIds = collectHistoricalToolCallIds(history);
+
+    for (let step = 0; step < this.config.maxSteps; step += 1) {
+      if (run.stopRequested) {
+        await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
+        return;
+      }
+
+      const messages = buildModelMessages(history, checkpoint);
+      const turn = await this.consumeProvider(run, {
+        model: this.config.model,
+        instructions: this.config.systemPrompt,
+        messages,
+        tools,
+      });
+      history.push(turn.message);
+
+      if (turn.message.toolCalls.length === 0) {
+        await this.finish(run, 'completed', null, turn.message.finishReason, 'completed');
+        return;
+      }
+
+      await this.executeToolGroup(run, turn.message, tools, history, existingToolCallIds);
+    }
+
+    throw new RuntimeError(
+      'TOOL_LOOP_LIMIT',
+      `Run exceeded the configured limit of ${this.config.maxSteps} model steps`,
+    );
+  }
+
+  private async consumeProvider(
+    run: ActiveRun,
+    request: ProviderRequest,
+  ): Promise<{ readonly message: AssistantMessage }> {
+    let terminal: AssistantMessage | null = null;
+    let usage: import('./domain/messages.js').TokenUsage | null = null;
+    const iterator = this.provider.stream(request, { signal: run.abort.signal })[Symbol.asyncIterator]();
+
+    try {
+      while (true) {
+        const next = await iterator.next();
+        if (run.stopRequested) {
+          await iterator.return?.();
+          throw new RuntimeError('INTERNAL', 'Run cancelled');
+        }
+        if (next.done) break;
+        const event = next.value;
+        switch (event.type) {
+          case 'content':
+            if (event.delta.length > 0) {
+              await this.appendRunEvent(run, {
+                ...this.runEventBase(run),
+                type: 'assistant.delta',
+                channel: 'content',
+                text: event.delta,
+              });
+            }
+            break;
+          case 'reasoning':
+            if (event.delta.length > 0) {
+              await this.appendRunEvent(run, {
+                ...this.runEventBase(run),
+                type: 'assistant.delta',
+                channel: 'reasoning',
+                text: event.delta,
+              });
+            }
+            break;
+          case 'usage':
+            usage = event.usage;
+            break;
+          case 'turn':
+            if (terminal !== null) {
+              throw new ProviderError('provider_protocol', 'Provider emitted more than one terminal turn');
+            }
+            terminal = assertAssistantMessage(event.message);
+            if (event.usage !== null) usage = event.usage;
+            break;
+        }
+      }
+    } catch (error) {
+      await iterator.return?.().catch(() => undefined);
+      throw error;
+    }
+
+    if (run.stopRequested) throw new RuntimeError('INTERNAL', 'Run cancelled');
+    if (terminal === null) {
+      throw new ProviderError('provider_protocol', 'Provider stream ended without a terminal turn');
+    }
+
+    await this.appendRunEvent(run, {
+      ...this.runEventBase(run),
+      type: 'message.assistant',
+      message: terminal,
+      usage,
+    });
+    return { message: terminal };
+  }
+
+  private async executeToolGroup(
+    run: ActiveRun,
+    assistant: AssistantMessage,
+    tools: readonly ToolDefinition[],
+    history: HistoryMessage[],
+    existingToolCallIds: Set<string>,
+  ): Promise<void> {
+    const validation = validateToolCalls(assistant.toolCalls, tools, existingToolCallIds);
+    if (validation.fatal !== null) throw validation.fatal;
+
+    for (const call of assistant.toolCalls) existingToolCallIds.add(call.id);
+
+    const closed = new Set<ToolCall>();
+    const close = async (call: ToolCall, content: string, isError: boolean): Promise<void> => {
+      if (closed.has(call)) return;
+      closed.add(call);
+      if (run.terminal) return;
+      const message: ToolMessage = {
+        role: 'tool',
+        toolCallId: call.id,
+        content,
+        isError,
+      };
+      await this.appendRunEvent(run, {
+        ...this.runEventBase(run),
+        type: 'tool.finished',
+        toolName: call.name,
+        message,
+      });
+      if (!run.terminal) history.push(message);
+    };
+
+    for (const call of assistant.toolCalls) {
+      const reason = validation.invalid.get(call.id);
+      if (reason !== undefined) {
+        await close(call, `Tool call was rejected before execution: ${reason}`, true);
+      }
+    }
+
+    try {
+      for (const item of validation.valid) {
+        if (run.stopRequested) {
+          await close(item.call, 'Tool execution cancelled before start.', true);
+          continue;
+        }
+
+        let prepared: PreparedToolCall;
+        try {
+          prepared = await this.tools.prepare(item.call, item.input);
+          if (prepared.call.id !== item.call.id || prepared.call.name !== item.call.name) {
+            throw new Error('ToolRegistry.prepare returned a different tool call');
+          }
+        } catch (error) {
+          await close(
+            item.call,
+            `Tool call was rejected before execution: ${messageOf(error)}`,
+            true,
+          );
+          continue;
+        }
+
+        let approvalId: string | null = null;
+        if (item.definition.requiresApproval) {
+          const approval = await this.requestApproval(run, item.call, item.input);
+          approvalId = approval.approvalId;
+          if (approval.decision === 'cancelled') {
+            await close(item.call, 'Tool execution cancelled while awaiting approval.', true);
+            continue;
+          }
+          if (approval.decision === 'denied') {
+            await close(
+              item.call,
+              approval.reason === null || approval.reason === ''
+                ? 'Tool execution denied by the user.'
+                : `Tool execution denied by the user: ${approval.reason}`,
+              true,
+            );
+            continue;
+          }
+        }
+
+        if (run.stopRequested) {
+          await close(item.call, 'Tool execution cancelled before start.', true);
+          continue;
+        }
+
+        // Persist the start event before any side effect. If this append
+        // fails, execution is skipped and the run fails.
+        await this.appendRunEvent(run, {
+          ...this.runEventBase(run),
+          type: 'tool.started',
+          toolCallId: item.call.id,
+          toolName: item.call.name,
+          input: item.input,
+          approvalId,
+        });
+
+        let result: ToolResult;
+        try {
+          result = await this.tools.execute(prepared, {
+            runId: run.runId,
+            sessionId: run.sessionId,
+            toolCallId: item.call.id,
+            signal: run.abort.signal,
+          });
+        } catch (error) {
+          if (run.stopRequested || isAbortError(error)) {
+            result = {
+              content:
+                'Tool execution was cancelled; any partial external effect is unknown and is not rolled back.',
+              isError: true,
+            };
+          } else {
+            result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
+          }
+        }
+
+        if (run.stopRequested) {
+          result = {
+            content:
+              'Tool execution was cancelled; any partial external effect is unknown and is not rolled back.',
+            isError: true,
+          };
+        }
+
+        await close(item.call, result.content, result.isError);
+      }
+    } finally {
+      if (!run.terminal) {
+        for (const call of assistant.toolCalls) {
+          if (!closed.has(call)) {
+            try {
+              await close(call, 'Tool call was not executed because the run aborted.', true);
+            } catch {
+              // Storage is already failing; the adapter's recovery path must
+              // close any remaining dangling tool calls at next startup.
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private async requestApproval(
+    run: ActiveRun,
+    call: ToolCall,
+    input: import('./domain/json.js').JsonValue,
+  ): Promise<ApprovalDecisionResult> {
+    const approvalId = this.ids.approvalId();
+    const request: ApprovalRequest = {
+      approvalId,
+      runId: run.runId,
+      sessionId: run.sessionId,
+      toolCallId: call.id,
+      toolName: call.name,
+      input,
+      createdAt: this.clock.now(),
+    };
+    const deferred = createDeferred<{ decision: ApprovalDecision; reason: string | null }>();
+    const pending: PendingApproval = {
+      request,
+      run,
+      decided: false,
+      resolve: deferred.resolve,
+    };
+    run.pendingApprovals.set(approvalId, pending);
+    this.pendingApprovals.set(approvalId, pending);
+
+    await this.transition(run, 'awaiting_approval', 'approval_requested');
+    await this.appendRunEvent(run, {
+      ...this.runEventBase(run),
+      type: 'approval.requested',
+      approvalId,
+      toolCallId: call.id,
+      toolName: call.name,
+      input,
+    });
+
+    const result = await deferred.promise;
+    run.pendingApprovals.delete(approvalId);
+    this.pendingApprovals.delete(approvalId);
+
+    await this.appendRunEvent(run, {
+      ...this.runEventBase(run),
+      type: 'approval.resolved',
+      approvalId,
+      decision: result.decision,
+      reason: result.reason,
+    });
+
+    if (!run.terminal && !run.stopRequested) {
+      await this.transition(
+        run,
+        'running',
+        result.decision === 'approved' ? 'approval_granted' : 'approval_denied',
+      );
+    }
+
+    return { approvalId, decision: result.decision, reason: result.reason };
+  }
+
+  // -------------------------------------------------------------------------
+  // Compaction
+
+  private async executeCompaction(state: CompactionState): Promise<void> {
+    try {
+      const snapshot = await this.loadSession(state.sessionId);
+      const plan = planCompaction(snapshot.messages, snapshot.checkpoint, this.config.compaction);
+      if (!plan.ok) {
+        await this.emitCompactionEvent(state, {
+          ...this.compactionEventBase(state),
+          type: 'compaction.skipped',
+          compactionId: state.compactionId,
+          reason: plan.reason,
+        });
+        this.completeCompaction(state, {
+          status: 'skipped',
+          compactionId: state.compactionId,
+          sessionId: state.sessionId,
+          reason: plan.reason,
+        });
+        return;
+      }
+
+      await this.emitCompactionEvent(state, {
+        ...this.compactionEventBase(state),
+        type: 'compaction.started',
+        compactionId: state.compactionId,
+        durableMessages: snapshot.messages.length,
+        estimatedTokens: plan.estimatedTokensBefore,
+      });
+
+      const summary = await this.summarize(
+        state,
+        buildSummaryMessages(plan.prefix, plan.priorSummary, this.config.compaction),
+      );
+
+      if (state.abort.signal.aborted) {
+        await this.finishCompactionCancelled(state);
+        return;
+      }
+
+      if (summary.trim() === '') {
+        await this.skipCompaction(state, 'empty_summary');
+        return;
+      }
+
+      const estimatedTokensAfter =
+        estimateTokens(summary) + plan.estimatedSuffixTokens + 8;
+      if (estimatedTokensAfter >= plan.estimatedTokensBefore) {
+        await this.skipCompaction(state, 'no_shrink');
+        return;
+      }
+
+      const checkpoint: CompactionCheckpoint = {
+        checkpointId: this.ids.checkpointId(),
+        sessionId: state.sessionId,
+        summary,
+        cutIndex: plan.cutIndex,
+        coveredMessages: plan.cutIndex,
+        createdAt: this.clock.now(),
+        estimatedTokensBefore: plan.estimatedTokensBefore,
+        estimatedTokensAfter,
+      };
+
+      await this.emitCompactionEvent(state, {
+        ...this.compactionEventBase(state),
+        type: 'compaction.completed',
+        compactionId: state.compactionId,
+        checkpoint,
+      });
+      this.completeCompaction(state, {
+        status: 'compacted',
+        compactionId: state.compactionId,
+        sessionId: state.sessionId,
+        checkpoint,
+      });
+    } catch (error) {
+      if (state.abort.signal.aborted) {
+        await this.finishCompactionCancelled(state);
+        return;
+      }
+      const serialized = serializeError(error);
+      try {
+        await this.emitCompactionEvent(state, {
+          ...this.compactionEventBase(state),
+          type: 'compaction.failed',
+          compactionId: state.compactionId,
+          reason: serialized.message,
+          error: serialized,
+        });
+      } catch {
+        // Keep the outcome authoritative even when the store is unavailable.
+      }
+      this.completeCompaction(state, {
+        status: 'failed',
+        compactionId: state.compactionId,
+        sessionId: state.sessionId,
+        error: serialized,
+      });
+    } finally {
+      if (this.activeCompactionBySession.get(state.sessionId) === state.compactionId) {
+        this.activeCompactionBySession.delete(state.sessionId);
+      }
+    }
+  }
+
+  private async summarize(
+    state: CompactionState,
+    messages: readonly import('./domain/messages.js').ModelMessage[],
+  ): Promise<string> {
+    let terminal: AssistantMessage | null = null;
+    for await (const event of this.provider.stream(
+      {
+        model: this.config.model,
+        instructions: this.config.compaction.summaryInstructions,
+        messages,
+        tools: [],
+      },
+      { signal: state.abort.signal },
+    )) {
+      if (event.type === 'turn') {
+        if (terminal !== null) {
+          throw new ProviderError('provider_protocol', 'Summary provider emitted two terminal turns');
+        }
+        terminal = assertAssistantMessage(event.message);
+      }
+    }
+    if (terminal === null) {
+      throw new ProviderError('provider_protocol', 'Summary provider stream ended without a terminal turn');
+    }
+    if (terminal.toolCalls.length > 0) {
+      throw new ProviderError('provider_protocol', 'Summary provider returned tool calls');
+    }
+    return terminal.content;
+  }
+
+  private async skipCompaction(
+    state: CompactionState,
+    reason: CompactionSkipReason,
+  ): Promise<void> {
+    await this.emitCompactionEvent(state, {
+      ...this.compactionEventBase(state),
+      type: 'compaction.skipped',
+      compactionId: state.compactionId,
+      reason,
+    });
+    this.completeCompaction(state, {
+      status: 'skipped',
+      compactionId: state.compactionId,
+      sessionId: state.sessionId,
+      reason,
+    });
+  }
+
+  private async finishCompactionCancelled(state: CompactionState): Promise<void> {
+    try {
+      await this.emitCompactionEvent(state, {
+        ...this.compactionEventBase(state),
+        type: 'compaction.cancelled',
+        compactionId: state.compactionId,
+      });
+    } catch {
+      // The cancellation outcome still stands; the original history was
+      // never replaced because a checkpoint is only written on success.
+    }
+    this.completeCompaction(state, {
+      status: 'cancelled',
+      compactionId: state.compactionId,
+      sessionId: state.sessionId,
+    });
+  }
+
+  private completeCompaction(state: CompactionState, outcome: CompactionOutcome): void {
+    if (state.terminal) return;
+    state.terminal = true;
+    if (this.activeCompactionBySession.get(state.sessionId) === state.compactionId) {
+      this.activeCompactionBySession.delete(state.sessionId);
+    }
+    state.resolveCompletion(outcome);
+  }
+
+  // -------------------------------------------------------------------------
+  // Persistence, events and termination
+
+  private async loadSession(sessionId: string): Promise<SessionSnapshot> {
+    try {
+      return await this.store.loadSession(sessionId);
+    } catch (error) {
+      throw new RuntimeError('STORE_FAILURE', `Failed to load session: ${messageOf(error)}`);
+    }
+  }
+
+  private runEventBase(run: ActiveRun): {
+    readonly id: string;
+    readonly at: number;
+    readonly sessionId: string;
+    readonly runId: string;
+  } {
+    run.eventCounter += 1;
+    return {
+      id: `${run.runId}:${run.eventCounter}`,
+      at: this.clock.now(),
+      sessionId: run.sessionId,
+      runId: run.runId,
+    };
+  }
+
+  private compactionEventBase(state: CompactionState): {
+    readonly id: string;
+    readonly at: number;
+    readonly sessionId: string;
+    readonly runId: null;
+  } {
+    state.eventCounter += 1;
+    return {
+      id: `${state.compactionId}:${state.eventCounter}`,
+      at: this.clock.now(),
+      sessionId: state.sessionId,
+      runId: null,
+    };
+  }
+
+  private async appendRunEvent(run: ActiveRun, event: RuntimeEvent): Promise<void> {
+    if (run.terminal) return;
+    await this.appendAndPublish(event);
+  }
+
+  private async emitCompactionEvent(state: CompactionState, event: RuntimeEvent): Promise<void> {
+    if (state.terminal) return;
+    await this.appendAndPublish(event);
+  }
+
+  private async appendAndPublish(event: RuntimeEvent): Promise<void> {
+    let stored: StoredRuntimeEvent;
+    try {
+      stored = await this.store.appendEvent(event);
+    } catch (error) {
+      throw new RuntimeError(
+        'STORE_FAILURE',
+        `Failed to persist ${event.type}: ${messageOf(error)}`,
+      );
+    }
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(stored);
+      } catch {
+        // A subscriber must never break the run loop or block persistence.
+      }
+    }
+  }
+
+  private async transition(run: ActiveRun, status: RunStatus, reason: string): Promise<void> {
+    if (run.terminal) return;
+    await this.appendRunEvent(run, {
+      ...this.runEventBase(run),
+      type: 'run.status',
+      status,
+      reason,
+      error: null,
+      finishReason: null,
+    });
+    run.status = status;
+  }
+
+  private async finish(
+    run: ActiveRun,
+    status: Extract<RunStatus, 'completed' | 'failed' | 'cancelled' | 'interrupted'>,
+    error: import('./domain/errors.js').SerializedError | null,
+    finishReason: FinishReason | null,
+    reason: string,
+  ): Promise<void> {
+    if (run.terminal) return;
+    run.terminal = true;
+    run.status = status;
+    run.error = error;
+    run.finishReason = finishReason;
+
+    if (this.activeBySession.get(run.sessionId) === run) {
+      this.activeBySession.delete(run.sessionId);
+    }
+    this.resolvePendingApprovals(run, 'cancelled', 'Run finished');
+    run.pendingApprovals.clear();
+
+    try {
+      const stored = await this.store.appendEvent({
+        ...this.runEventBase(run),
+        type: 'run.status',
+        status,
+        reason,
+        error,
+        finishReason,
+      });
+      for (const listener of [...this.listeners]) {
+        try {
+          listener(stored);
+        } catch {
+          // ignore subscriber failures
+        }
+      }
+    } catch {
+      // Persisting the terminal event may fail; the in-memory ownership is
+      // still released and the run cannot be resumed or flipped.
+    }
+
+    run.resolveCompletion({
+      runId: run.runId,
+      sessionId: run.sessionId,
+      status,
+      error,
+      finishReason,
+    });
+  }
+
+  private resolvePendingApprovals(
+    run: ActiveRun,
+    decision: ApprovalDecision,
+    reason: string,
+  ): void {
+    for (const pending of run.pendingApprovals.values()) {
+      if (!pending.decided) {
+        pending.decided = true;
+        pending.resolve({ decision, reason });
+      }
+      this.pendingApprovals.delete(pending.request.approvalId);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Session serialisation (in-process). The Store still enforces atomicity
+  // across processes.
+
+  private async withSessionLock<T>(sessionId: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.sessionLocks.get(sessionId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate);
+    this.sessionLocks.set(sessionId, tail);
+    await previous.catch(() => undefined);
+    try {
+      return await action();
+    } finally {
+      release();
+      if (this.sessionLocks.get(sessionId) === tail) {
+        this.sessionLocks.delete(sessionId);
+      }
+    }
+  }
+}
+
+export function createRuntime(deps: RuntimeDeps): AgentRuntime {
+  return new AgentRuntime(deps);
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+
+const TIMED_OUT = Symbol('timed-out');
+
+async function raceWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T | typeof TIMED_OUT> {
+  if (timeoutMs <= 0) return TIMED_OUT;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function requireNonEmpty(value: string, field: string): void {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new RuntimeError('INVALID_INPUT', `${field} must be a non-empty string`);
+  }
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function requestKey(sessionId: string, requestId: string): string {
+  return `${sessionId}\u0000${requestId}`;
+}
+
+function outcomeFromRecord(record: RunRecord): RunOutcome {
+  return {
+    runId: record.runId,
+    sessionId: record.sessionId,
+    status: record.status,
+    error: record.error,
+    finishReason: null,
+  };
+}
+
+

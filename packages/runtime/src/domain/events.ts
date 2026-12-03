@@ -86,6 +86,12 @@ export interface CompactionCompletedEvent extends EventBase {
   readonly checkpoint: CompactionCheckpoint;
 }
 
+export interface CompactionSkippedEvent extends EventBase {
+  readonly type: 'compaction.skipped';
+  readonly compactionId: string;
+  readonly reason: import('./compaction.js').CompactionSkipReason;
+}
+
 export interface CompactionFailedEvent extends EventBase {
   readonly type: 'compaction.failed';
   readonly compactionId: string;
@@ -109,6 +115,7 @@ export type RuntimeEvent =
   | ApprovalResolvedEvent
   | CompactionStartedEvent
   | CompactionCompletedEvent
+  | CompactionSkippedEvent
   | CompactionFailedEvent
   | CompactionCancelledEvent;
 
