@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { z } from 'zod'
+import { z } from 'zod'
 import { BackendFailure, type FrontendBackend } from './backend.ts'
 import {
   cancelPayloadSchema,
@@ -48,11 +48,43 @@ export interface FixtureBackendOptions {
   readonly log?: (event: JsonObject) => void
 }
 
+/** One approval request projected as a native Remote Event waterfall. */
+export interface FixtureApprovalRequest {
+  readonly eventId: string
+  readonly agentId: string
+  readonly toolName: string
+  readonly callId?: string
+  readonly reason?: string
+}
+
+/** Test-only event injection used by the controlled REST fixture. */
+export interface FixtureApprovalEvents {
+  requestApproval(input: FixtureApprovalRequest): void
+  cancelApproval(eventId: string): void
+  seedToolCall(sessionId: string, input: {
+    readonly callId: string
+    readonly name: string
+    readonly arguments: string
+  }): void
+  completeToolCall(sessionId: string, callId: string, content: string, isError: boolean): void
+  onApprovalResult(listener: (eventId: string, value: unknown) => void): () => void
+}
+
 export interface FixtureBackend {
   readonly backend: FrontendBackend
   readonly workspacePath: string
+  readonly events: FixtureApprovalEvents
   dispose(): Promise<void>
 }
+
+const remoteEventResultSchema = z.object({
+  clientId: z.string(),
+  eventId: z.string(),
+  outcome: z.object({
+    kind: z.string(),
+    value: z.unknown().optional(),
+  }).passthrough(),
+}).passthrough()
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -169,6 +201,9 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
   const eventClients = new Set<Sink>()
   const statusClients = new Set<Sink>()
   const workspaceClients = new Set<Sink>()
+  const pendingApprovals = new Map<string, JsonObject>()
+  const approvalResultListeners = new Set<(eventId: string, value: unknown) => void>()
+  const seededToolCalls = new Map<string, { sessionId: string; turn: number; step: number }>()
   let nextSession = 1
 
   const defaultWorkspace: WorkspaceView = {
@@ -269,6 +304,91 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
       const frame: JsonValue = { type: 'upsert', workspace }
       for (const sink of workspaceClients) sink(frame)
     }
+  }
+
+  function requestApproval(input: FixtureApprovalRequest): void {
+    const frame: JsonObject = {
+      type: 'waterfall',
+      event: 'approval/request',
+      eventId: input.eventId,
+      agentId: input.agentId,
+      request: {
+        toolName: input.toolName,
+        ...(input.callId === undefined ? {} : { callId: input.callId }),
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+      },
+    }
+    pendingApprovals.set(input.eventId, frame)
+    for (const sink of eventClients) sink(frame)
+    const session = sessions.get(input.agentId)
+    if (session !== undefined) {
+      session.running = true
+      emitStatus(session, true)
+    }
+    logEvent(log, { kind: 'approval-request', eventId: input.eventId, agentId: input.agentId, toolName: input.toolName })
+  }
+
+  function cancelApproval(eventId: string): void {
+    pendingApprovals.delete(eventId)
+    for (const sink of eventClients) sink({ type: 'cancel', eventId })
+    logEvent(log, { kind: 'approval-cancel', eventId })
+  }
+
+  function seedToolCall(sessionId: string, input: { callId: string; name: string; arguments: string }): void {
+    const session = sessions.get(sessionId)
+    if (session === undefined) throw new BackendFailure('session/not-found', 'unknown session ' + sessionId)
+    const turn = session.nextTurn
+    const step = 0
+    seededToolCalls.set(input.callId, { sessionId, turn, step })
+    emitEvent(session, 'turn/start', { turn })
+    emitEvent(session, 'step/start', { turn, step })
+    emitEvent(session, 'assistant/message', {
+      turn,
+      step,
+      message: {
+        id: 'approval-assistant-' + input.callId,
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: input.callId, name: input.name, arguments: input.arguments }],
+        source: { kind: 'model', provider: 'fake-local', model: 'helm-fake-1' },
+      },
+      usage: null,
+      stream: [],
+    }, 'append')
+    emitEvent(session, 'tool/call', {
+      turn,
+      step,
+      callId: input.callId,
+      name: input.name,
+      arguments: input.arguments,
+    })
+    logEvent(log, { kind: 'seed-tool-call', sessionId, callId: input.callId, name: input.name })
+  }
+
+  function completeToolCall(sessionId: string, callId: string, content: string, isError: boolean): void {
+    const session = sessions.get(sessionId)
+    if (session === undefined) return
+    const seeded = seededToolCalls.get(callId) ?? { sessionId, turn: trafficTurn(sessionId), step: 0 }
+    emitEvent(session, 'tool/result', {
+      turn: seeded.turn,
+      step: seeded.step,
+      message: {
+        id: 'approval-tool-result-' + callId,
+        role: 'tool',
+        source: { kind: 'tool', callId },
+        toolCallId: callId,
+        content: [{ type: 'text', text: content }],
+        isError,
+      },
+    }, 'append')
+    emitEvent(session, 'step/end', { turn: seeded.turn, step: seeded.step })
+    emitEvent(session, 'turn/end', { turn: seeded.turn, reason: { kind: 'completed' } })
+    session.running = false
+    emitStatus(session, false)
+  }
+
+  function trafficTurn(sessionId: string): number {
+    const session = sessions.get(sessionId)
+    return Math.max(0, (session?.nextTurn ?? 1) - 1)
   }
 
   function replyChunks(text: string): { chunks: JsonObject[]; deltas: string[] } {
@@ -504,8 +624,19 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
           return null
         case 'account/reportNotificationEvent':
           return true
-        case '$events/result':
+        case '$events/result': {
+          const parsed = parsePayload(remoteEventResultSchema, requestPayload(payload), '$events/result')
+          pendingApprovals.delete(parsed.eventId)
+          logEvent(log, {
+            kind: 'approval-result',
+            eventId: parsed.eventId,
+            outcome: parsed.outcome.kind,
+            value: typeof parsed.outcome.value === 'string' ? parsed.outcome.value : null,
+          })
+          const value = parsed.outcome.kind === 'result' ? parsed.outcome.value : undefined
+          for (const listener of approvalResultListeners) listener(parsed.eventId, value)
           return null
+        }
         default:
           logEvent(log, { kind: 'rpc-unimplemented', method })
           throw new BackendFailure('fake-host/unimplemented', 'fake Host does not implement unary endpoint ' + method)
@@ -517,6 +648,9 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
         case '$events': {
           stream.emit({ type: 'ready', clientId: 'fake-client-' + randomUUID(), host: { home: '/home/helmharness' } })
           eventClients.add(stream.emit)
+          // Re-deliver unresolved waterfalls on every new event client so a
+          // reload/reconnect observes the same pending approval.
+          for (const frame of pendingApprovals.values()) stream.emit(frame)
           const cleanup = (): void => { eventClients.delete(stream.emit) }
           stream.signal.addEventListener('abort', cleanup, { once: true })
           return cleanup
@@ -591,9 +725,21 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
     },
   }
 
+  const events: FixtureApprovalEvents = {
+    requestApproval,
+    cancelApproval,
+    seedToolCall,
+    completeToolCall,
+    onApprovalResult(listener) {
+      approvalResultListeners.add(listener)
+      return () => { approvalResultListeners.delete(listener) }
+    },
+  }
+
   return {
     backend,
     workspacePath,
+    events,
     async dispose(): Promise<void> {
       for (const session of sessions.values()) {
         session.cancelToken += 1

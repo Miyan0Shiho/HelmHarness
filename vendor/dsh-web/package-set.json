@@ -92,6 +92,12 @@
       "client": "static/shell"
     },
     {
+      "name": "@deepseek-ai/dsh-client-ui-approval",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
       "name": "@deepseek-ai/dsh-client-ui-chat",
       "version": "0.2.3-alpha.2",
       "license": "MIT",
@@ -164,6 +170,12 @@
       "client": "lib/client.js"
     },
     {
+      "name": "@deepseek-ai/dsh-client-ui-settings-general",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
       "name": "@deepseek-ai/dsh-client-ui-sidebar",
       "version": "0.2.3-alpha.2",
       "license": "MIT",
@@ -224,7 +236,7 @@
       "path": "apps/web/src/production/client.tsx",
       "built": "apps/web/src/production/client.bundle.js",
       "kind": "local client plugin",
-      "purpose": "production control plane mounted in shell.overlay; uses the frozen REST contract, native uiWorkspace/sessions for session navigation, and ui-primitives/theme"
+      "purpose": "HelmHarness native controls: the models settings page and no-key guidance in the real settings shell, a richer correlated approval detail, and compact/new-session session actions; uses the frozen REST contract and published ui-approval/ui-settings-general slots"
     }
   ],
   "buildTools": [

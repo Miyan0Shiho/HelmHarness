@@ -21,10 +21,12 @@ The real browser client, from the published packages pinned in
 - `@deepseek-ai/dsh-client-web` — the boot kernel (`AppWebEntry`, static
   module table, Loader composition, renderer handoff) compiled by this
   repository's Vite entry.
-- The 26 client plugin rows in `apps/web/server/boot-graph.ts` — the
-  required-entry closure of the upstream client (chat, layout, session,
-  sidebar, conversation, renderer, settings, connection, Session controller,
-  and their dependencies). Each is served as its published `lib/client.js`
+- The 29 published client plugin rows in `apps/web/server/boot-graph.ts` —
+  the original required-entry closure of the upstream client (chat, layout,
+  session, sidebar, conversation, renderer, settings, connection, Session
+  controller, and their dependencies) plus the native approval composer
+  (`ui-approval`) and the native settings container
+  (`ui-settings-general`). Each is served as its published `lib/client.js`
   or `lib/client.browser.js` bundle.
 - `@deepseek-ai/dsh-client-ui-theme` brand font/CSS and the platform module
   table (React, Cordis, zod, stores, primitives, dockkit, slots).
@@ -42,14 +44,20 @@ upstream `ui-brand-official`) to render the HelmHarness name and a simple
 helm mark. It does not patch or modify any file under `node_modules`, and
 does not redraw the chat interface.
 
-`apps/web/src/production/client.tsx` is the production control plane. It mounts
-in the native `shell.overlay` slot, uses the frozen REST contract for session
-creation, approvals, stop/compact, and write-only model settings, and navigates
-through the native `ctx.sessions` / `ctx.uiWorkspace.openSession` services. Its
-bundle is built by `apps/web/scripts/build-plugins.ts` with esbuild (MIT) and
-is gitignored. `@deepseek-ai/dsh-client-ui-tool` (MIT, 0.2.3-alpha.2) is added
-for the real tool cards; native approval waterfalls are intentionally not
-wired because the control plane answers approvals over REST.
+`apps/web/src/production/client.tsx` is the HelmHarness native-controls
+plugin. It does not own a floating panel: it registers a `settings.section`
+page and the unconfigured-key `settings.notice` in the published settings
+shell, shadows `conversation.approval.detail` to show the complete correlated
+tool input read from the chat call, and contributes compact / new-session (cwd)
+/ stop actions to the native session header. Settings use the frozen REST
+contract and are write-only for the key; navigation uses
+`ctx.uiWorkspace.openSession`. Its bundle is built by
+`apps/web/scripts/build-plugins.ts` with esbuild (MIT) and is gitignored.
+
+The native approval card itself comes from `@deepseek-ai/dsh-client-ui-approval`
+(MIT), which consumes the Host `approval/request` Remote Event waterfall. The
+controlled test host emits that waterfall frame; the production HelmHarness
+backend must serve the same endpoint with re-delivery for reconnects.
 
 ## What is not reused
 
@@ -69,7 +77,7 @@ client and require rebuilding dozens of packages for every upstream change.
 The published `0.2.3-alpha.2` artifacts are the same client bundles the upstream
 Host serves, are MIT-licensed, and are pinned by version and integrity in the
 apps/web lockfile. The locally authored browser code is the shell entry, the
-brand slot plugin, and the production control-plane plugin above.
+brand slot plugin, and the native-controls plugin above.
 
 ## 字体资产的单独许可
 
