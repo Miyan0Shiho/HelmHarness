@@ -45,6 +45,8 @@ await compaction.done;
 ## 端口约定
 
 - **Store**：`reserveRun` 必须原子地处理 `(sessionId, requestId)` 去重与单会话单活跃 run；`appendEvent` 返回即代表持久化完成，Runtime 之后才发布。适配器负责重启恢复：标记 `interrupted`、闭合不完整工具组、过期审批。
+- **会话互斥**：`submit` 会检查本会话的活跃 compaction 与 `loadSession().activeRun`；压缩中提交返回 `COMPACTION_BUSY`，其他 owner 的活跃 run 返回 `SESSION_BUSY`（同 requestId 返回 `owned:false` 的既有身份）。`compact` 也拒绝活跃 run。
+- **终态持久化**：`finish` 的终态事件 append 失败时，不发布事件、立即释放内存归属，并以 `failed` + `STORE_FAILURE` 返回；未完成 run 留在 Store 等适配器恢复，不宣布已完成。
 - **Provider**：`stream` 输出 `content` / `reasoning` / `usage` 增量，并以唯一 `turn` 终态携带完整 assistant `content`、`reasoning`、`toolCalls`。DeepSeek 适配要求 `finish_reason` 与完整 JSON 工具参数，否则报 `provider_protocol`。
 - **ToolRegistry**：`list` 声明 `inputSchema` 与 `requiresApproval`；`prepare` 只做无副作用归一化。Runtime 在副作用前校验工具名、唯一 id、完整 JSON、JSON Schema，持久化 `tool.started`，然后执行。
 - **事件**：`message.user`、`message.assistant`、`tool.finished` 是完整历史；`assistant.delta` 仅用于流式展示；`run.status` 终态后迟到结果被丢弃。
