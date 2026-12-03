@@ -184,7 +184,7 @@ export function renderSummaryInput(
   );
   parts.push('Messages to merge:');
   for (const message of prefix) {
-    parts.push(renderMessageForSummary(message, config.maxToolResultChars));
+    parts.push(renderSummaryMessage(message, config.maxToolResultChars));
   }
   return parts.join('\n\n');
 }
@@ -199,7 +199,10 @@ export function buildSummaryMessages(
   return [{ role: 'user', content: renderSummaryInput(prefix, priorSummary, config) }];
 }
 
-function renderMessageForSummary(message: HistoryMessage, maxToolResultChars: number): string {
+export function renderSummaryMessage(
+  message: HistoryMessage,
+  maxToolResultChars: number,
+): string {
   if (message.role === 'user') return `USER:\n${message.content}`;
   if (message.role === 'assistant') {
     const lines = [`ASSISTANT:\n${message.content}`];

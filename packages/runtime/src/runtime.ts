@@ -13,6 +13,7 @@ import type {
   AssistantMessage,
   FinishReason,
   HistoryMessage,
+  ModelMessage,
   ToolCall,
   ToolMessage,
   UserMessage,
@@ -26,11 +27,11 @@ import type { Clock, IdFactory } from './ports/clock.js';
 import { systemClock, systemIds } from './ports/clock.js';
 import {
   DEFAULT_COMPACTION_CONFIG,
-  buildSummaryMessages,
   planCompaction,
   type CompactionConfig,
 } from './context/compaction.js';
 import { buildModelMessages } from './context/projection.js';
+import { summarizeBounded } from './context/summary-budget.js';
 import {
   estimateMessagesTokens,
   estimateTokens,
@@ -723,9 +724,10 @@ export class AgentRuntime {
 
     let summary: string;
     try {
-      summary = await this.summarize(
-        state,
-        buildSummaryMessages(plan.prefix, plan.priorSummary, this.config.compaction),
+      summary = await this.summarizeForCompaction(
+        run.abort.signal,
+        plan.prefix,
+        plan.priorSummary,
       );
     } catch (error) {
       if (run.stopRequested) {
@@ -740,10 +742,12 @@ export class AgentRuntime {
         reason: serialized.message,
         error: serialized,
       });
-      throw this.budgetError('summary_failed', budget, {
+      const summaryBudget =
+        error instanceof RuntimeError && error.code === 'CONTEXT_BUDGET_EXCEEDED';
+      throw this.budgetError(summaryBudget ? 'summary_budget' : 'summary_failed', budget, {
         compactionId,
-        providerCode: serialized.code,
-        providerMessage: serialized.message,
+        summaryCode: serialized.code,
+        summaryMessage: serialized.message,
       });
     }
 
@@ -1147,9 +1151,10 @@ export class AgentRuntime {
         estimatedTokens: plan.estimatedTokensBefore,
       });
 
-      const summary = await this.summarize(
-        state,
-        buildSummaryMessages(plan.prefix, plan.priorSummary, this.config.compaction),
+      const summary = await this.summarizeForCompaction(
+        state.abort.signal,
+        plan.prefix,
+        plan.priorSummary,
       );
 
       if (state.abort.signal.aborted) {
@@ -1222,9 +1227,32 @@ export class AgentRuntime {
     }
   }
 
-  private async summarize(
-    state: CompactionEventState,
-    messages: readonly import('./domain/messages.js').ModelMessage[],
+  private summaryInputBudget(): number {
+    return (
+      this.config.contextWindowTokens
+      - this.config.reservedOutputTokens
+      - this.config.contextSafetyMarginTokens
+    );
+  }
+
+  private async summarizeForCompaction(
+    signal: AbortSignal,
+    prefix: readonly HistoryMessage[],
+    priorSummary: string | null,
+  ): Promise<string> {
+    return summarizeBounded({
+      prefix,
+      priorSummary,
+      config: this.config.compaction,
+      maxInputTokens: this.summaryInputBudget(),
+      signal,
+      summarize: (messages) => this.summarizeOne(signal, messages),
+    });
+  }
+
+  private async summarizeOne(
+    signal: AbortSignal,
+    messages: readonly ModelMessage[],
   ): Promise<string> {
     let terminal: AssistantMessage | null = null;
     for await (const event of this.provider.stream(
@@ -1234,7 +1262,7 @@ export class AgentRuntime {
         messages,
         tools: [],
       },
-      { signal: state.abort.signal },
+      { signal },
     )) {
       if (event.type === 'turn') {
         if (terminal !== null) {
@@ -1242,6 +1270,9 @@ export class AgentRuntime {
         }
         terminal = assertAssistantMessage(event.message);
       }
+    }
+    if (signal.aborted) {
+      throw new RuntimeError('INTERNAL', 'Summary cancelled');
     }
     if (terminal === null) {
       throw new ProviderError('provider_protocol', 'Summary provider stream ended without a terminal turn');

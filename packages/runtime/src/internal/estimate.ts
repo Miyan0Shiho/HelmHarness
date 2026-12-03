@@ -7,12 +7,38 @@ export interface EstimateOptions {
 }
 
 /**
- * Character-based token approximation. It is used only for relative
- * comparisons and context-budget guards; it is never presented as billing or
- * exact provider usage.
+ * Conservative multilingual token approximation.
+ *
+ * ASCII is estimated at ~4 characters per token. Every non-ASCII code point
+ * is charged at least one token, and emoji/symbol code points are charged two,
+ * which deliberately overestimates Chinese and emoji-heavy text. It is used
+ * for safety margins and relative comparisons only; it is NOT a tokenizer,
+ * billing figure, or exact provider usage.
  */
 export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 4);
+  let ascii = 0;
+  let wide = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code <= 0x7f) {
+      ascii += 1;
+    } else if (isEmojiOrSymbol(code)) {
+      wide += 2;
+    } else {
+      wide += 1;
+    }
+  }
+  return Math.ceil(ascii / 4) + wide;
+}
+
+function isEmojiOrSymbol(code: number): boolean {
+  return (
+    code >= 0x1f000
+    || (code >= 0x2600 && code <= 0x27bf)
+    || (code >= 0x2b00 && code <= 0x2bff)
+    || code === 0x200d
+    || code === 0xfe0f
+  );
 }
 
 export function estimateMessageTokens(

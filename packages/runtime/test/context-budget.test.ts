@@ -2,8 +2,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ProviderError, RuntimeError } from '../src/domain/errors.js';
 import type { HistoryMessage } from '../src/domain/messages.js';
 import { DEFAULT_RUNTIME_CONFIG, createRuntime, type RuntimeConfigOverrides } from '../src/runtime.js';
+import {
+  BoundedProvider,
+  assistantText,
+  assistantToolCall,
+  type BoundedProviderOptions,
+} from './support/bounded-provider.js';
 import { MemoryStore } from './support/memory-store.js';
-import { ScriptedProvider, textEvents, toolCall, toolEvents } from './support/scripted-provider.js';
+import { waitForAbort } from './support/scripted-provider.js';
 import { ScriptedTools } from './support/scripted-tools.js';
 import { waitFor } from './support/deferred.js';
 
@@ -13,29 +19,40 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-function setup(config: RuntimeConfigOverrides = {}) {
+interface ProviderBehavior {
+  readonly summary?: BoundedProviderOptions['summary'];
+  readonly main?: BoundedProviderOptions['main'];
+}
+
+const BASE_COMPACTION = {
+  minPrefixTokens: 1,
+  targetRecentTokens: 1,
+  minRecentMessages: 2,
+  maxToolResultChars: 2_000,
+};
+
+function setup(config: RuntimeConfigOverrides = {}, behavior: ProviderBehavior = {}) {
   const store = new MemoryStore();
-  const provider = new ScriptedProvider();
   const tools = new ScriptedTools();
-  const runtime = createRuntime({
-    store,
-    provider,
-    tools,
-    config: {
-      model: 'fixture-model',
-      systemPrompt: 'System.',
-      contextWindowTokens: 260,
-      reservedOutputTokens: 30,
-      contextSafetyMarginTokens: 10,
-      compaction: {
-        minPrefixTokens: 1,
-        targetRecentTokens: 1,
-        minRecentMessages: 2,
-        maxToolResultChars: 2_000,
-      },
-      ...config,
-    },
+  const resolved: RuntimeConfigOverrides = {
+    model: 'fixture-model',
+    systemPrompt: 'System.',
+    contextWindowTokens: 260,
+    reservedOutputTokens: 30,
+    contextSafetyMarginTokens: 10,
+    ...config,
+    compaction: { ...BASE_COMPACTION, ...config.compaction },
+  };
+  const availableTokens =
+    (resolved.contextWindowTokens ?? 260)
+    - (resolved.reservedOutputTokens ?? 30)
+    - (resolved.contextSafetyMarginTokens ?? 10);
+  const provider = new BoundedProvider({
+    availableTokens,
+    summary: behavior.summary ?? (() => 'Summary.'),
+    main: behavior.main ?? (() => assistantText('Continued.')),
   });
+  const runtime = createRuntime({ store, provider, tools, config: resolved });
   cleanups.push(async () => {
     await runtime.close();
   });
@@ -67,12 +84,11 @@ function longConversation(): HistoryMessage[] {
 
 describe('automatic context budget compaction', () => {
   it('compacts over-budget projection and continues with summary plus a closed recent tail', async () => {
-    const { store, provider, runtime } = setup();
+    const { store, provider, runtime } = setup({}, {
+      summary: () => 'Summary: the old fact is BLUE-WHALE; deployment is at noon.',
+      main: () => assistantText('Continued after automatic compaction.'),
+    });
     store.seed('s1', longConversation());
-    provider.enqueueEvents(
-      textEvents('Summary: the old fact is BLUE-WHALE; deployment is at noon.'),
-    );
-    provider.enqueueEvents(textEvents('Continued after automatic compaction.'));
 
     const handle = await runtime.submit({
       sessionId: 's1',
@@ -82,17 +98,15 @@ describe('automatic context budget compaction', () => {
     const outcome = await handle.done;
 
     expect(outcome.status).toBe('completed');
-    expect(provider.requests).toHaveLength(2);
-    const summaryRequest = provider.requests[0]!;
-    expect(summaryRequest.tools).toEqual([]);
-    expect(summaryRequest.messages).toHaveLength(1);
-    const summaryInput = summaryRequest.messages[0];
-    expect(summaryInput?.role).toBe('user');
-    if (summaryInput?.role === 'user') {
-      expect(summaryInput.content).toContain('BLUE-WHALE');
-    }
+    expect(provider.mainCalls).toBe(1);
+    const summaryRequests = provider.requests.filter((request) =>
+      request.instructions.includes('compact, factual summary'),
+    );
+    expect(summaryRequests.length).toBeGreaterThan(0);
+    expect(provider.requests).toHaveLength(summaryRequests.length + 1);
+    expect(JSON.stringify(summaryRequests)).toContain('BLUE-WHALE');
 
-    const continued = provider.requests[1]!;
+    const continued = provider.requests.at(-1)!;
     expect(continued.messages[0]?.role).toBe('system');
     if (continued.messages[0]?.role === 'system') {
       expect(continued.messages[0].content).toContain('BLUE-WHALE');
@@ -118,18 +132,25 @@ describe('automatic context budget compaction', () => {
   });
 
   it('covers a single huge tool result by compacting to the closed end boundary', async () => {
-    const { store, provider, tools, runtime } = setup({
-      contextWindowTokens: 220,
-      reservedOutputTokens: 10,
-      contextSafetyMarginTokens: 5,
-    });
+    const { store, provider, tools, runtime } = setup(
+      {
+        contextWindowTokens: 220,
+        reservedOutputTokens: 10,
+        contextSafetyMarginTokens: 5,
+        compaction: { ...BASE_COMPACTION, maxToolResultChars: 300 },
+      },
+      {
+        summary: () => 'Summary: the file key is 42.',
+        main: (index) =>
+          index === 0
+            ? assistantToolCall('call_1', 'read_file', { path: 'a.txt' })
+            : assistantText('The file key is 42.'),
+      },
+    );
     const huge = `file contents: KEY=42. ${'x'.repeat(4_000)}`;
     tools.add('read_file', {
       run: () => ({ content: huge, isError: false }),
     });
-    provider.enqueueEvents(toolEvents([toolCall('call_1', 'read_file', { path: 'a.txt' })]));
-    provider.enqueueEvents(textEvents('Summary: the file key is 42.'));
-    provider.enqueueEvents(textEvents('The file key is 42.'));
 
     const handle = await runtime.submit({
       sessionId: 's1',
@@ -139,8 +160,9 @@ describe('automatic context budget compaction', () => {
     const outcome = await handle.done;
 
     expect(outcome.status).toBe('completed');
-    expect(provider.requests).toHaveLength(3);
-    const afterCompaction = provider.requests[2]!;
+    expect(provider.mainCalls).toBe(2);
+    expect(provider.summaryCalls).toBeGreaterThanOrEqual(1);
+    const afterCompaction = provider.requests.at(-1)!;
     expect(afterCompaction.messages).toHaveLength(1);
     expect(afterCompaction.messages[0]?.role).toBe('system');
     if (afterCompaction.messages[0]?.role === 'system') {
@@ -153,10 +175,11 @@ describe('automatic context budget compaction', () => {
   });
 
   it('fails explicitly and does not send the next request when the summary does not shrink', async () => {
-    const { store, provider, runtime } = setup();
+    const { store, provider, runtime } = setup({}, {
+      summary: () => 'X'.repeat(3_000),
+      main: () => assistantText('this turn must never be requested'),
+    });
     store.seed('s1', longConversation());
-    provider.enqueueEvents(textEvents('X'.repeat(3_000)));
-    provider.enqueueEvents(textEvents('this turn must never be requested'));
 
     const handle = await runtime.submit({
       sessionId: 's1',
@@ -168,7 +191,8 @@ describe('automatic context budget compaction', () => {
     expect(outcome.status).toBe('failed');
     expect(outcome.error?.code).toBe('CONTEXT_BUDGET_EXCEEDED');
     expect(outcome.error?.details).toMatchObject({ reason: 'no_shrink' });
-    expect(provider.requests).toHaveLength(1);
+    expect(provider.mainCalls).toBe(0);
+    expect(provider.summaryCalls).toBeGreaterThan(0);
     expect(store.checkpointOf('s1')).toBeNull();
     expect(store.eventsOfType('compaction.skipped')).toHaveLength(1);
     expect(store.eventsOfType('compaction.skipped')[0]?.reason).toBe('no_shrink');
@@ -176,10 +200,11 @@ describe('automatic context budget compaction', () => {
   });
 
   it('cancels the run and the automatic summary without replacing the checkpoint', async () => {
-    const { store, provider, runtime } = setup();
+    const { store, provider, runtime } = setup({}, {
+      summary: (_index, _request, signal) => waitForAbort(signal),
+      main: () => assistantText('this turn must never be requested'),
+    });
     store.seed('s1', longConversation());
-    provider.enqueue({ kind: 'wait-for-abort' });
-    provider.enqueueEvents(textEvents('this turn must never be requested'));
 
     const handle = await runtime.submit({
       sessionId: 's1',
@@ -190,18 +215,17 @@ describe('automatic context budget compaction', () => {
     const outcome = await runtime.cancel(handle.runId);
 
     expect(outcome.status).toBe('cancelled');
-    expect(provider.requests).toHaveLength(1);
+    expect(provider.mainCalls).toBe(0);
     expect(store.checkpointOf('s1')).toBeNull();
     expect(store.eventsOfType('compaction.cancelled')).toHaveLength(1);
     expect(store.eventsOfType('run.status').at(-1)?.status).toBe('cancelled');
   });
 
   it('fails before the provider when history contains an open tool group', async () => {
-    const { store, provider, runtime } = setup({
-      contextWindowTokens: 120,
-      reservedOutputTokens: 30,
-      contextSafetyMarginTokens: 10,
-    });
+    const { store, provider, runtime } = setup(
+      { contextWindowTokens: 120, reservedOutputTokens: 30, contextSafetyMarginTokens: 10 },
+      { main: () => assistantText('this turn must never be requested') },
+    );
     store.seed('s1', [
       { role: 'user', content: OLD_FACT },
       {
@@ -232,12 +256,15 @@ describe('automatic context budget compaction', () => {
   });
 
   it('counts system instructions and tool definitions in the budget', async () => {
-    const { store, provider, tools, runtime } = setup({
-      contextWindowTokens: 40,
-      reservedOutputTokens: 5,
-      contextSafetyMarginTokens: 5,
-      systemPrompt: 'System.',
-    });
+    const { store, provider, tools, runtime } = setup(
+      {
+        contextWindowTokens: 40,
+        reservedOutputTokens: 5,
+        contextSafetyMarginTokens: 5,
+        systemPrompt: 'System.',
+      },
+      { main: () => assistantText('this turn must never be requested') },
+    );
     tools.add('huge_tool', {
       description: 'D'.repeat(400),
       inputSchema: {
@@ -246,7 +273,6 @@ describe('automatic context budget compaction', () => {
       },
       run: () => ({ content: 'unused', isError: false }),
     });
-    provider.enqueueEvents(textEvents('must not be requested'));
 
     const handle = await runtime.submit({ sessionId: 's1', requestId: 'r1', text: 'hi' });
     const outcome = await handle.done;
@@ -258,10 +284,13 @@ describe('automatic context budget compaction', () => {
   });
 
   it('fails explicitly when the automatic summary provider fails', async () => {
-    const { store, provider, runtime } = setup();
+    const { store, provider, runtime } = setup({}, {
+      summary: () => {
+        throw new ProviderError('provider_quota', 'no quota');
+      },
+      main: () => assistantText('this turn must never be requested'),
+    });
     store.seed('s1', longConversation());
-    provider.enqueue({ kind: 'error', error: new ProviderError('provider_quota', 'no quota') });
-    provider.enqueueEvents(textEvents('this turn must never be requested'));
 
     const handle = await runtime.submit({
       sessionId: 's1',
@@ -273,23 +302,41 @@ describe('automatic context budget compaction', () => {
     expect(outcome.error?.code).toBe('CONTEXT_BUDGET_EXCEEDED');
     expect(outcome.error?.details).toMatchObject({
       reason: 'summary_failed',
-      providerCode: 'provider_quota',
+      summaryCode: 'provider_quota',
     });
-    expect(provider.requests).toHaveLength(1);
+    expect(provider.summaryCalls).toBe(1);
+    expect(provider.mainCalls).toBe(0);
     expect(store.checkpointOf('s1')).toBeNull();
     expect(store.eventsOfType('compaction.failed')).toHaveLength(1);
     expect(store.eventsOfType('message.assistant')).toHaveLength(0);
   });
 
-  it('fails after a completed compaction that is still over budget, without a second attempt', async () => {
-    const { store, provider, runtime } = setup({
-      contextWindowTokens: 60,
-      reservedOutputTokens: 10,
-      contextSafetyMarginTokens: 5,
-    });
+  it('fails with a summary budget error before sending an oversized summary request', async () => {
+    const { store, provider, runtime } = setup(
+      { contextWindowTokens: 60, reservedOutputTokens: 10, contextSafetyMarginTokens: 5 },
+      { main: () => assistantText('this turn must never be requested') },
+    );
     store.seed('s1', longConversation());
-    provider.enqueueEvents(textEvents('S'.repeat(300)));
-    provider.enqueueEvents(textEvents('this turn must never be requested'));
+
+    const handle = await runtime.submit({
+      sessionId: 's1',
+      requestId: 'r1',
+      text: 'continue',
+    });
+    const outcome = await handle.done;
+    expect(outcome.status).toBe('failed');
+    expect(outcome.error?.code).toBe('CONTEXT_BUDGET_EXCEEDED');
+    expect(outcome.error?.details).toMatchObject({ reason: 'summary_budget' });
+    expect(provider.requests).toHaveLength(0);
+    expect(store.checkpointOf('s1')).toBeNull();
+  });
+
+  it('fails after a completed compaction that is still over budget, without a second attempt', async () => {
+    const { store, provider, runtime } = setup(
+      { contextWindowTokens: 200, reservedOutputTokens: 10, contextSafetyMarginTokens: 5 },
+      { summary: () => 'S'.repeat(600), main: () => assistantText('this turn must never be requested') },
+    );
+    store.seed('s1', longConversation());
 
     const handle = await runtime.submit({
       sessionId: 's1',
@@ -300,10 +347,230 @@ describe('automatic context budget compaction', () => {
     expect(outcome.status).toBe('failed');
     expect(outcome.error?.code).toBe('CONTEXT_BUDGET_EXCEEDED');
     expect(outcome.error?.details).toMatchObject({ reason: 'still_over' });
-    expect(provider.requests).toHaveLength(1);
+    expect(provider.mainCalls).toBe(0);
     expect(store.eventsOfType('compaction.completed')).toHaveLength(1);
     expect(store.checkpointOf('s1')).not.toBeNull();
     expect(store.eventsOfType('message.assistant')).toHaveLength(0);
+  });
+
+  it('chunks a huge single message in manual compaction without exceeding summary budget', async () => {
+    const { store, provider, runtime } = setup(
+      { contextWindowTokens: 512, reservedOutputTokens: 32, contextSafetyMarginTokens: 16 },
+      { summary: () => 'Goal BLUE-WHALE.', main: () => assistantText('unused') },
+    );
+    store.seed('s1', [
+      { role: 'user', content: 'BLUE-WHALE '.repeat(2_000) },
+      {
+        role: 'assistant',
+        content: 'Acknowledged.',
+        reasoning: '',
+        toolCalls: [],
+        finishReason: 'stop',
+      },
+      { role: 'user', content: 'recent request' },
+      {
+        role: 'assistant',
+        content: 'recent answer',
+        reasoning: '',
+        toolCalls: [],
+        finishReason: 'stop',
+      },
+    ]);
+
+    const outcome = await (await runtime.compact({ sessionId: 's1', requestId: 'c1' })).done;
+    expect(outcome.status).toBe('compacted');
+    expect(provider.summaryCalls).toBeGreaterThan(1);
+    expect(provider.mainCalls).toBe(0);
+    expect(
+      provider.requests.every((request) =>
+        request.instructions.includes('compact, factual summary'),
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(provider.requests)).toContain('message continues');
+    expect(store.checkpointOf('s1')).not.toBeNull();
+  });
+
+  it('bounds an existing huge checkpoint summary when building the next summary request', async () => {
+    const { store, provider, runtime } = setup(
+      { contextWindowTokens: 512, reservedOutputTokens: 32, contextSafetyMarginTokens: 16 },
+      { summary: () => 'Short summary.', main: () => assistantText('unused') },
+    );
+    const hugeSummary = 'S'.repeat(20_000);
+    store.seed(
+      's1',
+      [
+        { role: 'user', content: 'covered question' },
+        {
+          role: 'assistant',
+          content: 'covered answer',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+        { role: 'user', content: 'recent question one' },
+        {
+          role: 'assistant',
+          content: 'recent answer one',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+        { role: 'user', content: 'recent question two' },
+        {
+          role: 'assistant',
+          content: 'recent answer two',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+      ],
+      {
+        checkpointId: 'huge-checkpoint',
+        sessionId: 's1',
+        summary: hugeSummary,
+        cutIndex: 2,
+        coveredMessages: 2,
+        createdAt: 1,
+        estimatedTokensBefore: 10_000,
+        estimatedTokensAfter: 5_000,
+      },
+    );
+
+    const outcome = await (await runtime.compact({ sessionId: 's1', requestId: 'c1' })).done;
+    expect(outcome.status).toBe('compacted');
+    expect(provider.summaryCalls).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(provider.requests)).toContain('earlier summary omitted');
+    expect(store.checkpointOf('s1')?.summary).toBe('Short summary.');
+  });
+
+  it('keeps the previous checkpoint when manual compaction fails mid-summary', async () => {
+    const { store, provider, runtime } = setup(
+      { contextWindowTokens: 512, reservedOutputTokens: 32, contextSafetyMarginTokens: 16 },
+      {
+        summary: (index) => {
+          if (index === 1) throw new Error('second summary chunk failed');
+          return 'Partial summary.';
+        },
+        main: () => assistantText('unused'),
+      },
+    );
+    const oldCheckpoint = {
+      checkpointId: 'old-checkpoint',
+      sessionId: 's1',
+      summary: 'OLD SUMMARY',
+      cutIndex: 2,
+      coveredMessages: 2,
+      createdAt: 1,
+      estimatedTokensBefore: 10,
+      estimatedTokensAfter: 5,
+    };
+    store.seed(
+      's1',
+      [
+        { role: 'user', content: 'covered question' },
+        {
+          role: 'assistant',
+          content: 'covered answer',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+        { role: 'user', content: 'BLUE-WHALE '.repeat(2_000) },
+        {
+          role: 'assistant',
+          content: 'Acknowledged.',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+        { role: 'user', content: 'recent request' },
+        {
+          role: 'assistant',
+          content: 'recent answer',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+      ],
+      oldCheckpoint,
+    );
+
+    const outcome = await (await runtime.compact({ sessionId: 's1', requestId: 'c1' })).done;
+    expect(outcome.status).toBe('failed');
+    expect(provider.summaryCalls).toBe(2);
+    const checkpoint = store.checkpointOf('s1');
+    expect(checkpoint?.checkpointId).toBe('old-checkpoint');
+    expect(checkpoint?.summary).toBe('OLD SUMMARY');
+    expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
+    expect(store.eventsOfType('compaction.failed')).toHaveLength(1);
+  });
+
+  it('keeps the previous checkpoint when automatic compaction fails mid-summary', async () => {
+    const { store, provider, runtime } = setup(
+      { contextWindowTokens: 512, reservedOutputTokens: 32, contextSafetyMarginTokens: 16 },
+      {
+        summary: (index) => {
+          if (index === 1) throw new Error('second summary chunk failed');
+          return 'Partial summary.';
+        },
+        main: () => assistantText('this turn must never be requested'),
+      },
+    );
+    const oldCheckpoint = {
+      checkpointId: 'old-auto-checkpoint',
+      sessionId: 's1',
+      summary: 'OLD AUTO SUMMARY',
+      cutIndex: 2,
+      coveredMessages: 2,
+      createdAt: 1,
+      estimatedTokensBefore: 10,
+      estimatedTokensAfter: 5,
+    };
+    store.seed(
+      's1',
+      [
+        { role: 'user', content: 'covered question' },
+        {
+          role: 'assistant',
+          content: 'covered answer',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+        { role: 'user', content: 'BLUE-WHALE '.repeat(2_000) },
+        {
+          role: 'assistant',
+          content: 'Acknowledged.',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+        { role: 'user', content: 'recent request' },
+        {
+          role: 'assistant',
+          content: 'recent answer',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+      ],
+      oldCheckpoint,
+    );
+
+    const handle = await runtime.submit({
+      sessionId: 's1',
+      requestId: 'r1',
+      text: 'continue the task',
+    });
+    const outcome = await handle.done;
+    expect(outcome.status).toBe('failed');
+    expect(outcome.error?.code).toBe('CONTEXT_BUDGET_EXCEEDED');
+    expect(outcome.error?.details).toMatchObject({ reason: 'summary_failed' });
+    expect(provider.summaryCalls).toBe(2);
+    expect(provider.mainCalls).toBe(0);
+    expect(store.checkpointOf('s1')?.checkpointId).toBe('old-auto-checkpoint');
+    expect(store.eventsOfType('compaction.failed')).toHaveLength(1);
+    expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
   });
 
   it('uses deepseek-flash and a 1M/8192/512 budget by default and rejects impossible budgets', async () => {
@@ -315,7 +582,11 @@ describe('automatic context budget compaction', () => {
     expect(() =>
       createRuntime({
         store: new MemoryStore(),
-        provider: new ScriptedProvider(),
+        provider: new BoundedProvider({
+          availableTokens: 1,
+          summary: () => 'unused',
+          main: () => assistantText('unused'),
+        }),
         tools: new ScriptedTools(),
         config: {
           contextWindowTokens: 100,
@@ -328,7 +599,11 @@ describe('automatic context budget compaction', () => {
     expect(() =>
       createRuntime({
         store: new MemoryStore(),
-        provider: new ScriptedProvider(),
+        provider: new BoundedProvider({
+          availableTokens: 1,
+          summary: () => 'unused',
+          main: () => assistantText('unused'),
+        }),
         tools: new ScriptedTools(),
         config: { contextWindowTokens: -1 },
       }),
