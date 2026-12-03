@@ -117,8 +117,14 @@ function numberOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
+export interface ProductionRestFixtureOptions {
+  /** The controlled demo mode is explicitly marked; a normal fixture can exercise no-key guidance. */
+  readonly demo?: boolean
+}
+
 /** Create the controlled REST fixture and its DSH-session bridge. */
-export function createProductionRestFixture(fixture: FixtureBackend): ProductionRestFixture {
+export function createProductionRestFixture(fixture: FixtureBackend, options: ProductionRestFixtureOptions = {}): ProductionRestFixture {
+  const demo = options.demo ?? true
   const settings: SettingsView = {
     provider: {
       baseUrl: 'https://api.deepseek.com',
@@ -134,10 +140,14 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
   const streams = new Map<ServerResponse, string>()
   const sequence = new Map<string, number>()
   const compactions = new Map<string, { id: string; timer: ReturnType<typeof setTimeout> }>()
+  const compactionHistory = new Map<string, { seq: number; data: string }[]>()
   const emitCompaction = (sessionId: string, type: string, compactionId: string): void => {
     const seq = (sequence.get(sessionId) ?? 0) + 1
     sequence.set(sessionId, seq)
     const data = JSON.stringify({ seq, event: { type, id: randomUUID(), at: Date.now(), sessionId, runId: null, compactionId } })
+    const history = compactionHistory.get(sessionId) ?? []
+    history.push({ seq, data })
+    compactionHistory.set(sessionId, history)
     for (const [response, target] of streams) {
       if (target === sessionId && !response.writableEnded) response.write('id: ' + String(seq) + '\nevent: record\ndata: ' + data + '\n\n')
     }
@@ -154,6 +164,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
       createdAt: now,
       updatedAt: now,
     }
+    const longContent = Array.from({ length: 80 }, (_, index) => 'line ' + String(index + 1) + ' ' + 'x'.repeat(40)).join('\n') + '\nEND-OF-LONG-CONTENT'
     const approval: ApprovalRequest = {
       approvalId: 'approval-' + randomUUID().slice(0, 8),
       runId: run.runId,
@@ -162,7 +173,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
       toolName: 'write_file',
       input: {
         path: recordValue.cwd + '/approval-demo.txt',
-        content: 'approval fixture content',
+        content: recordValue.cwd.includes('long-content') ? longContent : 'approval fixture content',
       },
       createdAt: now,
     }
@@ -177,11 +188,8 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
 
   function registerApproval(sessionId: string, approval: ApprovalRequest): void {
     const eventId = 'evt-' + randomUUID().slice(0, 12)
-    fixture.events.seedToolCall(sessionId, {
-      callId: approval.toolCallId,
-      name: approval.toolName,
-      arguments: JSON.stringify(approval.input),
-    })
+    // Runtime requests approval before tool.started, so the client must not
+    // see a chat tool-call record yet. The approval input is read from REST.
     fixture.events.requestApproval({
       eventId,
       agentId: sessionId,
@@ -207,6 +215,13 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
       fixture.events.cancelApproval(eventId)
     }
     if (approval !== undefined) {
+      // The tool call starts only after the decision, matching the runtime's
+      // approval-before-tool.started order.
+      fixture.events.seedToolCall(sessionId, {
+        callId: approval.toolCallId,
+        name: approval.toolName,
+        arguments: JSON.stringify(approval.input),
+      })
       fixture.events.completeToolCall(
         sessionId,
         approval.toolCallId,
@@ -251,7 +266,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
     if (path === '/api/info') {
       if (method !== 'GET') { sendError(res, 405, 'method-not-allowed', 'GET required'); return true }
       sendJson(res, 200, {
-        demo: true,
+        demo,
         configured: settings.hasApiKey,
         model: settings.provider.model,
         defaultWorkspace: fixture.workspacePath,
@@ -265,6 +280,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
       let body: unknown
       try { body = await readBody(req) } catch { sendError(res, 400, 'invalid-json', 'Invalid JSON body'); return true }
       const provider = record(body, 'provider')
+      const previousOrigin = settings.provider.baseUrl
       if (provider !== undefined) {
         settings.provider = {
           baseUrl: stringOr(record(provider, 'baseUrl'), settings.provider.baseUrl),
@@ -281,6 +297,11 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
       } else if (typeof apiKey === 'string' && apiKey.trim() !== '') {
         settings.hasApiKey = true
         settings.credentialSource = 'saved'
+      } else if (settings.provider.baseUrl !== previousOrigin) {
+        // The credential is origin-bound; changing the origin without a new
+        // key leaves the provider unconfigured.
+        settings.hasApiKey = false
+        settings.credentialSource = 'none'
       }
       sendJson(res, 200, settings)
       return true
@@ -345,9 +366,8 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
         const compactionId = 'compact-' + randomUUID().slice(0, 8)
         session.view = { ...session.view, activity: { kind: 'compaction', compactionId } }
         emitCompaction(sessionId, 'compaction.started', compactionId)
-        const timer = setTimeout(() => {
-          if (compactions.get(sessionId)?.id !== compactionId) return
-          compactions.delete(sessionId)
+        const finish = (): void => {
+          if (compactions.get(sessionId)?.id === compactionId) compactions.delete(sessionId)
           session.view = { ...session.view, activity: { kind: 'idle' }, checkpoint: {
             checkpointId: compactionId,
             sessionId,
@@ -359,6 +379,18 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
             estimatedTokensAfter: 5,
           } }
           emitCompaction(sessionId, 'compaction.completed', compactionId)
+        }
+        if (session.record.cwd.includes('instant-compact')) {
+          // Test-only race: the terminal SSE record reaches the browser before
+          // the HTTP response that names its compactionId.
+          finish()
+          void body
+          sendJson(res, 200, { compactionId })
+          return true
+        }
+        const timer = setTimeout(() => {
+          if (compactions.get(sessionId)?.id !== compactionId) return
+          finish()
         }, 1_500)
         compactions.set(sessionId, { id: compactionId, timer })
         void body
@@ -373,6 +405,10 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
           connection: 'keep-alive',
         })
         res.write('retry: 1000\n\n')
+        const after = Number(new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('after') ?? 0) || 0
+        for (const row of compactionHistory.get(sessionId) ?? []) {
+          if (row.seq > after) res.write('id: ' + String(row.seq) + '\nevent: record\ndata: ' + row.data + '\n\n')
+        }
         streams.set(res, sessionId)
         req.on('close', () => { streams.delete(res) })
         return true

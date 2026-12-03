@@ -54,6 +54,15 @@ function notifySettingsChanged(): void {
   window.dispatchEvent(new Event(SETTINGS_CHANGED_EVENT))
 }
 
+function credentialLabel(settings: SettingsView): string {
+  if (!settings.hasApiKey) return '未配置'
+  switch (settings.credentialSource) {
+    case 'saved': return '已保存 · 本机'
+    case 'env': return '已保存 · 环境变量'
+    default: return '已保存'
+  }
+}
+
 const page: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
@@ -131,7 +140,8 @@ function HelmHarnessSettingsSection(): ReactNode {
   useEffect(() => { void load() }, [load])
 
   const save = async (): Promise<void> => {
-    if (provider === undefined) return
+    if (provider === undefined || settings === undefined) return
+    const previousSettings = settings
     setBusy('save')
     setFailure(undefined)
     setNotice(undefined)
@@ -147,10 +157,13 @@ function HelmHarnessSettingsSection(): ReactNode {
       }
       if (keyInput.trim() !== '') update.apiKey = keyInput.trim()
       const next = await putSettings(update)
+      const originChanged = previousSettings.provider.baseUrl !== next.provider.baseUrl
       setKeyInput('')
       setSettings(next)
       setProvider({ ...next.provider })
-      setNotice('设置已保存')
+      setNotice(previousSettings.hasApiKey && !next.hasApiKey && originChanged
+        ? '服务地址已更改，原 API key 已失效，请重新填写 API key'
+        : '设置已保存')
       notifySettingsChanged()
     } catch (error) {
       setFailure(describeError(error))
@@ -201,17 +214,18 @@ function HelmHarnessSettingsSection(): ReactNode {
 
       <section style={card}>
         <div style={field}>
-          <label style={fieldLabel} htmlFor="helm-origin">Origin / base URL</label>
+          <label style={fieldLabel} htmlFor="helm-origin">服务地址（Origin）</label>
           <Input id="helm-origin" data-helm-setting-origin value={provider.baseUrl}
             onChange={event => setProvider({ ...provider, baseUrl: event.target.value })} placeholder="https://api.deepseek.com" />
+          <span style={hint}>更改服务地址后，已保存的 API key 会失效，需要重新填写。</span>
         </div>
         <div style={field}>
-          <label style={fieldLabel} htmlFor="helm-key">API key</label>
+          <label style={fieldLabel} htmlFor="helm-key">API key（只写不回显）</label>
           <Input id="helm-key" data-helm-setting-key type="password" autoComplete="new-password" value={keyInput}
             onChange={event => setKeyInput(event.target.value)}
             placeholder={settings.hasApiKey ? '已保存；输入新 key 以替换' : '尚未配置'} />
           <div style={row}>
-            <span style={hint}>{settings.hasApiKey ? '已配置' : '未配置'}</span>
+            <span style={hint}>{credentialLabel(settings)}</span>
             <Button size="sm" variant="ghost" data-helm-clear-key disabled={busy === 'clear' || !settings.hasApiKey}
               onClick={() => { void clearKey() }}>
               {busy === 'clear' ? '清除中…' : '清除密钥'}
@@ -227,7 +241,7 @@ function HelmHarnessSettingsSection(): ReactNode {
             onChange={event => setProvider({ ...provider, model: event.target.value })} />
         </div>
         <div style={field}>
-          <label style={fieldLabel} htmlFor="helm-effort">Reasoning effort</label>
+          <label style={fieldLabel} htmlFor="helm-effort">推理强度</label>
           <select id="helm-effort" data-helm-setting-effort style={selectStyle} value={provider.reasoningEffort}
             onChange={event => setProvider({ ...provider, reasoningEffort: event.target.value })}>
             <option value="low">low</option>
@@ -237,12 +251,12 @@ function HelmHarnessSettingsSection(): ReactNode {
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
           <div style={{ ...field, flex: '1 1 180px' }}>
-            <label style={fieldLabel} htmlFor="helm-context">Context window</label>
+            <label style={fieldLabel} htmlFor="helm-context">上下文窗口</label>
             <Input id="helm-context" data-helm-setting-context type="number" value={String(provider.contextWindow)}
               onChange={event => setProvider({ ...provider, contextWindow: Number(event.target.value) })} />
           </div>
           <div style={{ ...field, flex: '1 1 180px' }}>
-            <label style={fieldLabel} htmlFor="helm-output">Max output tokens</label>
+            <label style={fieldLabel} htmlFor="helm-output">最大输出 token</label>
             <Input id="helm-output" data-helm-setting-output type="number" value={String(provider.maxOutputTokens)}
               onChange={event => setProvider({ ...provider, maxOutputTokens: Number(event.target.value) })} />
           </div>
@@ -260,8 +274,36 @@ function HelmHarnessSettingsSection(): ReactNode {
   )
 }
 
+type SettingsOpener = (sectionId?: string) => void
+let settingsOpener: SettingsOpener | undefined
+const settingsOpenerListeners = new Set<() => void>()
+
+function publishSettingsOpener(next: SettingsOpener | undefined): void {
+  settingsOpener = next
+  for (const listener of settingsOpenerListeners) listener()
+}
+
+function useSettingsOpener(): SettingsOpener | undefined {
+  // A function passed directly to useState is a lazy initializer; wrap it so
+  // the opener is stored, never invoked during mount.
+  const [value, setValue] = useState<SettingsOpener | undefined>(() => settingsOpener)
+  useEffect(() => {
+    // React treats a function passed to a state setter as an updater; wrap it
+    // so the opener is stored rather than invoked.
+    const listener = (): void => { setValue(() => settingsOpener) }
+    settingsOpenerListeners.add(listener)
+    listener()
+    return () => { settingsOpenerListeners.delete(listener) }
+  }, [])
+  return value
+}
+
 function NoKeyNotice({ openSettings }: { openSettings: (sectionId?: string) => void }): ReactNode {
   const [info, setInfo] = useState<ServiceInfo>()
+  useEffect(() => {
+    publishSettingsOpener(openSettings)
+    return () => { if (settingsOpener === openSettings) publishSettingsOpener(undefined) }
+  }, [openSettings])
   useEffect(() => {
     let active = true
     const load = (): void => {
@@ -326,7 +368,43 @@ interface ChatSnapshotLike {
 }
 interface ApprovalDetailProps {
   readonly callId: string
+  /** Session scope of the approval; not the currently selected session. */
+  readonly sessionId?: string
   readonly useChat: <T>(selector: (snapshot: ChatSnapshotLike) => T) => T
+}
+
+interface ApprovalInputState {
+  readonly status: 'loading' | 'ready' | 'missing' | 'error'
+  readonly toolName?: string
+  readonly input?: JsonValue
+  readonly error?: string
+}
+
+function useApprovalInput(sessionId: string | undefined, callId: string): ApprovalInputState {
+  const [state, setState] = useState<ApprovalInputState>({ status: 'loading' })
+  useEffect(() => {
+    if (sessionId === undefined) {
+      setState({ status: 'missing' })
+      return
+    }
+    const controller = new AbortController()
+    let active = true
+    setState({ status: 'loading' })
+    getSession(sessionId, controller.signal).then(view => {
+      if (!active) return
+      const approval = view.approvals.find(item => item.toolCallId === callId)
+      if (approval === undefined) {
+        setState({ status: 'missing' })
+        return
+      }
+      setState({ status: 'ready', toolName: approval.toolName, input: approval.input })
+    }).catch(error => {
+      if (!active || controller.signal.aborted) return
+      setState({ status: 'error', error: describeError(error) })
+    })
+    return () => { active = false; controller.abort() }
+  }, [sessionId, callId])
+  return state
 }
 
 function findArgsRoot(snapshot: ChatSnapshotLike, callId: string): ToolRootLike | undefined {
@@ -338,8 +416,7 @@ function findArgsRoot(snapshot: ChatSnapshotLike, callId: string): ToolRootLike 
   return undefined
 }
 
-function parseArguments(root: ToolRootLike): Record<string, JsonValue> {
-  const raw = root.argsRaw ?? root.call?.argsRaw
+function parseArguments(raw: string | undefined): Record<string, JsonValue> {
   if (typeof raw !== 'string' || raw.trim() === '') return {}
   try {
     const parsed: unknown = JSON.parse(raw)
@@ -356,29 +433,88 @@ function stringifyValue(value: JsonValue): string {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
 }
 
-function ApprovalDetail({ callId, useChat }: ApprovalDetailProps): ReactNode {
-  const root = useChat(snapshot => findArgsRoot(snapshot, callId))
-  if (root === undefined) return null
-  const name = root.name ?? root.call?.name ?? 'tool'
-  const args = parseArguments(root)
+function objectArguments(input: JsonValue | undefined): Record<string, JsonValue> {
+  if (input === undefined) return {}
+  if (typeof input === 'object' && input !== null && !Array.isArray(input)) return input as Record<string, JsonValue>
+  return { input }
+}
+
+function ApprovalArguments({ toolName, args, source }: {
+  readonly toolName: string
+  readonly args: Record<string, JsonValue>
+  readonly source: 'approval' | 'chat'
+}): ReactNode {
   const entries = Object.entries(args)
   return (
-    <div data-helm-approval-detail style={{ display: 'flex', flexDirection: 'column', gap: 10, fontFamily: 'inherit', color: 'var(--dsw-alias-label-secondary)' }}>
+    <div data-helm-approval-detail data-helm-approval-source={source}
+      style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: '100%', fontFamily: 'inherit', color: 'var(--dsw-alias-label-secondary)' }}>
       <div style={row}>
         <Tag tone="warning">工具</Tag>
-        <strong style={{ color: 'var(--dsw-alias-label-primary)', fontFamily: 'var(--ds-font-family-code)' }}>{name}</strong>
+        <strong style={{ color: 'var(--dsw-alias-label-primary)', fontFamily: 'var(--ds-font-family-code)' }}>{toolName}</strong>
       </div>
-      {entries.length === 0 && <span style={hint}>参数尚不可用，请以审批原因中的说明为准。</span>}
+      {entries.length === 0 && <span style={hint}>该请求没有可显示的工具参数。</span>}
       {entries.map(([key, value]) => {
         const text = stringifyValue(value)
-        const isLong = typeof value === 'string' && (key === 'content' || text.length > 120)
+        const bytes = new TextEncoder().encode(text).byteLength
+        const long = typeof value === 'string' && (key === 'content' || text.length > 120 || text.includes('\n'))
         return (
-          <div key={key} style={field} data-helm-approval-field={key}>
-            <span style={{ ...hint, color: 'var(--dsw-alias-label-secondary)' }}>{key}{key === 'content' ? ' · ' + String(new TextEncoder().encode(text).byteLength) + ' bytes' : ''}</span>
-            <pre style={{ ...pre, ...(isLong ? { maxHeight: 220 } : {}) }}>{text}</pre>
+          <div key={key} style={{ ...field, minWidth: 0 }} data-helm-approval-field={key}>
+            <span style={{ ...hint, color: 'var(--dsw-alias-label-secondary)' }}>{key} · {String(bytes)} bytes</span>
+            <pre data-helm-approval-value={key} style={{ ...pre, ...(long ? { maxHeight: 220, minHeight: 0 } : {}) }}>{text}</pre>
           </div>
         )
       })}
+    </div>
+  )
+}
+
+function ApprovalDetail({ callId, sessionId, useChat }: ApprovalDetailProps): ReactNode {
+  const approval = useApprovalInput(sessionId, callId)
+  const root = useChat(snapshot => findArgsRoot(snapshot, callId))
+  const chatName = root?.name ?? root?.call?.name
+  const chatArgs = root === undefined ? undefined : parseArguments(root.argsRaw ?? root.call?.argsRaw)
+  if (approval.status === 'ready' && approval.input !== undefined) {
+    return <ApprovalArguments toolName={approval.toolName ?? chatName ?? 'tool'} args={objectArguments(approval.input)} source="approval" />
+  }
+  if (chatArgs !== undefined) {
+    return <ApprovalArguments toolName={chatName ?? 'tool'} args={chatArgs} source="chat" />
+  }
+  if (approval.status === 'loading') {
+    return <span data-helm-approval-loading style={hint}>正在读取审批输入…</span>
+  }
+  if (approval.status === 'error') {
+    return <span data-helm-approval-error style={errorText}>未能读取审批输入：{approval.error}</span>
+  }
+  return null
+}
+
+function NarrowSettingsPrompt(): ReactNode {
+  const openSettings = useSettingsOpener()
+  const [info, setInfo] = useState<ServiceInfo>()
+  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 767px)').matches)
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 767px)')
+    const update = (): void => { setNarrow(query.matches) }
+    update()
+    query.addEventListener('change', update)
+    let active = true
+    const load = (): void => {
+      void getInfo().then(value => { if (active) setInfo(value) }).catch(() => {})
+    }
+    load()
+    window.addEventListener(SETTINGS_CHANGED_EVENT, load)
+    return () => {
+      active = false
+      query.removeEventListener('change', update)
+      window.removeEventListener(SETTINGS_CHANGED_EVENT, load)
+    }
+  }, [])
+  if (!narrow || openSettings === undefined || info === undefined || info.configured || info.demo) return null
+  return (
+    <div style={{ display: 'flex', justifyContent: 'center', padding: '6px 12px 0' }} data-helm-narrow-settings>
+      <Button size="sm" variant="outline" onClick={() => openSettings(SETTINGS_SECTION_ID)}>
+        尚未配置模型 · 打开设置
+      </Button>
     </div>
   )
 }
@@ -388,19 +524,32 @@ interface HeaderActionProps {
   readonly useSession: <T>(selector: (session: { running: boolean }) => T) => T
 }
 
-const compactionNoticeSchema = z.object({ type: z.string(), reason: z.string().optional() }).passthrough()
-function compactionNotice(value: unknown): string | undefined {
+const compactionNoticeSchema = z.object({
+  type: z.string(),
+  reason: z.string().optional(),
+  compactionId: z.string().optional(),
+}).passthrough()
+
+interface CompactionNotice {
+  readonly compactionId: string
+  readonly message: string
+}
+
+function compactionNotice(value: unknown): CompactionNotice | undefined {
   const parsed = compactionNoticeSchema.safeParse(value)
-  if (!parsed.success) return
+  if (!parsed.success || parsed.data.compactionId === undefined) return
+  const compactionId = parsed.data.compactionId
   switch (parsed.data.type) {
-    case 'compaction.completed': return '压缩已完成'
-    case 'compaction.cancelled': return '已停止压缩，原历史已保留'
-    case 'compaction.failed': return '压缩失败，原历史已保留'
+    case 'compaction.completed': return { compactionId, message: '压缩已完成' }
+    case 'compaction.cancelled': return { compactionId, message: '已停止压缩，原历史已保留' }
+    case 'compaction.failed': return { compactionId, message: '压缩失败，原历史已保留' }
     case 'compaction.skipped':
-      if (parsed.data.reason === 'no_shrink') return '摘要未缩短上下文，原历史已保留'
-      if (parsed.data.reason === 'empty_summary') return '摘要为空，原历史已保留'
-      if (parsed.data.reason === 'history_incomplete' || parsed.data.reason === 'no_closed_boundary') return '工具调用尚未闭合，稍后再压缩'
-      return '当前历史暂不需要压缩'
+      if (parsed.data.reason === 'no_shrink') return { compactionId, message: '摘要未缩短上下文，原历史已保留' }
+      if (parsed.data.reason === 'empty_summary') return { compactionId, message: '摘要为空，原历史已保留' }
+      if (parsed.data.reason === 'history_incomplete' || parsed.data.reason === 'no_closed_boundary') {
+        return { compactionId, message: '工具调用尚未闭合，稍后再压缩' }
+      }
+      return { compactionId, message: '当前历史暂不需要压缩' }
     default: return
   }
 }
@@ -414,42 +563,65 @@ function SessionActions({ sessionId, useSession }: HeaderActionProps): ReactNode
   const current = useRef(sessionId)
   current.current = sessionId
   const refresh = useRef<() => Promise<void>>(async () => {})
+  const expectedCompaction = useRef<string>()
+  const compactPending = useRef(false)
+  const bufferedNotices = useRef(new Map<string, string>())
 
   useEffect(() => {
     let active = true
     let revision = 0
     let timer: ReturnType<typeof setTimeout> | undefined
+    let source: EventSource | undefined
     const controller = new AbortController()
-    const read = async (): Promise<void> => {
+    const read = async (): Promise<SessionView | undefined> => {
       const ticket = ++revision
       try {
         const view = await getSession(sessionId, controller.signal)
         if (active && current.current === sessionId && ticket === revision) setSnapshot({ sessionId, view })
+        return view
       } catch (error) {
         if (active && current.current === sessionId && ticket === revision) setFailure(describeError(error))
+        return undefined
       }
     }
-    refresh.current = read
-    setBusy(undefined); setNotice(undefined); setFailure(undefined)
-    void read()
-    const source = new EventSource(streamPath(sessionId))
     const changed = (event: Event): void => {
       if (!active || current.current !== sessionId) return
       if (event instanceof MessageEvent) {
         try {
           const record = streamRecordSchema.parse(JSON.parse(event.data))
-          const message = compactionNotice(record.event)
-          if (message !== undefined) setNotice(message)
+          const entry = compactionNotice(record.event)
+          if (entry !== undefined) {
+            if (compactPending.current) {
+              bufferedNotices.current.set(entry.compactionId, entry.message)
+            } else if (expectedCompaction.current === entry.compactionId) {
+              expectedCompaction.current = undefined
+              setNotice(entry.message)
+            }
+          }
         } catch { /* Re-read the authoritative projection even for an unknown event. */ }
       }
       if (timer !== undefined) return
       timer = setTimeout(() => { timer = undefined; if (active) void read() }, 120)
     }
-    source.onmessage = changed
-    source.addEventListener('record', changed)
-    source.onopen = () => { if (active) void read() }
+    const connect = (after: number): void => {
+      if (!active) return
+      source = new EventSource(streamPath(sessionId, after))
+      source.onmessage = changed
+      source.addEventListener('record', changed)
+      source.onopen = () => { if (active) void read() }
+    }
+    refresh.current = async () => { await read() }
+    expectedCompaction.current = undefined
+    compactPending.current = false
+    bufferedNotices.current.clear()
+    setBusy(undefined); setNotice(undefined); setFailure(undefined)
+    setSnapshot(previous => previous?.sessionId === sessionId ? undefined : previous)
+    void read().then(view => { if (active) connect(view?.lastSeq ?? 0) })
     return () => {
-      active = false; controller.abort(); source.close()
+      active = false; controller.abort(); source?.close()
+      expectedCompaction.current = undefined
+      compactPending.current = false
+      bufferedNotices.current.clear()
       if (timer !== undefined) clearTimeout(timer)
     }
   }, [sessionId])
@@ -461,14 +633,39 @@ function SessionActions({ sessionId, useSession }: HeaderActionProps): ReactNode
     setBusy(kind)
     setNotice(undefined)
     setFailure(undefined)
+    if (kind === 'compact') {
+      expectedCompaction.current = undefined
+      compactPending.current = true
+      bufferedNotices.current.clear()
+    }
     try {
-      if (kind === 'compact') await compactSession(sessionId, crypto.randomUUID())
-      else await cancelSession(sessionId)
+      if (kind === 'compact') {
+        const { compactionId } = await compactSession(sessionId, crypto.randomUUID())
+        if (current.current === sessionId) {
+          expectedCompaction.current = compactionId
+          compactPending.current = false
+          const buffered = bufferedNotices.current.get(compactionId)
+          if (buffered !== undefined) {
+            bufferedNotices.current.delete(compactionId)
+            expectedCompaction.current = undefined
+            setNotice(buffered)
+          }
+        }
+      } else {
+        await cancelSession(sessionId)
+      }
       if (current.current === sessionId) await refresh.current()
     } catch (error) {
-      if (current.current === sessionId) setFailure(describeError(error))
+      if (current.current === sessionId) {
+        compactPending.current = false
+        bufferedNotices.current.clear()
+        setFailure(describeError(error))
+      }
     } finally {
-      if (current.current === sessionId) setBusy(undefined)
+      if (current.current === sessionId) {
+        compactPending.current = false
+        setBusy(undefined)
+      }
     }
   }
   return (
@@ -584,4 +781,12 @@ export function apply(context: HarnessContext): void {
   context.slots.inject('conversation.header.leading', () => context.slots.register({
     name: 'conversation.header.leading',
   }, NewSessionAction))
+  // The upstream settings notice is hidden in the rail/narrow shell. This
+  // native composer dock keeps the no-key guidance reachable below 768px
+  // without a second wide-screen entry or a floating panel.
+  context.slots.inject('conversation.input.dock', () => context.slots.register({
+    name: 'conversation.input.dock',
+    id: 'helmharness-narrow-model',
+    order: 5,
+  }, NarrowSettingsPrompt))
 }
