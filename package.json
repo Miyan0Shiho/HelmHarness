@@ -5,14 +5,23 @@
   "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@11.7.0",
-  "engines": { "node": ">=26.14.0 <27", "pnpm": ">=11.7.0 <12" },
+  "engines": {
+    "node": ">=26.14.0 <27",
+    "pnpm": ">=11.7.0 <12"
+  },
   "scripts": {
     "preinstall": "node scripts/check-runtime.mjs",
     "check:docs": "python3 scripts/check_repository.py",
-    "typecheck": "pnpm -r --if-present typecheck",
-    "test": "pnpm -r --if-present test",
-    "build": "pnpm -r --if-present build",
-    "check": "pnpm typecheck && pnpm test && pnpm check:docs"
+    "typecheck": "pnpm -r --if-present typecheck && pnpm --dir apps/web typecheck",
+    "test": "pnpm --filter @helmharness/runtime build && pnpm -r --if-present test",
+    "build": "pnpm --filter @helmharness/runtime build && pnpm --dir apps/web build",
+    "check": "pnpm test && pnpm typecheck && pnpm check:docs",
+    "bootstrap": "pnpm install && pnpm --dir apps/web install --frozen-lockfile && pnpm build",
+    "check:compat": "pnpm --dir apps/web verify"
   },
-  "devDependencies": { "@types/node": "^26.0.0", "typescript": "6.0.3" }
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": "6.0.3",
+    "playwright": "1.65.1"
+  }
 }

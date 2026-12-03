@@ -290,6 +290,12 @@ describe('DeepSeek Chat Completions adapter', () => {
       createDeepSeekProvider({ apiKey: 'fixture-key', baseURL: fixture.baseURL, maxOutputTokens: 0 }),
     ).toThrow();
     expect(() =>
+      createDeepSeekProvider({ apiKey: 'fixture-key', baseURL: fixture.baseURL, maxOutputTokens: 393_216 }),
+    ).not.toThrow();
+    expect(() =>
+      createDeepSeekProvider({ apiKey: 'fixture-key', baseURL: fixture.baseURL, maxOutputTokens: 393_217 }),
+    ).toThrow();
+    expect(() =>
       createDeepSeekProvider({
         apiKey: 'fixture-key',
         baseURL: fixture.baseURL,

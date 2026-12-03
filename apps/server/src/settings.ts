@@ -15,7 +15,7 @@ export const ProviderSettings = z.object({
   model: z.string().trim().min(1),
   reasoningEffort: z.enum(['low', 'high', 'max']),
   contextWindow: z.number().int().positive(),
-  maxOutputTokens: z.number().int().positive(),
+  maxOutputTokens: z.number().int().positive().max(393_216),
 }).strict().refine(value => value.maxOutputTokens < value.contextWindow,
   'Output budget must be smaller than the context window.');
 export type ProviderSettings = z.infer<typeof ProviderSettings>;
@@ -40,7 +40,7 @@ const UpdateSettings = z.object({
     baseUrl: BaseUrl.optional(), model: z.string().trim().min(1).optional(),
     reasoningEffort: z.enum(['low', 'high', 'max']).optional(),
     contextWindow: z.number().int().positive().optional(),
-    maxOutputTokens: z.number().int().positive().optional(),
+    maxOutputTokens: z.number().int().positive().max(393_216).optional(),
   }).strict().optional(),
   apiKey: z.string().trim().min(1).nullable().optional(),
 }).strict();

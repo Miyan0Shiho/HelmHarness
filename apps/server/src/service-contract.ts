@@ -1,0 +1,60 @@
+import type {
+  ApprovalRequest, CompactionCheckpoint, HistoryMessage, RunRecord, StoredRuntimeEvent,
+} from '@helmharness/runtime';
+import type { SessionRecord } from './storage/index.ts';
+import type { SettingsStore } from './settings.ts';
+
+export type SettingsView = ReturnType<SettingsStore['view']>;
+
+export type SessionActivity =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'run'; readonly run: RunRecord }
+  | { readonly kind: 'compaction'; readonly compactionId: string };
+
+export interface SessionView {
+  readonly session: SessionRecord;
+  readonly messages: readonly HistoryMessage[];
+  readonly checkpoint: CompactionCheckpoint | null;
+  readonly approvals: readonly ApprovalRequest[];
+  readonly activity: SessionActivity;
+}
+
+export interface ServiceInfo {
+  readonly demo: boolean;
+  readonly configured: boolean;
+  readonly model: string;
+  readonly defaultWorkspace: string;
+}
+
+export type ServiceNotification =
+  | { readonly kind: 'event'; readonly record: StoredRuntimeEvent }
+  | { readonly kind: 'session-created'; readonly session: SessionRecord }
+  | { readonly kind: 'settings-changed'; readonly settings: SettingsView };
+
+/** Application operations shared by the REST and DSH wire adapters. */
+export interface HarnessService {
+  info(): ServiceInfo;
+  settings(): SettingsView;
+  updateSettings(input: unknown): SettingsView;
+  createSession(input: { readonly sessionId?: string; readonly cwd?: string; readonly title?: string }): Promise<SessionRecord>;
+  listSessions(): Promise<readonly SessionRecord[]>;
+  getSession(input: { readonly sessionId: string }): Promise<SessionView>;
+  events(input: { readonly sessionId: string; readonly afterSeq?: number; readonly limit?: number }): Promise<readonly StoredRuntimeEvent[]>;
+  submit(input: { readonly sessionId: string; readonly requestId: string; readonly text: string }): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
+  cancel(input: { readonly sessionId: string }): Promise<void>;
+  approve(input: { readonly approvalId: string; readonly decision: 'approve' | 'deny' }): Promise<void>;
+  compact(input: { readonly sessionId: string; readonly requestId: string }): Promise<{ readonly compactionId: string }>;
+  subscribe(listener: (notification: ServiceNotification) => void): () => void;
+  close(): Promise<void>;
+}
+
+export class ServiceFailure extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(code: string, message: string, status: number) {
+    super(message);
+    this.name = 'ServiceFailure';
+    this.code = code;
+    this.status = status;
+  }
+}

@@ -47,7 +47,7 @@ const ConfigSchema = z.object({
   maxRetries: z.number().int().min(0).optional(),
   timeoutMs: z.number().int().positive().optional(),
   reasoningEffort: ReasoningEffortSchema.optional(),
-  maxOutputTokens: z.number().int().positive().max(131_072).optional(),
+  maxOutputTokens: z.number().int().positive().max(393_216).optional(),
   thinking: ThinkingModeSchema.optional(),
 });
 
