@@ -1,6 +1,6 @@
 # DSH 生产 wire 适配
 
-更新：2026-12-03。工作树 `../.worktrees/HelmHarness/dsh-backend`，分支 `codex/dsh-backend`，输入提交 `17c0a23`，成果提交 `c5a6bad`。
+更新：2026-12-03。工作树 `../.worktrees/HelmHarness/dsh-backend`，分支 `codex/dsh-backend`，输入提交 `17c0a23`，成果提交 `c5a6bad`（实现）、`c551fe0`（持久身份字段修正），本文件随后单独提交。
 
 本文件记录 [FrontendBackend](../../apps/web/server/backend.ts) 的生产实现边界、验证证据和待整合项。当前产品状态见[当前工作](current.md)，模块边界见[架构](../../ARCHITECTURE.md)，运行命令见[开发说明](../development.md)。
 
@@ -23,7 +23,7 @@
 | `apps/server/src/dsh/payload.ts` | 外部 `unknown` 的 Zod 结构验证与 `{ args }` 信封解包 |
 | `apps/server/src/dsh/wire-types.ts` | 与上游 `4b399c39` 对齐的结构化 wire 类型、`DshBackendFailure` |
 | `apps/server/src/dsh/index.ts` | 对外入口与类型导出 |
-| `apps/server/tests/dsh-backend.test.ts` | 严格 fake `HarnessService` 的协议测试（12 项） |
+| `apps/server/tests/dsh-backend.test.ts` | 严格 fake `HarnessService` 的协议测试（15 项） |
 
 ## 设计要点
 
@@ -52,6 +52,17 @@ Store 的持久事件 seq 从 1 开始，而 DSH wire seq 要求从 0 开始且�
 | `compaction.*` | 当前不投影 |
 
 终态映射：`completed` → `{kind:'completed'}`；`failed` → `{kind:'error', error:{message,code}}`；`cancelled` → `{kind:'aborted', reason:{kind:'user'}}`；`interrupted` → `{kind:'interrupted'}`。因此取消、失败和崩溃恢复都不会让 turn 永远停在 running。
+
+### 持久身份字段
+
+DSH 客户端的乐观输入靠 user message 的 `source.rpcId` 对齐，历史消息的模型身份也不能随当前设置漂移。适配层从**持久事件本身**读取主协调新增的向后兼容可选字段：
+
+- `message.user.requestId?: string` → wire `user/message.data.source = {kind:'user', rpcId}`；缺失时只发 `{kind:'user'}`。
+- `message.assistant.model?: string`、`message.assistant.providerId?: string` → wire assistant `message.source = {kind:'model', provider, model}`；任一缺失用固定 `'unknown'` 补齐。
+
+读取方式是本地 Zod `safeParse(record.event)`，只校验这三个可选字段，不使用 `any` 或双重断言；非法/缺失字段一律走固定 fallback。投影**不再**读取 `service.settings()` 的当前模型，也不再读取 `session/prompt` 的进程内 requestId。因此同一 journal 在新 Backend 实例、设置改变或 REST/直接 `service.submit` 提交后重建，records 保持逐字节一致。
+
+进程内的 `expectRequestId`/`bindRequestId` 仍保留，只服务于 native 客户端请求交接，不参与 durable 投影，也不会补写已投影记录。等主协调把 Runtime/SQLite 字段合并后，新事件自然携带身份；旧事件继续使用 fallback，不需要迁移或重写历史。
 
 ### assistant live stream
 
@@ -128,7 +139,7 @@ const backend: FrontendBackend = createDshBackend(service, {
 | 命令 | 结果 |
 | --- | --- |
 | `pnpm --dir apps/server typecheck` | 通过 |
-| `pnpm --dir apps/server test` | 45 项通过（33 项既有 + 12 项新增 DSH 协议测试） |
+| `pnpm --dir apps/server test` | 48 项通过（33 项既有 + 15 项新增 DSH 协议测试） |
 | `pnpm typecheck`（先 `pnpm --dir apps/web install --frozen-lockfile`） | 通过（runtime、server、web） |
 | `pnpm test` | 通过（runtime 构建 + 全 workspace 测试） |
 | `git diff --cached --check` | 通过 |
@@ -142,6 +153,8 @@ const backend: FrontendBackend = createDshBackend(service, {
 - 失败与取消的 turn/end、abandoned end、`running=false`。
 - 审批 waterfall、`$events/result`、`session/approve`、control baseline 中的 approvals。
 - 历史重建：新 follow 的 records 与已发送 durable 记录逐字节一致。
+- 同一 journal 在新 Backend 实例、修改 settings 的模型后，records 仍逐字节相等；新字段缺失时 user source 无 `rpcId`、assistant source 为固定 `unknown/unknown`。
+- 直接 `service.submit`（不经过 `session/prompt`）仍能把持久 `requestId` 投影到 wire；进程内 pending requestId 不会泄漏进缺失字段的旧事件。
 - 回放中追加事件只出现一次；中途断开后重连 snapshot 带 activeAttempt，并继续 index/revision。
 - 订阅清理、pagination、workspace baseline/upsert、`$events` added/activity、control projection 更新。
 - Web `BackendFailure` 工厂保留 wire code。
@@ -157,7 +170,8 @@ const backend: FrontendBackend = createDshBackend(service, {
 
 - **原生浏览器中的 DSH UI 未验收**。主协调负责浏览器会话；本工作树没有启动整合后的 Web host。审批卡、输入框、会话列表、模型选择器、workspace 行的实际渲染与交互仍需真实浏览器操作证据。
 - **审批 UI 的 agent scope 未在浏览器核实**。适配层用 `agentId = sessionId` 发送 waterfall；客户端理论上会 `retainAgentScope` 并在该 Session 注册审批卡。若浏览器显示不出审批卡，应报告为协议/身份缺口，而不是把服务端 waterfall 成功当作 UI 验收。
-- **历史 user message 的 `rpcId` 在进程重启后缺失**。Runtime 的持久化 `UserMessage` 不保存 source/rpcId；适配层在进程内用 `submit` 返回的 requestId 关联 live 用户消息，重启回放后只能发 `{kind:'user'}`。旧消息渲染不受影响；若 UI 需要在重启后仍严格抑制乐观回显，需要 Runtime 契约增加持久化 source（不属于本适配层范围）。
+- **新身份字段依赖主协调的 Runtime/SQLite 合并**。适配层已读取 `message.user.requestId`、`message.assistant.model/providerId`；主协调的 Runtime 尚未合并到本工作树时，真实 smoke 产生的旧事件仍走 `{kind:'user'}` 与 provider/model `unknown` fallback。合并后无需再改适配层；旧事件保持 fallback，不重写历史。
+- **字段位置按事件顶层解析**。当前 schema 读取 `record.event.requestId/model/providerId`。若主协调最终把字段放进 `event.message`，需要同步改一行 schema；本分支未擅自猜测两种位置。
 - **未接真实模型 API**。所有验证使用 fake `HarnessService` 或脚本 provider；没有读取凭据、没有付费请求。
 - **未验证 `session/wait`、`observeEvent`、`observeProjections` 在原生 UI 的实际调用路径**。实现了协议形状，但当前 Web 包是否使用这些入口未逐项核对。
 
@@ -186,11 +200,11 @@ const backend: FrontendBackend = createDshBackend(service, {
 3. **跨包错误按 code 识别，不按 instanceof**：真实服务实现和适配层可能来自不同模块实例；测试 fake 与服务同实例会掩盖这个问题。真实服务 smoke 已暴露并修正一次。
 4. **fixture 只做 wire 形状参考**：生产适配层不 import fixture，也不复制其 `danger-full-access` 权限投影；共享的只有上游公开的 wire 词汇。
 5. **UI 验收与适配层验收分开**：服务端 waterfall/ durable 事件正确，不等于浏览器审批卡可见；报告时必须区分服务证据与浏览器证据。
-6. **如果后续要在重启后严格对齐乐观输入**：需要主协调在 Runtime 的持久 UserMessage 上增加 client source（rpcId），这属于共享契约变更，不应由适配层私存映射或直写数据库绕过。
+6. **持久身份必须由写入方落盘**：主协调已决定在 Runtime 事件上增加 `requestId`/`model`/`providerId`。适配层只读持久字段、旧值固定 fallback，避免了“进程内 pending 映射让 live 与重放不同”的隐蔽非确定性；若字段位置或命名变化，只改 Zod schema，不复制第二套身份表。
 
 ## 接续条件
 
-- 代码提交：`c5a6bad`（本文件随后单独提交）。
+- 代码提交：`c5a6bad`（实现）、`c551fe0`（持久身份修正）；本文件随后单独提交。
 - 输入：`17c0a23`；分支 `codex/dsh-backend`；不推送。
 - 主协调整合时优先在 `apps/web/server/` 加生产 backend 装配（见上文 factory 片段），再用真实浏览器验收审批、取消、工具与重连。
 - 若发现浏览器协议缺口，保留本适配层的服务证据，明确记录客户端期望与当前帧差异，不把缺口包装成已通过。
