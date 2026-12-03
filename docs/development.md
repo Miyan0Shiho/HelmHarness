@@ -15,7 +15,7 @@ pnpm install
 pnpm check
 ```
 
-当前 check 运行服务端类型检查、14 项设置和事件回放行为测试与文档检查。`pnpm --dir apps/server test` 独立重跑服务端测试；`node scripts/check-runtime.mjs` 会拒绝不支持的 Node。它们不证明尚在隔离工作树中的前端/Runtime 或真实模型通过。
+当前 check 运行服务端类型检查、17 项设置、事件回放和本地请求策略行为测试与文档检查。`pnpm --dir apps/server test` 独立重跑服务端测试；`node scripts/check-runtime.mjs` 会拒绝不支持的 Node。它们不证明尚在隔离工作树中的前端/Runtime 或真实模型通过。
 
 `python3 scripts/check_repository.py`：文档结构、入口长度与本地链接；不验证应用行为。
 

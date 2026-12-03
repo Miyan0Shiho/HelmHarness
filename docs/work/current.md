@@ -11,9 +11,10 @@
 ## 输入版本与当前事实
 
 - 清理后基线 `f7730e53d9c4792007d76a45dc988732e1ce9c7f`：53 个跟踪文件；开工前工作树干净，无远端。旧实现已移出工作树，不恢复旧源码。
-- 两项只读研究已完成并在本协调聊天核对关键来源。上游固定 SHA 为 `4b399c39a6d1479cd84ca591b4d7c88e24d38a96`；前端 B（容器/协议适配）与 A（保留功能组件/薄适配）尚未实际运行，不宣称兼容。
+- 两项只读研究已完成。上游研究 SHA 为 `4b399c39a6d1479cd84ca591b4d7c88e24d38a96`；实际前端采用 npm alpha.2 发布包并由锁文件固定，不能把研究 SHA 等同于发布包构建身份。B 容器路径在 cdc0e5c 的全新检出上完成 frozen install/build/verify：5 片流、4 个可观察中间态、终止/窄屏/失败通过。截图与 trace 在 review-web 工作树的 test-results/frontend-compat。
 - 前端运行验证已通过 HUD 投递到新会话 `deepseek:session-4bea3aa0-359d-4b97-a448-17b55af18b0b`，回执 delivered:true，随后 HUD 确认 running。结果必须回到当前协调聊天 `01a2398c-3a2d-7eb1-87b2-67147c14f896`。
-- 当前没有经过独立验收的新应用版本。不能把研究结论、投递回执或运行状态写成产品已通过。
+- 当前只有前端受控闭环与 Runtime 组件通过独立复验，还没有整合后的真实工具应用。Runtime 原 b2df78e 的 26 项测试通过，但主 Agent 另找到互斥、终态保存、全历史 reasoning 与请求预算四个反例；执行者修正到 59f6e10 后，在 review-runtime 重新 typecheck/build/test，36 项（含四个独立反例）通过。不能把组件证据写成产品或真实 API 已通过。
+- 前端隔离检查曾放过副作用 import 的违规变体，已交原执行者修正 AST 检查并拆分通用传输与 fixture；新提交 1058399 待复验。主线程请求策略已验证 HTTP Origin/Host 拒绝与握手头策略，但生产 HTTP/WS 接入仍待整合。
 
 ## 当前工作与所有权
 
@@ -21,7 +22,8 @@
 | --- | --- | --- | --- |
 | 真实 DSH 前端闭环 | `codex/frontend-compat`；`../.worktrees/HelmHarness/frontend`，由 f7730e5 派生 | `apps/web/**`、`vendor/dsh-web/**`、`docs/work/frontend-compat.md` | 新 DeepSeek 会话执行中；受控后端，不调用产品模型 API |
 | 内核契约、循环与受控协议 | `codex/runtime-core`；`../.worktrees/HelmHarness/runtime`，由 8f2d3e4 派生 | `packages/runtime/**`、`docs/work/runtime.md` | 新会话 `deepseek:session-427f8c23-91a6-4755-9af1-6f5d708a1fd7`，已核对 running；端口提交 828d2f7，行为仍实现中 |
-| 整合、服务端存储/工具与验收 | 主协调聊天及主仓库 | 根工程、`apps/server/**`、共享文档；不与工作 Agent 重复编辑 | 主 Agent 负责 |
+| SQLite 与本地工具 | `codex/storage-tools`；`../.worktrees/HelmHarness/adapters`，输入 b1952f6 | storage/tools 源码与对应测试、成果文档；本轮暂独占 server 清单和根锁文件 | 新会话 `deepseek:session-e404176c-06e6-4b9d-8deb-50ae68212fbe`；已产生提交，待独立复验 |
+| 整合、HTTP/DSH wire 与验收 | 主协调聊天及主仓库 | 根工程、其余 `apps/server` 文件、共享文档；不与执行者重叠 | 主 Agent 负责 |
 
 接口与状态所有权见[架构](../../ARCHITECTURE.md)，执行约定见[实施](implementation.md)。工作 Agent 在自己的分支做本地提交，主负责人复验后整合；保存实际提交、命令、证据与回滚点。
 
@@ -35,7 +37,7 @@
 
 ## 当前可重跑检查与接续
 
-根 pnpm workspace、Node 26 入口检查和服务端版本化设置已实现。当前 `pnpm check` 通过：服务端类型检查、14 项设置与事件回放行为测试与文档检查；只覆盖设置、事件回放与工程入口，不代表前端、运行内核或真实模型通过。系统 Node 23.11.0 被运行时检查以非零退出拒绝，隔离 Node 26.14.0 通过。
+根 pnpm workspace、Node 26 入口检查和服务端版本化设置已实现。当前 `pnpm check` 通过：服务端类型检查、17 项设置、事件回放和本地请求策略行为测试与文档检查；只覆盖设置、事件回放、本地请求策略与工程入口，不代表前端、运行内核或真实模型通过。系统 Node 23.11.0 被运行时检查以非零退出拒绝，隔离 Node 26.14.0 通过。
 
 设置回归覆盖切换 origin、保存后重启、环境来源变化、显式清除、文件权限、错误脱敏与保存文件被改向；不访问真实凭据。事件流验证覆盖分页回放期间追加的去重、游标续接、会话隔离、慢消费者背压和取消。独立反例发现旧流 finally 会删除刚重连订阅，已通过幂等清理修正；该反例先失败后通过。应用启动、构建和其余行为命令随真实代码接入开发说明。
 
