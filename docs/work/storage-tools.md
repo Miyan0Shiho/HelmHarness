@@ -1,6 +1,6 @@
 # SQLite 存储与本地工具适配
 
-更新：2026-12-03。工作树 `/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/adapters`，分支 `codex/storage-tools`，输入 `b1952f6a64622778e6e42fb25402a4c6f8e49d1d`（含设置检查点 `1a829e5` 与 Runtime 端口提交 `828d2f7` 的 ancestry）。Runtime 端口保持原样，本轮没有修改 `packages/runtime`。
+更新：2026-12-03。工作树 `/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/adapters`，分支 `codex/storage-tools`，输入 `b1952f6a64622778e6e42fb25402a4c6f8e49d1d`（含设置检查点 `1a829e5` 与 Runtime 端口提交 `828d2f7` 的 ancestry），并已合并 Runtime 实现提交 `b2df78e`。Runtime 领域类型与实现来自该合并；本轮没有手写或修改 `packages/runtime` 的领域类型，只在 server 适配层兼容新增事件。
 
 ## 1. 交付范围
 
@@ -92,7 +92,7 @@ interface RecoveryReport {
 - `runs(session_id, request_id)` 唯一；部分唯一索引 `runs_one_active_per_session` 只允许每个会话一个 `running/awaiting_approval` run。
 - `events(session_id, seq)` 唯一，`event_id` 全局唯一；`seq` 在事务内按会话取 `MAX(seq) + 1`。
 - `messages` 保存完整历史，不因压缩删除；`sessions.latest_checkpoint_id` 指向最新检查点。模型可见投影仍由 Runtime 用 `[summary, ...messages.slice(cutIndex)]` 计算。
-- `appendEvent` 的投影：`run.status` → `runs`；`message.user`、`message.assistant`、`tool.finished` → `messages`；`approval.requested/resolved` → `approvals`；`compaction.completed` → `checkpoints` + 会话指针。
+- `appendEvent` 的投影：`run.status` → `runs`；`message.user`、`message.assistant`、`tool.finished` → `messages`；`approval.requested/resolved` → `approvals`；`compaction.completed` → `checkpoints` + 会话指针。新增的 `compaction.skipped`（`compactionId`、`reason`）只持久化事件并刷新会话时间，不修改历史或检查点；`compaction.started/failed/cancelled` 同样只记录事件。
 - 终态 run 不能再改成其他状态；同一终态重复事件只刷新 `updated_at`。迟到的不同状态会被拒绝，不会把失败/取消伪装成成功。
 - 所有事件、消息、检查点、审批输入和 DB 内 JSON 在写入与读出时都经过 `zod` 运行时校验；未知字段被拒绝。没有把未校验值用 `as unknown` 装成领域类型。
 
@@ -174,6 +174,8 @@ pnpm install
 pnpm --filter @helmharness/runtime build
 pnpm --dir apps/server typecheck
 pnpm --dir apps/server test
+pnpm --filter @helmharness/runtime test
+pnpm test
 ```
 
 实际结果：
@@ -181,16 +183,17 @@ pnpm --dir apps/server test
 - `pnpm install`：成功，workspace 3 个项目，101 个包，`preinstall` Node 检查通过。
 - `pnpm --filter @helmharness/runtime build`：成功，生成 `packages/runtime/dist`（未提交）。
 - `pnpm --dir apps/server typecheck`：成功，无输出错误。
-- `pnpm --dir apps/server test`：**23 项通过，0 失败**（原有 8 项设置测试 + 本轮 15 项存储/工具测试），约 0.87 秒。真实 SQLite 临时目录、真实文件、真实子进程与真实进程终止。
+- `pnpm --dir apps/server test`：**24 项通过，0 失败**（原有 8 项设置测试 + 本轮 16 项存储/工具测试），约 1.0 秒。真实 SQLite 临时目录、真实文件、真实子进程与真实进程终止。
 - `pnpm --filter @helmharness/runtime typecheck`：成功。
-- 根 `pnpm test`：**不通过**，因为 `packages/runtime` 当前没有 `test/**/*.test.ts`，`vitest run` 以 “No test files found” 退出 1。这是 Runtime 行为测试尚未落地的既有状态，本成果没有修改它，也没有把根测试写成通过。
+- `pnpm --filter @helmharness/runtime test`：**26 项通过，0 失败**（3 个测试文件）。
+- 根 `pnpm test`：**50 项通过，0 失败**（Runtime 26 + server 24），退出码 0。合并 `b2df78e` 后，根测试不再因 Runtime 没有测试文件而失败。
 
-本轮新增测试覆盖：
+本轮新增测试覆盖（server 16 项）：
 
 - 会话 create/list/get、cwd/title、时间排序、非法 cwd/重复 id/非法 limit。
 - `reserveRun` 的 `created/existing/busy`、完成后重放、跨会话独立。
 - 事件 seq 单调、重复 id 幂等、同 id 不同内容拒绝、非法事件拒绝、终态保护。
-- 消息/审批/检查点投影、完整历史在压缩后保留、`getRunOutcome`。
+- 消息/审批/检查点投影、完整历史在压缩后保留、`getRunOutcome`、`compaction.skipped` 持久化且不扰动恢复。
 - 恢复关闭缺失工具结果、过期审批、重复恢复幂等、失败整体回滚（SQLite trigger 注入失败）。
 - 数据库 JSON 损坏时读取失败。
 - 同进程第二实例拒绝、SIGKILL 持有者后重新取得锁。
@@ -204,6 +207,7 @@ pnpm --dir apps/server test
 
 ## 5. 已知边界
 
+- Runtime `b2df78e` 的两个已知反例修复仍在 Runtime 原执行者处；本轮只验证接口兼容与已提交测试，不把这两个修复算作已验证。
 - 没有 HTTP 层、SSE、服务启动入口和前端接线；`fastify` 只是加入依赖清单。`openHarnessStore` 与 `createLocalTools` 尚未被生产路由调用。
 - 没有真实模型调用、付费请求、上游执行内核或浏览器验证；本成果只覆盖本地持久化与本地工具行为。
 - 数据库 schema 目前只有 v1，没有迁移框架；后续改表需要先设计 `user_version` 迁移，不能靠改 `harness-v2.sqlite` 现有表。
@@ -232,6 +236,8 @@ pnpm --dir apps/server test
 - 输入基线：`b1952f6a64622778e6e42fb25402a4c6f8e49d1d`
 - 存储提交：`26080e8` `feat(server): add SQLite runtime store with instance ownership`
 - 工具提交：`6e59f98` `feat(server): add workspace-bound local tools`
+- Runtime 合并：`9a75971`（合并 `b2df78e` `feat(runtime): implement agent loop, DeepSeek adapter and compaction`）
+- `compaction.skipped` 兼容：`ae44e8f` `feat(server): accept compaction.skipped runtime events`
 - 文档提交：本文件所在提交，可用 `git log -1 -- docs/work/storage-tools.md` 查看。
 
 回滚只操作本分支：`git revert 26080e8 6e59f98`，或回到输入基线。没有推送、发布或修改账户/供应商。运行库是新文件，删除 `dataDir/harness-v2.sqlite*` 可重置开发数据；不要在没有确认的情况下删除用户实际数据或旧 `harness.sqlite`。
