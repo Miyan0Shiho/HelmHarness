@@ -72,7 +72,7 @@ async function stop(): Promise<void> {
 
 async function openSettings(target: Page): Promise<void> {
   await target.getByRole('button', { name: '设置', exact: true }).click();
-  await target.getByRole('button', { name: '模型与运行', exact: true }).click();
+  await target.getByRole('button', { name: 'HelmHarness 模型', exact: true }).click();
 }
 
 const evidence: Record<string, unknown> = {
@@ -141,11 +141,11 @@ try {
   await page.screenshot({ path: join(directory, 'native-chat.png') });
 
   await openSettings(page);
-  await page.getByLabel('API key', { exact: true }).fill('v010-fixture-not-a-real-provider-key');
-  await page.getByLabel('Max output', { exact: true }).fill('512');
+  await page.getByLabel(/^API key/).fill('v010-fixture-not-a-real-provider-key');
+  await page.getByLabel('Max output tokens', { exact: true }).fill('512');
   await page.getByRole('button', { name: '保存设置', exact: true }).click();
   await until(() => application.service.settings().hasApiKey, 'saved fixture key');
-  await until(async () => (await page.getByLabel('API key', { exact: true }).inputValue()) === '', 'cleared key input after save');
+  await until(async () => (await page.getByLabel(/^API key/).inputValue()) === '', 'cleared key input after save');
   assert.equal((await page.locator('body').innerText()).includes('v010-fixture-not-a-real-provider-key'), false);
   assert.equal(application.service.settings().provider.maxOutputTokens, 512);
   await page.screenshot({ path: join(directory, 'native-settings.png') });
@@ -167,7 +167,7 @@ try {
   assert.equal(application.service.settings().provider.maxOutputTokens, 512);
   const cleanPage = await context.newPage();
   await cleanPage.goto(address); await openSettings(cleanPage);
-  assert.equal(await cleanPage.getByLabel('API key', { exact: true }).inputValue(), '');
+  assert.equal(await cleanPage.getByLabel(/^API key/).inputValue(), '');
   checks.settingsSurviveRestart = true;
   assert.deepEqual(errors, []); assert.deepEqual([...externalRequests], []);
   evidence.status = 'passed'; evidence.javascriptErrors = errors; evidence.externalRequests = [...externalRequests];
