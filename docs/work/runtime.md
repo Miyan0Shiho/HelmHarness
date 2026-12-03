@@ -17,6 +17,7 @@
 | `17c0a233` | 主分支集成（fast-forward 合并）：应用服务边界、SQLite/工具、DSH 前端与 `maxOutput 393216` 边界；本 worktree 未改这些文件 |
 | `f30a968` | 自动上下文预算：`contextWindowTokens/reservedOutputTokens/contextSafetyMarginTokens`、投影+system+tools 估算、闭合边界自动压缩、失败明确收尾；测试增至 45 项 |
 | `a03ff68` | Provider 错误脱敏：network/unknown 不再持久化原始 SDK `error.message`，用稳定公开错误；新增 fixture secret 反例；测试增至 47 项 |
+| `61c9ba9` | 摘要请求预算与多语言估算：分块/滚动摘要、超大单条消息/旧 summary 有界、manual 同检查、旧 checkpoint 保留、保守 CJK/emoji 估算；测试增至 56 项 |
 
 回滚点：`git reset --hard 8f2d3e4`（会丢弃本成果）；单独撤销实现用 `git revert b2df78e`，撤销第一组验收修复用 `git revert bbc9987`，撤销第二组用 `git revert 8e516b0`，撤销自动预算用 `git revert f30a968`（或整体 reset 到 `17c0a233` 仅保留集成）。所有提交仅在隔离 worktree/本地分支，未推送。
 
@@ -88,11 +89,13 @@ runtime.subscribe(({ event, seq }) => void): () => void
 
 - **默认配置依据**：`model: deepseek-flash`、`contextWindowTokens: 1_048_576`、`reservedOutputTokens: 8_192`、`contextSafetyMarginTokens: 512`。前四项与主分支 `apps/server/src/settings.ts` 的默认（`HELMHARNESS_MODEL`、`HELMHARNESS_CONTEXT_WINDOW=1048576`、`HELMHARNESS_MAX_OUTPUT_TOKENS=8192`）对齐；Provider 的 `maxOutputTokens` 上限沿用主分支已验证的 `393216`。服务端应显式传入 `settings.contextWindow` 与 `settings.maxOutputTokens`，Runtime 不读取全局设置。
 - **测量**：`estimateMessagesTokens(projection, { includeAllReasoning: tools.length > 0 })` + `estimateTokens(systemPrompt)` + `estimateToolDefinitionsTokens(tools)`，要求不超过 `contextWindowTokens - reservedOutputTokens - contextSafetyMarginTokens`。投影包含 checkpoint 的 summary system message。
+- **估算器**：ASCII 约 4 字符/token；每个非 ASCII 码点至少 1 token，emoji/符号码点 2 token。该规则对中文和 emoji 故意偏高，牺牲部分窗口利用率换取安全边界；它不是 tokenizer、账单或精确 usage。
 - **规划**：只在 `findClosedBoundaries` 的闭合边界切分，不切开 open tool group；优先保留近期尾部；当近期尾部本身过大时，`allowEmptyTail` 允许切到最新闭合边界（可能到历史末尾），把单个超大工具结果纳入摘要，完整历史仍在 Store。
 - **所有权与取消**：自动压缩是当前 run 的内部步骤，使用 `run.abort`，不注册独立 compaction owner、不新建 Runtime；取消 run 会同时中止摘要。`submit` 被活跃 run 阻断，`compact` 被活跃 run 拒绝，审批仍由同一 Runtime 处理。
-- **成功**：持久化 `compaction.started/completed` 与绝对 `cutIndex` 检查点；下一次 provider 调用使用 summary + 保留尾部继续。
-- **失败**：plan 不可用 → `compaction.skipped` + `CONTEXT_BUDGET_EXCEEDED(compaction_unavailable)`；摘要 provider 失败 → `compaction.failed` + `summary_failed`；空摘要/未缩小 → `compaction.skipped` + `empty_summary/no_shrink`；压缩已成功但投影仍超预算 → `still_over`。每次检查最多一次尝试，不重试、不盲发超限主请求；completed 检查点保留供后续使用。
-- **证据**：`context-budget.test.ts` 9 项，覆盖 summary+近期尾部继续、单步大工具结果端切、no_shrink、取消、open tool group、system+tools 计数、摘要 provider 失败、still_over、默认/非法配置。
+- **摘要请求也受限**：`summarizeBounded` 把待压缩前缀滚成多个摘要请求；每个请求都按 `instructionTokens + messages` 校验，不超过 `contextWindow - reservedOutput - margin`。单条超大 user/assistant 消息拆分为带续段标记的片段；已有大 summary 在请求中使用带 `earlier summary omitted` 标记的有界摘录；最多 64 个摘要片段，超限明确失败。manual 与 auto 共用同一路径，工具结果仍按 `maxToolResultChars` 截断并标记。
+- **成功**：持久化 `compaction.started/completed` 与绝对 `cutIndex` 检查点；下一次 provider 调用使用 summary + 保留尾部继续。检查点只在全部摘要片段成功后才写入；取消/中间失败保留旧 checkpoint。
+- **失败**：plan 不可用 → `compaction.skipped` + `CONTEXT_BUDGET_EXCEEDED(compaction_unavailable)`；摘要预算无法容纳哪怕最小请求 → `summary_budget`（provider 0 次）；摘要 provider 失败 → `compaction.failed` + `summary_failed`；空摘要/未缩小 → `compaction.skipped` + `empty_summary/no_shrink`；压缩已成功但投影仍超预算 → `still_over`。每次检查最多一次自动尝试，摘要片段最多 64 段，不无限重试、不盲发超限请求；completed 检查点保留供后续使用。
+- **证据**：`context-budget.test.ts` 14 项，覆盖 summary+近期尾部继续、单步大工具结果端切、no_shrink、取消、open tool group、system+tools 计数、摘要 provider 失败、summary_budget、still_over、超大单条消息分块、已有大 summary 有界、manual 中间失败保留旧 checkpoint、自动中间失败保留旧 checkpoint、默认/非法配置。独立复核的 `independent-budget.test.ts` 已复制进本 worktree，1/1 通过；`estimate.test.ts` 3 项覆盖 ASCII/中文/emoji 混合。
 
 ## 命令与证据
 
@@ -101,13 +104,13 @@ runtime.subscribe(({ event, seq }) => void): () => void
 ```bash
 cd <runtime-worktree>
 PATH=... pnpm --filter @helmharness/runtime typecheck   # exit 0
-PATH=... pnpm --filter @helmharness/runtime test        # 6 files / 47 tests passed
+PATH=... pnpm --filter @helmharness/runtime test        # 8 files / 56 tests passed
 PATH=... pnpm --filter @helmharness/runtime build        # exit 0，dist/ 不提交
 python3 scripts/check_repository.py                     # 通过
 ```
 
 - `typecheck`：`tsc -p tsconfig.json --noEmit`，0 错误。
-- `test`：47/47 通过。6 个文件：`deepseek-provider.test.ts` 12 项、`runtime-run.test.ts` 15 项、`compaction.test.ts` 7 项、`context-budget.test.ts` 9 项、`review-races.test.ts` 2 项、`review-provider.test.ts` 2 项。后两个是主分支已整合的独立审查文件；本轮未改其内容。
+- `test`：56/56 通过。8 个文件：`deepseek-provider.test.ts` 12 项、`runtime-run.test.ts` 15 项、`compaction.test.ts` 7 项、`context-budget.test.ts` 14 项、`estimate.test.ts` 3 项、`independent-budget.test.ts` 1 项、`review-races.test.ts` 2 项、`review-provider.test.ts` 2 项。独立复核文件已复制进本 worktree；本轮未修改其断言。
 - `build`：`tsc -p tsconfig.build.json` 通过；已用 Node 26 导入 `dist/index.js` 冒烟，`createRuntime`、`createDeepSeekProvider` 均为 function。
 - 测试全部只使用 loopback HTTP/SSE fixture（`127.0.0.1` 随机端口）与内存 Store/Provider/ToolRegistry 替身；未读取任何凭据，未调用真实/付费模型。
 
@@ -150,8 +153,9 @@ python3 scripts/check_repository.py                     # 通过
 - **不是 SQLite/服务端验收**：Store 端口由内存替身实现；原子 reserve、恢复（标记 interrupted、闭合工具组、过期审批）由后续 SQLite 适配器负责，Runtime 不自动重放外部动作。
 - **审批策略的信任边界**：Runtime 依据 `ToolDefinition.requiresApproval` 决定是否审批；服务端定义文件写入/shell 工具时必须设为 `true`。Runtime 不按工具名猜测。
 - **取消超时的真实副作用**：工具若完全忽略 `AbortSignal`，Runtime 在 `cancelTimeoutMs` 后仍终结为 `cancelled`；迟到的工具结果被丢弃，但外部副作用是否已发生未知且不伪装撤销。
-- **压缩与预算估算**：token 用字符数近似，不是 provider tokenizer 或账单；用于相对比较与安全边界，不代表精确 usage。手动 `compact` 与运行互斥（有活跃 run 时返回 `COMPACTION_BUSY`）；自动压缩是 run 内部步骤，不注册独立 compaction。
-- **自动压缩的摘要输入**：当前实现一次性把待压缩前缀交给 provider（工具结果按 `maxToolResultChars` 截断），没有分块摘要；若真实 provider 因摘要请求自身超窗而失败，run 以 `CONTEXT_BUDGET_EXCEEDED/summary_failed` 失败，不继续发送主请求。分块摘要是后续增强项。
+- **压缩与预算估算**：token 使用保守多语言近似（ASCII 约 4 字符/token；每个非 ASCII 码点至少 1；emoji/符号 2），故意高估中文与 emoji，牺牲部分窗口利用率。它不是 provider tokenizer、账单或精确 usage，实际费用仍需真实 usage 数据。手动 `compact` 与运行互斥（有活跃 run 时返回 `COMPACTION_BUSY`）；自动压缩是 run 内部步骤，不注册独立 compaction。
+- **摘要分块边界**：摘要请求按 `instructionTokens + messages` 逐段校验；单条超大消息拆为带续段标记的片段，已有大 summary 在请求中用带 omission 标记的有界摘录，最多 64 段。工具结果仍按 `maxToolResultChars` 截断并标记。Provider 返回的最终摘要本身不做二次截断：若过大，auto 走 `no_shrink/still_over` 失败，manual 走 shrink 检查；旧 checkpoint 保留。该策略覆盖请求预算，不等同于精确摘要质量或无损压缩。
+- **未验证/增强项**：未用真实 tokenizer 校准估算误差；未调用真实模型验证分块摘要的语义质量；摘要输出未做二次摘要/截断；这些不改变本轮“请求不超预算、失败明确、旧 checkpoint 不提前覆盖”的受控结论。
 - **服务端接线边界**：Runtime 不读取 `settings.contextWindow`；服务端必须把 `settings.contextWindow` 与 `settings.maxOutputTokens` 分别传给 `RuntimeConfig.contextWindowTokens` 与 `reservedOutputTokens`，否则会使用 Runtime 默认值（1,048,576 / 8,192）。本轮只改 Runtime，未改服务端。
 - **Provider 错误脱敏边界**：401/403/429/400/404/422/5xx 仍是稳定分类；network/unknown 不再透出原始 SDK message。Provider 返回体的其他内容（例如自定义 error body）不会被持久化，但运维若自行记录底层 SDK 对象仍可能泄露，项目日志应只记录序列化后的 `SerializedError`。
 - **服务端余量校验**：现有 `ProviderSettings` 只保证 `maxOutputTokens < contextWindow`；Runtime 还要求 `contextWindowTokens > reservedOutputTokens + contextSafetyMarginTokens`（默认余量 512）。服务端接线需保证该条件，否则 `createRuntime` 抛 `INVALID_INPUT`；这是有意的失败早于请求。
@@ -171,3 +175,5 @@ python3 scripts/check_repository.py                     # 通过
 8. **避免 `as unknown`**：SDK 未声明的 `reasoning_content` 从已校验的领域字符串构造为 wire 扩展；响应 chunk 用 Zod 解析，类型断言不进入数据路径。
 9. **预算守卫放在循环入口**：每次 provider 调用前统一测量 projection/system/tools 并扣除输出与余量；自动压缩复用同一 run 的 AbortSignal 与 compaction 规划/检查点，取消和所有权不分裂。
 10. **超预算的失败要可诊断**：错误 details 固定记录 reason、窗口、reserved、margin、input/projection/tool 估算；摘要失败同时保留 provider code。这样 UI/日志能区分“历史太大”“工具 schema 太大”“摘要失败”“压缩后仍超”。
+11. **摘要也要做请求预算**：分块/滚动摘要，单条超大消息用续段标记拆分，旧 summary 用 omission 标记限幅；每块都按与主请求相同的保守估算校验，避免“修好了主请求、摘要请求仍超窗”。
+12. **估算器按语言保守**：ASCII/中文/emoji 分别计费单位，宁可高估窗口占用也不把 UTF-16 长度当 token；在文档和 UI 中明确它是安全边界而非精确用量/费用。
