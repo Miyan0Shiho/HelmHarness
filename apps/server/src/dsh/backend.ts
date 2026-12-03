@@ -869,7 +869,7 @@ class DshBackendImpl implements DshBackend {
       request: {
         toolName: flow.approval.toolName,
         callId: flow.approval.toolCallId,
-        reason: 'Tool "' + flow.approval.toolName + '" requires one-time approval.',
+        reason: '请求执行工具 ' + flow.approval.toolName + '。\n\n' + JSON.stringify(flow.approval.input, null, 2),
       },
     });
     } catch {
@@ -907,8 +907,8 @@ class DshBackendImpl implements DshBackend {
     }
     const outcome = result.outcome;
     if (outcome.kind === 'next' || outcome.kind === 'rejected') {
+      // A view can detach or lack a consumer; only an explicit user answer resolves approval.
       flow.delivered.delete(result.clientId);
-      if (flow.delivered.size === 0) await this.decideApproval(flow, 'deny');
       return null;
     }
     const value: unknown = outcome.value;
@@ -922,7 +922,6 @@ class DshBackendImpl implements DshBackend {
     }
     if (value === undefined) {
       flow.delivered.delete(result.clientId);
-      if (flow.delivered.size === 0) await this.decideApproval(flow, 'deny');
       return null;
     }
     throw new DshBackendFailure('gateway/bad-request', 'Unknown approval outcome.', {

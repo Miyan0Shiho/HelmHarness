@@ -1074,7 +1074,7 @@ test('approval waterfall resolves through service.approve and control exposes pe
     approvalId: 'approval-1',
     toolCallId: 'call-1',
     toolName: 'write_file',
-    input: { path: 'a.txt' },
+    input: { path: 'a.txt', content: 'Review this complete file content before approving.' },
   });
   await waitFor(() => events.items.some(item => typeOf(item) === 'waterfall'), 'approval waterfall');
   const waterfall = events.items.find(item => typeOf(item) === 'waterfall');
@@ -1082,6 +1082,9 @@ test('approval waterfall resolves through service.approve and control exposes pe
   assert.equal(textOf(waterfallObject['event']), 'approval/request');
   assert.equal(textOf(waterfallObject['agentId']), 'ses-1');
   assert.equal(textOf(objectOf(waterfallObject['request'])['toolName']), 'write_file');
+  const description = textOf(objectOf(waterfallObject['request'])['reason']);
+  assert.match(description, /a\.txt/);
+  assert.match(description, /Review this complete file content before approving\./);
 
   const control = capture(backend, 'session/control', args({}));
   await waitFor(() => control.items.some(item => typeOf(item) === 'baseline'), 'control baseline');
@@ -1346,4 +1349,51 @@ test('REST-owned approval stays pending when native client has no waterfall appr
     await fake.approve({ approvalId: 'rest-approval-1', decision: 'approve' });
     assert.deepEqual(fake.approveCalls, [{ approvalId: 'rest-approval-1', decision: 'approve' }]);
   } finally { closeCapture(events); await backend.dispose(); }
+});
+
+test('native approval survives an unclaimed client and reconnect until an explicit decision', async () => {
+  const fake = new FakeService();
+  const backend = createDshBackend(fake, { approvalTransport: 'waterfall' });
+  const captures: Capture[] = [];
+  try {
+    await fake.createSession({ sessionId: 'native-reconnect', cwd: workspace });
+    const { run } = await fake.submit({ sessionId: 'native-reconnect', requestId: 'native-request', text: 'write' });
+    fake.requestApproval('native-reconnect', run.runId, {
+      approvalId: 'native-pending', toolCallId: 'native-call', toolName: 'write_file',
+      input: { path: 'native.txt', content: 'Keep this pending across a page reload.' },
+    });
+    const noAnswers: JsonValue[] = [
+      { kind: 'next' },
+      { kind: 'rejected', error: { name: 'AbortError', message: 'View was detached.' } },
+      { kind: 'result' },
+    ];
+    for (const outcome of noAnswers) {
+      const events = capture(backend, '$events', args({}));
+      captures.push(events);
+      await waitFor(() => events.items.some(item => typeOf(item) === 'waterfall'), 'pending approval after reconnect');
+      const ready = objectOf(events.items.find(item => typeOf(item) === 'ready'));
+      const pending = objectOf(events.items.find(item => typeOf(item) === 'waterfall'));
+      await backend.call('$events/result', args({ clientId: ready['clientId'], eventId: pending['eventId'], outcome }), {
+        signal: new AbortController().signal,
+      });
+      assert.equal(fake.approveCalls.length, 0);
+      assert.equal((await fake.getSession({ sessionId: 'native-reconnect' })).approvals.length, 1);
+      closeCapture(events);
+    }
+    const events = capture(backend, '$events', args({}));
+    captures.push(events);
+    await waitFor(() => events.items.some(item => typeOf(item) === 'waterfall'), 'explicit decision after reconnect');
+    const ready = objectOf(events.items.find(item => typeOf(item) === 'ready'));
+    const pending = objectOf(events.items.find(item => typeOf(item) === 'waterfall'));
+    const answer = args({
+      clientId: ready['clientId'], eventId: pending['eventId'], outcome: { kind: 'result', value: 'rejected' },
+    });
+    await backend.call('$events/result', answer, { signal: new AbortController().signal });
+    await backend.call('$events/result', answer, { signal: new AbortController().signal });
+    assert.deepEqual(fake.approveCalls, [{ approvalId: 'native-pending', decision: 'deny' }]);
+    assert.equal((await fake.getSession({ sessionId: 'native-reconnect' })).approvals.length, 0);
+  } finally {
+    for (const item of captures) closeCapture(item);
+    await backend.dispose();
+  }
 });
