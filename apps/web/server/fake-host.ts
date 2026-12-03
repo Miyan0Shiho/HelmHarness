@@ -83,7 +83,9 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
     return parsed.success ? parsed.data : null
   }
 
-  const rest = createProductionRestFixture(fixture)
+  // `HELM_FAKE_MODE=normal` keeps the controlled fixture but reports a normal,
+  // unconfigured service so the narrow no-key guidance can be exercised.
+  const rest = createProductionRestFixture(fixture, { demo: process.env.HELM_FAKE_MODE !== 'normal' })
 
   const backend: FrontendBackend = {
     async call(method, payload, callOptions): Promise<JsonValue> {

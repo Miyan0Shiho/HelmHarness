@@ -60,6 +60,8 @@ export const sessionViewSchema = z.object({
   checkpoint: z.unknown().nullable(),
   approvals: z.array(approvalSchema),
   activity: activitySchema,
+  /** Optional durable event cursor; when present, a stream resumes after it instead of replaying from zero. */
+  lastSeq: z.number().int().nonnegative().optional(),
 }).passthrough()
 export type SessionView = z.infer<typeof sessionViewSchema>
 
