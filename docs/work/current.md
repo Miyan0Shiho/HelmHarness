@@ -20,12 +20,12 @@
 
 | 工作 | 分支与 worktree | 文件范围 | 状态 |
 | --- | --- | --- | --- |
-| 真实 DSH 前端闭环 | `codex/frontend-compat`；`../.worktrees/HelmHarness/frontend`，由 f7730e5 派生 | `apps/web/**`、`vendor/dsh-web/**`、`docs/work/frontend-compat.md` | 1058399 已独立复验并整合；会话 idle，不调用产品模型 API |
-| 内核契约、循环与受控协议 | `codex/runtime-core`；`../.worktrees/HelmHarness/runtime`，由 8f2d3e4 派生 | `packages/runtime/**`、`docs/work/runtime.md` | 新会话 `deepseek:session-427f8c23-91a6-4755-9af1-6f5d708a1fd7`，59f6e10 与独立反例 efc4e52 已整合；36 项测试通过，会话 idle |
+| 真实 DSH 前端闭环 | `codex/frontend-compat`；`../.worktrees/HelmHarness/frontend`，由 f7730e5 派生 | `apps/web/**`、`vendor/dsh-web/**`、`docs/work/frontend-compat.md` | 74c513d 控制面已独立 frozen install/build/verify；会话切换同步问题修正中，不调用产品模型 API |
+| 内核契约、循环与受控协议 | `codex/runtime-core`；`../.worktrees/HelmHarness/runtime`，由 8f2d3e4 派生 | `packages/runtime/**`、`docs/work/runtime.md` | 新会话 `deepseek:session-427f8c23-91a6-4755-9af1-6f5d708a1fd7`，61c9ba9 自动预算压缩已独立复验56项；正在补齐持久消息身份字段 |
 | SQLite 与本地工具 | `codex/storage-tools`；`../.worktrees/HelmHarness/adapters`，输入 b1952f6 | storage/tools 源码与对应测试、成果文档；server 清单和根锁文件所有权已交回主负责人 | 新会话 `deepseek:session-e404176c-06e6-4b9d-8deb-50ae68212fbe`；848bde9 已独立复验并整合；SQLite/工具真实本地行为通过，会话 idle |
 | 整合、HTTP/DSH wire 与验收 | 主协调聊天及主仓库 | 根工程、其余 `apps/server` 文件、共享文档；不与执行者重叠 | 主 Agent 负责 |
 
-接口与状态所有权见[架构](../../ARCHITECTURE.md)，执行约定见[实施](implementation.md)。生产 wire 已经 HUD 投递到新会话 `deepseek:session-5073e5fb-39cc-43d8-92fb-0690401cba26`，工作树 `../.worktrees/HelmHarness/dsh-backend`、分支 `codex/dsh-backend`，输入17c0a23，独占 `apps/server/src/dsh/**` 与对应测试。投递 delivered:true 后已核对 running。Runtime 原会话继续同一成果的自动预算压缩；前端原会话在新工作树 `../.worktrees/HelmHarness/product-web`、分支 `codex/product-web` 负责真实工具/审批/配置控制面，输入17c0a23。共享 service-contract 冻结，主负责 service/http。
+接口与状态所有权见[架构](../../ARCHITECTURE.md)，执行约定见[实施](implementation.md)。生产 wire 已经 HUD 投递到新会话 `deepseek:session-5073e5fb-39cc-43d8-92fb-0690401cba26`，工作树 `../.worktrees/HelmHarness/dsh-backend`、分支 `codex/dsh-backend`，输入17c0a23，独占 `apps/server/src/dsh/**` 与对应测试。投递 delivered:true 后已核对 running。Runtime 原会话继续同一成果的自动预算压缩及事件身份补齐；前端原会话在新工作树 `../.worktrees/HelmHarness/product-web`、分支 `codex/product-web` 负责真实工具/审批/配置控制面，输入17c0a23。共享 service-contract 冻结，主负责 service/http。
 
 工作 Agent 在自己的分支做本地提交，主负责人复验后整合；保存实际提交、命令、证据与回滚点。
 
@@ -39,9 +39,9 @@
 
 ## 当前可重跑检查与接续
 
-根 pnpm workspace、Node 26 入口检查和服务端版本化设置已实现。2026-12-03 合并后 `pnpm check` 通过：内核 36 项、服务端 33 项测试，双方与前端类型检查和文档检查。前端独立 pnpm workspace 保留其已验证的 React 18/Vite 6 锁文件，后端与内核使用根锁文件；`pnpm bootstrap` 负责安装两者并构建。尚未提供整合后应用运行证据或真实模型调用证据。
+根 pnpm workspace、Node 26 入口检查和服务端版本化设置已实现。2026-12-03 合并后 `pnpm check` 通过：内核 56 项、服务端新增整合与身份测试通过（完整汇总待重跑），双方与前端类型检查和文档检查。前端独立 pnpm workspace 保留其已验证的 React 18/Vite 6 锁文件，后端与内核使用根锁文件；`pnpm bootstrap` 负责安装两者并构建。尚未提供整合后应用运行证据或真实模型调用证据。
 
-服务层契约已冻结在 `apps/server/src/service-contract.ts`，REST 与 DSH wire 通过该边界调用同一服务。单会话共用 Runtime 负责 submit/compact 互斥，前端适配层不得另起内核或直接改 SQLite。服务实现、REST 和显式无网络 demo provider 已接入；新增4项整合服务测试和3项实际HTTP测试通过，覆盖真实文件审批/拒绝、请求幂等、取消、设置变更的运行隔离、压缩后续行与SSE重连。官方 Chat Completions max_tokens 上界为 393216，设置与适配器边界已对齐，默认仍为显式 low/8192；边界测试接受上界、拒绝上界加一。系统 Node 23.11.0 被检查拒绝，隔离 Node 26.14.0 通过。
+服务层契约已冻结在 `apps/server/src/service-contract.ts`，REST 与 DSH wire 通过该边界调用同一服务。单会话共用 Runtime 负责 submit/compact 互斥，前端适配层不得另起内核或直接改 SQLite。服务实现、REST 和显式无网络 demo provider 已接入；自动压缩按配置的 context/output/512余量接线，9轮受控服务对话验证所有请求（含摘要）均在预算内、18条完整历史仍保存。主独立发现61前的summary请求未检查预算，512窗口反例先失败，61c9ba9分段/滚动摘要后通过；中文与emoji估算避免统一按length/4折算，但仍不是精确tokenizer。新增4项整合服务测试和3项实际HTTP测试通过，覆盖真实文件审批/拒绝、请求幂等、取消、设置变更的运行隔离、压缩后续行与SSE重连。官方 Chat Completions max_tokens 上界为 393216，设置与适配器边界已对齐，默认仍为显式 low/8192；边界测试接受上界、拒绝上界加一。系统 Node 23.11.0 被检查拒绝，隔离 Node 26.14.0 通过。
 设置回归覆盖切换 origin、保存后重启、环境来源变化、显式清除、文件权限、错误脱敏与保存文件被改向；不访问真实凭据。事件流验证覆盖分页回放期间追加的去重、游标续接、会话隔离、慢消费者背压和取消。独立反例发现旧流 finally 会删除刚重连订阅，已通过幂等清理修正；该反例先失败后通过。应用启动、构建和其余行为命令随真实代码接入开发说明。
 
 前端先证明真实聊天输入、用户回显、分片响应与终止，并给构建依赖和进程归属证据；内核并行验证工具、审批、取消、持久化端口和压缩续行。收到产物立即独立验收并继续整合，不为等待创建定时任务。

@@ -6,7 +6,7 @@ import {
 } from '@helmharness/runtime';
 import { createLocalTools } from './tools/index.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
-import { SettingsStore, type ProviderSettings } from './settings.ts';
+import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
 import {
   ServiceFailure, type HarnessService, type ServiceNotification, type SessionView,
 } from './service-contract.ts';
@@ -98,7 +98,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         protectedPaths: [resolve(options.dataDir), join(defaultWorkspace, '.env'),
           join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])],
       }),
-      config: { ...options.runtimeConfig, model: view.provider.model },
+      config: {
+        ...options.runtimeConfig, model: view.provider.model,
+        contextWindowTokens: view.provider.contextWindow,
+        reservedOutputTokens: view.provider.maxOutputTokens,
+        contextSafetyMarginTokens: CONTEXT_SAFETY_MARGIN_TOKENS,
+      },
     });
     const entry: RuntimeEntry = {
       runtime, revision, compaction: null,

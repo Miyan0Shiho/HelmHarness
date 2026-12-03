@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { AssistantMessage, Provider, ProviderEvent, ProviderRequest, ToolCall } from '@helmharness/runtime';
+import { estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens,
+  type AssistantMessage, type Provider, type ProviderEvent, type ProviderRequest, type ToolCall } from '@helmharness/runtime';
 import { SettingsStore } from '../src/settings.ts';
 import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
 import type { HarnessService, SessionView } from '../src/service-contract.ts';
@@ -162,4 +163,34 @@ test('manual compaction fences submit even after settings change and next turn u
     assert.equal(last.messages.some(message => message.role === 'system' && message.content.includes('Goal: continue')), true);
     assert.ok(last.messages.length < 7);
   } finally { release(); await f.close(); }
+});
+
+test('configured service context limits drive bounded automatic compaction and preserve complete SQLite history', async () => {
+  const requests: ProviderRequest[] = [];
+  const provider: Provider = {
+    id: 'bounded-service-provider',
+    async *stream(request, { signal }) {
+      requests.push(request);
+      const estimate = estimateMessagesTokens(request.messages, { includeAllReasoning: request.tools.length > 0 })
+        + estimateTokens(request.instructions) + estimateToolDefinitionsTokens(request.tools);
+      assert.ok(estimate <= 4096 - 512 - 512, 'Every request, including summaries, must fit configured input budget.');
+      const summary = request.tools.length === 0;
+      yield* response(summary ? 'Keep objective BLUE-WHALE.' : 'Acknowledged objective BLUE-WHALE. '.repeat(35))(request, signal);
+    },
+  };
+  const f = await fixture({ providerFactory: () => provider });
+  try {
+    f.service.updateSettings({ provider: { contextWindow: 4096, maxOutputTokens: 512 } });
+    const { sessionId } = await f.service.createSession({});
+    for (let index = 0; index < 9; index += 1) {
+      await f.service.submit({ sessionId, requestId: `bounded-${index}`, text: 'Remember objective BLUE-WHALE and continue work. '.repeat(30) });
+      await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    }
+    const final = await f.service.getSession({ sessionId });
+    assert.ok(final.checkpoint !== null);
+    assert.equal(final.messages.length, 18);
+    assert.ok(requests.some(request => request.tools.length === 0));
+    assert.ok(requests.at(-1)?.messages.some(message => message.role === 'system' && message.content.includes('BLUE-WHALE')));
+    assert.equal((await f.service.events({ sessionId })).some(record => record.event.type === 'run.status' && record.event.status === 'failed'), false);
+  } finally { await f.close(); }
 });
