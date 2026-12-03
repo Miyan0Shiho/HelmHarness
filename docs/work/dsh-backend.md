@@ -1,0 +1,196 @@
+# DSH 生产 wire 适配
+
+更新：2026-12-03。工作树 `../.worktrees/HelmHarness/dsh-backend`，分支 `codex/dsh-backend`，输入提交 `17c0a23`，成果提交 `c5a6bad`。
+
+本文件记录 [FrontendBackend](../../apps/web/server/backend.ts) 的生产实现边界、验证证据和待整合项。当前产品状态见[当前工作](current.md)，模块边界见[架构](../../ARCHITECTURE.md)，运行命令见[开发说明](../development.md)。
+
+## 目标与范围
+
+在 `apps/server/src/dsh/` 实现 `createDshBackend(service: HarnessService)`，让真实 DSH Web 前端通过冻结的 `HarnessService` 操作连接到独立本地内核。适配层只做三件事：
+
+1. 把服务操作（Session、事件、提交、取消、审批）暴露为 DSH 的 RPC 和逻辑流。
+2. 把持久化的 `StoredRuntimeEvent` 日志确定性投影为 DSH Session wire 事件。
+3. 把服务错误映射为明确的 wire 错误；不伪造成功。
+
+适配层不创建 Runtime、不打开 SQLite、不访问 provider、不直接调用工具，也不 import `apps/web/server/fixture-backend.ts`。生产路径中唯一的执行入口是传入的 `HarnessService`。
+
+## 交付物
+
+| 文件 | 作用 |
+| --- | --- |
+| `apps/server/src/dsh/backend.ts` | `createDshBackend`、RPC 分发、follow/control/workspace/`$events` 流、审批转发 |
+| `apps/server/src/dsh/session-state.ts` | 单 Session 的确定性 wire 投影、assistant live stream、投影值与摘要 |
+| `apps/server/src/dsh/payload.ts` | 外部 `unknown` 的 Zod 结构验证与 `{ args }` 信封解包 |
+| `apps/server/src/dsh/wire-types.ts` | 与上游 `4b399c39` 对齐的结构化 wire 类型、`DshBackendFailure` |
+| `apps/server/src/dsh/index.ts` | 对外入口与类型导出 |
+| `apps/server/tests/dsh-backend.test.ts` | 严格 fake `HarnessService` 的协议测试（12 项） |
+
+## 设计要点
+
+### 单一服务边界
+
+所有持久操作都走 `HarnessService`：`createSession`、`listSessions`、`getSession`、`events`、`submit`、`cancel`、`approve`、`subscribe`。适配层只缓存可重建的 wire 投影。服务重启后，`events(afterSeq)` 重新回放即可重建；缓存不是事实来源。
+
+### wire seq 的确定性派生
+
+Store 的持久事件 seq 从 1 开始，而 DSH wire seq 要求从 0 开始且连续。适配层按服务返回的完整事件顺序重放，每映射出一个 DSH 事件就分配下一个 wire seq。映射只依赖当前事件和此前事件，不依赖后续事件，因此已发送前缀的 seq 在追加新事件后保持不变。
+
+一个 domain 事件映射为多个 DSH 事件的情况：
+
+| domain 事件 | DSH 事件 |
+| --- | --- |
+| `run.status` running（首次提交） | `turn/start` |
+| `message.user` | `user/message`（`surfaceOp: append`） |
+| `assistant.delta` | 仅 live frame；不产生 durable 事件 |
+| `message.assistant` | `assistant/message`（含 `stream`，`surfaceOp: append`），随后 committed end frame |
+| `tool.started` 或缺失 start 的 `tool.finished` | `tool/call` |
+| `tool.finished` | `tool/result`（`surfaceOp: append`，`sourceEventSeqs` 指向对应 `tool/call`） |
+| 首次需要 step 的 assistant/tool 事件 | `step/start` |
+| 后续 assistant message 前 / 终态 | `step/end` |
+| `run.status` 终态 | `turn/end`（completed / error / aborted / interrupted） |
+| `approval.requested/resolved` | durable 侧不生成 turn 事件；进入控制状态和 `$events` |
+| `compaction.*` | 当前不投影 |
+
+终态映射：`completed` → `{kind:'completed'}`；`failed` → `{kind:'error', error:{message,code}}`；`cancelled` → `{kind:'aborted', reason:{kind:'user'}}`；`interrupted` → `{kind:'interrupted'}`。因此取消、失败和崩溃恢复都不会让 turn 永远停在 running。
+
+### assistant live stream
+
+`assistant.delta` 的 content/reasoning 被映射为 DSH `StreamChunk`：
+
+- 首次出现某通道时先发 `block-start`，再发 `text-delta` / `reasoning-delta`。
+- 每个 frame 的 `revision` 单调加一；`index` 是 attempt 内从 0 开始的密集位置。
+- attempt id 使用 `sessionId:attemptNumber`，`startedAfterSeq` 是 attempt 开始前的最后一个 durable wire seq。
+- `message.assistant` 提交前补齐所有 `block-end`，durable `assistant/message` 携带与 live frame 完全一致的 `stream`；随后发 `end`，`outcome.seq` 等于该 durable 事件 seq。
+- 失败或取消时没有 durable assistant message，attempt 以 `abandoned` 结束，再关 step / turn。
+
+重连时，未提交的 attempt 会从 durable delta 事件重建：snapshot 的 `assistantStream` 携带当前 `revision`、`activeAttempt.stream` 和 `nextIndex`。客户端据此恢复 transient 行，后续 chunk 从相同 index 继续。
+
+### follow：先订阅，再回放
+
+`session/follow` 的顺序：
+
+1. 在 Session 投影上注册事件/frame 监听。
+2. 从 `service.events(afterSeq)` 拉取并应用完整日志。
+3. 发送 snapshot（`header.version = 3`、`cursor`、`records`、`projections`、`assistantStream`）。
+4. 发送 cursor 之后的 wire 事件；只发送 `revision > snapshot.revision` 的 frame。
+5. 切换到 live。
+
+因此回放期间追加的事件要么进入 snapshot，要么在切换后发送，不会重复或留洞。缓冲事件只用于覆盖切换窗口，最终以 wire seq 去重。测试覆盖“回放中追加”和“中途断开后重连继续 attempt”。
+
+snapshot 目前发送完整日志（`hasMore: false`），忽略 `maxMessages`/`turnWindow`。这是首版边界；大数据量时应改为 message 对齐窗口，并用 `session/page` 补齐历史。
+
+### 审批
+
+- 服务事件 `approval.requested` 会创建 approval flow；`$events` 以真实 Remote waterfall 帧下发：`{type:'waterfall', event:'approval/request', eventId, agentId: sessionId, request:{toolName, callId, reason}}`。`agentId` 使用 session id，让客户端按 Session 建立 agent scope。
+- 客户端通过 `$events/result` 回传 `allowed-once` / `rejected`（或 `next`），适配层调用 `service.approve({approvalId, decision})`。所有客户端都收到同一 flow；第一个有效结果生效，其余客户端收到 `cancel`。`next`/拒绝且无其他客户端时按 fail-closed 拒绝。
+- 额外提供 `session/approve`（适配层扩展，不属于上游 Session RPC）用于直接验证 `service.approve` 透传。
+- `session/control` 的 baseline 额外携带 `approvals` 数组（上游 baseline 只有 `projections`；客户端会忽略未知字段）。原生 UI 的审批卡走 `$events` waterfall，控制流只是可观察状态。
+- 浏览器中的审批 UI 尚未验收；见“未验证边界”。
+
+### control、workspace 与全局事件
+
+- `session/control`：baseline 包含每个 Session 的 `{asOfSeq, values}`，之后在投影值变化时发送 `{type:'projection', sessionId, seq, changes}`。支持断线重连 baseline。
+- `workspace/follow`：Workspace 由 Session 的 `cwd` 派生（默认 Workspace 始终存在），baseline 为上游 `{items, archivedSessionIds, pinnedSessionIds}`；Session 创建或活动后发送 `upsert`。没有独立 Workspace registry，因此 `workspace/create` 明确不支持；`workspace/list` 是适配层补充的 unary 查询。
+- `$events`：先发 `{type:'ready', clientId, host:{home}}`，随后转发 `api-session/added`、`api-session/activity`、`api-session/status`、`api-session/error`，以及审批 waterfall/cancel。打开 `$events` 时会从 `getSession().approvals` 补发仍在等待的审批。
+- `session/projections`、`session/state`、`session/wait`、`session/page`/`session/events`、`session/modelCatalog` 均按上游请求形状实现。`state.queue` 在无活跃运行时为 `null`，有活跃运行时为空数组（当前没有队列实现）。
+
+### 模型目录
+
+`session/modelCatalog` 只返回 `service.settings()` 中已配置的模型，不向 provider 或网络查询。未配置 API key 时返回 `session/provider-credentials-unavailable`，消息明确要求先配置 key。由于当前只有 DeepSeek 兼容适配器，provider id 固定为 `deepseek`；reasoning efforts 来自设置模型的 `low|high|max` 枚举，默认值来自已保存设置。
+
+### 错误与 payload
+
+- 所有 unary/stream payload 先解包 `{ args: { request } }`（也接受直接 `{request}` 和单元素 `args` 数组），再用具名 Zod schema 验证；失败返回 `gateway/bad-request` 并带截断后的 issues。
+- 未知 unary/stream 方法返回 `gateway/unimplemented`，不返回空成功。
+- `ServiceFailure` 映射：`SESSION_NOT_FOUND → session/not-found`、`WORKSPACE_INVALID → workspace/invalid-path`、`SESSION_BUSY → session/agent-busy`、`SERVICE_CLOSED → gateway/service-unavailable`、`MODEL_NOT_CONFIGURED → session/provider-credentials-unavailable`、其余 → `gateway/internal`。
+- 跨包错误实例不能依赖 `instanceof`：真实 service 与适配层可能来自不同模块实例，因此同时按结构化 `code` 识别（见 `errorCodeOf`）。
+- 权限投影只发布 `workspace-write`，没有复制 fixture 的 `danger-full-access`；当前工具策略本身也不提供无限制模式。
+
+## 与 apps/web 的整合
+
+返回对象与 `FrontendBackend` 结构一致（`call` / `openStream`）。错误类不同，因此 `createDshBackend` 接受可选的 `failure` 工厂，把适配层失败转成 Web 的 `BackendFailure`，让 `wireError` 保留 code/message/details：
+
+```ts
+import { createDshBackend } from '../../server/src/dsh/index.ts'
+import { BackendFailure, type FrontendBackend } from './backend.ts'
+
+const backend: FrontendBackend = createDshBackend(service, {
+  failure: (code, message, details) => new BackendFailure(code, message, details),
+})
+```
+
+若主协调选择不改 `apps/web`，也可以用一个 5 行包装层达到同样效果。`createDshBackend` 的默认失败类仍是 `DshBackendFailure`，供不依赖 Web 包的调用方使用。
+
+## 验证
+
+在本工作树用隔离 Node 26.14.0（`/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin` 加入 `PATH`）执行：
+
+| 命令 | 结果 |
+| --- | --- |
+| `pnpm --dir apps/server typecheck` | 通过 |
+| `pnpm --dir apps/server test` | 45 项通过（33 项既有 + 12 项新增 DSH 协议测试） |
+| `pnpm typecheck`（先 `pnpm --dir apps/web install --frozen-lockfile`） | 通过（runtime、server、web） |
+| `pnpm test` | 通过（runtime 构建 + 全 workspace 测试） |
+| `git diff --cached --check` | 通过 |
+
+新增测试覆盖：
+
+- 未知识别/坏 payload/图片内容被拒绝；`session/create/list/prompt/cancel` 真实调用 fake `HarnessService`。
+- follow snapshot 形状（version 3、id、cwd、records、cursor、projections、assistantStream）。
+- durable 顺序 `turn/start → user/message → step/start → assistant/message → tool/call → tool/result → step/end → turn/end`，wire seq 连续。
+- reasoning、工具、usage、committed end 的 `outcome.seq`、stream 与 live chunk 一致。
+- 失败与取消的 turn/end、abandoned end、`running=false`。
+- 审批 waterfall、`$events/result`、`session/approve`、control baseline 中的 approvals。
+- 历史重建：新 follow 的 records 与已发送 durable 记录逐字节一致。
+- 回放中追加事件只出现一次；中途断开后重连 snapshot 带 activeAttempt，并继续 index/revision。
+- 订阅清理、pagination、workspace baseline/upsert、`$events` added/activity、control projection 更新。
+- Web `BackendFailure` 工厂保留 wire code。
+
+另外用**真实** `apps/server/src/service.ts`（主协调当前未提交实现，只读引用）、真实 Runtime、真实 SQLite 和脚本 provider 做了两次一次性 smoke（脚本在 `/tmp`，不提交、不进入仓库检查）：
+
+1. 文本回合：durable `turn/start,user/message,step/start,assistant/message,step/end,turn/end`；wire seq 0–5；8 个 live frame（revision 1–8）；终态 completed；`state.running=false`；provider 只调用 1 次。
+2. 工具与审批：`write_file` 触发真实审批；`$events` waterfall 收到 `write_file`/`call-write-1`；`$events/result` `allowed-once` 经 `service.approve` 放行后真实写文件；durable 序列含 `tool/call`、`tool/result`、第二个 step 和终态 completed；文件内容为批准内容；provider 调用 2 次。
+
+这两次 smoke 证明适配层能与真实服务/Runtime/工具闭环协作，但不等于浏览器产品验收。
+
+## 未验证边界
+
+- **原生浏览器中的 DSH UI 未验收**。主协调负责浏览器会话；本工作树没有启动整合后的 Web host。审批卡、输入框、会话列表、模型选择器、workspace 行的实际渲染与交互仍需真实浏览器操作证据。
+- **审批 UI 的 agent scope 未在浏览器核实**。适配层用 `agentId = sessionId` 发送 waterfall；客户端理论上会 `retainAgentScope` 并在该 Session 注册审批卡。若浏览器显示不出审批卡，应报告为协议/身份缺口，而不是把服务端 waterfall 成功当作 UI 验收。
+- **历史 user message 的 `rpcId` 在进程重启后缺失**。Runtime 的持久化 `UserMessage` 不保存 source/rpcId；适配层在进程内用 `submit` 返回的 requestId 关联 live 用户消息，重启回放后只能发 `{kind:'user'}`。旧消息渲染不受影响；若 UI 需要在重启后仍严格抑制乐观回显，需要 Runtime 契约增加持久化 source（不属于本适配层范围）。
+- **未接真实模型 API**。所有验证使用 fake `HarnessService` 或脚本 provider；没有读取凭据、没有付费请求。
+- **未验证 `session/wait`、`observeEvent`、`observeProjections` 在原生 UI 的实际调用路径**。实现了协议形状，但当前 Web 包是否使用这些入口未逐项核对。
+
+## 明确 unsupported / 已知缺口
+
+| 端点或行为 | 现状 |
+| --- | --- |
+| `session/updateQueue` | 未实现（没有队列）；显式 `gateway/unimplemented` |
+| `session/attachment`、image/file prompt | 文本 only；附件请求显式 `session/attachment-invalid` |
+| `session/steer` | 显式 `session/steer-unavailable`；当前 submit 只能开新 turn |
+| subagent Session address | `subagent/not-found`；不暴露子 Session 日志 |
+| `workspace/create` | 显式 unsupported；Workspace 由 cwd 派生 |
+| `workspace/rename/delete/archive/pin` | 未实现 |
+| `session/selectModel`、`session/rename`、`session/fork`、`session/search` | 未实现；未在分发中伪装成功 |
+| `settings/describe` | 返回 no-document；其他 settings 读写在 DSH settings 文档之外，未接入 |
+| `markRead`/`acknowledge`/`commands/list`/`skills/list`/`agentPresets/list` | 未实现 |
+| compaction 事件 | 不投影为 DSH 事件；压缩后的历史仍可从 Runtime checkpoint 继续 |
+| follow 历史窗口 | 全量发送，忽略 `maxMessages`/`turnWindow` |
+| 工具参数流 | provider port 只在 terminal turn 给出 tool calls，因此没有 `tool-call-delta` live frame；durable assistant message 仍含 tool-call block |
+| 悬空工具调用 | turn 结束时若日志中工具调用没有 result，适配层补发 wire-only 错误结果（不写入持久库），避免 UI 永远停在进行中 |
+
+## 工程实践可复用建议
+
+1. **日志到 wire 的投影先保证“前缀稳定”**：只依赖当前及以前事件分配 seq，并用“新连接 snapshot 与旧连接已发送记录逐字节相同”作为回归测试。比事后重排 seq 可靠。
+2. **订阅先于回放，再按 cursor/revision 去重**：durable 事件用 wire seq，transient assistant frame 用独立 revision；两者分别设基线，能同时避免丢洞和重复。
+3. **跨包错误按 code 识别，不按 instanceof**：真实服务实现和适配层可能来自不同模块实例；测试 fake 与服务同实例会掩盖这个问题。真实服务 smoke 已暴露并修正一次。
+4. **fixture 只做 wire 形状参考**：生产适配层不 import fixture，也不复制其 `danger-full-access` 权限投影；共享的只有上游公开的 wire 词汇。
+5. **UI 验收与适配层验收分开**：服务端 waterfall/ durable 事件正确，不等于浏览器审批卡可见；报告时必须区分服务证据与浏览器证据。
+6. **如果后续要在重启后严格对齐乐观输入**：需要主协调在 Runtime 的持久 UserMessage 上增加 client source（rpcId），这属于共享契约变更，不应由适配层私存映射或直写数据库绕过。
+
+## 接续条件
+
+- 代码提交：`c5a6bad`（本文件随后单独提交）。
+- 输入：`17c0a23`；分支 `codex/dsh-backend`；不推送。
+- 主协调整合时优先在 `apps/web/server/` 加生产 backend 装配（见上文 factory 片段），再用真实浏览器验收审批、取消、工具与重连。
+- 若发现浏览器协议缺口，保留本适配层的服务证据，明确记录客户端期望与当前帧差异，不把缺口包装成已通过。
