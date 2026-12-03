@@ -58,7 +58,7 @@ export const CLIENT_MODULES_ID = '@deepseek-ai/dsh-client-modules'
 /** Local client plugin that fills the supported sidebar brand slots. */
 export const LOCAL_BRAND_ID = '@helmharness/brand'
 
-/** Local production control-plane plugin (REST settings/sessions/approvals). */
+/** Local HelmHarness native-controls plugin (settings page, approval detail, session actions). */
 export const LOCAL_PRODUCTION_ID = '@helmharness/production'
 
 /** Local client plugin rows, served from this repository rather than node_modules. */
@@ -75,8 +75,9 @@ export const SHELL_VERSION = '0.2.3-alpha.2'
 /**
  * Exact plugin rows this spike composes: the required-entry closure of
  * \`@deepseek-ai/dsh-client-web\`'s eight fatal entries, computed from each
- * package's \`dsh.client.inject\` declaration in the upstream fixed-SHA tree.
- * Keeping the set explicit makes the served surface auditable.
+ * package's \`dsh.client.inject\` declaration in the upstream fixed-SHA tree,
+ * plus the native approval composer and settings container. Keeping the set
+ * explicit makes the served surface auditable.
  */
 export const CLIENT_PACKAGE_IDS = [
   '@deepseek-ai/dsh-api-gateway',
@@ -90,6 +91,7 @@ export const CLIENT_PACKAGE_IDS = [
   '@deepseek-ai/dsh-client-modules',
   '@deepseek-ai/dsh-client-resources',
   '@deepseek-ai/dsh-client-shortcuts',
+  '@deepseek-ai/dsh-client-ui-approval',
   '@deepseek-ai/dsh-client-ui-chat',
   '@deepseek-ai/dsh-client-ui-context-menu',
   '@deepseek-ai/dsh-client-ui-conversation',
@@ -101,6 +103,7 @@ export const CLIENT_PACKAGE_IDS = [
   '@deepseek-ai/dsh-client-ui-session-status',
   '@deepseek-ai/dsh-client-ui-tool',
   '@deepseek-ai/dsh-client-ui-settings',
+  '@deepseek-ai/dsh-client-ui-settings-general',
   '@deepseek-ai/dsh-client-ui-sidebar',
   '@deepseek-ai/dsh-client-ui-sidebar-right',
   '@deepseek-ai/dsh-client-ui-theme',
@@ -282,6 +285,12 @@ window.__ModuleLoader__={
   for (const batch of application) rows.push('<link rel="preload" as="script" href="' + batch.url + '" />')
   for (const batch of bootstrap) rows.push('<script src="' + batch.url + '"></script>')
   const serialized = JSON.stringify(graph).replaceAll('<', String.fromCharCode(92) + 'u003c')
+  // This local, single-user Host speaks for the owner Peer, so the native
+  // client opens with the same owner baseline the upstream Host injects. It
+  // lets access-gated client features (the settings shell) mount before the
+  // `remoteAccess/follow` snapshot stream connects.
+  const remoteAccess = JSON.stringify({ type: 'baseline', owner: true })
+  rows.push('<script>window.__DSH_REMOTE_ACCESS__ = ' + remoteAccess + '</script>')
   rows.push('<script>window.__DSH_BOOT__ = ' + serialized + '</script>')
   return rows.join('\n    ')
 }

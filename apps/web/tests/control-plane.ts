@@ -1,8 +1,9 @@
 /**
- * Controlled-REST component acceptance for the production control plane.
- * It boots the real DSH shell, opens the local Harness overlay, and exercises
- * create/open, approval, stop, compact, and write-only settings against the
- * test-only REST fixture. It is not a production service acceptance.
+ * Controlled browser acceptance for HelmHarness native controls.
+ *
+ * It boots the real DSH client shell over the test-only production REST fixture
+ * and the fixture's native approval waterfall. It is not a real-service
+ * acceptance: the fixture is marked "受控模式 · demo" in the UI.
  */
 import { spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -16,9 +17,7 @@ const webRoot = join(here, '..')
 const outDir = join(webRoot, 'test-results', 'product-web')
 const hostLog = join(outDir, 'control-host.jsonl')
 const tracePath = join(outDir, 'control-trace.zip')
-const cwd = '/tmp/helmharness-control-e2e'
-const title = '控制面验收'
-const secret = 'sk-test-write-only'
+const secret = 'sk-test-native-write-only'
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error('CONTROL ASSERT FAILED: ' + message)
@@ -57,22 +56,29 @@ async function stopHost(child: ReturnType<typeof spawn>): Promise<number | null>
   return await exited
 }
 
-async function panelText(page: Page): Promise<string> {
-  return (await page.locator('[data-helm-control]').innerText()).replace(/\s+/gu, ' ').trim()
+interface RestSession { sessionId: string; cwd: string; title: string | null }
+
+async function sessions(url: string): Promise<RestSession[]> {
+  const response = await fetch(url + '/api/sessions')
+  assert(response.ok, 'REST session list responds')
+  return await response.json() as RestSession[]
 }
 
-async function activeSession(page: Page): Promise<string> {
-  const value = await page.locator('[data-helm-control]').getAttribute('data-helm-active-session')
-  assert(typeof value === 'string' && value !== '', 'active session id is exposed')
-  return value
+async function createNativeSession(page: Page, url: string, cwd: string): Promise<string> {
+  const before = new Set((await sessions(url)).map(session => session.sessionId))
+  await page.getByRole('button', { name: '新建会话…' }).click()
+  const input = page.locator('[data-helm-new-cwd]')
+  await input.fill(cwd)
+  await page.getByRole('button', { name: '创建会话' }).click()
+  await page.locator('[data-approval-key]').waitFor({ timeout: 15_000 })
+  const created = (await sessions(url)).find(session => !before.has(session.sessionId))
+  assert(created !== undefined, 'native create adds one REST session')
+  return created.sessionId
 }
 
-async function waitActive(page: Page, sessionId: string): Promise<void> {
-  await page.waitForFunction(
-    (expected) => document.querySelector('[data-helm-control]')?.getAttribute('data-helm-active-session') === expected,
-    sessionId,
-    { timeout: 10_000 },
-  )
+async function openNativeSettings(page: Page): Promise<void> {
+  await page.locator('[data-helm-no-key-guide] button').click()
+  await page.locator('[data-helm-settings]').waitFor({ timeout: 10_000 })
 }
 
 async function main(): Promise<void> {
@@ -83,6 +89,7 @@ async function main(): Promise<void> {
   let exitCode: number | null = null
   const consoleErrors: string[] = []
   const pageErrors: string[] = []
+  const screenshots: string[] = []
 
   try {
     browser = await chromium.launch({ channel: 'chrome', headless: true })
@@ -93,150 +100,115 @@ async function main(): Promise<void> {
     page.on('pageerror', error => { pageErrors.push(String(error)) })
     await page.goto(host.url + '/', { waitUntil: 'load', timeout: 30_000 })
     await page.locator('[data-composer-input][contenteditable="true"]').last().waitFor({ timeout: 25_000 })
+    await page.waitForTimeout(600)
 
-    const demoBadge = page.locator('[data-helm-demo]')
-    await demoBadge.waitFor({ timeout: 10_000 })
-    assert((await demoBadge.innerText()).includes('受控模式'), 'controlled mode is marked outside the panel too')
-    await page.getByRole('button', { name: 'Harness 控制' }).click()
-    await page.locator('[data-helm-control]').waitFor({ timeout: 10_000 })
-    let text = await panelText(page)
-    assert(text.includes('受控模式 · demo'), 'controlled mode is visibly marked')
-    assert(text.includes('deepseek-flash'), 'model is shown')
-    assert(text.includes(cwd) || text.includes('默认工作区'), 'workspace context is shown')
-    assert(!text.includes('danger-full-access'), 'no danger-full-access control is exposed')
+    // 1. No-key guidance is native, and the native settings page is reachable from it.
+    await page.locator('[data-helm-no-key-guide]').waitFor({ timeout: 10_000 })
+    assert((await page.locator('[data-helm-no-key-guide]').innerText()).includes('尚未配置模型'), 'no-key guide names the state')
+    await openNativeSettings(page)
+    assert((await page.locator('[data-helm-settings]').innerText()).includes('HelmHarness 模型'), 'native HelmHarness model page opened')
+    assert(await page.getByText('受控模式 · demo').count() === 1, 'controlled fixture is visibly distinguished')
+    const navCount = await page.getByRole('button', { name: 'HelmHarness 模型' }).count()
+    assert(navCount >= 1, 'HelmHarness page is in the native settings navigation')
+    screenshots.push('native-settings.png')
+    await page.screenshot({ path: join(outDir, 'native-settings.png'), fullPage: true })
 
-    const sessionInputs = page.locator('[data-helm-control] input')
-    await sessionInputs.nth(0).fill(cwd)
-    await sessionInputs.nth(1).fill(title)
-    await page.getByRole('button', { name: '创建会话' }).click()
-    await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 15_000 })
-    const sessionA = await activeSession(page)
-    text = await panelText(page)
-    assert(text.includes('待审批 · 1'), 'pending approval is shown for the active session')
-    assert(text.includes('已连接'), 'session projection stream is connected')
-    assert(text.includes('write_file'), 'approval names the tool')
-    assert(text.includes('approval-demo.txt') && text.includes('approval fixture content'), 'approval shows concrete file content')
-    await page.screenshot({ path: join(outDir, 'control-desktop.png'), fullPage: true })
-
-    // Closing the panel must not hide an awaiting approval: the launcher keeps a count.
+    // 2. Save is write-only; clear is reachable.
+    const keyInput = page.locator('[data-helm-setting-key]')
+    await keyInput.fill(secret)
+    await page.locator('[data-helm-setting-model]').fill('deepseek-flash')
+    await page.locator('[data-helm-save]').click()
+    await page.getByText('设置已保存').waitFor({ timeout: 10_000 })
+    await page.waitForTimeout(300)
+    assert(await keyInput.inputValue() === '', 'saved key input is cleared')
+    assert(!(await page.content()).includes(secret), 'saved key is not retained in the DOM')
+    assert((await page.locator('[data-helm-settings]').innerText()).includes('凭据来源：saved · 已配置'), 'saved credential source is shown')
+    await page.locator('[data-helm-clear-key]').click()
+    await page.getByText('已清除保存的 API key').waitFor({ timeout: 10_000 })
+    await page.waitForTimeout(300)
+    assert((await page.locator('[data-helm-settings]').innerText()).includes('凭据来源：none · 未配置'), 'cleared credential source is shown')
     await page.getByRole('button', { name: '关闭' }).click()
-    await page.locator('[data-helm-approval-badge]').waitFor({ timeout: 10_000 })
-    assert((await page.locator('[data-helm-approval-badge]').innerText()).includes('待审批 1'), 'closed panel exposes pending approval')
-    assert(await page.locator('[data-helm-control] > section').count() === 0, 'panel is actually closed')
-    await page.getByRole('button', { name: 'Harness 控制' }).click()
-    await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 10_000 })
+    await page.locator('[data-helm-no-key-guide]').waitFor({ timeout: 10_000 })
+    // Configure the fixture again so the rest of the run exercises the configured path.
+    await openNativeSettings(page)
+    await page.locator('[data-helm-setting-key]').fill(secret)
+    await page.locator('[data-helm-save]').click()
+    await page.getByText('设置已保存').waitFor({ timeout: 10_000 })
+    await page.getByRole('button', { name: '关闭' }).click()
 
-    // A second session becomes active; native sidebar switching must retarget the panel.
-    const sessionInputsAgain = page.locator('[data-helm-control] input')
-    await sessionInputsAgain.nth(0).fill(cwd)
-    await sessionInputsAgain.nth(1).fill(title + ' 2')
-    await page.getByRole('button', { name: '创建会话' }).click()
-    await page.waitForFunction(
-      previous => {
-        const current = document.querySelector('[data-helm-control]')?.getAttribute('data-helm-active-session')
-        return typeof current === 'string' && current !== '' && current !== previous
-      }, sessionA, { timeout: 15_000 },
-    )
-    await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 15_000 })
-    const sessionB = await activeSession(page)
-    assert(sessionB !== sessionA, 'creating a native session moves the active target')
-    text = await panelText(page)
-    assert(text.includes('待审批 · 1'), 'new active session shows its own approval')
+    // 3. Native approval card: full tool input, approve once.
+    const sessionA = await createNativeSession(page, host.url, '/tmp/helm-native-approval-a')
+    const card = page.locator('[data-approval-key]')
+    assert(await card.count() === 1, 'one native approval card is shown')
+    const cardText = (await card.innerText()).replace(/\s+/gu, ' ')
+    assert(cardText.includes('write_file'), 'approval names the tool')
+    assert(cardText.includes('/tmp/helm-native-approval-a/approval-demo.txt'), 'approval shows the full path')
+    assert(cardText.includes('approval fixture content'), 'approval shows the write content')
+    assert(await page.locator('[data-helm-approval-detail]').count() === 1, 'richer correlated detail is rendered')
+    screenshots.push('native-approval.png')
+    await page.screenshot({ path: join(outDir, 'native-approval.png'), fullPage: true })
+
+    // 4. Cross-session pending state and reload re-delivery.
+    const sessionB = await createNativeSession(page, host.url, '/tmp/helm-native-approval-b')
+    assert(await page.locator('[data-approval-key]').count() === 1, 'second session owns its own pending approval')
+    await page.reload({ waitUntil: 'load', timeout: 30_000 })
+    await page.locator('[data-approval-key]').waitFor({ timeout: 20_000 })
+    const reloadedDetail = await page.locator('[data-helm-approval-detail]').innerText()
+    assert(reloadedDetail.includes('/tmp/helm-native-approval-b'), 'reload re-delivers the pending approval with detail')
 
     await page.locator('[data-row-key="session:' + sessionA + '"]').click()
-    await waitActive(page, sessionA)
-    text = await panelText(page)
-    assert(text.includes('approval-demo.txt'), 'sidebar switch restores the first session approval')
-    await page.getByRole('button', { name: '批准一次' }).click()
-    await page.getByText('无待审批').waitFor({ timeout: 10_000 })
-    text = await panelText(page)
-    assert(text.includes('空闲'), 'approval applies to the first (active) session')
-
-    await page.locator('[data-row-key="session:' + sessionB + '"]').click()
-    await waitActive(page, sessionB)
-    await page.getByRole('button', { name: '拒绝' }).waitFor({ timeout: 10_000 })
-    await page.getByRole('button', { name: '拒绝' }).click()
-    await page.getByText('无待审批').waitFor({ timeout: 10_000 })
-    text = await panelText(page)
-    assert(text.includes('空闲'), 'deny applies to the second (active) session')
-
-    await page.getByRole('button', { name: '压缩' }).click()
-    await page.getByText('已有压缩检查点').waitFor({ timeout: 10_000 })
-    text = await panelText(page)
-    assert(text.includes('压缩中') || text.includes('已有压缩检查点'), 'compact result is visible')
-    await page.getByRole('button', { name: '停止' }).click()
-    await page.getByText('无待审批').waitFor({ timeout: 10_000 })
     await page.waitForFunction(
-      () => (document.querySelector<HTMLElement>('[data-helm-session-control]')?.innerText ?? '').includes('空闲'),
+      () => (document.querySelector('[data-helm-approval-detail]')?.textContent ?? '').includes('/tmp/helm-native-approval-a'),
       null,
       { timeout: 10_000 },
     )
+    await page.getByRole('button', { name: '允许一次' }).click()
+    await page.waitForFunction(() => document.querySelectorAll('[data-approval-key]').length === 0, null, { timeout: 10_000 })
 
-    // A run stop remains available as well.
-    await page.getByRole('button', { name: '会话与工作区' }).click()
-    await page.locator('[data-helm-control] input').nth(0).fill(cwd)
-    await page.locator('[data-helm-control] input').nth(1).fill(title + ' 3')
-    await page.getByRole('button', { name: '创建会话' }).click()
-    await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 15_000 })
-    await page.getByRole('button', { name: '停止' }).click()
-    await page.getByText('无待审批').waitFor({ timeout: 10_000 })
-    text = await panelText(page)
-    assert(text.includes('空闲'), 'run stop returns the session to idle')
-
-    const beforeNativeNew = await activeSession(page)
-    await page.getByRole('button', { name: '新建会话' }).first().click()
+    await page.locator('[data-row-key="session:' + sessionB + '"]').click()
     await page.waitForFunction(
-      (previous) => {
-        const current = document.querySelector('[data-helm-control]')?.getAttribute('data-helm-active-session')
-        return typeof current === 'string' && current !== '' && current !== previous
-      },
-      beforeNativeNew,
+      () => (document.querySelector('[data-helm-approval-detail]')?.textContent ?? '').includes('/tmp/helm-native-approval-b'),
+      null,
       { timeout: 10_000 },
     )
-    const nativeNewSession = await activeSession(page)
-    assert(nativeNewSession !== beforeNativeNew, 'native New Session retargets the control plane')
+    await page.getByRole('button', { name: '拒绝' }).click()
+    await page.waitForFunction(() => document.querySelectorAll('[data-approval-key]').length === 0, null, { timeout: 10_000 })
 
-    await page.reload({ waitUntil: 'load', timeout: 30_000 })
-    await page.locator('[data-composer-input][contenteditable="true"]').last().waitFor({ timeout: 25_000 })
-    await page.getByRole('button', { name: 'Harness 控制' }).click()
-    await page.locator('[data-helm-control]').waitFor({ timeout: 10_000 })
-    const afterReload = await activeSession(page)
-    const panelSession = await page.locator('[data-helm-session-control]').getAttribute('data-helm-session-id')
-    assert(afterReload !== undefined && afterReload !== '', 'refresh restores an active session')
-    assert(panelSession === afterReload, 'panel targets the active session after refresh')
+    // 5. Pending cancellation is reachable while the approval card owns the composer.
+    const sessionC = await createNativeSession(page, host.url, '/tmp/helm-native-approval-c')
+    assert(await page.locator('[data-helm-stop]').count() === 1, 'header stop is reachable while a run waits for approval')
+    await page.locator('[data-helm-stop]').click()
+    await page.waitForFunction(() => document.querySelectorAll('[data-approval-key]').length === 0, null, { timeout: 10_000 })
+    await page.waitForTimeout(400)
+    assert(await page.locator('[data-approval-key]').count() === 0, 'stop withdraws the pending approval')
+    assert(await page.locator('[data-helm-stop]').count() === 0, 'stop hides after the run becomes idle')
 
-    await page.getByRole('button', { name: '模型与输出' }).click()
-    await page.waitForTimeout(300)
-    const keyInput = page.locator('[data-helm-control] input[type="password"]')
-    await keyInput.fill(secret)
-    await page.getByRole('button', { name: '保存设置' }).click()
-    await page.getByText('设置已保存').waitFor({ timeout: 10_000 })
-    assert(await keyInput.inputValue() === '', 'saved key input is cleared')
-    assert(!(await page.content()).includes(secret), 'saved key is not retained in the DOM')
-    text = await panelText(page)
-    assert(text.includes('凭据来源：saved · 已配置'), 'saved credential source is shown')
-    await page.screenshot({ path: join(outDir, 'control-settings.png'), fullPage: true })
-    await page.getByRole('button', { name: '清除密钥' }).click()
-    await page.getByText('已清除保存的 API key').waitFor({ timeout: 10_000 })
-    text = await panelText(page)
-    assert(text.includes('凭据来源：none · 未配置'), 'cleared credential source is shown')
+    // 6. Compact remains reachable from the native session header.
+    await page.locator('[data-helm-compact]').click()
+    await page.getByText('已压缩').waitFor({ timeout: 10_000 })
+    const compacted = await fetch(host.url + '/api/sessions/' + sessionC).then(response => response.json()) as { checkpoint: unknown }
+    assert(compacted.checkpoint !== null, 'compact persisted a checkpoint')
 
+    // 7. Narrow native settings and approval surfaces.
+    const sessionD = await createNativeSession(page, host.url, '/tmp/helm-native-approval-d')
     await page.setViewportSize({ width: 390, height: 844 })
-    await sleep(400)
-    const layout = await page.evaluate(() => {
-      const panel = document.querySelector<HTMLElement>('[data-helm-control] > section')
-      const box = panel?.getBoundingClientRect()
-      return {
-        width: box?.width ?? 0,
-        right: box?.right ?? 0,
-        overflow: document.documentElement.scrollWidth - window.innerWidth,
-        hasPanel: panel !== null,
-      }
-    })
-    assert(layout.hasPanel, 'control panel remains rendered at 390px')
-    assert(layout.width <= 390 && layout.right <= 390, 'panel fits the narrow viewport')
-    assert(layout.overflow <= 1, 'narrow control layout has no horizontal overflow')
-    await page.screenshot({ path: join(outDir, 'control-390.png'), fullPage: true })
+    await page.waitForTimeout(400)
+    let layout = await page.evaluate(() => ({ overflow: document.documentElement.scrollWidth - window.innerWidth }))
+    assert(layout.overflow <= 1, 'narrow approval layout has no horizontal overflow')
+    screenshots.push('native-approval-390.png')
+    await page.screenshot({ path: join(outDir, 'native-approval-390.png'), fullPage: true })
+    await page.locator('[data-helm-stop]').click()
+    await page.waitForFunction(() => document.querySelectorAll('[data-approval-key]').length === 0, null, { timeout: 10_000 })
+
+    await page.keyboard.press('Meta+Alt+Comma')
+    await page.getByRole('button', { name: 'HelmHarness 模型' }).waitFor({ timeout: 10_000 })
+    await page.getByRole('button', { name: 'HelmHarness 模型' }).click()
+    await page.locator('[data-helm-settings]').waitFor({ timeout: 10_000 })
+    await page.waitForTimeout(500)
+    layout = await page.evaluate(() => ({ overflow: document.documentElement.scrollWidth - window.innerWidth }))
+    assert(layout.overflow <= 1, 'narrow native settings has no horizontal overflow')
+    screenshots.push('native-settings-390.png')
+    await page.screenshot({ path: join(outDir, 'native-settings-390.png'), fullPage: true })
 
     await context.tracing.stop({ path: tracePath })
     context = undefined
@@ -247,37 +219,40 @@ async function main(): Promise<void> {
     assert(pageErrors.length === 0, 'no page errors: ' + pageErrors.join(' | '))
     assert(consoleErrors.length === 0, 'no console errors: ' + consoleErrors.join(' | '))
 
+    const log = readFileSync(hostLog, 'utf8')
+    assert(log.includes('"kind":"approval-result","eventId"') && log.includes('"value":"allowed-once"'), 'approve once reached the waterfall')
+    assert(log.includes('"value":"rejected"'), 'reject reached the waterfall')
+    assert(log.includes('"kind":"approval-cancel"'), 'pending cancellation reached the waterfall')
+
     const evidence = {
       checkedAt: new Date().toISOString(),
       url: host.url,
       hostPid: host.pid,
-      mode: 'controlled REST fixture',
+      mode: 'controlled fixture: production REST + native approval waterfall',
       assertions: {
-        demoBadge: true,
-        modelVisible: true,
-        createAndNativeOpen: true,
-        approvalContent: 'write_file + approval-demo.txt + approval fixture content',
-        approvedOnce: true,
-        denied: true,
-        stopped: true,
-        stoppedCompaction: true,
-        approvalBadgeWhenClosed: true,
-        nativeSidebarSwitch: true,
-        nativeNewSession: nativeNewSession !== beforeNativeNew,
-        refreshFollowsActive: afterReload !== undefined && afterReload !== '',
-        compacted: true,
+        nativeSettingsNavigation: true,
+        noKeyGuide: true,
         keyWriteOnlyCleared: true,
-        keyCleared: true,
-        narrow390: layout,
+        nativeApprovalCard: true,
+        fullToolInput: 'path + content',
+        approvedOnce: true,
+        rejected: true,
+        crossSessionPending: true,
+        reloadRedelivery: true,
+        pendingCancellation: true,
+        compactRest: true,
+        narrow390: true,
+        demoBadge: true,
       },
+      sessions: { sessionA, sessionB, sessionC, sessionD },
       artifacts: {
         hostLog,
         trace: tracePath,
-        screenshots: ['control-desktop.png', 'control-settings.png', 'control-390.png'].map(name => join(outDir, name)),
+        screenshots: screenshots.map(name => join(outDir, name)),
       },
     }
     writeFileSync(join(outDir, 'control-evidence.json'), JSON.stringify(evidence, null, 2) + '\n')
-    console.log('PASS production control-plane fixture acceptance')
+    console.log('PASS native controls fixture acceptance')
     console.log(JSON.stringify(evidence, null, 2))
   } catch (error) {
     if (context !== undefined) {

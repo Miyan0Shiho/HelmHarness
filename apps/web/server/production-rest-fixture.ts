@@ -5,7 +5,6 @@
  * by the production plugin and is not a production runtime.
  */
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { FixtureBackend } from './fixture-backend.ts'
 import type { JsonObject, JsonValue } from './contracts.ts'
@@ -133,6 +132,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
   }
   const sessions = new Map<string, RestSession>()
   const streams = new Set<ServerResponse>()
+  const approvalsByEvent = new Map<string, { sessionId: string; approval: ApprovalRequest }>()
 
   function initialView(recordValue: SessionRecord): SessionView {
     const now = Date.now()
@@ -165,6 +165,54 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
     }
   }
 
+  function registerApproval(sessionId: string, approval: ApprovalRequest): void {
+    const eventId = 'evt-' + randomUUID().slice(0, 12)
+    fixture.events.seedToolCall(sessionId, {
+      callId: approval.toolCallId,
+      name: approval.toolName,
+      arguments: JSON.stringify(approval.input),
+    })
+    fixture.events.requestApproval({
+      eventId,
+      agentId: sessionId,
+      toolName: approval.toolName,
+      callId: approval.toolCallId,
+      reason: '工具 ' + approval.toolName + ' 请求执行：' + JSON.stringify(approval.input),
+    })
+    approvalsByEvent.set(eventId, { sessionId, approval })
+  }
+
+  function settleApproval(sessionId: string, approvalId: string, decision: 'approve' | 'deny'): void {
+    const session = sessions.get(sessionId)
+    if (session === undefined) return
+    const approval = session.view.approvals.find(item => item.approvalId === approvalId)
+    session.view = {
+      ...session.view,
+      approvals: session.view.approvals.filter(item => item.approvalId !== approvalId),
+      activity: { kind: 'idle' },
+    }
+    for (const [eventId, entry] of approvalsByEvent) {
+      if (entry.approval.approvalId !== approvalId) continue
+      approvalsByEvent.delete(eventId)
+      fixture.events.cancelApproval(eventId)
+    }
+    if (approval !== undefined) {
+      fixture.events.completeToolCall(
+        sessionId,
+        approval.toolCallId,
+        decision === 'approve' ? 'approved once (controlled fixture)' : 'rejected (controlled fixture)',
+        decision !== 'approve',
+      )
+    }
+  }
+
+  fixture.events.onApprovalResult((eventId, value) => {
+    const entry = approvalsByEvent.get(eventId)
+    if (entry === undefined) return
+    approvalsByEvent.delete(eventId)
+    settleApproval(entry.sessionId, entry.approval.approvalId, value === 'allowed-once' ? 'approve' : 'deny')
+  })
+
   function synthesise(sessionId: string): RestSession {
     const existing = sessions.get(sessionId)
     if (existing !== undefined) return existing
@@ -193,7 +241,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
       if (method !== 'GET') { sendError(res, 405, 'method-not-allowed', 'GET required'); return true }
       sendJson(res, 200, {
         demo: true,
-        configured: true,
+        configured: settings.hasApiKey,
         model: settings.provider.model,
         defaultWorkspace: fixture.workspacePath,
       })
@@ -253,6 +301,8 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
       }
       const session: RestSession = { record: recordValue, view: initialView(recordValue) }
       sessions.set(sessionId, session)
+      const approval = session.view.approvals[0]
+      if (approval !== undefined) registerApproval(sessionId, approval)
       sendJson(res, 201, recordValue)
       return true
     }
@@ -267,6 +317,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
         return true
       }
       if (action === 'cancel' && method === 'POST') {
+        for (const approval of session.view.approvals) settleApproval(sessionId, approval.approvalId, 'deny')
         session.view = { ...session.view, activity: { kind: 'idle' }, approvals: [] }
         sendJson(res, 200, { ok: true })
         return true
@@ -319,13 +370,13 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
         sendError(res, 400, 'invalid-decision', 'decision must be approve or deny')
         return true
       }
-      for (const session of sessions.values()) {
-        const approval = session.view.approvals.find(item => item.approvalId === decodeURIComponent(approvalMatch[1] ?? ''))
-        if (approval !== undefined) {
-          session.view = { ...session.view, approvals: session.view.approvals.filter(item => item.approvalId !== approval.approvalId), activity: { kind: 'idle' } }
-          sendJson(res, 200, { ok: true })
-          return true
-        }
+      const approvalId = decodeURIComponent(approvalMatch[1] ?? '')
+      for (const [sessionId, session] of sessions) {
+        const approval = session.view.approvals.find(item => item.approvalId === approvalId)
+        if (approval === undefined) continue
+        settleApproval(sessionId, approvalId, decision)
+        sendJson(res, 200, { ok: true })
+        return true
       }
       sendError(res, 404, 'approval-not-found', 'Unknown approval')
       return true
