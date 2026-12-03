@@ -1,0 +1,209 @@
+{
+  "upstream": {
+    "repository": "https://github.com/deepseek-ai/deepseek-harness",
+    "commit": "4b399c39a6d1479cd84ca591b4d7c88e24d38a96",
+    "license": "MIT",
+    "release": "0.2.3-alpha.2"
+  },
+  "note": "Installed from npm at the exact versions below; integrity is pinned by apps/web/pnpm-lock.yaml. The browser only ever receives each package's published lib/client.js (or the shell bundle compiled from @deepseek-ai/dsh-client-web).",
+  "packages": [
+    {
+      "name": "@deepseek-ai/cordis",
+      "version": "4.2.0-alpha.1",
+      "license": "MIT",
+      "client": "static/shell"
+    },
+    {
+      "name": "@deepseek-ai/cordis-plugin-loader",
+      "version": "1.2.0-alpha.1",
+      "license": "MIT",
+      "client": "static/shell"
+    },
+    {
+      "name": "@deepseek-ai/dsh-api-gateway",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-api-remote-access",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-api-remotes",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-api-session-controller",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-api-workspace-controller",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-connection",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-file-upload",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-locale",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-modules",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-resources",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-shortcuts",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-store",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "static/shell"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-chat",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-context-menu",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-conversation",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-dockkit",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "static/shell"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-file-drag",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-input-trigger",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-layout",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-primitives",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "static/shell"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-renderer",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-session",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-session-status",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-settings",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-sidebar",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-sidebar-right",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-slots",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "static/shell"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-theme",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-workspace",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-web",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "static/shell"
+    },
+    {
+      "name": "@deepseek-ai/dsh-typert-registry",
+      "version": "0.2.3-alpha.2",
+      "license": "MIT",
+      "client": "lib/client.js"
+    }
+  ]
+}
