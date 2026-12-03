@@ -33,7 +33,12 @@ const runtime = createRuntime({
   store,      // Store 端口：SQLite 或测试替身
   provider,
   tools,      // ToolRegistry 端口：本地文件 / shell 等
-  config: { model: 'deepseek-chat' },
+  config: {
+    model: 'deepseek-flash',
+    contextWindowTokens: 1_048_576,
+    reservedOutputTokens: 8_192,
+    contextSafetyMarginTokens: 512,
+  },
 });
 
 const handle = await runtime.submit({ sessionId, requestId, text });
@@ -57,13 +62,15 @@ await compaction.done;
 - **会话互斥**：`submit` 会检查本会话的活跃 compaction 与 `loadSession().activeRun`；压缩中提交返回 `COMPACTION_BUSY`，其他 owner 的活跃 run 返回 `SESSION_BUSY`（同 requestId 返回 `owned:false` 的既有身份）。`compact` 也拒绝活跃 run。
 - **终态持久化**：`finish` 的终态事件 append 失败时，不发布事件、立即释放内存归属，并以 `failed` + `STORE_FAILURE` 返回；未完成 run 留在 Store 等适配器恢复，不宣布已完成。
 - **Provider**：`stream` 输出 `content` / `reasoning` / `usage` 增量，并以唯一 `turn` 终态携带完整 assistant `content`、`reasoning`、`toolCalls`。DeepSeek 适配要求 `finish_reason` 与完整 JSON 工具参数，否则报 `provider_protocol`。
+- **Provider 错误脱敏**：network / unknown 使用固定公开错误消息，不复制 SDK `error.message` 或原始返回体；401/403/429/400/404/422/5xx 既有分类保留。日志/事件只应记录序列化后的错误。
 - **DeepSeek 请求参数**：`createDeepSeekProvider` 快照 `reasoningEffort`（默认 `low`）、`maxOutputTokens`（默认 `8192`）与 `thinking`（默认 `enabled`），并以 `reasoning_effort`、`max_tokens`、顶层 `thinking:{type}` 发送；非法值在构造时被 Zod 拒绝。请求携带 tools 时，所有历史 assistant 轮（包括没有工具调用的轮次）的 `reasoning_content` 都会回传；不带 tools 时不回传。
 - **ToolRegistry**：`list` 声明 `inputSchema` 与 `requiresApproval`；`prepare` 只做无副作用归一化。Runtime 在副作用前校验工具名、唯一 id、完整 JSON、JSON Schema，持久化 `tool.started`，然后执行。
 - **事件**：`message.user`、`message.assistant`、`tool.finished` 是完整历史；`assistant.delta` 仅用于流式展示；`run.status` 终态后迟到结果被丢弃。
 - **Compaction**：完整历史保留在 Store，`compaction.completed` 事件携带检查点；模型可见历史 = 摘要 system message + `cutIndex` 之后的最近消息。摘要失败/为空/未缩小/取消都不替换检查点。
+- **自动上下文预算**：每次 provider 调用前估算投影 + system instructions + tool schemas，并扣除 `reservedOutputTokens` 与 `contextSafetyMarginTokens`。超预算时在同一 run 内自动压缩一次：只在闭合工具边界切分，更新持久 checkpoint 后用 summary + 近期尾部继续；取消 run 会同时中止摘要。无法缩小/摘要失败/压缩后仍超预算时以 `CONTEXT_BUDGET_EXCEEDED` 失败，不会盲发超限请求或无限重试。
 
 写文件与 shell 是否逐次审批由 ToolRegistry 的 `requiresApproval` 决定；服务端定义本地工具时必须为这两类工具设为 `true`。
 
 ## 依赖（锁定）
 
-`openai@7.68.0`、`zod@4.6.7`、`ajv@8.20.0`；开发依赖 `typescript@6.0.3`、`vitest@4.1.11`、`@types/node@26.6.11`。版本记录在 `pnpm-lock.yaml`。
+`openai@7.68.0`、`zod@4.6.7`、`ajv@8.20.0`；开发依赖 `typescript@6.0.3`、`vitest@4.1.11`、`@types/node@26.6.11`。版本记录在 workspace 根 `pnpm-lock.yaml`。

@@ -1,6 +1,6 @@
 # Runtime 内核实现与验收
 
-更新：2026-12-03。分支 `codex/runtime-core`，worktree `../.worktrees/HelmHarness/runtime`，基线 `8f2d3e4`。仅修改 `packages/runtime/**` 与本文件；未推送、未发布。
+更新：2026-12-03。分支 `codex/runtime-core`，worktree `../.worktrees/HelmHarness/runtime`。先 fast-forward 合并主分支 `17c0a233`（含 `efc4e52` 独立审查回归与 `maxOutput 393216` 边界），再在 `packages/runtime/**` 与本文件继续；未推送、未发布、不改根锁文件/清单。
 
 ## 目标与授权
 
@@ -14,8 +14,11 @@
 | `b2df78e` | Runtime 循环、DeepSeek 适配、工具校验/审批/取消、压缩、测试替身与 26 项受控测试 |
 | `bbc9987` | 独立验收反例修复：compact→submit 反向互斥、Store snapshot 外部 activeRun 检查、终态持久化失败不再报 completed；测试增至 29 项 |
 | `8e516b0` | 第二组协议验收修复：tools 请求回传全部历史 reasoning_content、显式 reasoning effort/max_tokens/thinking 与默认有界输出；测试增至 32 项 |
+| `17c0a233` | 主分支集成（fast-forward 合并）：应用服务边界、SQLite/工具、DSH 前端与 `maxOutput 393216` 边界；本 worktree 未改这些文件 |
+| `f30a968` | 自动上下文预算：`contextWindowTokens/reservedOutputTokens/contextSafetyMarginTokens`、投影+system+tools 估算、闭合边界自动压缩、失败明确收尾；测试增至 45 项 |
+| `a03ff68` | Provider 错误脱敏：network/unknown 不再持久化原始 SDK `error.message`，用稳定公开错误；新增 fixture secret 反例；测试增至 47 项 |
 
-回滚点：`git reset --hard 8f2d3e4`（会丢弃本成果）；单独撤销实现用 `git revert b2df78e`，撤销第一组验收修复用 `git revert bbc9987`，撤销第二组用 `git revert 8e516b0`。所有提交仅在隔离 worktree/本地分支，未推送。
+回滚点：`git reset --hard 8f2d3e4`（会丢弃本成果）；单独撤销实现用 `git revert b2df78e`，撤销第一组验收修复用 `git revert bbc9987`，撤销第二组用 `git revert 8e516b0`，撤销自动预算用 `git revert f30a968`（或整体 reset 到 `17c0a233` 仅保留集成）。所有提交仅在隔离 worktree/本地分支，未推送。
 
 ## 实际导出
 
@@ -23,7 +26,7 @@
 
 - 领域：`JsonValue/JsonObject`；`HistoryMessage = UserMessage | AssistantMessage | ToolMessage`；`AssistantMessage` 含 `content/reasoning/toolCalls/finishReason`；`SystemMessage` 仅用于模型可见投影；`RunStatus/RunOutcome/RunRecord`；`RuntimeEvent` 与 `StoredRuntimeEvent`；`CompactionCheckpoint/CompactionOutcome`；`RuntimeError/ProviderError`。
 - 端口：`Store`（`loadSession/reserveRun/appendEvent`）、`Provider`（`stream`）、`ToolRegistry`（`list/prepare/execute`）、`Clock/IdFactory`。
-- 入口：`createRuntime(deps)` / `AgentRuntime`；`createDeepSeekProvider(config)`；`buildModelMessages`、`planCompaction`、`validateToolCalls` 等可复用纯函数。
+- 入口：`createRuntime(deps)` / `AgentRuntime`；`createDeepSeekProvider(config)`；`buildModelMessages`、`planCompaction`（含 `PlanCompactionOptions` 的 `allowEmptyTail/maxRetainedTokens/includeAllReasoning`）、`estimateMessagesTokens`、`estimateToolDefinitionsTokens`、`validateToolCalls` 等可复用纯函数；预算失败使用 `CONTEXT_BUDGET_EXCEEDED`。
 
 关键签名：
 
@@ -39,6 +42,9 @@ createRuntime({
     systemPrompt?: string;
     maxSteps?: number;
     cancelTimeoutMs?: number;
+    contextWindowTokens?: number;
+    reservedOutputTokens?: number;
+    contextSafetyMarginTokens?: number;
     compaction?: Partial<CompactionConfig>;
   };
 }): AgentRuntime
@@ -74,23 +80,35 @@ runtime.subscribe(({ event, seq }) => void): () => void
 | 压缩 | 事件化检查点；`cutIndex` 必须闭合；只有摘要非空且更小才替换；取消/失败不替换 | 压缩后继续只看到摘要+近期消息，完整历史仍在 |
 | 协议边界 | Zod 校验流 chunk/assistant 终态；要求 finish_reason、完整 JSON 工具参数 | 10 项 loopback HTTP/SSE 协议测试 |
 | DeepSeek 思维上下文与请求预算 | tools 请求回传全部历史 assistant reasoning_content；默认 low/8192/enabled 并允许快照覆盖；非法配置拒绝 | 连续普通回复→工具请求的请求体断言；默认/自定义/非法参数测试 |
+| 自动上下文预算 | 每次 provider 调用前测量投影+system+tools，扣除 reserved output 与 margin；超预算在同一 run 内自动压缩一次 | 低预算 fixture 验证 summary+近期尾部、单步大工具结果、no_shrink、cancel、tool pairing |
+| Provider 错误脱敏 | network/unknown 分支使用固定公开消息，不复制 SDK `error.message`/原始错误体；已分类状态保留 | 418 + fixture secret 的 provider 错误与持久 `run.status` 事件均不含 secret |
+| 预算失败收尾 | plan 不可用/摘要失败/空摘要/未缩小/压缩后仍超预算 → `CONTEXT_BUDGET_EXCEEDED`，不发超限主请求 | 失败 details 含 reason/估算值；provider 主请求 0 次或仅 1 次摘要请求 |
+
+## 自动上下文预算（f30a968）
+
+- **默认配置依据**：`model: deepseek-flash`、`contextWindowTokens: 1_048_576`、`reservedOutputTokens: 8_192`、`contextSafetyMarginTokens: 512`。前四项与主分支 `apps/server/src/settings.ts` 的默认（`HELMHARNESS_MODEL`、`HELMHARNESS_CONTEXT_WINDOW=1048576`、`HELMHARNESS_MAX_OUTPUT_TOKENS=8192`）对齐；Provider 的 `maxOutputTokens` 上限沿用主分支已验证的 `393216`。服务端应显式传入 `settings.contextWindow` 与 `settings.maxOutputTokens`，Runtime 不读取全局设置。
+- **测量**：`estimateMessagesTokens(projection, { includeAllReasoning: tools.length > 0 })` + `estimateTokens(systemPrompt)` + `estimateToolDefinitionsTokens(tools)`，要求不超过 `contextWindowTokens - reservedOutputTokens - contextSafetyMarginTokens`。投影包含 checkpoint 的 summary system message。
+- **规划**：只在 `findClosedBoundaries` 的闭合边界切分，不切开 open tool group；优先保留近期尾部；当近期尾部本身过大时，`allowEmptyTail` 允许切到最新闭合边界（可能到历史末尾），把单个超大工具结果纳入摘要，完整历史仍在 Store。
+- **所有权与取消**：自动压缩是当前 run 的内部步骤，使用 `run.abort`，不注册独立 compaction owner、不新建 Runtime；取消 run 会同时中止摘要。`submit` 被活跃 run 阻断，`compact` 被活跃 run 拒绝，审批仍由同一 Runtime 处理。
+- **成功**：持久化 `compaction.started/completed` 与绝对 `cutIndex` 检查点；下一次 provider 调用使用 summary + 保留尾部继续。
+- **失败**：plan 不可用 → `compaction.skipped` + `CONTEXT_BUDGET_EXCEEDED(compaction_unavailable)`；摘要 provider 失败 → `compaction.failed` + `summary_failed`；空摘要/未缩小 → `compaction.skipped` + `empty_summary/no_shrink`；压缩已成功但投影仍超预算 → `still_over`。每次检查最多一次尝试，不重试、不盲发超限主请求；completed 检查点保留供后续使用。
+- **证据**：`context-budget.test.ts` 9 项，覆盖 summary+近期尾部继续、单步大工具结果端切、no_shrink、取消、open tool group、system+tools 计数、摘要 provider 失败、still_over、默认/非法配置。
 
 ## 命令与证据
 
-环境：Node 26.14.0（`/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin/node`），pnpm 11.7.0，macOS arm64。依赖安装在 `packages/runtime` 自己的 `node_modules` / `pnpm-lock.yaml`，未改根工程。
+环境：Node 26.14.0（`/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin/node`），pnpm 11.7.0，macOS arm64。合并后依赖由 workspace 根锁文件管理；本轮未修改根 `package.json` / `pnpm-lock.yaml`。执行约定：
 
 ```bash
-cd packages/runtime
-PATH=/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin:$PATH pnpm install
-PATH=... pnpm typecheck   # exit 0
-PATH=... pnpm test        # 3 files / 32 tests passed
-PATH=... pnpm build       # exit 0，产物 dist/ 不提交
+cd <runtime-worktree>
+PATH=... pnpm --filter @helmharness/runtime typecheck   # exit 0
+PATH=... pnpm --filter @helmharness/runtime test        # 6 files / 47 tests passed
+PATH=... pnpm --filter @helmharness/runtime build        # exit 0，dist/ 不提交
+python3 scripts/check_repository.py                     # 通过
 ```
 
-- `pnpm typecheck`：`tsc -p tsconfig.json --noEmit`，0 错误。
-- `pnpm test`：32/32 通过。3 个文件：`deepseek-provider.test.ts` 10 项、`runtime-run.test.ts` 15 项、`compaction.test.ts` 7 项。
-- 独立验收的原始反例文件 `review-races.test.ts` 与 `review-provider.test.ts`（只读 review-runtime，未修改）已分别复制为临时文件对本 worktree 源码运行，各 2/2 通过；运行后临时文件已删除。
-- `pnpm build`：`tsc -p tsconfig.build.json` 通过；已用 Node 26 导入 `dist/index.js` 冒烟，`createRuntime`、`createDeepSeekProvider` 均为 function。
+- `typecheck`：`tsc -p tsconfig.json --noEmit`，0 错误。
+- `test`：47/47 通过。6 个文件：`deepseek-provider.test.ts` 12 项、`runtime-run.test.ts` 15 项、`compaction.test.ts` 7 项、`context-budget.test.ts` 9 项、`review-races.test.ts` 2 项、`review-provider.test.ts` 2 项。后两个是主分支已整合的独立审查文件；本轮未改其内容。
+- `build`：`tsc -p tsconfig.build.json` 通过；已用 Node 26 导入 `dist/index.js` 冒烟，`createRuntime`、`createDeepSeekProvider` 均为 function。
 - 测试全部只使用 loopback HTTP/SSE fixture（`127.0.0.1` 随机端口）与内存 Store/Provider/ToolRegistry 替身；未读取任何凭据，未调用真实/付费模型。
 
 ## 独立验收反例修复（bbc9987）
@@ -118,9 +136,13 @@ PATH=... pnpm build       # exit 0，产物 dist/ 不提交
    - 证据：`deepseek-provider.test.ts` 的 “replays reasoning_content for every previous assistant turn when tools are present”“replays consecutive normal assistant reasoning before a tool request”“does not replay reasoning_content when the request has no tools”；复核方 `review-provider.test.ts` 2/2 通过。
 2. **显式 reasoning effort、输出上限与 thinking 控制**
    - 官方默认 thinking 开启且 effort=high，不能依赖默认。
-   - `createDeepSeekProvider` 新增并快照：`reasoningEffort`（默认 `low`；接受 `low|medium|high|max`）、`maxOutputTokens`（默认 `8192`，Zod 要求正整数且 ≤131072）、`thinking`（默认 `enabled`；`enabled|disabled`）。非法值在构造时被 Zod 拒绝。
+   - `createDeepSeekProvider` 新增并快照：`reasoningEffort`（默认 `low`；接受 `low|medium|high|max`）、`maxOutputTokens`（默认 `8192`，Zod 要求正整数且 ≤393216）、`thinking`（默认 `enabled`；`enabled|disabled`）。非法值在构造时被 Zod 拒绝。
    - 出站请求实际发送 `reasoning_effort`、`max_tokens` 与顶层 `thinking:{type}`；后者是当前 OpenAI Node SDK 类型未包含的 DeepSeek wire 扩展，由已校验配置经 `Object.assign` 加入，不使用未经校验的 `as unknown`。
    - 证据：默认值与自定义值均通过 loopback 请求体断言，非法值构造失败；复核方 `review-provider.test.ts` 的 effort/max_tokens 断言通过。
+3. **Provider 错误脱敏（a03ff68）**
+   - 兼容服务可能把请求 URL、header 或密钥原文回显到 SDK `error.message`；network 与 unknown 分支原先把它拼进 `ProviderError.message`，会被 `serializeError` 持久化到 `run.status`。
+   - 修复：`provider_network` 使用固定 `Provider connection failed`；未知 APIError 使用 `Provider returned an unrecognized error`（只保留数字 status）；最终 fallback 使用 `Provider request failed`。不再复制原始 `error.message`。401/403/429/400/404/422/5xx 既有分类保持不变。
+   - 证据：`deepseek-provider.test.ts` 新增两项 loopback 反例——status 418 的错误体带 fixture secret 时，直接 `ProviderError` 与 Runtime `run.status` 事件、`RunOutcome`、`RunRecord` 的 JSON 都不包含 secret；provider 测试增至 12 项。
 
 ## 边界与未验证
 
@@ -128,7 +150,11 @@ PATH=... pnpm build       # exit 0，产物 dist/ 不提交
 - **不是 SQLite/服务端验收**：Store 端口由内存替身实现；原子 reserve、恢复（标记 interrupted、闭合工具组、过期审批）由后续 SQLite 适配器负责，Runtime 不自动重放外部动作。
 - **审批策略的信任边界**：Runtime 依据 `ToolDefinition.requiresApproval` 决定是否审批；服务端定义文件写入/shell 工具时必须设为 `true`。Runtime 不按工具名猜测。
 - **取消超时的真实副作用**：工具若完全忽略 `AbortSignal`，Runtime 在 `cancelTimeoutMs` 后仍终结为 `cancelled`；迟到的工具结果被丢弃，但外部副作用是否已发生未知且不伪装撤销。
-- **压缩估算**：token 用字符数近似（仅用于“是否缩小”的相对比较），不作为真实 token/费用；阈值可配置。压缩与运行互斥（有活跃 run 时返回 `COMPACTION_BUSY`）。
+- **压缩与预算估算**：token 用字符数近似，不是 provider tokenizer 或账单；用于相对比较与安全边界，不代表精确 usage。手动 `compact` 与运行互斥（有活跃 run 时返回 `COMPACTION_BUSY`）；自动压缩是 run 内部步骤，不注册独立 compaction。
+- **自动压缩的摘要输入**：当前实现一次性把待压缩前缀交给 provider（工具结果按 `maxToolResultChars` 截断），没有分块摘要；若真实 provider 因摘要请求自身超窗而失败，run 以 `CONTEXT_BUDGET_EXCEEDED/summary_failed` 失败，不继续发送主请求。分块摘要是后续增强项。
+- **服务端接线边界**：Runtime 不读取 `settings.contextWindow`；服务端必须把 `settings.contextWindow` 与 `settings.maxOutputTokens` 分别传给 `RuntimeConfig.contextWindowTokens` 与 `reservedOutputTokens`，否则会使用 Runtime 默认值（1,048,576 / 8,192）。本轮只改 Runtime，未改服务端。
+- **Provider 错误脱敏边界**：401/403/429/400/404/422/5xx 仍是稳定分类；network/unknown 不再透出原始 SDK message。Provider 返回体的其他内容（例如自定义 error body）不会被持久化，但运维若自行记录底层 SDK 对象仍可能泄露，项目日志应只记录序列化后的 `SerializedError`。
+- **服务端余量校验**：现有 `ProviderSettings` 只保证 `maxOutputTokens < contextWindow`；Runtime 还要求 `contextWindowTokens > reservedOutputTokens + contextSafetyMarginTokens`（默认余量 512）。服务端接线需保证该条件，否则 `createRuntime` 抛 `INVALID_INPUT`；这是有意的失败早于请求。
 - **内存保留**：已完成 run 保留在 Runtime 的 `runs`/`requestIndex` 中以支持 `getRun` 与去重，长期进程可后续增加清理策略；不影响当前正确性。
 - **模型元数据（脱敏）**：2026-12-03 通过 Agent HUD `list_sessions` 读取本会话自身记录（self=true），model=`deepseek-flash`（对应 DeepSeek Account · DeepSeek-V4.1-Flash 的 DSH 标识）；返回结构只有 model/state/steer 等字段，没有 reasoning effort，**本会话模型 effort 未核实**，不声称 low/high。Provider 的 `reasoningEffort` 默认 `low` 是出站请求参数快照，不等同于本会话模型实际思考强度，两者分开记录。未读取凭据、账户余额或供应商配置。
 - **终态持久化失败后**：Runtime 内存归属立即释放，但 Store 仍保留未完成 run；下一条同会话 submit 会因 `snapshot.activeRun` 返回 `SESSION_BUSY`，直到适配器按约定恢复（标记 interrupted / 闭合工具组 / 过期审批）。这是有意的“数据库留给恢复”，不是静默重放。
@@ -143,3 +169,5 @@ PATH=... pnpm build       # exit 0，产物 dist/ 不提交
 6. **压缩事件化**：检查点作为不可变事件写入，完整历史不删；只有摘要非空且实际缩小才替换，失败/取消保留原投影，测试能直接断言。
 7. **测试替身围绕外部行为**：HTTP/SSE fixture 断言真实请求体与流式聚合；内存 Store 注入持久化失败；断言 provider 调用次数、工具执行次数、事件顺序和续行内容，而不是只测内部函数。
 8. **避免 `as unknown`**：SDK 未声明的 `reasoning_content` 从已校验的领域字符串构造为 wire 扩展；响应 chunk 用 Zod 解析，类型断言不进入数据路径。
+9. **预算守卫放在循环入口**：每次 provider 调用前统一测量 projection/system/tools 并扣除输出与余量；自动压缩复用同一 run 的 AbortSignal 与 compaction 规划/检查点，取消和所有权不分裂。
+10. **超预算的失败要可诊断**：错误 details 固定记录 reason、窗口、reserved、margin、input/projection/tool 估算；摘要失败同时保留 provider code。这样 UI/日志能区分“历史太大”“工具 schema 太大”“摘要失败”“压缩后仍超”。

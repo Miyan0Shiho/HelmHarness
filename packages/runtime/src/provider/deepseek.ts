@@ -427,7 +427,9 @@ function mapProviderError(error: unknown, signal: AbortSignal): ProviderError {
     });
   }
   if (error instanceof APIConnectionError) {
-    return new ProviderError('provider_network', `Provider connection failed: ${error.message}`, {
+    // Compatible services may echo request URLs, headers, or credentials in
+    // their SDK error message. Never persist that raw text.
+    return new ProviderError('provider_network', 'Provider connection failed', {
       retriable: true,
     });
   }
@@ -462,12 +464,11 @@ function mapProviderError(error: unknown, signal: AbortSignal): ProviderError {
         retriable: true,
       });
     }
-    return new ProviderError('provider_unknown', `Provider error: ${error.message}`, {
+    // Unknown statuses and provider-specific error bodies are untrusted; do
+    // not copy their message into persisted or logged errors.
+    return new ProviderError('provider_unknown', 'Provider returned an unrecognized error', {
       status,
     });
   }
-  return new ProviderError(
-    'provider_unknown',
-    `Provider request failed: ${error instanceof Error ? error.message : String(error)}`,
-  );
+  return new ProviderError('provider_unknown', 'Provider request failed');
 }

@@ -42,6 +42,19 @@ export type CompactionPlan =
   | CompactionPlanSuccess
   | { readonly ok: false; readonly reason: CompactionSkipReason };
 
+export interface PlanCompactionOptions {
+  /**
+   * Automatic budget compaction may summarize the entire history when no
+   * recent-tail boundary fits the remaining projection budget. Only closed
+   * boundaries are considered; an open tool group still fails.
+   */
+  readonly allowEmptyTail?: boolean;
+  /** Automatic budget compaction bounds the retained suffix by this estimate. */
+  readonly maxRetainedTokens?: number;
+  /** Count reasoning on every assistant turn (tools present in the request). */
+  readonly includeAllReasoning?: boolean;
+}
+
 /**
  * A boundary is a position where a suffix can start without splitting a tool
  * call/result group. `from` is the previous checkpoint cut (a closed
@@ -90,7 +103,9 @@ export function planCompaction(
   messages: readonly HistoryMessage[],
   checkpoint: CompactionCheckpoint | null,
   config: CompactionConfig,
+  options: PlanCompactionOptions = {},
 ): CompactionPlan {
+  const estimateOptions = { includeAllReasoning: options.includeAllReasoning === true };
   const from = checkpoint?.cutIndex ?? 0;
   if (messages.length === 0) return { ok: false, reason: 'no_history' };
   if (from >= messages.length) return { ok: false, reason: 'no_history' };
@@ -99,7 +114,10 @@ export function planCompaction(
   if (incomplete) return { ok: false, reason: 'history_incomplete' };
 
   const effective = messages.slice(from);
-  if (effective.length < config.minRecentMessages + 1) {
+  if (effective.length < 2) {
+    return { ok: false, reason: 'not_enough_history' };
+  }
+  if (options.allowEmptyTail !== true && effective.length < config.minRecentMessages + 1) {
     return { ok: false, reason: 'not_enough_history' };
   }
 
@@ -109,9 +127,26 @@ export function planCompaction(
     const prefix = messages.slice(from, boundary);
     const retained = messages.slice(boundary);
     if (retained.length < config.minRecentMessages) continue;
-    if (estimateHistoryTokens(prefix) < config.minPrefixTokens) continue;
-    if (estimateHistoryTokens(retained) < config.targetRecentTokens) continue;
+    if (estimateHistoryTokens(prefix, estimateOptions) < config.minPrefixTokens) continue;
+    if (estimateHistoryTokens(retained, estimateOptions) < config.targetRecentTokens) continue;
+    if (
+      options.maxRetainedTokens !== undefined
+      && estimateHistoryTokens(retained, estimateOptions) > options.maxRetainedTokens
+    ) {
+      continue;
+    }
     selected = { cutIndex: boundary, prefix, retained };
+  }
+
+  if (selected === null && options.allowEmptyTail === true) {
+    // Budget fallback: keep the newest closed boundary (often the end of
+    // durable history) so the summary can absorb a single huge tool result.
+    for (const boundary of boundaries) {
+      if (boundary <= from) continue;
+      const prefix = messages.slice(from, boundary);
+      if (estimateHistoryTokens(prefix, estimateOptions) < config.minPrefixTokens) continue;
+      selected = { cutIndex: boundary, prefix, retained: messages.slice(boundary) };
+    }
   }
 
   if (selected === null) {
@@ -128,11 +163,11 @@ export function planCompaction(
     prefix: selected.prefix,
     retained: selected.retained,
     priorSummary: checkpoint?.summary ?? null,
-    estimatedTokensBefore: estimateMessagesTokens(beforeProjection),
+    estimatedTokensBefore: estimateMessagesTokens(beforeProjection, estimateOptions),
     // Conservative placeholder: a future summary has non-zero size; the
     // runtime computes the real after-size and rejects a non-shrinking summary.
-    estimatedTokensAfterSummaryPlaceholder: estimateHistoryTokens(selected.retained),
-    estimatedSuffixTokens: estimateHistoryTokens(selected.retained),
+    estimatedTokensAfterSummaryPlaceholder: estimateHistoryTokens(selected.retained, estimateOptions),
+    estimatedSuffixTokens: estimateHistoryTokens(selected.retained, estimateOptions),
   };
 }
 
@@ -149,7 +184,7 @@ export function renderSummaryInput(
   );
   parts.push('Messages to merge:');
   for (const message of prefix) {
-    parts.push(renderMessageForSummary(message, config.maxToolResultChars));
+    parts.push(renderSummaryMessage(message, config.maxToolResultChars));
   }
   return parts.join('\n\n');
 }
@@ -164,7 +199,10 @@ export function buildSummaryMessages(
   return [{ role: 'user', content: renderSummaryInput(prefix, priorSummary, config) }];
 }
 
-function renderMessageForSummary(message: HistoryMessage, maxToolResultChars: number): string {
+export function renderSummaryMessage(
+  message: HistoryMessage,
+  maxToolResultChars: number,
+): string {
   if (message.role === 'user') return `USER:\n${message.content}`;
   if (message.role === 'assistant') {
     const lines = [`ASSISTANT:\n${message.content}`];

@@ -7,11 +7,13 @@ import type {
 } from './domain/run.js';
 import { isTerminalStatus } from './domain/run.js';
 import type { CompactionCheckpoint, CompactionOutcome, CompactionSkipReason } from './domain/compaction.js';
+import type { JsonObject } from './domain/json.js';
 import type { RuntimeEvent, StoredRuntimeEvent } from './domain/events.js';
 import type {
   AssistantMessage,
   FinishReason,
   HistoryMessage,
+  ModelMessage,
   ToolCall,
   ToolMessage,
   UserMessage,
@@ -25,12 +27,16 @@ import type { Clock, IdFactory } from './ports/clock.js';
 import { systemClock, systemIds } from './ports/clock.js';
 import {
   DEFAULT_COMPACTION_CONFIG,
-  buildSummaryMessages,
   planCompaction,
   type CompactionConfig,
 } from './context/compaction.js';
 import { buildModelMessages } from './context/projection.js';
-import { estimateTokens } from './internal/estimate.js';
+import { summarizeBounded } from './context/summary-budget.js';
+import {
+  estimateMessagesTokens,
+  estimateTokens,
+  estimateToolDefinitionsTokens,
+} from './internal/estimate.js';
 import {
   collectHistoricalToolCallIds,
   validateToolCalls,
@@ -42,6 +48,12 @@ export interface RuntimeConfig {
   readonly maxSteps: number;
   /** Cancel waits this long for in-flight tools, then finalizes anyway. */
   readonly cancelTimeoutMs: number;
+  /** Provider context window used for the automatic compaction guard. */
+  readonly contextWindowTokens: number;
+  /** Output budget reserved inside the context window. */
+  readonly reservedOutputTokens: number;
+  /** Extra headroom kept for estimation error and protocol overhead. */
+  readonly contextSafetyMarginTokens: number;
   readonly compaction: CompactionConfig;
 }
 
@@ -50,15 +62,23 @@ export interface RuntimeConfigOverrides {
   readonly systemPrompt?: string;
   readonly maxSteps?: number;
   readonly cancelTimeoutMs?: number;
+  readonly contextWindowTokens?: number;
+  readonly reservedOutputTokens?: number;
+  readonly contextSafetyMarginTokens?: number;
   readonly compaction?: Partial<CompactionConfig>;
 }
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
-  model: 'deepseek-chat',
+  model: 'deepseek-flash',
   systemPrompt:
     'You are HelmHarness, a local general-purpose agent. Use tools when they are useful, keep answers concise and accurate, and never claim a tool succeeded unless its result says so.',
   maxSteps: 32,
   cancelTimeoutMs: 10_000,
+  // Current DeepSeek defaults used by the application settings; callers that
+  // select another model must pass its context window explicitly.
+  contextWindowTokens: 1_048_576,
+  reservedOutputTokens: 8_192,
+  contextSafetyMarginTokens: 512,
   compaction: DEFAULT_COMPACTION_CONFIG,
 };
 
@@ -150,15 +170,29 @@ interface ActiveRun {
   readonly pendingApprovals: Map<string, PendingApproval>;
 }
 
-interface CompactionState {
+interface CompactionEventState {
   readonly compactionId: string;
   readonly sessionId: string;
   readonly requestId: string;
   readonly abort: AbortController;
-  readonly completion: Promise<CompactionOutcome>;
-  readonly resolveCompletion: (outcome: CompactionOutcome) => void;
   eventCounter: number;
   terminal: boolean;
+}
+
+interface CompactionState extends CompactionEventState {
+  readonly completion: Promise<CompactionOutcome>;
+  readonly resolveCompletion: (outcome: CompactionOutcome) => void;
+}
+
+interface ContextBudget {
+  readonly projectionTokens: number;
+  readonly instructionTokens: number;
+  readonly toolTokens: number;
+  readonly inputTokens: number;
+  readonly availableInputTokens: number;
+  readonly contextWindowTokens: number;
+  readonly reservedOutputTokens: number;
+  readonly safetyMarginTokens: number;
 }
 
 /**
@@ -197,8 +231,15 @@ export class AgentRuntime {
       systemPrompt: overrides.systemPrompt ?? DEFAULT_RUNTIME_CONFIG.systemPrompt,
       maxSteps: overrides.maxSteps ?? DEFAULT_RUNTIME_CONFIG.maxSteps,
       cancelTimeoutMs: overrides.cancelTimeoutMs ?? DEFAULT_RUNTIME_CONFIG.cancelTimeoutMs,
+      contextWindowTokens:
+        overrides.contextWindowTokens ?? DEFAULT_RUNTIME_CONFIG.contextWindowTokens,
+      reservedOutputTokens:
+        overrides.reservedOutputTokens ?? DEFAULT_RUNTIME_CONFIG.reservedOutputTokens,
+      contextSafetyMarginTokens:
+        overrides.contextSafetyMarginTokens ?? DEFAULT_RUNTIME_CONFIG.contextSafetyMarginTokens,
       compaction: { ...DEFAULT_COMPACTION_CONFIG, ...overrides.compaction },
     };
+    validateRuntimeConfig(this.config);
   }
 
   subscribe(listener: RuntimeEventListener): () => void {
@@ -539,7 +580,7 @@ export class AgentRuntime {
   private async runLoop(run: ActiveRun, snapshot: SessionSnapshot): Promise<void> {
     const tools = this.tools.list();
     const history: HistoryMessage[] = [...snapshot.messages];
-    const checkpoint = snapshot.checkpoint;
+    let checkpoint = snapshot.checkpoint;
     const existingToolCallIds = collectHistoricalToolCallIds(history);
 
     for (let step = 0; step < this.config.maxSteps; step += 1) {
@@ -548,6 +589,7 @@ export class AgentRuntime {
         return;
       }
 
+      checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools);
       const messages = buildModelMessages(history, checkpoint);
       const turn = await this.consumeProvider(run, {
         model: this.config.model,
@@ -568,6 +610,241 @@ export class AgentRuntime {
     throw new RuntimeError(
       'TOOL_LOOP_LIMIT',
       `Run exceeded the configured limit of ${this.config.maxSteps} model steps`,
+    );
+  }
+
+  /**
+   * Hard context guard run before every provider call. It measures the
+   * model-visible projection plus system instructions and tool schemas,
+   * reserves output tokens plus a safety margin, and allows at most one
+   * automatic compaction attempt. Failing to get under budget fails the run
+   * instead of sending an oversized request.
+   */
+  private async ensureContextBudget(
+    run: ActiveRun,
+    history: readonly HistoryMessage[],
+    checkpoint: CompactionCheckpoint | null,
+    tools: readonly ToolDefinition[],
+  ): Promise<CompactionCheckpoint | null> {
+    const budget = this.measureContextBudget(history, checkpoint, tools);
+    if (budget.inputTokens <= budget.availableInputTokens) return checkpoint;
+
+    const availableProjectionTokens =
+      budget.availableInputTokens - budget.instructionTokens - budget.toolTokens;
+    if (availableProjectionTokens <= 0) {
+      throw this.budgetError('no_projection_budget', budget, {});
+    }
+    // Keep roughly half of the remaining projection budget for the retained
+    // tail and leave the rest to the summary itself. The exact after-size is
+    // measured below; a summary that is still too large fails cleanly.
+    const maxRetainedTokens = Math.max(0, Math.floor(availableProjectionTokens / 2));
+    const next = await this.autoCompact(
+      run,
+      history,
+      checkpoint,
+      tools,
+      budget,
+      maxRetainedTokens,
+    );
+    const after = this.measureContextBudget(history, next, tools);
+    if (after.inputTokens > after.availableInputTokens) {
+      throw this.budgetError('still_over', after, {
+        previousInputTokens: budget.inputTokens,
+      });
+    }
+    return next;
+  }
+
+  private measureContextBudget(
+    history: readonly HistoryMessage[],
+    checkpoint: CompactionCheckpoint | null,
+    tools: readonly ToolDefinition[],
+  ): ContextBudget {
+    const projection = buildModelMessages(history, checkpoint);
+    const includeAllReasoning = tools.length > 0;
+    const projectionTokens = estimateMessagesTokens(projection, { includeAllReasoning });
+    const instructionTokens = estimateTokens(this.config.systemPrompt);
+    const toolTokens = estimateToolDefinitionsTokens(tools);
+    const inputTokens = projectionTokens + instructionTokens + toolTokens;
+    const availableInputTokens =
+      this.config.contextWindowTokens
+      - this.config.reservedOutputTokens
+      - this.config.contextSafetyMarginTokens;
+    return {
+      projectionTokens,
+      instructionTokens,
+      toolTokens,
+      inputTokens,
+      availableInputTokens,
+      contextWindowTokens: this.config.contextWindowTokens,
+      reservedOutputTokens: this.config.reservedOutputTokens,
+      safetyMarginTokens: this.config.contextSafetyMarginTokens,
+    };
+  }
+
+  private async autoCompact(
+    run: ActiveRun,
+    history: readonly HistoryMessage[],
+    checkpoint: CompactionCheckpoint | null,
+    tools: readonly ToolDefinition[],
+    budget: ContextBudget,
+    maxRetainedTokens: number,
+  ): Promise<CompactionCheckpoint> {
+    if (run.stopRequested) {
+      throw new RuntimeError('INTERNAL', 'Run cancelled before automatic compaction');
+    }
+    const compactionId = this.ids.compactionId();
+    const state = this.createAutoCompactionState(run, compactionId);
+    const plan = planCompaction(history, checkpoint, this.config.compaction, {
+      allowEmptyTail: true,
+      maxRetainedTokens,
+      includeAllReasoning: tools.length > 0,
+    });
+
+    if (!plan.ok) {
+      await this.emitCompactionEvent(state, {
+        ...this.compactionEventBase(state),
+        type: 'compaction.skipped',
+        compactionId,
+        reason: plan.reason,
+      });
+      throw this.budgetError('compaction_unavailable', budget, {
+        compactionId,
+        planReason: plan.reason,
+      });
+    }
+
+    await this.emitCompactionEvent(state, {
+      ...this.compactionEventBase(state),
+      type: 'compaction.started',
+      compactionId,
+      durableMessages: history.length,
+      estimatedTokens: plan.estimatedTokensBefore,
+    });
+
+    let summary: string;
+    try {
+      summary = await this.summarizeForCompaction(
+        run.abort.signal,
+        plan.prefix,
+        plan.priorSummary,
+      );
+    } catch (error) {
+      if (run.stopRequested) {
+        await this.emitAutoCompactionCancelled(state);
+        throw new RuntimeError('INTERNAL', 'Run cancelled during automatic compaction');
+      }
+      const serialized = serializeError(error);
+      await this.emitCompactionEvent(state, {
+        ...this.compactionEventBase(state),
+        type: 'compaction.failed',
+        compactionId,
+        reason: serialized.message,
+        error: serialized,
+      });
+      const summaryBudget =
+        error instanceof RuntimeError && error.code === 'CONTEXT_BUDGET_EXCEEDED';
+      throw this.budgetError(summaryBudget ? 'summary_budget' : 'summary_failed', budget, {
+        compactionId,
+        summaryCode: serialized.code,
+        summaryMessage: serialized.message,
+      });
+    }
+
+    if (run.stopRequested) {
+      await this.emitAutoCompactionCancelled(state);
+      throw new RuntimeError('INTERNAL', 'Run cancelled during automatic compaction');
+    }
+
+    if (summary.trim() === '') {
+      await this.emitCompactionEvent(state, {
+        ...this.compactionEventBase(state),
+        type: 'compaction.skipped',
+        compactionId,
+        reason: 'empty_summary',
+      });
+      throw this.budgetError('empty_summary', budget, { compactionId });
+    }
+
+    const estimatedTokensAfter = estimateTokens(summary) + plan.estimatedSuffixTokens + 8;
+    if (estimatedTokensAfter >= plan.estimatedTokensBefore) {
+      await this.emitCompactionEvent(state, {
+        ...this.compactionEventBase(state),
+        type: 'compaction.skipped',
+        compactionId,
+        reason: 'no_shrink',
+      });
+      throw this.budgetError('no_shrink', budget, {
+        compactionId,
+        estimatedTokensBefore: plan.estimatedTokensBefore,
+        estimatedTokensAfter,
+      });
+    }
+
+    const nextCheckpoint: CompactionCheckpoint = {
+      checkpointId: this.ids.checkpointId(),
+      sessionId: run.sessionId,
+      summary,
+      cutIndex: plan.cutIndex,
+      coveredMessages: plan.cutIndex,
+      createdAt: this.clock.now(),
+      estimatedTokensBefore: plan.estimatedTokensBefore,
+      estimatedTokensAfter,
+    };
+
+    await this.emitCompactionEvent(state, {
+      ...this.compactionEventBase(state),
+      type: 'compaction.completed',
+      compactionId,
+      checkpoint: nextCheckpoint,
+    });
+    return nextCheckpoint;
+  }
+
+  private createAutoCompactionState(
+    run: ActiveRun,
+    compactionId: string,
+  ): CompactionEventState {
+    return {
+      compactionId,
+      sessionId: run.sessionId,
+      requestId: `auto:${run.runId}`,
+      // The run's controller is the single cancellation owner: cancelling the
+      // run aborts the summary call as well.
+      abort: run.abort,
+      eventCounter: 0,
+      terminal: false,
+    };
+  }
+
+  private async emitAutoCompactionCancelled(state: CompactionEventState): Promise<void> {
+    await this.emitCompactionEvent(state, {
+      ...this.compactionEventBase(state),
+      type: 'compaction.cancelled',
+      compactionId: state.compactionId,
+    });
+  }
+
+  private budgetError(
+    reason: string,
+    budget: ContextBudget,
+    extra: JsonObject,
+  ): RuntimeError {
+    return new RuntimeError(
+      'CONTEXT_BUDGET_EXCEEDED',
+      `Context budget exceeded and automatic compaction did not produce a sendable projection (${reason})`,
+      {
+        reason,
+        contextWindowTokens: budget.contextWindowTokens,
+        reservedOutputTokens: budget.reservedOutputTokens,
+        safetyMarginTokens: budget.safetyMarginTokens,
+        availableInputTokens: budget.availableInputTokens,
+        inputTokens: budget.inputTokens,
+        projectionTokens: budget.projectionTokens,
+        instructionTokens: budget.instructionTokens,
+        toolTokens: budget.toolTokens,
+        ...extra,
+      },
     );
   }
 
@@ -874,9 +1151,10 @@ export class AgentRuntime {
         estimatedTokens: plan.estimatedTokensBefore,
       });
 
-      const summary = await this.summarize(
-        state,
-        buildSummaryMessages(plan.prefix, plan.priorSummary, this.config.compaction),
+      const summary = await this.summarizeForCompaction(
+        state.abort.signal,
+        plan.prefix,
+        plan.priorSummary,
       );
 
       if (state.abort.signal.aborted) {
@@ -949,9 +1227,32 @@ export class AgentRuntime {
     }
   }
 
-  private async summarize(
-    state: CompactionState,
-    messages: readonly import('./domain/messages.js').ModelMessage[],
+  private summaryInputBudget(): number {
+    return (
+      this.config.contextWindowTokens
+      - this.config.reservedOutputTokens
+      - this.config.contextSafetyMarginTokens
+    );
+  }
+
+  private async summarizeForCompaction(
+    signal: AbortSignal,
+    prefix: readonly HistoryMessage[],
+    priorSummary: string | null,
+  ): Promise<string> {
+    return summarizeBounded({
+      prefix,
+      priorSummary,
+      config: this.config.compaction,
+      maxInputTokens: this.summaryInputBudget(),
+      signal,
+      summarize: (messages) => this.summarizeOne(signal, messages),
+    });
+  }
+
+  private async summarizeOne(
+    signal: AbortSignal,
+    messages: readonly ModelMessage[],
   ): Promise<string> {
     let terminal: AssistantMessage | null = null;
     for await (const event of this.provider.stream(
@@ -961,7 +1262,7 @@ export class AgentRuntime {
         messages,
         tools: [],
       },
-      { signal: state.abort.signal },
+      { signal },
     )) {
       if (event.type === 'turn') {
         if (terminal !== null) {
@@ -969,6 +1270,9 @@ export class AgentRuntime {
         }
         terminal = assertAssistantMessage(event.message);
       }
+    }
+    if (signal.aborted) {
+      throw new RuntimeError('INTERNAL', 'Summary cancelled');
     }
     if (terminal === null) {
       throw new ProviderError('provider_protocol', 'Summary provider stream ended without a terminal turn');
@@ -1050,7 +1354,7 @@ export class AgentRuntime {
     };
   }
 
-  private compactionEventBase(state: CompactionState): {
+  private compactionEventBase(state: CompactionEventState): {
     readonly id: string;
     readonly at: number;
     readonly sessionId: string;
@@ -1070,7 +1374,7 @@ export class AgentRuntime {
     await this.appendAndPublish(event);
   }
 
-  private async emitCompactionEvent(state: CompactionState, event: RuntimeEvent): Promise<void> {
+  private async emitCompactionEvent(state: CompactionEventState, event: RuntimeEvent): Promise<void> {
     if (state.terminal) return;
     await this.appendAndPublish(event);
   }
@@ -1218,6 +1522,23 @@ export function createRuntime(deps: RuntimeDeps): AgentRuntime {
 
 // ---------------------------------------------------------------------------
 // helpers
+
+function validateRuntimeConfig(config: RuntimeConfig): void {
+  const requireInteger = (name: string, value: number, minimum: number): void => {
+    if (!Number.isSafeInteger(value) || value < minimum) {
+      throw new RuntimeError('INVALID_INPUT', `${name} must be an integer >= ${minimum}`);
+    }
+  };
+  requireInteger('contextWindowTokens', config.contextWindowTokens, 1);
+  requireInteger('reservedOutputTokens', config.reservedOutputTokens, 0);
+  requireInteger('contextSafetyMarginTokens', config.contextSafetyMarginTokens, 0);
+  if (config.contextWindowTokens <= config.reservedOutputTokens + config.contextSafetyMarginTokens) {
+    throw new RuntimeError(
+      'INVALID_INPUT',
+      'contextWindowTokens must exceed reservedOutputTokens + contextSafetyMarginTokens',
+    );
+  }
+}
 
 const TIMED_OUT = Symbol('timed-out');
 
