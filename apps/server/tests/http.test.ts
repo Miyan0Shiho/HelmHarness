@@ -86,6 +86,8 @@ test('actual HTTP SSE carries persisted live deltas and terminal state; cursor r
     const ids = [...text.matchAll(/^id: (\d+)$/gm)].map(match => Number(match[1]));
     assert.ok(ids.length > 3);
     assert.deepEqual(ids, [...new Set(ids)].sort((a, b) => a - b));
+    const projection = await f.service.getSession({ sessionId });
+    assert.equal(projection.lastSeq, ids.at(-1));
     abort.abort(); await reader.cancel().catch(() => {});
     const cursor = ids[1]; assert.ok(cursor !== undefined);
     const reconnect = new AbortController();
