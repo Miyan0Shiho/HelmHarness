@@ -223,3 +223,49 @@ const backend: FrontendBackend = createDshBackend(service, {
 - 输入：`17c0a23`；分支 `codex/dsh-backend`；不推送。
 - 主协调整合时优先在 `apps/web/server/` 加生产 backend 装配（见上文 factory 片段），再用真实浏览器验收审批、取消、工具与重连。
 - 若发现浏览器协议缺口，保留本适配层的服务证据，明确记录客户端期望与当前帧差异，不把缺口包装成已通过。
+
+## 本批工程实践改进建议待 Codex 审阅
+
+本节只提炼本批真实浏览器、服务整合与测试反例暴露出的可复用做法，供主协调独立审阅和按项目范围采纳。不改 skill、全局规则、插件缓存或代码，也不宣称全局技能已修改。每条按“适用触发 → 结构/流程机制 → 验证证据 → 既有 engineering-practice 落点”组织。
+
+### 1. 终态验收必须覆盖 reload / 新 follow 重建
+
+- **适用触发**：流式对话出现 stop、cancel、failed、interrupted，或 UI 只显示“已停止”而正文可能依赖 transient 行。
+- **结构/流程机制**：把终态验收固定为“live 观察终态 → reload 或新 follow → 对比重建 records”三步；同时断言 durable partial 正文、interrupted 标记、end committed seq 和原始 turn/end 原因。截图/records 作为证据，不以即时页面作为唯一结论。
+- **验证证据**：cancel-before / cancel-restored 截图；停止 SLOW 后可见正文从前 2 处到 reload 后 4 处保留；3c1ed66 的真实 Runtime slow-provider smoke 得到 `assistant/message(interrupted:true)`、正文 `hello world!`、end committed、turn/end aborted、`REBUILD_EQUAL true`；dsh 反例覆盖有 delta 与无 delta 两种取消。
+- **既有 skill 落点**：`engineering-practice:task-verification` 的“关键用户路径与状态行为 / 证据设计”环节，增加“终态后重建”检查项。
+
+### 2. 真实付费 API 预检预算与来源门禁
+
+- **适用触发**：任何准备调用真实模型/外部付费 API 的验证，尤其是本地假后端已通过、只剩真实调用时。
+- **结构/流程机制**：先运行独立预检脚本，显式记录请求数、请求字节、输出上限、重试次数和允许的官方 origin；任一上限不符即拒绝执行；脚本只能输出计划与证据，实际付费调用另设人工确认门。禁止自动重试和隐式 fallback 到其他 origin。
+- **验证证据**：真实 API 脚本已准备为 4 请求 / 16k 字节 / 512 输出 / 0 重试 / 官方 origin 门禁；付费确认仍待用户，尚未发真实请求。该脚本可作为后续同类调用的模板。
+- **既有 skill 落点**：`engineering-practice:task-verification` 的“验证方案与证据缺口 / 外部范围确认”环节，把预算与 origin 预检列为真实调用的前置条件。
+
+### 3. 异步等待按身份或持久游标断言，不用“元素存在”断言
+
+- **适用触发**：异步新建会话、审批、流式追加后，旧 UI 控件或旧条目仍短暂留在页面。
+- **结构/流程机制**：等待并断言新的 active ID、消息 ID、approval ID 或 durable wire seq 发生变化；禁止用“按钮存在/文本出现”作为完成条件。为旧控件仍存在的窗口补一个负向或竞态用例，证明等待条件不会提前满足。
+- **验证证据**：异步新建测试曾因旧审批按钮仍在页面而提前通过，改为等待 active ID 改变后修复；该失败模式已在本批真实浏览器路径中复现并纠正。
+- **既有 skill 落点**：`engineering-practice:task-verification` 的“关键路径与状态行为 / 失败复现”环节，加入“身份键控断言”规则。
+
+### 4. 传输边界要同时测精确路由与双向事件契约
+
+- **适用触发**：Fastify/HTTP/SSE/WS 适配层、REST 与 wire 双栈、服务端与客户端各自解析事件名。
+- **结构/流程机制**：路由表使用精确 path + method，避免 REST 前缀吞掉更长端点；SSE 客户端同时接受命名事件与默认 `onmessage`；服务端与 fixture 共享配置来源。为前缀碰撞和命名事件各加一个负向/双形态测试。
+- **验证证据**：Fastify REST 前缀误吞 `/api/settings/describe` 已改为精确路由；SSE 发送 `event:record` 而客户端只收 `onmessage` 已改为两种都收；生产准入 HTTP/WS 与 117 项单元行为另有证据。
+- **既有 skill 落点**：`engineering-practice:engineering-constraints` 的“模块边界 / 接口不变量”环节，把路由精确性和事件命名双向契约列为可执行检查。
+
+### 5. 异步状态不变量：固定窗口合并 + 会话身份守卫
+
+- **适用触发**：连续 token 高频合并、trailing debounce；切换 Session 时旧 HTTP 请求仍在途中。
+- **结构/流程机制**：流合并改为有最大延迟的固定窗口，避免连续 token 让 trailing 定时器永不触发；异步响应携带 Session 身份/世代，回写前校验当前 Session，丢弃过期响应。补“连续 token 仍按时合并”和“切换中途旧响应不覆盖新会话”的竞态测试。
+- **验证证据**：trailing debounce 被连续 token 饿死已改为固定窗口合并；native 会话切换时旧 HTTP 返回回写已加会话身份守卫。
+- **既有 skill 落点**：`engineering-practice:engineering-constraints` 的“并发规则 / 状态不变量”环节，把窗口上限和世代校验写成运行时约束与竞态用例。
+
+### 6. 维护门禁覆盖 fixture 漂移、AST 违规变体与子进程失败清理
+
+- **适用触发**：测试 fixture 的 demo/configured 状态、架构规则门禁、测试启动子进程或外部命令。
+- **结构/流程机制**：fixture 的配置状态从同一服务配置源派生，避免与真实服务分叉；AST 架构门禁同时跑违规变体，证明规则确实会拦截；每个子进程放入 try/finally 生命周期，启动失败路径也执行回收，并保留失败用例。全部纳入标准 check 流程，而不是一次性人工检查。
+- **验证证据**：control fixture 曾 demo 但 configured=false 造成假状态，已对齐实际服务；根架构 AST + 违规变体门禁已落地；测试子进程启动失败 finally 回收已落地。
+- **既有 skill 落点**：`engineering-practice:engineering-maintenance` 的“自动化 / 失败处理 / 清理漂移”环节，把 fixture 同源、违规变体和子进程清理作为维护门禁的一部分。
