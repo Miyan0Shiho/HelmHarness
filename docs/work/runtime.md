@@ -13,8 +13,9 @@
 | `828d2f7` | 领域类型、事件、错误、Store/Provider/ToolRegistry/Clock 端口与公共导出；仅类型检查 |
 | `b2df78e` | Runtime 循环、DeepSeek 适配、工具校验/审批/取消、压缩、测试替身与 26 项受控测试 |
 | `bbc9987` | 独立验收反例修复：compact→submit 反向互斥、Store snapshot 外部 activeRun 检查、终态持久化失败不再报 completed；测试增至 29 项 |
+| `8e516b0` | 第二组协议验收修复：tools 请求回传全部历史 reasoning_content、显式 reasoning effort/max_tokens/thinking 与默认有界输出；测试增至 32 项 |
 
-回滚点：`git reset --hard 8f2d3e4`（会丢弃本成果）；单独撤销实现用 `git revert b2df78e`，撤销验收修复用 `git revert bbc9987`。所有提交仅在隔离 worktree/本地分支，未推送。
+回滚点：`git reset --hard 8f2d3e4`（会丢弃本成果）；单独撤销实现用 `git revert b2df78e`，撤销第一组验收修复用 `git revert bbc9987`，撤销第二组用 `git revert 8e516b0`。所有提交仅在隔离 worktree/本地分支，未推送。
 
 ## 实际导出
 
@@ -71,7 +72,8 @@ runtime.subscribe(({ event, seq }) => void): () => void
 | compact 与 submit 双向互斥 | submit 检查活跃 compaction 与 Store snapshot.activeRun；compact 同样检查活跃 run/外部 owner | 压缩中提交 `COMPACTION_BUSY`；外部 activeRun 提交 `SESSION_BUSY` / 同 requestId 返回既有身份 |
 | 终态持久化失败 | 不发布未持久化事件、内存归属释放、outcome 改 `failed` + `STORE_FAILURE`，Store 留待恢复 | 注入 completed append 失败：无 completed 事件，outcome failed，snapshot.activeRun 仍在 |
 | 压缩 | 事件化检查点；`cutIndex` 必须闭合；只有摘要非空且更小才替换；取消/失败不替换 | 压缩后继续只看到摘要+近期消息，完整历史仍在 |
-| 协议边界 | Zod 校验流 chunk/assistant 终态；要求 finish_reason、完整 JSON 工具参数 | 7 项 loopback HTTP/SSE 协议测试 |
+| 协议边界 | Zod 校验流 chunk/assistant 终态；要求 finish_reason、完整 JSON 工具参数 | 10 项 loopback HTTP/SSE 协议测试 |
+| DeepSeek 思维上下文与请求预算 | tools 请求回传全部历史 assistant reasoning_content；默认 low/8192/enabled 并允许快照覆盖；非法配置拒绝 | 连续普通回复→工具请求的请求体断言；默认/自定义/非法参数测试 |
 
 ## 命令与证据
 
@@ -81,13 +83,13 @@ runtime.subscribe(({ event, seq }) => void): () => void
 cd packages/runtime
 PATH=/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin:$PATH pnpm install
 PATH=... pnpm typecheck   # exit 0
-PATH=... pnpm test        # 3 files / 29 tests passed
+PATH=... pnpm test        # 3 files / 32 tests passed
 PATH=... pnpm build       # exit 0，产物 dist/ 不提交
 ```
 
 - `pnpm typecheck`：`tsc -p tsconfig.json --noEmit`，0 错误。
-- `pnpm test`：29/29 通过。3 个文件：`deepseek-provider.test.ts` 7 项、`runtime-run.test.ts` 15 项、`compaction.test.ts` 7 项。
-- 独立验收的原始反例文件 `review-races.test.ts`（只读 review-runtime，未修改）已复制为临时文件对本 worktree 源码运行，2/2 通过；运行后临时文件已删除。
+- `pnpm test`：32/32 通过。3 个文件：`deepseek-provider.test.ts` 10 项、`runtime-run.test.ts` 15 项、`compaction.test.ts` 7 项。
+- 独立验收的原始反例文件 `review-races.test.ts` 与 `review-provider.test.ts`（只读 review-runtime，未修改）已分别复制为临时文件对本 worktree 源码运行，各 2/2 通过；运行后临时文件已删除。
 - `pnpm build`：`tsc -p tsconfig.build.json` 通过；已用 Node 26 导入 `dist/index.js` 冒烟，`createRuntime`、`createDeepSeekProvider` 均为 function。
 - 测试全部只使用 loopback HTTP/SSE fixture（`127.0.0.1` 随机端口）与内存 Store/Provider/ToolRegistry 替身；未读取任何凭据，未调用真实/付费模型。
 
@@ -105,15 +107,30 @@ PATH=... pnpm build       # exit 0，产物 dist/ 不提交
    - 修复：终态 append 失败时保留内存清理，但把该 run 的状态改为 `failed`，以 `STORE_FAILURE` resolve，details 记录 `intendedStatus`、`storeError`、`intendedErrorCode`；不发布未持久化事件，Store 中的未完成 run 留给适配器恢复。服务端若在恢复前重试，同会话会得到 `SESSION_BUSY`。
    - 证据：`runtime-run.test.ts` 的 “reports STORE_FAILURE and leaves the store run recoverable when the terminal event fails”；原有首次持久化失败测试与正常完成测试仍通过。
 
+## 第二组协议验收修复（8e516b0）
+
+复核方在同一 review-runtime 检出运行两项 loopback SDK 反例；本轮按 [DeepSeek Thinking Mode 官方文档](https://api-docs.deepseek.com/guides/thinking_mode/) 修正：
+
+1. **tools 请求必须回传全部历史 reasoning_content**
+   - 官方文档明确：请求携带 `tools` 时，所有历史轮次的 `reasoning_content` 都要回传，包括没有工具调用的普通 assistant 轮；不携带 `tools` 时不需要回传（即使传入也会被忽略）。
+   - 修复：`toWireMessage` 接收 `includeReasoning = request.tools.length > 0`，对所有 reasoning 非空的 assistant 历史轮附加 `reasoning_content`；无 tools 的摘要请求不附加。
+   - 测试标准同步修正：旧测试把普通 assistant 轮的 reasoning 写成“must not be replayed”，已改为应回传；新增连续两个普通回复后再发起工具请求的 loopback 请求体断言，以及无 tools 不回传的反向断言。
+   - 证据：`deepseek-provider.test.ts` 的 “replays reasoning_content for every previous assistant turn when tools are present”“replays consecutive normal assistant reasoning before a tool request”“does not replay reasoning_content when the request has no tools”；复核方 `review-provider.test.ts` 2/2 通过。
+2. **显式 reasoning effort、输出上限与 thinking 控制**
+   - 官方默认 thinking 开启且 effort=high，不能依赖默认。
+   - `createDeepSeekProvider` 新增并快照：`reasoningEffort`（默认 `low`；接受 `low|medium|high|max`）、`maxOutputTokens`（默认 `8192`，Zod 要求正整数且 ≤131072）、`thinking`（默认 `enabled`；`enabled|disabled`）。非法值在构造时被 Zod 拒绝。
+   - 出站请求实际发送 `reasoning_effort`、`max_tokens` 与顶层 `thinking:{type}`；后者是当前 OpenAI Node SDK 类型未包含的 DeepSeek wire 扩展，由已校验配置经 `Object.assign` 加入，不使用未经校验的 `as unknown`。
+   - 证据：默认值与自定义值均通过 loopback 请求体断言，非法值构造失败；复核方 `review-provider.test.ts` 的 effort/max_tokens 断言通过。
+
 ## 边界与未验证
 
-- **不是真实模型验收**：fixture 只证明协议聚合与 Runtime 行为，不证明 DeepSeek 官方端点的认证、真实 `reasoning_content`、usage、余额或延迟。真实 API 需要另设 origin/预算/授权，本轮未做。
+- **不是真实模型验收**：fixture 只证明协议聚合与 Runtime 行为，不证明 DeepSeek 官方端点的认证、真实 `reasoning_content`、thinking 控制、usage、余额或延迟。真实 API 需要另设 origin/预算/授权，本轮未做；默认/自定义请求参数已由 loopback 请求体证明“真实过线”，但未证明官方接受。
 - **不是 SQLite/服务端验收**：Store 端口由内存替身实现；原子 reserve、恢复（标记 interrupted、闭合工具组、过期审批）由后续 SQLite 适配器负责，Runtime 不自动重放外部动作。
 - **审批策略的信任边界**：Runtime 依据 `ToolDefinition.requiresApproval` 决定是否审批；服务端定义文件写入/shell 工具时必须设为 `true`。Runtime 不按工具名猜测。
 - **取消超时的真实副作用**：工具若完全忽略 `AbortSignal`，Runtime 在 `cancelTimeoutMs` 后仍终结为 `cancelled`；迟到的工具结果被丢弃，但外部副作用是否已发生未知且不伪装撤销。
 - **压缩估算**：token 用字符数近似（仅用于“是否缩小”的相对比较），不作为真实 token/费用；阈值可配置。压缩与运行互斥（有活跃 run 时返回 `COMPACTION_BUSY`）。
 - **内存保留**：已完成 run 保留在 Runtime 的 `runs`/`requestIndex` 中以支持 `getRun` 与去重，长期进程可后续增加清理策略；不影响当前正确性。
-- **模型元数据（脱敏）**：2026-12-03 通过 Agent HUD `list_sessions` 读取本会话自身记录，model=`deepseek-flash`（对应 DeepSeek Account · DeepSeek-V4.1-Flash 的 DSH 标识）；返回结构只有 model/state/steer 等字段，没有 reasoning effort，**effort 未核实**，不声称 low/high。未读取凭据、账户余额或供应商配置。
+- **模型元数据（脱敏）**：2026-12-03 通过 Agent HUD `list_sessions` 读取本会话自身记录（self=true），model=`deepseek-flash`（对应 DeepSeek Account · DeepSeek-V4.1-Flash 的 DSH 标识）；返回结构只有 model/state/steer 等字段，没有 reasoning effort，**本会话模型 effort 未核实**，不声称 low/high。Provider 的 `reasoningEffort` 默认 `low` 是出站请求参数快照，不等同于本会话模型实际思考强度，两者分开记录。未读取凭据、账户余额或供应商配置。
 - **终态持久化失败后**：Runtime 内存归属立即释放，但 Store 仍保留未完成 run；下一条同会话 submit 会因 `snapshot.activeRun` 返回 `SESSION_BUSY`，直到适配器按约定恢复（标记 interrupted / 闭合工具组 / 过期审批）。这是有意的“数据库留给恢复”，不是静默重放。
 
 ## 可复用工程建议（供主 Codex 审阅）
