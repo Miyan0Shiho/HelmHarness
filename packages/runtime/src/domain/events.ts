@@ -29,6 +29,8 @@ export interface RunStatusEvent extends EventBase {
 
 export interface UserMessageEvent extends EventBase {
   readonly type: 'message.user';
+  /** Stable request identity for deterministic optimistic-echo reconstruction. */
+  readonly requestId?: string;
   readonly message: UserMessage;
 }
 
@@ -40,6 +42,10 @@ export interface AssistantDeltaEvent extends EventBase {
 
 export interface AssistantMessageEvent extends EventBase {
   readonly type: 'message.assistant';
+  /** Model identity at emission; optional for older journals/fixtures. */
+  readonly model?: string;
+  /** Provider adapter identity at emission; optional for older journals/fixtures. */
+  readonly providerId?: string;
   readonly message: AssistantMessage;
   readonly usage: TokenUsage | null;
 }
