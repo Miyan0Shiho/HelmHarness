@@ -626,14 +626,21 @@ export function createFixtureBackend(options: FixtureBackendOptions = {}): Fixtu
           return true
         case '$events/result': {
           const parsed = parsePayload(remoteEventResultSchema, requestPayload(payload), '$events/result')
-          pendingApprovals.delete(parsed.eventId)
+          const value = parsed.outcome.kind === 'result' ? parsed.outcome.value : undefined
+          // Only an explicit user decision settles the request. `next`, a
+          // framework-rejected reply, and an empty result mean the client did
+          // not take over (or its view left); the Host keeps the request
+          // pending so a reconnect can present it again.
+          const terminal = value === 'allowed-once' || value === 'rejected'
           logEvent(log, {
             kind: 'approval-result',
             eventId: parsed.eventId,
             outcome: parsed.outcome.kind,
-            value: typeof parsed.outcome.value === 'string' ? parsed.outcome.value : null,
+            value: typeof value === 'string' ? value : null,
+            keptPending: !terminal,
           })
-          const value = parsed.outcome.kind === 'result' ? parsed.outcome.value : undefined
+          if (!terminal) return null
+          pendingApprovals.delete(parsed.eventId)
           for (const listener of approvalResultListeners) listener(parsed.eventId, value)
           return null
         }

@@ -33,12 +33,15 @@
 - `apps/web/tests/control-plane.ts`：旧 overlay 验收改为原生控件验收。
 - `vendor/dsh-web/README.md` / `vendor/dsh-web/package-set.json`：更新包集、本地插件用途和“原生审批已接线”的说明。
 
-## 后端接口需要（主 Codex）
+## 后端契约（主分支 08c868d4 已实现，本分支 fixture 对齐）
+
+主分支更新：生产 `main` 显式 `approvalTransport=waterfall`，native reason 含完整 JSON 工具输入；20 项 wire 测试通过。本分支不合并主分支，只按冻结接口继续，真实服务+SQLite+工具验收由主独立完成。
 
 1. `remoteAccess/follow`（stream）：首帧 `{ type: 'baseline', owner: true }`，随后保持不结束；或至少以 owner baseline 正常结束。否则设置壳的 `whenAccess` 依赖的流会报错。
 2. 审批 waterfall（Stream `$events`）：
    - 请求：`{ type: 'waterfall', event: 'approval/request', eventId, agentId: <sessionId>, request: { toolName, callId, reason } }`。
    - 回答：RPC `$events/result`，参数 `{ args: { clientId, eventId, outcome: { kind: 'result', value: 'allowed-once' | 'rejected' } } }`。
+   - 只有显式 `result value='allowed-once'` 或 `value='rejected'` 才结算；`next`、框架 `rejected`、空 result 只表示未接管或视图离开，保持 pending，不能当成用户拒绝。fixture 已按此语义实现（非终态保留 pending，重连再投递）。
    - 新 `$events` client 建立时必须重发未决请求（事件 id 可重新生成；旧 id 收到结果应当被忽略或取消）。
    - 取消：向已投递 client 发 `{ type: 'cancel', eventId }`；会话停止/取消时必须撤回待审批。
    - `callId` 必须是持久化 toolCallId，前端才能关联会话 `tool/call` 渲染完整输入。
@@ -62,11 +65,12 @@ pnpm verify
 
 断言覆盖：原生设置导航、无 key 引导、保存/清除且虚构 key 不进入 DOM、原生审批卡完整 path/content、批准一次/拒绝、跨会话待审、reload 后重发、待审取消、压缩检查点、390 宽无横向溢出、0 console/page error。fixture 明确标记“受控模式 · demo”，与真实服务区分。
 
-另做了一次受控生产入口 smoke：`HELMHARNESS_DEMO=1`、临时数据目录与临时端口（45999）启动真实生产入口，页面可打开，原生设置导航可进入 HelmHarness 模型页；没有读取真实 key，也没有发送模型请求。该 smoke 观察到一条既有 `sessionStatus/follow` 未实现引起的 console error，与本轮控件改动无关，生产审批 waterfall 仍需主后端切换后才能验。
+另做了一次受控生产入口 smoke：`HELMHARNESS_DEMO=1`、临时数据目录与临时端口（45999）启动真实生产入口，页面可打开，原生设置导航可进入 HelmHarness 模型页；没有读取真实 key，也没有发送模型请求。该 smoke 观察到一条既有 `sessionStatus/follow` 未实现引起的 console error，与本轮控件改动无关；生产审批 waterfall 已由主分支 08c868d4 切换，本分支未合并，真实服务验收仍由主完成。
 
 ## 已知缺口
 
-- 真实生产后端尚未实现 `remoteAccess/follow` owner baseline 与生产 waterfall 的跨重连重发；本轮测试只证明 fixture 行为和前端契约。主 Codex 完成后再做真实服务验收。
+- 本分支未合并主分支 08c868d4；本轮 fixture 只证明前端契约与受控行为，不替代真实服务+SQLite+工具验收。
+- `remoteAccess/follow` owner baseline 仍建议主后端确认（本分支靠 boot injection + fixture）；如果主分支已实现，请以真实服务结果为准。
 - 设置页当前是 HelmHarness 自有的 REST 模型页，不复刻上游账户/计费/凭据 onboarding；这是有意范围。
 - 设置页中文文案直接写在本地插件中，未接上游 locale 字典；如需多语言应补 `ctx.locale.register`。
 - 原生设置壳还带出 General（语言/外观/版本等）；其上游配置表单在 `settings/describe` 为空时只读，不影响 HelmHarness 模型页。
