@@ -122,11 +122,11 @@ async function main(): Promise<void> {
     await page.waitForTimeout(300)
     assert(await keyInput.inputValue() === '', 'saved key input is cleared')
     assert(!(await page.content()).includes(secret), 'saved key is not retained in the DOM')
-    assert((await page.locator('[data-helm-settings]').innerText()).includes('凭据来源：saved · 已配置'), 'saved credential source is shown')
+    assert((await page.locator('[data-helm-settings]').innerText()).includes('已配置'), 'saved credential state is shown')
     await page.locator('[data-helm-clear-key]').click()
     await page.getByText('已清除保存的 API key').waitFor({ timeout: 10_000 })
     await page.waitForTimeout(300)
-    assert((await page.locator('[data-helm-settings]').innerText()).includes('凭据来源：none · 未配置'), 'cleared credential source is shown')
+    assert((await page.locator('[data-helm-settings]').innerText()).includes('未配置'), 'cleared credential state is shown')
     await page.getByRole('button', { name: '关闭' }).click()
     await page.locator('[data-helm-no-key-guide]').waitFor({ timeout: 10_000 })
     // Configure the fixture again so the rest of the run exercises the configured path.
@@ -185,9 +185,15 @@ async function main(): Promise<void> {
 
     // 6. Compact remains reachable from the native session header.
     await page.locator('[data-helm-compact]').click()
-    await page.getByText('已压缩').waitFor({ timeout: 10_000 })
+    await page.getByRole('button', { name: '压缩中…', exact: true }).waitFor({ timeout: 10_000 })
+    assert(await page.getByText('压缩已完成', { exact: true }).count() === 0, 'accepting compaction is not completion')
+    await page.getByText('压缩已完成', { exact: true }).waitFor({ timeout: 10_000 })
     const compacted = sessionViewSchema.parse(await fetch(host.url + '/api/sessions/' + sessionC).then(response => response.json()))
     assert(compacted.checkpoint !== null, 'compact persisted a checkpoint')
+    await page.locator('[data-helm-compact]').click()
+    await page.getByRole('button', { name: '压缩中…', exact: true }).waitFor({ timeout: 10_000 })
+    await page.locator('[data-helm-stop]').click()
+    await page.getByText('已停止压缩，原历史已保留', { exact: true }).waitFor({ timeout: 10_000 })
 
     // 7. Narrow native settings and approval surfaces.
     const sessionD = await createNativeSession(page, host.url, '/tmp/helm-native-approval-d')

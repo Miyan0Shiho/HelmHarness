@@ -7,8 +7,9 @@
  * the HelmHarness model page, the no-key guidance, a richer approval detail
  * renderer, and the compact / new-session actions that the old overlay owned.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
+import { z } from 'zod'
 import { Button, Input, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   HarnessApiError,
@@ -16,11 +17,15 @@ import {
   compactSession,
   createSession,
   getInfo,
+  getSession,
   getSettings,
   putSettings,
+  streamPath,
+  streamRecordSchema,
   type JsonValue,
   type ProviderSettings,
   type ServiceInfo,
+  type SessionView,
   type SettingsView,
 } from './api.ts'
 
@@ -383,58 +388,100 @@ interface HeaderActionProps {
   readonly useSession: <T>(selector: (session: { running: boolean }) => T) => T
 }
 
-function CompactAction({ sessionId, useSession }: HeaderActionProps): ReactNode {
+const compactionNoticeSchema = z.object({ type: z.string(), reason: z.string().optional() }).passthrough()
+function compactionNotice(value: unknown): string | undefined {
+  const parsed = compactionNoticeSchema.safeParse(value)
+  if (!parsed.success) return
+  switch (parsed.data.type) {
+    case 'compaction.completed': return '压缩已完成'
+    case 'compaction.cancelled': return '已停止压缩，原历史已保留'
+    case 'compaction.failed': return '压缩失败，原历史已保留'
+    case 'compaction.skipped':
+      if (parsed.data.reason === 'no_shrink') return '摘要未缩短上下文，原历史已保留'
+      if (parsed.data.reason === 'empty_summary') return '摘要为空，原历史已保留'
+      if (parsed.data.reason === 'history_incomplete' || parsed.data.reason === 'no_closed_boundary') return '工具调用尚未闭合，稍后再压缩'
+      return '当前历史暂不需要压缩'
+    default: return
+  }
+}
+
+function SessionActions({ sessionId, useSession }: HeaderActionProps): ReactNode {
   const running = useSession(session => session.running)
+  const [snapshot, setSnapshot] = useState<{ sessionId: string; view: SessionView }>()
   const [busy, setBusy] = useState<string>()
   const [notice, setNotice] = useState<string>()
   const [failure, setFailure] = useState<string>()
-  const compact = async (): Promise<void> => {
-    setBusy('compact')
+  const current = useRef(sessionId)
+  current.current = sessionId
+  const refresh = useRef<() => Promise<void>>(async () => {})
+
+  useEffect(() => {
+    let active = true
+    let revision = 0
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const controller = new AbortController()
+    const read = async (): Promise<void> => {
+      const ticket = ++revision
+      try {
+        const view = await getSession(sessionId, controller.signal)
+        if (active && current.current === sessionId && ticket === revision) setSnapshot({ sessionId, view })
+      } catch (error) {
+        if (active && current.current === sessionId && ticket === revision) setFailure(describeError(error))
+      }
+    }
+    refresh.current = read
+    setBusy(undefined); setNotice(undefined); setFailure(undefined)
+    void read()
+    const source = new EventSource(streamPath(sessionId))
+    const changed = (event: Event): void => {
+      if (!active || current.current !== sessionId) return
+      if (event instanceof MessageEvent) {
+        try {
+          const record = streamRecordSchema.parse(JSON.parse(event.data))
+          const message = compactionNotice(record.event)
+          if (message !== undefined) setNotice(message)
+        } catch { /* Re-read the authoritative projection even for an unknown event. */ }
+      }
+      if (timer !== undefined) return
+      timer = setTimeout(() => { timer = undefined; if (active) void read() }, 120)
+    }
+    source.onmessage = changed
+    source.addEventListener('record', changed)
+    source.onopen = () => { if (active) void read() }
+    return () => {
+      active = false; controller.abort(); source.close()
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [sessionId])
+
+  const view = snapshot?.sessionId === sessionId ? snapshot.view : undefined
+  const active = running || (view !== undefined && view.activity.kind !== 'idle')
+  const compacting = view?.activity.kind === 'compaction'
+  const act = async (kind: 'compact' | 'stop'): Promise<void> => {
+    setBusy(kind)
     setNotice(undefined)
     setFailure(undefined)
     try {
-      await compactSession(sessionId, crypto.randomUUID())
-      setNotice('已压缩')
+      if (kind === 'compact') await compactSession(sessionId, crypto.randomUUID())
+      else await cancelSession(sessionId)
+      if (current.current === sessionId) await refresh.current()
     } catch (error) {
-      setFailure(describeError(error))
+      if (current.current === sessionId) setFailure(describeError(error))
     } finally {
-      setBusy(undefined)
+      if (current.current === sessionId) setBusy(undefined)
     }
   }
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }} data-helm-session-actions>
-      <Button size="sm" variant="ghost" data-helm-compact disabled={running || busy === 'compact'} onClick={() => { void compact() }}
+      {active && <Button size="sm" variant="outline" data-helm-stop disabled={busy !== undefined} onClick={() => { void act('stop') }}
+        title="停止当前运行或压缩">
+        {busy === 'stop' ? '停止中…' : '停止'}
+      </Button>}
+      <Button size="sm" variant="ghost" data-helm-compact disabled={active || busy !== undefined || view === undefined} onClick={() => { void act('compact') }}
         title="压缩当前会话上下文">
-        {busy === 'compact' ? '压缩中…' : '压缩'}
+        {compacting || busy === 'compact' ? '压缩中…' : '压缩'}
       </Button>
       {notice !== undefined && <span style={{ ...hint, color: 'var(--dsw-alias-state-success-primary)' }}>{notice}</span>}
-      {failure !== undefined && <span style={errorText}>{failure}</span>}
-    </div>
-  )
-}
-
-function StopAction({ sessionId, useSession }: HeaderActionProps): ReactNode {
-  const running = useSession(session => session.running)
-  const [busy, setBusy] = useState(false)
-  const [failure, setFailure] = useState<string>()
-  if (!running) return null
-  const stop = async (): Promise<void> => {
-    setBusy(true)
-    setFailure(undefined)
-    try {
-      await cancelSession(sessionId)
-    } catch (error) {
-      setFailure(describeError(error))
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-      <Button size="sm" variant="outline" data-helm-stop disabled={busy} onClick={() => { void stop() }}
-        title="停止当前运行（也会撤回待审批请求）">
-        {busy ? '停止中…' : '停止'}
-      </Button>
       {failure !== undefined && <span style={errorText}>{failure}</span>}
     </div>
   )
@@ -531,14 +578,9 @@ export function apply(context: HarnessContext): void {
   }, ApprovalDetail))
   context.slots.inject('conversation.session.header.utilities', () => context.slots.register({
     name: 'conversation.session.header.utilities',
-    id: 'helmharness-stop',
+    id: 'helmharness-actions',
     order: 39,
-  }, StopAction))
-  context.slots.inject('conversation.session.header.utilities', () => context.slots.register({
-    name: 'conversation.session.header.utilities',
-    id: 'helmharness-compact',
-    order: 40,
-  }, CompactAction))
+  }, SessionActions))
   context.slots.inject('conversation.header.leading', () => context.slots.register({
     name: 'conversation.header.leading',
   }, NewSessionAction))

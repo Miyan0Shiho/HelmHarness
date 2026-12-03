@@ -131,7 +131,17 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
     credentialSource: 'none',
   }
   const sessions = new Map<string, RestSession>()
-  const streams = new Set<ServerResponse>()
+  const streams = new Map<ServerResponse, string>()
+  const sequence = new Map<string, number>()
+  const compactions = new Map<string, { id: string; timer: ReturnType<typeof setTimeout> }>()
+  const emitCompaction = (sessionId: string, type: string, compactionId: string): void => {
+    const seq = (sequence.get(sessionId) ?? 0) + 1
+    sequence.set(sessionId, seq)
+    const data = JSON.stringify({ seq, event: { type, id: randomUUID(), at: Date.now(), sessionId, runId: null, compactionId } })
+    for (const [response, target] of streams) {
+      if (target === sessionId && !response.writableEnded) response.write('id: ' + String(seq) + '\nevent: record\ndata: ' + data + '\n\n')
+    }
+  }
   const approvalsByEvent = new Map<string, { sessionId: string; approval: ApprovalRequest }>()
 
   function initialView(recordValue: SessionRecord): SessionView {
@@ -319,6 +329,12 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
       }
       if (action === 'cancel' && method === 'POST') {
         for (const approval of session.view.approvals) settleApproval(sessionId, approval.approvalId, 'deny')
+        const compaction = compactions.get(sessionId)
+        if (compaction !== undefined) {
+          clearTimeout(compaction.timer)
+          compactions.delete(sessionId)
+          emitCompaction(sessionId, 'compaction.cancelled', compaction.id)
+        }
         session.view = { ...session.view, activity: { kind: 'idle' }, approvals: [] }
         sendJson(res, 200, { ok: true })
         return true
@@ -327,9 +343,12 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
         let body: unknown
         try { body = await readBody(req) } catch { sendError(res, 400, 'invalid-json', 'Invalid JSON body'); return true }
         const compactionId = 'compact-' + randomUUID().slice(0, 8)
-        session.view = {
-          ...session.view,
-          checkpoint: {
+        session.view = { ...session.view, activity: { kind: 'compaction', compactionId } }
+        emitCompaction(sessionId, 'compaction.started', compactionId)
+        const timer = setTimeout(() => {
+          if (compactions.get(sessionId)?.id !== compactionId) return
+          compactions.delete(sessionId)
+          session.view = { ...session.view, activity: { kind: 'idle' }, checkpoint: {
             checkpointId: compactionId,
             sessionId,
             summary: 'fixture summary',
@@ -338,9 +357,10 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
             createdAt: Date.now(),
             estimatedTokensBefore: 10,
             estimatedTokensAfter: 5,
-          },
-          activity: { kind: 'compaction', compactionId },
-        }
+          } }
+          emitCompaction(sessionId, 'compaction.completed', compactionId)
+        }, 1_500)
+        compactions.set(sessionId, { id: compactionId, timer })
         void body
         sendJson(res, 200, { compactionId })
         return true
@@ -353,7 +373,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
           connection: 'keep-alive',
         })
         res.write('retry: 1000\n\n')
-        streams.add(res)
+        streams.set(res, sessionId)
         req.on('close', () => { streams.delete(res) })
         return true
       }
@@ -389,7 +409,9 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
   return {
     handle,
     close(): void {
-      for (const stream of streams) stream.end()
+      for (const item of compactions.values()) clearTimeout(item.timer)
+      compactions.clear()
+      for (const stream of streams.keys()) stream.end()
       streams.clear()
     },
   }
