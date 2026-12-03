@@ -124,6 +124,7 @@ const RunStatusEventSchema = z.object({
 const UserMessageEventSchema = z.object({
   ...eventBase,
   type: z.literal('message.user'),
+  requestId: z.string().min(1).optional(),
   message: UserMessageSchema,
 }).strict();
 
@@ -137,6 +138,8 @@ const AssistantDeltaEventSchema = z.object({
 const AssistantMessageEventSchema = z.object({
   ...eventBase,
   type: z.literal('message.assistant'),
+  model: z.string().min(1).optional(),
+  providerId: z.string().min(1).optional(),
   message: AssistantMessageSchema,
   usage: TokenUsageSchema.nullable(),
 }).strict();

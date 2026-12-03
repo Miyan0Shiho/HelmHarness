@@ -16,8 +16,29 @@ import { RuntimeError } from '@helmharness/runtime';
 import { createDatabaseHandle } from '../src/storage/database.ts';
 import { InstanceLockedError, acquireInstanceLock, type InstanceOwnership } from '../src/storage/instance-lock.ts';
 import { SqliteStore, openHarnessStore } from '../src/storage/sqlite-store.ts';
+import { parseRuntimeEvent } from '../src/storage/schemas.ts';
 
 const directories: string[] = [];
+
+test('journal preserves request and historical model identity without changing the message projection', async () => {
+  const store = storeAt(tempDir());
+  try {
+    await store.createSession({ sessionId: 'metadata-session', cwd: '/tmp' });
+    await store.reserveRun({ sessionId: 'metadata-session', runId: 'metadata-run', requestId: 'durable-request', at: 1 });
+    const user = await store.appendEvent(parseRuntimeEvent({
+      ...userEvent('metadata-session', 'metadata-run', 'metadata-user', 2), requestId: 'durable-request',
+    }));
+    const assistant = await store.appendEvent(parseRuntimeEvent({
+      ...assistantEvent('metadata-session', 'metadata-run', 'metadata-assistant', 3), model: 'historical-model', providerId: 'historical-provider',
+    }));
+    assert.equal(Reflect.get(user.event, 'requestId'), 'durable-request');
+    assert.equal(Reflect.get(assistant.event, 'model'), 'historical-model');
+    assert.equal(Reflect.get(assistant.event, 'providerId'), 'historical-provider');
+    const reloaded = await store.listEvents({ sessionId: 'metadata-session' });
+    assert.deepEqual(reloaded, [user, assistant]);
+    assert.equal((await store.loadSession('metadata-session')).messages.length, 2);
+  } finally { store.close(); }
+});
 
 function tempDir(): string {
   const path = mkdtempSync(join(tmpdir(), 'helmharness-storage-'));
