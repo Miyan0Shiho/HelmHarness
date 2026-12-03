@@ -131,6 +131,12 @@ async function main(): Promise<void> {
     await sessionInputsAgain.nth(0).fill(cwd)
     await sessionInputsAgain.nth(1).fill(title + ' 2')
     await page.getByRole('button', { name: '创建会话' }).click()
+    await page.waitForFunction(
+      previous => {
+        const current = document.querySelector('[data-helm-control]')?.getAttribute('data-helm-active-session')
+        return typeof current === 'string' && current !== '' && current !== previous
+      }, sessionA, { timeout: 15_000 },
+    )
     await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 15_000 })
     const sessionB = await activeSession(page)
     assert(sessionB !== sessionA, 'creating a native session moves the active target')

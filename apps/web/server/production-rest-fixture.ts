@@ -193,7 +193,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
       if (method !== 'GET') { sendError(res, 405, 'method-not-allowed', 'GET required'); return true }
       sendJson(res, 200, {
         demo: true,
-        configured: settings.hasApiKey,
+        configured: true,
         model: settings.provider.model,
         defaultWorkspace: fixture.workspacePath,
       })

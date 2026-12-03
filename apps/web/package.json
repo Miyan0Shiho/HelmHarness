@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "HelmHarness frontend-compat spike: real DeepSeek Harness client compositor against a local controlled fake backend",
+  "description": "HelmHarness local Web frontend based on pinned DeepSeek Harness client packages",
   "engines": {
     "node": ">=26.0.0"
   },
@@ -16,7 +16,7 @@
     "typecheck": "tsc --noEmit",
     "test:isolation-negative": "node scripts/isolation-negative.ts",
     "build:plugins": "node scripts/build-plugins.ts",
-    "test:control": "node tests/control-plane.ts"
+    "test:control": "node scripts/build-plugins.ts && node tests/control-plane.ts"
   },
   "dependencies": {
     "@deepseek-ai/dsh-client-ui-sidebar": "0.2.3-alpha.2",
