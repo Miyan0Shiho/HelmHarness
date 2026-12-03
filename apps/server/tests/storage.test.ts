@@ -282,6 +282,37 @@ test('appendEvent projects messages, checkpoints and approvals atomically and is
   store.close();
 });
 
+test('compaction.skipped is persisted without disturbing history or recovery', async () => {
+  const directory = tempDir();
+  const store = storeAt(directory);
+  const { sessionId, runId } = await newSession(store);
+  await store.appendEvent(userEvent(sessionId, runId, 'evt_1', 100));
+  await store.appendEvent({
+    type: 'compaction.skipped',
+    id: 'evt_2',
+    at: 101,
+    sessionId,
+    runId: null,
+    compactionId: 'cmp_skip',
+    reason: 'not_enough_history',
+  });
+
+  const before = await store.loadSession(sessionId);
+  assert.equal(before.messages.length, 1);
+  assert.equal(before.checkpoint, null);
+  const events = await store.listEvents({ sessionId });
+  assert.equal(events.length, 2);
+  assert.equal(events[1]?.event.type, 'compaction.skipped');
+
+  const report = await store.recover();
+  assert.deepEqual(report.interruptedRuns, [runId]);
+  const after = await store.listEvents({ sessionId });
+  assert.equal(after.length, 3);
+  assert.equal(after[1]?.event.type, 'compaction.skipped');
+  assert.equal((await store.loadSession(sessionId)).messages.length, 1);
+  store.close();
+});
+
 test('recovery interrupts runs, closes missing tool results, expires approvals and stays idempotent', async () => {
   const directory = tempDir();
   const filePath = join(directory, 'harness-v2.sqlite');

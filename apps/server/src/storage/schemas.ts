@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type {
   ApprovalDecision,
   CompactionCheckpoint,
+  CompactionSkipReason,
   FinishReason,
   HistoryMessage,
   JsonObject,
@@ -37,6 +38,14 @@ export const FinishReasonSchema: z.ZodType<FinishReason> = z.enum([
   'length',
   'content_filter',
   'unknown',
+]);
+export const CompactionSkipReasonSchema: z.ZodType<CompactionSkipReason> = z.enum([
+  'no_history',
+  'not_enough_history',
+  'no_closed_boundary',
+  'history_incomplete',
+  'empty_summary',
+  'no_shrink',
 ]);
 export const ApprovalDecisionSchema: z.ZodType<ApprovalDecision> = z.enum(['approved', 'denied', 'cancelled']);
 
@@ -180,6 +189,13 @@ const CompactionCompletedEventSchema = z.object({
   checkpoint: CompactionCheckpointSchema,
 }).strict();
 
+const CompactionSkippedEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('compaction.skipped'),
+  compactionId: z.string().min(1),
+  reason: CompactionSkipReasonSchema,
+}).strict();
+
 const CompactionFailedEventSchema = z.object({
   ...eventBase,
   type: z.literal('compaction.failed'),
@@ -206,6 +222,7 @@ export const RuntimeEventSchema: z.ZodType<import('@helmharness/runtime').Runtim
   ApprovalResolvedEventSchema,
   CompactionStartedEventSchema,
   CompactionCompletedEventSchema,
+  CompactionSkippedEventSchema,
   CompactionFailedEventSchema,
   CompactionCancelledEventSchema,
 ]);
