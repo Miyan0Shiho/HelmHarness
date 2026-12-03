@@ -33,7 +33,12 @@ const runtime = createRuntime({
   store,      // Store 端口：SQLite 或测试替身
   provider,
   tools,      // ToolRegistry 端口：本地文件 / shell 等
-  config: { model: 'deepseek-chat' },
+  config: {
+    model: 'deepseek-flash',
+    contextWindowTokens: 1_048_576,
+    reservedOutputTokens: 8_192,
+    contextSafetyMarginTokens: 512,
+  },
 });
 
 const handle = await runtime.submit({ sessionId, requestId, text });
@@ -61,9 +66,10 @@ await compaction.done;
 - **ToolRegistry**：`list` 声明 `inputSchema` 与 `requiresApproval`；`prepare` 只做无副作用归一化。Runtime 在副作用前校验工具名、唯一 id、完整 JSON、JSON Schema，持久化 `tool.started`，然后执行。
 - **事件**：`message.user`、`message.assistant`、`tool.finished` 是完整历史；`assistant.delta` 仅用于流式展示；`run.status` 终态后迟到结果被丢弃。
 - **Compaction**：完整历史保留在 Store，`compaction.completed` 事件携带检查点；模型可见历史 = 摘要 system message + `cutIndex` 之后的最近消息。摘要失败/为空/未缩小/取消都不替换检查点。
+- **自动上下文预算**：每次 provider 调用前估算投影 + system instructions + tool schemas，并扣除 `reservedOutputTokens` 与 `contextSafetyMarginTokens`。超预算时在同一 run 内自动压缩一次：只在闭合工具边界切分，更新持久 checkpoint 后用 summary + 近期尾部继续；取消 run 会同时中止摘要。无法缩小/摘要失败/压缩后仍超预算时以 `CONTEXT_BUDGET_EXCEEDED` 失败，不会盲发超限请求或无限重试。
 
 写文件与 shell 是否逐次审批由 ToolRegistry 的 `requiresApproval` 决定；服务端定义本地工具时必须为这两类工具设为 `true`。
 
 ## 依赖（锁定）
 
-`openai@7.68.0`、`zod@4.6.7`、`ajv@8.20.0`；开发依赖 `typescript@6.0.3`、`vitest@4.1.11`、`@types/node@26.6.11`。版本记录在 `pnpm-lock.yaml`。
+`openai@7.68.0`、`zod@4.6.7`、`ajv@8.20.0`；开发依赖 `typescript@6.0.3`、`vitest@4.1.11`、`@types/node@26.6.11`。版本记录在 workspace 根 `pnpm-lock.yaml`。

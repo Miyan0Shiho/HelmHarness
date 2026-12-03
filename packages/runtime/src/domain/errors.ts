@@ -13,6 +13,7 @@ export type RuntimeErrorCode =
   | 'TOOL_INPUT_INVALID'
   | 'TOOL_SCHEMA_INVALID'
   | 'TOOL_LOOP_LIMIT'
+  | 'CONTEXT_BUDGET_EXCEEDED'
   | 'STORE_FAILURE'
   | 'INTERNAL';
 

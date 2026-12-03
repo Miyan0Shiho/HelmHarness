@@ -98,10 +98,22 @@ export {
   planCompaction,
   renderSummaryInput,
 } from './context/compaction.js';
-export type { CompactionConfig, CompactionPlan, CompactionPlanSuccess } from './context/compaction.js';
+export type {
+  CompactionConfig,
+  CompactionPlan,
+  CompactionPlanSuccess,
+  PlanCompactionOptions,
+} from './context/compaction.js';
 
 export { SUMMARY_PREAMBLE, buildModelMessages } from './context/projection.js';
-export { estimateHistoryTokens, estimateMessageTokens, estimateMessagesTokens, estimateTokens } from './internal/estimate.js';
+export {
+  estimateHistoryTokens,
+  estimateMessageTokens,
+  estimateMessagesTokens,
+  estimateTokens,
+  estimateToolDefinitionsTokens,
+} from './internal/estimate.js';
+export type { EstimateOptions } from './internal/estimate.js';
 export { AssistantMessageSchema, FinishReasonSchema, ToolCallSchema, assertAssistantMessage } from './domain/assistant-turn.js';
 export { collectHistoricalToolCallIds, validateToolCalls } from './loop/tool-validation.js';
 export type { ToolValidationResult, ValidatedToolCall } from './loop/tool-validation.js';

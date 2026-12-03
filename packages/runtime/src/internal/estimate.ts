@@ -1,15 +1,24 @@
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
+import type { ToolDefinition } from '../ports/tools.js';
+
+export interface EstimateOptions {
+  /** True when provider history includes reasoning for every assistant turn (tools present). */
+  readonly includeAllReasoning?: boolean;
+}
 
 /**
  * Character-based token approximation. It is used only for relative
- * comparisons (did compaction shrink the projection?) and never presented as
- * an exact token count. Real provider usage is recorded separately.
+ * comparisons and context-budget guards; it is never presented as billing or
+ * exact provider usage.
  */
 export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
-export function estimateMessageTokens(message: ModelMessage): number {
+export function estimateMessageTokens(
+  message: ModelMessage,
+  options: EstimateOptions = {},
+): number {
   let size = 4;
   switch (message.role) {
     case 'system':
@@ -18,7 +27,9 @@ export function estimateMessageTokens(message: ModelMessage): number {
       break;
     case 'assistant':
       size += estimateTokens(message.content);
-      if (message.toolCalls.length > 0) size += estimateTokens(message.reasoning);
+      if (message.toolCalls.length > 0 || options.includeAllReasoning === true) {
+        size += estimateTokens(message.reasoning);
+      }
       for (const call of message.toolCalls) {
         size += estimateTokens(call.name) + estimateTokens(call.argumentsJson) + 8;
       }
@@ -30,12 +41,28 @@ export function estimateMessageTokens(message: ModelMessage): number {
   return size;
 }
 
-export function estimateMessagesTokens(messages: readonly ModelMessage[]): number {
+export function estimateMessagesTokens(
+  messages: readonly ModelMessage[],
+  options: EstimateOptions = {},
+): number {
   let total = 0;
-  for (const message of messages) total += estimateMessageTokens(message);
+  for (const message of messages) total += estimateMessageTokens(message, options);
   return total;
 }
 
-export function estimateHistoryTokens(messages: readonly HistoryMessage[]): number {
-  return estimateMessagesTokens(messages);
+export function estimateHistoryTokens(
+  messages: readonly HistoryMessage[],
+  options: EstimateOptions = {},
+): number {
+  return estimateMessagesTokens(messages, options);
+}
+
+/** Tool definitions are part of the provider request and therefore the context budget. */
+export function estimateToolDefinitionsTokens(tools: readonly ToolDefinition[]): number {
+  let total = 0;
+  for (const tool of tools) {
+    const schema = JSON.stringify(tool.inputSchema) ?? '';
+    total += estimateTokens(tool.name) + estimateTokens(tool.description) + estimateTokens(schema) + 16;
+  }
+  return total;
 }
