@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { AssistantMessage, Provider, ProviderEvent, ProviderRequest, ToolCall } from '@helmharness/runtime';
+import { SettingsStore } from '../src/settings.ts';
+import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
+import type { HarnessService, SessionView } from '../src/service-contract.ts';
+import { openHarnessStore } from '../src/storage/index.ts';
+
+type Step = (request: ProviderRequest, signal: AbortSignal) => AsyncIterable<ProviderEvent>;
+class ScriptedProvider implements Provider {
+  readonly id = 'controlled-service-test';
+  readonly requests: ProviderRequest[] = [];
+  readonly steps: Step[] = [];
+  stream(request: ProviderRequest, { signal }: { signal: AbortSignal }): AsyncIterable<ProviderEvent> {
+    this.requests.push(request);
+    const step = this.steps.shift();
+    if (step === undefined) throw new Error('Unexpected model request in controlled test.');
+    return step(request, signal);
+  }
+}
+function response(content: string, toolCalls: readonly ToolCall[] = []): Step {
+  return async function* () {
+    if (content) yield { type: 'content', delta: content };
+    const message: AssistantMessage = {
+      role: 'assistant', content, reasoning: 'controlled reasoning', toolCalls,
+      finishReason: toolCalls.length ? 'tool_calls' : 'stop',
+    };
+    yield { type: 'turn', message, usage: null };
+  };
+}
+async function until(service: HarnessService, sessionId: string, condition: (view: SessionView) => boolean): Promise<SessionView> {
+  for (let attempt = 0; attempt < 300; attempt += 1) {
+    const view = await service.getSession({ sessionId });
+    if (condition(view)) return view;
+    await delay(5);
+  }
+  throw new Error('Timed out waiting for service projection.');
+}
+async function fixture(overrides: Partial<CreateServiceOptions> = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'helmharness-service-'));
+  const dataDir = join(directory, '.data');
+  const db = await openHarnessStore({ dataDir });
+  const settings = new SettingsStore({ dataDir, environment: {
+    HELMHARNESS_API_KEY: 'fixture-key', HELMHARNESS_BASE_URL: 'https://first.example',
+  } });
+  const provider = new ScriptedProvider();
+  const service = createHarnessService({
+    store: db.store, settings, dataDir, defaultWorkspace: directory,
+    providerFactory: () => provider, ...overrides,
+  });
+  return { service, provider, directory, dataDir, db, async close() {
+    await service.close(); db.close(); rmSync(directory, { recursive: true, force: true });
+  } };
+}
+
+test('service executes approved file tool, pairs its result, deduplicates and restores SQLite history', async () => {
+  const f = await fixture();
+  try {
+    const session = await f.service.createSession({ title: 'Actual tool' });
+    const id = session.sessionId;
+    const records: number[] = [];
+    f.service.subscribe(notification => { if (notification.kind === 'event') records.push(notification.record.seq); });
+    f.provider.steps.push(response('', [{ id: 'write-1', name: 'write_file', argumentsJson: JSON.stringify({ path: 'result.txt', content: 'real approved result' }) }]), response('Saved.'));
+    const input = { sessionId: id, requestId: 'request-1', text: 'Write result.txt' };
+    const first = await f.service.submit(input);
+    const duplicate = await f.service.submit(input);
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(duplicate.run.runId, first.run.runId);
+    const pending = await until(f.service, id, view => view.approvals.length === 1);
+    assert.equal(existsSync(join(f.directory, 'result.txt')), false);
+    const approval = pending.approvals[0]; assert.ok(approval);
+    await f.service.approve({ approvalId: approval.approvalId, decision: 'approve' });
+    const final = await until(f.service, id, view => view.activity.kind === 'idle');
+    assert.equal(readFileSync(join(f.directory, 'result.txt'), 'utf8'), 'real approved result');
+    assert.equal(final.messages.filter(message => message.role === 'tool').length, 1);
+    assert.equal(f.provider.requests[1]?.messages.some(message => message.role === 'tool' && message.toolCallId === 'write-1'), true);
+    assert.deepEqual(records, [...new Set(records)].sort((a, b) => a - b));
+    await f.service.close(); f.db.close();
+    const reopened = await openHarnessStore({ dataDir: f.dataDir });
+    try { assert.deepEqual((await reopened.store.loadSession(id)).messages, final.messages); }
+    finally { reopened.close(); }
+  } finally { await f.close(); }
+});
+
+test('service denial and cancellation cannot produce a file or start a second competing run', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [{ id: 'denied-write', name: 'write_file', argumentsJson: '{"path":"forbidden.txt","content":"x"}' }]), response('Denied.'));
+    await f.service.submit({ sessionId, requestId: 'deny', text: 'Write' });
+    const pending = await until(f.service, sessionId, view => view.approvals.length === 1);
+    const approval = pending.approvals[0]; assert.ok(approval);
+    await f.service.approve({ approvalId: approval.approvalId, decision: 'deny' });
+    const denied = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.equal(denied.messages.some(message => message.role === 'tool' && message.isError), true);
+    assert.equal(existsSync(join(f.directory, 'forbidden.txt')), false);
+    f.provider.steps.push(async function* (_request, signal) {
+      yield { type: 'content', delta: 'partial' };
+      await delay(60_000, undefined, { signal });
+    });
+    await f.service.submit({ sessionId, requestId: 'cancel', text: 'Long request' });
+    await assert.rejects(f.service.submit({ sessionId, requestId: 'competing', text: 'Second' }), { code: 'SESSION_BUSY' });
+    await f.service.cancel({ sessionId });
+    const journal = await f.service.events({ sessionId });
+    assert.equal(journal.some(record => record.event.type === 'run.status' && record.event.status === 'cancelled'), true);
+  } finally { await f.close(); }
+});
+
+test('settings changes retain the active provider and replace it only after the session becomes idle', async () => {
+  const configurations: Array<{ origin: string; key: string | undefined }> = [];
+  const provider = new ScriptedProvider();
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  provider.steps.push(async function* () { await gate; yield* response('first')({ model: '', instructions: '', messages: [], tools: [] }, new AbortController().signal); }, response('second'));
+  const f = await fixture({ providerFactory: configuration => {
+    configurations.push({ origin: configuration.provider.baseUrl, key: configuration.apiKey }); return provider;
+  } });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    await f.service.submit({ sessionId, requestId: 'first', text: 'first' });
+    f.service.updateSettings({ provider: { baseUrl: 'https://second.example' }, apiKey: 'new-fixture-key' });
+    await assert.rejects(f.service.submit({ sessionId, requestId: 'busy', text: 'busy' }), { code: 'SESSION_BUSY' });
+    assert.equal(configurations.length, 1);
+    release();
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    await f.service.submit({ sessionId, requestId: 'second', text: 'second' });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.deepEqual(configurations, [
+      { origin: 'https://first.example', key: 'fixture-key' },
+      { origin: 'https://second.example', key: 'new-fixture-key' },
+    ]);
+    assert.equal(JSON.stringify(f.service.settings()).includes('new-fixture-key'), false);
+  } finally { release(); await f.close(); }
+});
+
+test('manual compaction fences submit even after settings change and next turn uses its durable summary', async () => {
+  const f = await fixture({ runtimeConfig: { compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 2 } } });
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    for (let i = 0; i < 2; i += 1) {
+      f.provider.steps.push(response('Large prior context '.repeat(200)));
+      await f.service.submit({ sessionId, requestId: `initial-${i}`, text: `Remember goal ${i} `.repeat(200) });
+      await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    }
+    f.provider.steps.push(async function* (request, signal) { await gate; yield* response('Goal: continue the known task.')(request, signal); });
+    await f.service.compact({ sessionId, requestId: 'compact' });
+    f.service.updateSettings({ provider: { reasoningEffort: 'high' } });
+    await assert.rejects(f.service.submit({ sessionId, requestId: 'during-compact', text: 'Race' }), { code: 'COMPACTION_BUSY' });
+    release();
+    const compacted = await until(f.service, sessionId, view => view.activity.kind === 'idle' && view.checkpoint !== null);
+    assert.equal(compacted.messages.length, 4);
+    f.provider.steps.push(response('Continued.'));
+    await f.service.submit({ sessionId, requestId: 'after', text: 'Continue' });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    const last = f.provider.requests.at(-1); assert.ok(last);
+    assert.equal(last.messages.some(message => message.role === 'system' && message.content.includes('Goal: continue')), true);
+    assert.ok(last.messages.length < 7);
+  } finally { release(); await f.close(); }
+});

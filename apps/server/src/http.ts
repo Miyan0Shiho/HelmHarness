@@ -1,0 +1,126 @@
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import Fastify from 'fastify';
+import { z } from 'zod';
+import { RuntimeError, type StoredRuntimeEvent } from '@helmharness/runtime';
+import { EventStreams } from './event-stream.ts';
+import { createLocalRequestPolicy } from './request-policy.ts';
+import { ModelNotConfiguredError } from './settings.ts';
+import { ServiceFailure, type HarnessService } from './service-contract.ts';
+
+export interface FrontendTransport {
+  handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void>;
+  attach(server: Server): () => void;
+  close(): Promise<void>;
+}
+const Id = z.string().min(1).max(256);
+const SessionParams = z.object({ id: Id });
+const CreateSession = z.object({ cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional() }).strict();
+const Submit = z.object({ requestId: Id, text: z.string().trim().min(1).max(1_000_000) }).strict();
+const Compact = z.object({ requestId: Id }).strict();
+const Approval = z.object({ decision: z.enum(['approve', 'deny']) }).strict();
+const Cursor = z.object({ after: z.coerce.number().int().nonnegative().default(0) });
+const Empty = z.object({}).strict();
+const restPath = /^\/api\/(?:info|settings|sessions|approvals|health)(?:\/|\?|$)/;
+
+/** REST and DSH share one service and one loopback admission rule. */
+export function createHttpServer({ service, frontend }: { service: HarnessService; frontend?: FrontendTransport }) {
+  const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
+  const permitted = createLocalRequestPolicy();
+  const streams = new EventStreams<StoredRuntimeEvent>();
+  const unsubscribe = service.subscribe(notification => {
+    if (notification.kind === 'event') streams.publish(notification.record);
+  });
+  const detach = frontend?.attach(app.server);
+  const activeStreams = new Set<AbortController>();
+
+  app.addHook('onRequest', async (request, reply) => {
+    if (!permitted(request.raw) || request.headers['sec-fetch-site'] === 'cross-site') {
+      return reply.code(403).send({ error: { code: 'ORIGIN_DENIED', message: 'This application accepts local requests only.' } });
+    }
+    reply.header('cache-control', 'no-store');
+    if (frontend !== undefined && !restPath.test(request.url)) {
+      reply.hijack();
+      try { await frontend.handleHttp(request.raw, reply.raw); }
+      catch {
+        if (!reply.raw.headersSent) reply.raw.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+        reply.raw.end('Frontend request failed.');
+      }
+    }
+  });
+  app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof z.ZodError) return reply.code(400).send({ error: { code: 'INVALID_INPUT', message: 'Request fields are invalid.' } });
+    if (error instanceof ModelNotConfiguredError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
+    if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
+    if (error instanceof RuntimeError) {
+      const status = /BUSY|ALREADY|NOT_FOUND/.test(error.code) ? 409 : error.code === 'INVALID_INPUT' ? 400 : 500;
+      return reply.code(status).send({ error: { code: error.code, message: error.message } });
+    }
+    const clientError = z.object({ statusCode: z.number().int().min(400).max(499) }).safeParse(error);
+    const status = clientError.success ? clientError.data.statusCode : 500;
+    return reply.code(status).send({ error: { code: 'REQUEST_FAILED', message: status === 500 ? 'Application request failed.' : 'Request could not be accepted.' } });
+  });
+
+  app.get('/api/health', async () => ({ ok: true }));
+  app.get('/api/info', async () => service.info());
+  app.get('/api/settings', async () => service.settings());
+  app.put('/api/settings', async request => service.updateSettings(request.body));
+  app.get('/api/sessions', async () => service.listSessions());
+  app.post('/api/sessions', async request => {
+    const input = CreateSession.parse(request.body ?? {});
+    return service.createSession({
+      ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+      ...(input.title === undefined ? {} : { title: input.title }),
+    });
+  });
+  app.get('/api/sessions/:id', async request => service.getSession({ sessionId: SessionParams.parse(request.params).id }));
+  app.post('/api/sessions/:id/messages', async request => service.submit({ sessionId: SessionParams.parse(request.params).id, ...Submit.parse(request.body) }));
+  app.post('/api/sessions/:id/cancel', async request => {
+    Empty.parse(request.body ?? {});
+    await service.cancel({ sessionId: SessionParams.parse(request.params).id }); return { ok: true };
+  });
+  app.post('/api/sessions/:id/compact', async request => service.compact({ sessionId: SessionParams.parse(request.params).id, ...Compact.parse(request.body) }));
+  app.post('/api/approvals/:id', async request => {
+    await service.approve({ approvalId: SessionParams.parse(request.params).id, ...Approval.parse(request.body) }); return { ok: true };
+  });
+  app.get('/api/sessions/:id/stream', async (request, reply) => {
+    const sessionId = SessionParams.parse(request.params).id;
+    await service.getSession({ sessionId });
+    const { after } = Cursor.parse(request.query);
+    const abort = new AbortController(); activeStreams.add(abort);
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store',
+      connection: 'keep-alive', 'x-accel-buffering': 'no',
+    });
+    reply.raw.flushHeaders();
+    const cleanup = () => { abort.abort(); activeStreams.delete(abort); };
+    reply.raw.once('close', cleanup);
+    const heartbeat = setInterval(() => {
+      if (reply.raw.writableLength > 1024 * 1024) { cleanup(); reply.raw.end(); }
+      else reply.raw.write(': heartbeat\n\n');
+    }, 15_000);
+    heartbeat.unref();
+    try {
+      for await (const record of streams.follow({
+        sessionId, after, signal: abort.signal,
+        load: cursor => service.events({ sessionId, afterSeq: cursor, limit: 500 }),
+      })) {
+        if (abort.signal.aborted) break;
+        if (!reply.raw.write(`id: ${record.seq}\nevent: record\ndata: ${JSON.stringify(record)}\n\n`)) {
+          await new Promise<void>(resolve => {
+            const done = () => { reply.raw.off('drain', done); abort.signal.removeEventListener('abort', done); resolve(); };
+            reply.raw.once('drain', done); abort.signal.addEventListener('abort', done, { once: true });
+            if (abort.signal.aborted) done();
+          });
+        }
+      }
+    } catch { /* The persisted cursor permits a reconnect after a slow or disconnected reader. */ }
+    finally { clearInterval(heartbeat); cleanup(); reply.raw.end(); }
+  });
+  app.addHook('preClose', async () => {
+    for (const abort of activeStreams) abort.abort();
+    await frontend?.close(); detach?.();
+  });
+  app.addHook('onClose', async () => { unsubscribe(); });
+  return app;
+}

@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createDemoProvider } from '../src/demo-provider.ts';
+import { createHttpServer, type FrontendTransport } from '../src/http.ts';
+import { createHarnessService } from '../src/service.ts';
+import { SettingsStore } from '../src/settings.ts';
+import { openHarnessStore } from '../src/storage/index.ts';
+
+async function fixture(frontend?: FrontendTransport) {
+  const directory = mkdtempSync(join(tmpdir(), 'helmharness-http-'));
+  const db = await openHarnessStore({ dataDir: join(directory, '.data') });
+  const service = createHarnessService({
+    store: db.store, settings: new SettingsStore({ dataDir: join(directory, '.data'), environment: {} }),
+    defaultWorkspace: directory, dataDir: join(directory, '.data'), demo: true,
+    providerFactory: createDemoProvider,
+  });
+  const app = createHttpServer({ service, ...(frontend === undefined ? {} : { frontend }) });
+  return { app, service, async close() {
+    await app.close(); await service.close(); db.close(); rmSync(directory, { recursive: true, force: true });
+  } };
+}
+
+test('HTTP routes validate input, hide saved keys and reject foreign browser origins before mutation', async () => {
+  const f = await fixture();
+  try {
+    const denied = await f.app.inject({ method: 'PUT', url: '/api/settings', headers: { origin: 'https://attacker.example' }, payload: { apiKey: 'must-not-save' } });
+    assert.equal(denied.statusCode, 403);
+    assert.equal(f.service.settings().hasApiKey, false);
+    const saved = await f.app.inject({ method: 'PUT', url: '/api/settings', payload: { apiKey: 'fixture-sensitive-key' } });
+    assert.equal(saved.statusCode, 200);
+    assert.equal(saved.body.includes('fixture-sensitive-key'), false);
+    const invalid = await f.app.inject({ method: 'PUT', url: '/api/settings', payload: { provider: { maxOutputTokens: 393217 }, apiKey: 'invalid-sensitive-key' } });
+    assert.equal(invalid.statusCode, 400);
+    assert.equal(invalid.body.includes('sensitive-key'), false);
+    assert.equal((await f.app.inject({ method: 'POST', url: '/api/sessions', payload: { cwd: '/no/such/workspace' } })).statusCode, 400);
+    assert.equal((await f.app.inject({ url: '/api/sessions/nonexistent' })).statusCode, 404);
+  } finally { await f.close(); }
+});
+
+test('native DSH RPC receives its unconsumed request body while REST keeps Fastify JSON validation', async () => {
+  let received = '';
+  const frontend: FrontendTransport = {
+    async handleHttp(request, response) {
+      for await (const chunk of request) received += String(chunk);
+      response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"native":true}');
+    }, attach: () => () => {}, async close() {},
+  };
+  const f = await fixture(frontend);
+  try {
+    const payload = { type: 'client-request', rpcId: 'one', method: 'session/prompt', payload: { args: [{ request: { text: 'original body' } }] } };
+    const response = await f.app.inject({ method: 'POST', url: '/api/session/prompt', payload });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(JSON.parse(received), payload);
+    assert.equal((await f.app.inject({ method: 'POST', url: '/api/sessions', payload: {} })).statusCode, 200);
+  } finally { await f.close(); }
+});
+
+test('actual HTTP SSE carries persisted live deltas and terminal state; cursor replay survives reconnect', async () => {
+  const f = await fixture();
+  const abort = new AbortController();
+  try {
+    const origin = await f.app.listen({ port: 0, host: '127.0.0.1' });
+    const { sessionId } = await f.service.createSession({});
+    const stream = await fetch(`${origin}/api/sessions/${sessionId}/stream?after=0`, { signal: abort.signal });
+    assert.equal(stream.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+    assert.ok(stream.body);
+    const reader = stream.body.getReader();
+    const submit = await fetch(`${origin}/api/sessions/${sessionId}/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'http-live', text: 'A real socket' }),
+    });
+    assert.equal(submit.status, 200);
+    let text = '';
+    while (!text.includes('"status":"completed"')) {
+      const next = await reader.read(); assert.equal(next.done, false);
+      text += new TextDecoder().decode(next.value);
+    }
+    assert.ok(text.includes('"type":"assistant.delta"'));
+    const ids = [...text.matchAll(/^id: (\d+)$/gm)].map(match => Number(match[1]));
+    assert.ok(ids.length > 3);
+    assert.deepEqual(ids, [...new Set(ids)].sort((a, b) => a - b));
+    abort.abort(); await reader.cancel().catch(() => {});
+    const cursor = ids[1]; assert.ok(cursor !== undefined);
+    const reconnect = new AbortController();
+    const replay = await fetch(`${origin}/api/sessions/${sessionId}/stream?after=${cursor}`, { signal: reconnect.signal });
+    assert.ok(replay.body);
+    const replayReader = replay.body.getReader();
+    let history = '';
+    while (!history.includes('"status":"completed"')) {
+      const next = await replayReader.read(); assert.equal(next.done, false);
+      history += new TextDecoder().decode(next.value);
+    }
+    const replayIds = [...history.matchAll(/^id: (\d+)$/gm)].map(match => Number(match[1]));
+    assert.deepEqual(replayIds, ids.filter(id => id > cursor));
+    reconnect.abort(); await replayReader.cancel().catch(() => {});
+  } finally { abort.abort(); await f.close(); }
+});
