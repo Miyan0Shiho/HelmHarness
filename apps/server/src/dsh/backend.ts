@@ -462,7 +462,7 @@ class DshBackendImpl implements DshBackend {
   private modelCatalog(payload: unknown): JsonValue {
     parsePayload(emptyRequestSchema, payload, 'session/modelCatalog');
     const view = this.service.settings();
-    if (!view.hasApiKey) {
+    if (!this.service.info().configured) {
       throw new DshBackendFailure(
         'session/provider-credentials-unavailable',
         'No API key is configured for the selected provider. Configure one before selecting a model.',

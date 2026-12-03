@@ -5,8 +5,9 @@
  * fixture backend, a run state machine, or an upstream Host. Session switching
  * uses the native uiWorkspace/sessions services owned by the DSH client.
  */
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
+import { z } from 'zod'
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   HarnessApiError,
@@ -52,7 +53,6 @@ interface HarnessContext {
   }
   readonly uiWorkspace: {
     openSession(sessionId: string): void
-    pickDirectory(): Promise<string | null>
   }
   readonly sessions: { refresh(): Promise<void> }
 }
@@ -188,6 +188,23 @@ function shortPath(path: string): string {
   return path.length > 46 ? '…' + path.slice(-45) : path
 }
 
+const compactionNotice = z.object({ type: z.string(), reason: z.string().optional() }).passthrough()
+function describeCompaction(event: unknown): string | undefined {
+  const parsed = compactionNotice.safeParse(event)
+  if (!parsed.success) return
+  switch (parsed.data.type) {
+    case 'compaction.completed': return '压缩已完成，可以继续对话。'
+    case 'compaction.cancelled': return '已停止压缩，继续保留原历史。'
+    case 'compaction.failed': return '压缩失败，原历史已保留。'
+    case 'compaction.skipped':
+      if (parsed.data.reason === 'no_shrink') return '摘要未缩短上下文，本次保留原历史。'
+      if (parsed.data.reason === 'empty_summary') return '摘要为空，本次保留原历史。'
+      if (parsed.data.reason === 'history_incomplete' || parsed.data.reason === 'no_closed_boundary') return '工具调用尚未闭合，稍后再压缩。'
+      return '当前历史较短，暂不需要压缩。'
+    default: return
+  }
+}
+
 function useServiceOverview(open: boolean): {
   info: ServiceInfo | undefined
   settings: SettingsView | undefined
@@ -313,16 +330,6 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
     }
   }
 
-  const pickDirectory = async (): Promise<void> => {
-    setActionError(undefined)
-    try {
-      const selected = await ctx.uiWorkspace.pickDirectory()
-      if (selected !== null) setCwd(selected)
-    } catch (failure) {
-      setActionError(describeError(failure))
-    }
-  }
-
   const choose = (session: SessionRecord): void => {
     ctx.uiWorkspace.openSession(session.sessionId)
   }
@@ -365,7 +372,6 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
                 <Input value={cwd} onChange={event => setCwd(event.target.value)} placeholder="绝对路径" />
               </label>
               <div style={row}>
-                <Button size="sm" variant="outline" onClick={() => { void pickDirectory() }}>选择目录</Button>
                 <Input value={title} onChange={event => setTitle(event.target.value)} placeholder="标题（可选）" />
                 <Button size="sm" variant="primary" disabled={busy === 'create'} onClick={() => { void create() }}>
                   {busy === 'create' ? '创建中…' : '创建会话'}
@@ -377,7 +383,7 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
                   <div key={session.sessionId} data-helm-session-id={session.sessionId} style={{ ...row, justifyContent: 'space-between', padding: '6px 0', borderTop: '1px solid var(--dsw-alias-border-l1)' }}>
                     <div style={{ minWidth: 0 }}>
                       <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {session.title ?? session.sessionId}
+                        {session.title ?? '未命名会话'}
                       </div>
                       <div style={{ ...muted, fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {shortPath(session.cwd)}
@@ -459,12 +465,15 @@ function ControlOverlay({ ctx }: { ctx: HarnessContext }): JSX.Element {
       <Button
         size="md"
         variant="primary"
-        onClick={() => setOpen(value => !value)}
+        onClick={() => {
+          if (launcherInfo !== undefined && !launcherInfo.configured) setTab('settings')
+          setOpen(value => !value)
+        }}
         aria-expanded={open}
         data-helm-active-session={activeSessionId ?? ''}
         data-helm-approvals={approvalCount}
       >
-        Harness 控制
+        {launcherInfo !== undefined && !launcherInfo.configured ? '配置模型' : 'Harness 控制'}
       </Button>
     </div>
   )
@@ -478,6 +487,7 @@ function useSessionControl(sessionId: string | undefined, ctx: HarnessContext): 
   streamState: 'connecting' | 'live' | 'reconnecting'
   busy: string | undefined
   actionError: string | undefined
+  notice: string | undefined
   refresh: () => Promise<void>
   cancel: () => Promise<void>
   compact: () => Promise<void>
@@ -489,6 +499,9 @@ function useSessionControl(sessionId: string | undefined, ctx: HarnessContext): 
   const [streamState, setStreamState] = useState<'connecting' | 'live' | 'reconnecting'>('connecting')
   const [busy, setBusy] = useState<string>()
   const [actionError, setActionError] = useState<string>()
+  const [notice, setNotice] = useState<string>()
+  const currentSession = useRef(sessionId)
+  currentSession.current = sessionId
   const refresh = useCallback(async () => {
     if (sessionId === undefined) {
       setView(undefined)
@@ -498,15 +511,18 @@ function useSessionControl(sessionId: string | undefined, ctx: HarnessContext): 
     }
     try {
       const [nextView, nextInfo] = await Promise.all([getSession(sessionId), getInfo()])
+      if (currentSession.current !== sessionId) return
       setView(nextView)
       setInfo(nextInfo)
       setError(undefined)
     } catch (failure) {
+      if (currentSession.current !== sessionId) return
       setError(describeError(failure))
     }
   }, [sessionId])
 
   useEffect(() => {
+    setNotice(undefined)
     if (sessionId === undefined) {
       setView(undefined)
       setInfo(undefined)
@@ -528,7 +544,8 @@ function useSessionControl(sessionId: string | undefined, ctx: HarnessContext): 
       if (!(event instanceof MessageEvent)) return
       try {
         const parsed = streamRecordSchema.parse(JSON.parse(event.data))
-        void parsed
+        const message = describeCompaction(parsed.event)
+        if (message !== undefined) setNotice(message)
       } catch {
         // A malformed frame still triggers a projection re-read below.
       }
@@ -548,6 +565,7 @@ function useSessionControl(sessionId: string | undefined, ctx: HarnessContext): 
     if (sessionId === undefined) return
     setBusy(key)
     setActionError(undefined)
+    setNotice(undefined)
     try {
       await operation()
       await refresh()
@@ -561,12 +579,13 @@ function useSessionControl(sessionId: string | undefined, ctx: HarnessContext): 
 
   return {
     sessionId,
-    view,
+    view: view?.session.sessionId === sessionId ? view : undefined,
     info,
     error,
     streamState,
     busy,
     actionError,
+    notice,
     refresh,
     cancel: () => runAction('cancel', () => sessionId === undefined ? Promise.resolve() : cancelSession(sessionId)),
     compact: () => runAction('compact', () => sessionId === undefined ? Promise.resolve() : compactSession(sessionId, crypto.randomUUID())),
@@ -634,6 +653,7 @@ function SessionPanel({ control }: { control: ReturnType<typeof useSessionContro
         <Button size="sm" variant="ghost" disabled={!active} onClick={() => { void control.refresh() }}>刷新</Button>
       </div>
       {control.actionError !== undefined && <div style={errorText}>{control.actionError}</div>}
+      {control.notice !== undefined && <div role="status" style={muted}>{control.notice}</div>}
       {control.view?.checkpoint !== null && control.view?.checkpoint !== undefined && (
         <div style={{ ...muted, marginTop: 6 }}>已有压缩检查点</div>
       )}

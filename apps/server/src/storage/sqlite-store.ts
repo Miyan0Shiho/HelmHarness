@@ -465,6 +465,10 @@ export class SqliteStore implements Store {
         this.#applyRunStatus(event);
         return;
       case 'message.user':
+        this.#appendMessage(event.sessionId, event.message, event.id);
+        this.#db.prepare('UPDATE sessions SET title = ? WHERE session_id = ? AND title IS NULL')
+          .run([...(event.message.content.trim().split(/\r?\n/u)[0] ?? '')].slice(0, 60).join(''), event.sessionId);
+        break;
       case 'message.assistant':
       case 'tool.finished':
         this.#appendMessage(event.sessionId, event.message, event.id);

@@ -38,6 +38,7 @@ test('journal preserves request and historical model identity without changing t
     const reloaded = await store.listEvents({ sessionId: 'metadata-session' });
     assert.deepEqual(reloaded, [user, assistant]);
     assert.equal((await store.loadSession('metadata-session')).messages.length, 2);
+    assert.equal((await store.getSession('metadata-session'))?.title, 'hello');
   } finally { store.close(); }
 });
 

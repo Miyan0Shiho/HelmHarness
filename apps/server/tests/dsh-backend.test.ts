@@ -77,6 +77,7 @@ class FakeService implements HarnessService {
   readonly created: { sessionId: string; cwd: string }[] = [];
   model: string;
   hasApiKey = true;
+  demo = false;
   persistRequestId = true;
   beforeEvents: (() => Promise<void>) | null = null;
   private listeners = new Set<(notification: ServiceNotification) => void>();
@@ -88,7 +89,7 @@ class FakeService implements HarnessService {
   }
 
   info() {
-    return { demo: false, configured: this.hasApiKey, model: this.model, defaultWorkspace: workspace };
+    return { demo: this.demo, configured: this.demo || this.hasApiKey, model: this.model, defaultWorkspace: workspace };
   }
 
   settings() {
@@ -603,6 +604,9 @@ test('model catalog includes only the configured model and fails clearly without
     () => backend.call('session/modelCatalog', args({}), { signal }),
     'session/provider-credentials-unavailable',
   );
+  fake.demo = true;
+  const demoCatalog = objectOf(await backend.call('session/modelCatalog', args({}), { signal }));
+  assert.deepEqual(objectOf(demoCatalog['default']), { provider: 'deepseek', model: 'deepseek-configured' });
   await backend.dispose();
 });
 
