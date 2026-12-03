@@ -165,11 +165,12 @@ const backend: FrontendBackend = createDshBackend(service, {
 2. 工具与审批：`write_file` 触发真实审批；`$events` waterfall 收到 `write_file`/`call-write-1`；`$events/result` `allowed-once` 经 `service.approve` 放行后真实写文件；durable 序列含 `tool/call`、`tool/result`、第二个 step 和终态 completed；文件内容为批准内容；provider 调用 2 次。
 3. 持久身份与跨设置重建：真实 Runtime 写出的 user message source 为 `{kind:'user',rpcId:'persisted-real-req'}`，assistant source 为 `{kind:'model',provider:'scripted',model:'deepseek-flash'}`；dispose 后把 settings 模型改为 `deepseek-changed`，新 Backend 重建的完整 records 与旧 Backend 逐字节相等。
 
-这三次 smoke 证明适配层能与真实服务/Runtime/工具/身份字段闭环协作，但不等于浏览器产品验收。
+这三次 smoke 证明适配层能与真实服务/Runtime/工具/身份字段闭环协作，但不等于浏览器产品验收。尤其是工具 smoke 只在服务层成功；原生浏览器整合中写工具前文件尚未生成，已捕获失败快照，不能宣称浏览器工具通过。
 
 ## 未验证边界
 
 - **原生浏览器中的 DSH UI 未验收**。主协调负责浏览器会话；本工作树没有启动整合后的 Web host。审批卡、输入框、会话列表、模型选择器、workspace 行的实际渲染与交互仍需真实浏览器操作证据。
+- **默认 waterfall 在未装 ui-approval 的 REST 前端会被自动拒绝（浏览器实测）**。客户端收到 `$events` 的 `approval/request` 后无人 claim，返回 `next`；适配层 fail-closed 将其映射为 deny，用户尚未点击审批就结束。主协调已计划在 `DshBackendOptions` 增加 `approvalTransport: 'rest' | 'waterfall'`（默认 `rest`），仅显式 opt-in 时启动 waterfall；本分支按约定不重做审批，等待主整合。REST 审批与真实写工具在浏览器中尚未通过：当前快照显示写工具前文件未生成。
 - **审批 UI 的 agent scope 未在浏览器核实**。适配层用 `agentId = sessionId` 发送 waterfall；客户端理论上会 `retainAgentScope` 并在该 Session 注册审批卡。若浏览器显示不出审批卡，应报告为协议/身份缺口，而不是把服务端 waterfall 成功当作 UI 验收。
 - **依赖已落地，本分支未合并整套 main**。主仓库已合入 `ae681a0` 与 SQLite 可选字段；本工作树仍以旧 Runtime 类型编译，用本地 Zod 读取事件顶层字段。真实 smoke 用主仓库代码验证了字段消费与重建一致性。旧事件仍走 `{kind:'user'}` 与 provider/model `unknown` fallback，不重写历史。
 - **字段位置已确认在事件顶层**。`ae681a0` 将 `requestId` 放在 `UserMessageEvent`、`model/providerId` 放在 `AssistantMessageEvent`，与本分支 `record.event.*` 的 Zod schema 一致；若未来移动字段才需要改 schema。
