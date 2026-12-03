@@ -58,7 +58,7 @@ function credentialLabel(settings: SettingsView): string {
   if (!settings.hasApiKey) return '未配置'
   switch (settings.credentialSource) {
     case 'saved': return '已保存 · 本机'
-    case 'env': return '已保存 · 环境变量'
+    case 'environment': return '已保存 · 环境变量'
     default: return '已保存'
   }
 }

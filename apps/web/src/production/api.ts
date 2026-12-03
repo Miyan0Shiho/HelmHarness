@@ -85,7 +85,7 @@ export type ProviderSettings = z.infer<typeof providerSettingsSchema>
 export const settingsSchema = z.object({
   provider: providerSettingsSchema,
   hasApiKey: z.boolean(),
-  credentialSource: z.string(),
+  credentialSource: z.enum(['none', 'environment', 'saved']),
 }).strict()
 export type SettingsView = z.infer<typeof settingsSchema>
 

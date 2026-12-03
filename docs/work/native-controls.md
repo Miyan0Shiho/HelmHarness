@@ -41,7 +41,7 @@
 
 1. **审批详情不再依赖 chat tool-call。** `ApprovalDetail` 从卡自身 session 范围的 `sessionId` + `callId` 读取 REST `approvals[].input`；有 loading、错误、取消、切会话 abort。若 REST 数据暂缺，先使用 chat tool-call 的实际参数兜底；两者都没有才返回 null，不遮蔽原生空详情。保留 path/content/完整 JSON、每个字段的 byte 数，单个长字段独立滚动。fixture 已改为审批时**不**写入 `tool/call`，批准后才在 settle 阶段补上 tool-call/result，匹配 Runtime 时序。
 2. **压缩通知只属于本次请求。** 点击压缩时先进入 pending buffer；SSE 的 `compaction.*` 事件只有在 HTTP 返回并给出该 compactionId 后才显示；返回前的完成事件按 compactionId 缓存，返回后匹配显示。切换会话清空 expected/buffer/notice；打开或刷新已压缩会话时历史 compaction 事件重放被忽略。fixture 增加同步完成（事件先于 HTTP 返回）和 stream 历史重放两条路径。
-3. **origin 变更导致 key 失效的提示。** 保存响应 `hasApiKey` 从 true 变 false 且 origin 改变时，显示“服务地址已更改，原 API key 已失效，请重新填写 API key”；key 输入清空，不进入 DOM。标签统一为中文（服务地址/推理强度/上下文窗口/最大输出 token），API key 保留必要英文并标“只写不回显”，凭据显示“已保存 · 本机 / 未配置”等来源状态。fixture 按同等语义在 origin 变更且未提交新 key 时清空凭据。
+3. **origin 变更导致 key 失效的提示。** 保存响应 `hasApiKey` 从 true 变 false 且 origin 改变时，显示“服务地址已更改，原 API key 已失效，请重新填写 API key”；key 输入清空，不进入 DOM。标签统一为中文（服务地址/推理强度/上下文窗口/最大输出 token），API key 保留必要英文并标“只写不回显”。`credentialSource` 按 `apps/server/src/settings.ts` 实际枚举 `none | environment | saved` 处理，分别显示“未配置 / 已保存 · 环境变量 / 已保存 · 本机”。fixture 按同等语义在 origin 变更且未提交新 key 时清空凭据。
 4. **窄屏 normal 无 key 引导。** 上游 `settings.notice` 在 sidebar rail/窄屏隐藏；本地插件在 `conversation.input.dock` 注册窄屏提示，只在 ≤767px、`info.configured=false` 且非 demo 时出现。它使用从 `settings.notice` 捕获的原生设置壳 `openSettings`，点击直接打开 HelmHarness 模型页；宽屏不重复入口。受控 demo 仍标 demo，不显示“未配置不可用”。
 
 ## 后端契约（主分支 9bf91b6 已含 08c868d4，本分支 fixture 对齐）
@@ -75,7 +75,7 @@ pnpm verify
 - `native-settings.png`、`native-approval.png`、`native-approval-long-390.png`、`native-settings-390.png`、`native-no-key-prompt-390.png`、`native-no-key-390.png`
 - `control-trace.zip`、`control-host.jsonl`、`control-normal-host.jsonl`（两个 fixture 日志，不是真实服务日志）
 
-断言覆盖：产品 index 注入 `owner:false,grants:[]` 且不含 `owner:true`；fixture 的授权 baseline 后原生设置才出现，workspace `session/create` grant 让原生 New Session 保持可用；原生设置导航、无 key 引导、保存/清除、origin 变更后 key 失效提示且虚构 key 不进入 DOM、审批详情来自 REST approvals[].input（审批时无 tool-call）、长内容完整且独立滚动、批准一次/拒绝、跨会话待审、reload 后重发、待审取消、压缩检查点、历史 compaction 重放不弹假通知、事件先于 HTTP 返回的竞态、390 宽无横向溢出、normal 无 key 390 提示可打开 HelmHarness 设置页、0 console/page error。demo 模式明确标“受控模式 · demo”；normal 无 key 路径使用独立受控 fixture 实例模拟，不冒充真实服务。
+断言覆盖：产品 index 注入 `owner:false,grants:[]` 且不含 `owner:true`；普通页面不会自动打开设置；fixture 的授权 baseline 后原生设置才出现，workspace `session/create` grant 让原生 New Session 保持可用；原生设置导航、无 key 引导、保存/清除、origin 变更后 key 失效提示且虚构 key 不进入 DOM、审批详情来自 REST approvals[].input（审批时无 tool-call）、长内容完整且独立滚动、批准一次/拒绝、跨会话待审、reload 后重发、待审取消、压缩检查点、历史 compaction 重放不弹假通知、事件先于 HTTP 返回的竞态、390 宽无横向溢出、normal 无 key 390 提示可打开 HelmHarness 设置页、0 console/page error。demo 模式明确标“受控模式 · demo”；normal 无 key 路径使用独立受控 fixture 实例模拟，不冒充真实服务。
 
 另做了一次受控生产入口 smoke：`HELMHARNESS_DEMO=1`、临时数据目录与临时端口（45999）启动真实生产入口，页面可打开，原生设置导航可进入 HelmHarness 模型页；没有读取真实 key，也没有发送模型请求。该 smoke 观察到一条既有 `sessionStatus/follow` 未实现引起的 console error，与本轮控件改动无关；生产审批 waterfall 已由主分支 08c868d4 切换，本分支未合并，真实服务验收仍由主完成。
 

@@ -112,6 +112,7 @@ async function main(): Promise<void> {
     const nativeNew = page.locator('button[aria-label*="新建会话"]').first()
     await nativeNew.waitFor({ state: 'attached', timeout: 10_000 })
     assert(await nativeNew.isEnabled(), 'fixture workspace grant keeps the native New Session action enabled')
+    assert(await page.locator('[data-shortcut-modal="settings"]').count() === 0, 'normal page does not auto-open settings')
 
     // 1. No-key guidance is native, and the native settings page is reachable from it.
     await page.locator('[data-helm-no-key-guide]').waitFor({ timeout: 10_000 })
@@ -288,6 +289,7 @@ async function main(): Promise<void> {
     normalPage.on('pageerror', error => { pageErrors.push(String(error)) })
     await normalPage.goto(normalHost.url + '/', { waitUntil: 'load', timeout: 30_000 })
     await normalPage.locator('[data-composer-input][contenteditable="true"]').last().waitFor({ timeout: 25_000 })
+    assert(await normalPage.locator('[data-shortcut-modal="settings"]').count() === 0, 'normal no-key page does not auto-open settings')
     await normalPage.locator('[data-helm-narrow-settings]').waitFor({ timeout: 10_000 })
     assert((await normalPage.locator('[data-helm-narrow-settings]').innerText()).includes('尚未配置模型'), 'narrow no-key prompt names the missing model')
     screenshots.push('native-no-key-prompt-390.png')
