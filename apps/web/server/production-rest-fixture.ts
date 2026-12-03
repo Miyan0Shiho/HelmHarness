@@ -207,6 +207,7 @@ export function createProductionRestFixture(fixture: FixtureBackend): Production
   }
 
   fixture.events.onApprovalResult((eventId, value) => {
+    if (value !== 'allowed-once' && value !== 'rejected') return
     const entry = approvalsByEvent.get(eventId)
     if (entry === undefined) return
     approvalsByEvent.delete(eventId)
