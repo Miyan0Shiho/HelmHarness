@@ -87,7 +87,7 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     const sessionId = SessionParams.parse(request.params).id;
     await service.getSession({ sessionId });
     const query = Cursor.parse(request.query);
-    const after = query.after ?? EventCursor.parse(request.headers['last-event-id'] ?? 0);
+    const after = Math.max(query.after ?? 0, EventCursor.parse(request.headers['last-event-id'] ?? 0));
     const abort = new AbortController(); activeStreams.add(abort);
     reply.hijack();
     reply.raw.writeHead(200, {
