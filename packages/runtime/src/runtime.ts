@@ -556,6 +556,7 @@ export class AgentRuntime {
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
         type: 'message.user',
+        requestId: run.requestId,
         message: userMessage,
       });
       // The snapshot was loaded under the same session lock as the atomic
@@ -911,6 +912,8 @@ export class AgentRuntime {
     await this.appendRunEvent(run, {
       ...this.runEventBase(run),
       type: 'message.assistant',
+      model: this.config.model,
+      providerId: this.provider.id,
       message: terminal,
       usage,
     });

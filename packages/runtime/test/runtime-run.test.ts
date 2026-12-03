@@ -75,9 +75,14 @@ describe('runtime agent loop', () => {
       finishReason: 'stop',
     });
 
+    const userEvent = eventsOfType(store, 'message.user')[0];
+    expect(userEvent?.requestId).toBe('r1');
+
     const assistantEvent = eventsOfType(store, 'message.assistant')[0];
     expect(assistantEvent).toBeDefined();
     expect(assistantEvent!.runId).toBe(handle.runId);
+    expect(assistantEvent!.model).toBe('fixture-model');
+    expect(assistantEvent!.providerId).toBe('scripted');
     expect(store.trace.indexOf('persist:message.assistant')).toBeGreaterThanOrEqual(0);
     expect(store.trace.indexOf('persist:message.assistant')).toBeLessThan(
       store.trace.indexOf('publish:message.assistant'),
