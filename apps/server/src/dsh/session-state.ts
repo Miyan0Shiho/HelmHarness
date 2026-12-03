@@ -9,6 +9,7 @@
  * Assistant live frames are process-local and are rebuilt from the durable
  * assistant.delta events, which makes a reconnect baseline reproducible.
  */
+import { z } from 'zod';
 import type {
   ApprovalRequest,
   AssistantMessage,
@@ -38,8 +39,6 @@ export interface ProjectionChange {
 }
 
 export interface WireSessionHooks {
-  /** Configured model used only as display metadata on assistant messages. */
-  currentModel(): string;
   onActivity(sessionId: string, at: number): void;
   onRunStatus(sessionId: string, running: boolean, error: string | null): void;
   onApprovalRequested(approval: ApprovalRequest): void;
@@ -84,6 +83,37 @@ interface RunState {
 }
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+
+/**
+ * Optional identity fields the main Runtime will persist on future events
+ * (message.user.requestId; message.assistant.model/providerId). They are
+ * parsed from the stored record itself so a rebuild never depends on current
+ * settings or on this process's prompt bookkeeping.
+ */
+const persistedIdentitySchema = z.object({
+  requestId: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  providerId: z.string().min(1).optional(),
+}).passthrough();
+
+export interface PersistedIdentity {
+  readonly requestId?: string;
+  readonly model?: string;
+  readonly providerId?: string;
+}
+
+function persistedIdentityOf(event: unknown): PersistedIdentity {
+  const parsed = persistedIdentitySchema.safeParse(event);
+  if (!parsed.success) return {};
+  return {
+    ...(parsed.data.requestId === undefined ? {} : { requestId: parsed.data.requestId }),
+    ...(parsed.data.model === undefined ? {} : { model: parsed.data.model }),
+    ...(parsed.data.providerId === undefined ? {} : { providerId: parsed.data.providerId }),
+  };
+}
+
+/** Fixed fallback for historical events written before identity fields existed. */
+const UNKNOWN_IDENTITY = 'unknown';
 
 function usageOf(usage: TokenUsage): JsonObject {
   return {
@@ -229,6 +259,10 @@ export class WireSession {
     };
   }
 
+  /**
+   * Retained only for the native client's request handoff. Durable projection
+   * never reads this map; identity comes from persisted event fields.
+   */
   expectRequestId(requestId: string): void {
     this.pendingRequestId = requestId;
   }
@@ -281,13 +315,13 @@ export class WireSession {
         this.applyRunStatus(event, live);
         break;
       case 'message.user':
-        this.applyUserMessage(event, live);
+        this.applyUserMessage(event, live, persistedIdentityOf(event));
         break;
       case 'assistant.delta':
         this.applyAssistantDelta(event);
         break;
       case 'message.assistant':
-        this.applyAssistantMessage(event, live);
+        this.applyAssistantMessage(event, live, persistedIdentityOf(event));
         break;
       case 'tool.started':
         this.applyToolStarted(event);
@@ -359,17 +393,17 @@ export class WireSession {
   private applyUserMessage(
     event: Extract<StoredRuntimeEvent['event'], { type: 'message.user' }>,
     live: boolean,
+    identity: PersistedIdentity,
   ): void {
     if (event.runId === null) return;
     const run = this.ensureRun(event.runId, event.at);
     if (run === null) return;
     const text = event.message.content;
     if (this.firstUserText === null && text.trim() !== '') this.firstUserText = text;
-    const rpcId = this.requestIds.get(run.runId) ?? this.pendingRequestId ?? null;
-    if (rpcId !== null && this.requestIds.get(run.runId) === undefined) this.pendingRequestId = null;
+    const rpcId = identity.requestId;
     const data: JsonObject = {
       content: [{ type: 'text', text }],
-      source: rpcId === null ? { kind: 'user' } : { kind: 'user', rpcId },
+      source: rpcId === undefined ? { kind: 'user' } : { kind: 'user', rpcId },
       role: 'user',
       id: event.id,
     };
@@ -415,6 +449,7 @@ export class WireSession {
   private applyAssistantMessage(
     event: Extract<StoredRuntimeEvent['event'], { type: 'message.assistant' }>,
     live: boolean,
+    identity: PersistedIdentity,
   ): void {
     if (event.runId === null) return;
     const run = this.ensureRun(event.runId, event.at);
@@ -448,7 +483,11 @@ export class WireSession {
         id: event.id,
         role: 'assistant',
         content,
-        source: { kind: 'model', provider: 'deepseek', model: this.hooks.currentModel() },
+        source: {
+          kind: 'model',
+          provider: identity.providerId ?? UNKNOWN_IDENTITY,
+          model: identity.model ?? UNKNOWN_IDENTITY,
+        },
       },
       stream: [...attempt.stream],
     };

@@ -52,6 +52,15 @@ interface SubmitCall {
   readonly text: string;
 }
 
+type UserEventWithIdentity = Extract<RuntimeEvent, { type: 'message.user' }> & {
+  requestId?: string;
+};
+
+type AssistantEventWithIdentity = Extract<RuntimeEvent, { type: 'message.assistant' }> & {
+  model?: string;
+  providerId?: string;
+};
+
 interface ApprovalCall {
   readonly approvalId: string;
   readonly decision: 'approve' | 'deny';
@@ -66,8 +75,9 @@ class FakeService implements HarnessService {
   readonly cancels: string[] = [];
   readonly approveCalls: ApprovalCall[] = [];
   readonly created: { sessionId: string; cwd: string }[] = [];
-  readonly model: string;
+  model: string;
   hasApiKey = true;
+  persistRequestId = true;
   beforeEvents: (() => Promise<void>) | null = null;
   private listeners = new Set<(notification: ServiceNotification) => void>();
   private sequence = 0;
@@ -180,10 +190,12 @@ class FakeService implements HarnessService {
       type: 'run.status', id: this.id(), at: this.tick(), sessionId: input.sessionId,
       runId: run.runId, status: 'running', reason: 'submitted', error: null, finishReason: null,
     });
-    this.append(input.sessionId, {
+    const userEvent: UserEventWithIdentity = {
       type: 'message.user', id: this.id(), at: this.tick(), sessionId: input.sessionId,
       runId: run.runId, message: { role: 'user', content: input.text },
-    });
+      ...(this.persistRequestId ? { requestId: input.requestId } : {}),
+    };
+    this.append(input.sessionId, userEvent);
     return { run, duplicate: false };
   }
 
@@ -278,6 +290,8 @@ class FakeService implements HarnessService {
       toolCalls?: ToolCall[];
       usage?: TokenUsage;
       finishReason?: FinishReason;
+      model?: string;
+      providerId?: string;
     },
   ): void {
     const message: AssistantMessage = {
@@ -287,10 +301,13 @@ class FakeService implements HarnessService {
       toolCalls: input.toolCalls ?? [],
       finishReason: input.finishReason ?? 'stop',
     };
-    this.append(sessionId, {
+    const assistantEvent: AssistantEventWithIdentity = {
       type: 'message.assistant', id: this.id(), at: this.tick(), sessionId, runId,
       message, usage: input.usage ?? null,
-    });
+      ...(input.model === undefined ? {} : { model: input.model }),
+      ...(input.providerId === undefined ? {} : { providerId: input.providerId }),
+    };
+    this.append(sessionId, assistantEvent);
   }
 
   emitToolStarted(
@@ -456,6 +473,13 @@ async function settleBackend(backend: DshBackend, sessionId: string): Promise<vo
   await new Promise(resolve => setImmediate(resolve));
 }
 
+async function sessionEvents(backend: DshBackend, sessionId: string): Promise<JsonObject[]> {
+  const value = objectOf(await backend.call('session/events', request({
+    address: { kind: 'session', sessionId },
+  }), { signal: new AbortController().signal }));
+  return arrayOf(value['records']).map(record => objectOf(objectOf(record)['event']));
+}
+
 function durable(captureState: Capture): JsonObject[] {
   return captureState.items
     .filter(item => typeOf(item) === 'event')
@@ -579,6 +603,114 @@ test('model catalog includes only the configured model and fails clearly without
     () => backend.call('session/modelCatalog', args({}), { signal }),
     'session/provider-credentials-unavailable',
   );
+  await backend.dispose();
+});
+
+test('wire identity comes from persisted fields and is identical in a new backend after settings change', async () => {
+  const fake = new FakeService('settings-before');
+  const backendA = createDshBackend(fake);
+  const signal = new AbortController().signal;
+  await backendA.call('session/create', request({ sessionId: 'ses-identity', cwd: workspace }), { signal });
+  await backendA.call('session/prompt', request({
+    sessionId: 'ses-identity',
+    requestId: 'persisted-req',
+    content: [{ type: 'text', text: 'persist identity' }],
+  }), { signal });
+  const runId = [...fake.runs.keys()][0] ?? '';
+  assert.notEqual(runId, '');
+  fake.emitAssistant('ses-identity', runId, {
+    content: 'answer',
+    model: 'model-at-write',
+    providerId: 'provider-at-write',
+  });
+  fake.emitTerminal('ses-identity', runId, 'completed', null, 'stop');
+  await settleBackend(backendA, 'ses-identity');
+
+  const recordsA = await sessionEvents(backendA, 'ses-identity');
+  const userA = recordsA.find(event => textOf(event['type']) === 'user/message');
+  const assistantA = recordsA.find(event => textOf(event['type']) === 'assistant/message');
+  assert.deepEqual(objectOf(objectOf(userA)['data'])['source'], {
+    kind: 'user', rpcId: 'persisted-req',
+  });
+  assert.deepEqual(
+    objectOf(objectOf(objectOf(assistantA)['data'])['message'])['source'],
+    { kind: 'model', provider: 'provider-at-write', model: 'model-at-write' },
+  );
+  await backendA.dispose();
+
+  fake.model = 'settings-after';
+  const backendB = createDshBackend(fake);
+  const recordsB = await sessionEvents(backendB, 'ses-identity');
+  assert.deepEqual(recordsB, recordsA);
+  await backendB.dispose();
+});
+
+test('historical events without identity use fixed unknown fallbacks and pending ids never leak', async () => {
+  const fake = new FakeService('settings-one');
+  fake.persistRequestId = false;
+  const backendA = createDshBackend(fake);
+  const signal = new AbortController().signal;
+  await backendA.call('session/create', request({ sessionId: 'ses-old', cwd: workspace }), { signal });
+  await backendA.call('session/prompt', request({
+    sessionId: 'ses-old',
+    requestId: 'pending-only',
+    content: [{ type: 'text', text: 'old journal' }],
+  }), { signal });
+  const runId = [...fake.runs.keys()][0] ?? '';
+  fake.emitAssistant('ses-old', runId, { content: 'old answer' });
+  fake.emitTerminal('ses-old', runId, 'completed', null, 'stop');
+  await settleBackend(backendA, 'ses-old');
+
+  const recordsA = await sessionEvents(backendA, 'ses-old');
+  const userA = recordsA.find(event => textOf(event['type']) === 'user/message');
+  const assistantA = recordsA.find(event => textOf(event['type']) === 'assistant/message');
+  assert.deepEqual(objectOf(objectOf(userA)['data'])['source'], { kind: 'user' });
+  assert.deepEqual(
+    objectOf(objectOf(objectOf(assistantA)['data'])['message'])['source'],
+    { kind: 'model', provider: 'unknown', model: 'unknown' },
+  );
+  await backendA.dispose();
+
+  fake.model = 'settings-two';
+  const backendB = createDshBackend(fake);
+  const recordsB = await sessionEvents(backendB, 'ses-old');
+  assert.deepEqual(recordsB, recordsA);
+  await backendB.dispose();
+});
+
+test('a direct service submission carries its persisted requestId without session/prompt', async () => {
+  const fake = new FakeService();
+  await fake.createSession({ sessionId: 'ses-direct', cwd: workspace });
+  const backend = createDshBackend(fake);
+  const follow = capture(backend, 'session/follow', request({
+    address: { kind: 'session', sessionId: 'ses-direct' },
+    assistantStream: true,
+  }));
+  await waitFor(() => follow.items.some(item => typeOf(item) === 'snapshot'), 'direct snapshot');
+  const submitted = await fake.submit({
+    sessionId: 'ses-direct',
+    requestId: 'direct-req',
+    text: 'direct service submit',
+  });
+  fake.emitAssistant('ses-direct', submitted.run.runId, {
+    content: 'direct answer',
+    model: 'direct-model',
+    providerId: 'direct-provider',
+  });
+  fake.emitTerminal('ses-direct', submitted.run.runId, 'completed', null, 'stop');
+  await settleBackend(backend, 'ses-direct');
+
+  const records = await sessionEvents(backend, 'ses-direct');
+  const user = records.find(event => textOf(event['type']) === 'user/message');
+  const assistant = records.find(event => textOf(event['type']) === 'assistant/message');
+  assert.deepEqual(objectOf(objectOf(user)['data'])['source'], {
+    kind: 'user', rpcId: 'direct-req',
+  });
+  assert.deepEqual(
+    objectOf(objectOf(objectOf(assistant)['data'])['message'])['source'],
+    { kind: 'model', provider: 'direct-provider', model: 'direct-model' },
+  );
+  closeCapture(follow);
   await backend.dispose();
 });
 
