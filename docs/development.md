@@ -8,6 +8,15 @@
 
 ## 当前检查
 
+安装与检查（Node 26 环境）：
+
+```bash
+pnpm install
+pnpm check
+```
+
+当前 check 运行服务端类型检查、8 项设置行为测试与文档检查。`pnpm --dir apps/server test` 独立重跑设置测试；`node scripts/check-runtime.mjs` 会拒绝不支持的 Node。它们不证明尚在隔离工作树中的前端/Runtime 或真实模型通过。
+
 `python3 scripts/check_repository.py`：文档结构、入口长度与本地链接；不验证应用行为。
 
 前端和内核分别在隔离 worktree 安装与验证，只保留各自 package 清单和锁文件，不共享 node_modules。执行者在实际产物文档中记录启动、构建、测试、端口与关闭命令；主负责人独立复验后接入统一命令。
