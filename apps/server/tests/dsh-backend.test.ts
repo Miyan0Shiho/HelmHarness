@@ -1397,3 +1397,46 @@ test('native approval survives an unclaimed client and reconnect until an explic
     await backend.dispose();
   }
 });
+
+test('native shell access and reading metadata follow actual completions without changing history', async () => {
+  const fake = new FakeService();
+  const backend = createDshBackend(fake);
+  const access = capture(backend, 'remoteAccess/follow', args({}));
+  const reading = capture(backend, 'sessionStatus/follow', args({}));
+  let reconnect: Capture | undefined;
+  try {
+    assert.deepEqual(access.items[0], { type: 'baseline', owner: true });
+    assert.deepEqual(reading.items[0], { type: 'baseline', items: [] });
+    await fake.createSession({ sessionId: 'reading', cwd: workspace });
+    const { run } = await fake.submit({ sessionId: 'reading', requestId: 'reading-request', text: 'hello' });
+    fake.emitAssistant('reading', run.runId, { content: 'complete' });
+    fake.emitTerminal('reading', run.runId, 'completed', null, 'stop');
+    await waitFor(() => reading.items.some(item => typeOf(item) === 'changed'
+      && objectOf(objectOf(item)['state'])['completedTurn'] === 1), 'reading completion');
+    const before = JSON.stringify(await fake.events({ sessionId: 'reading' }));
+    await backend.call('sessionStatus/mark', args({ sessionId: 'reading', action: { type: 'unread' } }), {
+      signal: new AbortController().signal,
+    });
+    await backend.call('sessionStatus/mark', args(['reading', { type: 'acknowledge', throughTurn: 99 }]), {
+      signal: new AbortController().signal,
+    });
+    const acknowledged = objectOf(objectOf(reading.items.at(-1))['state']);
+    assert.equal(acknowledged['readTurn'], 1);
+    assert.equal(acknowledged['manualUnread'], true);
+    await backend.call('sessionStatus/mark', args({ sessionId: 'reading', action: { type: 'read', throughTurn: 1 } }), {
+      signal: new AbortController().signal,
+    });
+    const read = objectOf(objectOf(reading.items.at(-1))['state']);
+    assert.equal(read['manualUnread'], false);
+    closeCapture(reading);
+    reconnect = capture(backend, 'sessionStatus/follow', args({}));
+    assert.deepEqual(arrayOf(objectOf(reconnect.items[0])['items']), [read]);
+    assert.equal(JSON.stringify(await fake.events({ sessionId: 'reading' })), before);
+    await assert.rejects(backend.call('sessionStatus/mark', args({ sessionId: 'reading', action: { type: 'read', throughTurn: -1 } }), {
+      signal: new AbortController().signal,
+    }), error => error instanceof DshBackendFailure && error.code === 'gateway/bad-request');
+  } finally {
+    closeCapture(access); closeCapture(reading); if (reconnect !== undefined) closeCapture(reconnect);
+    await backend.dispose();
+  }
+});

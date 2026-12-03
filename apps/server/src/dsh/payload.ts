@@ -103,6 +103,15 @@ export const approveRequestSchema = requestEnvelope(z.object({
   decision: z.enum(['approve', 'deny']),
 }).passthrough()).passthrough();
 
+const sessionReadActionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('unread') }),
+  z.object({ type: z.enum(['read', 'acknowledge']), throughTurn: z.number().int().nonnegative() }),
+]);
+export const sessionReadMarkSchema = z.union([
+  z.object({ sessionId: Id, action: sessionReadActionSchema }),
+  z.tuple([Id, sessionReadActionSchema]).transform(([sessionId, action]) => ({ sessionId, action })),
+]);
+
 const remoteEventOutcomeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('next') }).passthrough(),
   z.object({ kind: z.literal('result'), value: z.unknown().optional() }).passthrough(),

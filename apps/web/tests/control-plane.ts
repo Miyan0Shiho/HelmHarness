@@ -11,6 +11,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import type { Browser, BrowserContext, Page } from 'playwright'
+import { z } from 'zod'
+import { sessionRecordSchema, sessionViewSchema, type SessionRecord } from '../src/production/api.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webRoot = join(here, '..')
@@ -45,7 +47,7 @@ async function startHost(): Promise<{ child: ReturnType<typeof spawn>; url: stri
   }
   const line = stdout.split('\n').find(candidate => candidate.includes('HELM_FAKE_HOST_READY'))
   assert(line !== undefined, 'ready line')
-  const info = JSON.parse(line.slice(line.indexOf('{'))) as { url: string; pid: number }
+  const info = z.object({ url: z.string().url(), pid: z.number().int().positive() }).parse(JSON.parse(line.slice(line.indexOf('{'))))
   return { child, url: info.url, pid: info.pid, stderr: () => stderr }
 }
 
@@ -56,12 +58,10 @@ async function stopHost(child: ReturnType<typeof spawn>): Promise<number | null>
   return await exited
 }
 
-interface RestSession { sessionId: string; cwd: string; title: string | null }
-
-async function sessions(url: string): Promise<RestSession[]> {
+async function sessions(url: string): Promise<SessionRecord[]> {
   const response = await fetch(url + '/api/sessions')
   assert(response.ok, 'REST session list responds')
-  return await response.json() as RestSession[]
+  return z.array(sessionRecordSchema).parse(await response.json())
 }
 
 async function createNativeSession(page: Page, url: string, cwd: string): Promise<string> {
@@ -186,7 +186,7 @@ async function main(): Promise<void> {
     // 6. Compact remains reachable from the native session header.
     await page.locator('[data-helm-compact]').click()
     await page.getByText('已压缩').waitFor({ timeout: 10_000 })
-    const compacted = await fetch(host.url + '/api/sessions/' + sessionC).then(response => response.json()) as { checkpoint: unknown }
+    const compacted = sessionViewSchema.parse(await fetch(host.url + '/api/sessions/' + sessionC).then(response => response.json()))
     assert(compacted.checkpoint !== null, 'compact persisted a checkpoint')
 
     // 7. Narrow native settings and approval surfaces.

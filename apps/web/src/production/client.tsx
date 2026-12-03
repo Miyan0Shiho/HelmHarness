@@ -183,14 +183,14 @@ function HelmHarnessSettingsSection(): ReactNode {
           {info?.demo === true && <Tag tone="warning">受控模式 · demo</Tag>}
         </div>
         <p style={{ margin: 0, color: 'var(--dsw-alias-label-secondary)' }}>
-          配置本地 Harness 使用的 OpenAI 兼容端点。API key 只写入本机设置，不会回显。
+          配置 DeepSeek 模型服务、推理强度与上下文预算。
         </p>
       </header>
 
-      {!settings.hasApiKey && (
+      {!settings.hasApiKey && !info?.demo && (
         <div style={{ ...card, borderColor: 'var(--dsw-alias-state-warn-secondary)', background: 'var(--dsw-alias-state-warn-tertiary)' }} data-helm-no-key>
           <strong>尚未配置 API key</strong>
-          <div>保存一个 key 后即可发送消息。也可以继续修改模型、effort 和上下文预算，稍后再配置凭据。</div>
+          <div>填写 API key 后即可使用模型服务。</div>
         </div>
       )}
 
@@ -201,12 +201,12 @@ function HelmHarnessSettingsSection(): ReactNode {
             onChange={event => setProvider({ ...provider, baseUrl: event.target.value })} placeholder="https://api.deepseek.com" />
         </div>
         <div style={field}>
-          <label style={fieldLabel} htmlFor="helm-key">API key（只写不回显）</label>
+          <label style={fieldLabel} htmlFor="helm-key">API key</label>
           <Input id="helm-key" data-helm-setting-key type="password" autoComplete="new-password" value={keyInput}
             onChange={event => setKeyInput(event.target.value)}
             placeholder={settings.hasApiKey ? '已保存；输入新 key 以替换' : '尚未配置'} />
           <div style={row}>
-            <span style={hint}>凭据来源：{settings.credentialSource}{settings.hasApiKey ? ' · 已配置' : ' · 未配置'}</span>
+            <span style={hint}>{settings.hasApiKey ? '已配置' : '未配置'}</span>
             <Button size="sm" variant="ghost" data-helm-clear-key disabled={busy === 'clear' || !settings.hasApiKey}
               onClick={() => { void clearKey() }}>
               {busy === 'clear' ? '清除中…' : '清除密钥'}
@@ -484,17 +484,17 @@ function NewSessionAction(): ReactNode {
         onClose={() => setOpen(false)}
         title="新建会话"
         closeLabel="关闭"
-        description="指定本次会话的工作目录；相对路径由服务工作目录解析。留空使用默认工作区。"
+        description="指定本次会话的工作目录。留空使用默认工作区。"
         footer={(
           <div style={row}>
             <Button size="sm" variant="ghost" onClick={() => setOpen(false)}>取消</Button>
-            <Button size="sm" variant="primary" disabled={busy || cwd.trim() === ''} onClick={() => { void create() }}>
+            <Button size="sm" variant="primary" disabled={busy} onClick={() => { void create() }}>
               {busy ? '创建中…' : '创建会话'}
             </Button>
           </div>
         )}
       >
-        <div style={{ ...field, minWidth: 360 }}>
+        <div style={{ ...field, minWidth: 0, width: '100%' }}>
           <label style={fieldLabel} htmlFor="helm-new-cwd">工作目录</label>
           <Input id="helm-new-cwd" data-helm-new-cwd value={cwd} onChange={event => setCwd(event.target.value)}
             placeholder={defaultWorkspace === '' ? '绝对路径' : defaultWorkspace} />

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import { createApplication } from '../apps/server/src/application.ts';
@@ -18,6 +18,7 @@ mkdirSync(workspace); mkdirSync(secondWorkspace);
 const dataDir = join(directory, 'data');
 const checks: Record<string, boolean> = {};
 const errors: string[] = [];
+const consoleErrors: string[] = [];
 const externalRequests = new Set<string>();
 const create = (demo: boolean) => createApplication({
   dataDir, workspace, webRoot: join(root, 'apps/web'), demo, environment: {},
@@ -25,7 +26,9 @@ const create = (demo: boolean) => createApplication({
 });
 let application = await create(true);
 let address = await application.listen(0);
+console.log('release: application listening');
 const browser = await chromium.launch({ channel: 'chrome', headless: true });
+console.log('release: browser launched');
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
 await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
 await context.route('**/*', async route => {
@@ -36,7 +39,9 @@ await context.route('**/*', async route => {
   await route.continue();
 });
 const page = await context.newPage();
+console.log('release: page ready');
 page.on('pageerror', error => errors.push(error.message));
+page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
 page.setDefaultTimeout(15_000);
 
 async function until(test: () => boolean | Promise<boolean>, name: string): Promise<void> {
@@ -55,9 +60,24 @@ async function send(text: string): Promise<void> {
 }
 
 async function openSession(title: string): Promise<void> {
-  const row = page.getByRole('treeitem', { name: title, exact: true });
+  const record = (await application.service.listSessions()).find(item => item.title === title);
+  assert.ok(record, 'Known test session exists: ' + title);
+  const row = page.locator('[data-row-key="session:' + record.sessionId + '"]');
+  if (!await row.isVisible()) await page.getByRole('treeitem', { name: new RegExp('^' + basename(record.cwd) + '(?:\\s|$)') }).click();
   await row.click();
   await until(async () => (await row.getAttribute('aria-selected')) === 'true', 'active native session: ' + title);
+}
+
+async function createNativeSession(cwd: string, title: string) {
+  const before = new Set((await application.service.listSessions()).map(item => item.sessionId));
+  await page.getByRole('button', { name: '新建会话…', exact: true }).click();
+  await page.locator('[data-helm-new-cwd]').fill(cwd);
+  await page.locator('[data-helm-new-title]').fill(title);
+  await page.getByRole('button', { name: '创建会话', exact: true }).click();
+  await page.getByRole('button', { name: '创建会话', exact: true }).waitFor({ state: 'hidden' });
+  const created = (await application.service.listSessions()).find(item => !before.has(item.sessionId) && item.cwd === cwd);
+  assert.ok(created, 'A session was created through the native UI.');
+  return created;
 }
 
 async function clickNativeDecision(decision: 'allow' | 'reject'): Promise<void> {
@@ -84,13 +104,14 @@ const evidence: Record<string, unknown> = {
 
 try {
   assert.equal(application.service.info().demo, true);
-  const first = await application.service.createSession({ title: '原生审批验收', cwd: workspace });
-  await application.service.createSession({ title: '第二工作目录', cwd: secondWorkspace });
-  const view = () => application.service.getSession({ sessionId: first.sessionId });
   await page.goto(address);
-  await openSession('原生审批验收');
+  console.log('release: native shell loaded');
+  const first = await createNativeSession(workspace, '原生审批验收');
+  console.log('release: session created through UI');
+  const view = () => application.service.getSession({ sessionId: first.sessionId });
   await send('WRITE approved.txt\nApproved through the native DSH card.');
   await until(async () => (await view()).approvals.length === 1, 'first approval');
+  console.log('release: durable approval pending');
   await page.locator('[data-approval-key]').waitFor({ state: 'visible' });
   assert.equal(existsSync(join(workspace, 'approved.txt')), false);
   assert.match(await page.locator('[data-approval-key]').innerText(), /approved\.txt/);
@@ -103,10 +124,11 @@ try {
   await until(async () => (await view()).activity.kind === 'idle', 'approved run complete');
   assert.equal(readFileSync(join(workspace, 'approved.txt'), 'utf8'), 'Approved through the native DSH card.');
   checks.nativeApprovalAndReload = true;
+  console.log('release: native approval and reload passed');
 
   await send('WRITE rejected.txt\nMust never be written.');
   await until(async () => (await view()).approvals.length === 1, 'second pending approval');
-  await openSession('第二工作目录');
+  await createNativeSession(secondWorkspace, '第二工作目录');
   await send('WRITE second.txt\nSecond session only.');
   await until(async () => (await page.locator('[data-approval-key]').innerText()).includes('second.txt'), 'second session approval identity');
   await clickNativeDecision('allow');
@@ -173,12 +195,18 @@ try {
   evidence.status = 'passed'; evidence.javascriptErrors = errors; evidence.externalRequests = [...externalRequests];
 } catch (error) {
   evidence.status = 'failed'; evidence.failure = error instanceof Error ? error.message : 'Release verification failed.';
+  console.error(evidence.failure);
   process.exitCode = 1;
-  if (!page.isClosed()) await page.screenshot({ path: join(directory, 'failure.png') }).catch(() => {});
+  if (!page.isClosed()) await page.screenshot({ path: join(directory, 'failure.png'), timeout: 5_000 }).catch(() => {});
+  if (!page.isClosed()) writeFileSync(join(directory, 'failure-tree.yml'), await page.locator('body').ariaSnapshot({ timeout: 5_000 }).catch(() => 'Snapshot unavailable.'));
+  writeFileSync(join(directory, 'evidence.json'), JSON.stringify({ ...evidence, consoleErrors, javascriptErrors: errors }, null, 2) + '\n');
 } finally {
+  console.log('release: closing owned test resources');
   try { await context.tracing.stop({ path: join(directory, 'trace.zip') }); }
   finally { try { await browser.close(); } finally { await application.close(); } }
   evidence.finishedAt = new Date().toISOString();
+  evidence.consoleErrors = consoleErrors;
+  evidence.javascriptErrors = errors;
   writeFileSync(join(directory, 'evidence.json'), JSON.stringify(evidence, null, 2) + '\n');
   console.log(JSON.stringify({ status: evidence.status, checks, evidence: join(directory, 'evidence.json') }));
 }

@@ -26,6 +26,7 @@ import {
   parsePayload,
   projectionsRequestSchema,
   promptRequestSchema,
+  sessionReadMarkSchema,
   stateRequestSchema,
   waitRequestSchema,
   workspaceCreateRequestSchema,
@@ -58,6 +59,14 @@ interface EventClient {
   readonly clientId: string;
   readonly emit: (value: JsonValue) => void;
   readonly signal: AbortSignal;
+}
+
+interface SessionReadingState {
+  readonly sessionId: string;
+  readonly completedTurn: number;
+  readonly failed: boolean;
+  readonly readTurn: number;
+  readonly manualUnread: boolean;
 }
 
 interface ControlClient {
@@ -156,6 +165,8 @@ class DshBackendImpl implements DshBackend {
   private readonly stateClients = new Set<ObserveClient>();
   private readonly eventObserverClients = new Set<ObserveClient>();
   private readonly approvalFlows = new Map<string, ApprovalFlow>();
+  private readonly readingStates = new Map<string, SessionReadingState>();
+  private readonly readingClients = new Set<DshStreamOptions>();
   private readonly streamCleanups = new Set<() => void>();
   private readonly unsubscribeService: () => void;
   private readonly startedAt = new Date();
@@ -204,6 +215,8 @@ class DshBackendImpl implements DshBackend {
         case 'settings/describe':
           parsePayload(emptyRequestSchema, payload, 'settings/describe');
           return { writable: false, hasDocument: false, namespaces: [] };
+        case 'sessionStatus/mark':
+          return await this.markReading(payload);
         default:
           throw new DshBackendFailure(
             'gateway/unimplemented',
@@ -233,6 +246,17 @@ class DshBackendImpl implements DshBackend {
       switch (method) {
         case '$events':
           cleanup = this.openEvents(payload, options);
+          break;
+        case 'remoteAccess/follow':
+          parsePayload(emptyRequestSchema, payload, method);
+          options.emit({ type: 'baseline', owner: true });
+          cleanup = () => {};
+          break;
+        case 'sessionStatus/follow':
+          parsePayload(emptyRequestSchema, payload, method);
+          options.emit({ type: 'baseline', items: [...this.readingStates.values()].map(state => ({ ...state })) });
+          this.readingClients.add(options);
+          cleanup = () => { this.readingClients.delete(options); };
           break;
         case 'session/follow':
           cleanup = this.openFollow(payload, options);
@@ -293,6 +317,8 @@ class DshBackendImpl implements DshBackend {
     this.stateClients.clear();
     this.eventObserverClients.clear();
     this.approvalFlows.clear();
+    this.readingStates.clear();
+    this.readingClients.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -784,6 +810,45 @@ class DshBackendImpl implements DshBackend {
   private async ingestEvent(record: StoredRuntimeEvent): Promise<void> {
     const state = await this.stateFor(record.event.sessionId);
     await state.ready();
+    if (record.event.type !== 'run.status'
+      || record.event.status === 'running' || record.event.status === 'awaiting_approval') return;
+    const completed = state.snapshot().records.findLast(item => item.event.type === 'turn/end');
+    const data = completed?.event.data;
+    if (!isRecord(data)) return;
+    const turn = data['turn'];
+    if (typeof turn !== 'number') return;
+    const previous = this.readingState(record.event.sessionId);
+    if (turn <= previous.completedTurn) return;
+    const reason = data['reason'];
+    this.publishReading({ ...previous, completedTurn: turn, failed: isRecord(reason) && reason['kind'] === 'error' });
+  }
+
+  private readingState(sessionId: string): SessionReadingState {
+    return this.readingStates.get(sessionId) ?? {
+      sessionId, completedTurn: 0, failed: false, readTurn: 0, manualUnread: false,
+    };
+  }
+
+  private async markReading(payload: unknown): Promise<JsonValue> {
+    const { sessionId, action } = parsePayload(sessionReadMarkSchema, payload, 'sessionStatus/mark');
+    await this.service.getSession({ sessionId });
+    const previous = this.readingState(sessionId);
+    this.publishReading({
+      ...previous,
+      manualUnread: action.type === 'acknowledge' ? previous.manualUnread : action.type === 'unread',
+      readTurn: action.type === 'unread' ? previous.readTurn
+        : Math.max(previous.readTurn, Math.min(action.throughTurn, previous.completedTurn)),
+    });
+    return null;
+  }
+
+  private publishReading(state: SessionReadingState): void {
+    this.readingStates.set(state.sessionId, state);
+    for (const client of this.readingClients) {
+      if (client.signal.aborted) continue;
+      try { client.emit({ type: 'changed', state: { ...state } }); }
+      catch { /* A disconnected view cannot block another reader. */ }
+    }
   }
 
   private async sessionAdded(record: SessionRecord): Promise<void> {
