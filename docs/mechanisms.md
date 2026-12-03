@@ -2,7 +2,7 @@
 
 ## v0.1.0 原生审批与设置
 
-审批使用DSH的ui-approval消费者、Remote waterfall和composer卡片，本项目Runtime/Store继续拥有待决请求和副作用控制。只有明确的allowed-once/rejected答案触发服务决策；next、视图离开或框架错误表示尚未接管，不能替用户拒绝。完整输入保留在审批事件和wire reason中；结构化详情应从审批投影读取，因为审批发生在tool.started之前，聊天中此时还没有tool-call节点。刷新不依赖旧页面内存。
+审批使用DSH的ui-approval消费者、Remote waterfall和composer卡片，本项目Runtime/Store继续拥有待决请求和副作用控制。只有明确的allowed-once/rejected答案触发服务决策；next、视图离开或框架错误表示尚未接管，不能替用户拒绝。完整输入保留在持久审批事件与REST投影中；wire reason只保留动作/目标摘要，避免重复长内容挤占原生卡片。结构化详情应从审批投影读取，因为审批发生在tool.started之前，聊天中此时还没有tool-call节点。刷新不依赖旧页面内存。
 
 原生设置使用ui-settings-general容器，通过settings.section扩展HelmHarness模型页，数据仍由SettingsStore/REST验证保存。比较过完整兼容上游账户配置与本地模型分区，选择后者保持账户、计费与执行内核边界。Host的访问快照只列已实现的界面action；隐藏未实现菜单与工具是否获批是两个边界。文件写入/shell仍逐次审批，shell也不是OS沙箱。
 

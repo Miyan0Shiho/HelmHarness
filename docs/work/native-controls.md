@@ -8,7 +8,7 @@
 
 本轮只做审批与设置的原生化，不扩展文件树、审查、终端或浏览器。旧 `shell.overlay` 控制面板、重复审批/设置和常驻“Harness 控制”按钮已移除；停止使用原生 composer stop 并新增会话 header 停止入口，压缩在会话 header utilities，创建工作目录在 header leading 的原生 Modal；审批使用发布包 `@deepseek-ai/dsh-client-ui-approval` 的原生 composer 卡，设置进入发布包 `@deepseek-ai/dsh-client-ui-settings-general` 的原生设置导航/页面。数据仍走冻结 REST；没有新造浮窗冒充原生。
 
-受控浏览器验收已通过，覆盖原生审批显示/批准/拒绝/待审取消/跨会话/重连重发/审批时无 tool-call 的 REST 详情、设置保存/清除/origin 变更后 key 失效提示、虚构 key 不泄漏、390 宽长内容独立滚动、normal 无 key 窄屏引导，以及压缩通知的本次 id 过滤、历史重放抑制和 HTTP 返回前竞态。真实生产服务+SQLite+工具验收仍由主 Codex 独立完成，本轮没有读取真实 key、没有请求产品模型或余额。
+受控浏览器验收已通过，覆盖原生审批显示/批准/拒绝/待审取消/跨会话/重连重发/审批时无 tool-call 的 REST 详情、设置保存/清除/origin 变更后 key 失效提示、虚构 key 不泄漏、390 宽长内容独立滚动、normal 无 key 窄屏引导，以及压缩通知的本次 id 过滤、历史重放抑制和 HTTP 返回前竞态。真实服务+SQLite+工具的整合验收已由主Codex完成，最终报告见工作状态，本轮没有读取真实 key、没有请求产品模型或余额。
 
 ## 原生挂载契约
 
@@ -16,14 +16,14 @@
 - `@deepseek-ai/dsh-client-ui-settings-general` 才是真正的设置容器/壳：占用 `sidebar.settings`，渲染设置导航、面板、General，并声明 `settings.section` / `settings.notice` 等槽。
 - `@deepseek-ai/dsh-client-ui-settings-shell` 是 shell 命令超时/输出上限的设置页，不是设置容器；本轮没有用它冒充。
 - HelmHarness 模型页注册为 `settings.section`：`id=helmharness-models`，`order=20`，label `HelmHarness 模型`。无 key 引导注册为 `settings.notice`，点击直接 `openSettings('helmharness-models')`。
-- 设置壳的挂载受 `remoteAccess.whenAccess('settings/describe')` 门控。本机单用户 Host 在 boot injection 注入 `window.__DSH_REMOTE_ACCESS__={type:'baseline',owner:true}`（与上游 Host 的 owner baseline 相同）。发布包 `dsh-api-remote-access` 仍会打开 `remoteAccess/follow` 快照流；生产后端需要返回 owner baseline，否则 owner 答案虽由注入兜底，流失败会留下 console error。
+- 设置壳的挂载受 `remoteAccess.whenAccess('settings/describe')` 门控。最终Host只注入`owner:false,grants:[]`的保守基线，随后`remoteAccess/follow`提供已实现action的精确授权；设置依赖global settings/describe，不再用owner:true打开所有上游菜单。
 
 ## 前端实现
 
 修改文件：
 
 - `apps/web/package.json` / `apps/web/pnpm-lock.yaml`：新增 `@deepseek-ai/dsh-client-ui-approval` 与 `@deepseek-ai/dsh-client-ui-settings-general`，版本 `0.2.3-alpha.2`，保留 MIT 许可。
-- `apps/web/server/boot-graph.ts`：两行发布包加入 boot graph（29 个 npm 行 + 2 个本地插件）；注入 owner 访问基线。
+- `apps/web/server/boot-graph.ts`：两行发布包加入 boot graph（29 个 npm 行 + 2 个本地插件）；注入空grants访问基线，等待生产访问快照。
 - `apps/web/src/production/client.tsx`：本地插件改为原生控件集合：
   - `settings.section`：HelmHarness 模型页，origin/key/model/effort/context/output，key 只写不回显，保存/清除走 `PUT /api/settings`。
   - `settings.notice`：无 key 时在原生设置入口上方显示引导；保存/清除后通过窗口事件即时刷新。
@@ -47,9 +47,9 @@
 
 ## 后端契约（主分支 9bf91b6 已含 08c868d4，本分支 fixture 对齐）
 
-主分支更新：生产 `main` 显式 `approvalTransport=waterfall`，native reason 含完整 JSON 工具输入；20 项 wire 测试通过。本分支已 ff 到 `9bf91b6`，真实服务+SQLite+工具验收由主独立完成。
+主分支更新：生产`main`显式`approvalTransport=waterfall`，native reason仅含工具/路径/字节数摘要，完整输入由审批REST投影渲染为独立滚动详情；wire测试通过。本分支已 ff 到 `9bf91b6`，真实服务+SQLite+工具验收由主独立完成。
 
-1. `remoteAccess/follow`（stream）：首帧 `{ type: 'baseline', owner: true }`，随后保持不结束；或至少以 owner baseline 正常结束。否则设置壳的 `whenAccess` 依赖的流会报错。
+1. `remoteAccess/follow`（stream）：首帧`{type:'baseline',owner:false,grants:[...]}`，包含global settings/describe和已实现的session/workspace action；新会话通过upsert更新。未实现的rename/delete/fork/pin不授予。
 2. 审批 waterfall（Stream `$events`）：
    - 请求：`{ type: 'waterfall', event: 'approval/request', eventId, agentId: <sessionId>, request: { toolName, callId, reason } }`。
    - 回答：RPC `$events/result`，参数 `{ args: { clientId, eventId, outcome: { kind: 'result', value: 'allowed-once' | 'rejected' } } }`。
@@ -57,9 +57,9 @@
    - 新 `$events` client 建立时必须重发未决请求（事件 id 可重新生成；旧 id 收到结果应当被忽略或取消）。
    - 取消：向已投递 client 发 `{ type: 'cancel', eventId }`；会话停止/取消时必须撤回待审批。
    - `callId` 必须是持久化 toolCallId，前端才能关联会话 `tool/call` 渲染完整输入。
-   - `reason` 建议带完整可读工具输入（path/command/content）；即使详情渲染失败，原生卡标题仍可读。
+   - `reason`仅描述动作和目标摘要；完整输入从同一持久审批的REST投影读取。避免把长content重复塞进标题，掩盖结构化详情。详情读取失败时显示失败状态，不伪造参数。
 3. `settings/describe` 现有 `{ writable:false, hasDocument:false, namespaces:[] }` 足够；不需要 DSH settings 文档/凭据接口。
-4. **建议主后端在 `SessionView` 增加可选 `lastSeq`**（当前已 durable 的 seq 游标）。前端 schema 已支持该可选字段；存在时 SSE 从 `streamPath(sessionId, lastSeq)` 接流，避免每次打开都从 0 重放历史。没有该字段时前端仍靠 compactionId 过滤保证不弹假通知，但会重放历史事件，属性能/噪声问题。
+4. **SessionView.lastSeq已由主后端提供。** 游标在读取历史投影前取得，SSE从该cursor补流；服务端取query.after与Last-Event-ID的较大值，保留本次compactionId通知守卫。
 
 ## 验证与证据
 
@@ -83,8 +83,8 @@ pnpm verify
 ## 已知缺口
 
 - 本分支已 ff 到 `9bf91b6`；本轮 fixture 只证明前端契约与受控行为，不替代真实服务+SQLite+工具验收。
-- `SessionView.lastSeq` 尚未由主后端提供；前端已支持可选字段，未提供时仍从 0 重放并依赖 compactionId 过滤。
-- `remoteAccess/follow` owner baseline 仍建议主后端确认（本分支靠 boot injection + fixture）；如果主分支已实现，请以真实服务结果为准。
+- 主后端lastSeq已接线，真实reload证明after=238续流，没有历史通知。前端可选字段只为兼容旧fixture。
+- 生产访问基线已改为精确grants；fixture为单用户受控契约可保留owner:true，不能用来证明生产具备全部上游能力。
 - 设置页当前是 HelmHarness 自有的 REST 模型页，不复刻上游账户/计费/凭据 onboarding；这是有意范围。
 - 设置页中文文案直接写在本地插件中，未接上游 locale 字典；如需多语言应补 `ctx.locale.register`。
 - 原生设置壳还带出 General（语言/外观/版本等）；其上游配置表单在 `settings/describe` 为空时只读，不影响 HelmHarness 模型页。
@@ -97,14 +97,16 @@ pnpm verify
 - 受控 fixture 改动只在 `apps/web/server/fixture-backend.ts`、`production-rest-fixture.ts` 与 `tests/control-plane.ts`，不影响生产 runtime。
 - 旧 overlay 已删除，若需短期回退可取本分支父提交 `35a266e` 的 `client.tsx` 与测试，但需重新引入旧 REST 审批路径。
 
-## 工程建议（待主 Codex 审阅）
+## 工程建议与Codex取舍
 
 1. 把 `approval/request` 的跨重连重发做成后端明确不变量，并用 wire 级测试验证：新连接收到同一 pending、旧 eventId 结果被拒绝、cancel 后迟到的结果被丢弃。fixture 已有可复用路径。
 2. 后端要有一个“审批已投递 client”集合，不能广播给任意 `$events` 连接；本次 fixture 只做单用户简化，生产应保留 owner/资源校验。
-3. `reason` 与 `conversation.approval.detail` 双保险：后端 reason 仍应包含关键输入，前端详情只是增强；不要把授权判断放进 reason 文案。审批详情应始终以 sessionId+callId 的 REST approval 为准，chat tool-call 只作兜底；若后端未来改变审批时机，仍需保持 callId 与 approval input 同源。
-4. owner 访问基线应由 Host 注入而不是长期依赖前端 hack；当前 boot injection 是本地单用户 Host 的显式声明，生产后端补 `remoteAccess/follow` 后应保留注入并测试流失败降级。
+3. 后端reason保留关键目标摘要，完整输入从持久审批投影呈现；主审删去重复长JSON标题，不把授权判断放进reason文案。审批详情应始终以 sessionId+callId 的 REST approval 为准，chat tool-call 只作兜底；若后端未来改变审批时机，仍需保持 callId 与 approval input 同源。
+4. 主审未采用owner:true兜底：它会打开未实现菜单。最终注入空grants，后端发布精确动作；这是界面能力，不能代替工具审批。
 5. `conversation.approval.detail` 的 `priority: -1` 是发布包单槽遮蔽机制，不是 fork；升级 `ui-approval` / `ui-chat` 时需重新核对槽契约、slot 是否仍带 sessionId 以及 `ToolCallBlock` 形状。
 6. 窄屏下原生设置侧栏入口会隐藏。当前本地插件通过 `conversation.input.dock` 提供 normal 无 key 提示，并从 `settings.notice` 捕获设置壳 `openSettings`；这是 slot owner 提供的正式动作，不是 DOM/快捷键 hack。若上游未来提供更合适的 composer 入口，应优先迁移。
 7. 文档/包集计数随发布包变化更新；`vendor/dsh-web/package-set.json` 与 README 已加两包，后续升级需重新核对 integrity 与字体许可。
-8. `SessionView.lastSeq` 建议由主后端补齐并用 wire 测试锁定“打开已压缩会话不重放旧 compaction 事件”；前端已有可选消费，缺失时仅靠 compactionId 过滤，不改变正确性但会多传历史。
+8. lastSeq已在Store/Service提供，真实应用reload断言after>=最新持久游标；HTTP重连测试另覆盖固定query.after与更新Last-Event-ID并存。
 9. 从 slot owner 捕获设置打开动作时不要直接把函数传给 `useState`/状态 setter：React 会把函数当 lazy initializer/updater 调用，导致打开设置面板。本轮已用 `useState(() => opener)` / `setValue(() => opener)` 修正，并用“首屏不自动打开设置”的浏览器断言排查。
+
+主Codex已按本项目采纳审批时序、SSE游标/通知身份、输入源一致和函数状态包装建议；owner全授权建议按实际未实现能力改成精确grants。没有修改全局规则、skill或插件缓存。

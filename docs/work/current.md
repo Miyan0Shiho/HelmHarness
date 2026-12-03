@@ -2,17 +2,19 @@
 
 更新：2026-12-03。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`；分支 `codex/harness-foundation`；无远端，未推送或发布。
 
-## v0.1.0 收尾状态
+## v0.1.0 验收结果
 
-用户最新要求：“把审批和设置做了后，收敛成v.0.1.0”。本轮从干净提交 `35a266e` 完成：审批进入DSH原生composer卡片，模型配置进入“设置 → HelmHarness 模型”，独立浮层和重复入口已移除；会话工作目录、停止和压缩保留在原生header。文件树、变更审查、浏览器、交互终端不在本轮扩展范围。
+用户要求“把审批和设置做了后，收敛成v.0.1.0”。本轮从35a266e推进：审批进入DSH原生卡片，模型配置进入“设置 → HelmHarness 模型”，独立浮层和重复入口移除；会话cwd、停止和压缩留在原生header。不扩展文件树、变更审查、浏览器或交互终端。
 
-前端隔离分支 `codex/native-controls` 的 `13d7fe9/e31d30f` 已合入；执行会话 `deepseek:session-d91e1a99-f366-4f3f-94e2-9502a2e3437e` 已核实实际开工和产物。HUD新接口显式设置 `deepseek-account/deepseek-flash` + `reasoningEffort=low`；模型记录为Flash，实际请求头未另行读取。主负责人完成后端审批生命周期、宿主访问和会话阅读投影，并修复迁移中“压缩受理当完成、压缩中无法停止”的回归；会话SSE依旧只触发服务投影重读，旧会话和旧请求有身份/代次守卫。
+前端分支13d7fe9/e31d30f与复查修正4bd1b1d已合入。原DeepSeek执行会话在快进到9bf91b6后续改同一成果；HUD模型为deepseek-flash，启动显式low，未读取实际请求头，不将配置当全部运行证据。主Codex补齐原生waterfall生命周期、精确访问grants、lastSeq与Last-Event-ID续流、审批详情身份/JSON校验，并独立验收。
 
-`9bf91b6` 的 `pnpm check`（Runtime56+server63）与前端compat通过；真实服务/Runtime/SQLite/文件工具与Chrome报告 `output/v0.1.0/verification-GkIAfr/evidence.json` 的9项检查通过、0控制台/脚本错误、0非本地资源请求。但独立复查指出该报告只证明审批reason里的完整JSON，未证明结构化详情；压缩只到skipped、没有检查点。该旧报告不作为这两项最终完成证据。
+**最终业务源码b43011e已通过：** `pnpm check`包含Runtime56+server63共119项行为测试、架构正负例、类型及文档检查；`pnpm check:compat`包含隔离正负例和真实前端fixture浏览器路径。真实服务/Runtime/SQLite/文件工具与Chrome报告为`output/v0.1.0/verification-TTfpqJ/evidence.json`，15项全true、0脚本/console错误、0非本地browser资源请求，2026-12-03 21:40:30北京时间完成。
 
-独立复查来自 `deepseek:session-df3de47f-81c9-45f4-b5c1-67dda396295e`：无S1，2项S2、4项S3。正在修正审批详情对未开始工具节点的错误依赖、历史压缩事件假通知、origin变更清key提示、窄屏无key引导；前端由原执行者在快进到9bf91b6的隔离分支续改。主分支`cfd0180`已增加SessionView.lastSeq和精确原生action grants，停止将未实现的工作区/会话操作展示为可用；37项相关服务测试和类型通过。真实应用验收脚本增加长审批390截图、完成检查点、摘要后续行、停止压缩保留历史和旧检查点，待前端产物整合后运行。
+实际证据包括：审批前4123字节完整输入来自REST审批投影而非未开始的工具节点；390动画结束、抽屉收起后批准按钮trial可操作，刷新后明确批准才写文件；跨会话拒绝与待审取消；流式停止后正文恢复；手动压缩写checkpoint（cutIndex14，估算6357→1715，完整历史16条不变），下一请求确实携摘要；第二次压缩在Provider内暂停，经UI停止后旧checkpoint与完整历史逐字不变；reload以after=238续流且无历史假通知；origin清key提示、设置清除/重启、normal无key390入口实际打开原生设置。
 
-本地版本标签尚未建立。已有4次真实API授权已用完，本轮没有追加真实模型请求。正常产品实例4317仍是上一已构建版本；本轮收尾完成后再重启，只读配置、不发送模型任务。
+独立复查初轮发现2项S2、4项S3，主已修正并取得上述实际证据；同一只读复查会话正在做最终收口。旧GkIAfr只有reason JSON与compaction.skipped，已被TTfpqJ取代；rhfUAd的新页视口错误、Mxt7ik的抽屉动画等待错误均为保留的失败验收，不混入最终通过。
+
+本地版本标签待最终记录提交建立。4次真实API授权已在前轮全部用完，本轮零产品模型/余额请求。正常4317实例已确认无活动run并重启到最终构建，公开info为demo=false/configured=true；只读页面与配置，不发送模型任务。
 
 ## 目标、授权与当前结论
 
