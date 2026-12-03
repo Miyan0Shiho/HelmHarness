@@ -14,3 +14,7 @@ playwright-report/
 *.sqlite-shm
 *.sqlite-wal
 coverage/
+
+# Generated local verification artifacts
+.artifacts/
+output/
