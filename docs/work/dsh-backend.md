@@ -1,6 +1,6 @@
 # DSH 生产 wire 适配
 
-更新：2026-12-03。工作树 `../.worktrees/HelmHarness/dsh-backend`，分支 `codex/dsh-backend`，输入提交 `17c0a23`，成果提交 `c5a6bad`（实现）、`c551fe0`（持久身份字段修正），本文件随后单独提交。
+更新：2026-12-03。工作树 `../.worktrees/HelmHarness/dsh-backend`，分支 `codex/dsh-backend`，输入提交 `17c0a23`，成果提交 `c5a6bad`（实现）、`c551fe0`（持久身份字段修正），本文件随后单独提交。依赖已由主仓库 `ae681a0`（Runtime 事件身份）、`0bbc702`/`6a5a8ba`（SQLite 可选字段）、`b3d4edd`（服务/适配整合）落地。
 
 本文件记录 [FrontendBackend](../../apps/web/server/backend.ts) 的生产实现边界、验证证据和待整合项。当前产品状态见[当前工作](current.md)，模块边界见[架构](../../ARCHITECTURE.md)，运行命令见[开发说明](../development.md)。
 
@@ -159,19 +159,20 @@ const backend: FrontendBackend = createDshBackend(service, {
 - 订阅清理、pagination、workspace baseline/upsert、`$events` added/activity、control projection 更新。
 - Web `BackendFailure` 工厂保留 wire code。
 
-另外用**真实** `apps/server/src/service.ts`（主协调当前未提交实现，只读引用）、真实 Runtime、真实 SQLite 和脚本 provider 做了两次一次性 smoke（脚本在 `/tmp`，不提交、不进入仓库检查）：
+另外用**真实**主仓库 `apps/server/src/service.ts`、真实 Runtime、真实 SQLite 和脚本 provider 做了三次一次性 smoke（脚本在 `/tmp`，不提交、不进入仓库检查）。主仓库已合入 `ae681a0`（事件身份字段）、`0bbc702`/`6a5a8ba`（SQLite 可选字段）与 `b3d4edd`（服务/适配整合）：
 
 1. 文本回合：durable `turn/start,user/message,step/start,assistant/message,step/end,turn/end`；wire seq 0–5；8 个 live frame（revision 1–8）；终态 completed；`state.running=false`；provider 只调用 1 次。
 2. 工具与审批：`write_file` 触发真实审批；`$events` waterfall 收到 `write_file`/`call-write-1`；`$events/result` `allowed-once` 经 `service.approve` 放行后真实写文件；durable 序列含 `tool/call`、`tool/result`、第二个 step 和终态 completed；文件内容为批准内容；provider 调用 2 次。
+3. 持久身份与跨设置重建：真实 Runtime 写出的 user message source 为 `{kind:'user',rpcId:'persisted-real-req'}`，assistant source 为 `{kind:'model',provider:'scripted',model:'deepseek-flash'}`；dispose 后把 settings 模型改为 `deepseek-changed`，新 Backend 重建的完整 records 与旧 Backend 逐字节相等。
 
-这两次 smoke 证明适配层能与真实服务/Runtime/工具闭环协作，但不等于浏览器产品验收。
+这三次 smoke 证明适配层能与真实服务/Runtime/工具/身份字段闭环协作，但不等于浏览器产品验收。
 
 ## 未验证边界
 
 - **原生浏览器中的 DSH UI 未验收**。主协调负责浏览器会话；本工作树没有启动整合后的 Web host。审批卡、输入框、会话列表、模型选择器、workspace 行的实际渲染与交互仍需真实浏览器操作证据。
 - **审批 UI 的 agent scope 未在浏览器核实**。适配层用 `agentId = sessionId` 发送 waterfall；客户端理论上会 `retainAgentScope` 并在该 Session 注册审批卡。若浏览器显示不出审批卡，应报告为协议/身份缺口，而不是把服务端 waterfall 成功当作 UI 验收。
-- **新身份字段依赖主协调的 Runtime/SQLite 合并**。适配层已读取 `message.user.requestId`、`message.assistant.model/providerId`；主协调的 Runtime 尚未合并到本工作树时，真实 smoke 产生的旧事件仍走 `{kind:'user'}` 与 provider/model `unknown` fallback。合并后无需再改适配层；旧事件保持 fallback，不重写历史。
-- **字段位置按事件顶层解析**。当前 schema 读取 `record.event.requestId/model/providerId`。若主协调最终把字段放进 `event.message`，需要同步改一行 schema；本分支未擅自猜测两种位置。
+- **依赖已落地，本分支未合并整套 main**。主仓库已合入 `ae681a0` 与 SQLite 可选字段；本工作树仍以旧 Runtime 类型编译，用本地 Zod 读取事件顶层字段。真实 smoke 用主仓库代码验证了字段消费与重建一致性。旧事件仍走 `{kind:'user'}` 与 provider/model `unknown` fallback，不重写历史。
+- **字段位置已确认在事件顶层**。`ae681a0` 将 `requestId` 放在 `UserMessageEvent`、`model/providerId` 放在 `AssistantMessageEvent`，与本分支 `record.event.*` 的 Zod schema 一致；若未来移动字段才需要改 schema。
 - **未接真实模型 API**。所有验证使用 fake `HarnessService` 或脚本 provider；没有读取凭据、没有付费请求。
 - **未验证 `session/wait`、`observeEvent`、`observeProjections` 在原生 UI 的实际调用路径**。实现了协议形状，但当前 Web 包是否使用这些入口未逐项核对。
 
