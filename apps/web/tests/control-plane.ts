@@ -61,6 +61,20 @@ async function panelText(page: Page): Promise<string> {
   return (await page.locator('[data-helm-control]').innerText()).replace(/\s+/gu, ' ').trim()
 }
 
+async function activeSession(page: Page): Promise<string> {
+  const value = await page.locator('[data-helm-control]').getAttribute('data-helm-active-session')
+  assert(typeof value === 'string' && value !== '', 'active session id is exposed')
+  return value
+}
+
+async function waitActive(page: Page, sessionId: string): Promise<void> {
+  await page.waitForFunction(
+    (expected) => document.querySelector('[data-helm-control]')?.getAttribute('data-helm-active-session') === expected,
+    sessionId,
+    { timeout: 10_000 },
+  )
+}
+
 async function main(): Promise<void> {
   mkdirSync(outDir, { recursive: true })
   const host = await startHost()
@@ -91,34 +105,105 @@ async function main(): Promise<void> {
     assert(text.includes(cwd) || text.includes('默认工作区'), 'workspace context is shown')
     assert(!text.includes('danger-full-access'), 'no danger-full-access control is exposed')
 
-    const inputs = page.locator('[data-helm-control] input')
-    await inputs.nth(0).fill(cwd)
-    await inputs.nth(1).fill(title)
+    const sessionInputs = page.locator('[data-helm-control] input')
+    await sessionInputs.nth(0).fill(cwd)
+    await sessionInputs.nth(1).fill(title)
     await page.getByRole('button', { name: '创建会话' }).click()
     await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 15_000 })
+    const sessionA = await activeSession(page)
     text = await panelText(page)
-    assert(text.includes('待审批 · 1'), 'pending approval is shown')
+    assert(text.includes('待审批 · 1'), 'pending approval is shown for the active session')
     assert(text.includes('已连接'), 'session projection stream is connected')
     assert(text.includes('write_file'), 'approval names the tool')
     assert(text.includes('approval-demo.txt') && text.includes('approval fixture content'), 'approval shows concrete file content')
     await page.screenshot({ path: join(outDir, 'control-desktop.png'), fullPage: true })
 
+    // Closing the panel must not hide an awaiting approval: the launcher keeps a count.
+    await page.getByRole('button', { name: '关闭' }).click()
+    await page.locator('[data-helm-approval-badge]').waitFor({ timeout: 10_000 })
+    assert((await page.locator('[data-helm-approval-badge]').innerText()).includes('待审批 1'), 'closed panel exposes pending approval')
+    assert(await page.locator('[data-helm-control] > section').count() === 0, 'panel is actually closed')
+    await page.getByRole('button', { name: 'Harness 控制' }).click()
+    await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 10_000 })
+
+    // A second session becomes active; native sidebar switching must retarget the panel.
+    const sessionInputsAgain = page.locator('[data-helm-control] input')
+    await sessionInputsAgain.nth(0).fill(cwd)
+    await sessionInputsAgain.nth(1).fill(title + ' 2')
+    await page.getByRole('button', { name: '创建会话' }).click()
+    await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 15_000 })
+    const sessionB = await activeSession(page)
+    assert(sessionB !== sessionA, 'creating a native session moves the active target')
+    text = await panelText(page)
+    assert(text.includes('待审批 · 1'), 'new active session shows its own approval')
+
+    await page.locator('[data-row-key="session:' + sessionA + '"]').click()
+    await waitActive(page, sessionA)
+    text = await panelText(page)
+    assert(text.includes('approval-demo.txt'), 'sidebar switch restores the first session approval')
     await page.getByRole('button', { name: '批准一次' }).click()
     await page.getByText('无待审批').waitFor({ timeout: 10_000 })
     text = await panelText(page)
-    assert(text.includes('空闲'), 'approval leaves the session idle')
-    assert(!text.includes('批准一次'), 'approved request is removed')
+    assert(text.includes('空闲'), 'approval applies to the first (active) session')
+
+    await page.locator('[data-row-key="session:' + sessionB + '"]').click()
+    await waitActive(page, sessionB)
+    await page.getByRole('button', { name: '拒绝' }).waitFor({ timeout: 10_000 })
+    await page.getByRole('button', { name: '拒绝' }).click()
+    await page.getByText('无待审批').waitFor({ timeout: 10_000 })
+    text = await panelText(page)
+    assert(text.includes('空闲'), 'deny applies to the second (active) session')
 
     await page.getByRole('button', { name: '压缩' }).click()
     await page.getByText('已有压缩检查点').waitFor({ timeout: 10_000 })
     text = await panelText(page)
     assert(text.includes('压缩中') || text.includes('已有压缩检查点'), 'compact result is visible')
+    await page.getByRole('button', { name: '停止' }).click()
+    await page.getByText('无待审批').waitFor({ timeout: 10_000 })
+    await page.waitForFunction(
+      () => (document.querySelector<HTMLElement>('[data-helm-session-control]')?.innerText ?? '').includes('空闲'),
+      null,
+      { timeout: 10_000 },
+    )
+
+    // A run stop remains available as well.
+    await page.getByRole('button', { name: '会话与工作区' }).click()
+    await page.locator('[data-helm-control] input').nth(0).fill(cwd)
+    await page.locator('[data-helm-control] input').nth(1).fill(title + ' 3')
+    await page.getByRole('button', { name: '创建会话' }).click()
+    await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 15_000 })
+    await page.getByRole('button', { name: '停止' }).click()
+    await page.getByText('无待审批').waitFor({ timeout: 10_000 })
+    text = await panelText(page)
+    assert(text.includes('空闲'), 'run stop returns the session to idle')
+
+    const beforeNativeNew = await activeSession(page)
+    await page.getByRole('button', { name: '新建会话' }).first().click()
+    await page.waitForFunction(
+      (previous) => {
+        const current = document.querySelector('[data-helm-control]')?.getAttribute('data-helm-active-session')
+        return typeof current === 'string' && current !== '' && current !== previous
+      },
+      beforeNativeNew,
+      { timeout: 10_000 },
+    )
+    const nativeNewSession = await activeSession(page)
+    assert(nativeNewSession !== beforeNativeNew, 'native New Session retargets the control plane')
+
+    await page.reload({ waitUntil: 'load', timeout: 30_000 })
+    await page.locator('[data-composer-input][contenteditable="true"]').last().waitFor({ timeout: 25_000 })
+    await page.getByRole('button', { name: 'Harness 控制' }).click()
+    await page.locator('[data-helm-control]').waitFor({ timeout: 10_000 })
+    const afterReload = await activeSession(page)
+    const panelSession = await page.locator('[data-helm-session-control]').getAttribute('data-helm-session-id')
+    assert(afterReload !== undefined && afterReload !== '', 'refresh restores an active session')
+    assert(panelSession === afterReload, 'panel targets the active session after refresh')
 
     await page.getByRole('button', { name: '模型与输出' }).click()
     await page.waitForTimeout(300)
     const keyInput = page.locator('[data-helm-control] input[type="password"]')
     await keyInput.fill(secret)
-    await page.getByRole('button', { name: '显式保存' }).click()
+    await page.getByRole('button', { name: '保存设置' }).click()
     await page.getByText('设置已保存').waitFor({ timeout: 10_000 })
     assert(await keyInput.inputValue() === '', 'saved key input is cleared')
     assert(!(await page.content()).includes(secret), 'saved key is not retained in the DOM')
@@ -129,26 +214,6 @@ async function main(): Promise<void> {
     await page.getByText('已清除保存的 API key').waitFor({ timeout: 10_000 })
     text = await panelText(page)
     assert(text.includes('凭据来源：none · 未配置'), 'cleared credential source is shown')
-
-    await page.getByRole('button', { name: '会话与工作区' }).click()
-    const sessionInputs = page.locator('[data-helm-control] input')
-    await sessionInputs.nth(0).fill(cwd)
-    await sessionInputs.nth(1).fill(title + ' 2')
-    await page.getByRole('button', { name: '创建会话' }).click()
-    await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 15_000 })
-    await page.getByRole('button', { name: '拒绝' }).click()
-    await page.getByText('无待审批').waitFor({ timeout: 10_000 })
-    text = await panelText(page)
-    assert(text.includes('空闲'), 'deny returns the session to idle')
-
-    await sessionInputs.nth(0).fill(cwd)
-    await sessionInputs.nth(1).fill(title + ' 3')
-    await page.getByRole('button', { name: '创建会话' }).click()
-    await page.getByRole('button', { name: '批准一次' }).waitFor({ timeout: 15_000 })
-    await page.getByRole('button', { name: '停止' }).click()
-    await page.getByText('无待审批').waitFor({ timeout: 10_000 })
-    text = await panelText(page)
-    assert(text.includes('空闲'), 'stop returns the session to idle')
 
     await page.setViewportSize({ width: 390, height: 844 })
     await sleep(400)
@@ -189,6 +254,11 @@ async function main(): Promise<void> {
         approvedOnce: true,
         denied: true,
         stopped: true,
+        stoppedCompaction: true,
+        approvalBadgeWhenClosed: true,
+        nativeSidebarSwitch: true,
+        nativeNewSession: nativeNewSession !== beforeNativeNew,
+        refreshFollowsActive: afterReload !== undefined && afterReload !== '',
         compacted: true,
         keyWriteOnlyCleared: true,
         keyCleared: true,

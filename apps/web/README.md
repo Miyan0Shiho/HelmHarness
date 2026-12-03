@@ -58,6 +58,12 @@ uses only the frozen REST contract:
 - `GET /api/sessions/:id/stream?after=0` — SSE triggers one debounced projection
   re-read per burst; the plugin holds no run state machine
 
+The control plane follows the native main-pane binding
+(`ctx.uiSession.adapter.current`) with `useSyncExternalStore`; native sidebar
+switches, new sessions, and refresh retarget it. No local selected-session state
+exists. When the panel is closed, an awaiting-approval active session keeps a
+visible `待审批 N` launcher badge. No active session disables the actions.
+
 Session navigation uses the native DSH services: after REST create, the plugin
 calls `ctx.sessions.refresh()` and `ctx.uiWorkspace.openSession(id)`. No URL
 session route was found in the installed client closure.
@@ -97,5 +103,6 @@ interface FrontendBackend {
 
 `pnpm test:e2e` covers the real shell input/stream/termination and origin policy.
 `pnpm test:control` covers the production control plane against the controlled
-REST fixture: create/open, approval approve/deny, stop, compact, write-only key
+REST fixture: create/open, native sidebar switching, approval badge while
+closed, approve/deny, run and compaction stop, compact, write-only key
 save/clear, 390px width. Artifacts are in `test-results/product-web/`.
