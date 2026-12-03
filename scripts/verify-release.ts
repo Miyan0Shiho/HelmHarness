@@ -298,10 +298,12 @@ try {
   cleanPage.on('pageerror', error => errors.push(error.message));
   cleanPage.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
   await cleanPage.goto(address);
-  await cleanPage.getByRole('button', { name: '配置模型', exact: true }).first().waitFor({ state: 'visible' });
+  const configure = cleanPage.locator('[data-helm-narrow-settings]').getByRole('button');
+  await configure.waitFor({ state: 'visible' });
   await cleanPage.screenshot({ path: join(directory, 'unconfigured-390.png') });
   checks.unconfiguredAt390 = true;
-  await openSettings(cleanPage);
+  await configure.click();
+  await cleanPage.locator('[data-helm-settings]').waitFor({ state: 'visible' });
   assert.equal(await cleanPage.getByLabel(/^API key/).inputValue(), '');
   checks.settingsSurviveRestart = true;
   assert.deepEqual(errors, []); assert.deepEqual(consoleErrors, []); assert.deepEqual([...externalRequests], []);

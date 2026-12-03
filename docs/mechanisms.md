@@ -1,5 +1,15 @@
 # 当前机制与面试追问
 
+## v0.1.0 原生审批与设置
+
+审批使用DSH的ui-approval消费者、Remote waterfall和composer卡片，本项目Runtime/Store继续拥有待决请求和副作用控制。只有明确的allowed-once/rejected答案触发服务决策；next、视图离开或框架错误表示尚未接管，不能替用户拒绝。完整输入保留在审批事件和wire reason中；结构化详情应从审批投影读取，因为审批发生在tool.started之前，聊天中此时还没有tool-call节点。刷新不依赖旧页面内存。
+
+原生设置使用ui-settings-general容器，通过settings.section扩展HelmHarness模型页，数据仍由SettingsStore/REST验证保存。比较过完整兼容上游账户配置与本地模型分区，选择后者保持账户、计费与执行内核边界。Host的访问快照只列已实现的界面action；隐藏未实现菜单与工具是否获批是两个边界。文件写入/shell仍逐次审批，shell也不是OS沙箱。
+
+迁移回归暴露了“压缩受理就显示成功”：header应以SSE持久终态和服务投影呈现结果，压缩中仍可停止。fixture此前在受理时立即给检查点且永不完成，会使错误UI也通过；已改为started→completed/cancelled，并保留未完成不能宣称成功的行为断言。界面只合并重读投影，不另建运行状态机，旧会话和旧请求结果受身份/代次约束。
+
+可以追问：为什么断线不是用户拒绝？为什么原生UI不等于复用执行内核？如何保证设置更新不改变正在运行的配置？为什么界面action不代表工具可任意执行？如何让测试替身暴露“受理与完成混淆”的错误？证据与被测版本见[工作状态](work/current.md)和[原生前端成果](work/native-controls.md)。
+
 ## 凭据为什么要绑定 origin
 
 环境变量的名字并不证明 key 属于哪一家服务。只根据 OPENAI_API_KEY 自动填充一个自定义地址，可能把凭据发给错误端点；保存后重启尤其容易再次触发这个问题。

@@ -2,7 +2,7 @@
 
 ## 2026-12-03 重启后的实际采用
 
-当前为Node 26.14、pnpm 11.7、TypeScript 6、Fastify 5、better-sqlite3 13与OpenAI Node SDK 7.68；内核使用Vitest，服务端使用Node test，浏览器使用Playwright。前端保留DSH alpha.2已验证的React 18.3.1/Vite 6.4.3，在apps/web使用独立锁文件。没有采用Drizzle、Tailwind、ESLint/Prettier或@fastify/sse作为当前实现层；实际命令以开发说明与package清单为准。DSH聊天使用HTTP/WS，REST控制面另用SSE。
+当前为Node 26.14、pnpm 11.7、TypeScript 6、Fastify 5、better-sqlite3 13与OpenAI Node SDK 7.68；内核使用Vitest，服务端使用Node test，浏览器使用Playwright。前端保留DSH alpha.2已验证的React 18.3.1/Vite 6.4.3，在apps/web使用独立锁文件。没有采用Drizzle、Tailwind、ESLint/Prettier或@fastify/sse作为当前实现层；实际命令以开发说明与package清单为准。DSH聊天使用HTTP/WS，原生设置分区与header操作使用REST，状态提示另用SSE。
 
 以下为清理前的选型与预实验历史，不能覆盖本段的当前采用。
 

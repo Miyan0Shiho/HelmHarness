@@ -6,7 +6,7 @@
 
 比较了两种内核结构：由 HTTP/DSH 路由分别维护运行、审批和工具状态，或由独立 Runtime 统一拥有运行状态、路由只适配命令与事件。采用后者，使取消、结果配对、恢复和压缩只有一个负责者，避免浏览器、路由与后台循环竞争状态。
 
-前端比较 B（保留 DSH 前端容器，适配 boot/RPC/流）与 A（保留 ChatView/InputBar 等功能组件，替换服务入口）。已通过B的启动、静态隔离和真实浏览器门禁，采用固定alpha.2发布包，当前29行boot graph含27个发布client入口与2个本地插件。A保留为证据驱动的替代路径。模块兼容、内核独立与实际验证分别核对；发布包身份不等同研究源码SHA。
+前端比较 B（保留 DSH 前端容器，适配 boot/RPC/流）与 A（保留 ChatView/InputBar 等功能组件，替换服务入口）。已通过B的启动、静态隔离和真实浏览器门禁，采用固定alpha.2发布包，当前31行boot graph含29个发布client入口与2个本地插件。v0.1.0加入原生ui-approval与ui-settings-general；模型配置作为原生设置分区扩展。A保留为证据驱动的替代路径。发布包身份不等同研究源码SHA。
 
 ## 模块与写入边界
 
@@ -40,9 +40,11 @@
 
 ## 实际接线与额外约束
 
-DSH聊天通过HTTP unary和 `/api/remote.mux` WebSocket；本地控制面通过REST与SSE命名record事件读取同一服务投影。Fastify在JSON解析前把DSH RPC原始流交给transport；REST的settings精确路径不能吞掉DSH settings/describe。
+DSH聊天与原生审批通过HTTP unary和 `/api/remote.mux` WebSocket；原生设置分区通过REST保存模型配置，会话header操作通过REST与SSE命名record事件读取同一服务投影。Fastify在JSON解析前把DSH RPC原始流交给transport；REST的settings精确路径不能吞掉DSH settings/describe。
 
-审批由REST控制面拥有；DSH waterfall仅在明确安装原生审批接管者后opt-in，避免无人接管的next自动拒绝请求。控制面跟随native focused/main session，丢弃旧会话迟到请求，不自行维护run状态机。
+生产入口显式启用DSH waterfall，审批由原生composer卡片接管；工具名、完整输入和审批ID仍来自本项目服务。只有allowed-once/rejected的明确答案才能解决审批；next、视图离开或框架错误保留pending，重连可重发。REST审批端点保留给API调用，不再有重复UI入口。会话header操作跟随native sessionId，以身份和请求代次丢弃迟到响应，不自行维护run状态机。压缩的请求受理、运行中和完成分开显示，运行中保留停止入口。
+
+本地Host经共享Host/Origin准入后只发布已实现action的精确访问快照；owner=false不代表远程用户或OS权限降级，而是让上游UI隐藏未实现的工作区改名/删除、会话fork/pin等操作。工具审批仍由Runtime/Store独立控制。SessionView.lastSeq在历史投影之前读取，以该游标续接SSE允许少量重读而不遗漏并发追加；通知还须绑定本次compactionId，不能把历史重放当作新操作。原生会话已读标记属于当前Host内存投影，完成轮次从持久日志的wire投影派生，标记操作不改模型历史；重启恢复执行历史与保留已读提醒分别处理。
 
 Store seq从1起，DSH wire seq从0起；wire是可重建的视图。requestId、model、providerId写在持久消息事件上，重启不从当前设置或内存RPC映射补造历史身份。取消后从已持久delta构造interrupted部分消息，只用于UI，工具参数不从半流执行。
 
