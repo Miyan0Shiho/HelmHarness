@@ -12,8 +12,9 @@
     "start": "node server/host.ts",
     "test:e2e": "node tests/e2e.ts",
     "check:isolation": "node scripts/check-isolation.ts",
-    "verify": "tsc --noEmit && node scripts/check-isolation.ts && node tests/e2e.ts",
-    "typecheck": "tsc --noEmit"
+    "verify": "tsc --noEmit && node scripts/check-isolation.ts && node scripts/isolation-negative.ts && node tests/e2e.ts",
+    "typecheck": "tsc --noEmit",
+    "test:isolation-negative": "node scripts/isolation-negative.ts"
   },
   "dependencies": {
     "@deepseek-ai/dsh-client-ui-sidebar": "0.2.3-alpha.2",

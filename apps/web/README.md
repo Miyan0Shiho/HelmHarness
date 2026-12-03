@@ -5,12 +5,18 @@ compiled by this package, served by a local controlled fake backend.
 
 ```
 apps/web
-├─ src/main.ts          real AppWebEntry shell entry (same as upstream apps/web)
-├─ server/boot-graph.ts composes window.__DSH_BOOT__ from published packages
-├─ server/fake-host.ts  boot injection, /plugins, /api RPC, /api/remote.mux streams
-├─ server/host.ts       CLI starter
+├─ src/main.ts              real AppWebEntry shell entry
+├─ src/brand/client.js      local client plugin filling sidebar.brand.mark/name
+├─ server/contracts.ts      JSON types + Zod RPC/mux/manifest/payload schemas
+├─ server/backend.ts        FrontendBackend wire boundary + BackendFailure
+├─ server/boot-graph.ts     window.__DSH_BOOT__ from published packages + brand row
+├─ server/frontend.ts       generic boot/static/RPC/mux transport + admission
+├─ server/fixture-backend.ts scripted Session/model fixture (test only)
+├─ server/fake-host.ts      http.Server + generic transport + fixture backend
+├─ server/host.ts           CLI starter
 ├─ scripts/check-isolation.ts
-└─ tests/e2e.ts         real Chrome acceptance + artifacts
+├─ scripts/isolation-negative.ts
+└─ tests/e2e.ts             real Chrome acceptance + artifacts
 ```
 
 ## Run
@@ -21,8 +27,7 @@ Use Node 26.14.0 (the repository baseline) and pnpm 11.7.0.
 export PATH=/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin:$PATH
 pnpm install
 pnpm build
-pnpm typecheck       # tsc --noEmit
-pnpm verify          # typecheck + static isolation + Playwright acceptance
+pnpm verify          # tsc + isolation + negative control + Playwright
 ```
 
 Manual start on port 4319:
@@ -36,6 +41,37 @@ pnpm start
 Choose a port and JSONL evidence log with `HELM_FAKE_PORT` and
 `HELM_FAKE_LOG`. Bind address is always `127.0.0.1`.
 
+## Transport exports
+
+`server/frontend.ts` exports `createWebFrontend(options)`:
+
+- `options.distDir`, `options.packageRoot`, `options.backend`
+- `options.allowRequest?: (info: FrontendRequestInfo) => boolean`
+- `options.onEvent?: (event: FrontendEvent) => void` (optional evidence hook)
+- returns `{ graph, packages, handleHttp(req,res), attach(server), close() }`
+
+`attach(server)` adds the `/api/remote.mux` upgrade listener and returns a
+detach function. `handleHttp` writes the response itself; a Fastify wildcard
+hijack must pass the frontend-relative `req.url` before any body is consumed.
+`close()` closes the WebSocket server and detaches; the caller owns the HTTP
+server lifecycle.
+
+The backend contract is exactly:
+
+```ts
+interface FrontendBackend {
+  call(method: string, payload: unknown, options: { signal: AbortSignal }): Promise<JsonValue>
+  openStream(method: string, payload: unknown, options: {
+    emit: (value: JsonValue) => void
+    end: (error?: StreamError) => void
+    signal: AbortSignal
+  }): () => void
+}
+```
+
+`server/fixture-backend.ts` parses every payload with a named Zod schema and
+returns `JsonValue`-shaped data. It is a test fixture, not a production runtime.
+
 ## What runs
 
 - `pnpm build`: Vite build of the real client-web shell into `dist/`.
@@ -43,9 +79,9 @@ Choose a port and JSONL evidence log with `HELM_FAKE_PORT` and
   published plugin bundles under `/plugins`, unary RPC at
   `POST /api/<method>`, and logical streams at `/api/remote.mux`.
 - `pnpm test:e2e`: starts a child Host on an ephemeral port, drives
-  installed Google Chrome through Playwright, asserts the rendered conversation
-  and the HTTP/WS wire log, and writes screenshots, a trace, and
-  `evidence.json` into `test-results/frontend-compat/`.
+  installed Google Chrome through Playwright, asserts conversation, branding,
+  cross-site admission, and the HTTP/WS wire log; writes screenshots, a trace,
+  and `evidence.json` into `test-results/frontend-compat/`.
 
 No provider API is called. No upstream Host, agent loop, or LLM package is
-imported; `pnpm check:isolation` fails the build if one appears.
+imported; `pnpm check:isolation` and its negative control fail if one appears.

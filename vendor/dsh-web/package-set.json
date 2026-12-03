@@ -205,5 +205,13 @@
       "license": "MIT",
       "client": "lib/client.js"
     }
+  ],
+  "localPlugins": [
+    {
+      "id": "@helmharness/brand",
+      "path": "apps/web/src/brand/client.js",
+      "kind": "local client plugin",
+      "purpose": "fill the upstream-supported sidebar.brand.mark and sidebar.brand.name slots with the HelmHarness name and a simple helm mark; no upstream package is modified"
+    }
   ]
 }
