@@ -79,6 +79,8 @@ test('invalid updates leave the saved provider and credential unchanged', () => 
     { provider: { baseUrl: 'https://user:password@example.com' } },
     { provider: { baseUrl: 'file:///tmp/fixture' } },
     { provider: { maxOutputTokens: 2_000_000 } },
+    { provider: { contextWindow: 1000, maxOutputTokens: 600 } },
+    { provider: { contextWindow: 1000, maxOutputTokens: 488 } },
     { apiKey: '' },
   ]) assert.throws(() => settings.update(input));
   assert.equal(readFileSync(join(dataDir, 'settings-v1.json'), 'utf8'), before);

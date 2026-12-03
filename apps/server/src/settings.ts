@@ -3,6 +3,8 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 
+export const CONTEXT_SAFETY_MARGIN_TOKENS = 512;
+
 const BaseUrl = z.url().refine(value => {
   const url = new URL(value);
   return ['http:', 'https:'].includes(url.protocol)
@@ -16,8 +18,8 @@ export const ProviderSettings = z.object({
   reasoningEffort: z.enum(['low', 'high', 'max']),
   contextWindow: z.number().int().positive(),
   maxOutputTokens: z.number().int().positive().max(393_216),
-}).strict().refine(value => value.maxOutputTokens < value.contextWindow,
-  'Output budget must be smaller than the context window.');
+}).strict().refine(value => value.maxOutputTokens + CONTEXT_SAFETY_MARGIN_TOKENS < value.contextWindow,
+  'Leave at least 512 tokens between the output budget and context window.');
 export type ProviderSettings = z.infer<typeof ProviderSettings>;
 
 const Credential = z.discriminatedUnion('kind', [
