@@ -1,0 +1,851 @@
+import { randomUUID } from 'node:crypto';
+import { isAbsolute, join, resolve } from 'node:path';
+import { z } from 'zod';
+import type {
+  ApprovalRequest,
+  CompactionCheckpoint,
+  FinishReason,
+  HistoryMessage,
+  ReserveRunInput,
+  ReserveRunResult,
+  RunOutcome,
+  RunRecord,
+  RunStatus,
+  RuntimeEvent,
+  SessionSnapshot,
+  SerializedError,
+  Store,
+  StoredRuntimeEvent,
+} from '@helmharness/runtime';
+import { RuntimeError, isTerminalStatus } from '@helmharness/runtime';
+import { HARNESS_DATABASE_FILE, openDatabase, type DatabaseHandle } from './database.ts';
+import { acquireInstanceLock, type InstanceOwnership } from './instance-lock.ts';
+import {
+  ApprovalDecisionSchema,
+  FinishReasonSchema,
+  RunStatusSchema,
+  RuntimeEventSchema,
+  canonicalJson,
+  invalidInput,
+  parseCheckpoint,
+  parseHistoryMessage,
+  parseJsonValue,
+  parseRuntimeEvent,
+  parseSerializedError,
+} from './schemas.ts';
+
+export interface SessionRecord {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly title: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface CreateSessionInput {
+  readonly sessionId?: string;
+  readonly cwd: string;
+  readonly title?: string | null;
+  readonly at?: number;
+}
+
+export interface ListSessionsOptions {
+  readonly limit?: number;
+}
+
+export interface ListEventsOptions {
+  readonly sessionId: string;
+  readonly afterSeq?: number;
+  readonly limit?: number;
+}
+
+export interface RecoveryReport {
+  readonly interruptedRuns: readonly string[];
+  readonly closedToolCalls: readonly string[];
+  readonly expiredApprovals: readonly string[];
+}
+
+export interface SqliteStoreOptions {
+  readonly filePath: string;
+  readonly now?: () => number;
+}
+
+interface SessionRow {
+  session_id: string;
+  cwd: string;
+  title: string | null;
+  created_at: number;
+  updated_at: number;
+  latest_checkpoint_id: string | null;
+}
+
+interface RunRow {
+  run_id: string;
+  session_id: string;
+  request_id: string;
+  status: string;
+  created_at: number;
+  updated_at: number;
+  error_json: string | null;
+  finish_reason: string | null;
+}
+
+interface EventRow {
+  event_id: string;
+  session_id: string;
+  run_id: string | null;
+  seq: number;
+  type: string;
+  at: number;
+  payload_json: string;
+}
+
+interface MessageRow {
+  payload_json: string;
+}
+
+interface CheckpointRow {
+  checkpoint_id: string;
+  session_id: string;
+  summary: string;
+  cut_index: number;
+  covered_messages: number;
+  created_at: number;
+  estimated_tokens_before: number;
+  estimated_tokens_after: number;
+}
+
+interface ApprovalRow {
+  approval_id: string;
+  run_id: string;
+  session_id: string;
+  tool_call_id: string;
+  tool_name: string;
+  input_json: string;
+  created_at: number;
+  decision: string | null;
+  resolved_at: number | null;
+  reason: string | null;
+}
+
+const IdSchema = z.string().min(1).max(256);
+const CreateSessionSchema = z.object({
+  sessionId: IdSchema.optional(),
+  cwd: z.string().min(1).max(4096).refine(value => isAbsolute(value), 'cwd must be an absolute path.'),
+  title: z.string().max(200).nullable().optional(),
+  at: z.number().int().nonnegative().optional(),
+}).strict();
+const ListSessionsSchema = z.object({
+  limit: z.number().int().min(1).max(500).default(50),
+}).strict();
+const ReserveRunSchema = z.object({
+  runId: IdSchema,
+  sessionId: IdSchema,
+  requestId: IdSchema,
+  at: z.number().int().nonnegative(),
+}).strict();
+const ListEventsSchema = z.object({
+  sessionId: IdSchema,
+  afterSeq: z.number().int().nonnegative().default(0),
+  limit: z.number().int().min(1).max(10_000).default(1000),
+}).strict();
+
+function parseInput<T>(schema: z.ZodType<T>, what: string, value: unknown): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw invalidInput(what, parsed.error);
+  return parsed.data;
+}
+
+function sessionRecord(row: SessionRow): SessionRecord {
+  return {
+    sessionId: row.session_id,
+    cwd: row.cwd,
+    title: row.title,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function storedRun(row: RunRow): RunRecord {
+  const status = RunStatusSchema.safeParse(row.status);
+  if (!status.success) throw new RuntimeError('STORE_FAILURE', 'Stored run status failed runtime validation.');
+  let error: SerializedError | null = null;
+  if (row.error_json !== null) {
+    let value: unknown;
+    try {
+      value = JSON.parse(row.error_json);
+    } catch {
+      throw new RuntimeError('STORE_FAILURE', 'Stored run error text is not valid JSON.');
+    }
+    error = parseSerializedError(value);
+  }
+  return {
+    runId: row.run_id,
+    sessionId: row.session_id,
+    requestId: row.request_id,
+    status: status.data,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    error,
+  };
+}
+
+function storedFinishReason(row: RunRow): FinishReason | null {
+  if (row.finish_reason === null) return null;
+  const parsed = FinishReasonSchema.safeParse(row.finish_reason);
+  if (!parsed.success) throw new RuntimeError('STORE_FAILURE', 'Stored finish reason failed runtime validation.');
+  return parsed.data;
+}
+
+function storedEvent(payloadJson: string): RuntimeEvent {
+  let value: unknown;
+  try {
+    value = JSON.parse(payloadJson);
+  } catch {
+    throw new RuntimeError('STORE_FAILURE', 'Stored event payload is not valid JSON.');
+  }
+  const parsed = RuntimeEventSchema.safeParse(value);
+  if (!parsed.success) throw new RuntimeError('STORE_FAILURE', 'Stored event payload failed runtime validation.');
+  return parsed.data;
+}
+
+function sqliteCode(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const code = Reflect.get(error, 'code');
+  return typeof code === 'string' ? code : null;
+}
+
+function storeFailure(error: unknown): RuntimeError {
+  if (error instanceof RuntimeError) return error;
+  if (error instanceof Error) return new RuntimeError('STORE_FAILURE', error.message);
+  return new RuntimeError('STORE_FAILURE', String(error));
+}
+
+/**
+ * SQLite implementation of the Runtime `Store` port plus the session/read
+ * conveniences the HTTP layer needs. Every write runs in one synchronous
+ * transaction, so a resolved call has already committed and a thrown call has
+ * left no partial projection behind.
+ */
+export class SqliteStore implements Store {
+  readonly #db: DatabaseHandle;
+  readonly #now: () => number;
+  readonly #filePath: string;
+  #closed = false;
+
+  private constructor(db: DatabaseHandle, now: () => number, filePath: string) {
+    this.#db = db;
+    this.#now = now;
+    this.#filePath = filePath;
+  }
+
+  static open(options: SqliteStoreOptions): SqliteStore {
+    return new SqliteStore(openDatabase(options.filePath), options.now ?? Date.now, options.filePath);
+  }
+
+  get filePath(): string {
+    return this.#filePath;
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#db.close();
+  }
+
+  #assertOpen(): void {
+    if (this.#closed) throw new RuntimeError('STORE_FAILURE', 'The SQLite store is closed.');
+  }
+
+  #transaction<T>(work: () => T): T {
+    this.#assertOpen();
+    try {
+      this.#db.exec('BEGIN IMMEDIATE');
+    } catch (error) {
+      throw storeFailure(error);
+    }
+    try {
+      const result = work();
+      this.#db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.#db.exec('ROLLBACK');
+      } catch {
+        // The transaction may already have been rolled back by SQLite.
+      }
+      throw error;
+    }
+  }
+
+  #readTransaction<T>(work: () => T): T {
+    this.#assertOpen();
+    this.#db.exec('BEGIN');
+    try {
+      const result = work();
+      this.#db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.#db.exec('ROLLBACK');
+      } catch {
+        // Preserve the read error.
+      }
+      throw error;
+    }
+  }
+
+  async createSession(input: CreateSessionInput): Promise<SessionRecord> {
+    this.#assertOpen();
+    const parsed = parseInput(CreateSessionSchema, 'createSession', input);
+    const sessionId = parsed.sessionId ?? 'ses_' + randomUUID();
+    const cwd = resolve(parsed.cwd);
+    const title = parsed.title === undefined || parsed.title === null || parsed.title.trim() === ''
+      ? null
+      : parsed.title.trim();
+    const at = parsed.at ?? this.#now();
+    try {
+      this.#db.prepare(
+        'INSERT INTO sessions (session_id, cwd, title, created_at, updated_at, latest_checkpoint_id) VALUES (?, ?, ?, ?, ?, NULL)',
+      ).run(sessionId, cwd, title, at, at);
+    } catch (error) {
+      if (sqliteCode(error) === 'SQLITE_CONSTRAINT_PRIMARYKEY' || sqliteCode(error) === 'SQLITE_CONSTRAINT') {
+        throw new RuntimeError('INVALID_INPUT', 'Session id already exists.');
+      }
+      throw storeFailure(error);
+    }
+    const row = this.#db.prepare<[string], SessionRow>(
+      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
+    ).get(sessionId);
+    if (row === undefined) throw new RuntimeError('STORE_FAILURE', 'Created session could not be read back.');
+    return sessionRecord(row);
+  }
+
+  async getSession(sessionId: string): Promise<SessionRecord | null> {
+    const id = parseInput(IdSchema, 'getSession', sessionId);
+    this.#assertOpen();
+    const row = this.#db.prepare<[string], SessionRow>(
+      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
+    ).get(id);
+    return row === undefined ? null : sessionRecord(row);
+  }
+
+  async listSessions(options: ListSessionsOptions = {}): Promise<SessionRecord[]> {
+    const parsed = parseInput(ListSessionsSchema, 'listSessions', options);
+    this.#assertOpen();
+    const rows = this.#db.prepare<[number], SessionRow>(
+      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions ORDER BY updated_at DESC, created_at DESC, session_id ASC LIMIT ?',
+    ).all(parsed.limit);
+    return rows.map(sessionRecord);
+  }
+
+  async loadSession(sessionId: string): Promise<SessionSnapshot> {
+    const id = parseInput(IdSchema, 'loadSession', sessionId);
+    return this.#readTransaction(() => {
+      const session = this.#db.prepare<[string], SessionRow>(
+        'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
+      ).get(id);
+      if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session.');
+      const messageRows = this.#db.prepare<[string], MessageRow>(
+        'SELECT payload_json FROM messages WHERE session_id = ? ORDER BY position ASC',
+      ).all(id);
+      const messages: HistoryMessage[] = [];
+      for (const row of messageRows) {
+        let value: unknown;
+        try {
+          value = JSON.parse(row.payload_json);
+        } catch {
+          throw new RuntimeError('STORE_FAILURE', 'Stored history message is not valid JSON.');
+        }
+        messages.push(parseHistoryMessage(value));
+      }
+      let checkpoint: CompactionCheckpoint | null = null;
+      if (session.latest_checkpoint_id !== null) {
+        checkpoint = this.#loadCheckpoint(session.latest_checkpoint_id);
+      }
+      const active = this.#db.prepare<[string], RunRow>(
+        "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC LIMIT 1",
+      ).get(id);
+      return {
+        sessionId: id,
+        messages,
+        checkpoint,
+        activeRun: active === undefined ? null : storedRun(active),
+      };
+    });
+  }
+
+  async reserveRun(input: ReserveRunInput): Promise<ReserveRunResult> {
+    const parsed = parseInput(ReserveRunSchema, 'reserveRun', input);
+    try {
+      return this.#transaction(() => {
+        const existing = this.#db.prepare<[string, string], RunRow>(
+          'SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND request_id = ?',
+        ).get(parsed.sessionId, parsed.requestId);
+        if (existing !== undefined) return { kind: 'existing', run: storedRun(existing) };
+        const session = this.#db.prepare<[string], { session_id: string }>(
+          'SELECT session_id FROM sessions WHERE session_id = ?',
+        ).get(parsed.sessionId);
+        if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session.');
+        const active = this.#db.prepare<[string], RunRow>(
+          "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC LIMIT 1",
+        ).get(parsed.sessionId);
+        if (active !== undefined) return { kind: 'busy', activeRun: storedRun(active) };
+        this.#db.prepare(
+          'INSERT INTO runs (run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)',
+        ).run(parsed.runId, parsed.sessionId, parsed.requestId, 'running', parsed.at, parsed.at);
+        const created = this.#db.prepare<[string], RunRow>(
+          'SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE run_id = ?',
+        ).get(parsed.runId);
+        if (created === undefined) throw new RuntimeError('STORE_FAILURE', 'Reserved run could not be read back.');
+        return { kind: 'created', run: storedRun(created) };
+      });
+    } catch (error) {
+      if (sqliteCode(error) === 'SQLITE_CONSTRAINT' || sqliteCode(error) === 'SQLITE_CONSTRAINT_UNIQUE') {
+        const existing = this.#db.prepare<[string, string], RunRow>(
+          'SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND request_id = ?',
+        ).get(parsed.sessionId, parsed.requestId);
+        if (existing !== undefined) return { kind: 'existing', run: storedRun(existing) };
+        const active = this.#db.prepare<[string], RunRow>(
+          "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC LIMIT 1",
+        ).get(parsed.sessionId);
+        if (active !== undefined) return { kind: 'busy', activeRun: storedRun(active) };
+      }
+      throw storeFailure(error);
+    }
+  }
+
+  async appendEvent(event: RuntimeEvent): Promise<StoredRuntimeEvent> {
+    const parsed = parseRuntimeEvent(event);
+    try {
+      return this.#transaction(() => this.#appendValidated(parsed));
+    } catch (error) {
+      throw storeFailure(error);
+    }
+  }
+
+  #appendValidated(event: RuntimeEvent): StoredRuntimeEvent {
+    const payload = canonicalJson(event);
+    const existing = this.#db.prepare<[string], EventRow>(
+      'SELECT event_id, session_id, run_id, seq, type, at, payload_json FROM events WHERE event_id = ?',
+    ).get(event.id);
+    if (existing !== undefined) {
+      if (existing.session_id !== event.sessionId || existing.payload_json !== payload) {
+        throw new RuntimeError('STORE_FAILURE', 'Duplicate event id with different content.');
+      }
+      return { event, seq: existing.seq };
+    }
+    const session = this.#db.prepare<[string], { session_id: string }>(
+      'SELECT session_id FROM sessions WHERE session_id = ?',
+    ).get(event.sessionId);
+    if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session for runtime event.');
+    const sequence = this.#db.prepare<[string], { next_seq: number }>(
+      'SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM events WHERE session_id = ?',
+    ).get(event.sessionId);
+    const seq = sequence?.next_seq ?? 1;
+    this.#db.prepare(
+      'INSERT INTO events (event_id, session_id, run_id, seq, type, at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(event.id, event.sessionId, event.runId, seq, event.type, event.at, payload);
+    this.#project(event);
+    return { event, seq };
+  }
+
+  #project(event: RuntimeEvent): void {
+    this.#db.prepare(
+      'UPDATE sessions SET updated_at = MAX(updated_at, ?) WHERE session_id = ?',
+    ).run(event.at, event.sessionId);
+    if (event.runId !== null) {
+      const run = this.#db.prepare<[string], { run_id: string }>(
+        'SELECT run_id FROM runs WHERE run_id = ?',
+      ).get(event.runId);
+      if (run === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown run for runtime event.');
+    }
+    switch (event.type) {
+      case 'run.status':
+        this.#applyRunStatus(event);
+        return;
+      case 'message.user':
+      case 'message.assistant':
+      case 'tool.finished':
+        this.#appendMessage(event.sessionId, event.message, event.id);
+        break;
+      case 'approval.requested':
+        this.#applyApprovalRequested(event);
+        break;
+      case 'approval.resolved':
+        this.#applyApprovalResolved(event);
+        break;
+      case 'compaction.completed':
+        this.#applyCheckpoint(event);
+        break;
+      default:
+        break;
+    }
+    if (event.runId !== null) {
+      this.#db.prepare(
+        'UPDATE runs SET updated_at = MAX(updated_at, ?) WHERE run_id = ?',
+      ).run(event.at, event.runId);
+    }
+  }
+
+  #applyRunStatus(event: Extract<RuntimeEvent, { type: 'run.status' }>): void {
+    const runId = event.runId;
+    if (runId === null) throw new RuntimeError('INVALID_INPUT', 'Run status events require a run id.');
+    const row = this.#db.prepare<[string], RunRow>(
+      'SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE run_id = ?',
+    ).get(runId);
+    if (row === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown run for status event.');
+    if (row.session_id !== event.sessionId) {
+      throw new RuntimeError('STORE_FAILURE', 'Run status event session does not match the stored run.');
+    }
+    const current = RunStatusSchema.safeParse(row.status);
+    if (!current.success) throw new RuntimeError('STORE_FAILURE', 'Stored run status failed runtime validation.');
+    if (isTerminalStatus(current.data)) {
+      if (current.data !== event.status) {
+        throw new RuntimeError('STORE_FAILURE', 'A terminal run cannot be updated with a different status.');
+      }
+      // Terminal evidence is immutable; a repeated terminal event only refreshes liveness.
+      this.#db.prepare('UPDATE runs SET updated_at = MAX(updated_at, ?) WHERE run_id = ?').run(event.at, runId);
+      return;
+    }
+    this.#db.prepare(
+      'UPDATE runs SET status = ?, updated_at = MAX(updated_at, ?), error_json = ?, finish_reason = ? WHERE run_id = ?',
+    ).run(
+      event.status,
+      event.at,
+      event.error === null ? null : canonicalJson(event.error),
+      event.finishReason,
+      runId,
+    );
+  }
+
+  #appendMessage(sessionId: string, message: HistoryMessage, eventId: string): void {
+    const next = this.#db.prepare<[string], { next_position: number }>(
+      'SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM messages WHERE session_id = ?',
+    ).get(sessionId);
+    const position = next?.next_position ?? 0;
+    this.#db.prepare(
+      'INSERT INTO messages (session_id, position, role, payload_json, event_id) VALUES (?, ?, ?, ?, ?)',
+    ).run(sessionId, position, message.role, canonicalJson(message), eventId);
+  }
+
+  #applyApprovalRequested(event: Extract<RuntimeEvent, { type: 'approval.requested' }>): void {
+    const runId = event.runId;
+    if (runId === null) throw new RuntimeError('INVALID_INPUT', 'Approval requests require a run id.');
+    try {
+      this.#db.prepare(
+        'INSERT INTO approvals (approval_id, run_id, session_id, tool_call_id, tool_name, input_json, created_at, decision, resolved_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)',
+      ).run(event.approvalId, runId, event.sessionId, event.toolCallId, event.toolName, canonicalJson(event.input), event.at);
+    } catch (error) {
+      if (sqliteCode(error) === 'SQLITE_CONSTRAINT' || sqliteCode(error) === 'SQLITE_CONSTRAINT_UNIQUE' || sqliteCode(error) === 'SQLITE_CONSTRAINT_PRIMARYKEY') {
+        throw new RuntimeError('STORE_FAILURE', 'Approval id or run/tool-call pair was already recorded.');
+      }
+      throw storeFailure(error);
+    }
+  }
+
+  #applyApprovalResolved(event: Extract<RuntimeEvent, { type: 'approval.resolved' }>): void {
+    const row = this.#db.prepare<[string], ApprovalRow>(
+      'SELECT approval_id, run_id, session_id, tool_call_id, tool_name, input_json, created_at, decision, resolved_at, reason FROM approvals WHERE approval_id = ?',
+    ).get(event.approvalId);
+    if (row === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown approval for resolution.');
+    if (row.session_id !== event.sessionId || row.run_id !== event.runId) {
+      throw new RuntimeError('STORE_FAILURE', 'Approval resolution does not match the stored approval run or session.');
+    }
+    if (row.decision !== null) {
+      const prior = ApprovalDecisionSchema.safeParse(row.decision);
+      if (!prior.success) throw new RuntimeError('STORE_FAILURE', 'Stored approval decision failed runtime validation.');
+      if (prior.data !== event.decision) {
+        throw new RuntimeError('STORE_FAILURE', 'Approval is already resolved with a different decision.');
+      }
+    }
+    this.#db.prepare(
+      'UPDATE approvals SET decision = ?, resolved_at = MAX(COALESCE(resolved_at, 0), ?), reason = ? WHERE approval_id = ?',
+    ).run(event.decision, event.at, event.reason, event.approvalId);
+  }
+
+  #applyCheckpoint(event: Extract<RuntimeEvent, { type: 'compaction.completed' }>): void {
+    const checkpoint = event.checkpoint;
+    if (checkpoint.sessionId !== event.sessionId) {
+      throw new RuntimeError('INVALID_INPUT', 'Checkpoint session does not match the event session.');
+    }
+    const countRow = this.#db.prepare<[string], { message_count: number }>(
+      'SELECT COUNT(*) AS message_count FROM messages WHERE session_id = ?',
+    ).get(event.sessionId);
+    const messageCount = countRow?.message_count ?? 0;
+    if (checkpoint.cutIndex > messageCount) {
+      throw new RuntimeError('INVALID_INPUT', 'Checkpoint cut index exceeds durable history.');
+    }
+    const session = this.#db.prepare<[string], SessionRow>(
+      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
+    ).get(event.sessionId);
+    if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session for checkpoint.');
+    if (session.latest_checkpoint_id !== null) {
+      const previous = this.#loadCheckpoint(session.latest_checkpoint_id);
+      if (checkpoint.cutIndex < previous.cutIndex) {
+        throw new RuntimeError('STORE_FAILURE', 'Checkpoint cut index would move backwards.');
+      }
+    }
+    try {
+      this.#db.prepare(
+        'INSERT INTO checkpoints (checkpoint_id, session_id, summary, cut_index, covered_messages, created_at, estimated_tokens_before, estimated_tokens_after) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        checkpoint.checkpointId,
+        checkpoint.sessionId,
+        checkpoint.summary,
+        checkpoint.cutIndex,
+        checkpoint.coveredMessages,
+        checkpoint.createdAt,
+        checkpoint.estimatedTokensBefore,
+        checkpoint.estimatedTokensAfter,
+      );
+    } catch (error) {
+      if (sqliteCode(error) === 'SQLITE_CONSTRAINT' || sqliteCode(error) === 'SQLITE_CONSTRAINT_PRIMARYKEY') {
+        throw new RuntimeError('STORE_FAILURE', 'Checkpoint id was already recorded.');
+      }
+      throw storeFailure(error);
+    }
+    this.#db.prepare(
+      'UPDATE sessions SET latest_checkpoint_id = ? WHERE session_id = ?',
+    ).run(checkpoint.checkpointId, event.sessionId);
+  }
+
+  #loadCheckpoint(checkpointId: string): CompactionCheckpoint {
+    const row = this.#db.prepare<[string], CheckpointRow>(
+      'SELECT checkpoint_id, session_id, summary, cut_index, covered_messages, created_at, estimated_tokens_before, estimated_tokens_after FROM checkpoints WHERE checkpoint_id = ?',
+    ).get(checkpointId);
+    if (row === undefined) throw new RuntimeError('STORE_FAILURE', 'Session references a missing checkpoint.');
+    return parseCheckpoint({
+      checkpointId: row.checkpoint_id,
+      sessionId: row.session_id,
+      summary: row.summary,
+      cutIndex: row.cut_index,
+      coveredMessages: row.covered_messages,
+      createdAt: row.created_at,
+      estimatedTokensBefore: row.estimated_tokens_before,
+      estimatedTokensAfter: row.estimated_tokens_after,
+    });
+  }
+
+  async getRun(runId: string): Promise<RunRecord | null> {
+    const id = parseInput(IdSchema, 'getRun', runId);
+    this.#assertOpen();
+    const row = this.#db.prepare<[string], RunRow>(
+      'SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE run_id = ?',
+    ).get(id);
+    return row === undefined ? null : storedRun(row);
+  }
+
+  async getRunOutcome(runId: string): Promise<RunOutcome | null> {
+    const id = parseInput(IdSchema, 'getRunOutcome', runId);
+    this.#assertOpen();
+    const row = this.#db.prepare<[string], RunRow>(
+      'SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE run_id = ?',
+    ).get(id);
+    if (row === undefined) return null;
+    const run = storedRun(row);
+    return {
+      runId: run.runId,
+      sessionId: run.sessionId,
+      status: run.status,
+      error: run.error,
+      finishReason: storedFinishReason(row),
+    };
+  }
+
+  async listEvents(options: ListEventsOptions): Promise<StoredRuntimeEvent[]> {
+    const parsed = parseInput(ListEventsSchema, 'listEvents', options);
+    this.#assertOpen();
+    const rows = this.#db.prepare<[string, number, number], EventRow>(
+      'SELECT event_id, session_id, run_id, seq, type, at, payload_json FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?',
+    ).all(parsed.sessionId, parsed.afterSeq, parsed.limit);
+    return rows.map(row => ({ event: storedEvent(row.payload_json), seq: row.seq }));
+  }
+
+  async listPendingApprovals(sessionId?: string): Promise<ApprovalRequest[]> {
+    const id = sessionId === undefined ? null : parseInput(IdSchema, 'listPendingApprovals', sessionId);
+    this.#assertOpen();
+    const rows = id === null
+      ? this.#db.prepare<[], ApprovalRow>(
+        'SELECT approval_id, run_id, session_id, tool_call_id, tool_name, input_json, created_at, decision, resolved_at, reason FROM approvals WHERE decision IS NULL ORDER BY created_at ASC, approval_id ASC',
+      ).all()
+      : this.#db.prepare<[string], ApprovalRow>(
+        'SELECT approval_id, run_id, session_id, tool_call_id, tool_name, input_json, created_at, decision, resolved_at, reason FROM approvals WHERE decision IS NULL AND session_id = ? ORDER BY created_at ASC, approval_id ASC',
+      ).all(id);
+    return rows.map(row => ({
+      approvalId: row.approval_id,
+      runId: row.run_id,
+      sessionId: row.session_id,
+      toolCallId: row.tool_call_id,
+      toolName: row.tool_name,
+      input: parseJsonValue(row.input_json),
+      createdAt: row.created_at,
+    }));
+  }
+
+  /**
+   * Startup recovery. Marks unfinished runs interrupted, closes assistant tool
+   * calls that never received a result, and expires pending approvals. The work
+   * is one transaction: a failure leaves the previous state untouched. Calling
+   * it again is a no-op that returns empty lists.
+   */
+  async recover(): Promise<RecoveryReport> {
+    try {
+      return this.#transaction(() => this.#recoverInTransaction());
+    } catch (error) {
+      throw storeFailure(error);
+    }
+  }
+
+  #recoverInTransaction(): RecoveryReport {
+    const interruptedRuns: string[] = [];
+    const closedToolCalls: string[] = [];
+    const expiredApprovals: string[] = [];
+    const unfinished = this.#db.prepare<[], RunRow>(
+      "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC",
+    ).all();
+    for (const run of unfinished) {
+      const closed = this.#closeIncompleteToolCalls(run);
+      closedToolCalls.push(...closed);
+      const statusEvent: RuntimeEvent = {
+        type: 'run.status',
+        id: 'evt_' + randomUUID(),
+        at: Math.max(this.#now(), run.updated_at),
+        sessionId: run.session_id,
+        runId: run.run_id,
+        status: 'interrupted',
+        reason: 'recovered_after_restart',
+        error: {
+          code: 'interrupted',
+          message: 'Run was interrupted by a server restart.',
+          status: null,
+          details: null,
+        },
+        finishReason: null,
+      };
+      this.#appendValidated(parseRuntimeEvent(statusEvent));
+      interruptedRuns.push(run.run_id);
+    }
+    const pending = this.#db.prepare<[], ApprovalRow>(
+      'SELECT approval_id, run_id, session_id, tool_call_id, tool_name, input_json, created_at, decision, resolved_at, reason FROM approvals WHERE decision IS NULL ORDER BY created_at ASC, approval_id ASC',
+    ).all();
+    for (const approval of pending) {
+      const resolved: RuntimeEvent = {
+        type: 'approval.resolved',
+        id: 'evt_' + randomUUID(),
+        at: Math.max(this.#now(), approval.created_at),
+        sessionId: approval.session_id,
+        runId: approval.run_id,
+        approvalId: approval.approval_id,
+        decision: 'cancelled',
+        reason: 'expired_after_restart',
+      };
+      this.#appendValidated(parseRuntimeEvent(resolved));
+      expiredApprovals.push(approval.approval_id);
+    }
+    return { interruptedRuns, closedToolCalls, expiredApprovals };
+  }
+
+  #closeIncompleteToolCalls(run: RunRow): string[] {
+    const rows = this.#db.prepare<[string], MessageRow>(
+      'SELECT payload_json FROM messages WHERE session_id = ? ORDER BY position ASC',
+    ).all(run.session_id);
+    const expected: Array<{ toolCallId: string; toolName: string }> = [];
+    const closed = new Set<string>();
+    for (const row of rows) {
+      let value: unknown;
+      try {
+        value = JSON.parse(row.payload_json);
+      } catch {
+        throw new RuntimeError('STORE_FAILURE', 'Stored history message is not valid JSON.');
+      }
+      const message = parseHistoryMessage(value);
+      if (message.role === 'assistant') {
+        for (const call of message.toolCalls) expected.push({ toolCallId: call.id, toolName: call.name });
+      } else if (message.role === 'tool') {
+        closed.add(message.toolCallId);
+      }
+    }
+    const missing: Array<{ toolCallId: string; toolName: string }> = [];
+    const seen = new Set<string>();
+    for (const call of expected) {
+      if (closed.has(call.toolCallId) || seen.has(call.toolCallId)) continue;
+      seen.add(call.toolCallId);
+      missing.push(call);
+    }
+    const closedIds: string[] = [];
+    for (const call of missing) {
+      const event: RuntimeEvent = {
+        type: 'tool.finished',
+        id: 'evt_' + randomUUID(),
+        at: Math.max(this.#now(), run.updated_at),
+        sessionId: run.session_id,
+        runId: run.run_id,
+        toolName: call.toolName,
+        message: {
+          role: 'tool',
+          toolCallId: call.toolCallId,
+          content: 'Tool result was not recorded before the server restarted. The call was closed without replaying it.',
+          isError: true,
+        },
+      };
+      this.#appendValidated(parseRuntimeEvent(event));
+      closedIds.push(call.toolCallId);
+    }
+    return closedIds;
+  }
+}
+
+export interface OpenHarnessStoreOptions {
+  readonly dataDir: string;
+  readonly fileName?: string;
+  readonly now?: () => number;
+}
+
+export interface HarnessStoreHandle {
+  readonly store: SqliteStore;
+  readonly lock: InstanceOwnership;
+  readonly filePath: string;
+  close(): void;
+}
+
+/**
+ * Production entry point: acquire instance ownership first, then open the new
+ * database file and recover in-flight state. Only after recovery succeeds is a
+ * handle returned to the HTTP layer.
+ */
+export async function openHarnessStore(options: OpenHarnessStoreOptions): Promise<HarnessStoreHandle> {
+  const lock = acquireInstanceLock(options.dataDir);
+  let store: SqliteStore | null = null;
+  try {
+    const filePath = join(options.dataDir, options.fileName ?? HARNESS_DATABASE_FILE);
+    store = SqliteStore.open(options.now === undefined ? { filePath } : { filePath, now: options.now });
+    await store.recover();
+    const opened = store;
+    let closed = false;
+    return {
+      store: opened,
+      lock,
+      filePath,
+      close() {
+        if (closed) return;
+        closed = true;
+        try {
+          opened.close();
+        } finally {
+          lock.release();
+        }
+      },
+    };
+  } catch (error) {
+    if (store !== null) {
+      try {
+        store.close();
+      } catch {
+        // Preserve the open/recovery error.
+      }
+    }
+    lock.release();
+    throw error;
+  }
+}
