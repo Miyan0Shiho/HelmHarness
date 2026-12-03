@@ -794,7 +794,6 @@ class DshBackendImpl implements DshBackend {
   }
 
   private hooks(): {
-    currentModel: () => string;
     onActivity: (sessionId: string, at: number) => void;
     onRunStatus: (sessionId: string, running: boolean, error: string | null) => void;
     onApprovalRequested: (approval: ApprovalRequest) => void;
@@ -802,7 +801,6 @@ class DshBackendImpl implements DshBackend {
     onProjectionChange: (sessionId: string, seq: number, changes: readonly ProjectionChange[]) => void;
   } {
     return {
-      currentModel: () => this.service.info().model,
       onActivity: (sessionId, at) => {
         this.emitEvent('api-session/activity', [sessionId, at]);
         void this.broadcastWorkspaceForSession(sessionId);
