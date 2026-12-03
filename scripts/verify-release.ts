@@ -71,6 +71,7 @@ await context.route('**/*', async route => {
   await route.continue();
 });
 const page = await context.newPage();
+let activePage = page;
 console.log('release: page ready');
 page.on('pageerror', error => errors.push(error.message));
 page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
@@ -295,6 +296,9 @@ try {
   assert.equal(application.service.info().configured, false);
   assert.equal(application.service.settings().provider.maxOutputTokens, 512);
   const cleanPage = await context.newPage();
+  activePage = cleanPage;
+  cleanPage.setDefaultTimeout(15_000);
+  await cleanPage.setViewportSize({ width: 390, height: 844 });
   cleanPage.on('pageerror', error => errors.push(error.message));
   cleanPage.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
   await cleanPage.goto(address);
@@ -312,8 +316,8 @@ try {
   evidence.status = 'failed'; evidence.failure = error instanceof Error ? error.message : 'Release verification failed.';
   console.error(evidence.failure);
   process.exitCode = 1;
-  if (!page.isClosed()) await page.screenshot({ path: join(directory, 'failure.png'), timeout: 5_000 }).catch(() => {});
-  if (!page.isClosed()) writeFileSync(join(directory, 'failure-tree.yml'), await page.locator('body').ariaSnapshot({ timeout: 5_000 }).catch(() => 'Snapshot unavailable.'));
+  if (!activePage.isClosed()) await activePage.screenshot({ path: join(directory, 'failure.png'), timeout: 5_000 }).catch(() => {});
+  if (!activePage.isClosed()) writeFileSync(join(directory, 'failure-tree.yml'), await activePage.locator('body').ariaSnapshot({ timeout: 5_000 }).catch(() => 'Snapshot unavailable.'));
   writeFileSync(join(directory, 'evidence.json'), JSON.stringify({ ...evidence, consoleErrors, javascriptErrors: errors }, null, 2) + '\n');
 } finally {
   console.log('release: closing owned test resources');
