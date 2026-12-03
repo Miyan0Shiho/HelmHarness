@@ -4,7 +4,7 @@
  */
 import { z } from 'zod'
 
-const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() => z.union([
+export const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() => z.union([
   z.string(),
   z.number().finite(),
   z.boolean(),

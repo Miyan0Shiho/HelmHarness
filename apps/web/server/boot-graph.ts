@@ -285,11 +285,7 @@ window.__ModuleLoader__={
   for (const batch of application) rows.push('<link rel="preload" as="script" href="' + batch.url + '" />')
   for (const batch of bootstrap) rows.push('<script src="' + batch.url + '"></script>')
   const serialized = JSON.stringify(graph).replaceAll('<', String.fromCharCode(92) + 'u003c')
-  // This local, single-user Host speaks for the owner Peer, so the native
-  // client opens with the same owner baseline the upstream Host injects. It
-  // lets access-gated client features (the settings shell) mount before the
-  // `remoteAccess/follow` snapshot stream connects.
-  const remoteAccess = JSON.stringify({ type: 'baseline', owner: true })
+  const remoteAccess = JSON.stringify({ type: 'baseline', owner: false, grants: [] })
   rows.push('<script>window.__DSH_REMOTE_ACCESS__ = ' + remoteAccess + '</script>')
   rows.push('<script>window.__DSH_BOOT__ = ' + serialized + '</script>')
   return rows.join('\n    ')

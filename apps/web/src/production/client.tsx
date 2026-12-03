@@ -19,6 +19,7 @@ import {
   getInfo,
   getSession,
   getSettings,
+  jsonValueSchema,
   putSettings,
   streamPath,
   streamRecordSchema,
@@ -58,8 +59,8 @@ function credentialLabel(settings: SettingsView): string {
   if (!settings.hasApiKey) return '未配置'
   switch (settings.credentialSource) {
     case 'saved': return '已保存 · 本机'
-    case 'env': return '已保存 · 环境变量'
-    default: return '已保存'
+    case 'environment': return '来自环境变量'
+    default: return '已配置'
   }
 }
 
@@ -381,8 +382,11 @@ interface ApprovalInputState {
 }
 
 function useApprovalInput(sessionId: string | undefined, callId: string): ApprovalInputState {
-  const [state, setState] = useState<ApprovalInputState>({ status: 'loading' })
+  const [result, setResult] = useState<{
+    sessionId: string | undefined; callId: string; state: ApprovalInputState
+  }>()
   useEffect(() => {
+    const setState = (state: ApprovalInputState): void => { setResult({ sessionId, callId, state }) }
     if (sessionId === undefined) {
       setState({ status: 'missing' })
       return
@@ -404,7 +408,7 @@ function useApprovalInput(sessionId: string | undefined, callId: string): Approv
     })
     return () => { active = false; controller.abort() }
   }, [sessionId, callId])
-  return state
+  return result !== undefined && result.sessionId === sessionId && result.callId === callId ? result.state : { status: 'loading' }
 }
 
 function findArgsRoot(snapshot: ChatSnapshotLike, callId: string): ToolRootLike | undefined {
@@ -421,7 +425,8 @@ function parseArguments(raw: string | undefined): Record<string, JsonValue> {
   try {
     const parsed: unknown = JSON.parse(raw)
     if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, JsonValue>
+      const result = z.record(z.string(), jsonValueSchema).safeParse(parsed)
+      if (result.success) return result.data
     }
   } catch {
     return {}
@@ -435,7 +440,7 @@ function stringifyValue(value: JsonValue): string {
 
 function objectArguments(input: JsonValue | undefined): Record<string, JsonValue> {
   if (input === undefined) return {}
-  if (typeof input === 'object' && input !== null && !Array.isArray(input)) return input as Record<string, JsonValue>
+  if (typeof input === 'object' && input !== null && !Array.isArray(input)) return input
   return { input }
 }
 
