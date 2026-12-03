@@ -8,13 +8,15 @@
     "node": ">=26.0.0"
   },
   "scripts": {
-    "build": "vite build",
-    "start": "node server/host.ts",
+    "build": "node scripts/build-plugins.ts && vite build",
+    "start": "node scripts/build-plugins.ts && node server/host.ts",
     "test:e2e": "node tests/e2e.ts",
     "check:isolation": "node scripts/check-isolation.ts",
-    "verify": "tsc --noEmit && node scripts/check-isolation.ts && node scripts/isolation-negative.ts && node tests/e2e.ts",
+    "verify": "node scripts/build-plugins.ts && tsc --noEmit && node scripts/check-isolation.ts && node scripts/isolation-negative.ts && node tests/e2e.ts && node tests/control-plane.ts",
     "typecheck": "tsc --noEmit",
-    "test:isolation-negative": "node scripts/isolation-negative.ts"
+    "test:isolation-negative": "node scripts/isolation-negative.ts",
+    "build:plugins": "node scripts/build-plugins.ts",
+    "test:control": "node tests/control-plane.ts"
   },
   "dependencies": {
     "@deepseek-ai/dsh-client-ui-sidebar": "0.2.3-alpha.2",
@@ -78,7 +80,8 @@
     "simple-icons": "16.31.0",
     "@deepseek-ai/dsh-util-code-language": "0.2.3-alpha.2",
     "@deepseek-ai/dsh-util-workspace-path": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-util-file-drag": "0.2.3-alpha.2"
+    "@deepseek-ai/dsh-util-file-drag": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-client-ui-tool": "0.2.3-alpha.2"
   },
   "devDependencies": {
     "@types/node": "22.20.1",
@@ -89,6 +92,7 @@
     "playwright": "1.65.1",
     "typescript": "6.0.3",
     "vite": "6.4.3",
-    "ws": "8.21.3"
+    "ws": "8.21.3",
+    "esbuild": "0.25.0"
   }
 }

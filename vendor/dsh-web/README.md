@@ -30,7 +30,7 @@ The real browser client, from the published packages pinned in
   table (React, Cordis, zod, stores, primitives, dockkit, slots).
 
 [package-set.json](package-set.json) lists every installed first-party package
-and version, plus the local plugin. Integrity hashes are in
+and version, plus the local plugins. Integrity hashes are in
 `apps/web/pnpm-lock.yaml`.
 
 ## Local addition (not upstream)
@@ -42,14 +42,24 @@ upstream `ui-brand-official`) to render the HelmHarness name and a simple
 helm mark. It does not patch or modify any file under `node_modules`, and
 does not redraw the chat interface.
 
+`apps/web/src/production/client.tsx` is the production control plane. It mounts
+in the native `shell.overlay` slot, uses the frozen REST contract for session
+creation, approvals, stop/compact, and write-only model settings, and navigates
+through the native `ctx.sessions` / `ctx.uiWorkspace.openSession` services. Its
+bundle is built by `apps/web/scripts/build-plugins.ts` with esbuild (MIT) and
+is gitignored. `@deepseek-ai/dsh-client-ui-tool` (MIT, 0.2.3-alpha.2) is added
+for the real tool cards; native approval waterfalls are intentionally not
+wired because the control plane answers approvals over REST.
+
 ## What is not reused
 
 No upstream Host process, HTTP server, WebSocket gateway, agent loop, model
 provider client, tool executor, Session persistence, or Node plugin loader is
 imported by the browser or by `apps/web/server/*`. The local backend is
-split into a generic transport (`server/frontend.ts`) and a test-only
-fixture (`server/fixture-backend.ts`). See
-`docs/work/frontend-compat.md` and
+split into a generic transport (`server/frontend.ts`), a test-only DSH wire
+fixture (`server/fixture-backend.ts`), and a test-only REST fixture
+(`server/production-rest-fixture.ts`). See
+`docs/work/frontend-compat.md`, `docs/work/product-web.md`, and
 `apps/web/test-results/frontend-compat/isolation.json`.
 
 ## Why prebuilt packages instead of vendored source
@@ -58,5 +68,5 @@ Copying the frontend source into this repository would fork an actively moving
 client and require rebuilding dozens of packages for every upstream change.
 The published `0.2.3-alpha.2` artifacts are the same client bundles the upstream
 Host serves, are MIT-licensed, and are pinned by version and integrity in the
-apps/web lockfile. The locally authored browser code is the shell entry and the
-brand slot plugin above.
+apps/web lockfile. The locally authored browser code is the shell entry, the
+brand slot plugin, and the production control-plane plugin above.

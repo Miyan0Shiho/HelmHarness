@@ -13,7 +13,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as ts from 'typescript'
 import { z } from 'zod'
-import { CLIENT_PACKAGE_IDS, LOCAL_BRAND_ID, composeBootGraph } from '../server/boot-graph.ts'
+import { CLIENT_PACKAGE_IDS, LOCAL_CLIENT_IDS, composeBootGraph } from '../server/boot-graph.ts'
 import { packageManifestSchema, sourceMapSchema } from '../server/contracts.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -131,11 +131,12 @@ assert(declared.includes('@deepseek-ai/dsh-client-web'), 'the real client-web sh
 // 4. Every boot row is a published browser client bundle or the local brand slot plugin.
 const packageRoot = join(webRoot, 'node_modules')
 const { graph, packages } = composeBootGraph(packageRoot, webRoot)
-assert(packages.length === CLIENT_PACKAGE_IDS.length + 1, 'the boot graph composes the explicit package set plus one local plugin')
+assert(packages.length >= CLIENT_PACKAGE_IDS.length, 'the boot graph composes the explicit package set')
+assert(packages.length <= CLIENT_PACKAGE_IDS.length + LOCAL_CLIENT_IDS.length, 'the boot graph has at most the known local plugins')
 for (const pkg of packages) {
   if (pkg.kind === 'local') {
-    assert(pkg.id === LOCAL_BRAND_ID, 'only the local brand plugin is served from this repository')
-    assert(pkg.clientPath.endsWith('/src/brand/client.js'), 'the local plugin is a client bundle, got ' + pkg.clientPath)
+    assert((LOCAL_CLIENT_IDS as readonly string[]).includes(pkg.id), 'local plugin is a known HelmHarness plugin: ' + pkg.id)
+    assert(pkg.clientPath.includes('/src/') && pkg.clientPath.endsWith('.js'), 'the local plugin is a client bundle, got ' + pkg.clientPath)
   } else {
     assert(/\/lib\/client(?:\.browser)?\.js$/u.test(pkg.clientPath), pkg.id + ' serves a published client bundle, got ' + pkg.clientPath)
     assert(!pkg.clientPath.endsWith('/lib/index.js'), pkg.id + ' does not serve its Host lib entry')
