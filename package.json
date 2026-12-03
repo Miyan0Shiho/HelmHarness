@@ -15,9 +15,10 @@
     "typecheck": "pnpm -r --if-present typecheck && pnpm --dir apps/web typecheck",
     "test": "pnpm --filter @helmharness/runtime build && pnpm -r --if-present test",
     "build": "pnpm --filter @helmharness/runtime build && pnpm --dir apps/web build",
-    "check": "pnpm test && pnpm typecheck && pnpm check:docs",
+    "check": "pnpm test && pnpm typecheck && pnpm check:architecture && pnpm check:docs",
     "bootstrap": "pnpm install && pnpm --dir apps/web install --frozen-lockfile && pnpm build",
-    "check:compat": "pnpm --dir apps/web verify"
+    "check:compat": "pnpm --dir apps/web verify",
+    "check:architecture": "node scripts/check-architecture.mjs && node --test scripts/check-architecture.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.0.0",

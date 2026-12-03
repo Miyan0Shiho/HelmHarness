@@ -14,7 +14,7 @@
 | 当前模块与接口边界 | [架构](../ARCHITECTURE.md) |
 | 既有技术选型与历史验证 | [技术栈](technology.md) |
 | 当前运行与验证说明 | [开发说明](development.md) |
-| 上一轮机制与面试追问材料 | [机制说明](mechanisms.md) |
+| 当前机制、反例与面试追问 | [机制说明](mechanisms.md) |
 | 当前实施与历史整合记录 | [实施](work/implementation.md) / [整合与验收](work/deepseek-integration.md) |
 | 项目工程入口 | [AGENTS](../AGENTS.md) |
 

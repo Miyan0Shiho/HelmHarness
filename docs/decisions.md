@@ -1,5 +1,15 @@
 # 决定记录
 
+## 2026-12-03 · 真实前端兼容与独立服务边界落地
+
+实际采用 DSH alpha.2 发布前端容器与本项目 HTTP/WS 协议适配；内核不依赖 Cordis、React、上游 agent/session 执行代码。协议兼容不等于复用执行内核。前端研究 SHA 与 npm 构建身份分别记录，许可与来源见 vendor/dsh-web。
+
+前端保留已实际验证的 React 18.3.1/Vite 6.4.3 与独立锁文件，不强制迁到历史预选的 React 19/Vite 8；根 workspace 负责内核与服务，bootstrap 安装两套锁定环境。SQLite 直接通过 better-sqlite3 的具名 SQL 事务实现，目前没有采用 Drizzle，避免文档列出并不存在的 ORM 层。
+
+一个会话共用一个 Runtime 处理运行、取消和压缩，服务设置仅在空闲后替换实例。正常入口连接配置的真实模型；无网络示范必须显式启用 demo，独立目录保存数据，不作为真实 API 验收证据。
+
+官方 max_tokens 上界核对为 393216，默认显式 low/8192，输出预算还必须小于上下文窗口。DeepSeek Responses 不支持的服务端上下文管理能力不作为实现前提。当前验证与范围见工作状态，不由构建成功推断产品可用。
+
 ## 2026-12-03 · 凭据显式绑定 origin 与来源模式
 
 新设置使用 version=1，credential 区分 none/environment/saved；环境来源绑定保存时的 origin，重启时只有设置端点与当前环境端点均匹配才可回退。切换 origin 且未给新 key 时变成未配置，显式清除不被环境变量重新填入；不根据 OPENAI_API_KEY 名字推断服务归属。新文件 settings-v1.json 不覆盖旧运行数据。临时文件以 0600 写入后原子替换，加载错误不回显文件内容。

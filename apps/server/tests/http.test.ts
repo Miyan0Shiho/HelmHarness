@@ -85,7 +85,9 @@ test('actual HTTP SSE carries persisted live deltas and terminal state; cursor r
     abort.abort(); await reader.cancel().catch(() => {});
     const cursor = ids[1]; assert.ok(cursor !== undefined);
     const reconnect = new AbortController();
-    const replay = await fetch(`${origin}/api/sessions/${sessionId}/stream?after=${cursor}`, { signal: reconnect.signal });
+    const replay = await fetch(`${origin}/api/sessions/${sessionId}/stream`, {
+      signal: reconnect.signal, headers: { 'last-event-id': String(cursor) },
+    });
     assert.ok(replay.body);
     const replayReader = replay.body.getReader();
     let history = '';

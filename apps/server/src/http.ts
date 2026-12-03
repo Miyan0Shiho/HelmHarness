@@ -18,7 +18,8 @@ const CreateSession = z.object({ cwd: z.string().min(1).max(4096).optional(), ti
 const Submit = z.object({ requestId: Id, text: z.string().trim().min(1).max(1_000_000) }).strict();
 const Compact = z.object({ requestId: Id }).strict();
 const Approval = z.object({ decision: z.enum(['approve', 'deny']) }).strict();
-const Cursor = z.object({ after: z.coerce.number().int().nonnegative().default(0) });
+const EventCursor = z.coerce.number().int().nonnegative();
+const Cursor = z.object({ after: EventCursor.optional() });
 const Empty = z.object({}).strict();
 const restPath = /^\/api\/(?:info|settings|sessions|approvals|health)(?:\/|\?|$)/;
 
@@ -85,7 +86,8 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
   app.get('/api/sessions/:id/stream', async (request, reply) => {
     const sessionId = SessionParams.parse(request.params).id;
     await service.getSession({ sessionId });
-    const { after } = Cursor.parse(request.query);
+    const query = Cursor.parse(request.query);
+    const after = query.after ?? EventCursor.parse(request.headers['last-event-id'] ?? 0);
     const abort = new AbortController(); activeStreams.add(abort);
     reply.hijack();
     reply.raw.writeHead(200, {
