@@ -7,6 +7,7 @@
 | 项目概览 | [README](../README.md) |
 | 失误复盘、有效要求与清理范围 | [重启前核对](work/restart-review.md) |
 | 当前状态和接续条件 | [当前工作](work/current.md) |
+| v0.2.0 能力范围、依赖与验收 | [v0.2.0 开发](work/v0.2.0.md) |
 | 产品目标、首版范围与项目关系 | [产品说明](product.md) |
 | 简历用途、知识体系与学习材料 | [知识学习](learning.md) |
 | 有效要求与历史取舍 | [决定记录](decisions.md) |

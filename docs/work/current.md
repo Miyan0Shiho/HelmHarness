@@ -1,6 +1,10 @@
 # 工作状态
 
-更新：2026-12-03。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`；分支 `codex/harness-foundation`；无远端，未推送或发布。
+更新：2026-12-04。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`；开发分支 `codex/v0.2.0`；无远端，未推送或发布。
+
+## v0.2.0 当前工作
+
+用户已明确启动持续开发，要求遵守工程纪律、做好 Git、大部分任务交给 DeepSeek Harness。全量范围与验收见 [v0.2.0 开发与验收](v0.2.0.md)。主 Codex 负责方案和接口、分工跟进、整合与独立核验。基线 a3ee04a、工作树干净；尚无 v0.2.0 能力被声明完成。先在隔离 worktree 分工工具结果边界、文件/进程工具、规则/Skills，以及浏览器/桌面的关键预实验；真实模型旧授权已耗尽，禁止沿用旧额度。
 
 ## v0.1.0 验收结果
 
