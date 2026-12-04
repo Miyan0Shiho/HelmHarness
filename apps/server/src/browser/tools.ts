@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -28,6 +27,16 @@ const WaitInput = z.object({
   timeoutMs: z.number().int().min(100).max(30_000).default(5000),
 }).strict();
 const TabInput = z.object({ pageId: z.string().min(1).max(100) }).strict();
+const TabOpenInput = z.object({ url: z.string().min(1).max(4096).optional() }).strict();
+const HistoryInput = z.object({ action: z.enum(['back', 'forward', 'reload']) }).strict();
+const ScrollInput = z.object({
+  deltaX: z.number().int().min(-10_000).max(10_000).default(0),
+  deltaY: z.number().int().min(-10_000).max(10_000).default(500),
+}).strict();
+const LocateInput = z.object({
+  selector: z.string().min(1).max(500),
+  limit: z.number().int().min(1).max(50).default(10),
+}).strict();
 
 const EMPTY_SCHEMA: JsonObject = { type: 'object', additionalProperties: false, properties: {}, required: [] };
 const NAVIGATE_SCHEMA: JsonObject = {
@@ -68,6 +77,36 @@ const TAB_SCHEMA: JsonObject = {
   properties: { pageId: { type: 'string', description: 'Tab id returned by browser_tabs.' } },
   required: ['pageId'],
 };
+const TAB_OPEN_SCHEMA: JsonObject = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    url: { type: 'string', description: 'Optional http(s) URL; omit for an empty tab.' },
+  },
+  required: [],
+};
+const HISTORY_SCHEMA: JsonObject = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    action: { type: 'string', enum: ['back', 'forward', 'reload'], description: 'History operation.' },
+  },
+  required: ['action'],
+};
+const SCROLL_SCHEMA: JsonObject = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    deltaX: { type: 'integer', minimum: -10000, maximum: 10000, description: 'Horizontal wheel delta (default 0).' },
+    deltaY: { type: 'integer', minimum: -10000, maximum: 10000, description: 'Vertical wheel delta (default 500).' },
+  },
+  required: [],
+};
+const LOCATE_SCHEMA: JsonObject = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    selector: { type: 'string', description: 'CSS selector to locate.' },
+    limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum elements (default 10).' },
+  },
+  required: ['selector'],
+};
 
 const DEFINITIONS: readonly ToolDefinition[] = [
   {
@@ -79,6 +118,18 @@ const DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: 'browser_screenshot',
     description: 'Capture the active page as a PNG in the browser artifact directory. Read-only; allowed while a human holds control.',
+    inputSchema: EMPTY_SCHEMA,
+    requiresApproval: false,
+  },
+  {
+    name: 'browser_locate',
+    description: 'List elements matching a CSS selector with tag, text, attributes, bounding box and visibility. Read-only.',
+    inputSchema: LOCATE_SCHEMA,
+    requiresApproval: false,
+  },
+  {
+    name: 'browser_downloads',
+    description: 'List downloads captured by the controlled browser, including sanitized filename and local path. Read-only.',
     inputSchema: EMPTY_SCHEMA,
     requiresApproval: false,
   },
@@ -113,10 +164,34 @@ const DEFINITIONS: readonly ToolDefinition[] = [
     requiresApproval: false,
   },
   {
+    name: 'browser_scroll',
+    description: 'Scroll the active page with wheel deltas and return the resulting scroll position. Blocked while a human holds control.',
+    inputSchema: SCROLL_SCHEMA,
+    requiresApproval: true,
+  },
+  {
+    name: 'browser_history',
+    description: 'Go back, go forward or reload the active tab. Blocked while a human holds control.',
+    inputSchema: HISTORY_SCHEMA,
+    requiresApproval: true,
+  },
+  {
     name: 'browser_tabs',
     description: 'List tabs in the same controlled browser context. Read-only; allowed while a human holds control.',
     inputSchema: EMPTY_SCHEMA,
     requiresApproval: false,
+  },
+  {
+    name: 'browser_tab_open',
+    description: 'Open a new tab in the same controlled context, optionally navigating to an http(s) URL. Blocked while a human holds control.',
+    inputSchema: TAB_OPEN_SCHEMA,
+    requiresApproval: true,
+  },
+  {
+    name: 'browser_tab_close',
+    description: 'Close one controlled-browser tab. Blocked while a human holds control.',
+    inputSchema: TAB_SCHEMA,
+    requiresApproval: true,
   },
   {
     name: 'browser_tab_select',
@@ -186,55 +261,9 @@ export class BrowserToolRegistry implements ToolRegistry {
 
   async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
     const name = call.name as ToolName;
-    switch (name) {
-      case 'browser_observe':
-      case 'browser_screenshot':
-      case 'browser_tabs':
-      case 'browser_cookies': {
-        parseToolInput(EmptyInput, name, input);
-        const state: PreparedState = { tool: name, input: {} };
-        this.#prepared.set(call.id, state);
-        return { call, input: {} };
-      }
-      case 'browser_navigate': {
-        const parsed = parseToolInput(NavigateInput, name, input);
-        const normalized: JsonObject = { url: parsed.url };
-        this.#prepared.set(call.id, { tool: name, input: normalized });
-        return { call, input: normalized };
-      }
-      case 'browser_click': {
-        const parsed = parseToolInput(ClickInput, name, input);
-        const normalized: JsonObject = { selector: parsed.selector };
-        this.#prepared.set(call.id, { tool: name, input: normalized });
-        return { call, input: normalized };
-      }
-      case 'browser_fill': {
-        const parsed = parseToolInput(FillInput, name, input);
-        const normalized: JsonObject = { selector: parsed.selector, text: parsed.text };
-        this.#prepared.set(call.id, { tool: name, input: normalized });
-        return { call, input: normalized };
-      }
-      case 'browser_press': {
-        const parsed = parseToolInput(PressInput, name, input);
-        const normalized: JsonObject = { key: parsed.key };
-        this.#prepared.set(call.id, { tool: name, input: normalized });
-        return { call, input: normalized };
-      }
-      case 'browser_wait': {
-        const parsed = parseToolInput(WaitInput, name, input);
-        const normalized: JsonObject = { selector: parsed.selector, timeoutMs: parsed.timeoutMs };
-        this.#prepared.set(call.id, { tool: name, input: normalized });
-        return { call, input: normalized };
-      }
-      case 'browser_tab_select': {
-        const parsed = parseToolInput(TabInput, name, input);
-        const normalized: JsonObject = { pageId: parsed.pageId };
-        this.#prepared.set(call.id, { tool: name, input: normalized });
-        return { call, input: normalized };
-      }
-      default:
-        throw new ToolInputError('Unknown tool: ' + call.name + '.', ['name']);
-    }
+    const normalized = this.#normalize(name, input);
+    this.#prepared.set(call.id, { tool: name, input: normalized });
+    return { call, input: normalized };
   }
 
   async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<ToolResult> {
@@ -252,6 +281,14 @@ export class BrowserToolRegistry implements ToolRegistry {
           return await this.#observe();
         case 'browser_screenshot':
           return await this.#screenshot();
+        case 'browser_locate': {
+          const elements = await this.#controller.locate(String(input.selector), Number(input.limit));
+          return { content: JSON.stringify({ elements }), isError: false };
+        }
+        case 'browser_downloads': {
+          const downloads = await this.#controller.downloads();
+          return { content: JSON.stringify({ downloads }), isError: false };
+        }
         case 'browser_tabs':
           return { content: JSON.stringify({ tabs: this.#controller.tabs() }), isError: false };
         case 'browser_cookies':
@@ -271,6 +308,26 @@ export class BrowserToolRegistry implements ToolRegistry {
         case 'browser_wait':
           await this.#controller.waitFor(String(input.selector), Number(input.timeoutMs));
           return { content: 'Selector ' + String(input.selector) + ' is present.', isError: false };
+        case 'browser_scroll': {
+          const position = await this.#controller.scroll(Number(input.deltaX), Number(input.deltaY));
+          return { content: JSON.stringify({ position }), isError: false };
+        }
+        case 'browser_history': {
+          const action = String(input.action) as 'back' | 'forward' | 'reload';
+          const url = await this.#controller.history(action);
+          return {
+            content: url === null ? 'History ' + action + ' had no entry.' : 'History ' + action + ' -> ' + url,
+            isError: false,
+          };
+        }
+        case 'browser_tab_open': {
+          const url = input.url === undefined ? undefined : String(input.url);
+          const pageId = url === undefined ? await this.#controller.newTab() : await this.#controller.newTab(url);
+          return { content: 'Opened tab ' + pageId + '.', isError: false };
+        }
+        case 'browser_tab_close':
+          await this.#controller.closeTab(String(input.pageId));
+          return { content: 'Closed tab ' + String(input.pageId) + '.', isError: false };
         case 'browser_tab_select':
           await this.#controller.selectTab(String(input.pageId));
           return { content: 'Selected tab ' + String(input.pageId) + '.', isError: false };
@@ -299,9 +356,14 @@ export class BrowserToolRegistry implements ToolRegistry {
       case 'browser_observe':
       case 'browser_screenshot':
       case 'browser_tabs':
-      case 'browser_cookies': {
+      case 'browser_cookies':
+      case 'browser_downloads': {
         parseToolInput(EmptyInput, name, input);
         return {};
+      }
+      case 'browser_locate': {
+        const parsed = parseToolInput(LocateInput, name, input);
+        return { selector: parsed.selector, limit: parsed.limit };
       }
       case 'browser_navigate': {
         const parsed = parseToolInput(NavigateInput, name, input);
@@ -323,12 +385,26 @@ export class BrowserToolRegistry implements ToolRegistry {
         const parsed = parseToolInput(WaitInput, name, input);
         return { selector: parsed.selector, timeoutMs: parsed.timeoutMs };
       }
+      case 'browser_scroll': {
+        const parsed = parseToolInput(ScrollInput, name, input);
+        return { deltaX: parsed.deltaX, deltaY: parsed.deltaY };
+      }
+      case 'browser_history': {
+        const parsed = parseToolInput(HistoryInput, name, input);
+        return { action: parsed.action };
+      }
+      case 'browser_tab_open': {
+        const parsed = parseToolInput(TabOpenInput, name, input);
+        if (parsed.url === undefined) return {};
+        return { url: parsed.url };
+      }
+      case 'browser_tab_close':
       case 'browser_tab_select': {
         const parsed = parseToolInput(TabInput, name, input);
         return { pageId: parsed.pageId };
       }
       default:
-        throw new ToolInputError('Unknown tool: ' + name + '.', ['name']);
+        throw new ToolInputError('Unknown tool: ' + String(name) + '.', ['name']);
     }
   }
 

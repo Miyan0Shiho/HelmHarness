@@ -9,7 +9,7 @@
  * Set HELMHARNESS_BROWSER_HEADED=1 to watch the same run with a visible window.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -111,6 +111,20 @@ try {
     fixtureCookies.map(cookie => cookie.domain),
   );
 
+  await controller.navigate(fixture.origin + '/scroll.html');
+  const scrollPosition = await controller.scroll(0, 900);
+  check('wheel-scroll-moves-page', scrollPosition.y >= 500, scrollPosition);
+  const scrollShot = await controller.screenshot();
+  screenshotFile(scrollShot, 'after-scroll.png');
+
+  const historyBack = await controller.history('back');
+  check('history-back-returns-to-main', historyBack !== null && historyBack.endsWith('/'), historyBack);
+  const historyForward = await controller.history('forward');
+  check('history-forward-returns-to-scroll', historyForward !== null && historyForward.includes('/scroll.html'), historyForward);
+  const historyReload = await controller.history('reload');
+  check('history-reload-keeps-page', historyReload !== null && historyReload.includes('/scroll.html'), historyReload);
+  await controller.navigate(fixture.origin + '/');
+
   let preTakeoverCode = '';
   try {
     await controller.humanClick(4, 4);
@@ -191,6 +205,24 @@ try {
     { before: framesBeforeHuman, after: controller.streamStats().frames },
   );
 
+  const located = await controller.locate('#inc', 5);
+  check(
+    'locate-returns-element-details',
+    located.length === 1 && located[0]?.tag === 'button' && located[0]?.text.includes('Increment') && located[0]?.visible === true,
+    located,
+  );
+
+  await controller.click('#download');
+  await waitUntil(() => controller !== null && controller.downloads().length > 0, 5000, 'download');
+  const downloads = await controller.downloads();
+  const firstDownload = downloads[0];
+  const downloadedBody = firstDownload === undefined ? '' : readFileSync(firstDownload.path, 'utf8');
+  check(
+    'download-captured-to-controlled-directory',
+    firstDownload !== undefined && firstDownload.failure === null && downloadedBody.includes('download fixture body'),
+    firstDownload ?? null,
+  );
+
   const tabsBefore = controller.tabs();
   check('single-tab-before-popup', tabsBefore.length === 1, tabsBefore);
   await controller.click('#popup');
@@ -227,6 +259,13 @@ try {
     cooperative !== undefined && cooperative.bodyText !== null && cooperative.bodyText.includes('Browser Fixture'),
     cooperative ?? cooperativeFrames,
   );
+
+  const extraTab = await controller.newTab(fixture.origin + '/popup.html');
+  await waitUntil(() => controller !== null && controller.tabs().length === 3, 5000, 'third tab');
+  check('tab-open-creates-same-context-tab', controller.tabs().some(tab => tab.pageId === extraTab), controller.tabs());
+  await controller.closeTab(extraTab);
+  await waitUntil(() => controller !== null && controller.tabs().length === 2, 5000, 'tab close');
+  check('tab-close-removes-tab', controller.tabs().length === 2, controller.tabs());
 
   await controller.navigate(fixture.origin + '/iframe-host.html');
   await delay(800);
@@ -273,6 +312,7 @@ try {
   const profileForCleanup = profile;
   await controller.close();
   check('close-removes-profile-directory', !existsSync(profileForCleanup), profileForCleanup);
+  check('close-removes-downloaded-files', firstDownload !== undefined && !existsSync(firstDownload.path), firstDownload?.path ?? null);
   check('close-marks-driver-closed', driver.closed(), driver.closed());
   await controller.close();
   let remainingProcesses = processesUsingProfile(profileForCleanup);
