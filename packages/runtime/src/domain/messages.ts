@@ -2,6 +2,8 @@
  * Persisted conversation history and the subset exposed to a model provider.
  * Reasoning is kept separate from assistant content and never merged into it.
  */
+import type { JsonValue } from './json.js';
+import type { ToolContentBlock } from './tool-content.js';
 
 export type FinishReason = 'stop' | 'tool_calls' | 'length' | 'content_filter' | 'unknown';
 
@@ -29,8 +31,16 @@ export interface AssistantMessage {
 export interface ToolMessage {
   readonly role: 'tool';
   readonly toolCallId: string;
+  /**
+   * Mandatory plain-text fallback. Text-only providers, token estimates,
+   * compaction summaries and older stores read this and nothing else.
+   */
   readonly content: string;
   readonly isError: boolean;
+  /** Optional typed blocks for image/resource-capable consumers. */
+  readonly contentBlocks?: readonly ToolContentBlock[] | undefined;
+  /** Optional JSON value returned alongside the blocks. */
+  readonly structuredContent?: JsonValue | undefined;
 }
 
 export type HistoryMessage = UserMessage | AssistantMessage | ToolMessage;
