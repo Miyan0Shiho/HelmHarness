@@ -3,6 +3,7 @@ import type {
 } from '@helmharness/runtime';
 import type { SessionRecord } from './storage/index.ts';
 import type { SettingsStore } from './settings.ts';
+import type { GoalDriverReport, GoalRecord } from './goals/index.ts';
 
 export type SettingsView = ReturnType<SettingsStore['view']>;
 
@@ -28,6 +29,20 @@ export interface ServiceInfo {
   readonly defaultWorkspace: string;
 }
 
+export interface GoalView {
+  readonly goal: GoalRecord | null;
+  readonly driver: GoalDriverReport | null;
+}
+
+/** UI control is explicit; reading a goal never arms autonomous continuation. */
+export type GoalControlInput = {
+  readonly sessionId: string;
+  readonly goalId: string;
+} & (
+  | { readonly action: 'resume' | 'pause' | 'stop' }
+  | { readonly action: 'budget'; readonly expectedRevision: number; readonly maxRounds: number }
+);
+
 export type ServiceNotification =
   | { readonly kind: 'event'; readonly record: StoredRuntimeEvent }
   | { readonly kind: 'session-created'; readonly session: SessionRecord }
@@ -42,6 +57,8 @@ export interface HarnessService {
   listSessions(): Promise<readonly SessionRecord[]>;
   getSession(input: { readonly sessionId: string }): Promise<SessionView>;
   events(input: { readonly sessionId: string; readonly afterSeq?: number; readonly limit?: number }): Promise<readonly StoredRuntimeEvent[]>;
+  getGoal(input: { readonly sessionId: string }): Promise<GoalView>;
+  controlGoal(input: GoalControlInput): Promise<GoalView>;
   submit(input: { readonly sessionId: string; readonly requestId: string; readonly text: string }): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
   /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
   cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;

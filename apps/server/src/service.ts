@@ -6,6 +6,7 @@ import {
 } from '@helmharness/runtime';
 import { createCompositeTools, createLocalTools } from './tools/index.ts';
 import { createLspTools } from './lsp/index.ts';
+import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
 import { restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
@@ -55,6 +56,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const resources = new Map<string, SessionResources>();
   const locks = new Map<string, Promise<void>>();
   const listeners = new Set<(notification: ServiceNotification) => void>();
+  const goals = GoalStore.open({ dataDir: options.dataDir });
+  let goalDriver: GoalDriver;
   let revision = 0;
   let closed = false;
 
@@ -132,6 +135,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       extensions = {
         tools: createCompositeTools([
           local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
+          createGoalTools(goals, createDriverGoalControl(goalDriver)),
         ]),
         async close() {
           const results = await Promise.allSettled([local.close(), lsp.close()]);
@@ -169,7 +173,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     return entry;
   }
 
-  return {
+  const service: HarnessService = {
     info: () => ({
       demo: options.demo ?? false, configured: (options.demo ?? false) || settings.view().hasApiKey,
       model: settings.view().provider.model, defaultWorkspace,
@@ -206,6 +210,21 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       };
     },
     async events(input) { ensureOpen(); await session(input.sessionId); return store.listEvents(input); },
+    async getGoal({ sessionId }) {
+      ensureOpen(); await session(sessionId);
+      const goal = goals.getOpen(sessionId) ?? goals.list(sessionId)[0] ?? null;
+      return { goal, driver: goal === null ? null : await goalDriver.report({ sessionId, goalId: goal.goalId }) };
+    },
+    async controlGoal(input) {
+      ensureOpen(); await session(input.sessionId);
+      switch (input.action) {
+        case 'resume': await goalDriver.resume(input); break;
+        case 'pause': await goalDriver.pause(input); break;
+        case 'stop': await goalDriver.stop(input); break;
+        case 'budget': await goalDriver.setBudget(input); break;
+      }
+      return service.getGoal({ sessionId: input.sessionId });
+    },
     async submit(input) {
       return locked(input.sessionId, async () => {
         const entry = await runtimeFor(input.sessionId);
@@ -216,6 +235,13 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       });
     },
     async cancel({ sessionId, runId }) {
+      // Invalidate autonomous continuation before waiting for any terminal
+      // event. The driver's own scoped cancellation must not recurse here.
+      if (runId === undefined) {
+        ensureOpen(); await session(sessionId);
+        const goal = goals.getOpen(sessionId);
+        if (goal !== null) await goalDriver.stop({ sessionId, goalId: goal.goalId });
+      }
       await locked(sessionId, async () => {
         await session(sessionId);
         const entry = entries.get(sessionId);
@@ -255,6 +281,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     async close() {
       if (closed) return;
       closed = true;
+      // No new submit is admitted after closed=true. Disarming first fences
+      // late terminal events; Runtime.close below owns the actual cancellation.
+      await goalDriver.dispose();
+      goalHost.dispose();
       await Promise.all([...locks.values()]);
       const closedRuntimes = await Promise.allSettled([...entries.values()].map(async entry => {
         try { await entry.runtime.close(); }
@@ -262,11 +292,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       }));
       const closedResources = await Promise.allSettled([...resources.values()].map(extension => extension.close()));
       entries.clear(); resources.clear(); listeners.clear();
+      goals.close();
       if ([...closedRuntimes, ...closedResources].some(result => result.status === 'rejected')) {
         throw new ServiceFailure('RESOURCE_CLOSE_FAILED', 'One or more session resources could not be closed.', 500);
       }
     },
   };
+  const goalHost = createServiceGoalHost(service);
+  goalDriver = new GoalDriver({ store: goals, host: goalHost });
+  return service;
 }
 
 /** A session opened inside a repository still inherits that repository's rules. */

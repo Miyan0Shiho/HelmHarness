@@ -42,7 +42,9 @@
 
 当前工具结果可持久化 `contentBlocks` 和 `structuredContent`，保留文本回退并校验大小；完整SQLite历史与DSH投影保留丰富数据。当前DeepSeek适配仍将图像转为文本描述，真实图片wire投影正在补齐，不能据存储成功声称模型已经看到图片。MCP/Web适配器已合入并通过独立本地服务检查，应用装配仍在推进。
 
-会话扩展由服务的SessionResources拥有，Runtime因模型设置替换时保留Skill激活和后台进程任务。服务关闭先停止回合，再关闭本地任务管理器，即使某个关闭步骤失败也继续释放其余资源；复合工具目录只在显式list快照时更新，prepare不自行替换已发布的提供者。LSP、浏览器和桌面仍需依此接入。持续目标的持久状态与本进程续行激活分开，停止/暂停和重启不得隐式恢复自动工作。
+会话扩展由服务的SessionResources拥有，Runtime因模型设置替换时保留Skill激活、后台进程和LSP管理器。local、Skills、LSP与目标工具使用同一Composite；LSP按查询懒启动应用固定语言服务器/编译器，不默认执行工作目录内的tsserver或自动下载类型。关闭先停止回合，再释放各会话资源，即使某一步失败也继续尝试其余释放；复合工具目录只在显式list快照时更新，prepare不自行替换已发布的提供者。浏览器和桌面的应用装配仍在推进。
+
+持续目标由应用服务持有独立goals.sqlite和GoalDriver，沿用数据目录已有实例锁；Runtime只处理普通submit回合。create_goal和工具resume通过显式control hook激活driver，当前回合结束后才提交下一轮；完成/暂停的store通知先撤销续行，不在执行工具内部等待取消自身。用户普通停止先disarm，再取消执行；driver取消携带预期runId并在会话锁内核对，延迟取消不能误停新的用户回合。目标状态、轮次预算与证据持久化，进程重启后driver默认不激活，读取状态不启动工作；恢复由显式控制触发。服务关闭先停止driver，再关闭Runtime、会话资源与目标库。
 
 受控模型/HTTP/SSE fixture 验证边界与行为，不证明真实提供方。DeepSeek 官方提供搜索/抓取/文件解析时按需采用，不自建同类服务。其 Responses 兼容表不支持 context_management/store/conversation，不能依赖静默忽略参数获得压缩；本地负责可见历史投影和恢复。
 

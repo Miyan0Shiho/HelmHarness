@@ -6,6 +6,7 @@ import { EventStreams } from './event-stream.ts';
 import { createLocalRequestPolicy } from './request-policy.ts';
 import { ModelNotConfiguredError } from './settings.ts';
 import { ServiceFailure, type HarnessService } from './service-contract.ts';
+import { GoalStoreError } from './goals/index.ts';
 
 export interface FrontendTransport {
   handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void>;
@@ -21,6 +22,11 @@ const Approval = z.object({ decision: z.enum(['approve', 'deny']) }).strict();
 const EventCursor = z.coerce.number().int().nonnegative();
 const Cursor = z.object({ after: EventCursor.optional() });
 const Empty = z.object({}).strict();
+const GoalControl = z.discriminatedUnion('action', [
+  z.object({ action: z.enum(['resume', 'pause', 'stop']), goalId: Id }).strict(),
+  z.object({ action: z.literal('budget'), goalId: Id,
+    expectedRevision: z.number().int().positive(), maxRounds: z.number().int().min(1).max(1000) }).strict(),
+]);
 const restPath = /^\/api\/(?:(?:sessions|approvals)(?:\/|\?|$)|(?:info|settings|health)(?:\?|$))/;
 
 /** REST and DSH share one service and one loopback admission rule. */
@@ -52,6 +58,11 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     if (error instanceof z.ZodError) return reply.code(400).send({ error: { code: 'INVALID_INPUT', message: 'Request fields are invalid.' } });
     if (error instanceof ModelNotConfiguredError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
     if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
+    if (error instanceof GoalStoreError) {
+      const status = error.code === 'GOAL_NOT_FOUND' ? 404 : error.code === 'GOAL_INPUT_INVALID' ? 400
+        : error.code === 'GOAL_STORE_FAILURE' ? 500 : 409;
+      return reply.code(status).send({ error: { code: error.code, message: error.message } });
+    }
     if (error instanceof RuntimeError) {
       const status = /BUSY|ALREADY|NOT_FOUND/.test(error.code) ? 409 : error.code === 'INVALID_INPUT' ? 400 : 500;
       return reply.code(status).send({ error: { code: error.code, message: error.message } });
@@ -74,6 +85,10 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     });
   });
   app.get('/api/sessions/:id', async request => service.getSession({ sessionId: SessionParams.parse(request.params).id }));
+  app.get('/api/sessions/:id/goal', async request => service.getGoal({ sessionId: SessionParams.parse(request.params).id }));
+  app.post('/api/sessions/:id/goal/control', async request => service.controlGoal({
+    sessionId: SessionParams.parse(request.params).id, ...GoalControl.parse(request.body),
+  }));
   app.post('/api/sessions/:id/messages', async request => service.submit({ sessionId: SessionParams.parse(request.params).id, ...Submit.parse(request.body) }));
   app.post('/api/sessions/:id/cancel', async request => {
     Empty.parse(request.body ?? {});

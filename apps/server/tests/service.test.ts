@@ -11,6 +11,7 @@ import { createHarnessService, type CreateServiceOptions } from '../src/service.
 import type { HarnessService, SessionView } from '../src/service-contract.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
 import { createServiceGoalHost } from '../src/goals/service-host.ts';
+import { GoalStore } from '../src/goals/store.ts';
 
 type Step = (request: ProviderRequest, signal: AbortSignal) => AsyncIterable<ProviderEvent>;
 class ScriptedProvider implements Provider {
@@ -34,11 +35,11 @@ function response(content: string, toolCalls: readonly ToolCall[] = []): Step {
     yield { type: 'turn', message, usage: null };
   };
 }
-async function until(service: HarnessService, sessionId: string, condition: (view: SessionView) => boolean, timeoutMs = 1500): Promise<SessionView> {
+async function until(service: HarnessService, sessionId: string, condition: (view: SessionView) => boolean | Promise<boolean>, timeoutMs = 1500): Promise<SessionView> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const view = await service.getSession({ sessionId });
-    if (condition(view)) return view;
+    if (await condition(view)) return view;
     await delay(5);
   }
   throw new Error('Timed out waiting for service projection.');
@@ -273,6 +274,81 @@ test('a delayed goal cancellation cannot stop a newer user run even after a stal
   } finally { release(); host?.dispose(); await f.close(); }
 });
 
+test('service goal tools create, continue across rounds and stop after evidenced completion', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [{ id: 'create-goal', name: 'create_goal', argumentsJson: JSON.stringify({
+      objective: 'Produce a verified artifact', userRequest: 'Keep working across rounds until the artifact is verified.', maxRounds: 2,
+    }) }]), response('Initial work complete.'));
+    // The driver waits for the user-initiated run, then starts a real second
+    // run. Its model gets the durable goal through get_goal before completing.
+    f.provider.steps.push(response('', [{ id: 'inspect-goal', name: 'get_goal', argumentsJson: '{}' }]));
+    f.provider.steps.push(async function* (request, signal) {
+      const result = request.messages.findLast(message => message.role === 'tool' && message.toolCallId === 'inspect-goal');
+      assert.ok(result?.role === 'tool');
+      const { goal } = JSON.parse(result.content) as { goal: { goalId: string; revision: number } };
+      yield* response('', [{ id: 'complete-goal', name: 'update_goal', argumentsJson: JSON.stringify({
+        goalId: goal.goalId, expectedRevision: goal.revision, action: 'complete', summary: 'Artifact verified.',
+        evidence: [{ kind: 'test', summary: 'Controlled artifact verification passed.' }],
+      }) }])(request, signal);
+    }, response('Verified result delivered.'));
+    await f.service.submit({ sessionId, requestId: 'start-goal', text: 'Keep working until the artifact is verified.' });
+    const finished = await until(f.service, sessionId, goalFinished, 10_000);
+    function goalFinished(view: SessionView): boolean {
+      return view.activity.kind === 'idle' && view.messages.some(message =>
+        message.role === 'tool' && message.toolCallId === 'complete-goal' && !message.isError);
+    }
+    const view = await f.service.getGoal({ sessionId });
+    assert.equal(view.goal?.status, 'complete');
+    assert.equal(view.goal?.roundsUsed, 1);
+    assert.equal(view.driver?.armed, false);
+    assert.equal(view.goal?.evidence.length, 1);
+    assert.equal(f.provider.requests.length, 5);
+    assert.equal(finished.approvals.length, 0);
+    assert.ok(finished.messages.some(message => message.role === 'user' && message.content.includes('autonomous continuation round')));
+  } finally { await f.close(); }
+});
+
+test('stopping an active goal cancels its run and restart restores state without arming it', async () => {
+  const f = await fixture();
+  let restarted: HarnessService | undefined;
+  let reopened: Awaited<ReturnType<typeof openHarnessStore>> | undefined;
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const seed = GoalStore.open({ dataDir: f.dataDir });
+    const goal = seed.create({ sessionId, objective: 'A goal requiring multiple rounds', sourceRequest: 'Continue until verified.', maxRounds: 5 });
+    seed.close();
+    assert.equal((await f.service.getGoal({ sessionId })).driver?.armed, false);
+    f.provider.steps.push(async function* (_request, signal) {
+      yield { type: 'content', delta: 'Continuing the goal.' };
+      await delay(60_000, undefined, { signal });
+    });
+    await f.service.controlGoal({ sessionId, goalId: goal.goalId, action: 'resume' });
+    await until(f.service, sessionId, async view => view.activity.kind === 'run'
+      && f.provider.requests.length === 1 && (await f.service.getGoal({ sessionId })).goal?.roundsUsed === 1);
+    await f.service.cancel({ sessionId });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.equal((await f.service.getGoal({ sessionId })).goal?.status, 'paused');
+    assert.equal((await f.service.getGoal({ sessionId })).driver?.armed, false);
+    await delay(30);
+    assert.equal(f.provider.requests.length, 1);
+    await f.service.close(); f.db.close();
+    reopened = await openHarnessStore({ dataDir: f.dataDir });
+    const provider = new ScriptedProvider();
+    restarted = createHarnessService({ store: reopened.store,
+      settings: new SettingsStore({ dataDir: f.dataDir, environment: {} }),
+      dataDir: f.dataDir, defaultWorkspace: f.directory, providerFactory: () => provider });
+    const restored = await restarted.getGoal({ sessionId });
+    assert.equal(restored.goal?.goalId, goal.goalId);
+    assert.equal(restored.goal?.status, 'paused');
+    assert.equal(restored.goal?.roundsUsed, 1);
+    assert.equal(restored.driver?.armed, false);
+    await delay(30);
+    assert.equal(provider.requests.length, 0);
+  } finally { await restarted?.close(); reopened?.close(); await f.close(); }
+});
+
 test('service denial and cancellation cannot produce a file or start a second competing run', async () => {
   const f = await fixture();
   try {
@@ -352,6 +428,9 @@ test('manual compaction fences submit even after settings change and next turn u
 });
 
 test('configured service context limits drive bounded automatic compaction and preserve complete SQLite history', async () => {
+  // The service advertises the real local/skill/LSP/goal catalog. Reserve
+  // enough room for that fixed cost before testing history compaction.
+  const contextWindow = 16_384;
   const requests: ProviderRequest[] = [];
   const provider: Provider = {
     id: 'bounded-service-provider',
@@ -359,17 +438,17 @@ test('configured service context limits drive bounded automatic compaction and p
       requests.push(request);
       const estimate = estimateMessagesTokens(request.messages, { includeAllReasoning: request.tools.length > 0 })
         + estimateTokens(request.instructions) + estimateToolDefinitionsTokens(request.tools);
-      assert.ok(estimate <= 4096 - 512 - 512, 'Every request, including summaries, must fit configured input budget.');
+      assert.ok(estimate <= contextWindow - 512 - 512, 'Every request, including summaries, must fit configured input budget.');
       const summary = request.tools.length === 0;
       yield* response(summary ? 'Keep objective BLUE-WHALE.' : 'Acknowledged objective BLUE-WHALE. '.repeat(35))(request, signal);
     },
   };
   const f = await fixture({ providerFactory: () => provider });
   try {
-    f.service.updateSettings({ provider: { contextWindow: 4096, maxOutputTokens: 512 } });
+    f.service.updateSettings({ provider: { contextWindow, maxOutputTokens: 512 } });
     const { sessionId } = await f.service.createSession({});
     for (let index = 0; index < 9; index += 1) {
-      await f.service.submit({ sessionId, requestId: `bounded-${index}`, text: 'Remember objective BLUE-WHALE and continue work. '.repeat(30) });
+      await f.service.submit({ sessionId, requestId: `bounded-${index}`, text: 'Remember objective BLUE-WHALE and continue work. '.repeat(120) });
       await until(f.service, sessionId, view => view.activity.kind === 'idle');
     }
     const final = await f.service.getSession({ sessionId });

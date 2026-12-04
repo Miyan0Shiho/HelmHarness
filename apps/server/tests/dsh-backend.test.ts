@@ -93,6 +93,9 @@ class FakeService implements HarnessService {
     return { demo: this.demo, configured: this.demo || this.hasApiKey, model: this.model, defaultWorkspace: workspace };
   }
 
+  async getGoal(): Promise<never> { throw new Error('DSH wire unexpectedly requested goal state.'); }
+  async controlGoal(): Promise<never> { throw new Error('DSH wire unexpectedly changed a goal.'); }
+
   settings() {
     return {
       provider: {

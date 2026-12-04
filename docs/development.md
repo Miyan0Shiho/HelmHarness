@@ -36,7 +36,15 @@ HELMHARNESS_SKILL_DIRS='["/absolute/path/to/skills"]' \
 HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 ```
 
-这两项不启动脚本或外部服务；demo 忽略它们。每个会话独立保留激活状态，切换模型设置或压缩不会使其丢失。服务重启后，从完整持久历史中恢复成功完成的激活，按当前配置重新读取技能；资源读取和失败调用不会被当作激活。技能已移除或配置已变时明确提示，不能声称其正文已加载。解析与加载模块的已知限制及后续改进见工作状态。其他 v0.2.0 能力仍在隔离分支开发，下面的 v0.1.0 运行说明不能当作新版完整验收。
+这两项不启动脚本或外部服务；demo 忽略它们。每个会话独立保留激活状态，切换模型设置或压缩不会使其丢失。服务重启后，从完整持久历史中恢复成功完成的激活，按当前配置重新读取技能；资源读取和失败调用不会被当作激活。技能已移除或配置已变时明确提示，不能声称其正文已加载。解析与加载模块的已知限制及后续改进见工作状态。新版其他能力正逐项整合，下面的 v0.1.0 验收记录不能当作新版完整验收。
+
+### v0.2.0 代码导航与持续目标
+
+正常会话工具目录包含 `lsp_definition`、`lsp_references`、`lsp_implementation`、`lsp_hover`，位置为0起始UTF-16行列。首次查询才启动应用安装的TypeScript语言服务或Pyright，不依赖全局语言服务器。内置TypeScript固定使用应用编译器并关闭自动类型获取；路径和读取保护与会话工作目录一致，切换模型保留进程，退出服务释放。Pyright未声明实现查询能力时返回不支持，不以文本搜索冒充语义结果。
+
+用户明确要求跨回合持续推进时，Agent可调用 `create_goal`；普通问题不创建目标。每个会话最多一个未完成目标，默认续行预算20轮，最大1000轮；暂停仍占用当前目标位置。状态、进展、阻塞与完成证据保存在数据目录 `goals.sqlite`，与完整聊天历史并存。创建或显式恢复目标会激活本进程driver，等当前回合完成后继续；完成需要结果说明和证据。普通停止会暂停目标并阻止自动续跑；服务重启后保留目标且默认不激活。
+
+控制接口：`GET /api/sessions/:id/goal`返回当前未完成目标（或最近完成目标）及driver状态，读取不启动工作。`POST /api/sessions/:id/goal/control`接受`{goalId, action:"resume"|"pause"|"stop"}`；修改预算用`{goalId, action:"budget", expectedRevision, maxRounds}`，旧revision返回409。接口沿用本地Origin/Host准入和会话隔离。界面入口仍在开发，这些服务接口的受控验证不代表新版界面验收完成。
 
 `.env.example` 列出配置变量；正常入口加载根 `.env`，key 只按已经绑定的 origin 使用，不读取 OPENAI_API_KEY 作猜测。首版 DeepSeek Chat Completions 显式采用配置的 effort 和输出预算，默认 low/8192。应用公开设置从不返回密钥。
 

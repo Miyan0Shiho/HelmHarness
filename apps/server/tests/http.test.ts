@@ -8,6 +8,7 @@ import { createHttpServer, type FrontendTransport } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
+import { GoalStore } from '../src/goals/index.ts';
 
 async function fixture(frontend?: FrontendTransport) {
   const directory = mkdtempSync(join(tmpdir(), 'helmharness-http-'));
@@ -18,7 +19,7 @@ async function fixture(frontend?: FrontendTransport) {
     providerFactory: createDemoProvider,
   });
   const app = createHttpServer({ service, ...(frontend === undefined ? {} : { frontend }) });
-  return { app, service, async close() {
+  return { app, service, dataDir: join(directory, '.data'), async close() {
     await app.close(); await service.close(); db.close(); rmSync(directory, { recursive: true, force: true });
   } };
 }
@@ -37,6 +38,38 @@ test('HTTP routes validate input, hide saved keys and reject foreign browser ori
     assert.equal(invalid.body.includes('sensitive-key'), false);
     assert.equal((await f.app.inject({ method: 'POST', url: '/api/sessions', payload: { cwd: '/no/such/workspace' } })).statusCode, 400);
     assert.equal((await f.app.inject({ url: '/api/sessions/nonexistent' })).statusCode, 404);
+  } finally { await f.close(); }
+});
+
+test('goal REST validates scope, revisions and local origin without implicitly arming on reads', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const other = await f.service.createSession({});
+    const path = '/api/sessions/' + sessionId + '/goal';
+    assert.equal((await f.app.inject({ url: '/api/sessions/missing/goal' })).statusCode, 404);
+    assert.deepEqual((await f.app.inject({ url: path })).json(), { goal: null, driver: null });
+    const seed = GoalStore.open({ dataDir: f.dataDir });
+    let goal;
+    try { goal = seed.create({ sessionId, objective: 'Verify a result', sourceRequest: 'Continue until verified.', maxRounds: 5 }); }
+    finally { seed.close(); }
+    const read = await f.app.inject({ url: path });
+    assert.equal(read.json().driver.armed, false);
+    const payload = { action: 'budget', goalId: goal.goalId, expectedRevision: goal.revision, maxRounds: 7 };
+    assert.equal((await f.app.inject({ method: 'POST', url: path + '/control', headers: { origin: 'https://outside.example' }, payload })).statusCode, 403);
+    assert.equal((await f.app.inject({ url: path })).json().goal.maxRounds, 5);
+    assert.equal((await f.app.inject({ method: 'POST', url: path + '/control', payload: { ...payload, maxRounds: 1001 } })).statusCode, 400);
+    const changed = await f.app.inject({ method: 'POST', url: path + '/control', payload });
+    assert.equal(changed.statusCode, 200);
+    assert.equal(changed.json().goal.maxRounds, 7);
+    assert.equal(changed.json().driver.armed, false);
+    assert.equal((await f.app.inject({ method: 'POST', url: path + '/control', payload })).statusCode, 409);
+    assert.equal((await f.app.inject({ method: 'POST', url: '/api/sessions/' + other.sessionId + '/goal/control',
+      payload: { action: 'pause', goalId: goal.goalId } })).statusCode, 404);
+    const paused = await f.app.inject({ method: 'POST', url: path + '/control', payload: { action: 'pause', goalId: goal.goalId } });
+    assert.equal(paused.statusCode, 200);
+    assert.equal(paused.json().goal.status, 'paused');
+    assert.equal(paused.json().driver.armed, false);
   } finally { await f.close(); }
 });
 
