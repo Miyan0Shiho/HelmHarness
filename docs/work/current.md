@@ -6,6 +6,17 @@
 
 用户已明确启动持续开发，要求遵守工程纪律、做好 Git、大部分任务交给 DeepSeek Harness。全量范围与验收见 [v0.2.0 开发与验收](v0.2.0.md)。主 Codex 负责方案和接口、分工跟进、整合与独立核验。基线 a3ee04a、工作树干净；尚无 v0.2.0 能力被声明完成。先在隔离 worktree 分工工具结果边界、文件/进程工具、规则/Skills，以及浏览器/桌面的关键预实验；真实模型旧授权已耗尽，禁止沿用旧额度。
 
+范围检查点 `080ca60` 已提交，首批下表四个会话均经 HUD 核实 running，创建时显式 `deepseek-account/deepseek-flash` + `low`（实际请求头尚未核实）。工作目录在 `../.worktrees/HelmHarness/` 下，均从 080ca60 派生。HUD 接受的项目目录必须按它返回的 `~/Desktop/job-prep/02-projects/HelmHarness` 原样传入；绝对路径被拒且未投递后，已用正确格式成功创建，没有重复派发。回报目标为当前聊天 `01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
+
+| 任务 | DeepSeek 会话 | worktree / 分支 | 状态 |
+| --- | --- | --- | --- |
+| 丰富结果、持久化和组合工具边界 | session-b07a7ef0-f853-4553-8743-b4010df4115e | v02-tool-core / codex/v02-tool-core | 已确认开工 |
+| 文件搜索编辑、后台进程任务 | session-dc654de6-a3ff-4762-a28f-ac46c71a2139 | v02-local-tools / codex/v02-local-tools | 已确认开工 |
+| AGENTS 与 Skills 发现/激活 | session-9c52ec11-ae97-43e4-b50a-0a859ca64865 | v02-skills / codex/v02-skills | 已确认开工 |
+| 浏览器同实例、接管预实验及桌面接入核查 | session-8b62452c-5afd-4421-ab9b-1cbd9691b15d | v02-browser / codex/v02-browser | 已确认开工 |
+
+主正在复跑 Node 26 基线并统一 MCP 依赖，随后分派 MCP 适配；LSP、持续目标、桌面实际执行与前端接入仍属未完成范围。系统默认 Node 23，开发检查必须前置开发说明中已核实的隔离 Node 26 路径，已队列同步四位执行者，不改全局 Node。
+
 ## v0.1.0 验收结果
 
 用户要求“把审批和设置做了后，收敛成v.0.1.0”。本轮从35a266e推进：审批进入DSH原生卡片，模型配置进入“设置 → HelmHarness 模型”，独立浮层和重复入口移除；会话cwd、停止和压缩留在原生header。不扩展文件树、变更审查、浏览器或交互终端。
