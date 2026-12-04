@@ -12,6 +12,7 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "better-sqlite3": "13.2.0",
     "fastify": "5.12.8",
+    "playwright": "1.65.1",
     "pyright": "1.1.414",
     "typescript": "6.0.3",
     "typescript-language-server": "6.0.1",
