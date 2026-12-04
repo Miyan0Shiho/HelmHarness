@@ -1,5 +1,7 @@
 import type { AgentsResolver, EffectiveInstructions } from './agents.ts';
 import type { ActivatedSkill, SkillLibrary } from './skills.ts';
+import type { InstructionSource } from '@helmharness/runtime';
+export type { InstructionSource } from '@helmharness/runtime';
 
 export interface InstructionsContext {
   /** Overrides the resolver cwd for this composition; the next call resolves again. */
@@ -25,20 +27,7 @@ export interface InstructionsProvider {
   readonly lastInstructions?: EffectiveInstructions;
 }
 
-export interface InstructionSourceContext {
-  readonly sessionId: string;
-  readonly runId: string;
-  readonly signal: AbortSignal;
-}
-
-/**
- * Minimal Runtime-facing contract: the Runtime merges this additional text
- * with its fixed system prompt and uses the same snapshot for the budget and
- * the outbound request. It is never written to durable history.
- */
-export interface InstructionSource {
-  load(context: InstructionSourceContext): Promise<string>;
-}
+export type InstructionSourceContext = Parameters<InstructionSource['load']>[0];
 
 function abortError(): Error {
   const error = new Error('Instruction loading was cancelled.');

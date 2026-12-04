@@ -26,7 +26,9 @@ Node 26 基线已完整通过 pnpm check（Runtime56+server63、类型、架构�
 
 主在2026-12-04核实当前官方文档：Search/Fetch有独立`/v1/tools/search`、`/v1/tools/fetch`端点，`deepseek-flash`支持user/system/tool中的图片块。已同步丰富结果执行者补齐现有文本adapter的图像wire投影，而不是把文本fallback误记为模型不支持视觉。只查公开文档，零真实产品模型/搜索/抓取计费请求。桌面实际执行、浏览器面板、前端配置与完整路径仍未交付。
 
-已独立阅读 Skills 模块 bb5b0f2 并以 d0594bb 整合；10项文件/模块行为测试通过。主已接入真实HarnessService并补齐恢复，service共6项通过：仓库根/子目录/显式用户规则、metadata目录→正文激活、模型设置替换与手动压缩后保留、跨会话隔离；压缩后关闭/重开SQLite和服务，成功激活恢复，资源读取不恢复激活，曾失败但重启前变可用的技能仍不激活。恢复匹配完整持久历史中的成功工具调用，按当前配置重新加载；缺失技能有提示，不依赖摘要中的名字猜测。Runtime构建、服务类型、架构正负例检查通过。启动配置使用`HELMHARNESS_SKILL_DIRS`和`HELMHARNESS_INSTRUCTION_FILES`绝对路径JSON数组，demo忽略。YAML成熟库替换、激活receipt去重及模块文档端口同步仍由原执行者补充，不宣称完整Skill验收。
+已独立阅读 Skills 模块 bb5b0f2 并以 d0594bb 整合；主已接入真实HarnessService并补齐恢复，service共6项通过：仓库根/子目录/显式用户规则、metadata目录→正文激活、模型设置替换与手动压缩后保留、跨会话隔离；压缩后关闭/重开SQLite和服务，成功激活恢复，资源读取不恢复激活，曾失败但重启前变可用的技能仍不激活。恢复匹配完整持久历史中的成功工具调用，按当前配置重新加载；缺失技能有提示，不依赖摘要中的名字猜测。Runtime构建、服务类型、架构正负例检查通过。启动配置使用`HELMHARNESS_SKILL_DIRS`和`HELMHARNESS_INSTRUCTION_FILES`绝对路径JSON数组，demo忽略。
+
+Skills d3c550a与1567563已分别以87622a6、df26653整合：改用yaml2.9.1解析frontmatter，支持多行/引用/嵌套metadata，限制原始大小与别名展开，诊断不回显解析内容；指令source适配器与Runtime端口对齐，主消除重复类型，服务实际使用其取消边界。主独立重跑Skills+service15项全部通过。激活receipt去重仍待原执行者增量，不宣称完整Skill验收。
 
 本次服务整合后，主在Node26以`node --test --test-concurrency=1 apps/server/tests/*.test.ts`完整复验当前服务端74项，全部通过，包含原有DSH wire/审批、HTTP准入/SSE、设置凭据、SQLite恢复/跨进程锁和文件/进程工具。当前Runtime59项通过的输入源码未再修改；服务类型、架构正负例及文档检查均通过。尚未重跑真实前端浏览器验收，待工作台接入后统一完成；没有发出真实产品模型请求。
 

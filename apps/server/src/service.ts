@@ -5,7 +5,7 @@ import {
   type InstructionSource, type Provider, type RuntimeConfigOverrides, type ToolRegistry,
 } from '@helmharness/runtime';
 import { createLocalTools } from './tools/index.ts';
-import { AgentsResolver, SkillLibrary, createInstructionsProvider, createSkillToolRegistry } from './instructions/index.ts';
+import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
 import { restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
@@ -122,7 +122,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         ]),
       ] });
       const unavailableSkills = restoreSessionSkills((await store.loadSession(id)).messages, skills);
-      const instructions = createInstructionsProvider({ agents, skills });
+      const instructions = createInstructionSource({ agents, skills });
       const local = createLocalTools({
         workspace: record.cwd,
         protectedPaths: [resolve(options.dataDir), join(defaultWorkspace, '.env'),
@@ -130,14 +130,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       });
       extensions = {
         tools: createSkillToolRegistry({ skills, base: local }),
-        instructions: { async load() {
+        instructions: { async load(context) {
+          const text = await instructions.load(context);
           const active = skills.activated();
           const unavailable = unavailableSkills.filter(previous => !active.some(current =>
             current.name === previous.name && (previous.source === undefined || current.source === previous.source)));
           const notice = unavailable.length === 0 ? ''
             : 'Previously activated skills are unavailable in the current configuration: '
               + unavailable.map(skill => skill.name).join(', ') + '. Their instructions are not loaded.';
-          return [instructions(), notice].filter(Boolean).join('\n\n');
+          return [text, notice].filter(Boolean).join('\n\n');
         } },
       };
       resources.set(id, extensions);
