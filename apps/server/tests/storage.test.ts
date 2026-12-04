@@ -14,7 +14,7 @@ import type {
   ToolCall,
 } from '@helmharness/runtime';
 import { RuntimeError } from '@helmharness/runtime';
-import { createDatabaseHandle } from '../src/storage/database.ts';
+import { createDatabaseHandle, openDatabase } from '../src/storage/database.ts';
 import { InstanceLockedError, acquireInstanceLock, type InstanceOwnership } from '../src/storage/instance-lock.ts';
 import { SqliteStore, openHarnessStore } from '../src/storage/sqlite-store.ts';
 import { parseRuntimeEvent } from '../src/storage/schemas.ts';
@@ -42,6 +42,135 @@ test('journal preserves request and historical model identity without changing t
     assert.equal((await store.loadSession('metadata-session')).messages.length, 2);
     assert.equal((await store.getSession('metadata-session'))?.title, 'hello');
   } finally { store.close(); }
+});
+
+test('persists and reloads rich tool results with fallback, blocks and structured content', async () => {
+  const directory = tempDir();
+  const file = join(directory, 'harness-v2.sqlite');
+  const store = storeAt(directory);
+  try {
+    await store.createSession({ sessionId: 'rich-session', cwd: '/tmp' });
+    await store.reserveRun({ sessionId: 'rich-session', runId: 'rich-run', requestId: 'rich-request', at: 1 });
+    await store.appendEvent(parseRuntimeEvent({
+      ...assistantEvent('rich-session', 'rich-run', 'rich-assistant', 2, [
+        { id: 'call-rich', name: 'browser_screenshot', argumentsJson: '{}' },
+      ]),
+    }));
+    const data = Buffer.alloc(40, 3).toString('base64');
+    const richTool = {
+      type: 'tool.finished' as const,
+      id: 'rich-tool',
+      at: 3,
+      sessionId: 'rich-session',
+      runId: 'rich-run',
+      toolName: 'browser_screenshot',
+      message: {
+        role: 'tool' as const,
+        toolCallId: 'call-rich',
+        content: '[image image/png, 40 bytes]',
+        isError: false,
+        contentBlocks: [
+          { type: 'text' as const, text: 'captured' },
+          { type: 'image' as const, mimeType: 'image/png' as const, data, name: 'shot.png' },
+          { type: 'resource' as const, uri: 'file:///tmp/report.txt', mimeType: 'text/plain', text: 'report' },
+        ],
+        structuredContent: { tabId: 7, selector: '#app' },
+      },
+    };
+    await store.appendEvent(parseRuntimeEvent(richTool));
+    const before = await store.loadSession('rich-session');
+    assert.equal(before.messages.length, 2);
+    assert.deepEqual(before.messages[1], richTool.message);
+  } finally {
+    store.close();
+  }
+
+  const reopened = SqliteStore.open({ filePath: file });
+  try {
+    const after = await reopened.loadSession('rich-session');
+    assert.equal(after.messages.length, 2);
+    const message = after.messages[1];
+    assert.equal(message?.role, 'tool');
+    if (message?.role !== 'tool') return;
+    assert.equal(message.content, '[image image/png, 40 bytes]');
+    assert.deepEqual(message.contentBlocks, [
+      { type: 'text', text: 'captured' },
+      { type: 'image', mimeType: 'image/png', data: Buffer.alloc(40, 3).toString('base64'), name: 'shot.png' },
+      { type: 'resource', uri: 'file:///tmp/report.txt', mimeType: 'text/plain', text: 'report' },
+    ]);
+    assert.deepEqual(message.structuredContent, { tabId: 7, selector: '#app' });
+    const events = await reopened.listEvents({ sessionId: 'rich-session' });
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[1]?.event, {
+      type: 'tool.finished',
+      id: 'rich-tool',
+      at: 3,
+      sessionId: 'rich-session',
+      runId: 'rich-run',
+      toolName: 'browser_screenshot',
+      message: message,
+    });
+  } finally {
+    reopened.close();
+  }
+});
+
+test('restores legacy SQLite tool history that has no rich result fields', async () => {
+  const directory = tempDir();
+  const file = join(directory, 'harness-v2.sqlite');
+  const db = openDatabase(file);
+  try {
+    db.prepare(
+      'INSERT INTO sessions (session_id, cwd, title, created_at, updated_at, latest_checkpoint_id) VALUES (?, ?, NULL, ?, ?, NULL)',
+    ).run('legacy-session', '/tmp', 1, 1);
+    db.prepare(
+      'INSERT INTO messages (session_id, position, role, payload_json, event_id) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'legacy-session',
+      0,
+      'tool',
+      JSON.stringify({ role: 'tool', toolCallId: 'call-legacy', content: 'old result', isError: false }),
+      'legacy-event',
+    );
+    db.prepare(
+      'INSERT INTO events (event_id, session_id, run_id, seq, type, at, payload_json) VALUES (?, ?, NULL, ?, ?, ?, ?)',
+    ).run(
+      'legacy-event',
+      'legacy-session',
+      1,
+      'tool.finished',
+      2,
+      JSON.stringify({
+        type: 'tool.finished',
+        id: 'legacy-event',
+        at: 2,
+        sessionId: 'legacy-session',
+        runId: 'legacy-run',
+        toolName: 'shell',
+        message: { role: 'tool', toolCallId: 'call-legacy', content: 'old result', isError: false },
+      }),
+    );
+  } finally {
+    db.close();
+  }
+
+  const store = SqliteStore.open({ filePath: file });
+  try {
+    const snapshot = await store.loadSession('legacy-session');
+    assert.deepEqual(snapshot.messages, [
+      { role: 'tool', toolCallId: 'call-legacy', content: 'old result', isError: false },
+    ]);
+    const events = await store.listEvents({ sessionId: 'legacy-session' });
+    assert.equal(events.length, 1);
+    const event = events[0]?.event;
+    assert.equal(event?.type, 'tool.finished');
+    if (event?.type !== 'tool.finished') return;
+    assert.deepEqual(event.message, {
+      role: 'tool', toolCallId: 'call-legacy', content: 'old result', isError: false,
+    });
+  } finally {
+    store.close();
+  }
 });
 
 function tempDir(): string {

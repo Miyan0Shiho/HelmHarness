@@ -12,6 +12,22 @@ export { isJsonObject } from './domain/json.js';
 export type { FinishReason, ToolCall, UserMessage, AssistantMessage, ToolMessage, HistoryMessage, SystemMessage, ModelMessage, TokenUsage } from './domain/messages.js';
 export { EMPTY_USAGE } from './domain/messages.js';
 
+export type {
+  ToolContentBlock,
+  ToolImageContentBlock,
+  ToolImageMediaType,
+  ToolResourceContentBlock,
+  ToolTextContentBlock,
+} from './domain/tool-content.js';
+export {
+  TOOL_CONTENT_LIMITS,
+  TOOL_IMAGE_MEDIA_TYPES,
+  base64DecodedBytes,
+  isBoundedJsonValue,
+  isToolImageMediaType,
+  renderToolContentText,
+} from './domain/tool-content.js';
+
 export type { RunStatus, RunRecord, RunOutcome, ApprovalDecision, ApprovalRequest } from './domain/run.js';
 export { isTerminalStatus } from './domain/run.js';
 
@@ -117,3 +133,4 @@ export type { EstimateOptions } from './internal/estimate.js';
 export { AssistantMessageSchema, FinishReasonSchema, ToolCallSchema, assertAssistantMessage } from './domain/assistant-turn.js';
 export { collectHistoricalToolCallIds, validateToolCalls } from './loop/tool-validation.js';
 export type { ToolValidationResult, ValidatedToolCall } from './loop/tool-validation.js';
+export { normalizeToolResult } from './loop/tool-result.js';

@@ -95,6 +95,30 @@ async function collect(
 }
 
 describe('DeepSeek Chat Completions adapter', () => {
+  it('projects rich tool blocks to text and never sends image base64 or image_url', async () => {
+    fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
+    const data = 'A'.repeat(4_000);
+    const richTool: ModelMessage = {
+      role: 'tool',
+      toolCallId: 'call_1',
+      content: '[image image/png, 3000 bytes]',
+      isError: false,
+      contentBlocks: [{ type: 'image', mimeType: 'image/png', data }],
+      structuredContent: { ok: true },
+    };
+    await collect(provider(), request({
+      messages: [{ role: 'user', content: 'look' }, richTool],
+      tools: [],
+    }));
+    const sent = fixture.requests[0]!;
+    const messages = sent.body['messages'] as Array<Record<string, unknown>>;
+    const tool = messages.find(message => message['role'] === 'tool');
+    expect(tool).toBeDefined();
+    expect(tool!['content']).toBe('[image image/png, 3000 bytes]');
+    expect(tool!['image_url']).toBeUndefined();
+    expect(JSON.stringify(sent.body)).not.toContain(data);
+  });
+
   it('streams content, reasoning and usage into one complete assistant turn', async () => {
     fixture.enqueue({
       chunks: [

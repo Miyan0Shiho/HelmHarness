@@ -9,9 +9,11 @@ import type {
   AssistantMessage,
   FinishReason,
   ModelMessage,
+  ToolMessage,
   TokenUsage,
   ToolCall,
 } from '../domain/messages.js';
+import { renderToolContentText } from '../domain/tool-content.js';
 import { ProviderError, isAbortError } from '../domain/errors.js';
 import { assertAssistantMessage } from '../domain/assistant-turn.js';
 import type { Provider, ProviderEvent, ProviderRequest } from '../ports/provider.js';
@@ -269,7 +271,10 @@ function toWireMessage(
     return {
       role: 'tool',
       tool_call_id: message.toolCallId,
-      content: message.content,
+      // DeepSeek Chat Completions is a text-only route in this adapter.
+      // Rich image/resource blocks are projected as short text descriptors;
+      // the provider never receives base64 or an image_url pretence.
+      content: toolMessageText(message),
     };
   }
 
@@ -294,6 +299,22 @@ function toWireMessage(
     return withReasoning;
   }
   return assistant;
+}
+
+/**
+ * Text-only projection used by this adapter. The stored fallback wins when it
+ * is present; blocks are rendered only for an old/partial message that lacks
+ * one. Image data is never copied into the request.
+ */
+function toolMessageText(message: ToolMessage): string {
+  if (message.content.trim() !== '') return message.content;
+  if (message.contentBlocks !== undefined && message.contentBlocks.length > 0) {
+    return renderToolContentText(message.contentBlocks);
+  }
+  if (message.structuredContent !== undefined) {
+    return JSON.stringify(message.structuredContent) ?? '';
+  }
+  return message.content;
 }
 
 function toWireTool(tool: import('../ports/tools.js').ToolDefinition): OpenAI.ChatCompletionTool {
