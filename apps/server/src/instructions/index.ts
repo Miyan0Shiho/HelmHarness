@@ -32,7 +32,10 @@ export {
   type CreateSkillToolRegistryOptions,
 } from './skill-tool.ts';
 export {
+  createInstructionSource,
   createInstructionsProvider,
+  type InstructionSource,
+  type InstructionSourceContext,
   type InstructionsContext,
   type InstructionsProvider,
   type InstructionsProviderOptions,
