@@ -15,12 +15,19 @@ import type {
 } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
 import { PathGuard } from './path-guard.ts';
+import { assertGlobPattern, compileGrepPattern, globWorkspace, grepWorkspace } from './file-search.ts';
+import { FileChangedError, readFileSnapshot, writeFileAtomicChecked } from './file-snapshot.ts';
+import { describePatchPlan, planPatch, runGitApply, type PatchPlan } from './patch-apply.ts';
+import { ProcessTaskManager, type ProcessTaskView, type TaskOutputPage } from './process-tasks.ts';
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_READ_CHARS = 200_000;
 const MAX_LIST_ENTRIES = 2000;
 const MAX_LIST_CHARS = 200_000;
 const MAX_WRITE_BYTES = 2_000_000;
+const MAX_TASK_OUTPUT_BYTES = 1_048_576;
+const MAX_TASK_INPUT_BYTES = 65_536;
+const MAX_TASK_READ_BYTES = 262_144;
 
 const ListInput = z.object({
   path: z.string().min(1).max(4096).default('.'),
@@ -42,6 +49,67 @@ const ShellInput = z.object({
   cwd: z.string().min(1).max(4096).optional(),
   timeoutMs: z.number().int().min(100).max(300_000).optional(),
 }).strict();
+
+const GlobInput = z.object({
+  pattern: z.string().min(1).max(4096),
+  path: z.string().min(1).max(4096).default('.'),
+  limit: z.number().int().min(1).max(5000).default(500),
+}).strict();
+const GrepInput = z.object({
+  pattern: z.string().min(1).max(2000),
+  path: z.string().min(1).max(4096).default('.'),
+  include: z.string().min(1).max(4096).optional(),
+  fixed: z.boolean().default(false),
+  ignoreCase: z.boolean().default(false),
+  maxMatches: z.number().int().min(1).max(1000).default(200),
+}).strict();
+const EditInput = z.object({
+  path: z.string().min(1).max(4096),
+  oldText: z.string().min(1).max(MAX_WRITE_BYTES).refine(
+    value => Buffer.byteLength(value, 'utf8') <= MAX_WRITE_BYTES,
+    'oldText exceeds the byte limit.',
+  ),
+  newText: z.string().max(MAX_WRITE_BYTES).refine(
+    value => Buffer.byteLength(value, 'utf8') <= MAX_WRITE_BYTES,
+    'newText exceeds the byte limit.',
+  ),
+}).strict();
+const ApplyPatchInput = z.object({
+  patch: z.string().min(1).max(MAX_WRITE_BYTES).refine(
+    value => Buffer.byteLength(value, 'utf8') <= MAX_WRITE_BYTES,
+    'patch exceeds the byte limit.',
+  ),
+}).strict();
+const TaskStartInput = z.object({
+  command: z.string().min(1).max(20_000),
+  cwd: z.string().min(1).max(4096).optional(),
+  timeoutMs: z.number().int().min(100).max(86_400_000).optional(),
+  name: z.string().min(1).max(120).optional(),
+}).strict();
+const TaskReadInput = z.object({
+  taskId: z.string().min(1).max(200),
+  offset: z.number().int().min(0).default(0),
+  limit: z.number().int().min(1).max(MAX_TASK_READ_BYTES).default(65_536),
+}).strict();
+const TaskInput = z.object({
+  taskId: z.string().min(1).max(200),
+  text: z.string().max(MAX_TASK_INPUT_BYTES).refine(
+    value => Buffer.byteLength(value, 'utf8') <= MAX_TASK_INPUT_BYTES,
+    'text exceeds the byte limit.',
+  ),
+  eof: z.boolean().default(false),
+}).strict();
+const TaskWaitInput = z.object({
+  taskId: z.string().min(1).max(200),
+  timeoutMs: z.number().int().min(0).max(300_000).default(30_000),
+  offset: z.number().int().min(0).default(0),
+  limit: z.number().int().min(1).max(MAX_TASK_READ_BYTES).default(65_536),
+}).strict();
+const TaskStopInput = z.object({
+  taskId: z.string().min(1).max(200),
+  signal: z.enum(['SIGTERM', 'SIGINT', 'SIGKILL']).default('SIGTERM'),
+}).strict();
+const TaskListInput = z.object({}).strict();
 
 const LIST_SCHEMA: JsonObject = {
   type: 'object',
@@ -81,6 +149,105 @@ const SHELL_SCHEMA: JsonObject = {
   required: ['command'],
 };
 
+const GLOB_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    pattern: { type: 'string', description: 'Glob pattern relative to path, for example "**/*.ts".' },
+    path: { type: 'string', description: 'Directory relative to the workspace (default ".").' },
+    limit: { type: 'integer', minimum: 1, maximum: 5000, description: 'Maximum matches (default 500).' },
+  },
+  required: ['pattern'],
+};
+const GREP_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    pattern: { type: 'string', description: 'Regular expression, or a literal when fixed is true.' },
+    path: { type: 'string', description: 'File or directory relative to the workspace (default ".").' },
+    include: { type: 'string', description: 'Optional glob limiting the files searched.' },
+    fixed: { type: 'boolean', description: 'Treat pattern as a literal string.' },
+    ignoreCase: { type: 'boolean', description: 'Case-insensitive matching.' },
+    maxMatches: { type: 'integer', minimum: 1, maximum: 1000, description: 'Maximum matches (default 200).' },
+  },
+  required: ['pattern'],
+};
+const EDIT_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string', description: 'File relative to the workspace.' },
+    oldText: { type: 'string', description: 'Exact text that must occur exactly once.' },
+    newText: { type: 'string', description: 'Replacement text.' },
+  },
+  required: ['path', 'oldText', 'newText'],
+};
+const APPLY_PATCH_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    patch: { type: 'string', description: 'Standard unified diff with a/ and b/ paths; all files apply or none do.' },
+  },
+  required: ['patch'],
+};
+const TASK_START_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    command: { type: 'string', description: 'Command passed to the local shell.' },
+    cwd: { type: 'string', description: 'Working directory inside the workspace.' },
+    timeoutMs: { type: 'integer', minimum: 100, maximum: 86400000, description: 'Optional task timeout.' },
+    name: { type: 'string', description: 'Optional short label for the task list.' },
+  },
+  required: ['command'],
+};
+const TASK_READ_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    taskId: { type: 'string', description: 'Task id returned by task_start.' },
+    offset: { type: 'integer', minimum: 0, description: 'Byte offset into the retained log (default 0).' },
+    limit: { type: 'integer', minimum: 1, maximum: MAX_TASK_READ_BYTES, description: 'Maximum bytes to return.' },
+  },
+  required: ['taskId'],
+};
+const TASK_INPUT_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    taskId: { type: 'string', description: 'Task id returned by task_start.' },
+    text: { type: 'string', description: 'Bytes written to the task stdin (no newline is added).' },
+    eof: { type: 'boolean', description: 'Close stdin after writing.' },
+  },
+  required: ['taskId'],
+};
+const TASK_WAIT_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    taskId: { type: 'string', description: 'Task id returned by task_start.' },
+    timeoutMs: { type: 'integer', minimum: 0, maximum: 300000, description: 'How long to wait (default 30000).' },
+    offset: { type: 'integer', minimum: 0, description: 'Byte offset for output returned after the wait.' },
+    limit: { type: 'integer', minimum: 1, maximum: MAX_TASK_READ_BYTES, description: 'Maximum output bytes.' },
+  },
+  required: ['taskId'],
+};
+const TASK_STOP_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    taskId: { type: 'string', description: 'Task id returned by task_start.' },
+    signal: { type: 'string', enum: ['SIGTERM', 'SIGINT', 'SIGKILL'], description: 'Signal for the process group.' },
+  },
+  required: ['taskId'],
+};
+const TASK_LIST_SCHEMA: JsonObject = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {},
+  required: [],
+};
+
 const DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: 'list',
@@ -106,13 +273,93 @@ const DEFINITIONS: readonly ToolDefinition[] = [
     inputSchema: SHELL_SCHEMA,
     requiresApproval: true,
   },
+  {
+    name: 'glob',
+    description: 'Find files and directories by glob pattern inside the session workspace. Skips .git, node_modules and protected paths.',
+    inputSchema: GLOB_SCHEMA,
+    requiresApproval: false,
+  },
+  {
+    name: 'grep',
+    description: 'Search file contents with a regular expression or fixed string inside the session workspace. Returns path, line number and text.',
+    inputSchema: GREP_SCHEMA,
+    requiresApproval: false,
+  },
+  {
+    name: 'edit',
+    description: 'Replace one exact, unique text occurrence in a UTF-8 file using an atomic rename. Fails on no match, multiple matches or a concurrent change. Requires user approval.',
+    inputSchema: EDIT_SCHEMA,
+    requiresApproval: true,
+  },
+  {
+    name: 'apply_patch',
+    description: 'Apply a standard unified diff to one or more workspace files with git apply. All files apply or none do. Requires user approval.',
+    inputSchema: APPLY_PATCH_SCHEMA,
+    requiresApproval: true,
+  },
+  {
+    name: 'task_start',
+    description: 'Start a persistent background shell task and return its task id. The task outlives the turn until task_stop or service close. Requires user approval.',
+    inputSchema: TASK_START_SCHEMA,
+    requiresApproval: true,
+  },
+  {
+    name: 'task_read',
+    description: 'Read a byte range of a background task output log without stopping it. Output beyond the retention cap is dropped from the front.',
+    inputSchema: TASK_READ_SCHEMA,
+    requiresApproval: false,
+  },
+  {
+    name: 'task_input',
+    description: 'Write to a background task stdin (non-PTY). Optionally close stdin with eof. Requires user approval.',
+    inputSchema: TASK_INPUT_SCHEMA,
+    requiresApproval: true,
+  },
+  {
+    name: 'task_wait',
+    description: 'Wait for a background task to reach a terminal state, or for the timeout. Returns status plus paged output.',
+    inputSchema: TASK_WAIT_SCHEMA,
+    requiresApproval: false,
+  },
+  {
+    name: 'task_stop',
+    description: 'Stop a background task by signalling its process group and waiting for termination. Requires user approval.',
+    inputSchema: TASK_STOP_SCHEMA,
+    requiresApproval: true,
+  },
+  {
+    name: 'task_list',
+    description: 'List background tasks owned by this session with status, pid, exit code and output counters.',
+    inputSchema: TASK_LIST_SCHEMA,
+    requiresApproval: false,
+  },
 ];
 
 type PreparedState =
   | { readonly tool: 'list'; readonly source: string; readonly canonical: string }
   | { readonly tool: 'read_file'; readonly source: string; readonly canonical: string; readonly offset: number; readonly limit: number }
   | { readonly tool: 'write_file'; readonly source: string; readonly canonical: string; readonly content: string }
-  | { readonly tool: 'shell'; readonly sourceCwd: string | null; readonly cwd: string; readonly command: string; readonly timeoutMs: number };
+  | { readonly tool: 'shell'; readonly sourceCwd: string | null; readonly cwd: string; readonly command: string; readonly timeoutMs: number }
+  | { readonly tool: 'glob'; readonly source: string; readonly canonical: string; readonly pattern: string; readonly limit: number }
+  | {
+      readonly tool: 'grep'; readonly source: string; readonly canonical: string; readonly baseIsFile: boolean;
+      readonly pattern: string; readonly include: string | null; readonly fixed: boolean;
+      readonly ignoreCase: boolean; readonly maxMatches: number;
+    }
+  | {
+      readonly tool: 'edit'; readonly source: string; readonly canonical: string;
+      readonly oldText: string; readonly newText: string; readonly digest: string; readonly mode: number;
+    }
+  | { readonly tool: 'apply_patch'; readonly patch: string; readonly plans: readonly PatchPlan[] }
+  | {
+      readonly tool: 'task_start'; readonly sourceCwd: string | null; readonly cwd: string;
+      readonly command: string; readonly timeoutMs: number | null; readonly name: string | null;
+    }
+  | { readonly tool: 'task_read'; readonly taskId: string; readonly offset: number; readonly limit: number }
+  | { readonly tool: 'task_input'; readonly taskId: string; readonly text: string; readonly eof: boolean }
+  | { readonly tool: 'task_wait'; readonly taskId: string; readonly timeoutMs: number; readonly offset: number; readonly limit: number }
+  | { readonly tool: 'task_stop'; readonly taskId: string; readonly signal: 'SIGTERM' | 'SIGINT' | 'SIGKILL' }
+  | { readonly tool: 'task_list' };
 
 const PROVIDER_KEY_NAMES = new Set([
   'HELMHARNESS_API_KEY',
@@ -176,32 +423,81 @@ function formatShellOutput(stdout: string, stderr: string, maxBytes: number): st
   return truncateUtf8('\n' + parts.join('\n'), maxBytes);
 }
 
+function countOccurrences(text: string, needle: string): number {
+  let count = 0;
+  let index = 0;
+  for (;;) {
+    const found = text.indexOf(needle, index);
+    if (found < 0) return count;
+    count += 1;
+    index = found + needle.length;
+  }
+}
+
+function formatTaskView(view: ProcessTaskView): string {
+  const pid = view.pid === null ? '-' : String(view.pid);
+  const lines = [
+    'task ' + view.id + ' [' + view.status + '] pid=' + pid,
+    'name: ' + view.name,
+    'command: ' + view.command,
+    'cwd: ' + view.cwd,
+    'output: ' + view.totalOutputBytes + ' bytes' +
+      (view.droppedOutputBytes > 0 ? ' (' + view.droppedOutputBytes + ' dropped from front)' : ''),
+  ];
+  if (view.exitCode !== null) lines.push('exit code: ' + view.exitCode);
+  if (view.signal !== null) lines.push('signal: ' + view.signal);
+  if (view.endedAt !== null) lines.push('duration: ' + (view.endedAt - view.startedAt) + ' ms');
+  if (view.stdinClosed) lines.push('stdin: closed');
+  if (view.error !== null) lines.push('error: ' + view.error);
+  return lines.join('\n');
+}
+
+function formatTaskPage(view: ProcessTaskView, page: TaskOutputPage): string {
+  const lines = [formatTaskView(view)];
+  lines.push('output range: offset ' + page.offset + ', next offset ' + page.nextOffset);
+  if (page.droppedBefore) lines.push('(earlier output has already been dropped from the log)');
+  lines.push('--- output ---');
+  lines.push(page.text.length > 0 ? page.text : '(no output at this offset)');
+  return lines.join('\n');
+}
+
 export interface CreateLocalToolsOptions {
   readonly workspace: string;
   /** Service data directories, credential files and other paths the file tools must never touch. */
   readonly protectedPaths?: readonly string[];
   readonly environment?: NodeJS.ProcessEnv;
   readonly shellPath?: string;
+  readonly gitPath?: string;
   readonly defaultTimeoutMs?: number;
   readonly maxTimeoutMs?: number;
   readonly maxOutputBytes?: number;
+  /** Retained output per background task; older bytes are dropped but the task keeps running. */
+  readonly maxTaskOutputBytes?: number;
+  readonly maxTasks?: number;
+  readonly taskGraceMs?: number;
+  readonly maxTaskInputBytes?: number;
 }
 
 /**
- * Four workspace-bound tools for one Runtime session:
- * list, read_file, write_file and shell.
+ * Workspace-bound tools for one Runtime session: list/read_file/write_file/
+ * shell plus glob/grep/edit/apply_patch and a persistent process-task family.
  *
- * prepare() validates JSON and resolves paths without side effects; execute()
- * resolves again so a symlink or renamed ancestor created after approval is
- * rejected. The shell is a user-approved local command, not an OS sandbox.
+ * prepare() validates JSON, resolves paths and, for edit/patch, snapshots
+ * content digests without side effects. execute() resolves again so a symlink
+ * or renamed ancestor created after approval is rejected, and edit/patch fail
+ * if content changed while approval was pending. The shell and tasks are
+ * user-approved local processes, not an OS sandbox. Background tasks belong
+ * to this registry (one session) and are released by close().
  */
 export class LocalToolRegistry implements ToolRegistry {
   readonly #guard: PathGuard;
   readonly #environment: NodeJS.ProcessEnv;
   readonly #shellPath: string;
+  readonly #gitPath: string;
   readonly #defaultTimeoutMs: number;
   readonly #maxTimeoutMs: number;
   readonly #maxOutputBytes: number;
+  readonly #tasks: ProcessTaskManager;
   readonly #prepared = new Map<string, PreparedState>();
 
   constructor(options: CreateLocalToolsOptions) {
@@ -217,16 +513,53 @@ export class LocalToolRegistry implements ToolRegistry {
     if (!Number.isInteger(maxOutputBytes) || maxOutputBytes < 1024) {
       throw new ToolInputError('maxOutputBytes must be an integer of at least 1024.', ['maxOutputBytes']);
     }
+    const maxTaskOutputBytes = options.maxTaskOutputBytes ?? Math.max(maxOutputBytes, MAX_TASK_OUTPUT_BYTES);
+    const maxTasks = options.maxTasks ?? 16;
+    const taskGraceMs = options.taskGraceMs ?? 1000;
+    const maxTaskInputBytes = options.maxTaskInputBytes ?? MAX_TASK_INPUT_BYTES;
+    if (!Number.isInteger(maxTaskOutputBytes) || maxTaskOutputBytes < 1024) {
+      throw new ToolInputError('maxTaskOutputBytes must be an integer of at least 1024.', ['maxTaskOutputBytes']);
+    }
+    if (!Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > 256) {
+      throw new ToolInputError('maxTasks must be an integer between 1 and 256.', ['maxTasks']);
+    }
+    if (!Number.isInteger(taskGraceMs) || taskGraceMs < 10 || taskGraceMs > 60_000) {
+      throw new ToolInputError('taskGraceMs must be an integer between 10 and 60000.', ['taskGraceMs']);
+    }
+    if (!Number.isInteger(maxTaskInputBytes) || maxTaskInputBytes < 1) {
+      throw new ToolInputError('maxTaskInputBytes must be a positive integer.', ['maxTaskInputBytes']);
+    }
     this.#guard = new PathGuard(options.workspace, options.protectedPaths ?? []);
     this.#environment = options.environment ?? process.env;
     this.#shellPath = options.shellPath ?? '/bin/sh';
+    this.#gitPath = options.gitPath ?? 'git';
     this.#defaultTimeoutMs = defaultTimeoutMs;
     this.#maxTimeoutMs = maxTimeoutMs;
     this.#maxOutputBytes = maxOutputBytes;
+    const taskEnvironment: NodeJS.ProcessEnv = { ...this.#environment };
+    stripProviderKeys(taskEnvironment);
+    this.#tasks = new ProcessTaskManager({
+      shellPath: this.#shellPath,
+      environment: taskEnvironment,
+      maxOutputBytes: maxTaskOutputBytes,
+      maxTasks,
+      graceMs: taskGraceMs,
+      maxInputBytes: maxTaskInputBytes,
+    });
   }
 
   get workspace(): string {
     return this.#guard.workspace;
+  }
+
+  /**
+   * Explicit service-shutdown interface. Terminates every background task in
+   * this session's process groups and releases the task map. Service wiring
+   * calls this when the runtime/session is closed.
+   */
+  async close(): Promise<void> {
+    this.#prepared.clear();
+    await this.#tasks.close();
   }
 
   list(): readonly ToolDefinition[] {
@@ -279,6 +612,159 @@ export class LocalToolRegistry implements ToolRegistry {
         });
         return { call, input: preparedInput };
       }
+      case 'glob': {
+        const parsed = parseToolInput(GlobInput, 'glob', input);
+        assertGlobPattern(parsed.pattern);
+        const canonical = this.#guard.resolve(parsed.path);
+        let info;
+        try {
+          info = statSync(canonical);
+        } catch (error) {
+          throw new ToolInputError('Search root cannot be inspected: ' + errorMessage(error), ['path']);
+        }
+        if (!info.isDirectory()) throw new ToolInputError('Search root must be a directory.', ['path']);
+        this.#prepared.set(call.id, {
+          tool: 'glob', source: parsed.path, canonical, pattern: parsed.pattern, limit: parsed.limit,
+        });
+        return {
+          call,
+          input: { pattern: parsed.pattern, path: parsed.path, limit: parsed.limit },
+        };
+      }
+      case 'grep': {
+        const parsed = parseToolInput(GrepInput, 'grep', input);
+        compileGrepPattern(parsed.pattern, parsed.fixed, parsed.ignoreCase);
+        if (parsed.include !== undefined) assertGlobPattern(parsed.include);
+        const canonical = this.#guard.resolve(parsed.path);
+        let info;
+        try {
+          info = statSync(canonical);
+        } catch (error) {
+          throw new ToolInputError('Search path cannot be inspected: ' + errorMessage(error), ['path']);
+        }
+        if (!info.isFile() && !info.isDirectory()) {
+          throw new ToolInputError('Search path must be a file or directory.', ['path']);
+        }
+        this.#prepared.set(call.id, {
+          tool: 'grep', source: parsed.path, canonical, baseIsFile: info.isFile(),
+          pattern: parsed.pattern, include: parsed.include ?? null, fixed: parsed.fixed,
+          ignoreCase: parsed.ignoreCase, maxMatches: parsed.maxMatches,
+        });
+        const preparedInput: JsonObject = {
+          pattern: parsed.pattern, path: parsed.path, fixed: parsed.fixed,
+          ignoreCase: parsed.ignoreCase, maxMatches: parsed.maxMatches,
+        };
+        if (parsed.include !== undefined) preparedInput.include = parsed.include;
+        return { call, input: preparedInput };
+      }
+      case 'edit': {
+        const parsed = parseToolInput(EditInput, 'edit', input);
+        const canonical = this.#guard.resolve(parsed.path);
+        let snapshot;
+        try {
+          snapshot = readFileSnapshot(canonical, MAX_READ_BYTES);
+        } catch (error) {
+          throw new ToolInputError('Cannot edit ' + parsed.path + ': ' + errorMessage(error), ['path']);
+        }
+        if (snapshot.content.includes(0)) {
+          throw new ToolInputError('File appears to be binary (contains NUL bytes).', ['path']);
+        }
+        const content = snapshot.content.toString('utf8');
+        const occurrences = countOccurrences(content, parsed.oldText);
+        if (occurrences === 0) {
+          throw new ToolInputError('oldText does not occur in ' + parsed.path + '.', ['oldText']);
+        }
+        if (occurrences > 1) {
+          throw new ToolInputError(
+            'oldText occurs ' + occurrences + ' times in ' + parsed.path + '; it must be unique.',
+            ['oldText'],
+          );
+        }
+        this.#prepared.set(call.id, {
+          tool: 'edit', source: parsed.path, canonical,
+          oldText: parsed.oldText, newText: parsed.newText, digest: snapshot.digest, mode: snapshot.mode,
+        });
+        return { call, input: { path: parsed.path, oldText: parsed.oldText, newText: parsed.newText } };
+      }
+      case 'apply_patch': {
+        const parsed = parseToolInput(ApplyPatchInput, 'apply_patch', input);
+        const plans = planPatch(parsed.patch, this.#guard, MAX_READ_BYTES);
+        const environment: NodeJS.ProcessEnv = { ...this.#environment };
+        stripProviderKeys(environment);
+        const check = await runGitApply({
+          patch: parsed.patch, workspace: this.#guard.workspace, environment,
+          gitPath: this.#gitPath, checkOnly: true, timeoutMs: 30_000,
+        });
+        if (!check.ok) {
+          throw new ToolInputError('Patch does not apply: ' + (check.output || 'git apply rejected the patch.'), ['patch']);
+        }
+        this.#prepared.set(call.id, { tool: 'apply_patch', patch: parsed.patch, plans });
+        return { call, input: { patch: parsed.patch } };
+      }
+      case 'task_start': {
+        const parsed = parseToolInput(TaskStartInput, 'task_start', input);
+        if (this.#tasks.closed) throw new ToolInputError('Task manager is closed.', ['name']);
+        const cwd = parsed.cwd === undefined ? this.#guard.workspace : this.#guard.resolve(parsed.cwd);
+        let info;
+        try {
+          info = statSync(cwd);
+        } catch (error) {
+          throw new ToolInputError('Working directory cannot be inspected: ' + errorMessage(error), ['cwd']);
+        }
+        if (!info.isDirectory()) throw new ToolInputError('Working directory must be a directory.', ['cwd']);
+        const timeoutMs = parsed.timeoutMs ?? null;
+        this.#prepared.set(call.id, {
+          tool: 'task_start', sourceCwd: parsed.cwd ?? null, cwd,
+          command: parsed.command, timeoutMs, name: parsed.name ?? null,
+        });
+        const preparedInput: JsonObject = { command: parsed.command };
+        if (parsed.cwd !== undefined) preparedInput.cwd = parsed.cwd;
+        if (parsed.timeoutMs !== undefined) preparedInput.timeoutMs = parsed.timeoutMs;
+        if (parsed.name !== undefined) preparedInput.name = parsed.name;
+        return { call, input: preparedInput };
+      }
+      case 'task_read': {
+        const parsed = parseToolInput(TaskReadInput, 'task_read', input);
+        this.#requireTask(parsed.taskId);
+        this.#prepared.set(call.id, {
+          tool: 'task_read', taskId: parsed.taskId, offset: parsed.offset, limit: parsed.limit,
+        });
+        return { call, input: { taskId: parsed.taskId, offset: parsed.offset, limit: parsed.limit } };
+      }
+      case 'task_input': {
+        const parsed = parseToolInput(TaskInput, 'task_input', input);
+        this.#requireTask(parsed.taskId);
+        this.#prepared.set(call.id, {
+          tool: 'task_input', taskId: parsed.taskId, text: parsed.text, eof: parsed.eof,
+        });
+        return { call, input: { taskId: parsed.taskId, text: parsed.text, eof: parsed.eof } };
+      }
+      case 'task_wait': {
+        const parsed = parseToolInput(TaskWaitInput, 'task_wait', input);
+        this.#requireTask(parsed.taskId);
+        this.#prepared.set(call.id, {
+          tool: 'task_wait', taskId: parsed.taskId, timeoutMs: parsed.timeoutMs,
+          offset: parsed.offset, limit: parsed.limit,
+        });
+        return {
+          call,
+          input: {
+            taskId: parsed.taskId, timeoutMs: parsed.timeoutMs,
+            offset: parsed.offset, limit: parsed.limit,
+          },
+        };
+      }
+      case 'task_stop': {
+        const parsed = parseToolInput(TaskStopInput, 'task_stop', input);
+        this.#requireTask(parsed.taskId);
+        this.#prepared.set(call.id, { tool: 'task_stop', taskId: parsed.taskId, signal: parsed.signal });
+        return { call, input: { taskId: parsed.taskId, signal: parsed.signal } };
+      }
+      case 'task_list': {
+        parseToolInput(TaskListInput, 'task_list', input);
+        this.#prepared.set(call.id, { tool: 'task_list' });
+        return { call, input: {} };
+      }
       default:
         throw new ToolInputError('Unknown tool: ' + call.name + '.', ['name']);
     }
@@ -294,16 +780,35 @@ export class LocalToolRegistry implements ToolRegistry {
     }
     try {
       this.#assertPreparedInput(state, prepared.input);
-      const canonical = this.#recheck(state);
       switch (state.tool) {
         case 'list':
-          return this.#list(canonical);
+          return this.#list(this.#recheckSource(state));
         case 'read_file':
-          return this.#read(canonical, state.offset, state.limit);
+          return this.#read(this.#recheckSource(state), state.offset, state.limit);
         case 'write_file':
-          return this.#write(canonical, state.content);
+          return this.#write(this.#recheckSource(state), state.content);
         case 'shell':
-          return await this.#shell(state, canonical, context.signal);
+          return await this.#shell(state, this.#recheckCwd(state), context.signal);
+        case 'glob':
+          return this.#glob(state, this.#recheckSource(state));
+        case 'grep':
+          return this.#grep(state, this.#recheckSource(state));
+        case 'edit':
+          return this.#edit(state, this.#recheckSource(state));
+        case 'apply_patch':
+          return await this.#applyPatch(state);
+        case 'task_start':
+          return await this.#taskStart(state, this.#recheckCwd(state), context.signal);
+        case 'task_read':
+          return this.#taskRead(state);
+        case 'task_input':
+          return await this.#taskInput(state);
+        case 'task_wait':
+          return await this.#taskWait(state);
+        case 'task_stop':
+          return await this.#taskStop(state);
+        case 'task_list':
+          return this.#taskList();
       }
     } finally {
       this.#prepared.delete(context.toolCallId);
@@ -339,29 +844,335 @@ export class LocalToolRegistry implements ToolRegistry {
         }
         return;
       }
+      case 'glob': {
+        const parsed = parseToolInput(GlobInput, 'glob', input);
+        if (parsed.pattern !== state.pattern || parsed.path !== state.source || parsed.limit !== state.limit) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['pattern']);
+        }
+        return;
+      }
+      case 'grep': {
+        const parsed = parseToolInput(GrepInput, 'grep', input);
+        if (
+          parsed.pattern !== state.pattern || parsed.path !== state.source ||
+          (parsed.include ?? null) !== state.include || parsed.fixed !== state.fixed ||
+          parsed.ignoreCase !== state.ignoreCase || parsed.maxMatches !== state.maxMatches
+        ) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['pattern']);
+        }
+        return;
+      }
+      case 'edit': {
+        const parsed = parseToolInput(EditInput, 'edit', input);
+        if (parsed.path !== state.source || parsed.oldText !== state.oldText || parsed.newText !== state.newText) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['path']);
+        }
+        return;
+      }
+      case 'apply_patch': {
+        const parsed = parseToolInput(ApplyPatchInput, 'apply_patch', input);
+        if (parsed.patch !== state.patch) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['patch']);
+        }
+        return;
+      }
+      case 'task_start': {
+        const parsed = parseToolInput(TaskStartInput, 'task_start', input);
+        if (
+          parsed.command !== state.command || (parsed.cwd ?? null) !== state.sourceCwd ||
+          (parsed.timeoutMs ?? null) !== state.timeoutMs || (parsed.name ?? null) !== state.name
+        ) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['command']);
+        }
+        return;
+      }
+      case 'task_read': {
+        const parsed = parseToolInput(TaskReadInput, 'task_read', input);
+        if (parsed.taskId !== state.taskId || parsed.offset !== state.offset || parsed.limit !== state.limit) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['taskId']);
+        }
+        return;
+      }
+      case 'task_input': {
+        const parsed = parseToolInput(TaskInput, 'task_input', input);
+        if (parsed.taskId !== state.taskId || parsed.text !== state.text || parsed.eof !== state.eof) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['taskId']);
+        }
+        return;
+      }
+      case 'task_wait': {
+        const parsed = parseToolInput(TaskWaitInput, 'task_wait', input);
+        if (
+          parsed.taskId !== state.taskId || parsed.timeoutMs !== state.timeoutMs ||
+          parsed.offset !== state.offset || parsed.limit !== state.limit
+        ) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['taskId']);
+        }
+        return;
+      }
+      case 'task_stop': {
+        const parsed = parseToolInput(TaskStopInput, 'task_stop', input);
+        if (parsed.taskId !== state.taskId || parsed.signal !== state.signal) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['taskId']);
+        }
+        return;
+      }
+      case 'task_list': {
+        parseToolInput(TaskListInput, 'task_list', input);
+        return;
+      }
     }
   }
 
-  #recheck(state: PreparedState): string {
-    if (state.tool === 'shell') {
-      const expected = state.sourceCwd === null ? this.#guard.workspace : this.#guard.resolve(state.sourceCwd);
-      if (expected !== state.cwd) {
-        throw new ToolInputError('Working directory changed between preparation and execution.', ['cwd']);
-      }
-      let info;
-      try {
-        info = statSync(expected);
-      } catch {
-        throw new ToolInputError('Working directory no longer exists.', ['cwd']);
-      }
-      if (!info.isDirectory()) throw new ToolInputError('Working directory is no longer a directory.', ['cwd']);
-      return expected;
-    }
+  #recheckSource(state: { readonly source: string; readonly canonical: string }): string {
     const canonical = this.#guard.resolve(state.source);
     if (canonical !== state.canonical) {
       throw new ToolInputError('Path changed between preparation and execution.', ['path']);
     }
     return canonical;
+  }
+
+  #recheckCwd(state: { readonly sourceCwd: string | null; readonly cwd: string }): string {
+    const expected = state.sourceCwd === null ? this.#guard.workspace : this.#guard.resolve(state.sourceCwd);
+    if (expected !== state.cwd) {
+      throw new ToolInputError('Working directory changed between preparation and execution.', ['cwd']);
+    }
+    let info;
+    try {
+      info = statSync(expected);
+    } catch {
+      throw new ToolInputError('Working directory no longer exists.', ['cwd']);
+    }
+    if (!info.isDirectory()) throw new ToolInputError('Working directory is no longer a directory.', ['cwd']);
+    return expected;
+  }
+
+  #requireTask(taskId: string): void {
+    if (!this.#tasks.has(taskId)) {
+      throw new ToolInputError('Unknown task: ' + taskId + '.', ['taskId']);
+    }
+  }
+
+  #glob(state: Extract<PreparedState, { tool: 'glob' }>, canonical: string): ToolResult {
+    let result;
+    try {
+      result = globWorkspace(this.#guard, canonical, state.pattern, state.limit);
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+    const lines = result.matches.map(match => match.path + (match.directory ? '/' : ''));
+    if (result.total > result.matches.length) {
+      lines.push('... ' + (result.total - result.matches.length) + ' more matches omitted');
+    }
+    const header = 'Glob ' + JSON.stringify(state.pattern) + ' in ' + this.#guard.relativePath(canonical) +
+      ': ' + result.total + ' match(es)';
+    return {
+      content: lines.length === 0 ? header + '\n(no matches)' : header + '\n' + lines.join('\n'),
+      isError: false,
+    };
+  }
+
+  #grep(state: Extract<PreparedState, { tool: 'grep' }>, canonical: string): ToolResult {
+    let result;
+    try {
+      const regex = compileGrepPattern(state.pattern, state.fixed, state.ignoreCase);
+      result = grepWorkspace({
+        guard: this.#guard, base: canonical, baseIsFile: state.baseIsFile,
+        regex, include: state.include, maxMatches: state.maxMatches,
+      });
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+    const header = 'Grep ' + JSON.stringify(state.pattern) + ' in ' + this.#guard.relativePath(canonical) +
+      ': ' + result.matches.length + ' match(es) in ' + result.filesSearched + ' file(s)';
+    const lines = result.matches.map(match => match.path + ':' + match.line + ': ' + match.text);
+    if (result.truncated) lines.push('... match limit reached; more matches may exist');
+    if (result.skippedBinary > 0) lines.push('(skipped ' + result.skippedBinary + ' binary file(s))');
+    if (result.skippedLarge > 0) lines.push('(skipped ' + result.skippedLarge + ' file(s) larger than 2 MiB)');
+    return {
+      content: lines.length === 0 ? header + '\n(no matches)' : header + '\n' + lines.join('\n'),
+      isError: false,
+    };
+  }
+
+  #edit(state: Extract<PreparedState, { tool: 'edit' }>, canonical: string): ToolResult {
+    let snapshot;
+    try {
+      snapshot = readFileSnapshot(canonical, MAX_READ_BYTES);
+    } catch (error) {
+      return errorResult('Cannot edit ' + state.source + ': ' + errorMessage(error));
+    }
+    if (snapshot.digest !== state.digest) {
+      return errorResult(
+        'File changed after preparation; refusing to edit ' + state.source + '. Re-read it and retry.',
+      );
+    }
+    const current = snapshot.content.toString('utf8');
+    const occurrences = countOccurrences(current, state.oldText);
+    if (occurrences === 0) {
+      return errorResult('oldText does not occur in ' + state.source + '; no change was written.');
+    }
+    if (occurrences > 1) {
+      return errorResult(
+        'oldText occurs ' + occurrences + ' times in ' + state.source + '; no change was written.',
+      );
+    }
+    const index = current.indexOf(state.oldText);
+    const next = current.slice(0, index) + state.newText + current.slice(index + state.oldText.length);
+    if (Buffer.byteLength(next, 'utf8') > MAX_WRITE_BYTES) {
+      return errorResult('Edited file would exceed the ' + MAX_WRITE_BYTES + '-byte limit; no change was written.');
+    }
+    try {
+      writeFileAtomicChecked(canonical, Buffer.from(next, 'utf8'), state.mode, state.digest);
+    } catch (error) {
+      if (error instanceof FileChangedError) {
+        return errorResult(error.message + ' No change was written to ' + state.source + '.');
+      }
+      return errorResult('Cannot write ' + state.source + ': ' + errorMessage(error));
+    }
+    return {
+      content: 'Edited ' + state.source + ' (1 replacement, ' + Buffer.byteLength(next, 'utf8') + ' bytes).',
+      isError: false,
+    };
+  }
+
+  async #applyPatch(state: Extract<PreparedState, { tool: 'apply_patch' }>): Promise<ToolResult> {
+    try {
+      this.#assertPatchCurrent(state.plans);
+    } catch (error) {
+      return errorResult(errorMessage(error) + ' No change was written.');
+    }
+    const environment: NodeJS.ProcessEnv = { ...this.#environment };
+    stripProviderKeys(environment);
+    const check = await runGitApply({
+      patch: state.patch, workspace: this.#guard.workspace, environment,
+      gitPath: this.#gitPath, checkOnly: true, timeoutMs: 30_000,
+    });
+    if (!check.ok) {
+      return errorResult('Patch no longer applies: ' + (check.output || 'git apply rejected the patch.'));
+    }
+    const applied = await runGitApply({
+      patch: state.patch, workspace: this.#guard.workspace, environment,
+      gitPath: this.#gitPath, checkOnly: false, timeoutMs: 30_000,
+    });
+    if (!applied.ok) {
+      return errorResult('Patch failed and git apply rolled back all files: ' + (applied.output || 'unknown error'));
+    }
+    return { content: 'Applied patch: ' + describePatchPlan(state.plans) + '.', isError: false };
+  }
+
+  #assertPatchCurrent(plans: readonly PatchPlan[]): void {
+    for (const plan of plans) {
+      const canonical = this.#guard.resolve(plan.rel);
+      if (canonical !== plan.canonical) {
+        throw new Error('Patch target path changed after preparation: ' + plan.rel + '.');
+      }
+      let exists = false;
+      try {
+        statSync(canonical);
+        exists = true;
+      } catch (error) {
+        if (errnoCode(error) !== 'ENOENT') throw error;
+      }
+      if (plan.operation === 'add' && exists) {
+        throw new Error('Patch target was created after preparation: ' + plan.rel + '.');
+      }
+      if (plan.digest === null) {
+        if (exists) throw new Error('Patch target was created after preparation: ' + plan.rel + '.');
+        continue;
+      }
+      if (!exists) throw new Error('Patch target disappeared after preparation: ' + plan.rel + '.');
+      const current = readFileSnapshot(canonical, MAX_READ_BYTES);
+      if (current.digest !== plan.digest) {
+        throw new Error('Patch target changed after preparation: ' + plan.rel + '.');
+      }
+    }
+  }
+
+  async #taskStart(
+    state: Extract<PreparedState, { tool: 'task_start' }>,
+    cwd: string,
+    signal: AbortSignal,
+  ): Promise<ToolResult> {
+    if (signal.aborted) return errorResult('Task start was cancelled before it started.');
+    let view: ProcessTaskView;
+    try {
+      view = this.#tasks.start({
+        command: state.command, cwd, timeoutMs: state.timeoutMs, name: state.name,
+      });
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+    if (signal.aborted) {
+      try {
+        await this.#tasks.stop(view.id, 'SIGKILL');
+      } catch {
+        // The task is already gone; the cancellation result still stands.
+      }
+      return errorResult('Task start was cancelled; the spawned process group was stopped.');
+    }
+    return {
+      content:
+        'Started background task.\n' + formatTaskView(view) +
+        '\nUse task_read with an offset to page the log, task_wait to wait, task_input for stdin, task_stop to stop.',
+      isError: false,
+    };
+  }
+
+  #taskRead(state: Extract<PreparedState, { tool: 'task_read' }>): ToolResult {
+    try {
+      const page = this.#tasks.read(state.taskId, state.offset, state.limit);
+      return { content: formatTaskPage(page.task, page), isError: false };
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+  }
+
+  async #taskInput(state: Extract<PreparedState, { tool: 'task_input' }>): Promise<ToolResult> {
+    try {
+      const view = await this.#tasks.input(state.taskId, state.text, state.eof);
+      return {
+        content:
+          'Wrote ' + Buffer.byteLength(state.text, 'utf8') + ' byte(s) to task ' + state.taskId + ' stdin' +
+          (state.eof ? ' and closed stdin.' : '.') + '\n' + formatTaskView(view),
+        isError: false,
+      };
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+  }
+
+  async #taskWait(state: Extract<PreparedState, { tool: 'task_wait' }>): Promise<ToolResult> {
+    try {
+      await this.#tasks.wait(state.taskId, state.timeoutMs);
+      const page = this.#tasks.read(state.taskId, state.offset, state.limit);
+      return { content: formatTaskPage(page.task, page), isError: false };
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+  }
+
+  async #taskStop(state: Extract<PreparedState, { tool: 'task_stop' }>): Promise<ToolResult> {
+    try {
+      const view = await this.#tasks.stop(state.taskId, state.signal);
+      const stillRunning = view.status === 'running';
+      const prefix = stillRunning
+        ? 'Task did not terminate.\n'
+        : view.status === 'completed' || view.status === 'failed' || view.status === 'timed-out'
+          ? 'Task had already ended.\n'
+          : 'Task stopped.\n';
+      return { content: prefix + formatTaskView(view), isError: stillRunning };
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+  }
+
+  #taskList(): ToolResult {
+    const tasks = this.#tasks.list();
+    if (tasks.length === 0) {
+      return { content: 'No background tasks in this session.', isError: false };
+    }
+    return { content: tasks.map(task => formatTaskView(task)).join('\n\n'), isError: false };
   }
 
   #list(canonical: string): ToolResult {

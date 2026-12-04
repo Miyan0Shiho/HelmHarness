@@ -55,10 +55,19 @@ function noTemporaryFiles(directory: string): boolean {
 test('tool definitions, schema boundaries and prepare have no side effects', async () => {
   const { workspace } = tempWorkspace();
   const registry = createLocalTools({ workspace });
-  assert.deepEqual(registry.list().map(definition => definition.name), ['list', 'read_file', 'write_file', 'shell']);
-  assert.equal(registry.list().find(definition => definition.name === 'write_file')?.requiresApproval, true);
-  assert.equal(registry.list().find(definition => definition.name === 'shell')?.requiresApproval, true);
-  assert.equal(registry.list().find(definition => definition.name === 'read_file')?.requiresApproval, false);
+  assert.deepEqual(
+    registry.list().map(definition => definition.name),
+    [
+      'list', 'read_file', 'write_file', 'shell', 'glob', 'grep', 'edit',
+      'apply_patch', 'task_start', 'task_read', 'task_input', 'task_wait', 'task_stop', 'task_list',
+    ],
+  );
+  for (const name of ['write_file', 'shell', 'edit', 'apply_patch', 'task_start', 'task_input', 'task_stop']) {
+    assert.equal(registry.list().find(definition => definition.name === name)?.requiresApproval, true, name);
+  }
+  for (const name of ['read_file', 'glob', 'grep', 'task_read', 'task_wait', 'task_list']) {
+    assert.equal(registry.list().find(definition => definition.name === name)?.requiresApproval, false, name);
+  }
 
   const preparedWrite = await prepare(registry, 'write_file', { path: 'new/deep/file.txt', content: 'hello' });
   assert.equal(existsSync(join(workspace, 'new')), false);
@@ -264,7 +273,7 @@ test('shell timeout kills the process group and a late success cannot become suc
   const registry = createLocalTools({ workspace, defaultTimeoutMs: 2000, maxOutputBytes: 16_384 });
   const timed = await callTool(registry, 'shell', {
     command: 'sleep 30 & child=$!; echo $child; wait',
-    timeoutMs: 250,
+    timeoutMs: 1000,
   });
   assert.equal(timed.isError, true);
   assert.match(timed.content, /timed out/);
@@ -275,7 +284,7 @@ test('shell timeout kills the process group and a late success cannot become suc
 
   const trapped = await callTool(registry, 'shell', {
     command: "trap 'exit 0' TERM; sleep 30",
-    timeoutMs: 250,
+    timeoutMs: 1000,
   });
   assert.equal(trapped.isError, true);
   assert.match(trapped.content, /timed out/);
