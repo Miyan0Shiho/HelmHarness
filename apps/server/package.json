@@ -13,6 +13,7 @@
     "better-sqlite3": "13.2.0",
     "fastify": "5.12.8",
     "pyright": "1.1.414",
+    "typescript": "6.0.3",
     "typescript-language-server": "6.0.1",
     "vscode-jsonrpc": "10.0.2",
     "vscode-languageserver-protocol": "3.18.7",
