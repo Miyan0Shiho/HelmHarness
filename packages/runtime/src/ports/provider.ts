@@ -1,6 +1,41 @@
 import type { AssistantMessage, ModelMessage, TokenUsage } from '../domain/messages.js';
 import type { ToolDefinition } from './tools.js';
 
+/** Conservative per-image context charge documented for DeepSeek vision. */
+export const DEFAULT_IMAGE_INPUT_TOKENS = 1_024;
+
+/**
+ * Provider-declared input capabilities. Absence means "unknown": the Runtime
+ * must not send images and must not charge image tokens. A provider may opt in
+ * for all of its models or only for exact model ids, so a custom model is
+ * never treated as vision-capable by accident.
+ */
+export interface ProviderCapabilities {
+  /** True when every model served by this provider accepts image content. */
+  readonly imageInput?: boolean;
+  /** Exact model ids that accept image content; ignored when imageInput is true. */
+  readonly imageInputModels?: readonly string[];
+  /** Conservative token charge per image for the context budget. */
+  readonly imageTokensPerImage?: number;
+}
+
+export function providerAcceptsImages(
+  capabilities: ProviderCapabilities | undefined,
+  model: string,
+): boolean {
+  if (capabilities === undefined) return false;
+  if (capabilities.imageInput === true) return true;
+  return capabilities.imageInputModels?.includes(model) === true;
+}
+
+export function providerImageTokensPerImage(
+  capabilities: ProviderCapabilities | undefined,
+  model: string,
+): number {
+  if (!providerAcceptsImages(capabilities, model)) return 0;
+  return capabilities?.imageTokensPerImage ?? DEFAULT_IMAGE_INPUT_TOKENS;
+}
+
 export interface ProviderRequest {
   readonly model: string;
   /** Stable system instructions; never part of durable history. */
@@ -23,5 +58,7 @@ export type ProviderEvent =
 
 export interface Provider {
   readonly id: string;
+  /** Optional input capabilities; omitted means text only / unknown. */
+  readonly capabilities?: ProviderCapabilities | undefined;
   stream(request: ProviderRequest, options: { readonly signal: AbortSignal }): AsyncIterable<ProviderEvent>;
 }

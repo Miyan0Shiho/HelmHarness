@@ -53,6 +53,8 @@ export interface PlanCompactionOptions {
   readonly maxRetainedTokens?: number;
   /** Count reasoning on every assistant turn (tools present in the request). */
   readonly includeAllReasoning?: boolean;
+  /** Per-image context charge when the selected provider/model accepts images. */
+  readonly imageTokensPerImage?: number;
 }
 
 /**
@@ -105,7 +107,10 @@ export function planCompaction(
   config: CompactionConfig,
   options: PlanCompactionOptions = {},
 ): CompactionPlan {
-  const estimateOptions = { includeAllReasoning: options.includeAllReasoning === true };
+  const estimateOptions = {
+    includeAllReasoning: options.includeAllReasoning === true,
+    imageTokensPerImage: options.imageTokensPerImage ?? 0,
+  };
   const from = checkpoint?.cutIndex ?? 0;
   if (messages.length === 0) return { ok: false, reason: 'no_history' };
   if (from >= messages.length) return { ok: false, reason: 'no_history' };

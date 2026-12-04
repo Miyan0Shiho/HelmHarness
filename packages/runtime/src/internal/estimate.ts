@@ -5,6 +5,12 @@ import type { ToolDefinition } from '../ports/tools.js';
 export interface EstimateOptions {
   /** True when provider history includes reasoning for every assistant turn (tools present). */
   readonly includeAllReasoning?: boolean;
+  /**
+   * Conservative context charge per image block when the selected provider and
+   * model accept image input. Zero/omitted means images are not sent (the
+   * text descriptor still counts).
+   */
+  readonly imageTokensPerImage?: number;
 }
 
 /**
@@ -71,6 +77,11 @@ export function estimateMessageTokens(
           ? ''
           : renderToolContentText(message.contentBlocks);
       size += Math.max(estimateTokens(message.content), estimateTokens(blockText)) + 8;
+      const images =
+        message.contentBlocks === undefined
+          ? 0
+          : message.contentBlocks.filter(block => block.type === 'image').length;
+      size += images * (options.imageTokensPerImage ?? 0);
       if (message.structuredContent !== undefined) {
         size += estimateTokens(JSON.stringify(message.structuredContent) ?? '');
       }

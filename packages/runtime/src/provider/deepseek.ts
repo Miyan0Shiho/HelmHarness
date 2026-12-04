@@ -13,17 +13,30 @@ import type {
   TokenUsage,
   ToolCall,
 } from '../domain/messages.js';
-import { renderToolContentText } from '../domain/tool-content.js';
+import { base64DecodedBytes, renderToolContentText } from '../domain/tool-content.js';
 import { ProviderError, isAbortError } from '../domain/errors.js';
 import { assertAssistantMessage } from '../domain/assistant-turn.js';
-import type { Provider, ProviderEvent, ProviderRequest } from '../ports/provider.js';
+import {
+  DEFAULT_IMAGE_INPUT_TOKENS,
+  type Provider,
+  type ProviderCapabilities,
+  type ProviderEvent,
+  type ProviderRequest,
+} from '../ports/provider.js';
 
 export type DeepSeekReasoningEffort = 'low' | 'medium' | 'high' | 'max';
 export type DeepSeekThinkingMode = 'enabled' | 'disabled';
+export type DeepSeekImageSupport = 'auto' | 'enabled' | 'disabled';
 
 export const DEFAULT_DEEPSEEK_REASONING_EFFORT: DeepSeekReasoningEffort = 'low';
 export const DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS = 8_192;
 export const DEFAULT_DEEPSEEK_THINKING: DeepSeekThinkingMode = 'enabled';
+
+/** Models documented by DeepSeek as accepting image content in Chat Completions. */
+export const DEEPSEEK_VISION_MODELS: readonly string[] = ['deepseek-flash'];
+/** Documented inline image bound and request-body bound. */
+export const DEEPSEEK_MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+export const DEEPSEEK_MAX_REQUEST_BYTES = 48 * 1024 * 1024;
 
 export interface DeepSeekProviderConfig {
   /** Passed explicitly; the adapter never reads credentials from the environment. */
@@ -38,10 +51,22 @@ export interface DeepSeekProviderConfig {
   readonly maxOutputTokens?: number;
   /** Explicit DeepSeek thinking toggle; defaults to "enabled". */
   readonly thinking?: DeepSeekThinkingMode;
+  /**
+   * Image input routing. "auto" (default) enables only documented DeepSeek
+   * vision models such as deepseek-flash; "enabled" explicitly trusts a custom
+   * deployment; "disabled" keeps the text fallback. A custom model is never
+   * assumed to support vision.
+   */
+  readonly imageSupport?: DeepSeekImageSupport;
+  /** Inline image byte bound; defaults to the documented 32 MiB. */
+  readonly maxImageBytes?: number;
+  /** Full JSON request-body byte bound; defaults to the documented 48 MiB. */
+  readonly maxRequestBytes?: number;
 }
 
 const ReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'max']);
 const ThinkingModeSchema = z.enum(['enabled', 'disabled']);
+const ImageSupportSchema = z.enum(['auto', 'enabled', 'disabled']);
 
 const ConfigSchema = z.object({
   apiKey: z.string().min(1),
@@ -51,12 +76,18 @@ const ConfigSchema = z.object({
   reasoningEffort: ReasoningEffortSchema.optional(),
   maxOutputTokens: z.number().int().positive().max(393_216).optional(),
   thinking: ThinkingModeSchema.optional(),
+  imageSupport: ImageSupportSchema.optional(),
+  maxImageBytes: z.number().int().positive().optional(),
+  maxRequestBytes: z.number().int().positive().optional(),
 });
 
 interface WireSettings {
   readonly reasoningEffort: DeepSeekReasoningEffort;
   readonly maxOutputTokens: number;
   readonly thinking: DeepSeekThinkingMode;
+  readonly imageSupport: DeepSeekImageSupport;
+  readonly maxImageBytes: number;
+  readonly maxRequestBytes: number;
 }
 
 const UsageSchema = z
@@ -128,12 +159,17 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
     reasoningEffort: parsedConfig.reasoningEffort ?? DEFAULT_DEEPSEEK_REASONING_EFFORT,
     maxOutputTokens: parsedConfig.maxOutputTokens ?? DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
     thinking: parsedConfig.thinking ?? DEFAULT_DEEPSEEK_THINKING,
+    imageSupport: parsedConfig.imageSupport ?? 'auto',
+    maxImageBytes: parsedConfig.maxImageBytes ?? DEEPSEEK_MAX_IMAGE_BYTES,
+    maxRequestBytes: parsedConfig.maxRequestBytes ?? DEEPSEEK_MAX_REQUEST_BYTES,
   };
 
   return {
     id: 'deepseek-chat-completions',
+    capabilities: capabilitiesFor(settings),
     async *stream(request, options): AsyncIterable<ProviderEvent> {
-      const params = buildParams(request, settings);
+      const params = buildParams(request, settings, imageInputEnabled(request.model, settings));
+      assertWireLimits(params, settings);
       let content = '';
       let reasoning = '';
       let usage: TokenUsage | null = null;
@@ -229,9 +265,27 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
   };
 }
 
+function capabilitiesFor(settings: WireSettings): ProviderCapabilities {
+  if (settings.imageSupport === 'disabled') return {};
+  if (settings.imageSupport === 'enabled') {
+    return { imageInput: true, imageTokensPerImage: DEFAULT_IMAGE_INPUT_TOKENS };
+  }
+  return {
+    imageInputModels: DEEPSEEK_VISION_MODELS,
+    imageTokensPerImage: DEFAULT_IMAGE_INPUT_TOKENS,
+  };
+}
+
+function imageInputEnabled(model: string, settings: WireSettings): boolean {
+  if (settings.imageSupport === 'disabled') return false;
+  if (settings.imageSupport === 'enabled') return true;
+  return DEEPSEEK_VISION_MODELS.includes(model);
+}
+
 function buildParams(
   request: ProviderRequest,
   settings: WireSettings,
+  visionEnabled: boolean,
 ): OpenAI.ChatCompletionCreateParamsStreaming {
   const includeReasoning = request.tools.length > 0;
   const messages: OpenAI.ChatCompletionMessageParam[] = [];
@@ -239,7 +293,7 @@ function buildParams(
     messages.push({ role: 'system', content: request.instructions });
   }
   for (const message of request.messages) {
-    messages.push(toWireMessage(message, includeReasoning));
+    messages.push(toWireMessage(message, includeReasoning, visionEnabled));
   }
 
   const params: OpenAI.ChatCompletionCreateParamsStreaming = {
@@ -263,19 +317,34 @@ function buildParams(
 function toWireMessage(
   message: ModelMessage,
   includeReasoning: boolean,
+  visionEnabled: boolean,
 ): OpenAI.ChatCompletionMessageParam {
   if (message.role === 'system' || message.role === 'user') {
     return { role: message.role, content: message.content };
   }
   if (message.role === 'tool') {
-    return {
-      role: 'tool',
-      tool_call_id: message.toolCallId,
-      // DeepSeek Chat Completions is a text-only route in this adapter.
-      // Rich image/resource blocks are projected as short text descriptors;
-      // the provider never receives base64 or an image_url pretence.
-      content: toolMessageText(message),
-    };
+    const text = toolMessageText(message);
+    const images =
+      visionEnabled && message.contentBlocks !== undefined
+        ? message.contentBlocks.filter(block => block.type === 'image')
+        : [];
+    if (images.length === 0) {
+      return { role: 'tool', tool_call_id: message.toolCallId, content: text };
+    }
+    const parts: OpenAI.ChatCompletionContentPart[] = [];
+    if (text !== '') parts.push({ type: 'text', text });
+    for (const block of images) {
+      if (block.type !== 'image') continue;
+      parts.push({
+        type: 'image_url',
+        image_url: { url: 'data:' + block.mimeType + ';base64,' + block.data },
+      });
+    }
+    // The OpenAI SDK at this version types tool-message content as text parts
+    // only, while DeepSeek documents image_url parts in tool messages. Keep
+    // the exact documented wire object and narrow the cast to this field.
+    const content = parts as unknown as OpenAI.ChatCompletionToolMessageParam['content'];
+    return { role: 'tool', tool_call_id: message.toolCallId, content };
   }
 
   const assistant: OpenAI.ChatCompletionAssistantMessageParam = {
@@ -302,9 +371,9 @@ function toWireMessage(
 }
 
 /**
- * Text-only projection used by this adapter. The stored fallback wins when it
- * is present; blocks are rendered only for an old/partial message that lacks
- * one. Image data is never copied into the request.
+ * Plain-text projection/fallback. It is used directly for models without
+ * declared image support, and as the text part when a vision model receives
+ * image_url parts. Image data is never copied into this string.
  */
 function toolMessageText(message: ToolMessage): string {
   if (message.content.trim() !== '') return message.content;
@@ -315,6 +384,53 @@ function toolMessageText(message: ToolMessage): string {
     return JSON.stringify(message.structuredContent) ?? '';
   }
   return message.content;
+}
+
+/**
+ * Enforce the two independent wire bounds before the SDK serialises anything:
+ * the per-image byte bound and the full JSON request-body bound. Token budget
+ * is a Runtime concern (imageTokensPerImage), not this check.
+ */
+function assertWireLimits(
+  params: OpenAI.ChatCompletionCreateParamsStreaming,
+  settings: WireSettings,
+): void {
+  for (const message of params.messages) {
+    if (message.role !== 'tool' || typeof message.content === 'string') continue;
+    const parts = message.content as unknown as Array<{
+      readonly type?: string;
+      readonly image_url?: { readonly url?: string };
+    }>;
+    for (const part of parts) {
+      if (part.type !== 'image_url') continue;
+      const url = part.image_url?.url;
+      if (typeof url !== 'string') continue;
+      const bytes = dataUrlBytes(url);
+      if (bytes === null) continue;
+      if (bytes > settings.maxImageBytes) {
+        throw new ProviderError(
+          'provider_bad_request',
+          'Image input exceeds the configured inline image byte limit',
+          { details: { imageBytes: bytes, limitBytes: settings.maxImageBytes } },
+        );
+      }
+    }
+  }
+  const bodyBytes = Buffer.byteLength(JSON.stringify(params), 'utf8');
+  if (bodyBytes > settings.maxRequestBytes) {
+    throw new ProviderError(
+      'provider_bad_request',
+      'Request body exceeds the configured byte limit',
+      { details: { requestBytes: bodyBytes, limitBytes: settings.maxRequestBytes } },
+    );
+  }
+}
+
+function dataUrlBytes(url: string): number | null {
+  const marker = ';base64,';
+  const index = url.indexOf(marker);
+  if (index < 0) return null;
+  return base64DecodedBytes(url.slice(index + marker.length));
 }
 
 function toWireTool(tool: import('../ports/tools.js').ToolDefinition): OpenAI.ChatCompletionTool {
