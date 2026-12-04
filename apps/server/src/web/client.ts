@@ -180,6 +180,7 @@ export class WebApiClient {
       endpointOrigin: this.#config.origin,
       retrievedAt: retrievedAt(this.#config.now),
       results,
+      omittedResults: 0,
       truncated: false,
     };
   }

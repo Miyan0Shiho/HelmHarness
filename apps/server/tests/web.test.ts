@@ -5,12 +5,13 @@ import type { AddressInfo } from 'node:net';
 import type { Socket } from 'node:net';
 import { afterEach, test } from 'node:test';
 import type { JsonObject, PreparedToolCall, ToolExecutionContext } from '@helmharness/runtime';
-import { ToolInputError } from '@helmharness/runtime';
+import { TOOL_CONTENT_LIMITS, ToolInputError, normalizeToolResult } from '@helmharness/runtime';
 import {
   createWebTools,
   type WebCredentialsSnapshot,
   type WebToolRegistry,
   type WebToolResult,
+  type WebFetchResponse,
   type WebSearchResponse,
 } from '../src/web/index.ts';
 
@@ -254,8 +255,14 @@ test('search sends the documented payload and reports sources, request URL, time
     ori_question: '什么是量子计算？',
   });
 
-  const structured = result.structured as WebSearchResponse;
+  assert.equal(Object.hasOwn(result, 'structured'), false);
+  const normalized = normalizeToolResult('web_search', result);
+  assert.equal(normalized.content, result.content);
+  assert.ok(JSON.stringify(normalized.structuredContent).length <= TOOL_CONTENT_LIMITS.maxStructuredContentChars);
+  const structured = result.structuredContent as unknown as WebSearchResponse;
   assert.equal(structured.kind, 'search');
+  assert.equal(structured.omittedResults, 0);
+  assert.equal(structured.truncated, false);
   assert.equal(structured.query, query);
   assert.equal(structured.retrievedAt, '2026-12-04T07:00:00.000Z');
   assert.equal(structured.requestUrl, fixture.baseUrl + '/v1/tools/search');
@@ -326,9 +333,12 @@ test('fetch sends only the target URL and does not claim a target HTTP status or
   assert.equal(recorded.headers.authorization, 'Bearer test-key');
   assert.deepEqual(JSON.parse(recorded.body), { url: target });
 
-  const structured = result.structured;
-  assert.equal(structured?.kind, 'fetch');
-  if (structured?.kind !== 'fetch') throw new Error('expected structured fetch result');
+  assert.equal(Object.hasOwn(result, 'structured'), false);
+  const normalized = normalizeToolResult('web_fetch', result);
+  assert.equal(normalized.content, result.content);
+  assert.ok(JSON.stringify(normalized.structuredContent).length <= TOOL_CONTENT_LIMITS.maxStructuredContentChars);
+  const structured = result.structuredContent as unknown as WebFetchResponse;
+  assert.equal(structured.kind, 'fetch');
   assert.equal(structured.targetUrl, target);
   assert.equal(structured.title, 'Example article');
   assert.equal(structured.content, '# Example\n\nArticle content with 中文。');
@@ -508,7 +518,7 @@ test('invalid JSON and schema-invalid API responses produce understandable failu
   assert.equal(fixture.requests.length, 2);
 });
 
-test('truncates formatted output while retaining full structured content', async () => {
+test('bounds formatted text and structuredContent together when the page is long', async () => {
   const body = 'z'.repeat(5000);
   const fixture = await startFixture((_request, response) => json(response, 200, {
     results: [{
@@ -536,9 +546,89 @@ test('truncates formatted output while retaining full structured content', async
   assert.equal(result.isError, false);
   assert.ok(result.content.length <= 1200, 'formatted output must respect maxOutputChars');
   assert.match(result.content, /\[output truncated:/);
-  const structured = result.structured as WebSearchResponse;
+  const structured = result.structuredContent as unknown as WebSearchResponse;
   assert.equal(structured.truncated, true);
-  assert.equal(structured.results[0]!.content, body);
+  assert.ok(
+    structured.results[0]!.content.length < body.length,
+    'structuredContent must not retain the full oversized page',
+  );
+  assert.match(structured.results[0]!.content, /\[truncated at/);
+  const normalized = normalizeToolResult('web_search', result);
+  assert.ok(JSON.stringify(normalized.structuredContent).length <= TOOL_CONTENT_LIMITS.maxStructuredContentChars);
+});
+
+test('keeps a 50-result structured payload inside the runtime JSON limit', async () => {
+  const content = 'c'.repeat(5000);
+  const results = Array.from({ length: 50 }, (_value, index) => ({
+    title: 'Result ' + String(index + 1),
+    url: 'https://example.com/result/' + String(index + 1),
+    snippet: 's'.repeat(500),
+    summary: 'm'.repeat(1500),
+    content,
+    rerank_score: 1.5,
+    site_name: 'Example',
+    site_icon: null,
+    date: null,
+    authority: 2,
+  }));
+  const fixture = await startFixture((_request, response) => json(response, 200, { results }));
+  const registry = createWebTools({
+    baseUrl: fixture.baseUrl,
+    credentials: () => credential(fixture),
+    minRequestIntervalMs: 0,
+    maxOutputChars: 1_000_000,
+    maxResponseBytes: 1_000_000,
+  });
+  const result = await callTool(registry, 'web_search', {
+    query: 'many results',
+    count: 50,
+    need_content: true,
+  });
+
+  assert.equal(result.isError, false);
+  assert.ok(result.content.length <= 1_000_000);
+  const structured = result.structuredContent as unknown as WebSearchResponse;
+  assert.equal(structured.truncated, true);
+  assert.ok(JSON.stringify(structured).length <= TOOL_CONTENT_LIMITS.maxStructuredContentChars);
+  assert.ok(structured.results.length > 0);
+  for (const item of structured.results) {
+    assert.ok(item.content.length < content.length, 'each retained content field must be bounded');
+  }
+  assert.ok(
+    structured.results[0]!.content.length <= 2100,
+    'the 50-result case must shrink below the initial 4000-character section limit',
+  );
+  const normalized = normalizeToolResult('web_search', result);
+  assert.equal(normalized.isError, false);
+  assert.ok(JSON.stringify(normalized.structuredContent).length <= TOOL_CONTENT_LIMITS.maxStructuredContentChars);
+  assert.deepEqual(JSON.parse(JSON.stringify(normalized.structuredContent)), normalized.structuredContent);
+});
+
+test('bounds oversized fetch content within the default runtime contract', async () => {
+  const body = 'q'.repeat(400_000);
+  const fixture = await startFixture((_request, response) => json(response, 200, {
+    title: 'Large page',
+    content: body,
+  }));
+  const registry = createWebTools({
+    baseUrl: fixture.baseUrl,
+    credentials: () => credential(fixture),
+    minRequestIntervalMs: 0,
+    maxResponseBytes: 1_000_000,
+  });
+  const result = await callTool(registry, 'web_fetch', { url: 'https://example.com/large' });
+
+  assert.equal(result.isError, false);
+  assert.ok(result.content.length <= 120_000, 'default text output must respect maxOutputChars');
+  assert.match(result.content, /truncated/i);
+  const structured = result.structuredContent as unknown as WebFetchResponse;
+  assert.equal(structured.truncated, true);
+  assert.ok(structured.content.length < body.length, 'structuredContent must not retain the full page');
+  assert.ok(JSON.stringify(structured).length <= TOOL_CONTENT_LIMITS.maxStructuredContentChars);
+  const normalized = normalizeToolResult('web_fetch', result);
+  assert.equal(normalized.content, result.content);
+  assert.ok(JSON.stringify(normalized.structuredContent).length <= TOOL_CONTENT_LIMITS.maxStructuredContentChars);
+  assert.deepEqual(JSON.parse(JSON.stringify(normalized.structuredContent)), normalized.structuredContent);
 });
 
 test('spaces request starts to enforce the configured QPS interval', async () => {

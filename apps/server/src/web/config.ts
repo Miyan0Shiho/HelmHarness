@@ -52,6 +52,9 @@ export interface ResolvedWebToolsConfig {
 }
 
 function normalizeBaseUrl(value: string): { baseUrl: string; origin: string } {
+  if (value.length > 8192) {
+    throw new TypeError('baseUrl must be at most 8192 characters.');
+  }
   let url: URL;
   try {
     url = new URL(value);
