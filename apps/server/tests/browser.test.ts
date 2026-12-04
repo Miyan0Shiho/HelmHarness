@@ -8,7 +8,9 @@ import type { JsonObject, PreparedToolCall, ToolCall, ToolExecutionContext } fro
 import { BrowserControlError, BrowserController, createBrowserTools } from '../src/browser/index.ts';
 import type {
   BrowserCookieSummary,
+  BrowserDownload,
   BrowserDriver,
+  BrowserElementInfo,
   BrowserFrameProbe,
   BrowserScreenshot,
   BrowserSnapshot,
@@ -43,6 +45,14 @@ class FakeDriver implements BrowserDriver {
   streamActive = false;
   frameCount = 0;
   profileRemoved = false;
+  snapshotDelayMs = 0;
+  stubbornWaitMs = 0;
+  stubbornClickMs = 0;
+  openedTabs: string[] = [];
+  closedTabs: string[] = [];
+  historyCalls: string[] = [];
+  scrolls: { x: number; y: number }[] = [];
+  downloadList: BrowserDownload[] = [];
 
   async launch(): Promise<void> {
     this.launched = true;
@@ -66,6 +76,7 @@ class FakeDriver implements BrowserDriver {
   }
 
   async snapshot(): Promise<BrowserSnapshot> {
+    if (this.snapshotDelayMs > 0) await delay(this.snapshotDelayMs);
     if (this.failSnapshot) throw new Error('page went away');
     return { url: 'http://fixture.test/', title: 'Fixture', text: 'counter ' + String(this.clicks), tabs: TEST_TABS };
   }
@@ -88,6 +99,12 @@ class FakeDriver implements BrowserDriver {
   }
 
   async click(selector: string, signal: AbortSignal): Promise<void> {
+    if (this.stubbornClickMs > 0) {
+      // Models a Playwright click that cannot be cancelled once dispatched.
+      await delay(this.stubbornClickMs);
+      this.clicks += 1;
+      return;
+    }
     if (signal.aborted) throw signal.reason;
     this.clicks += 1;
     this.selectedTab = selector;
@@ -105,6 +122,11 @@ class FakeDriver implements BrowserDriver {
   }
 
   async waitFor(selector: string, _timeoutMs: number, signal: AbortSignal): Promise<void> {
+    if (selector === '#stubborn') {
+      // Deliberately ignores the abort signal to model an uncancellable action.
+      await delay(this.stubbornWaitMs);
+      return;
+    }
     if (selector !== '#never') return;
     await new Promise<void>((_resolve, reject) => {
       const onAbort = () => {
@@ -123,6 +145,40 @@ class FakeDriver implements BrowserDriver {
 
   async selectTab(pageId: string): Promise<void> {
     this.selectedTab = pageId;
+  }
+
+  async openTab(url: string | null, signal: AbortSignal): Promise<string> {
+    if (signal.aborted) throw signal.reason;
+    this.openedTabs.push(url ?? 'about:blank');
+    return 'page_3';
+  }
+
+  async closeTab(pageId: string): Promise<void> {
+    this.closedTabs.push(pageId);
+  }
+
+  async history(direction: 'back' | 'forward' | 'reload', signal: AbortSignal): Promise<string | null> {
+    if (signal.aborted) throw signal.reason;
+    this.historyCalls.push(direction);
+    return 'http://fixture.test/after-' + direction;
+  }
+
+  async scroll(deltaX: number, deltaY: number, signal: AbortSignal): Promise<{ x: number; y: number }> {
+    if (signal.aborted) throw signal.reason;
+    const position = { x: deltaX, y: deltaY };
+    this.scrolls.push(position);
+    return position;
+  }
+
+  async locate(_selector: string, _limit: number): Promise<readonly BrowserElementInfo[]> {
+    return [{
+      tag: 'button', text: 'Increment', attributes: { id: 'inc' },
+      box: { x: 32, y: 100, width: 100, height: 40 }, visible: true,
+    }];
+  }
+
+  downloads(): readonly BrowserDownload[] {
+    return this.downloadList;
   }
 
   async cookies(): Promise<readonly BrowserCookieSummary[]> {
@@ -255,8 +311,10 @@ test('browser tools prepare without side effects and enforce the control gate', 
 
   const names = registry.list().map(definition => definition.name);
   assert.deepEqual(names, [
-    'browser_observe', 'browser_screenshot', 'browser_navigate', 'browser_click', 'browser_fill',
-    'browser_press', 'browser_wait', 'browser_tabs', 'browser_tab_select', 'browser_cookies',
+    'browser_observe', 'browser_screenshot', 'browser_locate', 'browser_downloads',
+    'browser_navigate', 'browser_click', 'browser_fill', 'browser_press', 'browser_wait',
+    'browser_scroll', 'browser_history', 'browser_tabs', 'browser_tab_open', 'browser_tab_close',
+    'browser_tab_select', 'browser_cookies',
   ]);
   assert.equal(registry.list().find(definition => definition.name === 'browser_click')?.requiresApproval, true);
   assert.equal(registry.list().find(definition => definition.name === 'browser_observe')?.requiresApproval, false);
@@ -292,6 +350,108 @@ test('browser tools prepare without side effects and enforce the control gate', 
   const tabsCall = await prepareTool(registry, 'browser_tabs', {}, 'call_5');
   const tabs = await registry.execute(tabsCall, toolContext('call_5'));
   assert.equal(JSON.parse(tabs.content).tabs.length, 2);
+
+  const locateCall = await prepareTool(registry, 'browser_locate', { selector: '#inc' }, 'call_6');
+  const located = await registry.execute(locateCall, toolContext('call_6'));
+  const elements = JSON.parse(located.content).elements as { tag: string; visible: boolean }[];
+  assert.equal(elements[0]?.tag, 'button');
+  assert.equal(elements[0]?.visible, true);
+
+  const downloadCall = await prepareTool(registry, 'browser_downloads', {}, 'call_7');
+  const downloads = await registry.execute(downloadCall, toolContext('call_7'));
+  assert.deepEqual(JSON.parse(downloads.content).downloads, []);
+
+  const openCall = await prepareTool(registry, 'browser_tab_open', { url: 'http://fixture.test/popup' }, 'call_8');
+  const opened = await registry.execute(openCall, toolContext('call_8'));
+  assert.match(opened.content, /page_3/);
+  assert.deepEqual(driver.openedTabs, ['http://fixture.test/popup']);
+
+  const closeCall = await prepareTool(registry, 'browser_tab_close', { pageId: 'page_3' }, 'call_9');
+  await registry.execute(closeCall, toolContext('call_9'));
+  assert.deepEqual(driver.closedTabs, ['page_3']);
+
+  const historyCall = await prepareTool(registry, 'browser_history', { action: 'back' }, 'call_10');
+  const history = await registry.execute(historyCall, toolContext('call_10'));
+  assert.match(history.content, /after-back/);
+  assert.deepEqual(driver.historyCalls, ['back']);
+
+  const scrollCall = await prepareTool(registry, 'browser_scroll', { deltaY: 640 }, 'call_11');
+  const scrolled = await registry.execute(scrollCall, toolContext('call_11'));
+  assert.deepEqual(JSON.parse(scrolled.content).position, { x: 0, y: 640 });
+  assert.deepEqual(driver.scrolls, [{ x: 0, y: 640 }]);
+});
+
+test('drain timeout quarantines the browser so human and agent can never act together', async () => {
+  const driver = new FakeDriver();
+  driver.stubbornWaitMs = 250;
+  const controller = makeController(driver, 50);
+  await controller.launch();
+  const stubborn = controller.waitFor('#stubborn', 1000);
+  await delay(20);
+
+  const report = await controller.takeover('human interrupts an uncancellable action');
+  assert.equal(report.aborted, 1);
+  assert.equal(report.drained, false);
+  assert.equal(report.quarantined, true);
+  assert.equal(controller.control, 'draining');
+  assert.equal(driver.closed(), true);
+
+  await assert.rejects(controller.humanClick(4, 4), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'closed');
+  await assert.rejects(controller.click('#inc'), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'closed');
+  await assert.rejects(stubborn, BrowserControlError);
+  await delay(300);
+
+  // Recovery is a fresh controller/driver, not reuse of the quarantined page.
+  const fresh = new FakeDriver();
+  const recovered = makeController(fresh);
+  await recovered.launch();
+  await recovered.click('#inc');
+  assert.equal(fresh.clicks, 1);
+});
+
+test('a late click is drained or the context is quarantined, never handed to the human', async () => {
+  const driver = new FakeDriver();
+  driver.stubbornClickMs = 250;
+  const controller = makeController(driver, 50);
+  await controller.launch();
+  const click = controller.click('#inc');
+  await delay(20);
+  const report = await controller.takeover('human interrupts an uncancellable click');
+  assert.equal(report.aborted, 1);
+  assert.equal(report.drained, false);
+  assert.equal(report.quarantined, true);
+  await assert.rejects(controller.humanClick(4, 4), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'closed');
+  await assert.rejects(click, BrowserControlError);
+  await delay(300);
+  // The click did land, but only against the quarantined context; the human
+  // never received a live page after the failed drain.
+  assert.equal(driver.clicks, 1);
+  assert.equal(driver.closed(), true);
+});
+
+test('release keeps agent and human actions blocked until re-observation succeeds', async () => {
+  const driver = new FakeDriver();
+  const controller = makeController(driver);
+  await controller.launch();
+  await controller.takeover('inspect');
+  driver.snapshotDelayMs = 120;
+
+  const releasing = controller.release();
+  await delay(20);
+  assert.equal(controller.control, 'releasing');
+  await assert.rejects(controller.click('#inc'), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'transitioning');
+  await assert.rejects(controller.humanClick(4, 4), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'transitioning');
+
+  const observation = await releasing;
+  assert.equal(observation.control, 'agent');
+  assert.equal(controller.control, 'agent');
+  await controller.click('#inc');
+  assert.equal(driver.clicks, 1);
 });
 
 test('browser tool schemas reject malformed input and unprepared execution', async () => {

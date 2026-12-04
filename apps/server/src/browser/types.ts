@@ -7,7 +7,7 @@
  * exercise takeover/cleanup semantics without launching a real browser.
  */
 
-export type BrowserControl = 'agent' | 'human';
+export type BrowserControl = 'agent' | 'human' | 'draining' | 'releasing';
 
 export interface BrowserTab {
   readonly pageId: string;
@@ -32,6 +32,29 @@ export interface BrowserCookieSummary {
   readonly session: boolean;
   /** Short digest of the value; the value itself never leaves the driver. */
   readonly valueDigest: string;
+}
+
+export interface BrowserElementInfo {
+  readonly tag: string;
+  readonly text: string;
+  readonly attributes: Readonly<Record<string, string>>;
+  readonly box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
+  readonly visible: boolean;
+}
+
+export interface BrowserScrollPosition {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface BrowserDownload {
+  readonly id: string;
+  readonly filename: string;
+  readonly url: string;
+  readonly path: string;
+  readonly bytes: number;
+  readonly failure: string | null;
+  readonly completedAt: number;
 }
 
 export interface BrowserScreenshot {
@@ -88,6 +111,8 @@ export interface BrowserTakeoverReport {
   readonly reason: string;
   readonly aborted: number;
   readonly drained: boolean;
+  /** True when the controller closed the browser because the drain timed out. */
+  readonly quarantined: boolean;
   readonly remainingActions: readonly string[];
   readonly tookMs: number;
 }
@@ -117,7 +142,14 @@ export interface BrowserDriver {
 
   tabs(): readonly BrowserTab[];
   selectTab(pageId: string): Promise<void>;
+  openTab(url: string | null, signal: AbortSignal): Promise<string>;
+  closeTab(pageId: string): Promise<void>;
+  history(direction: 'back' | 'forward' | 'reload', signal: AbortSignal): Promise<string | null>;
   cookies(): Promise<readonly BrowserCookieSummary[]>;
+
+  scroll(deltaX: number, deltaY: number, signal: AbortSignal): Promise<BrowserScrollPosition>;
+  locate(selector: string, limit: number): Promise<readonly BrowserElementInfo[]>;
+  downloads(): readonly BrowserDownload[];
 
   elementCenter(selector: string): Promise<{ readonly x: number; readonly y: number }>;
   humanClick(x: number, y: number): Promise<void>;

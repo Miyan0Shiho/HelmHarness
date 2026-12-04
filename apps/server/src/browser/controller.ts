@@ -3,11 +3,14 @@ import type {
   BrowserControl,
   BrowserControllerState,
   BrowserCookieSummary,
+  BrowserDownload,
   BrowserDriver,
+  BrowserElementInfo,
   BrowserFrameProbe,
   BrowserObservation,
   BrowserScreencastFrame,
   BrowserScreenshot,
+  BrowserScrollPosition,
   BrowserStreamStats,
   BrowserTab,
   BrowserTakeoverReport,
@@ -21,6 +24,7 @@ export type BrowserControlErrorCode =
   | 'not-launched'
   | 'human-control'
   | 'agent-control'
+  | 'transitioning'
   | 'unknown-action';
 
 export class BrowserControlError extends Error {
@@ -52,12 +56,15 @@ function sha256(bytes: Buffer): string {
 /**
  * Single owner of one controlled Chromium instance.
  *
- * Mode rule: mutating agent actions require control "agent". On takeover the
- * mode flips to "human" before any abort is issued, so a concurrent tool call
- * cannot slip in. Every in-flight action is aborted and awaited; the takeover
- * report states whether the drain completed. On release the controller
- * re-observes the live page before returning control, so stale assumptions
- * cannot leak across a human session.
+ * State machine:
+ *   agent -> draining -> human | closed(quarantined)
+ *   human -> releasing -> agent | human
+ *
+ * Agent mutations require "agent"; human input requires "human". The
+ * transition states accept neither, which closes the window where a human
+ * could act on a page while an aborted agent action is still running. If an
+ * action cannot be drained, the browser is closed instead of handed to the
+ * human, so a late action can never share a live page with human input.
  */
 export class BrowserController {
   readonly #driver: BrowserDriver;
@@ -180,6 +187,36 @@ export class BrowserController {
     });
   }
 
+  async newTab(url?: string): Promise<string> {
+    return await this.#agentAction('newTab', signal => this.#driver.openTab(url ?? null, signal));
+  }
+
+  async closeTab(pageId: string): Promise<void> {
+    await this.#agentAction('closeTab ' + pageId, signal => {
+      if (signal.aborted) throw new BrowserControlError('human-control', 'closeTab was aborted.');
+      return this.#driver.closeTab(pageId);
+    });
+  }
+
+  async history(direction: 'back' | 'forward' | 'reload'): Promise<string | null> {
+    return await this.#agentAction('history ' + direction, signal => this.#driver.history(direction, signal));
+  }
+
+  async scroll(deltaX: number, deltaY: number): Promise<BrowserScrollPosition> {
+    return await this.#agentAction('scroll ' + String(deltaX) + ',' + String(deltaY), signal =>
+      this.#driver.scroll(deltaX, deltaY, signal));
+  }
+
+  async locate(selector: string, limit = 10): Promise<readonly BrowserElementInfo[]> {
+    this.#ensureOpen();
+    return await this.#driver.locate(selector, limit);
+  }
+
+  downloads(): readonly BrowserDownload[] {
+    this.#ensureOpen();
+    return this.#driver.downloads();
+  }
+
   tabs(): readonly BrowserTab[] {
     return this.#driver.tabs();
   }
@@ -242,21 +279,59 @@ export class BrowserController {
     this.#stream = { ...this.#stream, active: false };
   }
 
+  /**
+   * Stop agent control and hand the page to the human.
+   *
+   * The controller first enters "draining" (neither side may act), aborts every
+   * in-flight action and waits for it to settle. Only a completed drain moves
+   * to "human". If the drain times out, the browser is closed and the report
+   * says quarantined, because a live page with a late agent action must never
+   * become a human input surface.
+   */
   async takeover(reason: string): Promise<BrowserTakeoverReport> {
     this.#ensureOpen();
     const startedAt = Date.now();
-    this.#control = 'human';
+    if (this.#control === 'draining' || this.#control === 'releasing') {
+      throw new BrowserControlError('transitioning', 'Control transition is already in progress.');
+    }
+    if (this.#control === 'human') {
+      const report: BrowserTakeoverReport = {
+        reason, aborted: 0, drained: true, quarantined: false, remainingActions: [], tookMs: 0,
+      };
+      this.#lastTakeover = report;
+      return report;
+    }
+
+    this.#control = 'draining';
     this.#revision += 1;
     const victims = [...this.#inflight.values()];
     for (const action of victims) {
       action.abort.abort(new BrowserControlError('human-control', 'Human took control: ' + reason));
     }
-    let drained = victims.length === 0;
-    if (victims.length > 0) drained = await this.#waitForDrain(victims);
+    const drained = victims.length === 0 ? true : await this.#waitForDrain(victims);
+    let quarantined = false;
+    if (drained) {
+      this.#control = 'human';
+      this.#revision += 1;
+    } else {
+      // A late agent action still owns the page. Close the instance so the
+      // human cannot share it; a fresh controller is the recovery path.
+      quarantined = true;
+      this.#closed = true;
+      this.#revision += 1;
+      try {
+        await this.#driver.close();
+      } catch {
+        // The report still says quarantined; the browser is not reused.
+      }
+      this.#inflight.clear();
+      this.#stream = { ...this.#stream, active: false };
+    }
     const report: BrowserTakeoverReport = {
       reason,
       aborted: victims.length,
       drained,
+      quarantined,
       remainingActions: [...this.#inflight.values()].map(action => action.label),
       tookMs: Date.now() - startedAt,
     };
@@ -265,26 +340,35 @@ export class BrowserController {
   }
 
   /**
-   * Return control to the agent after re-observing the live page. If the
-   * re-observation fails, the human keeps control and the error is surfaced.
+   * Re-observe the page and only then switch to agent control atomically.
+   * During observation the state is "releasing", so neither agent tools nor
+   * human input are accepted. Failure restores human control.
    */
   async release(): Promise<BrowserObservation> {
     this.#ensureOpen();
-    this.#control = 'agent';
+    if (this.#control !== 'human') {
+      const code = this.#control === 'agent' ? 'human-control' : 'transitioning';
+      throw new BrowserControlError(code, 'Release requires human control.');
+    }
+    this.#control = 'releasing';
     this.#revision += 1;
+    let observation: BrowserObservation;
     try {
-      return await this.observe();
+      observation = await this.observe();
     } catch (error) {
       this.#control = 'human';
       this.#revision += 1;
       throw error;
     }
+    this.#control = 'agent';
+    this.#revision += 1;
+    return { ...observation, control: 'agent', revision: this.#revision };
   }
 
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    this.#control = 'human';
+    this.#control = 'draining';
     this.#revision += 1;
     const victims = [...this.#inflight.values()];
     for (const action of victims) {
@@ -318,7 +402,8 @@ export class BrowserController {
   #assertHuman(operation: string): void {
     this.#ensureOpen();
     if (this.#control !== 'human') {
-      throw new BrowserControlError('agent-control', operation + ' requires human takeover first.');
+      const code = this.#control === 'agent' ? 'agent-control' : 'transitioning';
+      throw new BrowserControlError(code, operation + ' requires human control (current: ' + this.#control + ').');
     }
   }
 
@@ -330,7 +415,8 @@ export class BrowserController {
     this.#ensureOpen();
     if (!this.#launched) throw new BrowserControlError('not-launched', 'Browser was not launched.');
     if (this.#control !== 'agent') {
-      throw new BrowserControlError('human-control', label + ' was rejected because the human holds control.');
+      const code = this.#control === 'human' ? 'human-control' : 'transitioning';
+      throw new BrowserControlError(code, label + ' was rejected because control is ' + this.#control + '.');
     }
     const id = 'action_' + String(++this.#actionSeq);
     const abort = new AbortController();

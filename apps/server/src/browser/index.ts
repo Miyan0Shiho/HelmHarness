@@ -7,9 +7,12 @@ export type {
   BrowserControl,
   BrowserControllerState,
   BrowserCookieSummary,
+  BrowserDownload,
   BrowserDriver,
+  BrowserElementInfo,
   BrowserFrameProbe,
   BrowserObservation,
   BrowserScreenshot,
   BrowserScreencastFrame,
+  BrowserScrollPosition,
 } from './types.ts';

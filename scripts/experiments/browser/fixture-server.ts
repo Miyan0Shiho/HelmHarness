@@ -24,6 +24,7 @@ const MAIN_PAGE = `<!doctype html>
   <input id="name" autocomplete="off">
   <p id="echo">name=</p>
   <a id="popup" href="/popup.html" target="_blank">Open popup tab</a>
+  <a id="download" href="/download.txt" download>Download fixture</a>
   <a id="iframe-link" href="/iframe-host.html">Open iframe DENY test</a>
   <script>
     let count = 0;
@@ -63,6 +64,25 @@ const IFRAME_HOST_PAGE = `<!doctype html>
   <h1>Iframe host</h1>
   <p id="host-text">The next frame is expected to be blocked.</p>
   <iframe id="deny" src="/framed.html" width="480" height="200"></iframe>
+</body>
+</html>`;
+
+const SCROLL_PAGE = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Scroll Fixture</title>
+<style>
+  body { margin: 0; font: 16px/1.5 -apple-system, sans-serif; }
+  section { height: 700px; padding: 32px; box-sizing: border-box; }
+  #one { background: #e0f2fe; }
+  #two { background: #dcfce7; }
+  #three { background: #fef3c7; }
+  #bottom { background: #ede9fe; height: 400px; }
+</style></head>
+<body>
+  <section id="one"><h1>Scroll fixture</h1><p>Section one.</p></section>
+  <section id="two"><h2>Section two</h2></section>
+  <section id="three"><h2>Section three</h2></section>
+  <section id="bottom"><h2 id="scroll-marker">Bottom marker</h2></section>
 </body>
 </html>`;
 
@@ -125,6 +145,20 @@ export async function startFixtureServer(): Promise<FixtureServer> {
     if (path === '/iframe-host.html') {
       response.writeHead(200, common);
       response.end(IFRAME_HOST_PAGE);
+      return;
+    }
+    if (path === '/scroll.html') {
+      response.writeHead(200, common);
+      response.end(SCROLL_PAGE);
+      return;
+    }
+    if (path === '/download.txt') {
+      response.writeHead(200, {
+        'content-type': 'text/plain; charset=utf-8',
+        'content-disposition': 'attachment; filename="fixture-download.txt"',
+        'cache-control': 'no-store',
+      });
+      response.end('download fixture body' + String.fromCharCode(10));
       return;
     }
     if (path === '/frame-embed.html') {

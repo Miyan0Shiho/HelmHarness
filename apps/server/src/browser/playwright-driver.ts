@@ -1,15 +1,18 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { BrowserContext, CDPSession, ConsoleMessage, Page } from 'playwright';
+import type { BrowserContext, CDPSession, ConsoleMessage, Download, Page } from 'playwright';
 import type {
   BrowserCookieSummary,
+  BrowserDownload,
   BrowserDriver,
+  BrowserElementInfo,
   BrowserFrameProbe,
   BrowserScreencastFrame,
   BrowserScreenshot,
+  BrowserScrollPosition,
   BrowserSnapshot,
   BrowserTab,
 } from './types.ts';
@@ -17,6 +20,10 @@ import type {
 const MAX_CONSOLE_MESSAGES = 300;
 const MAX_TEXT_CHARS = 20_000;
 const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
+const LOCATE_ATTRIBUTES = new Set([
+  'id', 'class', 'name', 'type', 'role', 'href', 'title', 'placeholder',
+  'aria-label', 'alt', 'src', 'rel', 'target', 'disabled', 'checked', 'selected',
+]);
 
 export interface PlaywrightDriverOptions {
   readonly headless?: boolean;
@@ -63,6 +70,9 @@ export class PlaywrightDriver implements BrowserDriver {
   #onFrame: ((frame: BrowserScreencastFrame) => void) | null = null;
   #screencastPage: Page | null = null;
   #screencastHandler: ((event: ScreencastEvent) => void) | null = null;
+  #downloadsDir: string | null = null;
+  #downloads: BrowserDownload[] = [];
+  #downloadSeq = 0;
 
   constructor(options: PlaywrightDriverOptions = {}) {
     this.#options = options;
@@ -73,6 +83,7 @@ export class PlaywrightDriver implements BrowserDriver {
     if (this.#closed) throw new Error('Browser driver has been closed.');
     const { chromium } = await import('playwright');
     this.#profile = mkdtempSync(join(tmpdir(), 'helmharness-browser-'));
+    this.#downloadsDir = mkdtempSync(join(tmpdir(), 'helmharness-browser-downloads-'));
     const context = await chromium.launchPersistentContext(this.#profile, {
       channel: this.#options.channel ?? 'chrome',
       headless: this.#options.headless ?? true,
@@ -80,7 +91,7 @@ export class PlaywrightDriver implements BrowserDriver {
       deviceScaleFactor: 1,
       locale: 'en-US',
       timezoneId: 'UTC',
-      acceptDownloads: false,
+      acceptDownloads: true,
       args: [
         '--no-first-run',
         '--no-default-browser-check',
@@ -95,11 +106,14 @@ export class PlaywrightDriver implements BrowserDriver {
       ],
     });
     this.#context = context;
+    context.on('download', download => {
+      void this.#captureDownload(download);
+    });
     context.on('page', page => {
       this.#register(page);
       this.#active = page;
       void this.#refreshMeta();
-      if (this.#streaming) void this.#restartScreencast();
+      if (this.#streaming) void this.#restartScreencast().catch(() => {});
     });
     for (const page of context.pages()) this.#register(page);
     this.#active = context.pages()[0] ?? null;
@@ -219,6 +233,10 @@ export class PlaywrightDriver implements BrowserDriver {
     await this.waitFor(selector, 5000, signal);
     if (signal.aborted) throw abortError(signal);
     const page = await this.#ensurePage();
+    // Playwright pointer actions cannot be aborted mid-flight. Do not race
+    // them against the signal: a Promise.race would report interruption while
+    // the click could still land later. The controller awaits this promise and
+    // drains it before handover, or quarantines the context on timeout.
     await page.locator(selector).first().click({ timeout: 5000 });
   }
 
@@ -227,6 +245,10 @@ export class PlaywrightDriver implements BrowserDriver {
     await this.waitFor(selector, 5000, signal);
     if (signal.aborted) throw abortError(signal);
     const page = await this.#ensurePage();
+    // Playwright pointer actions cannot be aborted mid-flight. Do not race
+    // them against the signal: a Promise.race would report interruption while
+    // the click could still land later. The controller awaits this promise and
+    // drains it before handover, or quarantines the context on timeout.
     await page.locator(selector).first().fill(text, { timeout: 5000 });
   }
 
@@ -258,6 +280,141 @@ export class PlaywrightDriver implements BrowserDriver {
     await found.bringToFront();
     if (this.#streaming) await this.#restartScreencast();
     await this.#refreshMeta();
+  }
+
+  async openTab(url: string | null, signal: AbortSignal): Promise<string> {
+    const context = this.#context;
+    if (context === null) throw new Error('Browser is not running.');
+    if (signal.aborted) throw abortError(signal);
+    const page = await context.newPage();
+    this.#register(page);
+    this.#active = page;
+    if (url !== null) {
+      try {
+        await this.navigate(url, signal);
+      } catch (error) {
+        await page.close().catch(() => {});
+        throw error;
+      }
+    }
+    await this.#refreshMeta();
+    if (this.#streaming) await this.#restartScreencast();
+    const pageId = this.#pages.get(page);
+    if (pageId === undefined) throw new Error('New tab was not registered.');
+    return pageId;
+  }
+
+  async closeTab(pageId: string): Promise<void> {
+    const page = this.#findPage(pageId);
+    if (page === null) throw new Error('Unknown browser tab: ' + pageId + '.');
+    await page.close();
+    const next = [...this.#pages.keys()].find(candidate => !candidate.isClosed());
+    this.#active = next ?? null;
+    await this.#refreshMeta();
+  }
+
+  async history(direction: 'back' | 'forward' | 'reload', signal: AbortSignal): Promise<string | null> {
+    const page = await this.#ensurePage();
+    const cdp = await this.#cdpFor(page);
+    const stopLoading = () => {
+      void cdp.send('Page.stopLoading').catch(() => {});
+    };
+    signal.addEventListener('abort', stopLoading, { once: true });
+    try {
+      if (signal.aborted) throw abortError(signal);
+      if (direction === 'reload') {
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 15_000 });
+      } else if (direction === 'back') {
+        const response = await page.goBack({ waitUntil: 'domcontentloaded', timeout: 15_000 });
+        if (response === null) return null;
+      } else {
+        const response = await page.goForward({ waitUntil: 'domcontentloaded', timeout: 15_000 });
+        if (response === null) return null;
+      }
+      if (signal.aborted) throw abortError(signal);
+      await this.#refreshMeta();
+      return page.url();
+    } finally {
+      signal.removeEventListener('abort', stopLoading);
+    }
+  }
+
+  async scroll(deltaX: number, deltaY: number, signal: AbortSignal): Promise<BrowserScrollPosition> {
+    const page = await this.#ensurePage();
+    if (signal.aborted) throw abortError(signal);
+    const size = page.viewportSize() ?? this.viewport();
+    const cdp = await this.#cdpFor(page);
+    const x = size.width / 2;
+    const y = size.height / 2;
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x, y, deltaX, deltaY,
+    });
+    await delay(120);
+    const position = await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }));
+    return position;
+  }
+
+  async locate(selector: string, limit: number): Promise<readonly BrowserElementInfo[]> {
+    this.#assertSelector(selector);
+    const page = await this.#ensurePage();
+    const locator = page.locator(selector);
+    const count = await locator.count();
+    const take = Math.min(count, Math.max(0, Math.min(limit, 50)));
+    const results: BrowserElementInfo[] = [];
+    for (let index = 0; index < take; index += 1) {
+      const element = locator.nth(index);
+      const info = await element.evaluate((node, allowed) => {
+        const el = node as HTMLElement;
+        const names = new Set(allowed);
+        const attributes: Record<string, string> = {};
+        for (const attribute of Array.from(el.attributes)) {
+          if (names.has(attribute.name)) attributes[attribute.name] = attribute.value;
+        }
+        const style = window.getComputedStyle(el);
+        const visible = style.display !== 'none' && style.visibility !== 'hidden'
+          && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
+        return {
+          tag: el.tagName.toLowerCase(),
+          text: (el.innerText ?? '').trim().slice(0, 500),
+          attributes,
+          visible,
+        };
+      }, [...LOCATE_ATTRIBUTES]);
+      const box = await element.boundingBox();
+      results.push({ ...info, box });
+    }
+    return results;
+  }
+
+  downloads(): readonly BrowserDownload[] {
+    return this.#downloads.slice();
+  }
+
+  async #captureDownload(download: Download): Promise<void> {
+    const directory = this.#downloadsDir;
+    if (directory === null) return;
+    const id = 'download_' + String(++this.#downloadSeq);
+    const suggested = download.suggestedFilename().length > 0 ? download.suggestedFilename() : 'download';
+    const safe = suggested.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 120) || 'download';
+    const path = join(directory, id + '-' + safe);
+    let failure: string | null = null;
+    let bytes = 0;
+    try {
+      await download.saveAs(path);
+      bytes = statSync(path).size;
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    }
+    this.#downloads.push({
+      id,
+      filename: suggested,
+      url: download.url(),
+      path,
+      bytes,
+      failure,
+      completedAt: Date.now(),
+    });
   }
 
   async cookies(): Promise<readonly BrowserCookieSummary[]> {
@@ -369,10 +526,18 @@ export class PlaywrightDriver implements BrowserDriver {
       }
       this.#profile = null;
     }
+    if (this.#downloadsDir !== null) {
+      try {
+        rmSync(this.#downloadsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // Best effort; downloads are temporary by design.
+      }
+      this.#downloadsDir = null;
+    }
   }
 
   async #restartScreencast(): Promise<void> {
-    if (!this.#streaming) return;
+    if (!this.#streaming || this.#closed || this.#context === null) return;
     await this.#stopCdpScreencast();
     const page = await this.#ensurePage();
     const cdp = await this.#cdpFor(page);
@@ -454,7 +619,7 @@ export class PlaywrightDriver implements BrowserDriver {
       this.#cdp.delete(page);
       if (this.#active === page) {
         this.#active = [...this.#pages.keys()].find(candidate => !candidate.isClosed()) ?? null;
-        if (this.#streaming) void this.#restartScreencast();
+        if (this.#streaming) void this.#restartScreencast().catch(() => {});
       }
     });
     page.on('framenavigated', frame => {
