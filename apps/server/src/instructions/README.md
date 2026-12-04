@@ -33,8 +33,8 @@ roots must be configured explicitly through `directories`, each with a
   and `source`. A full body enters durable history only when the model
   explicitly calls the skill tool; the instructions provider re-injects active
   bodies on later steps without appending another history message.
-- `name` must be 1-64 lowercase letters, digits or single hyphens, and must
-  match the skill directory name. `description` is required and capped at 1024
+- `name` must be 1-64 lowercase letters, digits or hyphens, must not start
+  or end with a hyphen, and must match the skill directory name. `description` is required and capped at 1024
   characters. Missing/malformed frontmatter, oversized files, invalid UTF-8 and
   name mismatches are skipped with diagnostics.
 - Duplicate names resolve by source priority and configured directory order
@@ -47,8 +47,9 @@ roots must be configured explicitly through `directories`, each with a
 - `readResource()` resolves inside the skill directory, rejects `..` and
   absolute escapes (including symlink escapes), binary files and resources
   above `maxResourceBytes` (256 KiB default).
-- Activation is idempotent and kept in memory. Restarting the process clears it;
-  a later integration can pass activated names in explicitly.
+- Activation is idempotent and kept in memory for the lifetime of this
+  `SkillLibrary`. Create one library per session; restarting the process clears
+  activation, and a later integration can pass activated names in explicitly.
 
 ## Skill tool and composition
 
@@ -60,38 +61,34 @@ before and after the file read, so cancellation never activates a skill.
 
 ## Instructions provider and Runtime contract
 
-`createInstructionsProvider` composes, in order: the base prompt, the current
-AGENTS.md chain, the metadata-only skills catalog, and the bodies of activated
-skills. It calls `AgentsResolver.resolve()` on every invocation, so a cwd change
-takes effect immediately.
+`createInstructionsProvider` composes, in order: an optional base prompt, the
+current AGENTS.md chain, the metadata-only skills catalog, and the bodies of
+activated skills. It calls `AgentsResolver.resolve()` on every invocation, so a
+cwd change takes effect immediately.
 
-**Current Runtime limitation (not changed here):** `RuntimeConfig.systemPrompt`
-is a single string fixed at `createRuntime`. `runLoop` passes it to every
-provider request and `measureContextBudget` measures it with
-`estimateTokens(config.systemPrompt)`. A provider function cannot be injected
-today, and a static string cannot reflect cwd changes, newly activated skills,
-or their post-compaction reinjection.
-
-Minimum integration contract for the owner of the Runtime:
+`createInstructionSource` adapts that provider to the Runtime contract:
 
 ```ts
-interface RuntimeInstructionContext {
-  readonly sessionId: string;
-  readonly runId: string;
-  readonly step: number;
+interface InstructionSource {
+  load(context: {
+    readonly sessionId: string;
+    readonly runId: string;
+    readonly signal: AbortSignal;
+  }): Promise<string>;
 }
-// RuntimeConfig / RuntimeConfigOverrides:
-readonly instructions?: (context: RuntimeInstructionContext) => string | Promise<string>;
 ```
 
-The Runtime should resolve it once before each step's budget measurement, use
-the same text for `ensureContextBudget` instruction tokens and for
-`ProviderRequest.instructions`, and fall back to `systemPrompt` when absent.
-This module's provider is synchronous, so a synchronous call is sufficient.
-The server would compose it with `workspaceRoot = session cwd` (or the fixed
-workspace), an explicit skill directory list, the local tool registry wrapped
-by `createSkillToolRegistry`, and the existing default system prompt as
-`basePrompt`.
+The Runtime calls `load` before each model step, merges the returned text with
+its fixed system prompt, and uses the same snapshot for the context budget and
+the outbound request. The text is not written to durable history. This is what
+makes a newly activated skill effective on the next step and keeps both the
+AGENTS chain and activated skills present after compaction.
+
+Use one `SkillLibrary`, one `SkillToolRegistry` and one
+`createInstructionSource` per Runtime session; activation state is held by the
+library. For a Runtime source, leave `basePrompt` unset because the Runtime
+owns the fixed system prompt. The source checks `signal` before resolving and
+throws an `AbortError` when the step was cancelled.
 
 ## Sources
 

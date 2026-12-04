@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import type { JsonObject, PreparedToolCall, ToolExecutionContext } from '@helmharness/runtime';
 import { AgentsResolver } from '../src/instructions/agents.ts';
-import { createInstructionsProvider } from '../src/instructions/instructions.ts';
+import { createInstructionSource, createInstructionsProvider } from '../src/instructions/instructions.ts';
 import { createSkillToolRegistry } from '../src/instructions/skill-tool.ts';
 import { SkillError, SkillLibrary } from '../src/instructions/skills.ts';
 import { createLocalTools } from '../src/tools/local-tools.ts';
@@ -192,6 +192,39 @@ test('activation loads the body, lists resources and guards resource reads', () 
   assert.throws(() => library.readResource('gamma', 'missing.md'), skillError('RESOURCE_NOT_FOUND'));
   assert.equal(library.deactivate('gamma'), true);
   assert.equal(library.activated().length, 0);
+});
+
+test('Runtime instruction source returns additional instructions and aborts cleanly', async () => {
+  const root = tempRoot();
+  const workspace = join(root, 'workspace');
+  write(join(workspace, 'AGENTS.md'), 'SOURCE_ROOT_RULE');
+  write(join(workspace, 'left', 'AGENTS.md'), 'SOURCE_LEFT_RULE');
+  write(join(workspace, 'keep.txt'), 'keep');
+  const skills = join(workspace, 'skills');
+  write(join(skills, 'epsilon', 'SKILL.md'), '---\nname: epsilon\ndescription: Epsilon skill.\n---\n\nEPSILON_BODY');
+
+  const agents = new AgentsResolver({ workspaceRoot: workspace, cwd: join(workspace, 'left') });
+  const library = new SkillLibrary({ workspaceRoot: workspace, directories: [{ path: skills, source: 'project' }] });
+  const source = createInstructionSource({ agents, skills: library });
+  const signal = new AbortController().signal;
+
+  const before = await source.load({ sessionId: 'ses_1', runId: 'run_1', signal });
+  assert.ok(before.includes('SOURCE_ROOT_RULE'));
+  assert.ok(before.includes('SOURCE_LEFT_RULE'));
+  assert.ok(before.includes('epsilon (project)'));
+  assert.ok(!before.includes('EPSILON_BODY'));
+
+  library.load('epsilon');
+  const after = await source.load({ sessionId: 'ses_1', runId: 'run_1', signal });
+  assert.ok(after.includes('EPSILON_BODY'));
+  assert.equal(after.split('EPSILON_BODY').length - 1, 1);
+
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(
+    source.load({ sessionId: 'ses_1', runId: 'run_1', signal: aborted.signal }),
+    (error: unknown) => error instanceof Error && error.name === 'AbortError',
+  );
 });
 
 test('skill tool composes with local tools, respects cancellation and feeds the provider', async () => {

@@ -25,6 +25,27 @@ export interface InstructionsProvider {
   readonly lastInstructions?: EffectiveInstructions;
 }
 
+export interface InstructionSourceContext {
+  readonly sessionId: string;
+  readonly runId: string;
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Minimal Runtime-facing contract: the Runtime merges this additional text
+ * with its fixed system prompt and uses the same snapshot for the budget and
+ * the outbound request. It is never written to durable history.
+ */
+export interface InstructionSource {
+  load(context: InstructionSourceContext): Promise<string>;
+}
+
+function abortError(): Error {
+  const error = new Error('Instruction loading was cancelled.');
+  error.name = 'AbortError';
+  return error;
+}
+
 function activatedSection(skills: readonly ActivatedSkill[]): string {
   if (skills.length === 0) return '';
   const lines = ['## Activated skills'];
@@ -78,4 +99,25 @@ export function createInstructionsProvider(options: InstructionsProviderOptions)
     return text;
   };
   return provider as InstructionsProvider;
+}
+
+/**
+ * Adapts the provider to the Runtime InstructionSource contract. The provider
+ * is read once per Runtime step and re-resolves AGENTS/skills each time.
+ *
+ * Use one source per Runtime session: activation state lives in the supplied
+ * SkillLibrary, so sharing a source across sessions would share activations.
+ * Do not pass `basePrompt` for a Runtime source; the Runtime already owns the
+ * fixed system prompt and merges this additional text with it.
+ */
+export function createInstructionSource(options: InstructionsProviderOptions): InstructionSource {
+  const provider = createInstructionsProvider(options);
+  return {
+    async load(context: InstructionSourceContext): Promise<string> {
+      if (context.signal.aborted) throw abortError();
+      const text = provider();
+      if (context.signal.aborted) throw abortError();
+      return text;
+    },
+  };
 }
