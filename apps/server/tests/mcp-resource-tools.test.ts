@@ -6,12 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, test } from 'node:test';
 import type { JsonObject, ToolExecutionContext } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
+import type { ToolResult } from '@helmharness/runtime';
 import {
   createMcpModelToolRegistry,
   McpResourceToolRegistry,
   McpToolRegistry,
   type McpServerConfig,
-  type McpStructuredToolResult,
 } from '../src/mcp/index.ts';
 
 const FIXTURE = fileURLToPath(new URL('./mcp-fixtures/stdio-server.mjs', import.meta.url));
@@ -66,6 +66,12 @@ afterEach(() => {
 
 let sequence = 0;
 
+function structuredOf(result: ToolResult): JsonObject {
+  const value = result.structuredContent;
+  assert.ok(value !== null && typeof value === 'object' && !Array.isArray(value));
+  return value as JsonObject;
+}
+
 function context(id: string, signal: AbortSignal = new AbortController().signal): ToolExecutionContext {
   return { runId: 'run_resources', sessionId: 'session_resources', toolCallId: id, signal };
 }
@@ -75,10 +81,10 @@ async function runTool(
   name: string,
   args: JsonObject,
   signal?: AbortSignal,
-): Promise<McpStructuredToolResult> {
+): Promise<ToolResult> {
   const id = 'resource_call_' + String(++sequence);
   const prepared = await registry.prepare({ id, name, argumentsJson: JSON.stringify(args) }, args);
-  return await registry.execute(prepared, context(id, signal)) as McpStructuredToolResult;
+  return await registry.execute(prepared, context(id, signal));
 }
 
 test('a resource-only server exposes MCP list/read/prompt tools to the model', { timeout: 30_000 }, async () => {
@@ -107,13 +113,14 @@ test('a resource-only server exposes MCP list/read/prompt tools to the model', {
       { server: 'fixture' },
     );
     assert.equal(existsSync(files.rpcLog), false);
-    const listed = await model.execute(prepared, context('inert')) as McpStructuredToolResult;
+    const listed = await model.execute(prepared, context('inert'));
     assert.equal(listed.isError, false);
     assert.match(listed.content, /fixture:\/\/greeting/);
     assert.match(listed.content, /binary-blob/);
     assert.doesNotMatch(listed.content, /aGVsbG8=/);
-    assert.ok(Array.isArray(listed.structured?.items));
-    assert.equal((listed.structured?.items as unknown[]).length, 3);
+    const listedItems = structuredOf(listed).items;
+    assert.ok(Array.isArray(listedItems));
+    assert.equal(listedItems.length, 3);
     assert.match(readFileSync(files.rpcLog, 'utf8'), /listResources/);
 
     const templates = await runTool(model, 'list_mcp_resource_templates', { server: 'fixture' });
@@ -128,9 +135,18 @@ test('a resource-only server exposes MCP list/read/prompt tools to the model', {
     assert.match(binaryRead.content, /binary resource fixture:\/\/binary/);
     assert.match(binaryRead.content, /base64 omitted/);
     assert.doesNotMatch(binaryRead.content, /aGVsbG8=/);
-    const contents = binaryRead.structured?.contents;
+    assert.doesNotMatch(JSON.stringify(binaryRead), /aGVsbG8=/);
+    const contents = structuredOf(binaryRead).contents;
     assert.ok(Array.isArray(contents));
-    assert.equal((contents[0] as { blob?: string }).blob, 'aGVsbG8=');
+    assert.deepEqual(contents[0], {
+      uri: 'fixture://binary',
+      mimeType: 'application/octet-stream',
+      kind: 'binary',
+      bytes: 5,
+    });
+    const binaryBlock = binaryRead.contentBlocks?.find(block => block.type === 'resource');
+    assert.ok(binaryBlock !== undefined && binaryBlock.type === 'resource');
+    assert.equal(binaryBlock.uri, 'fixture://binary');
 
     const prompts = await runTool(model, 'list_mcp_prompts', { server: 'fixture' });
     assert.match(prompts.content, /review/);
@@ -172,29 +188,29 @@ test('resource listings are bounded and pass opaque cursors across calls', { tim
   try {
     await mcp.connect();
     const first = await runTool(tools, 'list_mcp_resources', { server: 'fixture', limit: 1 });
-    const firstItems = first.structured?.items as Array<{ uri: string }>;
+    const firstItems = structuredOf(first).items as Array<{ uri: string }>;
     assert.equal(firstItems.length, 1);
     assert.equal(firstItems[0]?.uri, 'fixture://greeting');
-    const cursor = first.structured?.nextCursor;
+    const cursor = structuredOf(first).nextCursor;
     assert.equal(typeof cursor, 'string');
     assert.match(first.content, /nextCursor: /);
 
     const second = await runTool(tools, 'list_mcp_resources', { server: 'fixture', limit: 1, cursor: cursor as string });
-    const secondItems = second.structured?.items as Array<{ uri: string }>;
+    const secondItems = structuredOf(second).items as Array<{ uri: string }>;
     assert.equal(secondItems.length, 1);
     assert.notEqual(secondItems[0]?.uri, firstItems[0]?.uri);
 
     const rest = await runTool(tools, 'list_mcp_resources', {
       server: 'fixture',
       limit: 5,
-      cursor: second.structured?.nextCursor as string,
+      cursor: structuredOf(second).nextCursor as string,
     });
-    assert.equal((rest.structured?.items as unknown[]).length, 1);
-    assert.equal(rest.structured?.nextCursor, undefined);
+    assert.equal((structuredOf(rest).items as unknown[]).length, 1);
+    assert.equal(structuredOf(rest).nextCursor, undefined);
 
     const promptPage = await runTool(tools, 'list_mcp_prompts', { server: 'fixture', limit: 1 });
-    assert.equal((promptPage.structured?.items as unknown[]).length, 1);
-    assert.equal(typeof promptPage.structured?.nextCursor, 'string');
+    assert.equal((structuredOf(promptPage).items as unknown[]).length, 1);
+    assert.equal(typeof structuredOf(promptPage).nextCursor, 'string');
   } finally {
     await mcp.close();
   }
@@ -241,7 +257,7 @@ test('invalid URIs, unknown servers and foreign cursors fail before any RPC', { 
     await assert.rejects(
       tools.prepare(
         { id: 'wrong_kind', name: 'list_mcp_resource_templates', argumentsJson: '{}' },
-        { server: 'fixture', cursor: first.structured?.nextCursor as string },
+        { server: 'fixture', cursor: structuredOf(first).nextCursor as string },
       ),
       ToolInputError,
     );

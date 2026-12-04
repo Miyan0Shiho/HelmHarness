@@ -11,27 +11,24 @@ import type {
 } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
 import type {
-  GetPromptResult,
   ListPromptsResult,
   ListResourceTemplatesResult,
   ListResourcesResult,
-  ReadResourceResult,
 } from '@modelcontextprotocol/sdk/types.js';
-import { McpConfigError } from './config.ts';
+import { CompositeToolRegistry } from '../tools/composite.ts';
 import { McpToolRegistry } from './registry.ts';
+import {
+  canonicalizeMcpPrompt,
+  canonicalizeMcpResourceRead,
+  finalizeMcpResult,
+} from './rich-result.ts';
 
 const MAX_LIST_ITEMS = 100;
 const DEFAULT_LIST_ITEMS = 25;
 const MAX_LIST_TEXT = 20_000;
 const MAX_ITEM_TEXT = 600;
-const MAX_READ_TEXT = 100_000;
 const MAX_CURSOR_CHARS = 4_096;
 const MAX_DESCRIPTION = 300;
-
-/** Text fallback plus the raw structure for a later rich-result mapping. */
-export interface McpStructuredToolResult extends ToolResult {
-  readonly structured?: JsonObject;
-}
 
 type PageKind = 'resources' | 'templates' | 'prompts';
 
@@ -83,20 +80,6 @@ const LIMIT_PROPERTY: JsonObject = {
   description: 'Maximum entries in this response (1-100).',
 };
 
-function listSchema(extra: JsonObject = {}): JsonObject {
-  return {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      server: SERVER_PROPERTY,
-      cursor: CURSOR_PROPERTY,
-      limit: LIMIT_PROPERTY,
-      ...extra,
-    },
-    required: [],
-  };
-}
-
 function text(value: unknown, max: number): string {
   const rendered = value === undefined || value === null ? '' : String(value);
   return rendered.length > max ? rendered.slice(0, max) + '…' : rendered;
@@ -112,11 +95,6 @@ function truncateTotal(parts: readonly string[], max = MAX_LIST_TEXT): string {
     output += (output.length === 0 ? '' : '\n') + part;
   }
   return output;
-}
-
-function byteLength(base64: string): number {
-  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
-  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
 }
 
 function encodeCursor(kind: PageKind, server: string, cursor: PageCursor): string {
@@ -177,7 +155,6 @@ function validateResourceUri(uri: string): string {
     throw new ToolInputError('uri must not contain control characters.', ['uri']);
   }
   try {
-    // The WHATWG parser verifies the URI shape for the common MCP schemes.
     new URL(uri);
   } catch {
     throw new ToolInputError('uri is not a valid absolute URI.', ['uri']);
@@ -219,54 +196,36 @@ function renderPromptLine(prompt: ListPromptsResult['prompts'][number]): string 
     + (args.length === 0 ? '' : ' | arguments: ' + text(args.join(', '), MAX_ITEM_TEXT));
 }
 
-function renderResourceContents(result: ReadResourceResult): string {
-  const parts: string[] = [];
-  let remaining = MAX_READ_TEXT;
-  for (const content of result.contents) {
-    const mime = content.mimeType === undefined ? '' : ' ' + content.mimeType;
-    if ('text' in content) {
-      const header = '[resource ' + content.uri + mime + ']\n';
-      const body = content.text.length > remaining
-        ? content.text.slice(0, Math.max(0, remaining)) + '\n... (resource text truncated)'
-        : content.text;
-      parts.push(header + body);
-      remaining -= Math.min(content.text.length, remaining);
-    } else {
-      parts.push('[binary resource ' + content.uri + mime + ', ' + byteLength(content.blob)
-        + ' bytes; base64 omitted]');
-    }
-    if (remaining <= 0) {
-      parts.push('... (resource read output truncated)');
-      break;
-    }
-  }
-  return truncateTotal(parts, MAX_READ_TEXT);
+function resourceStructured(resource: ListResourcesResult['resources'][number]): JsonObject {
+  return {
+    uri: text(resource.uri, 2_048),
+    name: text(resource.name, 256),
+    ...(resource.mimeType === undefined ? {} : { mimeType: text(resource.mimeType, 200) }),
+    ...(resource.description === undefined ? {} : { description: text(resource.description, 1_000) }),
+  };
 }
 
-function renderPromptContent(content: GetPromptResult['messages'][number]['content']): string {
-  switch (content.type) {
-    case 'text':
-      return content.text;
-    case 'image':
-      return '[image ' + content.mimeType + ', ' + byteLength(content.data) + ' bytes; binary content omitted]';
-    case 'audio':
-      return '[audio ' + content.mimeType + ', ' + byteLength(content.data) + ' bytes; binary content omitted]';
-    case 'resource': {
-      const resource = content.resource;
-      const mime = resource.mimeType === undefined ? '' : ' ' + resource.mimeType;
-      return 'text' in resource
-        ? '[resource ' + resource.uri + mime + ']\n' + text(resource.text, MAX_ITEM_TEXT)
-        : '[binary resource ' + resource.uri + mime + ', ' + byteLength(resource.blob) + ' bytes; base64 omitted]';
-    }
-    case 'resource_link':
-      return '[resource link ' + content.name + ' <' + content.uri + '>]';
-    default:
-      return '[unsupported prompt content]';
-  }
+function templateStructured(template: ListResourceTemplatesResult['resourceTemplates'][number]): JsonObject {
+  return {
+    uriTemplate: text(template.uriTemplate, 2_048),
+    name: text(template.name, 256),
+    ...(template.mimeType === undefined ? {} : { mimeType: text(template.mimeType, 200) }),
+    ...(template.description === undefined ? {} : { description: text(template.description, 1_000) }),
+  };
 }
 
-function jsonClone(value: unknown): JsonValue {
-  return JSON.parse(JSON.stringify(value)) as JsonValue;
+function promptStructured(prompt: ListPromptsResult['prompts'][number]): JsonObject {
+  return {
+    name: text(prompt.name, 256),
+    ...(prompt.description === undefined ? {} : { description: text(prompt.description, 1_000) }),
+    ...(prompt.arguments === undefined ? {} : {
+      arguments: prompt.arguments.map(argument => ({
+        name: text(argument.name, 256),
+        ...(argument.description === undefined ? {} : { description: text(argument.description, 1_000) }),
+        required: argument.required === true,
+      })),
+    }),
+  };
 }
 
 function pageSlice<T>(
@@ -285,8 +244,13 @@ function pageSlice<T>(
   const end = Math.min(items.length, offset + limit);
   const selected = items.slice(offset, end);
   if (end < items.length) {
-    if (cursor?.upstream === undefined) return { items: selected, nextCursor: encodeCursor(kind, server, { offset: end }) };
-    return { items: selected, nextCursor: encodeCursor(kind, server, { upstream: cursor.upstream, offset: end }) };
+    return {
+      items: selected,
+      nextCursor: encodeCursor(kind, server, {
+        ...(cursor?.upstream === undefined ? {} : { upstream: cursor.upstream }),
+        offset: end,
+      }),
+    };
   }
   if (upstreamNext === undefined) return { items: selected };
   return { items: selected, nextCursor: encodeCursor(kind, server, { upstream: upstreamNext, offset: 0 }) };
@@ -300,18 +264,28 @@ function toolDefinitions(usableServers: readonly string[]): readonly ToolDefinit
     {
       name: 'list_mcp_resources',
       description: 'List resources exposed by a connected MCP server. ' + serverHint,
-      inputSchema: listSchema(),
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { server: SERVER_PROPERTY, cursor: CURSOR_PROPERTY, limit: LIMIT_PROPERTY },
+        required: [],
+      },
       requiresApproval: true,
     },
     {
       name: 'list_mcp_resource_templates',
       description: 'List resource URI templates exposed by a connected MCP server. ' + serverHint,
-      inputSchema: listSchema(),
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { server: SERVER_PROPERTY, cursor: CURSOR_PROPERTY, limit: LIMIT_PROPERTY },
+        required: [],
+      },
       requiresApproval: true,
     },
     {
       name: 'read_mcp_resource',
-      description: 'Read one MCP resource by URI. Binary content is reported as omitted; text is bounded. ' + serverHint,
+      description: 'Read one MCP resource by URI. Binary content is reported as metadata; text is bounded. ' + serverHint,
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -326,7 +300,12 @@ function toolDefinitions(usableServers: readonly string[]): readonly ToolDefinit
     {
       name: 'list_mcp_prompts',
       description: 'List prompts exposed by a connected MCP server. ' + serverHint,
-      inputSchema: listSchema(),
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { server: SERVER_PROPERTY, cursor: CURSOR_PROPERTY, limit: LIMIT_PROPERTY },
+        required: [],
+      },
       requiresApproval: true,
     },
     {
@@ -410,12 +389,11 @@ export class McpResourceToolRegistry implements ToolRegistry {
       const oldest = this.#prepared.keys().next();
       if (!oldest.done) this.#prepared.delete(oldest.value);
     }
-    const state: PreparedResourceToolCall = { name: call.name, ...prepared };
-    this.#prepared.set(call.id, state);
+    this.#prepared.set(call.id, { name: call.name, ...prepared });
     return { call, input };
   }
 
-  async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<McpStructuredToolResult> {
+  async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<ToolResult> {
     const state = this.#prepared.get(context.toolCallId);
     if (state === undefined) {
       throw new ToolInputError('Tool call was not prepared by this registry.', []);
@@ -440,52 +418,33 @@ export class McpResourceToolRegistry implements ToolRegistry {
     }
   }
 
-  async #executeState(state: PreparedResourceToolCall, signal: AbortSignal): Promise<McpStructuredToolResult> {
+  async #executeState(state: PreparedResourceToolCall, signal: AbortSignal): Promise<ToolResult> {
     switch (state.name) {
       case 'list_mcp_resources': {
         const page = await this.#mcp.listResourcesPage(state.server, state.cursor?.upstream, { signal });
         const bounded = pageSlice(page.resources, 'resources', state.server, state.cursor, this.#limitFor(state), page.nextCursor);
-        const lines = bounded.items.map(renderResourceLine);
-        return this.#listResult(state.server, lines.length === 0 ? ['(no resources)'] : lines, bounded.nextCursor,
-          listStructured(state.server, bounded.items, bounded.nextCursor));
+        return this.#listResult(state.name, state.server, bounded.items.map(renderResourceLine), bounded.nextCursor,
+          { server: state.server, items: bounded.items.map(resourceStructured) });
       }
       case 'list_mcp_resource_templates': {
         const page = await this.#mcp.listResourceTemplatesPage(state.server, state.cursor?.upstream, { signal });
         const bounded = pageSlice(page.resourceTemplates, 'templates', state.server, state.cursor, this.#limitFor(state), page.nextCursor);
-        const lines = bounded.items.map(renderTemplateLine);
-        return this.#listResult(state.server, lines.length === 0 ? ['(no resource templates)'] : lines, bounded.nextCursor,
-          listStructured(state.server, bounded.items, bounded.nextCursor));
+        return this.#listResult(state.name, state.server, bounded.items.map(renderTemplateLine), bounded.nextCursor,
+          { server: state.server, items: bounded.items.map(templateStructured) });
       }
       case 'list_mcp_prompts': {
         const page = await this.#mcp.listPromptsPage(state.server, state.cursor?.upstream, { signal });
         const bounded = pageSlice(page.prompts, 'prompts', state.server, state.cursor, this.#limitFor(state), page.nextCursor);
-        const lines = bounded.items.map(renderPromptLine);
-        return this.#listResult(state.server, lines.length === 0 ? ['(no prompts)'] : lines, bounded.nextCursor,
-          listStructured(state.server, bounded.items, bounded.nextCursor));
+        return this.#listResult(state.name, state.server, bounded.items.map(renderPromptLine), bounded.nextCursor,
+          { server: state.server, items: bounded.items.map(promptStructured) });
       }
       case 'read_mcp_resource': {
         const result = await this.#mcp.readResource(state.server, state.uri!, { signal });
-        return {
-          content: renderResourceContents(result),
-          isError: false,
-          structured: { server: state.server, contents: jsonClone(result.contents) },
-        };
+        return canonicalizeMcpResourceRead(state.name, state.server, result);
       }
       case 'get_mcp_prompt': {
         const result = await this.#mcp.getPrompt(state.server, state.promptName!, state.promptArguments, { signal });
-        const messages = result.messages.map(message =>
-          message.role + ': ' + renderPromptContent(message.content),
-        );
-        const structured: JsonObject = {
-          server: state.server,
-          messages: jsonClone(result.messages),
-        };
-        if (result.description !== undefined) structured.description = result.description;
-        return {
-          content: truncateTotal(messages.length === 0 ? ['(prompt has no messages)'] : messages),
-          isError: false,
-          structured,
-        };
+        return canonicalizeMcpPrompt(state.name, state.server, result);
       }
       default:
         return { content: 'Unknown MCP resource tool.', isError: true };
@@ -497,84 +456,30 @@ export class McpResourceToolRegistry implements ToolRegistry {
   }
 
   #listResult(
+    toolName: string,
     server: string,
     lines: readonly string[],
     nextCursor: string | undefined,
     structured: JsonObject,
-  ): McpStructuredToolResult {
+  ): ToolResult {
     const header = 'MCP server "' + server + '" (' + String(lines.length) + ' entries shown):';
-    const parts = [header, ...lines];
+    const parts = [header, ...(lines.length === 0 ? ['(none)'] : lines)];
     if (nextCursor !== undefined) parts.push('nextCursor: ' + nextCursor);
-    return { content: truncateTotal(parts), isError: false, structured };
-  }
-}
-
-/** Routes list/prepare/execute across independently built registries by tool name. */
-export class CompositeToolRegistry implements ToolRegistry {
-  readonly #registries: readonly ToolRegistry[];
-  readonly #preparedOwner = new Map<string, ToolRegistry>();
-
-  constructor(registries: readonly ToolRegistry[]) {
-    this.#registries = [...registries];
-  }
-
-  list(): readonly ToolDefinition[] {
-    const definitions: ToolDefinition[] = [];
-    const seen = new Set<string>();
-    for (const registry of this.#registries) {
-      for (const definition of registry.list()) {
-        if (seen.has(definition.name)) {
-          throw new McpConfigError('Duplicate tool name across registries: ' + definition.name + '.', 'tool');
-        }
-        seen.add(definition.name);
-        definitions.push(definition);
-      }
-    }
-    return definitions;
-  }
-
-  async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
-    const owner = this.#ownerFor(call.name);
-    const prepared = await owner.prepare(call, input);
-    if (this.#preparedOwner.size >= 512) {
-      const oldest = this.#preparedOwner.keys().next();
-      if (!oldest.done) this.#preparedOwner.delete(oldest.value);
-    }
-    this.#preparedOwner.set(call.id, owner);
-    return prepared;
-  }
-
-  async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<ToolResult> {
-    const owner = this.#preparedOwner.get(context.toolCallId);
-    if (owner === undefined) {
-      throw new ToolInputError('Tool call was not prepared by this composite registry.', []);
-    }
-    this.#preparedOwner.delete(context.toolCallId);
-    return owner.execute(prepared, context);
-  }
-
-  #ownerFor(name: string): ToolRegistry {
-    for (const registry of this.#registries) {
-      if (registry.list().some(definition => definition.name === name)) return registry;
-    }
-    throw new ToolInputError('Unknown tool: ' + name + '.', ['name']);
+    if (nextCursor !== undefined) structured.nextCursor = nextCursor;
+    return finalizeMcpResult(toolName, {
+      content: truncateTotal(parts),
+      isError: false,
+      structuredContent: structured,
+    });
   }
 }
 
 /**
  * The model-facing entry for one MCP registry: remote tools plus the local
  * resource/prompt tools. list() remains pure and follows published snapshots.
- * Resource tool results also carry a `structured` field at runtime for the
- * later rich-result mapping; the ToolRegistry return type remains text-based.
  */
 export function createMcpModelToolRegistry(mcp: McpToolRegistry): ToolRegistry {
   return new CompositeToolRegistry([mcp, new McpResourceToolRegistry(mcp)]);
-}
-
-function listStructured(server: string, items: readonly unknown[], nextCursor: string | undefined): JsonObject {
-  const structured: JsonObject = { server, items: jsonClone(items) };
-  if (nextCursor !== undefined) structured.nextCursor = nextCursor;
-  return structured;
 }
 
 function messageOf(error: unknown): string {

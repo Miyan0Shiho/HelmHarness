@@ -29,9 +29,9 @@ export {
 } from './config.ts';
 export { McpConnectionError, McpOriginError } from './errors.ts';
 export { allocateMcpToolNames, mcpToolKey, sanitizeToolSegment, MCP_TOOL_PREFIX } from './naming.ts';
-export { renderMcpToolResult, type McpCallOutcome } from './render.ts';export {
+export { renderMcpToolResult, type McpCallOutcome } from './render.ts';
+export {
   McpResourceToolRegistry,
-  CompositeToolRegistry,
   createMcpModelToolRegistry,
-  type McpStructuredToolResult,
 } from './resource-tools.ts';
+export { CompositeToolRegistry, createCompositeTools } from '../tools/composite.ts';

@@ -21,7 +21,8 @@ import {
 import { McpConnectionError } from './errors.ts';
 import { allocateMcpToolNames, mcpToolKey } from './naming.ts';
 import { McpServerConnection, type McpConnectionState, type McpRequestOptions } from './connection.ts';
-import { renderMcpToolResult, type McpCallOutcome } from './render.ts';
+import type { McpCallOutcome } from './render.ts';
+import { canonicalizeMcpToolCall } from './rich-result.ts';
 
 export interface McpRegistryOptions {
   readonly clientName?: string;
@@ -322,7 +323,7 @@ export class McpToolRegistry implements ToolRegistry {
     }
     try {
       const outcome = await connection.callTool(state.binding.serverToolName, state.input, { signal: context.signal });
-      return { content: renderMcpToolResult(outcome), isError: outcome.isError };
+      return canonicalizeMcpToolCall(state.callName, outcome);
     } catch (error) {
       if (context.signal.aborted) {
         return {

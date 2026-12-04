@@ -74,6 +74,26 @@ const TOOLS = [
     description: 'Change the echo schema and emit tools/list_changed.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
   },
+  {
+    name: 'resource_block',
+    description: 'Return an embedded text resource block.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+  },
+  {
+    name: 'binary_resource',
+    description: 'Return an embedded binary resource block.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+  },
+  {
+    name: 'audio',
+    description: 'Return an unsupported audio block.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+  },
+  {
+    name: 'huge_structured',
+    description: 'Return structured content above the runtime limit.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+  },
 ];
 
 const DYNAMIC_TOOL = {
@@ -142,6 +162,28 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       };
     case 'structured':
       return { content: [], structuredContent: { ok: true, value: 42 } };
+    case 'resource_block':
+      return {
+        content: [
+          {
+            type: 'resource',
+            resource: { uri: 'fixture://greeting', text: 'embedded hello', mimeType: 'text/plain' },
+          },
+        ],
+      };
+    case 'binary_resource':
+      return {
+        content: [
+          {
+            type: 'resource',
+            resource: { uri: 'fixture://binary', blob: 'aGVsbG8=', mimeType: 'application/octet-stream' },
+          },
+        ],
+      };
+    case 'audio':
+      return { content: [{ type: 'audio', data: 'UklGRg==', mimeType: 'audio/wav' }] };
+    case 'huge_structured':
+      return { content: [], structuredContent: { blob: 'x'.repeat(300_000) } };
     case 'add_dynamic':
       if (!dynamicAdded) {
         dynamicAdded = true;
