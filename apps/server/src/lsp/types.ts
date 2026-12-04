@@ -15,6 +15,8 @@ export interface LspServerDefinition {
   readonly command: string;
   /** Fixed argument list; no shell interpolation is used. */
   readonly args: readonly string[];
+  /** Package version for fixed built-in servers; omitted for trusted custom servers. */
+  readonly version?: string;
   /** LSP language ids this server handles (for example `typescript`). */
   readonly languageIds: readonly string[];
   /** File names that mark a project root; nearest match wins. Empty means workspace root. */
@@ -29,6 +31,8 @@ export type LspServerState = 'connecting' | 'ready' | 'exited' | 'failed' | 'clo
 
 export interface LspServerStatus {
   readonly serverId: string;
+  /** Fixed server package version, when known. */
+  readonly version: string | null;
   /** Absolute project root the server was started for. */
   readonly root: string;
   readonly state: LspServerState;
