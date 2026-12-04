@@ -281,31 +281,95 @@ test('an unexpected disconnect reconnects lazily and never replays a side effect
   }
 });
 
-test('list_changed refreshes the snapshot while a prepared call keeps its binding', { timeout: 30_000 }, async () => {
+test('a list_changed schema change stays pending until an explicit turn boundary', { timeout: 30_000 }, async () => {
   const paths = fixturePaths();
   const registry = new McpToolRegistry([config(paths)]);
   try {
     await registry.connect();
+    const firstList = registry.list();
+    const firstEcho = firstList.find(definition => definition.name === 'mcp__fixture__echo');
+    assert.ok(firstEcho !== undefined);
+    assert.deepEqual(firstEcho.inputSchema.required, ['text']);
+    assert.equal(firstList.some(definition => definition.name === 'mcp__fixture__dynamic_echo'), false);
+
+    const oldPrepared = await registry.prepare(
+      { id: 'old_turn_call', name: 'mcp__fixture__echo', argumentsJson: '{"text":"old"}' },
+      { text: 'old' },
+    );
+    const oldPreparedAcrossBoundary = await registry.prepare(
+      { id: 'old_turn_call_2', name: 'mcp__fixture__echo', argumentsJson: '{"text":"across"}' },
+      { text: 'across' },
+    );
+
+    assert.equal((await invoke(registry, 'mcp__fixture__mutate_schema', {})).isError, false);
+    assert.equal((await invoke(registry, 'mcp__fixture__add_dynamic', {})).isError, false);
+    await registry.stageToolRefresh();
+
+    // The old turn keeps its published schema and bindings even though the
+    // server already changed its list and the discovery result is staged.
+    assert.equal(registry.hasPendingToolUpdate, true);
+    assert.equal(registry.status('fixture').pendingToolUpdate, true);
+    assert.deepEqual(registry.list().map(definition => definition.name), firstList.map(definition => definition.name));
+    const stillOldEcho = registry.list().find(definition => definition.name === 'mcp__fixture__echo');
+    assert.ok(stillOldEcho !== undefined);
+    assert.deepEqual(stillOldEcho.inputSchema.required, ['text']);
     assert.equal(registry.list().some(definition => definition.name === 'mcp__fixture__dynamic_echo'), false);
 
-    const prepared = await registry.prepare(
-      { id: 'prepared_before_change', name: 'mcp__fixture__echo', argumentsJson: '{"text":"prepared"}' },
-      { text: 'prepared' },
+    const oldValidation = validateToolCalls(
+      [{ id: 'old_schema', name: 'mcp__fixture__echo', argumentsJson: '{"text":"ok"}' }],
+      registry.list(),
+      new Set(),
     );
-    const added = await invoke(registry, 'mcp__fixture__add_dynamic', {});
-    assert.equal(added.isError, false);
+    assert.equal(oldValidation.valid.length, 1);
 
-    await waitFor(() => registry.list().some(definition => definition.name === 'mcp__fixture__dynamic_echo'));
-    const dynamic = registry.list().find(definition => definition.name === 'mcp__fixture__dynamic_echo');
+    // A prepare that happens after the old turn's list() and after the server
+    // changed its schema still binds the old published definition.
+    const lateOldTurn = await registry.prepare(
+      { id: 'old_turn_late_call', name: 'mcp__fixture__echo', argumentsJson: '{"text":"late"}' },
+      { text: 'late' },
+    );
+
+    const executed = await registry.execute(oldPrepared, context('old_turn_call'));
+    assert.equal(executed.isError, false);
+    assert.equal(executed.content, 'echo: old');
+
+    // A new turn publishes the pending discovery result in one step.
+    await registry.beginTurn();
+    const secondList = registry.list();
+    const newEcho = secondList.find(definition => definition.name === 'mcp__fixture__echo');
+    assert.ok(newEcho !== undefined);
+    assert.deepEqual(newEcho.inputSchema.required, ['text', 'tone']);
+    const dynamic = secondList.find(definition => definition.name === 'mcp__fixture__dynamic_echo');
     assert.ok(dynamic !== undefined);
     assert.equal(dynamic.requiresApproval, true);
+    assert.equal(registry.hasPendingToolUpdate, false);
+    assert.equal(registry.status('fixture').pendingToolUpdate, false);
 
-    const executed = await registry.execute(prepared, context('prepared_before_change'));
-    assert.equal(executed.isError, false);
-    assert.equal(executed.content, 'echo: prepared');
+    const oldSchemaRejected = validateToolCalls(
+      [{ id: 'new_schema_old_args', name: 'mcp__fixture__echo', argumentsJson: '{"text":"missing tone"}' }],
+      secondList,
+      new Set(),
+    );
+    assert.equal(oldSchemaRejected.valid.length, 0);
+    const newSchemaAccepted = validateToolCalls(
+      [{ id: 'new_schema_new_args', name: 'mcp__fixture__echo', argumentsJson: '{"text":"ok","tone":"warm"}' }],
+      secondList,
+      new Set(),
+    );
+    assert.equal(newSchemaAccepted.valid.length, 1);
 
-    await registry.flushToolRefresh();
-    assert.equal(registry.list().some(definition => definition.name === 'mcp__fixture__dynamic_echo'), true);
+    // A call prepared inside the old turn still uses its captured binding; it
+    // is neither rebound to the new definition nor rejected by the new schema.
+    const across = await registry.execute(oldPreparedAcrossBoundary, context('old_turn_call_2'));
+    assert.equal(across.isError, false);
+    assert.equal(across.content, 'echo: across');
+    const late = await registry.execute(lateOldTurn, context('old_turn_late_call'));
+    assert.equal(late.isError, false);
+    assert.equal(late.content, 'echo: late');
+
+    const fromNewTurn = await invoke(registry, 'mcp__fixture__echo', { text: 'new', tone: 'warm' });
+    assert.equal(fromNewTurn.isError, false);
+    assert.equal(fromNewTurn.content, 'echo: new');
   } finally {
     await registry.close();
   }
