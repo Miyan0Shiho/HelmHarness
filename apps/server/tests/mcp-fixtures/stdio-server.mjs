@@ -16,6 +16,12 @@ const startLog = process.env.MCP_FIXTURE_START_LOG;
 const pidFile = process.env.MCP_FIXTURE_PID_FILE;
 const counterFile = process.env.MCP_FIXTURE_COUNTER;
 const cancelLog = process.env.MCP_FIXTURE_CANCEL_LOG;
+const rpcLog = process.env.MCP_FIXTURE_RPC_LOG;
+const resourceOnly = process.env.MCP_FIXTURE_RESOURCE_ONLY === '1';
+
+function logRpc(method) {
+  if (rpcLog) appendFileSync(rpcLog, method + '\n');
+}
 
 if (startLog) appendFileSync(startLog, String(process.pid) + '\n');
 if (pidFile) writeFileSync(pidFile, String(process.pid));
@@ -94,7 +100,7 @@ const server = new Server(
 
 let dynamicAdded = false;
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: resourceOnly ? [] : TOOLS }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const name = request.params.name;
@@ -157,32 +163,80 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   }
 });
 
-server.setRequestHandler(ListResourcesRequestSchema, async () => ({
-  resources: [
-    {
-      uri: 'fixture://greeting',
-      name: 'greeting',
-      description: 'A greeting resource.',
-      mimeType: 'text/plain',
-    },
-  ],
-}));
+server.setRequestHandler(ListResourcesRequestSchema, async () => {
+  logRpc('listResources');
+  return {
+    resources: [
+      {
+        uri: 'fixture://greeting',
+        name: 'greeting',
+        description: 'A greeting resource.',
+        mimeType: 'text/plain',
+      },
+      {
+        uri: 'fixture://notes/one',
+        name: 'note-one',
+        description: 'A second text resource used for pagination checks.',
+        mimeType: 'text/plain',
+      },
+      {
+        uri: 'fixture://binary',
+        name: 'binary-blob',
+        description: 'A binary resource; its base64 must not become text output.',
+        mimeType: 'application/octet-stream',
+      },
+    ],
+  };
+});
 
-server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
-  resourceTemplates: [
-    {
-      uriTemplate: 'fixture://greeting/{name}',
-      name: 'greeting-template',
-      description: 'Greeting for a name.',
-      mimeType: 'text/plain',
-    },
-  ],
-}));
+server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => {
+  logRpc('listResourceTemplates');
+  return {
+    resourceTemplates: [
+      {
+        uriTemplate: 'fixture://greeting/{name}',
+        name: 'greeting-template',
+        description: 'Greeting for a name.',
+        mimeType: 'text/plain',
+      },
+      {
+        uriTemplate: 'fixture://notes/{id}',
+        name: 'note-template',
+        description: 'Note by id.',
+        mimeType: 'text/plain',
+      },
+    ],
+  };
+});
 
-server.setRequestHandler(ReadResourceRequestSchema, async request => {
+server.setRequestHandler(ReadResourceRequestSchema, async (request, extra) => {
+  logRpc('readResource');
   const uri = request.params.uri;
+  if (uri === 'fixture://slow') {
+    await new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        if (cancelLog) appendFileSync(cancelLog, 'resource-cancelled\n');
+        reject(new Error('resource cancelled by client'));
+      };
+      const timer = setTimeout(() => {
+        extra.signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, 10_000);
+      if (extra.signal.aborted) return onAbort();
+      extra.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    return { contents: [{ uri, text: 'slow resource completed', mimeType: 'text/plain' }] };
+  }
   if (uri === 'fixture://greeting') {
     return { contents: [{ uri, text: 'hello from fixture', mimeType: 'text/plain' }] };
+  }
+  if (uri === 'fixture://binary') {
+    return { contents: [{ uri, blob: 'aGVsbG8=', mimeType: 'application/octet-stream' }] };
+  }
+  const noteMatch = /^fixture:\/\/notes\/(.+)$/.exec(uri);
+  if (noteMatch) {
+    return { contents: [{ uri, text: 'note ' + decodeURIComponent(noteMatch[1]), mimeType: 'text/plain' }] };
   }
   const match = /^fixture:\/\/greeting\/(.+)$/.exec(uri);
   if (match) {
@@ -191,24 +245,38 @@ server.setRequestHandler(ReadResourceRequestSchema, async request => {
   throw new Error('unknown resource: ' + uri);
 });
 
-server.setRequestHandler(ListPromptsRequestSchema, async () => ({
-  prompts: [
-    {
-      name: 'summarize',
-      description: 'Ask for a summary.',
-      arguments: [{ name: 'topic', description: 'Topic to summarize', required: true }],
-    },
-  ],
-}));
+server.setRequestHandler(ListPromptsRequestSchema, async () => {
+  logRpc('listPrompts');
+  return {
+    prompts: [
+      {
+        name: 'summarize',
+        description: 'Ask for a summary.',
+        arguments: [{ name: 'topic', description: 'Topic to summarize', required: true }],
+      },
+      {
+        name: 'review',
+        description: 'Ask for a review.',
+        arguments: [{ name: 'target', description: 'What to review', required: false }],
+      },
+    ],
+  };
+});
 
-server.setRequestHandler(GetPromptRequestSchema, async request => ({
-  description: 'Summarize prompt',
-  messages: [
-    {
-      role: 'user',
-      content: { type: 'text', text: 'Summarize ' + String(request.params.arguments?.topic ?? 'the topic') + '.' },
-    },
-  ],
-}));
+server.setRequestHandler(GetPromptRequestSchema, async request => {
+  logRpc('getPrompt');
+  const name = request.params.name;
+  const verb = name === 'review' ? 'Review ' : 'Summarize ';
+  const target = String(request.params.arguments?.target ?? request.params.arguments?.topic ?? 'the topic');
+  return {
+    description: verb + 'prompt',
+    messages: [
+      {
+        role: 'user',
+        content: { type: 'text', text: verb + target + '.' },
+      },
+    ],
+  };
+});
 
 await server.connect(new StdioServerTransport());
