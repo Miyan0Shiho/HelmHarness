@@ -180,6 +180,27 @@ export class McpToolRegistry implements ToolRegistry {
     return status;
   }
 
+  hasServer(serverId: string): boolean {
+    return this.#configs.has(serverId);
+  }
+
+  /**
+   * True for a trusted server that was explicitly connected at least once and
+   * is not closed. It never starts a process; a never-connected server is not
+   * usable.
+   */
+  canUseServer(serverId: string): boolean {
+    if (this.#closed) return false;
+    const config = this.#configs.get(serverId);
+    const connection = this.#connections.get(serverId);
+    if (config === undefined || connection === undefined) return false;
+    return config.trusted && connection.hasConnected && connection.state !== 'closed';
+  }
+
+  usableServerIds(): readonly string[] {
+    return [...this.#configs.keys()].filter(serverId => this.canUseServer(serverId));
+  }
+
   /**
    * Pure read of the snapshot published at the last turn boundary. It performs
    * no I/O and never publishes pending discovery results.
@@ -223,8 +244,16 @@ export class McpToolRegistry implements ToolRegistry {
     return this.#connection(serverId).listResources(options);
   }
 
+  async listResourcesPage(serverId: string, cursor?: string, options?: McpRequestOptions) {
+    return this.#connection(serverId).listResourcesPage(cursor, options);
+  }
+
   async listResourceTemplates(serverId: string, options?: McpRequestOptions) {
     return this.#connection(serverId).listResourceTemplates(options);
+  }
+
+  async listResourceTemplatesPage(serverId: string, cursor?: string, options?: McpRequestOptions) {
+    return this.#connection(serverId).listResourceTemplatesPage(cursor, options);
   }
 
   async readResource(serverId: string, uri: string, options?: McpRequestOptions) {
@@ -233,6 +262,10 @@ export class McpToolRegistry implements ToolRegistry {
 
   async listPrompts(serverId: string, options?: McpRequestOptions) {
     return this.#connection(serverId).listPrompts(options);
+  }
+
+  async listPromptsPage(serverId: string, cursor?: string, options?: McpRequestOptions) {
+    return this.#connection(serverId).listPromptsPage(cursor, options);
   }
 
   async getPrompt(serverId: string, name: string, args?: Readonly<Record<string, string>>, options?: McpRequestOptions) {

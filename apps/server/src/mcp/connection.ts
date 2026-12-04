@@ -122,6 +122,11 @@ export class McpServerConnection {
     return this.#state;
   }
 
+  /** True after an explicit connect() succeeded at least once. */
+  get hasConnected(): boolean {
+    return this.#everReady;
+  }
+
   get serverName(): string | undefined {
     return this.#serverName;
   }
@@ -202,6 +207,13 @@ export class McpServerConnection {
     }, options);
   }
 
+  async listResourcesPage(cursor: string | undefined, options?: McpRequestOptions): Promise<ListResourcesResult> {
+    return this.#withClient(
+      client => client.listResources(pageCursor(cursor), this.#requestOptions(options)),
+      options,
+    );
+  }
+
   async listResourceTemplates(options?: McpRequestOptions): Promise<ListResourceTemplatesResult['resourceTemplates']> {
     return this.#withClient(async client => {
       const templates: ListResourceTemplatesResult['resourceTemplates'] = [];
@@ -214,6 +226,13 @@ export class McpServerConnection {
       }
       throw new McpConnectionError(this.#config.id, 'resource template pagination exceeded ' + MAX_PAGES + ' pages.');
     }, options);
+  }
+
+  async listResourceTemplatesPage(cursor: string | undefined, options?: McpRequestOptions): Promise<ListResourceTemplatesResult> {
+    return this.#withClient(
+      client => client.listResourceTemplates(pageCursor(cursor), this.#requestOptions(options)),
+      options,
+    );
   }
 
   async readResource(uri: string, options?: McpRequestOptions): Promise<ReadResourceResult> {
@@ -235,6 +254,13 @@ export class McpServerConnection {
       }
       throw new McpConnectionError(this.#config.id, 'prompt pagination exceeded ' + MAX_PAGES + ' pages.');
     }, options);
+  }
+
+  async listPromptsPage(cursor: string | undefined, options?: McpRequestOptions): Promise<ListPromptsResult> {
+    return this.#withClient(
+      client => client.listPrompts(pageCursor(cursor), this.#requestOptions(options)),
+      options,
+    );
   }
 
   async getPrompt(name: string, args?: Readonly<Record<string, string>>, options?: McpRequestOptions): Promise<GetPromptResult> {
