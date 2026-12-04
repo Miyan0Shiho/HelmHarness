@@ -194,6 +194,51 @@ test('activation loads the body, lists resources and guards resource reads', () 
   assert.equal(library.activated().length, 0);
 });
 
+test('frontmatter supports multiline, quoted and mapping metadata without invalidating the skill', () => {
+  const root = tempRoot();
+  const workspace = join(root, 'workspace');
+  const skills = join(workspace, 'skills');
+  write(join(skills, 'one', 'SKILL.md'), '---\nname: one\ndescription: >-\n  First line\n  second line: with colon\nmetadata:\n  owner: team\n  nested:\n    - alpha\n    - beta\nallowed-tools:\n  - read\n  - write\n---\n\nONE_BODY');
+  write(join(skills, 'two', 'SKILL.md'), '---\nname: \'two\'\ndescription: "Quoted: # not a comment"\nmetadata: { owner: team }\n---\n\nTWO_BODY');
+  write(join(skills, 'three', 'SKILL.md'), '---\nname: three\ndescription: |\n  literal line\n  second line\nmetadata:\n  nested:\n    key: value\n---\n\nTHREE_BODY');
+
+  const library = new SkillLibrary({ workspaceRoot: workspace, directories: [{ path: skills, source: 'project' }] });
+  const catalog = library.discover().catalog;
+  assert.deepEqual(catalog.map(entry => entry.name), ['one', 'three', 'two']);
+  assert.equal(catalog[0]?.description, 'First line second line: with colon');
+  assert.equal(catalog[1]?.description, 'literal line second line');
+  assert.equal(catalog[2]?.description, 'Quoted: # not a comment');
+  assert.ok(library.load('one').body.includes('ONE_BODY'));
+  assert.ok(library.load('two').body.includes('TWO_BODY'));
+  assert.ok(library.load('three').body.includes('THREE_BODY'));
+});
+
+test('frontmatter rejects invalid, oversized and alias-heavy input without echoing content', () => {
+  const root = tempRoot();
+  const workspace = join(root, 'workspace');
+  const skills = join(workspace, 'skills');
+  write(join(skills, 'bad-yaml', 'SKILL.md'), '---\nname: bad-yaml\ndescription: "SECRET_FRAGMENT_123 [unterminated\n---\n\nBODY');
+  write(join(skills, 'big-frontmatter', 'SKILL.md'), '---\nname: big-frontmatter\ndescription: ' + 'x'.repeat(3000) + '\n---\n\nBODY');
+  write(join(skills, 'numeric-name', 'SKILL.md'), '---\nname: 123\ndescription: Numeric name.\n---\n\nBODY');
+  const aliases = Array.from({ length: 25 }, (_, index) => '  a' + String(index) + ': *d').join('\n');
+  write(join(skills, 'alias-heavy', 'SKILL.md'), '---\nname: alias-heavy\ndescription: &d "SAFE_SECRET_VALUE"\nmetadata:\n' + aliases + '\n---\n\nBODY');
+
+  const library = new SkillLibrary({
+    workspaceRoot: workspace,
+    directories: [{ path: skills, source: 'project' }],
+    maxFrontmatterBytes: 2048,
+  });
+  const discovery = library.discover();
+  assert.deepEqual(discovery.catalog, []);
+  const codes = new Set(discovery.diagnostics.map(item => item.code));
+  assert.ok(codes.has('invalid-frontmatter'));
+  assert.ok(codes.has('frontmatter-too-large'));
+  for (const item of discovery.diagnostics) {
+    assert.ok(!item.message.includes('SECRET_FRAGMENT_123'));
+    assert.ok(!item.message.includes('SAFE_SECRET_VALUE'));
+  }
+});
+
 test('Runtime instruction source returns additional instructions and aborts cleanly', async () => {
   const root = tempRoot();
   const workspace = join(root, 'workspace');

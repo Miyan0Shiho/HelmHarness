@@ -2,7 +2,9 @@
 
 This module resolves the instructions that apply to a working directory and
 implements progressive Agent Skill loading. It is composed by the server; it
-does not modify the Runtime, the service, or the local file tools.
+does not modify the Runtime, the service, or the local file tools. Frontmatter
+parsing depends on `yaml@2.9.1`; the integrating branch pins it in the server
+package (this worktree added it only temporarily for tests).
 
 ## AGENTS.md resolution
 
@@ -33,10 +35,17 @@ roots must be configured explicitly through `directories`, each with a
   and `source`. A full body enters durable history only when the model
   explicitly calls the skill tool; the instructions provider re-injects active
   bodies on later steps without appending another history message.
+- Frontmatter is parsed with `yaml@2.9.1` `parseDocument`; the raw
+  frontmatter is capped at 64 KiB (`maxFrontmatterBytes`) before parsing and
+  alias expansion is capped at 20 during `toJS`. Unknown metadata keys and
+  mapping-valued metadata are allowed; only `name` and `description` are
+  validated with Zod and the name boundary rules.
 - `name` must be 1-64 lowercase letters, digits or hyphens, must not start
-  or end with a hyphen, and must match the skill directory name. `description` is required and capped at 1024
-  characters. Missing/malformed frontmatter, oversized files, invalid UTF-8 and
-  name mismatches are skipped with diagnostics.
+  or end with a hyphen, and must match the skill directory name.
+  `description` is required and capped at 1024 characters. Missing, malformed
+  or invalid frontmatter, oversized files, invalid UTF-8 and name mismatches
+  are skipped with diagnostics. Parse and validation diagnostics are generic
+  and never echo frontmatter values.
 - Duplicate names resolve by source priority and configured directory order
   (higher priority wins; later entries break ties). The winner and every
   shadowed source are reported. `load(name, {source})` can open a shadowed
