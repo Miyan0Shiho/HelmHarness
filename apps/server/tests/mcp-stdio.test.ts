@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, test } from 'node:test';
-import type { JsonObject, ToolExecutionContext } from '@helmharness/runtime';
+import type { JsonObject, ToolExecutionContext, ToolResult } from '@helmharness/runtime';
 import { ToolInputError, validateToolCalls } from '@helmharness/runtime';
 import {
   McpServerConnection,
@@ -70,7 +70,7 @@ async function invoke(
   name: string,
   args: JsonObject,
   signal?: AbortSignal,
-): Promise<{ content: string; isError: boolean }> {
+): Promise<ToolResult> {
   const id = 'call_' + String(++callSequence);
   const call = { id, name, argumentsJson: JSON.stringify(args) };
   const prepared = await registry.prepare(call, args);
@@ -149,13 +149,16 @@ test('stdio discovery, approval, prepare isolation and tool execution', { timeou
     const imageResult = await invoke(registry, 'mcp__fixture__image', {});
     assert.equal(imageResult.isError, false);
     assert.match(imageResult.content, /image follows/);
-    assert.match(imageResult.content, /\[image image\/png, \d+ bytes; binary content is not shown\]/);
+    assert.match(imageResult.content, /\[image image\/png, \d+ bytes\]/);
     assert.doesNotMatch(imageResult.content, /iVBORw0KGgo/);
+    const imageBlock = imageResult.contentBlocks?.find(block => block.type === 'image');
+    assert.ok(imageBlock !== undefined && imageBlock.type === 'image');
+    assert.match(imageBlock.data, /^iVBORw0KGgo/);
 
     const structuredResult = await invoke(registry, 'mcp__fixture__structured', {});
     assert.equal(structuredResult.isError, false);
-    assert.match(structuredResult.content, /\[structured content\]/);
-    assert.match(structuredResult.content, /"value": 42/);
+    assert.deepEqual(structuredResult.structuredContent, { ok: true, value: 42 });
+    assert.match(structuredResult.content, /"value":42/);
 
     await assert.rejects(
       registry.prepare({ id: 'unknown', name: 'mcp__fixture__missing', argumentsJson: '{}' }, {}),
