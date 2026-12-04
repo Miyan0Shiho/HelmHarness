@@ -116,9 +116,7 @@ export class ServiceGoalHost implements GoalHostPort {
 
   async cancel(input: { readonly sessionId: string; readonly runId: string }): Promise<void> {
     if (this.#disposed) return;
-    const view = await this.#service.getSession({ sessionId: input.sessionId });
-    if (view.activity.kind !== 'run' || view.activity.run.runId !== input.runId) return;
-    await this.#service.cancel({ sessionId: input.sessionId });
+    await this.#service.cancel({ sessionId: input.sessionId, runId: input.runId });
   }
 
   dispose(): void {

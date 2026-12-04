@@ -43,7 +43,8 @@ export interface HarnessService {
   getSession(input: { readonly sessionId: string }): Promise<SessionView>;
   events(input: { readonly sessionId: string; readonly afterSeq?: number; readonly limit?: number }): Promise<readonly StoredRuntimeEvent[]>;
   submit(input: { readonly sessionId: string; readonly requestId: string; readonly text: string }): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
-  cancel(input: { readonly sessionId: string }): Promise<void>;
+  /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
+  cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;
   approve(input: { readonly approvalId: string; readonly decision: 'approve' | 'deny' }): Promise<void>;
   compact(input: { readonly sessionId: string; readonly requestId: string }): Promise<{ readonly compactionId: string }>;
   subscribe(listener: (notification: ServiceNotification) => void): () => void;

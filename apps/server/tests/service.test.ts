@@ -10,6 +10,7 @@ import { SettingsStore } from '../src/settings.ts';
 import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
 import type { HarnessService, SessionView } from '../src/service-contract.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
+import { createServiceGoalHost } from '../src/goals/service-host.ts';
 
 type Step = (request: ProviderRequest, signal: AbortSignal) => AsyncIterable<ProviderEvent>;
 class ScriptedProvider implements Provider {
@@ -33,8 +34,9 @@ function response(content: string, toolCalls: readonly ToolCall[] = []): Step {
     yield { type: 'turn', message, usage: null };
   };
 }
-async function until(service: HarnessService, sessionId: string, condition: (view: SessionView) => boolean): Promise<SessionView> {
-  for (let attempt = 0; attempt < 300; attempt += 1) {
+async function until(service: HarnessService, sessionId: string, condition: (view: SessionView) => boolean, timeoutMs = 1500): Promise<SessionView> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     const view = await service.getSession({ sessionId });
     if (condition(view)) return view;
     await delay(5);
@@ -215,6 +217,60 @@ test('session tasks survive provider replacement and terminate when the service 
     await f.service.close();
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   } finally { await f.close(); }
+});
+
+test('real service advertises semantic navigation and returns a cross-file definition through its tool loop', async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(join(f.directory, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFileSync(join(f.directory, 'types.ts'), 'export function greet(name: string) { return "Hello " + name; }\n');
+    writeFileSync(join(f.directory, 'main.ts'), "import { greet } from './types';\nconsole.log(greet('World'));\n");
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [{ id: 'definition', name: 'lsp_definition',
+      argumentsJson: JSON.stringify({ path: 'main.ts', line: 1, character: 14 }) }]), response('Definition found.'));
+    await f.service.submit({ sessionId, requestId: 'navigate', text: 'Find the definition of greet.' });
+    const finished = await until(f.service, sessionId, view => view.activity.kind === 'idle', 30_000);
+    assert.ok(f.provider.requests[0]?.tools.some(tool => tool.name === 'lsp_definition'));
+    const result = finished.messages.find(message => message.role === 'tool' && message.toolCallId === 'definition');
+    assert.ok(result?.role === 'tool');
+    assert.equal(result.isError, false);
+    assert.match(result.content, /types\.ts/);
+    assert.match(result.content, /export function greet/);
+    assert.equal(finished.approvals.length, 0);
+  } finally { await f.close(); }
+});
+
+test('a delayed goal cancellation cannot stop a newer user run even after a stale session read', async () => {
+  const f = await fixture();
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let host: ReturnType<typeof createServiceGoalHost> | undefined;
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(async function* (request, signal) {
+      await gate;
+      yield* response('The old round ended.')(request, signal);
+    });
+    const first = await f.service.submit({ sessionId, requestId: 'old-goal-round', text: 'Old goal round.' });
+    const stale = await f.service.getSession({ sessionId });
+    assert.equal(stale.activity.kind, 'run');
+    release();
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    f.provider.steps.push(async function* (_request, signal) {
+      yield { type: 'content', delta: 'New user work.' };
+      await delay(60_000, undefined, { signal });
+    });
+    const second = await f.service.submit({ sessionId, requestId: 'new-user-run', text: 'New user work.' });
+    // Represents a read that completed before the old round ended, whose
+    // cancellation is delivered only after the user started another run.
+    host = createServiceGoalHost({ ...f.service, getSession: async () => stale });
+    await host.cancel({ sessionId, runId: first.run.runId });
+    const current = await f.service.getSession({ sessionId });
+    assert.ok(current.activity.kind === 'run');
+    assert.equal(current.activity.run.runId, second.run.runId);
+    await f.service.cancel({ sessionId, runId: second.run.runId });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+  } finally { release(); host?.dispose(); await f.close(); }
 });
 
 test('service denial and cancellation cannot produce a file or start a second competing run', async () => {

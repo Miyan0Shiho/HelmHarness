@@ -4,7 +4,8 @@ import {
   createDeepSeekProvider, createRuntime, type AgentRuntime, type CompactionHandle,
   type InstructionSource, type Provider, type RuntimeConfigOverrides, type ToolRegistry,
 } from '@helmharness/runtime';
-import { createLocalTools } from './tools/index.ts';
+import { createCompositeTools, createLocalTools } from './tools/index.ts';
+import { createLspTools } from './lsp/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
 import { restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
@@ -124,14 +125,20 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ] });
       const unavailableSkills = restoreSessionSkills((await store.loadSession(id)).messages, skills);
       const instructions = createInstructionSource({ agents, skills });
-      const local = createLocalTools({
-        workspace: record.cwd,
-        protectedPaths: [resolve(options.dataDir), join(defaultWorkspace, '.env'),
-          join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])],
-      });
+      const protectedPaths = [resolve(options.dataDir), join(defaultWorkspace, '.env'),
+        join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])];
+      const local = createLocalTools({ workspace: record.cwd, protectedPaths });
+      const lsp = createLspTools({ workspace: record.cwd, protectedPaths });
       extensions = {
-        tools: createSkillToolRegistry({ skills, base: local, activationResult: 'receipt' }),
-        close: () => local.close(),
+        tools: createCompositeTools([
+          local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
+        ]),
+        async close() {
+          const results = await Promise.allSettled([local.close(), lsp.close()]);
+          if (results.some(result => result.status === 'rejected')) {
+            throw new ServiceFailure('RESOURCE_CLOSE_FAILED', 'Session tools could not all be closed.', 500);
+          }
+        },
         instructions: { async load(context) {
           const text = await instructions.load(context);
           const active = skills.activated();
@@ -208,16 +215,17 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         return { run, duplicate: handle.duplicate };
       });
     },
-    async cancel({ sessionId }) {
+    async cancel({ sessionId, runId }) {
       await locked(sessionId, async () => {
         await session(sessionId);
         const entry = entries.get(sessionId);
-        if (entry?.compaction != null) {
+        if (runId === undefined && entry?.compaction != null) {
           await entry.runtime.cancelCompaction(entry.compaction.compactionId);
           return;
         }
         const snapshot = await store.loadSession(sessionId);
         if (snapshot.activeRun === null) return;
+        if (runId !== undefined && snapshot.activeRun.runId !== runId) return;
         if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'Run needs recovery after restart.', 409);
         await entry.runtime.cancel(snapshot.activeRun.runId);
       });
