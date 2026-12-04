@@ -1,10 +1,11 @@
-import { resolve, join } from 'node:path';
+import { isAbsolute, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { createApplication, type ApplicationOptions } from './application.ts';
 import { InstanceLockedError } from './storage/index.ts';
 
 const Port = z.coerce.number().int().min(0).max(65535);
+const InstructionPaths = z.array(z.string().min(1).max(4096).refine(isAbsolute)).max(32);
 const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
 
 /** Startup is explicit about demo mode; it never falls back to fake replies on API failure. */
@@ -21,10 +22,15 @@ export async function runApplication(backendFactory: ApplicationOptions['backend
   let application: Awaited<ReturnType<typeof createApplication>> | undefined;
   try {
     const port = Port.parse(process.env.HELMHARNESS_PORT ?? 4317);
+    const userSkillDirectories = demo || process.env.HELMHARNESS_SKILL_DIRS === undefined
+      ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_SKILL_DIRS));
+    const userInstructionFiles = demo || process.env.HELMHARNESS_INSTRUCTION_FILES === undefined
+      ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_INSTRUCTION_FILES));
     application = await createApplication({
       dataDir: resolve(projectRoot, process.env.HELMHARNESS_DATA_DIR ?? (demo ? '.helmharness-demo' : '.helmharness')),
       workspace: resolve(process.env.HELMHARNESS_WORKSPACE ?? projectRoot),
       webRoot: join(projectRoot, 'apps/web'), demo, backendFactory,
+      instructions: { userSkillDirectories, userInstructionFiles },
     });
     const url = await application.listen(port);
     console.log(`HelmHarness ${demo ? '(controlled demo; no model requests)' : '(configured model API)'}: ${url}`);

@@ -18,6 +18,7 @@ export interface ApplicationOptions {
   readonly demo?: boolean;
   readonly environment?: NodeJS.ProcessEnv;
   readonly providerFactory?: CreateServiceOptions['providerFactory'];
+  readonly instructions?: CreateServiceOptions['instructions'];
   readonly backendFactory: (service: HarnessService) => FrontendBackend & { dispose?(): Promise<void> };
 }
 
@@ -34,6 +35,7 @@ export async function createApplication(options: ApplicationOptions) {
     service = createHarnessService({
       store: database.store, settings, dataDir, defaultWorkspace: resolve(options.workspace),
       demo: options.demo ?? false,
+      ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
       ...(options.providerFactory !== undefined ? { providerFactory: options.providerFactory }
         : options.demo ? { providerFactory: createDemoProvider } : {}),
     });

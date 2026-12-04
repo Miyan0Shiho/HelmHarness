@@ -1,10 +1,12 @@
-import { realpathSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import {
   createDeepSeekProvider, createRuntime, type AgentRuntime, type CompactionHandle,
-  type Provider, type RuntimeConfigOverrides,
+  type InstructionSource, type Provider, type RuntimeConfigOverrides, type ToolRegistry,
 } from '@helmharness/runtime';
 import { createLocalTools } from './tools/index.ts';
+import { AgentsResolver, SkillLibrary, createInstructionsProvider, createSkillToolRegistry } from './instructions/index.ts';
+import { restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
 import {
@@ -18,6 +20,11 @@ interface RuntimeEntry {
   compaction: CompactionHandle | null;
 }
 
+interface SessionResources {
+  readonly tools: ToolRegistry;
+  readonly instructions: InstructionSource;
+}
+
 export interface CreateServiceOptions {
   readonly store: SqliteStore;
   readonly settings: SettingsStore;
@@ -26,6 +33,11 @@ export interface CreateServiceOptions {
   readonly demo?: boolean;
   readonly protectedPaths?: readonly string[];
   readonly runtimeConfig?: RuntimeConfigOverrides;
+  /** Explicit user locations; project rules and skills are discovered in the session's project. */
+  readonly instructions?: {
+    readonly userInstructionFiles?: readonly string[];
+    readonly userSkillDirectories?: readonly string[];
+  };
   readonly providerFactory?: (configuration: {
     readonly provider: ProviderSettings; readonly apiKey: string | undefined;
   }) => Provider;
@@ -36,6 +48,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const { store, settings } = options;
   const defaultWorkspace = workspacePath(options.defaultWorkspace);
   const entries = new Map<string, RuntimeEntry>();
+  // Session extensions outlive a provider/configuration replacement. In
+  // particular a model settings update must not silently deactivate a skill.
+  const resources = new Map<string, SessionResources>();
   const locks = new Map<string, Promise<void>>();
   const listeners = new Set<(notification: ServiceNotification) => void>();
   let revision = 0;
@@ -91,13 +106,44 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           maxRetries: 0,
         });
       })();
-    const runtime = createRuntime({
-      store, provider,
-      tools: createLocalTools({
+    let extensions = resources.get(id);
+    if (extensions === undefined) {
+      const root = projectRoot(record.cwd);
+      const agents = new AgentsResolver({
+        workspaceRoot: root, cwd: record.cwd,
+        userInstructionFiles: options.instructions?.userInstructionFiles ?? [],
+      });
+      const projectDirectories = [root, ...(root === record.cwd ? [] : [record.cwd])];
+      const skills = new SkillLibrary({ workspaceRoot: root, directories: [
+        ...(options.instructions?.userSkillDirectories ?? []).map(path => ({ path, source: 'user' as const })),
+        ...projectDirectories.flatMap(path => [
+          { path: join(path, '.agent', 'skills'), source: 'project' as const },
+          { path: join(path, '.agents', 'skills'), source: 'project' as const },
+        ]),
+      ] });
+      const unavailableSkills = restoreSessionSkills((await store.loadSession(id)).messages, skills);
+      const instructions = createInstructionsProvider({ agents, skills });
+      const local = createLocalTools({
         workspace: record.cwd,
         protectedPaths: [resolve(options.dataDir), join(defaultWorkspace, '.env'),
           join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])],
-      }),
+      });
+      extensions = {
+        tools: createSkillToolRegistry({ skills, base: local }),
+        instructions: { async load() {
+          const active = skills.activated();
+          const unavailable = unavailableSkills.filter(previous => !active.some(current =>
+            current.name === previous.name && (previous.source === undefined || current.source === previous.source)));
+          const notice = unavailable.length === 0 ? ''
+            : 'Previously activated skills are unavailable in the current configuration: '
+              + unavailable.map(skill => skill.name).join(', ') + '. Their instructions are not loaded.';
+          return [instructions(), notice].filter(Boolean).join('\n\n');
+        } },
+      };
+      resources.set(id, extensions);
+    }
+    const runtime = createRuntime({
+      store, provider, tools: extensions.tools, instructions: extensions.instructions,
       config: {
         ...options.runtimeConfig, model: view.provider.model,
         contextWindowTokens: view.provider.contextWindow,
@@ -202,9 +248,20 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       await Promise.all([...entries.values()].map(async entry => {
         await entry.runtime.close(); entry.unsubscribe();
       }));
-      entries.clear(); listeners.clear();
+      entries.clear(); resources.clear(); listeners.clear();
     },
   };
+}
+
+/** A session opened inside a repository still inherits that repository's rules. */
+function projectRoot(cwd: string): string {
+  let directory = cwd;
+  for (;;) {
+    if (existsSync(join(directory, '.git'))) return directory;
+    const parent = dirname(directory);
+    if (parent === directory) return cwd;
+    directory = parent;
+  }
 }
 
 function workspacePath(path: string): string {

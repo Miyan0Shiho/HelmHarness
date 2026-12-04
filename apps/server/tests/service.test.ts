@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -57,6 +57,96 @@ async function fixture(overrides: Partial<CreateServiceOptions> = {}) {
     await service.close(); db.close(); rmSync(directory, { recursive: true, force: true });
   } };
 }
+
+test('real service discovers scoped rules, activates skills and retains them across provider replacement and compaction', async () => {
+  const userDirectory = mkdtempSync(join(tmpdir(), 'helmharness-user-instructions-'));
+  const userRules = join(userDirectory, 'AGENTS.md');
+  const skillRoot = join(userDirectory, 'skills');
+  const skillDirectory = join(skillRoot, 'source-check');
+  mkdirSync(skillDirectory, { recursive: true });
+  writeFileSync(userRules, 'USER_RULE: verify the result.');
+  writeFileSync(join(skillDirectory, 'SKILL.md'),
+    '---\nname: source-check\ndescription: Verify source evidence.\n---\nACTIVE_BODY_CANARY: check original sources.');
+  const f = await fixture({
+    instructions: { userInstructionFiles: [userRules], userSkillDirectories: [skillRoot] },
+    runtimeConfig: { compaction: { minPrefixTokens: 1, targetRecentTokens: 1, minRecentMessages: 2 } },
+  });
+  try {
+    mkdirSync(join(f.directory, '.git'));
+    mkdirSync(join(f.directory, 'nested'));
+    writeFileSync(join(f.directory, 'AGENTS.md'), 'ROOT_RULE: keep the artifact.');
+    writeFileSync(join(f.directory, 'nested', 'AGENTS.md'), 'NESTED_RULE: inspect the nested output.');
+    const { sessionId } = await f.service.createSession({ cwd: join(f.directory, 'nested') });
+    f.provider.steps.push(response('', [{ id: 'load-skill', name: 'skill', argumentsJson: '{"name":"source-check"}' }]), response('Sources inspected.'));
+    await f.service.submit({ sessionId, requestId: 'activate', text: 'Use source-check.' });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    const first = f.provider.requests[0];
+    assert.ok(first?.instructions.includes('USER_RULE'));
+    assert.ok(first?.instructions.includes('ROOT_RULE'));
+    assert.ok(first?.instructions.includes('NESTED_RULE'));
+    assert.ok(first?.instructions.includes('source-check (user)'));
+    assert.ok(!first?.instructions.includes('ACTIVE_BODY_CANARY'));
+    assert.ok(f.provider.requests[1]?.instructions.includes('ACTIVE_BODY_CANARY'));
+
+    f.service.updateSettings({ provider: { model: 'changed-fixture-model' } });
+    f.provider.steps.push(response('Continued with the new provider settings.'));
+    await f.service.submit({ sessionId, requestId: 'new-provider', text: 'Continue.' });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.equal(f.provider.requests.at(-1)?.model, 'changed-fixture-model');
+    assert.ok(f.provider.requests.at(-1)?.instructions.includes('ACTIVE_BODY_CANARY'));
+
+    f.provider.steps.push(response('Summary: source-check is active; sources were inspected.'));
+    await f.service.compact({ sessionId, requestId: 'compact-skills' });
+    const compacted = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.ok(compacted.checkpoint);
+    f.provider.steps.push(response('Continued after compaction.'));
+    await f.service.submit({ sessionId, requestId: 'after-compaction', text: 'Continue again.' });
+    const continued = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.ok(f.provider.requests.at(-1)?.instructions.includes('ACTIVE_BODY_CANARY'));
+    assert.ok(continued.messages.every(message => message.role !== 'user' || !message.content.includes('USER_RULE')));
+
+    const other = await f.service.createSession({ cwd: join(f.directory, 'nested') });
+    f.provider.steps.push(response('', [
+      { id: 'failed-future', name: 'skill', argumentsJson: '{"name":"future-skill"}' },
+      { id: 'resource-only', name: 'skill', argumentsJson: '{"name":"source-check","resource":"SKILL.md"}' },
+    ]), response('A fresh session.'));
+    await f.service.submit({ sessionId: other.sessionId, requestId: 'fresh', text: 'Read the catalog.' });
+    await until(f.service, other.sessionId, view => view.activity.kind === 'idle');
+    assert.ok(f.provider.requests.at(-1)?.instructions.includes('source-check (user)'));
+    assert.ok(!f.provider.requests.at(-1)?.instructions.includes('ACTIVE_BODY_CANARY'));
+
+    const futureSkill = join(skillRoot, 'future-skill');
+    mkdirSync(futureSkill);
+    writeFileSync(join(futureSkill, 'SKILL.md'),
+      '---\nname: future-skill\ndescription: Available after restart.\n---\nFUTURE_BODY_CANARY: do not activate from an earlier failed call.');
+
+    await f.service.close();
+    f.db.close();
+    const reopened = await openHarnessStore({ dataDir: f.dataDir });
+    const provider = new ScriptedProvider();
+    const restarted = createHarnessService({
+      store: reopened.store, settings: new SettingsStore({ dataDir: f.dataDir, environment: {} }),
+      dataDir: f.dataDir, defaultWorkspace: f.directory, providerFactory: () => provider,
+      instructions: { userInstructionFiles: [userRules], userSkillDirectories: [skillRoot] },
+    });
+    try {
+      provider.steps.push(response('Restored after a service restart.'));
+      await restarted.submit({ sessionId, requestId: 'restart', text: 'Resume the task.' });
+      await until(restarted, sessionId, view => view.activity.kind === 'idle');
+      assert.ok(provider.requests[0]?.instructions.includes('ACTIVE_BODY_CANARY'));
+      assert.equal(provider.requests[0]?.messages[0]?.role, 'system');
+      provider.steps.push(response('Resource-only and failed activations remain inactive.'));
+      await restarted.submit({ sessionId: other.sessionId, requestId: 'restart-fresh', text: 'Resume this session.' });
+      await until(restarted, other.sessionId, view => view.activity.kind === 'idle');
+      assert.ok(provider.requests.at(-1)?.instructions.includes('future-skill (user)'));
+      assert.ok(!provider.requests.at(-1)?.instructions.includes('ACTIVE_BODY_CANARY'));
+      assert.ok(!provider.requests.at(-1)?.instructions.includes('FUTURE_BODY_CANARY'));
+    } finally { await restarted.close(); reopened.close(); }
+  } finally {
+    await f.close();
+    rmSync(userDirectory, { recursive: true, force: true });
+  }
+});
 
 test('service executes approved file tool, pairs its result, deduplicates and restores SQLite history', async () => {
   const f = await fixture();

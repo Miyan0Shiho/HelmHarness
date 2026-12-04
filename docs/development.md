@@ -19,11 +19,24 @@ pnpm verify:release
 
 `bootstrap` 安装根 workspace 和前端各自的锁定依赖，并构建 Runtime 与真实前端。`check` 运行内核、服务端行为测试，双方与前端的类型检查、架构正负检查及文档检查；`check:compat` 在本地 fixture 上验证真实 DSH 聊天壳的浏览器行为。这些命令不调用真实模型。
 
-当前整合检查包含内核56项、服务端63项行为测试和1项架构负对照测试，均通过。`verify:release` 使用隔离目录和真实本地服务、Runtime、SQLite、文件工具与Chrome，模型固定为无网络受控provider；覆盖原生审批/刷新/跨会话/取消、设置保存/清除/重启、压缩生成检查点/摘要后续行/停止保留与390宽。证据写到output/v0.1.0，进程由脚本关闭，不读取根.env。它与fixture上的check:compat分开，均不调用真实模型。此前真实API核心工具与压缩续行按4请求上限验收；被测版本见工作状态。单独重跑服务端需先构建Runtime。`node scripts/check-runtime.mjs`拒绝不支持的Node。
+v0.1.0 整合基线为内核56项、服务端63项行为测试和1项架构负对照测试；v0.2.0新增测试与实际被测版本见工作状态。`verify:release` 当前仍为v0.1.0脚本，使用隔离目录和真实本地服务、Runtime、SQLite、文件工具与Chrome，模型固定为无网络受控provider；覆盖原生审批/刷新/跨会话/取消、设置保存/清除/重启、压缩生成检查点/摘要后续行/停止保留与390宽。证据写到output/v0.1.0，进程由脚本关闭，不读取根.env。它与fixture上的check:compat分开，均不调用真实模型，不能代替v0.2.0完整验收。此前真实API核心工具与压缩续行按4请求上限验收；被测版本见工作状态。单独重跑服务端需先构建Runtime。`node scripts/check-runtime.mjs`拒绝不支持的Node。
 
 `python3 scripts/check_repository.py` 只检查文档结构、入口长度与本地链接。前端隔离检查与根架构检查是静态模块边检查，不代表任意程序不会联网。
 
 ## 配置与数据
+
+### v0.2.0 项目规则与 Skills
+
+服务会在每次模型步骤前装载当前会话适用的 AGENTS.md，并注入技能名称、描述和来源；正文由 `skill` 工具按需激活。仓库内会话从最近的 `.git` 所在目录继承规则，子目录 AGENTS.md 排在父级之后；无 Git 标记时以会话工作目录为根。项目技能目录为项目根和会话目录的 `.agent/skills`、`.agents/skills`，标准入口为 `<技能目录>/<name>/SKILL.md`，资源通过 skill 工具按相对路径读取。
+
+启动时可显式配置用户规则与技能目录，取值为绝对路径的 JSON 数组：
+
+```bash
+HELMHARNESS_SKILL_DIRS='["/absolute/path/to/skills"]' \
+HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
+```
+
+这两项不启动脚本或外部服务；demo 忽略它们。每个会话独立保留激活状态，切换模型设置或压缩不会使其丢失。服务重启后，从完整持久历史中恢复成功完成的激活，按当前配置重新读取技能；资源读取和失败调用不会被当作激活。技能已移除或配置已变时明确提示，不能声称其正文已加载。解析与加载模块的已知限制及后续改进见工作状态。其他 v0.2.0 能力仍在隔离分支开发，下面的 v0.1.0 运行说明不能当作新版完整验收。
 
 `.env.example` 列出配置变量；正常入口加载根 `.env`，key 只按已经绑定的 origin 使用，不读取 OPENAI_API_KEY 作猜测。首版 DeepSeek Chat Completions 显式采用配置的 effort 和输出预算，默认 low/8192。应用公开设置从不返回密钥。
 

@@ -6,7 +6,7 @@
 
 用户已明确启动持续开发，要求遵守工程纪律、做好 Git、大部分任务交给 DeepSeek Harness。全量范围与验收见 [v0.2.0 开发与验收](v0.2.0.md)。主 Codex 负责方案和接口、分工跟进、整合与独立核验。基线 a3ee04a、工作树干净；尚无 v0.2.0 能力被声明完成。先在隔离 worktree 分工工具结果边界、文件/进程工具、规则/Skills，以及浏览器/桌面的关键预实验；真实模型旧授权已耗尽，禁止沿用旧额度。
 
-范围检查点 `080ca60` 已提交，下表八个会话均经 HUD 核实 running，创建时显式 `deepseek-account/deepseek-flash` + `low`（实际请求头尚未核实）。工作目录在 `../.worktrees/HelmHarness/` 下，前四项从 080ca60 派生，后四项从 6a595c7 派生。HUD 接受的项目目录必须按它返回的 `~/Desktop/job-prep/02-projects/HelmHarness` 原样传入；绝对路径被拒且未投递后，已用正确格式成功创建，没有重复派发。回报目标为当前聊天 `01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
+范围检查点 `080ca60` 已提交，下表九个会话均经 HUD 核实 running，创建时显式 `deepseek-account/deepseek-flash` + `low`（实际请求头尚未核实）。工作目录在 `../.worktrees/HelmHarness/` 下，前四项从 080ca60 派生，随后四项从 6a595c7 派生，desktop从4831b00派生。HUD 接受的项目目录必须按它返回的 `~/Desktop/job-prep/02-projects/HelmHarness` 原样传入；绝对路径被拒且未投递后，已用正确格式成功创建，没有重复派发。回报目标为当前聊天 `01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
 
 | 任务 | DeepSeek 会话 | worktree / 分支 | 状态 |
 | --- | --- | --- | --- |
@@ -18,12 +18,23 @@
 | 目标持久化、工具与续行 driver | session-e98e30b9-7829-4415-a0ae-6f5b6a58dae0 | v02-goals / codex/v02-goals | 已确认开工 |
 | TS/JS 与 Python LSP 导航 | session-7e69f255-c995-44c4-bd50-cdaaa4fef96e | v02-lsp / codex/v02-lsp | 已确认开工 |
 | 官方搜索与抓取工具 | session-9a2bc874-e9d5-4bcf-858f-4608897b5e2c | v02-web-tools / codex/v02-web-tools | 已确认开工 |
+| macOS 原生桌面工具与 helper | session-f1352243-7a31-4c90-8e1e-b942ae80fed6 | v02-desktop / codex/v02-desktop | 已确认开工 |
 
 Node 26 基线已完整通过 pnpm check（Runtime56+server63、类型、架构正负例与文档）。首次误用默认 Node23 的检查虽也退出0，但不作为指定运行环境的证据；已用26重跑。开发检查必须前置开发说明中已核实的隔离 Node 26 路径，已同步执行者，不改全局 Node。官方 MCP SDK 1.32.2 已固定于6a595c7；其余新依赖由主统一锁文件。
 
 主新增动态 InstructionSource 内核端口：每个模型步骤读取当前规则和激活技能，预算/请求使用同一个快照，不写入持久历史。Node26下 Runtime59项通过（含3项新行为：激活→自动压缩→后续轮仍保留指令、指令扩张超限前阻断、指令加载期间取消不产生迟到模型请求），Runtime类型与架构正负例通过。Skills服务模块仍待独立分支交付和整合，不能把端口测试当作Skill端到端完成。
 
 主在2026-12-04核实当前官方文档：Search/Fetch有独立`/v1/tools/search`、`/v1/tools/fetch`端点，`deepseek-flash`支持user/system/tool中的图片块。已同步丰富结果执行者补齐现有文本adapter的图像wire投影，而不是把文本fallback误记为模型不支持视觉。只查公开文档，零真实产品模型/搜索/抓取计费请求。桌面实际执行、浏览器面板、前端配置与完整路径仍未交付。
+
+已独立阅读 Skills 模块 bb5b0f2 并以 d0594bb 整合；10项文件/模块行为测试通过。主已接入真实HarnessService并补齐恢复，service共6项通过：仓库根/子目录/显式用户规则、metadata目录→正文激活、模型设置替换与手动压缩后保留、跨会话隔离；压缩后关闭/重开SQLite和服务，成功激活恢复，资源读取不恢复激活，曾失败但重启前变可用的技能仍不激活。恢复匹配完整持久历史中的成功工具调用，按当前配置重新加载；缺失技能有提示，不依赖摘要中的名字猜测。Runtime构建、服务类型、架构正负例检查通过。启动配置使用`HELMHARNESS_SKILL_DIRS`和`HELMHARNESS_INSTRUCTION_FILES`绝对路径JSON数组，demo忽略。YAML成熟库替换、激活receipt去重及模块文档端口同步仍由原执行者补充，不宣称完整Skill验收。
+
+本次服务整合后，主在Node26以`node --test --test-concurrency=1 apps/server/tests/*.test.ts`完整复验当前服务端74项，全部通过，包含原有DSH wire/审批、HTTP准入/SSE、设置凭据、SQLite恢复/跨进程锁和文件/进程工具。当前Runtime59项通过的输入源码未再修改；服务类型、架构正负例及文档检查均通过。尚未重跑真实前端浏览器验收，待工作台接入后统一完成；没有发出真实产品模型请求。
+
+浏览器工作树已有真实Chrome158预实验，报告`../.worktrees/HelmHarness/v02-browser/output/browser-desktop/2026-12-04T07-11-19-498Z/evidence.json`：41项全通过，涵盖独立profile、Cookie共享、DOM动作/截图/输入桥一致、iframe DENY、接管中断等待、归还后重观察和无遗留进程。报告对应该隔离工作树尚未提交的实验代码，不作为主分支功能验收。证据支持继续本地Web同实例流视图；已反馈接管未排空、归还观察窗口和实际Playwright在途输入取消的反例，需加验证。原生desktop另派，避免与browser只读核查重复。
+
+4831b00统一固定vscode-jsonrpc10.0.2、vscode-languageserver-protocol3.18.7、typescript-language-server6.0.1与pyright1.1.414；已通知LSP执行者从安装包固定入口启动，不依赖全局PATH。尚未整合LSP实现，依赖存在不证明导航已交付。
+
+主实际检查本机为8GB内存、并行验证时load约32；已向重编译/测试任务执行者队列同步收窄相关检查，Vitest/Node测试各并发1、Swift编译并发2。已运行命令继续观察原句柄，不因观测超时重复启动。主在模块整合后统一全仓复验。
 
 ## v0.1.0 验收结果
 
