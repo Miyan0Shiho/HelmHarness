@@ -16,6 +16,7 @@ class FakeRegistry implements ToolRegistry {
   readonly label: string;
   readonly requiresApproval: boolean;
   readonly definitions: ToolDefinition[];
+  listCalls = 0;
   readonly prepares: string[] = [];
   readonly executions: Array<{ readonly name: string; readonly id: string; readonly aborted: boolean }> = [];
 
@@ -31,6 +32,7 @@ class FakeRegistry implements ToolRegistry {
   }
 
   list(): readonly ToolDefinition[] {
+    this.listCalls += 1;
     return this.definitions;
   }
 
@@ -91,6 +93,51 @@ test('composite rejects forged prepared values and values from another composite
   const prepared = await composite.prepare(call('c1', 'read_file'), {});
   await assert.rejects(() => other.execute(prepared, context('c1')), ToolInputError);
   await assert.rejects(() => composite.execute(prepared, context('different-id')), ToolInputError);
+});
+
+test('prepare uses the same-round list snapshot instead of refreshing child definitions', async () => {
+  const first = new FakeRegistry('first', ['read_file']);
+  const second = new FakeRegistry('second', []);
+  const composite = createCompositeTools([first, second]);
+
+  // Runtime opens a turn with this list() snapshot. The returned definition
+  // is what validates the tool call for the whole turn.
+  const snapshot = composite.list();
+  const original = snapshot[0];
+  assert.ok(original !== undefined);
+  const listCallsAfterSnapshot = [first.listCalls, second.listCalls];
+
+  // A provider changes its catalog after the turn opened. This is exactly the
+  // race the old prepare() refresh would have exposed.
+  first.definitions.splice(0, first.definitions.length);
+  second.definitions.push({ ...original, description: 'second provider version' });
+  first.definitions.push({
+    ...original,
+    name: 'new_after_snapshot',
+    description: 'registered mid-turn',
+  });
+
+  const prepared = await composite.prepare(call('same-round', 'read_file'), { path: 'a.txt' });
+  const result = await composite.execute(prepared, context('same-round'));
+
+  assert.equal(result.content, 'first:read_file');
+  assert.deepEqual(second.executions, []);
+  assert.deepEqual(first.executions, [
+    { name: 'read_file', id: 'same-round', aborted: false },
+  ]);
+  // prepare() must not call child list() again.
+  assert.deepEqual([first.listCalls, second.listCalls], listCallsAfterSnapshot);
+  // The definition object held by the open turn still has the old schema.
+  assert.equal(snapshot[0], original);
+  assert.equal(snapshot[0]?.description, 'first read_file');
+  await assert.rejects(
+    () => composite.prepare(call('new-tool', 'new_after_snapshot'), {}),
+    ToolInputError,
+  );
+
+  // A later explicit list() is the next snapshot point and may switch routes.
+  const refreshed = composite.list().find(definition => definition.name === 'read_file');
+  assert.equal(refreshed?.description, 'second provider version');
 });
 
 test('composite preserves approval metadata and forwards cancellation untouched', async () => {

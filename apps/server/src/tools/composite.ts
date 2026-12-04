@@ -15,6 +15,10 @@ import { ToolInputError } from '@helmharness/runtime';
  *
  * - duplicate tool names are rejected up front, so the Runtime's approval and
  *   schema checks always see one definition per name;
+ * - the constructor and list() are the only snapshot points. prepare() uses
+ *   the last snapshot unchanged, so one Runtime turn validates against the
+ *   same definitions it prepared with; a provider registering or changing a
+ *   tool mid-turn cannot swap the route under an already-open turn;
  * - prepare() records the exact provider and its prepared object on the
  *   returned value, so execute() never routes by call id alone. A call id may
  *   be reused by another provider (or by a rebuilt turn) without cross-wiring;
@@ -48,7 +52,9 @@ export class CompositeToolRegistry implements ToolRegistry {
   }
 
   async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
-    this.#refresh();
+    // Deliberately no #refresh(): list()/the constructor own snapshot
+    // boundaries. Refreshing here could route a call against a definition
+    // different from the one the Runtime validated for this turn.
     const registry = this.#routes.get(call.name);
     if (registry === undefined) {
       throw new ToolInputError('No composed registry provides tool "' + call.name + '".', ['name']);
