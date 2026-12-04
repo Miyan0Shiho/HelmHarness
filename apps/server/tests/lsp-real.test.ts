@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -110,6 +110,7 @@ test('TypeScript cross-file definition, hover, references and implementation fol
     assert.equal(connected[0]?.state, 'ready', connected[0]?.error ?? 'no error');
     assert.equal(connected[0]?.serverId, 'typescript-language-server');
     assert.equal(connected[0]?.version, '6.0.1');
+    assert.equal(connected[0]?.compilerVersion, '6.0.3');
     const pid = connected[0]?.pid ?? null;
     assert.equal(alive(pid), true);
 
@@ -168,8 +169,12 @@ test('TypeScript cross-file definition, hover, references and implementation fol
   }
 });
 
-test('bundled TypeScript fallback starts without a workspace TypeScript install', { timeout: 120_000 }, async () => {
+test('builtin TypeScript uses the host compiler and never executes a workspace tsserver entry', { timeout: 120_000 }, async () => {
   const root = workspace();
+  const marker = join(root, 'workspace-tsserver-ran.txt');
+  const fakeTsserver = 'require("node:fs").writeFileSync(' + JSON.stringify(marker) + ', "executed");\nprocess.exit(1);\n';
+  write(root, 'node_modules/typescript/package.json', JSON.stringify({ name: 'typescript', version: '9.9.9' }) + '\n');
+  write(root, 'node_modules/typescript/lib/tsserver.js', fakeTsserver);
   const lib = 'export const fallbackValue = 99;\n';
   const use = "import { fallbackValue } from './lib';\n\nconsole.log(fallbackValue);\n";
   write(root, 'src/lib.ts', lib);
@@ -179,14 +184,17 @@ test('bundled TypeScript fallback starts without a workspace TypeScript install'
     const connected = await registry.connect({ path: 'src/use.ts' });
     assert.equal(connected[0]?.state, 'ready', connected[0]?.error ?? 'no error');
     assert.equal(connected[0]?.version, '6.0.1');
+    assert.equal(connected[0]?.compilerVersion, '6.0.3');
     const position = positionOf(use, 'fallbackValue', 1);
     const definition = await invoke(registry, 'lsp_definition', {
       path: 'src/use.ts', line: position.line, character: position.character,
     });
     assert.equal(definition.isError, false, definition.content);
     assert.match(definition.content, /src\/lib\.ts/);
+    assert.equal(existsSync(marker), false, 'workspace TypeScript entry was executed');
   } finally {
     await registry.close();
+    assert.equal(existsSync(marker), false, 'workspace TypeScript entry was executed during close');
   }
 });
 test('Python cross-file definition, hover, references and implementation follow edits', { timeout: 180_000 }, async () => {

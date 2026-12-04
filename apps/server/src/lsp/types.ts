@@ -17,6 +17,8 @@ export interface LspServerDefinition {
   readonly args: readonly string[];
   /** Package version for fixed built-in servers; omitted for trusted custom servers. */
   readonly version?: string;
+  /** Compiler/toolchain version fixed by the built-in definition, when known. */
+  readonly compilerVersion?: string;
   /** LSP language ids this server handles (for example `typescript`). */
   readonly languageIds: readonly string[];
   /** File names that mark a project root; nearest match wins. Empty means workspace root. */
@@ -33,6 +35,8 @@ export interface LspServerStatus {
   readonly serverId: string;
   /** Fixed server package version, when known. */
   readonly version: string | null;
+  /** Compiler/toolchain version fixed by the built-in definition, when known. */
+  readonly compilerVersion: string | null;
   /** Absolute project root the server was started for. */
   readonly root: string;
   readonly state: LspServerState;
