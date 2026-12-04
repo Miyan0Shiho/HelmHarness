@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { ToolInputError } from '@helmharness/runtime';
 import { createLocalTools } from '../src/tools/local-tools.ts';
 import {
-  assertDead, callTool, cleanupTestWorkspaces, createTestWorkspace, prepare, waitUntil, waitUntilDead,
+  assertDead, callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, waitUntil, waitUntilDead,
 } from './tool-harness.ts';
 
 afterEach(() => cleanupTestWorkspaces());
@@ -44,7 +45,7 @@ test('task_start, task_read, task_wait and task_list report a real lifecycle', a
     });
     assert.equal(gotHello, true, 'expected hello output');
     const first = await callTool(registry, 'task_read', { taskId, offset: 0, limit: 5 });
-    assert.match(first.content, /output range: offset 0/);
+    assert.match(first.content, /log range: offset 0/);
     assert.match(first.content, /hello/);
 
     const waited = await callTool(registry, 'task_wait', { taskId, timeoutMs: 3000 });
@@ -69,10 +70,10 @@ test('task_read pages retained output by byte offset', async () => {
     const taskId = taskIdFrom(started.content);
     await callTool(registry, 'task_wait', { taskId, timeoutMs: 3000 });
     const page = await callTool(registry, 'task_read', { taskId, offset: 2, limit: 3 });
-    assert.match(page.content, /output range: offset 2, next offset 5/);
+    assert.match(page.content, /log range: offset 2, next offset 5/);
     assert.match(page.content, /--- output ---\n234/);
     const next = await callTool(registry, 'task_read', { taskId, offset: 5, limit: 3 });
-    assert.match(next.content, /output range: offset 5, next offset 8/);
+    assert.match(next.content, /log range: offset 5, next offset 8/);
     assert.match(next.content, /--- output ---\n567/);
   } finally {
     await registry.close();
@@ -98,7 +99,7 @@ test('task_input writes stdin and eof for a non-PTY command', async () => {
   }
 });
 
-test('the output cap drops old bytes but never kills the task', async () => {
+test('the log cap keeps old bytes and never kills the task', async () => {
   const { workspace } = createTestWorkspace();
   const registry = createLocalTools({ workspace, maxTaskOutputBytes: 2048 });
   try {
@@ -114,9 +115,11 @@ test('the output cap drops old bytes but never kills the task', async () => {
     assert.equal(grew, true, 'task should produce more output than the retention cap');
     const page = await callTool(registry, 'task_read', { taskId, offset: 0, limit: 128 });
     assert.match(page.content, /\[running\]/);
-    assert.match(page.content, /dropped from front/);
-    assert.match(page.content, /earlier output has already been dropped/);
+    assert.match(page.content, /not stored after the log cap/);
+    assert.match(page.content, /line 1/);
     assert.equal(await waitUntilDead(pid, 2), false, 'the task must still be alive');
+    const beyond = await callTool(registry, 'task_read', { taskId, offset: 1_000_000, limit: 128 });
+    assert.match(beyond.content, /offset is beyond the stored log/);
     const stopped = await callTool(registry, 'task_stop', { taskId, signal: 'SIGTERM' });
     assert.equal(stopped.isError, false, stopped.content);
     assert.match(stopped.content, /\[stopped\]/);
@@ -205,6 +208,102 @@ test('task timeout reaches a terminal timed-out state', async () => {
     assert.match(waited.content, /\[timed-out\]/);
     assertDead(await waitUntilDead(pid), 'the timed-out process should be dead');
   } finally {
+    await registry.close();
+  }
+});
+
+test('task_wait cancellation returns promptly without killing the task', async () => {
+  const { workspace } = createTestWorkspace();
+  const registry = createLocalTools({ workspace });
+  try {
+    const started = await callTool(registry, 'task_start', { command: 'sleep 30' });
+    const taskId = taskIdFrom(started.content);
+    const pid = pidFrom(started.content);
+    const prepared = await prepare(registry, 'task_wait', { taskId, timeoutMs: 30_000 });
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const pending = registry.execute(prepared, context(prepared.call.id, controller.signal));
+    setTimeout(() => controller.abort(), 100);
+    const result = await pending;
+    assert.equal(result.isError, true);
+    assert.match(result.content, /Wait cancelled/);
+    assert.match(result.content, /task continues/);
+    assert.ok(Date.now() - startedAt < 3000, 'wait cancellation should be prompt');
+    assert.equal(await waitUntilDead(pid, 2), false, 'cancelling a wait must not kill the task');
+    const listed = await callTool(registry, 'task_list', {});
+    assert.match(listed.content, new RegExp(taskId));
+    assert.match(listed.content, /\[running\]/);
+    await callTool(registry, 'task_stop', { taskId });
+  } finally {
+    await registry.close();
+  }
+});
+
+test('task_input cancelled before execution writes nothing and leaves stdin usable', async () => {
+  const { workspace } = createTestWorkspace();
+  const registry = createLocalTools({ workspace });
+  try {
+    const started = await callTool(registry, 'task_start', {
+      command: 'read line; printf "got:%s" "$line"',
+    });
+    const taskId = taskIdFrom(started.content);
+    const aborted = new AbortController();
+    aborted.abort();
+    const prepared = await prepare(registry, 'task_input', { taskId, text: 'bad\\n', eof: true });
+    const cancelled = await registry.execute(prepared, context(prepared.call.id, aborted.signal));
+    assert.equal(cancelled.isError, true);
+    assert.match(cancelled.content, /before any input was written/i);
+    assert.doesNotMatch(cancelled.content, /stdin: closed/);
+
+    const sent = await callTool(registry, 'task_input', { taskId, text: 'ok\\n', eof: true });
+    assert.equal(sent.isError, false, sent.content);
+    const waited = await callTool(registry, 'task_wait', { taskId, timeoutMs: 3000 });
+    assert.match(waited.content, /got:ok/);
+    assert.doesNotMatch(waited.content, /got:bad/);
+  } finally {
+    await registry.close();
+  }
+});
+
+test('task logs spool to an explicit directory, keep the beginning, and are session-isolated', async () => {
+  const { root, workspace } = createTestWorkspace();
+  const logRoot = join(root, 'task-logs');
+  const registry = createLocalTools({
+    workspace,
+    taskLogDir: logRoot,
+    maxTaskLogBytes: 1024,
+    maxTaskLogTotalBytes: 4096,
+    environment: { ...process.env, OPENAI_API_KEY: 'fixture-secret' },
+  });
+  const other = createLocalTools({ workspace, taskLogDir: logRoot });
+  try {
+    const started = await callTool(registry, 'task_start', {
+      command: 'printf "%s|" "$OPENAI_API_KEY"; i=0; while [ $i -lt 500 ]; do echo "line-$i"; i=$((i+1)); done',
+    });
+    const taskId = taskIdFrom(started.content);
+    await callTool(registry, 'task_wait', { taskId, timeoutMs: 5000 });
+    const page = await callTool(registry, 'task_read', { taskId, offset: 0, limit: 64 });
+    assert.match(page.content, /stored 1024 of /);
+    assert.match(page.content, /not stored after the log cap/);
+    assert.match(page.content, /\|line-0/);
+    assert.doesNotMatch(page.content, /fixture-secret/);
+
+    await callTool(other, 'task_start', { command: 'sleep 30' });
+    const sessions = readdirSync(logRoot);
+    assert.equal(sessions.length, 2, 'each registry must own a separate log directory');
+    const logDir = sessions.find(name => existsSync(join(logRoot, name, taskId + '.log')));
+    assert.ok(logDir, 'expected the task log file under one session directory');
+    const logFile = join(logRoot, logDir, taskId + '.log');
+    assert.equal(statSync(logFile).mode & 0o777, 0o600);
+    assert.match(readFileSync(logFile, 'utf8'), /\|line-0/);
+    assert.doesNotMatch(readFileSync(logFile, 'utf8'), /fixture-secret/);
+
+    await other.close();
+    assert.equal(readdirSync(logRoot).length, 1);
+    await registry.close();
+    assert.deepEqual(readdirSync(logRoot), []);
+  } finally {
+    await other.close();
     await registry.close();
   }
 });

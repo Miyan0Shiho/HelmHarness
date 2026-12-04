@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { ToolInputError } from '@helmharness/runtime';
 import { createLocalTools } from '../src/tools/local-tools.ts';
-import { callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare } from './tool-harness.ts';
+import {
+  callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, waitUntil, waitUntilDead,
+} from './tool-harness.ts';
 
 afterEach(() => cleanupTestWorkspaces());
 
@@ -73,6 +75,146 @@ test('apply_patch handles no-newline-at-eof markers', async () => {
   const result = await callTool(registry, 'apply_patch', { patch });
   assert.equal(result.isError, false, result.content);
   assert.equal(readFileSync(join(workspace, 'noeol.txt'), 'utf8'), 'ONE');
+});
+
+test('apply_patch prepare never starts git and a pre-aborted execute changes nothing', async () => {
+  const { root, workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'a.txt'), 'one\n');
+  const marker = join(root, 'git-marker');
+  const script = join(root, 'fake-git.sh');
+  writeFileSync(script, '#!/bin/sh\necho "$@" >> "$FAKE_GIT_MARKER"\nexec /usr/bin/git "$@"\n');
+  chmodSync(script, 0o755);
+  const tempDir = join(root, 'patch-temp');
+  const registry = createLocalTools({
+    workspace,
+    gitPath: script,
+    tempDir,
+    environment: { ...process.env, FAKE_GIT_MARKER: marker },
+  });
+  const patch = lines(
+    '--- a/a.txt',
+    '+++ b/a.txt',
+    '@@ -1 +1 @@',
+    '-one',
+    '+ONE',
+  );
+  const prepared = await prepare(registry, 'apply_patch', { patch });
+  assert.equal(existsSync(marker), false, 'prepare must not launch git');
+  const controller = new AbortController();
+  controller.abort();
+  const cancelled = await registry.execute(prepared, context(prepared.call.id, controller.signal));
+  assert.equal(cancelled.isError, true);
+  assert.match(cancelled.content, /cancelled before execution/i);
+  assert.equal(existsSync(marker), false, 'cancelled execution must not launch git');
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+
+  const preparedAgain = await prepare(registry, 'apply_patch', { patch });
+  const applied = await registry.execute(preparedAgain, context(preparedAgain.call.id));
+  assert.equal(applied.isError, false, applied.content);
+  assert.equal(existsSync(marker), true, 'execute must launch git after approval');
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'ONE\n');
+  assert.deepEqual(readdirSync(tempDir), [], 'transient patch files must live under the configured tempDir and be removed');
+});
+
+test('apply_patch cancellation during git --check waits for the killed process and changes nothing', async () => {
+  const { root, workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'a.txt'), 'one\n');
+  const pidFile = join(root, 'git-pid');
+  const script = join(root, 'slow-git.sh');
+  writeFileSync(script, '#!/bin/sh\necho $$ > "$FAKE_GIT_PID"\nsleep 30\n');
+  chmodSync(script, 0o755);
+  const registry = createLocalTools({
+    workspace,
+    gitPath: script,
+    environment: { ...process.env, FAKE_GIT_PID: pidFile },
+  });
+  const patch = lines('--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-one', '+ONE');
+  const prepared = await prepare(registry, 'apply_patch', { patch });
+  const controller = new AbortController();
+  const started = Date.now();
+  const pending = registry.execute(prepared, context(prepared.call.id, controller.signal));
+  assert.equal(await waitUntil(() => existsSync(pidFile)), true, 'fake git should start');
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.isError, true);
+  assert.match(result.content, /validation was cancelled before any write/i);
+  assert.ok(Date.now() - started < 4000, 'cancellation should not wait for the command timeout');
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  assert.equal(await waitUntilDead(pid), true, 'cancelled git process should be dead');
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+});
+
+test('apply_patch cancellation after git apply starts reports unverified disk state', async () => {
+  const { root, workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'a.txt'), 'one\n');
+  const pidFile = join(root, 'git-pid');
+  const script = join(root, 'slow-apply.sh');
+  writeFileSync(script, [
+    '#!/bin/sh',
+    'case " $* " in',
+    '  *" --check "*) exit 0 ;;',
+    'esac',
+    'echo $$ > "$FAKE_GIT_PID"',
+    'sleep 30',
+    '',
+  ].join('\n'));
+  chmodSync(script, 0o755);
+  const registry = createLocalTools({
+    workspace,
+    gitPath: script,
+    environment: { ...process.env, FAKE_GIT_PID: pidFile },
+  });
+  const patch = lines('--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-one', '+ONE');
+  const prepared = await prepare(registry, 'apply_patch', { patch });
+  const controller = new AbortController();
+  const pending = registry.execute(prepared, context(prepared.call.id, controller.signal));
+  assert.equal(await waitUntil(() => existsSync(pidFile)), true, 'fake apply should start');
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.isError, true);
+  assert.match(result.content, /after git apply started/i);
+  assert.match(result.content, /unverified and may be partial/i);
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  assert.equal(await waitUntilDead(pid), true, 'cancelled apply process should be dead');
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+});
+
+test('a failed git apply does not claim a rollback it cannot prove', async () => {
+  const { root, workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'a.txt'), 'one\n');
+  const script = join(root, 'failing-apply.sh');
+  writeFileSync(script, [
+    '#!/bin/sh',
+    'case " $* " in',
+    '  *" --check "*) exit 0 ;;',
+    'esac',
+    'echo "simulated apply failure" >&2',
+    'exit 1',
+    '',
+  ].join('\n'));
+  chmodSync(script, 0o755);
+  const registry = createLocalTools({ workspace, gitPath: script });
+  const patch = lines('--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-one', '+ONE');
+  const result = await callTool(registry, 'apply_patch', { patch });
+  assert.equal(result.isError, true);
+  assert.match(result.content, /git apply reported failure/i);
+  assert.match(result.content, /unverified and may be partial/i);
+  assert.doesNotMatch(result.content, /rolled back|no files were changed/i);
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+});
+
+test('apply_patch defers hunk validation until execute and reports no change', async () => {
+  const { workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'a.txt'), 'one\n');
+  const registry = createLocalTools({ workspace });
+  const patch = lines('--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-two', '+TWO');
+  const prepared = await prepare(registry, 'apply_patch', { patch });
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+  const result = await registry.execute(prepared, context(prepared.call.id));
+  assert.equal(result.isError, true);
+  assert.match(result.content, /does not apply/);
+  assert.match(result.content, /made no changes/);
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
 });
 
 test('apply_patch rejects a whole patch when one file would fail', async () => {
