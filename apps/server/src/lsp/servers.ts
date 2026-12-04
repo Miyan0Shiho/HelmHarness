@@ -5,7 +5,12 @@ import type { LspServerDefinition } from './types.ts';
 
 const require = createRequire(import.meta.url);
 
-function packageManifest(packageName: string): { readonly version: string; readonly directory: string } {
+interface PackageManifest {
+  readonly version: string;
+  readonly directory: string;
+}
+
+function packageManifest(packageName: string): PackageManifest {
   const manifestPath = require.resolve(packageName + '/package.json');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version?: unknown };
   return {
@@ -19,17 +24,10 @@ function packageEntry(packageName: string, relativePath: string): { readonly pat
   return { path: join(manifest.directory, relativePath), version: manifest.version };
 }
 
-function optionalTypeScriptTsserver(): string | null {
-  try {
-    return join(packageManifest('typescript').directory, 'lib', 'tsserver.js');
-  } catch {
-    return null;
-  }
-}
-
 const typescriptServer = packageEntry('typescript-language-server', 'lib/cli.mjs');
 const pyrightServer = packageEntry('pyright', 'langserver.index.js');
-const typescriptTsserver = optionalTypeScriptTsserver();
+const typescript = packageManifest('typescript');
+const typescriptTsserver = join(typescript.directory, 'lib', 'tsserver.js');
 
 /**
  * Fixed development servers, launched with the running Node executable and
@@ -38,21 +36,25 @@ const typescriptTsserver = optionalTypeScriptTsserver();
  * PATH or a project-local node_modules. No project config can change these
  * commands.
  *
- * The TypeScript server prefers the workspace TypeScript and falls back to
- * the repository TypeScript 6 installation when the workspace has none.
- * Trusted custom servers can still pass --tsserver-path themselves.
+ * TypeScript always uses the host-installed compiler through an explicit
+ * tsserver.path. A workspace node_modules/typescript entry is never executed
+ * by the built-in definition; a trusted custom server can opt into one.
+ * Automatic typing acquisition is disabled so ordinary navigation never
+ * starts npm to fetch @types packages.
  */
 export const BUILTIN_LSP_SERVERS: readonly LspServerDefinition[] = [
   {
     id: 'typescript-language-server',
     version: typescriptServer.version,
+    compilerVersion: typescript.version,
     command: process.execPath,
     args: [typescriptServer.path, '--stdio'],
     languageIds: ['typescript', 'typescriptreact', 'javascript', 'javascriptreact'],
     rootMarkers: ['tsconfig.json', 'jsconfig.json', 'package.json'],
-    ...(typescriptTsserver === null
-      ? {}
-      : { initializationOptions: { tsserver: { fallbackPath: typescriptTsserver } } }),
+    initializationOptions: {
+      tsserver: { path: typescriptTsserver },
+      disableAutomaticTypingAcquisition: true,
+    },
   },
   {
     id: 'pyright',
