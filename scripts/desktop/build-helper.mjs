@@ -28,13 +28,16 @@ if (arch !== 'arm64' && arch !== 'x64') {
 }
 const swiftArch = arch === 'x64' ? 'x86_64' : 'arm64';
 const skipBuild = process.argv.includes('--skip-build');
+// This machine is memory constrained and shared with other workers; bound the
+// compiler's parallelism unless the caller explicitly asks for more.
+const swiftJobs = process.env.HELMHARNESS_DESKTOP_SWIFT_JOBS ?? '2';
 const scratch = join(packageRoot, '.build');
 const binary = join(scratch, 'release', 'helmharness-desktop-native');
 
 if (!skipBuild) {
   execFileSync('/usr/bin/xcrun', ['swift', 'build', '--package-path', packageRoot,
     '--scratch-path', scratch, '--configuration', 'release', '--product', 'helmharness-desktop-native',
-    '--arch', swiftArch], { stdio: 'inherit' });
+    '--arch', swiftArch, '-j', swiftJobs], { stdio: 'inherit' });
 }
 if (!existsSync(binary)) {
   console.error('build-helper: missing built executable at ' + binary);
