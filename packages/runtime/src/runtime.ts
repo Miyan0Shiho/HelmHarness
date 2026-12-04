@@ -42,6 +42,7 @@ import {
   collectHistoricalToolCallIds,
   validateToolCalls,
 } from './loop/tool-validation.js';
+import { normalizeToolResult } from './loop/tool-result.js';
 
 export interface RuntimeConfig {
   readonly model: string;
@@ -949,15 +950,19 @@ export class AgentRuntime {
     for (const call of assistant.toolCalls) existingToolCallIds.add(call.id);
 
     const closed = new Set<ToolCall>();
-    const close = async (call: ToolCall, content: string, isError: boolean): Promise<void> => {
+    const close = async (call: ToolCall, result: ToolResult): Promise<void> => {
       if (closed.has(call)) return;
       closed.add(call);
       if (run.terminal) return;
       const message: ToolMessage = {
         role: 'tool',
         toolCallId: call.id,
-        content,
-        isError,
+        content: result.content,
+        isError: result.isError,
+        ...(result.contentBlocks === undefined ? {} : { contentBlocks: result.contentBlocks }),
+        ...(result.structuredContent === undefined
+          ? {}
+          : { structuredContent: result.structuredContent }),
       };
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
@@ -971,14 +976,20 @@ export class AgentRuntime {
     for (const call of assistant.toolCalls) {
       const reason = validation.invalid.get(call.id);
       if (reason !== undefined) {
-        await close(call, `Tool call was rejected before execution: ${reason}`, true);
+        await close(call, {
+          content: `Tool call was rejected before execution: ${reason}`,
+          isError: true,
+        });
       }
     }
 
     try {
       for (const item of validation.valid) {
         if (run.stopRequested) {
-          await close(item.call, 'Tool execution cancelled before start.', true);
+          await close(item.call, {
+            content: 'Tool execution cancelled before start.',
+            isError: true,
+          });
           continue;
         }
 
@@ -989,11 +1000,10 @@ export class AgentRuntime {
             throw new Error('ToolRegistry.prepare returned a different tool call');
           }
         } catch (error) {
-          await close(
-            item.call,
-            `Tool call was rejected before execution: ${messageOf(error)}`,
-            true,
-          );
+          await close(item.call, {
+            content: `Tool call was rejected before execution: ${messageOf(error)}`,
+            isError: true,
+          });
           continue;
         }
 
@@ -1002,23 +1012,28 @@ export class AgentRuntime {
           const approval = await this.requestApproval(run, item.call, item.input);
           approvalId = approval.approvalId;
           if (approval.decision === 'cancelled') {
-            await close(item.call, 'Tool execution cancelled while awaiting approval.', true);
+            await close(item.call, {
+              content: 'Tool execution cancelled while awaiting approval.',
+              isError: true,
+            });
             continue;
           }
           if (approval.decision === 'denied') {
-            await close(
-              item.call,
-              approval.reason === null || approval.reason === ''
+            await close(item.call, {
+              content: approval.reason === null || approval.reason === ''
                 ? 'Tool execution denied by the user.'
                 : `Tool execution denied by the user: ${approval.reason}`,
-              true,
-            );
+              isError: true,
+            });
             continue;
           }
         }
 
         if (run.stopRequested) {
-          await close(item.call, 'Tool execution cancelled before start.', true);
+          await close(item.call, {
+            content: 'Tool execution cancelled before start.',
+            isError: true,
+          });
           continue;
         }
 
@@ -1053,6 +1068,14 @@ export class AgentRuntime {
           }
         }
 
+        if (!run.stopRequested) {
+          try {
+            result = normalizeToolResult(item.call.name, result);
+          } catch (error) {
+            result = { content: messageOf(error), isError: true };
+          }
+        }
+
         if (run.stopRequested) {
           result = {
             content:
@@ -1061,14 +1084,17 @@ export class AgentRuntime {
           };
         }
 
-        await close(item.call, result.content, result.isError);
+        await close(item.call, result);
       }
     } finally {
       if (!run.terminal) {
         for (const call of assistant.toolCalls) {
           if (!closed.has(call)) {
             try {
-              await close(call, 'Tool call was not executed because the run aborted.', true);
+              await close(call, {
+                content: 'Tool call was not executed because the run aborted.',
+                isError: true,
+              });
             } catch {
               // Storage is already failing; the adapter's recovery path must
               // close any remaining dangling tool calls at next startup.

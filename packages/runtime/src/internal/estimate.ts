@@ -1,4 +1,5 @@
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
+import { renderToolContentText } from '../domain/tool-content.js';
 import type { ToolDefinition } from '../ports/tools.js';
 
 export interface EstimateOptions {
@@ -60,9 +61,21 @@ export function estimateMessageTokens(
         size += estimateTokens(call.name) + estimateTokens(call.argumentsJson) + 8;
       }
       break;
-    case 'tool':
-      size += estimateTokens(message.content) + 8;
+    case 'tool': {
+      // The text fallback and the typed blocks describe overlapping content.
+      // Count the larger textual projection so a rich result is never
+      // under-budgeted, without charging the same text twice. Image base64
+      // stays out: renderToolContentText only emits a short descriptor.
+      const blockText =
+        message.contentBlocks === undefined || message.contentBlocks.length === 0
+          ? ''
+          : renderToolContentText(message.contentBlocks);
+      size += Math.max(estimateTokens(message.content), estimateTokens(blockText)) + 8;
+      if (message.structuredContent !== undefined) {
+        size += estimateTokens(JSON.stringify(message.structuredContent) ?? '');
+      }
       break;
+    }
   }
   return size;
 }

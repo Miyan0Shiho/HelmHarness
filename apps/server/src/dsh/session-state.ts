@@ -19,7 +19,9 @@ import type {
   SerializedError,
   StoredRuntimeEvent,
   TokenUsage,
+  ToolMessage,
 } from '@helmharness/runtime';
+import { renderToolContentText } from '@helmharness/runtime';
 import type { SessionRecord } from '../storage/index.ts';
 import {
   EVENT_PAGE_SIZE,
@@ -101,6 +103,65 @@ const persistedIdentitySchema = z.object({
   model: z.string().min(1).optional(),
   providerId: z.string().min(1).optional(),
 }).passthrough();
+
+/**
+ * DSH tool/result content blocks. Text providers already saw the fallback;
+ * this projection is for the UI and keeps images as data blocks while plain
+ * text stays plain text. No duplicate fallback is emitted when it is exactly
+ * the rendered block text.
+ */
+function toolResultWireContent(message: ToolMessage): JsonValue[] {
+  const blocks = message.contentBlocks;
+  const content: JsonValue[] = [];
+  const rendered = blocks === undefined ? '' : renderToolContentText(blocks);
+  if (blocks === undefined || blocks.length === 0) {
+    content.push({ type: 'text', text: message.content });
+  } else {
+    const textOnly = blocks
+      .filter(block => block.type === 'text')
+      .map(block => (block.type === 'text' ? block.text : ''))
+      .join('\n\n')
+      .trim();
+    if (
+      message.content.trim() !== ''
+      && message.content.trim() !== rendered.trim()
+      && message.content.trim() !== textOnly
+    ) {
+      content.push({ type: 'text', text: message.content });
+    }
+    for (const block of blocks) {
+      if (block.type === 'text') {
+        content.push({ type: 'text', text: block.text });
+      } else if (block.type === 'image') {
+        content.push({
+          type: 'image',
+          mediaType: block.mimeType,
+          data: block.data,
+          ...(block.name === undefined ? {} : { name: block.name }),
+        });
+      } else {
+        const mime = block.mimeType === undefined ? '' : ` (${block.mimeType})`;
+        content.push({
+          type: 'text',
+          text: `[resource ${block.uri}${mime}]` + (block.text === undefined ? '' : '\n' + block.text),
+        });
+      }
+    }
+    if (content.length === 0) content.push({ type: 'text', text: message.content });
+  }
+  if (message.structuredContent !== undefined) {
+    const json = JSON.stringify(message.structuredContent) ?? '';
+    const alreadyShown = content.some(block =>
+      typeof block === 'object' && block !== null && !Array.isArray(block)
+      && Reflect.get(block, 'type') === 'text'
+      && typeof Reflect.get(block, 'text') === 'string'
+      && (Reflect.get(block, 'text') as string).includes(json));
+    if (!alreadyShown && json !== '') {
+      content.push({ type: 'text', text: json.length > 8_000 ? json.slice(0, 8_000) + '…' : json });
+    }
+  }
+  return content;
+}
 
 export interface PersistedIdentity {
   readonly requestId?: string;
@@ -549,7 +610,7 @@ export class WireSession {
         role: 'tool',
         source: { kind: 'tool', callId },
         toolCallId: callId,
-        content: [{ type: 'text', text: event.message.content }],
+        content: toolResultWireContent(event.message),
         isError: event.message.isError,
       },
     };

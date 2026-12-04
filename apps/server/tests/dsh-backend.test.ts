@@ -25,6 +25,7 @@ import type {
   StoredRuntimeEvent,
   TokenUsage,
   ToolCall,
+  ToolContentBlock,
 } from '@helmharness/runtime';
 import { ServiceFailure } from '../src/service-contract.ts';
 import type { HarnessService, ServiceNotification, SessionView } from '../src/service-contract.ts';
@@ -327,13 +328,25 @@ class FakeService implements HarnessService {
   emitToolFinished(
     sessionId: string,
     runId: string,
-    input: { toolCallId: string; toolName: string; content: string; isError: boolean },
+    input: {
+      toolCallId: string;
+      toolName: string;
+      content: string;
+      isError: boolean;
+      contentBlocks?: readonly ToolContentBlock[];
+      structuredContent?: JsonValue;
+    },
   ): void {
     this.append(sessionId, {
       type: 'tool.finished', id: this.id(), at: this.tick(), sessionId, runId,
       toolName: input.toolName,
       message: {
-        role: 'tool', toolCallId: input.toolCallId, content: input.content, isError: input.isError,
+        role: 'tool',
+        toolCallId: input.toolCallId,
+        content: input.content,
+        isError: input.isError,
+        ...(input.contentBlocks === undefined ? {} : { contentBlocks: input.contentBlocks }),
+        ...(input.structuredContent === undefined ? {} : { structuredContent: input.structuredContent }),
       },
     });
   }
@@ -756,8 +769,17 @@ test('follow emits the durable turn shape, ordered live frames, tools, reasoning
   fake.emitToolStarted('ses-1', runId, {
     toolCallId: 'call-1', toolName: 'read_file', input: { path: 'a.txt' },
   });
+  const screenshot = Buffer.alloc(12, 9).toString('base64');
   fake.emitToolFinished('ses-1', runId, {
-    toolCallId: 'call-1', toolName: 'read_file', content: 'file body', isError: false,
+    toolCallId: 'call-1',
+    toolName: 'read_file',
+    content: 'file body',
+    isError: false,
+    contentBlocks: [
+      { type: 'text', text: 'file body' },
+      { type: 'image', mimeType: 'image/png', data: screenshot, name: 'preview.png' },
+    ],
+    structuredContent: { path: 'a.txt', bytes: 9 },
   });
   fake.emitTerminal('ses-1', runId, 'completed', null, 'stop');
   await settleBackend(backend, 'ses-1');
@@ -791,6 +813,14 @@ test('follow emits the durable turn shape, ordered live frames, tools, reasoning
   const toolResult = objectOf(durableEvents[5]);
   assert.equal(numberOf(objectOf(toolResult['data'])['step']), 1);
   assert.deepEqual(arrayOf(toolResult['sourceEventSeqs']), [4]);
+  const toolResultMessage = objectOf(objectOf(toolResult['data'])['message']);
+  const toolResultContent = arrayOf(toolResultMessage['content']);
+  assert.deepEqual(toolResultContent.map(block => textOf(objectOf(block)['type'])), ['text', 'image', 'text']);
+  assert.equal(textOf(objectOf(toolResultContent[0])['text']), 'file body');
+  assert.equal(textOf(objectOf(toolResultContent[1])['mediaType']), 'image/png');
+  assert.equal(textOf(objectOf(toolResultContent[1])['data']), screenshot);
+  assert.equal(textOf(objectOf(toolResultContent[1])['name']), 'preview.png');
+  assert.deepEqual(JSON.parse(textOf(objectOf(toolResultContent[2])['text'])), { path: 'a.txt', bytes: 9 });
   const turnEnd = objectOf(durableEvents[7]);
   assert.equal(textOf(objectOf(objectOf(turnEnd['data'])['reason'])['kind']), 'completed');
 

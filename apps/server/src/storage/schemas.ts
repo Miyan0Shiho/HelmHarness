@@ -11,8 +11,13 @@ import type {
   SerializedError,
   TokenUsage,
   ToolCall,
+  ToolContentBlock,
 } from '@helmharness/runtime';
-import { RuntimeError } from '@helmharness/runtime';
+import {
+  RuntimeError,
+  TOOL_CONTENT_LIMITS,
+  base64DecodedBytes,
+} from '@helmharness/runtime';
 
 const finiteNumber = z.number().refine(Number.isFinite, 'Expected a finite JSON number.');
 const timestamp = z.number().int().nonnegative();
@@ -68,6 +73,35 @@ const ToolCallSchema: z.ZodType<ToolCall> = z.object({
   argumentsJson: z.string(),
 }).strict();
 
+const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/u;
+
+/**
+ * Rich optional tool content. Absent fields on older rows remain valid; the
+ * text fallback is still required, so a store written by v0.1 restores as-is.
+ */
+export const ToolContentBlockSchema: z.ZodType<ToolContentBlock> = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('text'),
+    text: z.string().max(TOOL_CONTENT_LIMITS.maxTextBlockChars),
+  }).strict(),
+  z.object({
+    type: z.literal('image'),
+    mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+    data: z.string().min(1).max(Math.ceil(TOOL_CONTENT_LIMITS.maxImageBytes * 4 / 3) + 4)
+      .refine(value => BASE64_PATTERN.test(value) && value.length % 4 === 0, 'Expected standard base64.')
+      .refine(value => base64DecodedBytes(value) <= TOOL_CONTENT_LIMITS.maxImageBytes, 'Image exceeds the byte limit.'),
+    name: z.string().max(TOOL_CONTENT_LIMITS.maxLabelChars).optional(),
+    alt: z.string().max(TOOL_CONTENT_LIMITS.maxLabelChars).optional(),
+  }).strict(),
+  z.object({
+    type: z.literal('resource'),
+    uri: z.string().min(1).max(TOOL_CONTENT_LIMITS.maxUriChars),
+    mimeType: z.string().min(1).max(TOOL_CONTENT_LIMITS.maxMimeTypeChars).optional(),
+    text: z.string().max(TOOL_CONTENT_LIMITS.maxResourceTextChars).optional(),
+    name: z.string().max(TOOL_CONTENT_LIMITS.maxLabelChars).optional(),
+  }).strict(),
+]);
+
 const UserMessageSchema = z.object({
   role: z.literal('user'),
   content: z.string(),
@@ -84,8 +118,12 @@ const AssistantMessageSchema = z.object({
 const ToolMessageSchema = z.object({
   role: z.literal('tool'),
   toolCallId: z.string().min(1),
+  // No upper bound here: older databases may contain larger text results
+  // written before rich-result limits existed, and they must still restore.
   content: z.string(),
   isError: z.boolean(),
+  contentBlocks: z.array(ToolContentBlockSchema).max(TOOL_CONTENT_LIMITS.maxBlocks).optional(),
+  structuredContent: JsonValueSchema.optional(),
 }).strict();
 
 export const HistoryMessageSchema = z.discriminatedUnion('role', [

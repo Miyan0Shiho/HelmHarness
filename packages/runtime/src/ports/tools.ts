@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from '../domain/json.js';
 import type { ToolCall } from '../domain/messages.js';
+import type { ToolContentBlock } from '../domain/tool-content.js';
 
 export interface ToolDefinition {
   readonly name: string;
@@ -25,8 +26,19 @@ export interface ToolExecutionContext {
 }
 
 export interface ToolResult {
+  /**
+   * Mandatory plain-text fallback. It must describe anything the model cannot
+   * see directly (for example an image) and never contain base64 image data.
+   */
   readonly content: string;
   readonly isError: boolean;
+  /**
+   * Optional rich content for MCP/image/browser tools. Consumers that only
+   * understand text must project it with renderToolContentText().
+   */
+  readonly contentBlocks?: readonly ToolContentBlock[] | undefined;
+  /** Optional structured JSON result; persisted and budgeted separately. */
+  readonly structuredContent?: JsonValue | undefined;
 }
 
 /**
