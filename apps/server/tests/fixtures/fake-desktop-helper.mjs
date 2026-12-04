@@ -1,0 +1,250 @@
+#!/usr/bin/env node
+/**
+ * Fixture desktop helper used by tests. It mirrors the real helper's
+ * launch/ready/socket protocol and the subset of methods the desktop client
+ * uses. It never touches macOS Accessibility, Screen Recording or input APIs.
+ *
+ * Environment:
+ *   FAKE_HELPER_LOG           append each request as one JSON line
+ *   FAKE_ACCESSIBILITY=0      report missing Accessibility permission
+ *   FAKE_SCREEN_RECORDING=0   report missing Screen Recording permission
+ *   FAKE_HELD_INPUTS=0        report no held keys/buttons on release
+ *   FAKE_DELAY_MS             delay click/typeText replies (cancellable)
+ */
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+
+const argv = process.argv.slice(2);
+const mode = argv[0];
+const option = name => {
+  const index = argv.indexOf(name);
+  return index === -1 ? undefined : argv[index + 1];
+};
+const runtimeKey = option('--runtime-key');
+const runtimeDirectory = option('--runtime-directory');
+if (runtimeKey === undefined || runtimeDirectory === undefined) {
+  process.stderr.write('fake-helper: --runtime-key and --runtime-directory are required\n');
+  process.exit(2);
+}
+const socketPath = join(runtimeDirectory, runtimeKey + '.sock');
+const readyPath = join(runtimeDirectory, runtimeKey + '.ready');
+
+function log(entry) {
+  const file = process.env.FAKE_HELPER_LOG;
+  if (file === undefined || file === '') return;
+  appendFileSync(file, JSON.stringify(entry) + '\n');
+}
+
+function remember(record) {
+  if (mode === '--serve') log(record);
+}
+
+if (mode === '--ensure-shared') {
+  mkdirSync(runtimeDirectory, { recursive: true, mode: 0o700 });
+  if (await canConnect(socketPath)) {
+    const ready = readReady();
+    process.stdout.write(JSON.stringify({ type: 'ready', protocol: 1, runtimeKey, pid: ready.pid, instanceId: ready.instanceId }) + '\n');
+    process.exit(0);
+  }
+  const child = spawn(process.execPath, [process.argv[1], '--serve', '--runtime-key', runtimeKey,
+    '--runtime-directory', runtimeDirectory], { detached: true, stdio: 'ignore' });
+  child.unref();
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    if (await canConnect(socketPath)) {
+      const ready = readReady();
+      process.stdout.write(JSON.stringify({ type: 'ready', protocol: 1, runtimeKey, pid: ready.pid, instanceId: ready.instanceId }) + '\n');
+      process.exit(0);
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  process.stderr.write('fake-helper: server did not start\n');
+  process.exit(1);
+}
+
+if (mode !== '--serve') {
+  process.stderr.write('fake-helper: unknown mode ' + String(mode) + '\n');
+  process.exit(2);
+}
+
+const instanceId = 'fixture-instance';
+let connections = 0;
+let idleTimer = null;
+const server = createServer(socket => {
+  connections += 1;
+  if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
+  const held = [{ kind: 'key', key: 'Shift' }];
+  let hello = false;
+  let buffer = '';
+  const timers = new Map();
+  socket.setEncoding('utf8');
+  socket.on('data', chunk => {
+    buffer += chunk;
+    for (;;) {
+      const newline = buffer.indexOf('\n');
+      if (newline === -1) break;
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (line === '') continue;
+      let frame;
+      try { frame = JSON.parse(line); } catch { continue; }
+      if (frame.type === 'hello') {
+        hello = true;
+        socket.write(JSON.stringify({ type: 'ready', protocol: 1, runtimeKey, pid: process.pid, instanceId }) + '\n');
+        continue;
+      }
+      if (frame.type === 'cancel') {
+        const timer = timers.get(frame.id);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timers.delete(frame.id);
+          reply(socket, frame.id, { error: { code: 'NATIVE_CANCELLED', message: 'fixture operation cancelled' } });
+        }
+        continue;
+      }
+      handle(socket, frame, timers, held);
+    }
+  });
+  socket.on('close', () => {
+    connections -= 1;
+    if (hello) log({ method: 'disconnect', released: held });
+    if (connections === 0) {
+      idleTimer = setTimeout(() => {
+        server.close();
+        cleanup();
+      }, 1000);
+      idleTimer.unref();
+    }
+  });
+  socket.on('error', () => {});
+});
+
+server.on('error', error => {
+  process.stderr.write('fake-helper: ' + error.message + '\n');
+  process.exit(1);
+});
+
+server.listen(socketPath, () => {
+  writeFileSync(readyPath, JSON.stringify({ pid: process.pid, instanceId }) + '\n', { mode: 0o600 });
+  try { const mask = 0o700; void mask; } catch {}
+});
+
+function cleanup() {
+  try { unlinkSync(readyPath); } catch {}
+  try { unlinkSync(socketPath); } catch {}
+  process.exit(0);
+}
+process.on('SIGTERM', cleanup);
+process.on('SIGINT', cleanup);
+
+function reply(socket, id, value) {
+  socket.write(JSON.stringify({ id, ...value }) + '\n');
+}
+
+function handle(socket, frame, timers, held) {
+  const { id, method, params } = frame;
+  if (typeof id !== 'string' || typeof method !== 'string') return;
+  remember({ method, params });
+  const accessibility = process.env.FAKE_ACCESSIBILITY !== '0';
+  const screenRecording = process.env.FAKE_SCREEN_RECORDING !== '0';
+  const permissionError = !accessibility && method !== 'getCapabilities' && method !== 'permissionStatus' &&
+    method !== 'listApps' && method !== 'findApps' && method !== 'getApp' && method !== 'listWindows' &&
+    method !== 'screenshot' && method !== 'releaseHeldInputs' && method !== 'getHeldInputs'
+    ? { error: { code: 'PERMISSION_DENIED', message: 'Accessibility permission is required' } }
+    : null;
+  if (permissionError !== null) {
+    reply(socket, id, permissionError);
+    return;
+  }
+  switch (method) {
+    case 'getCapabilities':
+      reply(socket, id, { result: { permissions: { accessibility, screenRecording }, sessionLocked: false } });
+      return;
+    case 'permissionStatus':
+      reply(socket, id, { result: { platform: 'darwin', accessibility, screenRecording,
+        helper: { pid: process.pid, name: 'Fixture Helper', path: process.argv[1] },
+        parent: { pid: process.ppid } } });
+      return;
+    case 'listApps':
+      reply(socket, id, { result: [{ pid: 501, name: 'Fixture App', bundleId: 'com.example.fixture' }] });
+      return;
+    case 'findApps':
+      reply(socket, id, { result: [{ id: 'com.example.fixture', displayName: 'Fixture App', path: '/tmp/Fixture.app', isRunning: true, pid: 501 }] });
+      return;
+    case 'getApp':
+      reply(socket, id, { result: { appHandle: 'app-1', pid: 501, name: 'Fixture App', bundleId: 'com.example.fixture',
+        running: true, authorization: { id: 'macos:bundle-id:fixture', name: 'Fixture App', persistable: true } } });
+      return;
+    case 'listWindows':
+      reply(socket, id, { result: [windowRecord()] });
+      return;
+    case 'getState':
+      reply(socket, id, { result: {
+        appHandle: 'app-1', windowId: typeof params.windowId === 'string' ? params.windowId : null,
+        focusedWindowId: '101', snapshotId: 'snap-' + String(Date.now()),
+        tree: 'AX scope=window offsets=UTF-16\n- [0] AXWindow title=Fixture\n  - [1] AXButton title=OK actions=Press',
+        elements: [{ elementId: '1', role: 'AXButton', title: 'OK', value: null, description: null,
+          identifier: 'ok', bounds: [10, 10, 80, 30], actions: ['AXPress'], enabled: true, selected: null }],
+        windows: [windowRecord()], truncated: false } });
+      return;
+    case 'listActions':
+      reply(socket, id, { result: ['AXPress'] });
+      return;
+    case 'screenshot':
+      reply(socket, id, { result: { mimeType: 'image/png',
+        data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        pixelWidth: 1, pixelHeight: 1, bounds: { x: 0, y: 0, width: 800, height: 600 },
+        coordinateSpace: 'window-points', windowId: typeof params.windowId === 'string' ? params.windowId : '101' } });
+      return;
+    case 'releaseHeldInputs':
+    case 'getHeldInputs':
+      reply(socket, id, { result: process.env.FAKE_HELD_INPUTS === '0' ? [] : held });
+      return;
+    case 'hang':
+      return;
+    case 'nativeError':
+      reply(socket, id, { error: { code: 'STALE_SNAPSHOT', message: 'fixture snapshot expired' } });
+      return;
+    default: {
+      const delay = Number(process.env.FAKE_DELAY_MS ?? '0');
+      const respond = () => {
+        timers.delete(id);
+        reply(socket, id, { result: { dispatched: true } });
+      };
+      if (delay > 0 && (method === 'click' || method === 'typeText')) {
+        const timer = setTimeout(respond, delay);
+        timers.set(id, timer);
+        return;
+      }
+      respond();
+    }
+  }
+}
+
+function windowRecord() {
+  return { windowId: '101', appName: 'Fixture App', title: 'Fixture Window',
+    bounds: { x: 0, y: 0, width: 800, height: 600 }, isOnScreen: true, onCurrentSpace: true };
+}
+
+function readReady() {
+  try {
+    const value = JSON.parse(readFileSync(readyPath, 'utf8'));
+    return { pid: typeof value.pid === 'number' ? value.pid : process.pid, instanceId: typeof value.instanceId === 'string' ? value.instanceId : 'fixture' };
+  } catch {
+    return { pid: process.pid, instanceId: 'fixture' };
+  }
+}
+
+async function canConnect(path) {
+  if (!existsSync(path)) return false;
+  return await new Promise(resolve => {
+    import('node:net').then(({ Socket }) => {
+      const socket = new Socket();
+      socket.once('connect', () => { socket.destroy(); resolve(true); });
+      socket.once('error', () => { socket.destroy(); resolve(false); });
+      socket.connect(path);
+    });
+  });
+}

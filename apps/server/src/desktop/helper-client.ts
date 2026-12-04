@@ -1,0 +1,619 @@
+/**
+ * One JSONL connection to the standalone HelmHarness macOS desktop helper.
+ *
+ * The helper application is launched through LaunchServices (its own TCC
+ * identity) and serves a per-user Unix socket. This module owns process/socket
+ * startup, the protocol-1 hello, framing, bounded replies, cancellation and
+ * connection cleanup. It never retries an input operation.
+ */
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
+import { Socket } from 'node:net';
+import { userInfo } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { JsonObject, JsonValue } from '@helmharness/runtime';
+import { DesktopError } from './types.ts';
+
+const MAX_HANDSHAKE_BYTES = 16 * 1024;
+const MAX_DIAGNOSTIC_BYTES = 32 * 1024;
+const DEFAULT_CONNECT_TIMEOUT_MS = 20_000;
+
+export interface DesktopHelperLimits {
+  readonly maxRequestBytes: number;
+  readonly maxResponseBytes: number;
+  readonly axTimeoutMs: number;
+  readonly textEventIntervalMs: number;
+  readonly maxClickHoldMs: number;
+  readonly screenshotTimeoutMs: number;
+  readonly timeoutMs: number;
+  readonly graceMs: number;
+}
+
+export const DEFAULT_DESKTOP_HELPER_LIMITS: DesktopHelperLimits = {
+  maxRequestBytes: 1024 * 1024,
+  maxResponseBytes: 32 * 1024 * 1024,
+  axTimeoutMs: 30_000,
+  textEventIntervalMs: 0.25,
+  maxClickHoldMs: 5000,
+  screenshotTimeoutMs: 20_000,
+  timeoutMs: 30_000,
+  graceMs: 3000,
+};
+
+export interface DesktopHelperConnectOptions {
+  /** Explicit executable override; tests point this at a fixture server. */
+  readonly executablePath?: string;
+  /** Extra argv used by fixture servers. */
+  readonly executableArgs?: readonly string[];
+  /** Explicit runtime directory override; tests use an isolated temp directory. */
+  readonly runtimeDirectory?: string;
+  readonly limits?: Partial<DesktopHelperLimits>;
+  readonly connectTimeoutMs?: number;
+}
+
+export interface DesktopHelperInfo {
+  readonly executablePath: string;
+  readonly runtimeKey: string;
+  readonly runtimeDirectory: string;
+  readonly serverPid: number;
+  readonly serverInstanceId: string;
+}
+
+interface PendingRequest {
+  readonly id: string;
+  readonly method: string;
+  readonly resolve: (value: JsonValue) => void;
+  readonly reject: (error: Error) => void;
+  timer: NodeJS.Timeout | null;
+  readonly signal: AbortSignal | undefined;
+  onAbort: (() => void) | null;
+  cancelled: boolean;
+  settled: boolean;
+}
+
+export function defaultDesktopHelperPath(): string {
+  const configured = process.env.HELMHARNESS_DESKTOP_HELPER;
+  if (configured !== undefined && configured !== '') return configured;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const repoRoot = join(here, '..', '..', '..', '..');
+  const arch = process.arch === 'x64' ? 'x64' : 'arm64';
+  return join(repoRoot, 'vendor', 'macos-desktop', 'bin', 'darwin-' + arch,
+    'HelmHarness Desktop Helper.app', 'Contents', 'MacOS', 'helmharness-desktop-native');
+}
+
+function nativeFailure(code: string, message: string, details: Readonly<Record<string, unknown>> = {}): DesktopError {
+  return new DesktopError('DESKTOP_NATIVE', message, { nativeCode: code, ...details });
+}
+
+function asObject(value: JsonValue): JsonObject {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper returned a non-object result.');
+  }
+  return value as JsonObject;
+}
+
+export class DesktopHelperConnection {
+  readonly #socket: Socket;
+  readonly #limits: DesktopHelperLimits;
+  readonly #info: DesktopHelperInfo;
+  readonly #pending = new Map<string, PendingRequest>();
+  #buffer = Buffer.alloc(0);
+  #nextId = 0;
+  #tail: Promise<unknown> = Promise.resolve();
+  #closed = false;
+  #diagnostics = '';
+  #launcherStderr = '';
+
+  private constructor(socket: Socket, limits: DesktopHelperLimits, info: DesktopHelperInfo) {
+    this.#socket = socket;
+    this.#limits = limits;
+    this.#info = info;
+    socket.on('data', (chunk: Buffer) => this.#onData(chunk));
+    socket.on('error', error => this.#failAll(new DesktopError('DESKTOP_HELPER_START_FAILED',
+      'Desktop helper connection failed: ' + error.message)));
+    socket.on('close', () => {
+      this.#closed = true;
+      this.#failAll(new DesktopError('DESKTOP_HELPER_START_FAILED',
+        'Desktop helper connection closed.' + this.diagnosticsSuffix()));
+    });
+  }
+
+  get info(): DesktopHelperInfo {
+    return this.#info;
+  }
+
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  diagnostics(): string {
+    return this.#launcherStderr + this.#diagnostics;
+  }
+
+  diagnosticsSuffix(): string {
+    const text = this.diagnostics().trim();
+    return text === '' ? '' : ' Helper diagnostics: ' + text.slice(-MAX_DIAGNOSTIC_BYTES);
+  }
+
+  static async connect(options: DesktopHelperConnectOptions = {}): Promise<DesktopHelperConnection> {
+    const limits: DesktopHelperLimits = { ...DEFAULT_DESKTOP_HELPER_LIMITS, ...options.limits };
+    const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const executablePath = options.executablePath ?? defaultDesktopHelperPath();
+    if (!existsSync(executablePath)) {
+      throw new DesktopError('DESKTOP_HELPER_UNAVAILABLE',
+        'macOS desktop helper is not built at ' + executablePath + '. Run node scripts/desktop/build-helper.mjs.',
+        { executablePath });
+    }
+    if (!lstatSync(executablePath).isFile()) {
+      throw new DesktopError('DESKTOP_HELPER_UNAVAILABLE', 'Desktop helper path is not a regular file: ' + executablePath,
+        { executablePath });
+    }
+    const runtimeKey = createHash('sha256').update(readFileSync(executablePath)).digest('hex');
+    const uid = userInfo().uid;
+    const runtimeDirectory = options.runtimeDirectory ?? '/tmp/helmharness-desktop-' + String(uid);
+    ensureRuntimeDirectory(runtimeDirectory, uid);
+    const ready = await ensureSharedService({
+      executablePath, executableArgs: options.executableArgs ?? [], runtimeKey, runtimeDirectory, connectTimeoutMs,
+    });
+    const socket = await connectWithRetry({
+      executablePath, executableArgs: options.executableArgs ?? [], runtimeKey, runtimeDirectory,
+      connectTimeoutMs, stderr: ready.stderr,
+    });
+    const info = { executablePath, runtimeKey, runtimeDirectory, serverPid: ready.pid, serverInstanceId: ready.instanceId };
+    const connection = new DesktopHelperConnection(socket, limits, info);
+    connection.#launcherStderr = ready.stderr;
+    try {
+      await connection.#handshake(connectTimeoutMs, runtimeKey, limits);
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
+    return connection;
+  }
+
+  async request(method: string, params: JsonObject, options: {
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
+    readonly kind?: 'operation' | 'screenshot';
+  } = {}): Promise<JsonValue> {
+    if (this.#closed) throw new DesktopError('DESKTOP_CLOSED', 'Desktop helper connection is closed.');
+    // A queued request must reject promptly when cancelled instead of waiting
+    // behind the current operation and then dispatching after a takeover.
+    const gate = { aborted: false, dispatched: false };
+    const run = this.#tail.then(() => {
+      if (gate.aborted) {
+        throw new DesktopError('DESKTOP_CANCELLED', 'Desktop operation was cancelled before dispatch.',
+          { method, outcome: 'not-dispatched' });
+      }
+      gate.dispatched = true;
+      return this.#dispatch(method, params, options);
+    });
+    this.#tail = run.then(() => undefined, () => undefined);
+    const signal = options.signal;
+    if (signal === undefined) return await run;
+    return await new Promise<JsonValue>((resolve, reject) => {
+      const onAbort = () => {
+        gate.aborted = true;
+        if (!gate.dispatched) {
+          reject(new DesktopError('DESKTOP_CANCELLED', 'Desktop operation was cancelled before dispatch.',
+            { method, outcome: 'not-dispatched' }));
+        }
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+      run.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+  }
+
+  /** Release every key/button this connection still holds. Never throws. */
+  async releaseHeldInputs(): Promise<readonly string[]> {
+    if (this.#closed) return [];
+    try {
+      return parseHeldInputs(await this.request('releaseHeldInputs', {}, { timeoutMs: 5000 }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Release through a direct frame that does not wait behind a wedged operation. */
+  async #releaseDirect(): Promise<readonly string[]> {
+    if (this.#closed || this.#socket.destroyed) return [];
+    const id = 'release-' + String(++this.#nextId);
+    try {
+      const result = await new Promise<JsonValue>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.#pending.delete(id);
+          reject(new Error('release timed out'));
+        }, 3000);
+        this.#pending.set(id, {
+          id, method: 'releaseHeldInputs', resolve: value => { clearTimeout(timer); resolve(value); },
+          reject: error => { clearTimeout(timer); reject(error); }, timer: null, signal: undefined,
+          onAbort: null, cancelled: false, settled: false,
+        });
+        if (!this.#writeFrame({ id, method: 'releaseHeldInputs', params: {} })) {
+          clearTimeout(timer);
+          this.#pending.delete(id);
+          reject(new Error('helper connection is closed'));
+        }
+      });
+      return parseHeldInputs(result);
+    } catch {
+      return [];
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    try {
+      await this.#releaseDirect();
+    } finally {
+      this.#closed = true;
+      const closed = new Promise<void>(resolve => {
+        this.#socket.once('close', () => resolve());
+      });
+      this.#socket.end();
+      const timer = setTimeout(() => this.#socket.destroy(), this.#limits.graceMs);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  async #handshake(timeoutMs: number, runtimeKey: string, limits: DesktopHelperLimits): Promise<void> {
+    const config: JsonObject = {
+      maxRequestBytes: limits.maxRequestBytes,
+      maxResponseBytes: limits.maxResponseBytes,
+      axTimeoutMs: limits.axTimeoutMs,
+      textEventIntervalMs: limits.textEventIntervalMs,
+      maxClickHoldMs: limits.maxClickHoldMs,
+      screenshotTimeoutMs: limits.screenshotTimeoutMs,
+      timeoutMs: limits.timeoutMs,
+      graceMs: limits.graceMs,
+      recentActivityWindowMs: 'off',
+    };
+    this.#socket.write(JSON.stringify({ type: 'hello', protocol: 1, runtimeKey, config }) + '\n');
+    const line = await this.#readHandshakeLine(timeoutMs);
+    let value: JsonValue;
+    try {
+      value = JSON.parse(line) as JsonValue;
+    } catch {
+      throw new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper handshake was not valid JSON.');
+    }
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper handshake was not an object.');
+    }
+    const ready = value as JsonObject;
+    if (ready.type === 'error' && typeof ready.code === 'string' && typeof ready.message === 'string') {
+      throw nativeFailure(ready.code, ready.message);
+    }
+    if (ready.type !== 'ready' || ready.protocol !== 1 || ready.runtimeKey !== runtimeKey) {
+      throw new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper handshake did not confirm this runtime identity.');
+    }
+  }
+
+  #readHandshakeLine(timeoutMs: number): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      let buffer = '';
+      const timer = setTimeout(() => finish(new DesktopError('DESKTOP_TIMEOUT',
+        'Desktop helper did not answer its handshake within ' + String(timeoutMs) + ' ms.')), timeoutMs);
+      const onData = (chunk: Buffer) => {
+        buffer += chunk.toString('utf8');
+        if (buffer.length > MAX_HANDSHAKE_BYTES) {
+          finish(new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper handshake exceeded its byte limit.'));
+          return;
+        }
+        const newline = buffer.indexOf('\n');
+        if (newline !== -1) {
+          const line = buffer.slice(0, newline);
+          finish(null, line);
+        }
+      };
+      const onClose = () => finish(new DesktopError('DESKTOP_HELPER_START_FAILED',
+        'Desktop helper closed during its handshake.' + this.diagnosticsSuffix()));
+      const finish = (error: Error | null, line?: string) => {
+        clearTimeout(timer);
+        this.#socket.removeListener('data', onData);
+        this.#socket.removeListener('close', onClose);
+        if (error !== null) reject(error);
+        else resolve(line ?? '');
+      };
+      this.#socket.on('data', onData);
+      this.#socket.once('close', onClose);
+    });
+  }
+
+  #dispatch(method: string, params: JsonObject, options: {
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
+    readonly kind?: 'operation' | 'screenshot';
+  }): Promise<JsonValue> {
+    if (this.#closed) return Promise.reject(new DesktopError('DESKTOP_CLOSED', 'Desktop helper connection is closed.'));
+    if (options.signal?.aborted === true) {
+      return Promise.reject(new DesktopError('DESKTOP_CANCELLED', 'Desktop operation was cancelled before dispatch.',
+        { method, outcome: 'not-dispatched' }));
+    }
+    const id = 'd' + String(++this.#nextId);
+    const timeoutMs = options.timeoutMs ?? (options.kind === 'screenshot'
+      ? this.#limits.screenshotTimeoutMs + this.#limits.graceMs
+      : this.#limits.timeoutMs + this.#limits.graceMs);
+    const frame = JSON.stringify({ id, method, params }) + '\n';
+    if (Buffer.byteLength(frame) > this.#limits.maxRequestBytes) {
+      return Promise.reject(new DesktopError('DESKTOP_INPUT_INVALID', 'Desktop helper request exceeds its byte limit.',
+        { method, limit: this.#limits.maxRequestBytes }));
+    }
+    return new Promise<JsonValue>((resolve, reject) => {
+      const pending: PendingRequest = {
+        id, method, resolve, reject, timer: null, signal: options.signal, onAbort: null,
+        cancelled: false, settled: false,
+      };
+      const settle = (error: Error | null, value?: JsonValue) => {
+        if (pending.settled) return;
+        pending.settled = true;
+        if (pending.timer !== null) clearTimeout(pending.timer);
+        if (pending.onAbort !== null && pending.signal !== undefined) {
+          pending.signal.removeEventListener('abort', pending.onAbort);
+        }
+        this.#pending.delete(id);
+        if (error !== null) reject(error);
+        else resolve(value ?? null);
+      };
+      pending.timer = setTimeout(() => {
+        this.#writeFrame({ type: 'cancel', id });
+        settle(new DesktopError('DESKTOP_OUTCOME_UNKNOWN',
+          'Desktop operation ' + method + ' exceeded ' + String(timeoutMs) +
+          ' ms and was cancelled. Its side effects may be partial; observe before deciding what to do.',
+          { method, timeoutMs, outcome: 'unknown' }));
+      }, timeoutMs);
+      pending.onAbort = () => {
+        if (pending.settled || pending.cancelled) return;
+        pending.cancelled = true;
+        this.#writeFrame({ type: 'cancel', id });
+        if (pending.timer !== null) clearTimeout(pending.timer);
+        const graceTimer = setTimeout(() => {
+          settle(new DesktopError('DESKTOP_OUTCOME_UNKNOWN',
+            'Desktop operation ' + method + ' was cancelled; the helper did not confirm completion. ' +
+            'Its side effects may be partial; observe before deciding what to do.',
+            { method, outcome: 'unknown' }));
+        }, this.#limits.graceMs);
+        // Replace the pending timer so the grace timer can settle the request.
+        pending.timer = graceTimer;
+      };
+      this.#pending.set(id, pending);
+      if (options.signal !== undefined) {
+        if (options.signal.aborted) {
+          pending.onAbort();
+          return;
+        }
+        options.signal.addEventListener('abort', pending.onAbort, { once: true });
+      }
+      if (!this.#writeFrame({ id, method, params })) {
+        settle(new DesktopError('DESKTOP_HELPER_START_FAILED', 'Desktop helper is not accepting requests.', { method }));
+      }
+    });
+  }
+
+  #writeFrame(value: JsonObject): boolean {
+    if (this.#closed || this.#socket.destroyed) return false;
+    try {
+      this.#socket.write(JSON.stringify(value) + '\n');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  #onData(chunk: Buffer): void {
+    this.#buffer = Buffer.concat([this.#buffer, chunk]);
+    for (;;) {
+      const newline = this.#buffer.indexOf(10);
+      if (newline === -1) break;
+      const line = this.#buffer.subarray(0, newline).toString('utf8');
+      this.#buffer = this.#buffer.subarray(newline + 1);
+      if (line === '') continue;
+      let value: JsonValue;
+      try {
+        value = JSON.parse(line) as JsonValue;
+      } catch {
+        this.#diagnostics = (this.#diagnostics + '\n' + line).slice(-MAX_DIAGNOSTIC_BYTES);
+        continue;
+      }
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) continue;
+      const record = value as JsonObject;
+      if (record.type === 'diagnostic') {
+        this.#diagnostics = (this.#diagnostics + '\n' + JSON.stringify(record)).slice(-MAX_DIAGNOSTIC_BYTES);
+        continue;
+      }
+      const id = record.id;
+      if (typeof id !== 'string') continue;
+      const pending = this.#pending.get(id);
+      if (pending === undefined) continue;
+      if (pending.timer !== null) clearTimeout(pending.timer);
+      if (typeof record.error === 'object' && record.error !== null && !Array.isArray(record.error)) {
+        const error = record.error as JsonObject;
+        const code = typeof error.code === 'string' ? error.code : 'NATIVE_ERROR';
+        const message = typeof error.message === 'string' ? error.message : 'Desktop helper operation failed.';
+        this.#settleNative(pending, nativeFailure(code, message, { method: pending.method }));
+      } else if (record.result !== undefined) {
+        this.#settleNative(pending, null, record.result);
+      } else {
+        this.#settleNative(pending, new DesktopError('DESKTOP_PROTOCOL',
+          'Desktop helper reply contained neither result nor error.', { method: pending.method }));
+      }
+    }
+    if (this.#buffer.length > this.#limits.maxResponseBytes) {
+      this.#failAll(new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper reply exceeded the configured byte limit.'));
+      this.#socket.destroy();
+    }
+  }
+
+  #settleNative(pending: PendingRequest, error: Error | null, value?: JsonValue): void {
+    if (pending.settled) return;
+    pending.settled = true;
+    if (pending.timer !== null) clearTimeout(pending.timer);
+    if (pending.onAbort !== null && pending.signal !== undefined) {
+      pending.signal.removeEventListener('abort', pending.onAbort);
+    }
+    this.#pending.delete(pending.id);
+    if (pending.cancelled) {
+      const detail = error === null
+        ? 'The helper reported a result after cancellation; the action may have partially or fully completed.'
+        : 'The helper reported ' + (error instanceof DesktopError && typeof error.details.nativeCode === 'string'
+          ? String(error.details.nativeCode) : 'an error') + ' after cancellation.';
+      pending.reject(new DesktopError('DESKTOP_CANCELLED',
+        'Desktop operation ' + pending.method + ' was cancelled. ' + detail + ' Observe before deciding what to do.',
+        { method: pending.method, outcome: 'partial-or-unknown', helperResult: value ?? null }));
+      return;
+    }
+    if (error !== null) pending.reject(error);
+    else pending.resolve(value ?? null);
+  }
+
+  #failAll(error: DesktopError): void {
+    for (const pending of [...this.#pending.values()]) {
+      if (pending.settled) continue;
+      pending.settled = true;
+      if (pending.timer !== null) clearTimeout(pending.timer);
+      if (pending.onAbort !== null && pending.signal !== undefined) {
+        pending.signal.removeEventListener('abort', pending.onAbort);
+      }
+      pending.reject(error);
+    }
+    this.#pending.clear();
+  }
+}
+
+function parseHeldInputs(result: JsonValue): readonly string[] {
+  if (!Array.isArray(result)) return [];
+  return result.map(value => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'unknown input';
+    const record = value as JsonObject;
+    const kind = typeof record.kind === 'string' ? record.kind : 'input';
+    const key = typeof record.key === 'string' ? record.key : typeof record.button === 'string' ? record.button : '';
+    return key === '' ? kind : kind + ':' + key;
+  });
+}
+
+function ensureRuntimeDirectory(directory: string, uid: number): void {
+  try {
+    mkdirSync(directory, { mode: 0o700 });
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+  }
+  const info = lstatSync(directory);
+  if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o777) !== 0o700) {
+    throw new DesktopError('DESKTOP_HELPER_START_FAILED',
+      'Desktop helper runtime directory must be a real 0700 directory owned by the current user: ' + directory);
+  }
+}
+
+interface LaunchReady {
+  readonly pid: number;
+  readonly instanceId: string;
+  readonly stderr: string;
+}
+
+function ensureSharedService(options: {
+  readonly executablePath: string;
+  readonly executableArgs: readonly string[];
+  readonly runtimeKey: string;
+  readonly runtimeDirectory: string;
+  readonly connectTimeoutMs: number;
+}): Promise<LaunchReady> {
+  return new Promise<LaunchReady>((resolve, reject) => {
+    const args = [...options.executableArgs, '--ensure-shared', '--runtime-key', options.runtimeKey,
+      '--runtime-directory', options.runtimeDirectory,
+      '--startup-timeout-ms', String(options.connectTimeoutMs)];
+    const child = spawn(options.executablePath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      reject(new DesktopError('DESKTOP_HELPER_START_FAILED',
+        'Desktop helper launcher exceeded ' + String(options.connectTimeoutMs) + ' ms.' + (stderr === '' ? '' : ' ' + stderr)));
+    }, options.connectTimeoutMs + 5000);
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', chunk => { stdout = (stdout + chunk).slice(-MAX_HANDSHAKE_BYTES); });
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', chunk => { stderr = (stderr + chunk).slice(-MAX_DIAGNOSTIC_BYTES); });
+    child.on('error', error => {
+      clearTimeout(timer);
+      reject(new DesktopError('DESKTOP_HELPER_START_FAILED',
+        'Cannot start the desktop helper launcher: ' + error.message, { executablePath: options.executablePath }));
+    });
+    child.on('exit', (code, signal) => {
+      clearTimeout(timer);
+      const line = stdout.split('\n').map(value => value.trim()).filter(value => value !== '').at(-1);
+      if (line === undefined) {
+        reject(new DesktopError('DESKTOP_HELPER_START_FAILED',
+          'Desktop helper launcher exited without a readiness record (exit ' + String(code) + ', signal ' + String(signal) + ').' +
+          (stderr === '' ? '' : ' ' + stderr)));
+        return;
+      }
+      let value: JsonValue;
+      try { value = JSON.parse(line) as JsonValue; }
+      catch {
+        reject(new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper launcher returned an invalid readiness record.' + (stderr === '' ? '' : ' ' + stderr)));
+        return;
+      }
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        reject(new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper launcher returned a non-object readiness record.'));
+        return;
+      }
+      const record = value as JsonObject;
+      if (record.type === 'error' && typeof record.code === 'string' && typeof record.message === 'string') {
+        reject(nativeFailure(record.code, record.message));
+        return;
+      }
+      if (record.type !== 'ready' || record.protocol !== 1 || record.runtimeKey !== options.runtimeKey ||
+          typeof record.pid !== 'number' || typeof record.instanceId !== 'string') {
+        reject(new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper launcher did not confirm this runtime identity.'));
+        return;
+      }
+      resolve({ pid: record.pid, instanceId: record.instanceId, stderr });
+    });
+  });
+}
+
+async function connectWithRetry(options: {
+  readonly executablePath: string;
+  readonly executableArgs: readonly string[];
+  readonly runtimeKey: string;
+  readonly runtimeDirectory: string;
+  readonly connectTimeoutMs: number;
+  readonly stderr: string;
+}): Promise<Socket> {
+  const socketPath = join(options.runtimeDirectory, options.runtimeKey + '.sock');
+  const deadline = Date.now() + options.connectTimeoutMs;
+  let lastError: unknown = null;
+  while (Date.now() < deadline) {
+    const socket = await new Promise<Socket | null>(resolve => {
+      const candidate = new Socket();
+      candidate.once('connect', () => resolve(candidate));
+      candidate.once('error', error => {
+        candidate.destroy();
+        lastError = error;
+        resolve(null);
+      });
+      candidate.connect(socketPath);
+    });
+    if (socket !== null) return socket;
+    // A server may have exited with its previous client; relaunch and retry.
+    try {
+      await ensureSharedService(options);
+    } catch (error) {
+      if (error instanceof DesktopError) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw new DesktopError('DESKTOP_HELPER_START_FAILED',
+    'Desktop helper did not accept a connection at ' + socketPath +
+    (lastError === null ? '' : ': ' + (lastError instanceof Error ? lastError.message : String(lastError))) +
+    (options.stderr === '' ? '' : ' ' + options.stderr));
+}
