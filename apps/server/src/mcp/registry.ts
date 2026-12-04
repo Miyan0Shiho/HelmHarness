@@ -33,7 +33,10 @@ export interface McpServerStatus extends McpServerMetadata {
   readonly state: McpConnectionState;
   readonly serverName?: string;
   readonly serverVersion?: string;
+  /** Published tool count; metadata reads must not advance the turn snapshot. */
   readonly toolCount: number;
+  /** A discovery result is staged but has not been published at a turn boundary. */
+  readonly pendingToolUpdate: boolean;
 }
 
 interface McpToolBinding {
@@ -44,8 +47,7 @@ interface McpToolBinding {
 
 interface PreparedMcpCall {
   readonly callName: string;
-  readonly serverId: string;
-  readonly serverToolName: string;
+  readonly binding: McpToolBinding;
   readonly input: JsonObject;
 }
 
@@ -54,21 +56,29 @@ const MAX_PREPARED_CALLS = 512;
 /**
  * ToolRegistry adapter over one or more trusted MCP servers.
  *
+ * There are two tool identities:
+ * - published: what list() returned at the last explicit turn boundary. Only
+ *   prepare() binds against this map, and execute() uses the binding captured
+ *   by prepare().
+ * - pending: discovery triggered by list_changed/reconnect. It is never
+ *   published by list(), statuses(), prepare() or execute(); only beginTurn()
+ *   (or refreshTools()) publishes it.
+ *
  * Construction and prepare() are inert: no process starts and no HTTP request
- * is sent until the caller explicitly invokes connect(). Tool definitions are
- * only published after a successful discovery; every MCP tool requires
- * approval. Remote list-changed notifications schedule a refresh, and a
- * prepared call keeps the binding it was prepared with.
+ * is sent until the caller explicitly invokes connect(). Every MCP tool
+ * requires approval. A prepared call is never rebound or replayed later.
  */
 export class McpToolRegistry implements ToolRegistry {
   readonly #configs = new Map<string, McpServerConfig>();
   readonly #connections = new Map<string, McpServerConnection>();
-  readonly #toolsByServer = new Map<string, Tool[]>();
+  #publishedToolsByServer = new Map<string, Tool[]>();
+  #pendingToolsByServer = new Map<string, Tool[]>();
   readonly #prepared = new Map<string, PreparedMcpCall>();
   #snapshot: readonly ToolDefinition[] = [];
   #bindings = new Map<string, McpToolBinding>();
-  #refreshChain: Promise<void> = Promise.resolve();
-  #refreshTimer: NodeJS.Timeout | undefined;
+  #discoveryChain: Promise<void> = Promise.resolve();
+  #stageTimer: NodeJS.Timeout | undefined;
+  #pendingDirty = false;
   #closed = false;
 
   constructor(configs: readonly McpServerConfig[], options: McpRegistryOptions = {}) {
@@ -76,9 +86,9 @@ export class McpToolRegistry implements ToolRegistry {
     for (const config of configs) {
       this.#configs.set(config.id, config);
       const connection = new McpServerConnection(config, options);
-      connection.onDisconnected = () => this.#scheduleRefresh();
-      connection.onReconnected = () => this.#scheduleRefresh();
-      connection.setListChangedHandler(() => this.#scheduleRefresh());
+      connection.onDisconnected = () => this.#scheduleStage();
+      connection.onReconnected = () => this.#scheduleStage();
+      connection.setListChangedHandler(() => this.#scheduleStage());
       this.#connections.set(config.id, connection);
     }
   }
@@ -86,6 +96,8 @@ export class McpToolRegistry implements ToolRegistry {
   /**
    * Explicitly starts each requested server. Configuration alone never starts
    * an external command. If any requested server is untrusted, nothing starts.
+   * Initial discovery publishes immediately because connect() is itself an
+   * explicit boundary.
    */
   async connect(serverId?: string): Promise<void> {
     if (this.#closed) throw new McpConnectionError('registry', 'the registry is closed.');
@@ -107,9 +119,11 @@ export class McpToolRegistry implements ToolRegistry {
         failures.push(target.id + ': ' + messageOf(result.reason));
       }
     });
-    await this.refreshTools().catch(error => {
-      if (failures.length === 0) failures.push(messageOf(error));
-    });
+    if (failures.length === 0) {
+      await this.#discoverAndPublish().catch(error => {
+        failures.push(messageOf(error));
+      });
+    }
     if (failures.length > 0) {
       throw new McpConnectionError('registry', 'one or more servers failed to connect: ' + failures.join('; '));
     }
@@ -118,19 +132,21 @@ export class McpToolRegistry implements ToolRegistry {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    if (this.#refreshTimer !== undefined) {
-      clearTimeout(this.#refreshTimer);
-      this.#refreshTimer = undefined;
+    if (this.#stageTimer !== undefined) {
+      clearTimeout(this.#stageTimer);
+      this.#stageTimer = undefined;
     }
     const errors: unknown[] = [];
     const results = await Promise.allSettled([...this.#connections.values()].map(connection => connection.close()));
     for (const result of results) {
       if (result.status === 'rejected') errors.push(result.reason);
     }
-    this.#toolsByServer.clear();
+    this.#publishedToolsByServer = new Map();
+    this.#pendingToolsByServer = new Map();
     this.#prepared.clear();
     this.#bindings.clear();
     this.#snapshot = [];
+    this.#pendingDirty = false;
     if (errors.length > 0) {
       throw new McpConnectionError('registry', 'close failed for one or more servers: ' + errors.map(messageOf).join('; '));
     }
@@ -144,7 +160,8 @@ export class McpToolRegistry implements ToolRegistry {
       const base = {
         ...metadata,
         state: connection?.state ?? 'idle',
-        toolCount: this.#toolsByServer.get(config.id)?.length ?? 0,
+        toolCount: this.#publishedToolsByServer.get(config.id)?.length ?? 0,
+        pendingToolUpdate: this.#hasPendingFor(config.id),
       };
       const serverName = connection?.serverName;
       const serverVersion = connection?.serverVersion;
@@ -163,35 +180,43 @@ export class McpToolRegistry implements ToolRegistry {
     return status;
   }
 
+  /**
+   * Pure read of the snapshot published at the last turn boundary. It performs
+   * no I/O and never publishes pending discovery results.
+   */
   list(): readonly ToolDefinition[] {
     return this.#snapshot;
   }
 
-  /** Refreshes the published tool snapshot now; callers control the turn boundary. */
-  async refreshTools(): Promise<void> {
+  /**
+   * Explicit turn boundary. Performs one discovery for every ready server and
+   * publishes only when every ready server succeeded; on failure the previous
+   * snapshot stays in force and the error is returned.
+   */
+  async beginTurn(): Promise<void> {
     if (this.#closed) throw new McpConnectionError('registry', 'the registry is closed.');
-    if (this.#refreshTimer !== undefined) {
-      clearTimeout(this.#refreshTimer);
-      this.#refreshTimer = undefined;
-    }
-    await this.#enqueueRefresh(true);
+    this.#cancelStageTimer();
+    await this.#discoverAndPublish();
+  }
+
+  /** Alias for an explicit turn boundary refresh. */
+  async refreshTools(): Promise<void> {
+    await this.beginTurn();
   }
 
   /**
-   * Turn-boundary hook: applies any notification-triggered refresh before the
-   * next run snapshots list(). list() itself never performs I/O.
+   * Performs discovery into the pending area without publishing. Useful for
+   * diagnostics and for tests that need to observe the staging boundary.
    */
-  async beginTurn(): Promise<void> {
-    await this.flushToolRefresh();
+  async stageToolRefresh(): Promise<void> {
+    if (this.#closed) throw new McpConnectionError('registry', 'the registry is closed.');
+    this.#cancelStageTimer();
+    await this.#enqueueDiscovery(true);
   }
 
-  /** Waits for any notification-triggered refresh, then performs one refresh. */
-  async flushToolRefresh(): Promise<void> {
-    if (this.#refreshTimer !== undefined) {
-      clearTimeout(this.#refreshTimer);
-      this.#refreshTimer = undefined;
-    }
-    await this.#enqueueRefresh(false);
+  /** True when discovery produced a result that no turn boundary has published yet. */
+  get hasPendingToolUpdate(): boolean {
+    return this.#pendingDirty;
   }
 
   async listResources(serverId: string, options?: McpRequestOptions) {
@@ -237,8 +262,7 @@ export class McpToolRegistry implements ToolRegistry {
     const snapshot = JSON.parse(JSON.stringify(input)) as JsonObject;
     this.#prepared.set(call.id, {
       callName: call.name,
-      serverId: binding.serverId,
-      serverToolName: binding.serverToolName,
+      binding,
       input: snapshot,
     });
     return { call, input: snapshot };
@@ -259,12 +283,12 @@ export class McpToolRegistry implements ToolRegistry {
         isError: true,
       };
     }
-    const connection = this.#connections.get(state.serverId);
+    const connection = this.#connections.get(state.binding.serverId);
     if (connection === undefined) {
-      return { content: 'MCP server "' + state.serverId + '" is no longer configured.', isError: true };
+      return { content: 'MCP server "' + state.binding.serverId + '" is no longer configured.', isError: true };
     }
     try {
-      const outcome = await connection.callTool(state.serverToolName, state.input, { signal: context.signal });
+      const outcome = await connection.callTool(state.binding.serverToolName, state.input, { signal: context.signal });
       return { content: renderMcpToolResult(outcome), isError: outcome.isError };
     } catch (error) {
       if (context.signal.aborted) {
@@ -293,41 +317,79 @@ export class McpToolRegistry implements ToolRegistry {
     return connection;
   }
 
-  #scheduleRefresh(): void {
-    if (this.#closed || this.#refreshTimer !== undefined) return;
+  #scheduleStage(): void {
+    if (this.#closed || this.#stageTimer !== undefined) return;
     const timer = setTimeout(() => {
-      this.#refreshTimer = undefined;
-      void this.#enqueueRefresh(false).catch(() => undefined);
+      this.#stageTimer = undefined;
+      void this.#enqueueDiscovery(false).catch(() => undefined);
     }, 0);
     timer.unref();
-    this.#refreshTimer = timer;
+    this.#stageTimer = timer;
   }
 
-  #enqueueRefresh(throwOnError: boolean): Promise<void> {
-    const run = this.#refreshChain.then(() => this.#refreshInternal(throwOnError));
-    this.#refreshChain = run.then(() => undefined, () => undefined);
+  #cancelStageTimer(): void {
+    if (this.#stageTimer === undefined) return;
+    clearTimeout(this.#stageTimer);
+    this.#stageTimer = undefined;
+  }
+
+  #enqueueDiscovery(throwOnError: boolean): Promise<void> {
+    const run = this.#discoveryChain.then(() => this.#discoverIntoPending(throwOnError));
+    this.#discoveryChain = run.then(() => undefined, () => undefined);
     return run;
   }
 
-  async #refreshInternal(throwOnError: boolean): Promise<void> {
+  async #discoverAndPublish(): Promise<void> {
+    await this.#enqueueDiscovery(true);
+    this.#publishPending();
+  }
+
+  /**
+   * Discovery replaces pending entries only for servers that answered. A
+   * failed server keeps its published tool list pending until a later
+   * successful boundary.
+   */
+  async #discoverIntoPending(throwOnError: boolean): Promise<void> {
+    const staged = new Map(this.#publishedToolsByServer);
     const failures: string[] = [];
     for (const [id, connection] of this.#connections) {
       if (connection.state !== 'ready') continue;
       try {
-        this.#toolsByServer.set(id, await connection.listTools());
+        staged.set(id, await connection.listTools());
       } catch (error) {
         failures.push(id + ': ' + messageOf(error));
       }
     }
-    this.#rebuildSnapshot();
+    if (failures.length === 0) {
+      this.#pendingToolsByServer = staged;
+      this.#pendingDirty = true;
+    } else if (!throwOnError) {
+      this.#pendingToolsByServer = staged;
+      this.#pendingDirty = true;
+    }
     if (failures.length > 0 && throwOnError) {
       throw new McpConnectionError('registry', 'tool discovery failed: ' + failures.join('; '));
     }
   }
 
+  #hasPendingFor(serverId: string): boolean {
+    if (!this.#pendingDirty) return false;
+    const published = this.#publishedToolsByServer.get(serverId);
+    const pending = this.#pendingToolsByServer.get(serverId);
+    return JSON.stringify(published) !== JSON.stringify(pending);
+  }
+
+  #publishPending(): void {
+    if (!this.#pendingDirty) return;
+    this.#publishedToolsByServer = this.#pendingToolsByServer;
+    this.#pendingToolsByServer = new Map(this.#publishedToolsByServer);
+    this.#pendingDirty = false;
+    this.#rebuildSnapshot();
+  }
+
   #rebuildSnapshot(): void {
     const entries: Array<{ serverId: string; tool: Tool }> = [];
-    for (const [serverId, tools] of this.#toolsByServer) {
+    for (const [serverId, tools] of this.#publishedToolsByServer) {
       for (const tool of tools) entries.push({ serverId, tool });
     }
     const names = allocateMcpToolNames(entries.map(entry => ({

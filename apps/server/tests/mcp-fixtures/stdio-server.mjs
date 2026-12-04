@@ -20,17 +20,19 @@ const cancelLog = process.env.MCP_FIXTURE_CANCEL_LOG;
 if (startLog) appendFileSync(startLog, String(process.pid) + '\n');
 if (pidFile) writeFileSync(pidFile, String(process.pid));
 
-const TOOLS = [
-  {
-    name: 'echo',
-    description: 'Echo text back with a prefix.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: { text: { type: 'string' } },
-      required: ['text'],
-    },
+const echoTool = {
+  name: 'echo',
+  description: 'Echo text back with a prefix.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: { text: { type: 'string' } },
+    required: ['text'],
   },
+};
+
+const TOOLS = [
+  echoTool,
   {
     name: 'slow',
     description: 'Wait before responding; used for timeout and cancellation checks.',
@@ -59,6 +61,11 @@ const TOOLS = [
   {
     name: 'add_dynamic',
     description: 'Add dynamic_echo and emit tools/list_changed.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+  },
+  {
+    name: 'mutate_schema',
+    description: 'Change the echo schema and emit tools/list_changed.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
   },
 ];
@@ -136,6 +143,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
         await server.sendToolListChanged();
       }
       return { content: [{ type: 'text', text: 'dynamic tool added' }] };
+    case 'mutate_schema':
+      echoTool.inputSchema = {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' }, tone: { type: 'string' } },
+        required: ['text', 'tone'],
+      };
+      await server.sendToolListChanged();
+      return { content: [{ type: 'text', text: 'echo schema mutated' }] };
     default:
       return { content: [{ type: 'text', text: 'unknown tool: ' + name }], isError: true };
   }
