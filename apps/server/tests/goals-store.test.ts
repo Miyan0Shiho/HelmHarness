@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { ToolCall, ToolExecutionContext } from '@helmharness/runtime';
+import { GoalStore, GoalStoreError, createGoalTools } from '../src/goals/index.ts';
+
+function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), 'helmharness-goals-'));
+  const store = GoalStore.open({ dataDir: directory });
+  return {
+    directory,
+    store,
+    close() {
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+function create(store: GoalStore, sessionId = 'session-a') {
+  return store.create({
+    sessionId,
+    objective: 'Ship a verified continuation driver',
+    sourceRequest: 'User: keep working on the driver until it is verified.',
+    maxRounds: 4,
+  });
+}
+
+function context(sessionId: string): ToolExecutionContext {
+  return { runId: 'run-1', sessionId, toolCallId: 'call-1', signal: new AbortController().signal };
+}
+
+function call(name: string, args: unknown): ToolCall {
+  return { id: 'call-1', name, argumentsJson: JSON.stringify(args) };
+}
+
+test('goal store persists goal state, enforces one unfinished goal per session and session ownership', () => {
+  const f = fixture();
+  try {
+    const goal = create(f.store);
+    assert.equal(goal.status, 'active');
+    assert.equal(goal.revision, 1);
+    assert.equal(goal.roundsUsed, 0);
+    assert.equal(goal.maxRounds, 4);
+    assert.deepEqual(goal.progress, []);
+    assert.deepEqual(goal.evidence, []);
+    assert.deepEqual(f.store.get('session-a', goal.goalId), goal);
+    assert.equal(f.store.get('session-b', goal.goalId), null);
+    assert.throws(() => create(f.store), (error: unknown) =>
+      error instanceof GoalStoreError && error.code === 'GOAL_EXISTS');
+    const other = create(f.store, 'session-b');
+    assert.equal(other.sessionId, 'session-b');
+    assert.equal(f.store.getOpen('session-a')?.goalId, goal.goalId);
+    assert.equal(f.store.list('session-a').length, 1);
+  } finally { f.close(); }
+});
+
+test('goal updates use revision CAS and reject cross-session writes', () => {
+  const f = fixture();
+  try {
+    const goal = create(f.store);
+    const updated = f.store.update({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+      action: { kind: 'progress', note: 'Driver loop implemented.' },
+    });
+    assert.equal(updated.revision, 2);
+    assert.equal(updated.progress.length, 1);
+    assert.throws(() => f.store.update({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+      action: { kind: 'pause' },
+    }), (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_REVISION_CONFLICT');
+    assert.throws(() => f.store.update({
+      sessionId: 'session-b', goalId: goal.goalId, expectedRevision: updated.revision,
+      action: { kind: 'pause' },
+    }), (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_NOT_FOUND');
+  } finally { f.close(); }
+});
+
+test('pause, resume, blocker and completion transitions are durable and completion needs evidence', () => {
+  const f = fixture();
+  try {
+    let goal = create(f.store);
+    goal = f.store.update({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+      action: { kind: 'pause' },
+    });
+    assert.equal(goal.status, 'paused');
+    goal = f.store.update({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+      action: { kind: 'resume' },
+    });
+    assert.equal(goal.status, 'active');
+    goal = f.store.update({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+      action: { kind: 'blocked', reason: 'Need a user decision.' },
+    });
+    assert.equal(goal.status, 'blocked');
+    assert.equal(goal.blockedReason, 'Need a user decision.');
+    assert.throws(() => f.store.update({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+      action: { kind: 'complete', summary: 'Done.', evidence: [] },
+    }), (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_EVIDENCE_REQUIRED');
+    goal = f.store.update({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+      action: { kind: 'complete', summary: 'Driver verified.', evidence: [
+        { kind: 'test', summary: 'goals-driver tests passed', details: 'node --test tests/goals-driver.test.ts' },
+      ] },
+    });
+    assert.equal(goal.status, 'complete');
+    assert.equal(goal.completionSummary, 'Driver verified.');
+    assert.equal(goal.evidence.length, 1);
+    assert.equal(goal.evidence[0]?.details, 'node --test tests/goals-driver.test.ts');
+    assert.throws(() => f.store.update({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+      action: { kind: 'resume' },
+    }), (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_TRANSITION_INVALID');
+
+    f.store.close();
+    const reopened = GoalStore.open({ dataDir: f.directory });
+    try {
+      const restored = reopened.get('session-a', goal.goalId);
+      assert.ok(restored);
+      assert.equal(restored.status, 'complete');
+      assert.equal(restored.revision, goal.revision);
+      assert.deepEqual(restored.evidence, goal.evidence);
+      assert.equal(restored.completionSummary, 'Driver verified.');
+    } finally { reopened.close(); }
+  } finally {
+    try { f.store.close(); } catch { /* already closed for reopen */ }
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('round budget is recorded with CAS, is visible, adjustable and exhausts', () => {
+  const f = fixture();
+  try {
+    let goal = create(f.store);
+    goal = f.store.update({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+      action: { kind: 'progress', note: 'Round one done.' },
+    });
+    goal = f.store.recordRound({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+    });
+    assert.equal(goal.roundsUsed, 1);
+    assert.equal(goal.maxRounds, 4);
+    goal = f.store.setBudget({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision, maxRounds: 2,
+    });
+    assert.equal(goal.maxRounds, 2);
+    goal = f.store.recordRound({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+    });
+    assert.equal(goal.roundsUsed, 2);
+    assert.throws(() => f.store.recordRound({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
+    }), (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_BUDGET_EXHAUSTED');
+  } finally { f.close(); }
+});
+
+test('goal tools are session-scoped, revision-checked and require completion evidence', async () => {
+  const f = fixture();
+  try {
+    const registry = createGoalTools(f.store);
+    const createArgs = {
+      objective: 'Land the goal driver', userRequest: 'User: implement persistent goals.', maxRounds: 3,
+    };
+    const preparedCreate = await registry.prepare(call('create_goal', createArgs), createArgs);
+    const created = await registry.execute(preparedCreate, context('session-a'));
+    assert.equal(created.isError, false);
+    const body = JSON.parse(created.content) as { goal: { goalId: string; revision: number; status: string } };
+    assert.equal(body.goal.status, 'active');
+    assert.equal(body.goal.revision, 1);
+
+    const get = await registry.prepare(call('get_goal', {}), {});
+    const read = await registry.execute(get, context('session-a'));
+    assert.equal(read.isError, false);
+    assert.equal((JSON.parse(read.content) as { goal: { goalId: string } }).goal.goalId, body.goal.goalId);
+    const other = await registry.execute(get, context('session-b'));
+    assert.equal((JSON.parse(other.content) as { goal: unknown }).goal, null);
+
+    const noEvidenceArgs = {
+      goalId: body.goal.goalId, expectedRevision: 1, action: 'complete', summary: 'Done.',
+    };
+    const noEvidence = await registry.prepare(call('update_goal', noEvidenceArgs), noEvidenceArgs);
+    const rejected = await registry.execute(noEvidence, context('session-a'));
+    assert.equal(rejected.isError, true);
+    assert.equal((JSON.parse(rejected.content) as { error: { code: string } }).error.code, 'GOAL_EVIDENCE_REQUIRED');
+
+    const args = {
+      goalId: body.goal.goalId, expectedRevision: 1, action: 'complete', summary: 'Verified.',
+      evidence: [{ kind: 'test', summary: 'driver test passed' }],
+    };
+    const prepared = await registry.prepare(call('update_goal', args), args);
+    const incomplete = await registry.execute(prepared, context('session-a'));
+    assert.equal(incomplete.isError, false);
+    const completed = JSON.parse(incomplete.content) as { goal: { status: string; evidence: unknown[] } };
+    assert.equal(completed.goal.status, 'complete');
+    assert.equal(completed.goal.evidence.length, 1);
+
+    const staleArgs = {
+      goalId: body.goal.goalId, expectedRevision: 1, action: 'progress', note: 'late',
+    };
+    const stale = await registry.prepare(call('update_goal', staleArgs), staleArgs);
+    const conflict = await registry.execute(stale, context('session-a'));
+    assert.equal(conflict.isError, true);
+    assert.equal((JSON.parse(conflict.content) as { error: { code: string } }).error.code, 'GOAL_REVISION_CONFLICT');
+  } finally { f.close(); }
+});

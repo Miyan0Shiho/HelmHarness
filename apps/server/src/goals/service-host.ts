@@ -1,0 +1,178 @@
+import type { RunStatus, SerializedError } from '@helmharness/runtime';
+import { isTerminalStatus } from '@helmharness/runtime';
+import type { HarnessService, ServiceNotification } from '../service-contract.ts';
+import type {
+  GoalHostEvent,
+  GoalHostIdleState,
+  GoalHostPort,
+  GoalHostUpdate,
+  GoalRunHandle,
+  GoalRunOutcome,
+  GoalSubmitInput,
+  GoalWaitInput,
+} from './driver.ts';
+
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+interface Waiter {
+  readonly sessionId: string;
+  readonly resolve: (update: GoalHostUpdate) => void;
+  readonly finish: () => void;
+}
+
+function serializedMessage(error: SerializedError | null): string | null {
+  return error === null ? null : error.message;
+}
+
+/**
+ * GoalHostPort adapter over the existing HarnessService.
+ *
+ * It uses only the service's public operations (submit, cancel, getSession,
+ * subscribe); the goal feature therefore does not enter the runtime or HTTP
+ * layers and the main composition root can decide whether to mount it.
+ */
+export class ServiceGoalHost implements GoalHostPort {
+  readonly #service: HarnessService;
+  readonly #unsubscribe: () => void;
+  readonly #done = new Map<string, Deferred<GoalRunOutcome>>();
+  /** Recent terminal outcomes, so a submit that returns after the event still resolves. */
+  readonly #terminal = new Map<string, GoalRunOutcome>();
+  readonly #waiters = new Set<Waiter>();
+  #disposed = false;
+
+  constructor(service: HarnessService) {
+    this.#service = service;
+    this.#unsubscribe = service.subscribe(notification => { this.#onNotification(notification); });
+  }
+
+  async submit(input: GoalSubmitInput): Promise<GoalRunHandle> {
+    if (this.#disposed) throw new Error('ServiceGoalHost is disposed.');
+    const { run, duplicate } = await this.#service.submit(input);
+    const completion = deferred<GoalRunOutcome>();
+    const already = this.#terminal.get(run.runId);
+    if (already !== undefined) {
+      completion.resolve(already);
+    } else if (isTerminalStatus(run.status)) {
+      const outcome: GoalRunOutcome = { status: run.status, error: serializedMessage(run.error) };
+      this.#rememberTerminal(run.runId, outcome);
+      completion.resolve(outcome);
+    } else {
+      this.#done.set(run.runId, completion);
+    }
+    return {
+      runId: run.runId,
+      sessionId: run.sessionId,
+      requestId: run.requestId,
+      duplicate,
+      done: completion.promise,
+    };
+  }
+
+  async waitOrEvents(input: GoalWaitInput): Promise<GoalHostUpdate> {
+    if (this.#disposed) return { kind: 'aborted' };
+    if (input.signal.aborted) return { kind: 'aborted' };
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        input.signal.removeEventListener('abort', onAbort);
+        this.#waiters.delete(waiter);
+      };
+      const settle = (update: GoalHostUpdate) => {
+        if (settled) return;
+        finish();
+        resolve(update);
+      };
+      const onAbort = () => { settle({ kind: 'aborted' }); };
+      const timer = setTimeout(() => { settle({ kind: 'timeout' }); }, Math.max(1, input.timeoutMs));
+      const waiter: Waiter = { sessionId: input.sessionId, resolve: settle, finish };
+      input.signal.addEventListener('abort', onAbort, { once: true });
+      this.#waiters.add(waiter);
+    });
+  }
+
+  async inspectIdle(sessionId: string): Promise<GoalHostIdleState> {
+    if (this.#disposed) throw new Error('ServiceGoalHost is disposed.');
+    const view = await this.#service.getSession({ sessionId });
+    if (view.activity.kind === 'run') {
+      return { idle: false, activeRunId: view.activity.run.runId, compactionId: null };
+    }
+    if (view.activity.kind === 'compaction') {
+      return { idle: false, activeRunId: null, compactionId: view.activity.compactionId };
+    }
+    return { idle: true, activeRunId: null, compactionId: null };
+  }
+
+  async cancel(input: { readonly sessionId: string; readonly runId: string }): Promise<void> {
+    if (this.#disposed) return;
+    const view = await this.#service.getSession({ sessionId: input.sessionId });
+    if (view.activity.kind !== 'run' || view.activity.run.runId !== input.runId) return;
+    await this.#service.cancel({ sessionId: input.sessionId });
+  }
+
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#unsubscribe();
+    for (const waiter of [...this.#waiters]) {
+      waiter.resolve({ kind: 'aborted' });
+    }
+    this.#waiters.clear();
+    this.#done.clear();
+  }
+
+  #onNotification(notification: ServiceNotification): void {
+    if (notification.kind !== 'event') return;
+    const { record } = notification;
+    const event = record.event;
+    if (event.type === 'run.status' && isTerminalStatus(event.status)) {
+      const outcome: GoalRunOutcome = {
+        status: event.status as RunStatus,
+        error: serializedMessage(event.error),
+      };
+      if (event.runId !== null) {
+        this.#rememberTerminal(event.runId, outcome);
+        const completion = this.#done.get(event.runId);
+        if (completion !== undefined) {
+          this.#done.delete(event.runId);
+          completion.resolve(outcome);
+        }
+      }
+    }
+    // Only lifecycle events can change idleness; streaming deltas must not
+    // wake the driver on every token.
+    if (event.type !== 'run.status' && !event.type.startsWith('compaction.')) return;
+    const update: GoalHostUpdate = {
+      kind: 'events',
+      events: [{ type: event.type, seq: record.seq } satisfies GoalHostEvent],
+    };
+    for (const waiter of [...this.#waiters]) {
+      if (waiter.sessionId !== event.sessionId) continue;
+      waiter.resolve(update);
+    }
+  }
+
+  #rememberTerminal(runId: string, outcome: GoalRunOutcome): void {
+    if (runId === '') return;
+    this.#terminal.set(runId, outcome);
+    if (this.#terminal.size > 500) {
+      const oldest = this.#terminal.keys().next();
+      if (!oldest.done) this.#terminal.delete(oldest.value);
+    }
+  }
+}
+
+export function createServiceGoalHost(service: HarnessService): ServiceGoalHost {
+  return new ServiceGoalHost(service);
+}
