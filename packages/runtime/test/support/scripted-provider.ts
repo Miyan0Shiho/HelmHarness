@@ -1,5 +1,10 @@
 import type { AssistantMessage, FinishReason, ToolCall } from '../../src/domain/messages.js';
-import type { Provider, ProviderEvent, ProviderRequest } from '../../src/ports/provider.js';
+import type {
+  Provider,
+  ProviderCapabilities,
+  ProviderEvent,
+  ProviderRequest,
+} from '../../src/ports/provider.js';
 
 export type ProviderScript =
   | { readonly kind: 'events'; readonly events: readonly ProviderEvent[] }
@@ -13,6 +18,7 @@ export type ProviderScript =
 
 export class ScriptedProvider implements Provider {
   readonly id = 'scripted';
+  capabilities: ProviderCapabilities | undefined;
   readonly requests: ProviderRequest[] = [];
   private readonly queue: ProviderScript[] = [];
   onRequest: ((request: ProviderRequest, index: number) => void) | null = null;

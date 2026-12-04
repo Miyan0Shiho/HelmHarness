@@ -3,7 +3,11 @@ import { ProviderError } from '../src/domain/errors.js';
 import type { ModelMessage } from '../src/domain/messages.js';
 import type { ProviderEvent, ProviderRequest } from '../src/ports/provider.js';
 import type { ToolDefinition } from '../src/ports/tools.js';
-import { createDeepSeekProvider } from '../src/provider/deepseek.js';
+import {
+  DEEPSEEK_VISION_MODELS,
+  createDeepSeekProvider,
+  type DeepSeekProviderConfig,
+} from '../src/provider/deepseek.js';
 import { createRuntime } from '../src/runtime.js';
 import { MemoryStore } from './support/memory-store.js';
 import { ScriptedTools } from './support/scripted-tools.js';
@@ -27,13 +31,18 @@ afterEach(async () => {
   await fixture.close();
 });
 
-function provider() {
+function providerWith(overrides: Partial<DeepSeekProviderConfig> = {}) {
   return createDeepSeekProvider({
     apiKey: 'fixture-key',
     baseURL: fixture.baseURL,
     maxRetries: 0,
     timeoutMs: 5_000,
+    ...overrides,
   });
+}
+
+function provider() {
+  return providerWith();
 }
 
 const tools: ToolDefinition[] = [
@@ -95,7 +104,98 @@ async function collect(
 }
 
 describe('DeepSeek Chat Completions adapter', () => {
-  it('projects rich tool blocks to text and never sends image base64 or image_url', async () => {
+  it('does not mark a custom model as vision-capable by default', () => {
+    expect(provider().capabilities).toMatchObject({
+      imageInputModels: DEEPSEEK_VISION_MODELS,
+    });
+    expect(DEEPSEEK_VISION_MODELS).not.toContain('custom-vision-model');
+  });
+
+  it('sends documented image_url parts in deepseek-flash tool messages', async () => {
+    fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
+    const data = Buffer.alloc(64, 7).toString('base64');
+    const richHistory: ModelMessage[] = [
+      { role: 'user', content: 'inspect the page' },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning: '',
+        toolCalls: [{ id: 'call_img', name: 'browser_screenshot', argumentsJson: '{}' }],
+        finishReason: 'tool_calls',
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_img',
+        content: 'captured',
+        isError: false,
+        contentBlocks: [
+          { type: 'text', text: 'captured' },
+          { type: 'image', mimeType: 'image/png', data, name: 'shot.png' },
+        ],
+      },
+    ];
+    await collect(provider(), request({ model: 'deepseek-flash', messages: richHistory, tools: [] }));
+    const sent = fixture.requests[0]!;
+    const wireMessages = sent.body['messages'] as Array<Record<string, unknown>>;
+    const assistant = wireMessages.find(message => message['role'] === 'assistant');
+    expect(assistant).toBeDefined();
+    expect(assistant!['content']).toBeNull();
+    expect(JSON.stringify(assistant)).not.toContain('image_url');
+    const tool = wireMessages.find(message => message['role'] === 'tool');
+    expect(tool).toBeDefined();
+    expect(tool!['tool_call_id']).toBe('call_img');
+    expect(tool!['content']).toEqual([
+      { type: 'text', text: 'captured' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,' + data } },
+    ]);
+    expect(JSON.stringify(sent.body)).toContain(data);
+  });
+
+  it('rejects an inline image over the configured image byte limit before HTTP', async () => {
+    const limited = providerWith({ imageSupport: 'enabled', maxImageBytes: 16 });
+    const data = Buffer.alloc(32, 1).toString('base64');
+    const richHistory: ModelMessage[] = [
+      { role: 'user', content: 'look' },
+      {
+        role: 'tool',
+        toolCallId: 'call_img',
+        content: 'image',
+        isError: false,
+        contentBlocks: [{ type: 'image', mimeType: 'image/png', data }],
+      },
+    ];
+    await expect(collect(limited, request({
+      model: 'custom-vision-model', messages: richHistory, tools: [],
+    }))).rejects.toMatchObject({
+      code: 'provider_bad_request',
+      details: { limitBytes: 16 },
+    });
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  it('rejects a request body over the configured byte limit before HTTP', async () => {
+    const limited = providerWith({ imageSupport: 'enabled', maxRequestBytes: 600 });
+    const data = Buffer.alloc(512, 2).toString('base64');
+    const richHistory: ModelMessage[] = [
+      { role: 'user', content: 'look' },
+      {
+        role: 'tool',
+        toolCallId: 'call_img',
+        content: 'image',
+        isError: false,
+        contentBlocks: [{ type: 'image', mimeType: 'image/png', data }],
+      },
+    ];
+    await expect(collect(limited, request({
+      model: 'custom-vision-model', messages: richHistory, tools: [],
+    }))).rejects.toMatchObject({
+      code: 'provider_bad_request',
+      details: { limitBytes: 600 },
+    });
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  it('projects rich tool blocks to text when the selected model is not vision-capable', async () => {
     fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
     const data = 'A'.repeat(4_000);
     const richTool: ModelMessage = {

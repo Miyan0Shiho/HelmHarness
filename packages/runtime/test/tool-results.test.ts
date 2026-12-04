@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  DEFAULT_IMAGE_INPUT_TOKENS,
   RuntimeError,
   TOOL_CONTENT_LIMITS,
   buildModelMessages,
@@ -173,6 +174,9 @@ describe('rich tool results', () => {
     };
     const tokens = estimateMessageTokens(message);
     expect(tokens).toBeLessThan(100);
+    expect(
+      estimateMessageTokens(message, { imageTokensPerImage: DEFAULT_IMAGE_INPUT_TOKENS }),
+    ).toBe(tokens + DEFAULT_IMAGE_INPUT_TOKENS);
     expect(renderToolContentText(message.contentBlocks ?? [])).not.toContain(data);
 
     // Text blocks and structured content are real request data and must not be
@@ -187,6 +191,39 @@ describe('rich tool results', () => {
     };
     const plain: ToolMessage = { role: 'tool', toolCallId: 'call-2', content: 'ok', isError: false };
     expect(estimateMessageTokens(richText)).toBeGreaterThan(estimateMessageTokens(plain) + 500);
+  });
+
+  it('charges provider-declared image tokens against the runtime context budget', async () => {
+    const { store, provider, runtime } = setup({
+      contextWindowTokens: 1_000,
+      reservedOutputTokens: 100,
+      contextSafetyMarginTokens: 50,
+    });
+    provider.capabilities = {
+      imageInput: true,
+      imageTokensPerImage: DEFAULT_IMAGE_INPUT_TOKENS,
+    };
+    store.seed('s1', [
+      { role: 'user', content: 'look' },
+      {
+        role: 'tool',
+        toolCallId: 'call-image',
+        content: 'tiny image',
+        isError: false,
+        contentBlocks: [{
+          type: 'image',
+          mimeType: 'image/png',
+          data: Buffer.alloc(16, 5).toString('base64'),
+        }],
+      },
+    ]);
+    provider.enqueueEvents(textEvents('should not be sent'));
+    const outcome = await runtime
+      .submit({ sessionId: 's1', requestId: 'r1', text: 'continue' })
+      .then(handle => handle.done);
+    expect(outcome.status).toBe('failed');
+    expect(outcome.error?.code).toBe('CONTEXT_BUDGET_EXCEEDED');
+    expect(provider.requests).toHaveLength(0);
   });
 
   it('keeps image base64 out of compaction summaries while preserving blocks for rich providers', () => {
@@ -212,8 +249,8 @@ describe('rich tool results', () => {
     const summaryInput = renderSummaryInput(history, null, DEFAULT_COMPACTION_CONFIG);
     expect(summaryInput).not.toContain(data);
     expect(summaryInput).toContain('[image image/png, 128 bytes]');
-    // Blocks stay available to a rich provider; the text-only DeepSeek
-    // adapter has its own projection test that proves base64 never leaves.
+    // Blocks stay available to a rich provider; the DeepSeek adapter has
+    // model-specific projection tests for both text fallback and image parts.
     const projection = buildModelMessages(history, null);
     expect(projection.at(-1)).toMatchObject({
       role: 'tool',

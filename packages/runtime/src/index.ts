@@ -78,8 +78,18 @@ export type {
   ToolResult,
   ToolRegistry,
 } from './ports/tools.js';
-export type { ProviderRequest, ProviderEvent, Provider } from './ports/provider.js';
 export type { InstructionSource } from './ports/instructions.js';
+export type {
+  ProviderRequest,
+  ProviderEvent,
+  Provider,
+  ProviderCapabilities,
+} from './ports/provider.js';
+export {
+  DEFAULT_IMAGE_INPUT_TOKENS,
+  providerAcceptsImages,
+  providerImageTokensPerImage,
+} from './ports/provider.js';
 export type { Clock, IdFactory } from './ports/clock.js';
 export { systemClock, systemIds } from './ports/clock.js';
 
@@ -100,9 +110,13 @@ export {
   DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS,
   DEFAULT_DEEPSEEK_REASONING_EFFORT,
   DEFAULT_DEEPSEEK_THINKING,
+  DEEPSEEK_MAX_IMAGE_BYTES,
+  DEEPSEEK_MAX_REQUEST_BYTES,
+  DEEPSEEK_VISION_MODELS,
   createDeepSeekProvider,
 } from './provider/deepseek.js';
 export type {
+  DeepSeekImageSupport,
   DeepSeekProviderConfig,
   DeepSeekReasoningEffort,
   DeepSeekThinkingMode,

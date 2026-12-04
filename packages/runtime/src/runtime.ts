@@ -22,6 +22,7 @@ import { ProviderError, RuntimeError, isAbortError, serializeError } from './dom
 import { assertAssistantMessage } from './domain/assistant-turn.js';
 import type { SessionSnapshot, Store } from './ports/store.js';
 import type { Provider, ProviderRequest } from './ports/provider.js';
+import { providerImageTokensPerImage } from './ports/provider.js';
 import type { ToolDefinition, ToolRegistry, PreparedToolCall, ToolResult } from './ports/tools.js';
 import type { InstructionSource } from './ports/instructions.js';
 import type { Clock, IdFactory } from './ports/clock.js';
@@ -672,6 +673,11 @@ export class AgentRuntime {
     return next;
   }
 
+  /** Zero unless the provider declares image input for the selected model. */
+  private imageTokensPerImage(): number {
+    return providerImageTokensPerImage(this.provider.capabilities, this.config.model);
+  }
+
   private measureContextBudget(
     history: readonly HistoryMessage[],
     checkpoint: CompactionCheckpoint | null,
@@ -680,7 +686,10 @@ export class AgentRuntime {
   ): ContextBudget {
     const projection = buildModelMessages(history, checkpoint);
     const includeAllReasoning = tools.length > 0;
-    const projectionTokens = estimateMessagesTokens(projection, { includeAllReasoning });
+    const projectionTokens = estimateMessagesTokens(projection, {
+      includeAllReasoning,
+      imageTokensPerImage: this.imageTokensPerImage(),
+    });
     const instructionTokens = estimateTokens(instructions);
     const toolTokens = estimateToolDefinitionsTokens(tools);
     const inputTokens = projectionTokens + instructionTokens + toolTokens;
@@ -717,6 +726,7 @@ export class AgentRuntime {
       allowEmptyTail: true,
       maxRetainedTokens,
       includeAllReasoning: tools.length > 0,
+      imageTokensPerImage: this.imageTokensPerImage(),
     });
 
     if (!plan.ok) {
@@ -1171,7 +1181,9 @@ export class AgentRuntime {
     snapshot: SessionSnapshot,
   ): Promise<void> {
     try {
-      const plan = planCompaction(snapshot.messages, snapshot.checkpoint, this.config.compaction);
+      const plan = planCompaction(snapshot.messages, snapshot.checkpoint, this.config.compaction, {
+        imageTokensPerImage: this.imageTokensPerImage(),
+      });
       if (!plan.ok) {
         await this.emitCompactionEvent(state, {
           ...this.compactionEventBase(state),
