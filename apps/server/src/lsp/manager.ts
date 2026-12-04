@@ -96,6 +96,7 @@ export class LspManager {
         : client === null ? 'connecting' : client.state;
       statuses.push({
         serverId: separator === -1 ? key : key.slice(0, separator),
+        version: client?.server.version ?? null,
         root: separator === -1 ? '' : key.slice(separator + 1),
         state,
         pid: this.#closed ? null : client?.pid ?? null,

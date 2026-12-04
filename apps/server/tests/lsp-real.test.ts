@@ -109,6 +109,7 @@ test('TypeScript cross-file definition, hover, references and implementation fol
     assert.equal(connected.length, 1);
     assert.equal(connected[0]?.state, 'ready', connected[0]?.error ?? 'no error');
     assert.equal(connected[0]?.serverId, 'typescript-language-server');
+    assert.equal(connected[0]?.version, '6.0.1');
     const pid = connected[0]?.pid ?? null;
     assert.equal(alive(pid), true);
 
@@ -167,6 +168,27 @@ test('TypeScript cross-file definition, hover, references and implementation fol
   }
 });
 
+test('bundled TypeScript fallback starts without a workspace TypeScript install', { timeout: 120_000 }, async () => {
+  const root = workspace();
+  const lib = 'export const fallbackValue = 99;\n';
+  const use = "import { fallbackValue } from './lib';\n\nconsole.log(fallbackValue);\n";
+  write(root, 'src/lib.ts', lib);
+  write(root, 'src/use.ts', use);
+  const registry = createLspTools({ workspace: root, requestTimeoutMs: 60_000 });
+  try {
+    const connected = await registry.connect({ path: 'src/use.ts' });
+    assert.equal(connected[0]?.state, 'ready', connected[0]?.error ?? 'no error');
+    assert.equal(connected[0]?.version, '6.0.1');
+    const position = positionOf(use, 'fallbackValue', 1);
+    const definition = await invoke(registry, 'lsp_definition', {
+      path: 'src/use.ts', line: position.line, character: position.character,
+    });
+    assert.equal(definition.isError, false, definition.content);
+    assert.match(definition.content, /src\/lib\.ts/);
+  } finally {
+    await registry.close();
+  }
+});
 test('Python cross-file definition, hover, references and implementation follow edits', { timeout: 180_000 }, async () => {
   const root = workspace();
   const models = [
@@ -209,6 +231,7 @@ test('Python cross-file definition, hover, references and implementation follow 
     assert.equal(connected.length, 1);
     assert.equal(connected[0]?.state, 'ready', connected[0]?.error ?? 'no error');
     assert.equal(connected[0]?.serverId, 'pyright');
+    assert.equal(connected[0]?.version, '1.1.414');
 
     const repoPosition = positionOf(service, 'Repository');
     const definition = await invoke(registry, 'lsp_definition', {

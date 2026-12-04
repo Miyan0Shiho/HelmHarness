@@ -37,7 +37,8 @@ await lsp.close(); // 发送 didClose/shutdown/exit，超时后终止子进程�
 
 ## 服务器与项目根
 
-- 内建固定 server：`typescript-language-server` 6.0.1、`pyright` 1.1.414。用 `process.execPath` 加包内入口启动，不依赖全局 PATH，也不允许项目文件指定命令。
+- 内建固定 server：`typescript-language-server` 6.0.1、`pyright` 1.1.414。用 `process.execPath` 加包内入口启动，不依赖全局 PATH，也不允许项目文件指定命令。`status()` 的 `version` 来自已安装包。
+- TypeScript server 优先使用项目内 `typescript`；项目未安装时回退到仓库 `typescript` 6 的 `lib/tsserver.js`。可信自定义 server 仍可显式传 `--tsserver-path`。
 - 项目根按文件上溯查找固定标记：TS/JS 为 `tsconfig.json`、`jsconfig.json`、`package.json`；Python 为 `pyrightconfig.json`、`pyproject.toml`、`setup.py`、`setup.cfg`、`requirements.txt`。标记只做存在性检查，不执行内容。
 - 每个 `(server, root)` 一个 stdio 连接；同一 root 首次查询会预打开最多 200 个受支持源文件（跳过 `node_modules`、`.git`、构建目录和符号链接），以保证跨文件结果不依赖查询顺序。
 - 文档同步使用 full-text `didOpen`/`didChange`/`didClose`；每次查询重新读取查询文件，并刷新已记录依赖的 mtime 变化，因此修改后的内容与位置会反映到下一次结果。
