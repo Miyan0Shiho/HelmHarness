@@ -6,7 +6,7 @@
 
 用户已明确启动持续开发，要求遵守工程纪律、做好 Git、大部分任务交给 DeepSeek Harness。全量范围与验收见 [v0.2.0 开发与验收](v0.2.0.md)。主 Codex 负责方案和接口、分工跟进、整合与独立核验。基线 a3ee04a、工作树干净；尚无 v0.2.0 能力被声明完成。先在隔离 worktree 分工工具结果边界、文件/进程工具、规则/Skills，以及浏览器/桌面的关键预实验；真实模型旧授权已耗尽，禁止沿用旧额度。
 
-范围检查点 `080ca60` 已提交，首批下表四个会话均经 HUD 核实 running，创建时显式 `deepseek-account/deepseek-flash` + `low`（实际请求头尚未核实）。工作目录在 `../.worktrees/HelmHarness/` 下，均从 080ca60 派生。HUD 接受的项目目录必须按它返回的 `~/Desktop/job-prep/02-projects/HelmHarness` 原样传入；绝对路径被拒且未投递后，已用正确格式成功创建，没有重复派发。回报目标为当前聊天 `01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
+范围检查点 `080ca60` 已提交，下表八个会话均经 HUD 核实 running，创建时显式 `deepseek-account/deepseek-flash` + `low`（实际请求头尚未核实）。工作目录在 `../.worktrees/HelmHarness/` 下，前四项从 080ca60 派生，后四项从 6a595c7 派生。HUD 接受的项目目录必须按它返回的 `~/Desktop/job-prep/02-projects/HelmHarness` 原样传入；绝对路径被拒且未投递后，已用正确格式成功创建，没有重复派发。回报目标为当前聊天 `01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
 
 | 任务 | DeepSeek 会话 | worktree / 分支 | 状态 |
 | --- | --- | --- | --- |
@@ -14,8 +14,16 @@
 | 文件搜索编辑、后台进程任务 | session-dc654de6-a3ff-4762-a28f-ac46c71a2139 | v02-local-tools / codex/v02-local-tools | 已确认开工 |
 | AGENTS 与 Skills 发现/激活 | session-9c52ec11-ae97-43e4-b50a-0a859ca64865 | v02-skills / codex/v02-skills | 已确认开工 |
 | 浏览器同实例、接管预实验及桌面接入核查 | session-8b62452c-5afd-4421-ab9b-1cbd9691b15d | v02-browser / codex/v02-browser | 已确认开工 |
+| MCP 客户端与真实本地服务测试 | session-32ec670e-d9b9-4027-a1a5-cf69bbd883e6 | v02-mcp / codex/v02-mcp | 已确认开工 |
+| 目标持久化、工具与续行 driver | session-e98e30b9-7829-4415-a0ae-6f5b6a58dae0 | v02-goals / codex/v02-goals | 已确认开工 |
+| TS/JS 与 Python LSP 导航 | session-7e69f255-c995-44c4-bd50-cdaaa4fef96e | v02-lsp / codex/v02-lsp | 已确认开工 |
+| 官方搜索与抓取工具 | session-9a2bc874-e9d5-4bcf-858f-4608897b5e2c | v02-web-tools / codex/v02-web-tools | 已确认开工 |
 
-主正在复跑 Node 26 基线并统一 MCP 依赖，随后分派 MCP 适配；LSP、持续目标、桌面实际执行与前端接入仍属未完成范围。系统默认 Node 23，开发检查必须前置开发说明中已核实的隔离 Node 26 路径，已队列同步四位执行者，不改全局 Node。
+Node 26 基线已完整通过 pnpm check（Runtime56+server63、类型、架构正负例与文档）。首次误用默认 Node23 的检查虽也退出0，但不作为指定运行环境的证据；已用26重跑。开发检查必须前置开发说明中已核实的隔离 Node 26 路径，已同步执行者，不改全局 Node。官方 MCP SDK 1.32.2 已固定于6a595c7；其余新依赖由主统一锁文件。
+
+主新增动态 InstructionSource 内核端口：每个模型步骤读取当前规则和激活技能，预算/请求使用同一个快照，不写入持久历史。Node26下 Runtime59项通过（含3项新行为：激活→自动压缩→后续轮仍保留指令、指令扩张超限前阻断、指令加载期间取消不产生迟到模型请求），Runtime类型与架构正负例通过。Skills服务模块仍待独立分支交付和整合，不能把端口测试当作Skill端到端完成。
+
+主在2026-12-04核实当前官方文档：Search/Fetch有独立`/v1/tools/search`、`/v1/tools/fetch`端点，`deepseek-flash`支持user/system/tool中的图片块。已同步丰富结果执行者补齐现有文本adapter的图像wire投影，而不是把文本fallback误记为模型不支持视觉。只查公开文档，零真实产品模型/搜索/抓取计费请求。桌面实际执行、浏览器面板、前端配置与完整路径仍未交付。
 
 ## v0.1.0 验收结果
 

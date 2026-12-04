@@ -23,6 +23,7 @@ import { assertAssistantMessage } from './domain/assistant-turn.js';
 import type { SessionSnapshot, Store } from './ports/store.js';
 import type { Provider, ProviderRequest } from './ports/provider.js';
 import type { ToolDefinition, ToolRegistry, PreparedToolCall, ToolResult } from './ports/tools.js';
+import type { InstructionSource } from './ports/instructions.js';
 import type { Clock, IdFactory } from './ports/clock.js';
 import { systemClock, systemIds } from './ports/clock.js';
 import {
@@ -122,6 +123,7 @@ export interface RuntimeDeps {
   readonly store: Store;
   readonly provider: Provider;
   readonly tools: ToolRegistry;
+  readonly instructions?: InstructionSource;
   readonly clock?: Clock;
   readonly ids?: IdFactory;
   readonly config?: RuntimeConfigOverrides;
@@ -204,6 +206,7 @@ export class AgentRuntime {
   private readonly store: Store;
   private readonly provider: Provider;
   private readonly tools: ToolRegistry;
+  private readonly instructions: InstructionSource | undefined;
   private readonly clock: Clock;
   private readonly ids: IdFactory;
   private readonly config: RuntimeConfig;
@@ -223,6 +226,7 @@ export class AgentRuntime {
     this.store = deps.store;
     this.provider = deps.provider;
     this.tools = deps.tools;
+    this.instructions = deps.instructions;
     this.clock = deps.clock ?? systemClock;
     this.ids = deps.ids ?? systemIds;
     const overrides = deps.config ?? {};
@@ -590,11 +594,21 @@ export class AgentRuntime {
         return;
       }
 
-      checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools);
+      // Take one snapshot for both the hard budget and this request. A skill
+      // activated by the preceding tool is visible immediately on the next step.
+      const additional = await this.instructions?.load({
+        sessionId: run.sessionId, runId: run.runId, signal: run.abort.signal,
+      });
+      if (run.stopRequested) {
+        await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
+        return;
+      }
+      const instructions = additional ? `${this.config.systemPrompt}\n\n${additional}` : this.config.systemPrompt;
+      checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools, instructions);
       const messages = buildModelMessages(history, checkpoint);
       const turn = await this.consumeProvider(run, {
         model: this.config.model,
-        instructions: this.config.systemPrompt,
+        instructions,
         messages,
         tools,
       });
@@ -626,8 +640,9 @@ export class AgentRuntime {
     history: readonly HistoryMessage[],
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
+    instructions: string,
   ): Promise<CompactionCheckpoint | null> {
-    const budget = this.measureContextBudget(history, checkpoint, tools);
+    const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
     if (budget.inputTokens <= budget.availableInputTokens) return checkpoint;
 
     const availableProjectionTokens =
@@ -647,7 +662,7 @@ export class AgentRuntime {
       budget,
       maxRetainedTokens,
     );
-    const after = this.measureContextBudget(history, next, tools);
+    const after = this.measureContextBudget(history, next, tools, instructions);
     if (after.inputTokens > after.availableInputTokens) {
       throw this.budgetError('still_over', after, {
         previousInputTokens: budget.inputTokens,
@@ -660,11 +675,12 @@ export class AgentRuntime {
     history: readonly HistoryMessage[],
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
+    instructions: string,
   ): ContextBudget {
     const projection = buildModelMessages(history, checkpoint);
     const includeAllReasoning = tools.length > 0;
     const projectionTokens = estimateMessagesTokens(projection, { includeAllReasoning });
-    const instructionTokens = estimateTokens(this.config.systemPrompt);
+    const instructionTokens = estimateTokens(instructions);
     const toolTokens = estimateToolDefinitionsTokens(tools);
     const inputTokens = projectionTokens + instructionTokens + toolTokens;
     const availableInputTokens =

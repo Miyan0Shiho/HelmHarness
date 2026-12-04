@@ -63,6 +63,7 @@ export type {
   ToolRegistry,
 } from './ports/tools.js';
 export type { ProviderRequest, ProviderEvent, Provider } from './ports/provider.js';
+export type { InstructionSource } from './ports/instructions.js';
 export type { Clock, IdFactory } from './ports/clock.js';
 export { systemClock, systemIds } from './ports/clock.js';
 
