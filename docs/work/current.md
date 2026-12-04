@@ -19,6 +19,7 @@
 | TS/JS 与 Python LSP 导航 | session-7e69f255-c995-44c4-bd50-cdaaa4fef96e | v02-lsp / codex/v02-lsp | 已确认开工 |
 | 官方搜索与抓取工具 | session-9a2bc874-e9d5-4bcf-858f-4608897b5e2c | v02-web-tools / codex/v02-web-tools | 已确认开工 |
 | macOS 原生桌面工具与 helper | session-f1352243-7a31-4c90-8e1e-b942ae80fed6 | v02-desktop / codex/v02-desktop | 已确认开工 |
+| DSH原生浏览器面板与UI协议 | session-452e9fb3-ed63-411e-95d8-740ff951fb7e | v02-browser-panel / codex/v02-browser-panel | 已投递，待确认开工 |
 
 Node 26 基线已完整通过 pnpm check（Runtime56+server63、类型、架构正负例与文档）。首次误用默认 Node23 的检查虽也退出0，但不作为指定运行环境的证据；已用26重跑。开发检查必须前置开发说明中已核实的隔离 Node 26 路径，已同步执行者，不改全局 Node。官方 MCP SDK 1.32.2 已固定于6a595c7；其余新依赖由主统一锁文件。
 
@@ -41,6 +42,10 @@ MCP 424b7fe与Web 9b8d6d2已分别以73dde9f、0c91257整合。主独立运行�
 工具边界bd86c60与本地工具96b8cae已分别以f1057a1、cfd83dd整合：丰富结果类型/校验/SQLite/DSH投影、组合registry、glob/grep/edit/apply_patch与task_start/read/input/wait/stop/list。主独立Node26 Runtime65项全过；组合/存储/DSH/本地工具/服务选择集69项全过，不将选择集称为服务端全量。主修正组合prepare重新刷新目录的问题，新增发布快照的提供者保持测试；会话资源接入local.close并跨provider替换保留manager，真实服务后台sleep进程经审批启动、换模型后仍可列出、service.close后PID不存在；两项新增整合测试通过，服务类型通过。
 
 工具待修已由主反馈原执行者：apply_patch prepare仍启动git --check并写临时文件，需移至审批后；补丁执行与task_wait/input的取消应及时生效；不能无依据宣称git失败/取消已回滚全部文件；环形日志丢旧输出需增加有明确磁盘上限的spool回读。真实图像wire投影仍待原核心执行者，文本fallback不作为视觉能力。以上未闭合前不能通过完整工具验收。目标a10b4b4已有提交待审，浏览器dd7580a/49716bc已有提交且控制语义增量仍在开发；LSP、桌面继续隔离分支推进。
+
+浏览器dd7580a与49716bc已分别以43b5a97、1f98b05整合，主独立运行browser.test.ts 5项通过；这仍是controller/工具边界检查，不能冒充真实应用面板验收。底层执行者继续处理接管排空/归还观察/真实输入取消及工具深度。新建browser-panel worktree从1f98b05派生，由独立DeepSeek执行者制作原生右侧栏、地址/标签/接管/输入与流视图，先交纯类型权威API契约 `apps/web/shared/browser-contract.ts` 供主接后端。允许先用协议fixture完成真实DSH渲染验证，必须标明受控UI证据，随后仍须真实BrowserController+服务复测。采用已有DSH视觉语言和界面设计技能，主安排两位不同执行者审查、轮间修改与性能/真实操作验收，不在界面未交付前声明设计流程完成。
+
+最近HUD核对时目标、Skills和Web执行者已idle，其余底层任务running；未为等待创建定时任务或重复开工。浏览器面板为新具体任务，不复用上述长上下文做无关开发。当前主检查点36d2fb1保留工具快照修复和进程释放证据；浏览器两个提交在其后，主工作树保持可回滚。
 
 主实际检查本机为8GB内存、并行验证时load约32；已向重编译/测试任务执行者队列同步收窄相关检查，Vitest/Node测试各并发1、Swift编译并发2。已运行命令继续观察原句柄，不因观测超时重复启动。主在模块整合后统一全仓复验。
 
