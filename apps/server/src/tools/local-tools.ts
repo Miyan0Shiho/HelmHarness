@@ -441,8 +441,8 @@ function formatTaskView(view: ProcessTaskView): string {
     'name: ' + view.name,
     'command: ' + view.command,
     'cwd: ' + view.cwd,
-    'output: ' + view.totalOutputBytes + ' bytes' +
-      (view.droppedOutputBytes > 0 ? ' (' + view.droppedOutputBytes + ' dropped from front)' : ''),
+    'output: ' + view.totalOutputBytes + ' bytes (stored ' + view.storedOutputBytes +
+      (view.discardedOutputBytes > 0 ? ', ' + view.discardedOutputBytes + ' not stored after the log cap' : '') + ')',
   ];
   if (view.exitCode !== null) lines.push('exit code: ' + view.exitCode);
   if (view.signal !== null) lines.push('signal: ' + view.signal);
@@ -454,8 +454,12 @@ function formatTaskView(view: ProcessTaskView): string {
 
 function formatTaskPage(view: ProcessTaskView, page: TaskOutputPage): string {
   const lines = [formatTaskView(view)];
-  lines.push('output range: offset ' + page.offset + ', next offset ' + page.nextOffset);
-  if (page.droppedBefore) lines.push('(earlier output has already been dropped from the log)');
+  lines.push(
+    'log range: offset ' + page.offset + ', next offset ' + page.nextOffset +
+    '; stored ' + page.storedBytes + ' of ' + page.totalBytes + ' bytes',
+  );
+  if (page.beyondStored) lines.push('(offset is beyond the stored log; later output was not stored)');
+  if (page.error !== null) lines.push('log error: ' + page.error);
   lines.push('--- output ---');
   lines.push(page.text.length > 0 ? page.text : '(no output at this offset)');
   return lines.join('\n');
@@ -471,8 +475,18 @@ export interface CreateLocalToolsOptions {
   readonly defaultTimeoutMs?: number;
   readonly maxTimeoutMs?: number;
   readonly maxOutputBytes?: number;
-  /** Retained output per background task; older bytes are dropped but the task keeps running. */
+  /** Deprecated alias for maxTaskLogBytes. */
   readonly maxTaskOutputBytes?: number;
+  /** Per-task spool cap. After it, later output is counted but not stored; the task keeps running. */
+  readonly maxTaskLogBytes?: number;
+  /** Session-wide spool cap shared by all task logs in this registry. */
+  readonly maxTaskLogTotalBytes?: number;
+  /** Explicit per-session log root; omitted logs go to a private OS temp directory. */
+  readonly taskLogDir?: string;
+  /** Service data directory; derives tempDir and taskLogDir when those are omitted. */
+  readonly dataDir?: string;
+  /** Explicit directory for transient patch files; omitted uses a private OS temp directory. */
+  readonly tempDir?: string;
   readonly maxTasks?: number;
   readonly taskGraceMs?: number;
   readonly maxTaskInputBytes?: number;
@@ -494,6 +508,7 @@ export class LocalToolRegistry implements ToolRegistry {
   readonly #environment: NodeJS.ProcessEnv;
   readonly #shellPath: string;
   readonly #gitPath: string;
+  readonly #tempDir: string | null;
   readonly #defaultTimeoutMs: number;
   readonly #maxTimeoutMs: number;
   readonly #maxOutputBytes: number;
@@ -513,12 +528,20 @@ export class LocalToolRegistry implements ToolRegistry {
     if (!Number.isInteger(maxOutputBytes) || maxOutputBytes < 1024) {
       throw new ToolInputError('maxOutputBytes must be an integer of at least 1024.', ['maxOutputBytes']);
     }
-    const maxTaskOutputBytes = options.maxTaskOutputBytes ?? Math.max(maxOutputBytes, MAX_TASK_OUTPUT_BYTES);
+    const maxTaskLogBytes = options.maxTaskLogBytes ?? options.maxTaskOutputBytes
+      ?? Math.max(maxOutputBytes, MAX_TASK_OUTPUT_BYTES);
     const maxTasks = options.maxTasks ?? 16;
     const taskGraceMs = options.taskGraceMs ?? 1000;
     const maxTaskInputBytes = options.maxTaskInputBytes ?? MAX_TASK_INPUT_BYTES;
-    if (!Number.isInteger(maxTaskOutputBytes) || maxTaskOutputBytes < 1024) {
-      throw new ToolInputError('maxTaskOutputBytes must be an integer of at least 1024.', ['maxTaskOutputBytes']);
+    const maxTaskLogTotalBytes = options.maxTaskLogTotalBytes ?? maxTaskLogBytes * maxTasks;
+    if (!Number.isInteger(maxTaskLogBytes) || maxTaskLogBytes < 1024) {
+      throw new ToolInputError('maxTaskLogBytes must be an integer of at least 1024.', ['maxTaskLogBytes']);
+    }
+    if (!Number.isInteger(maxTaskLogTotalBytes) || maxTaskLogTotalBytes < maxTaskLogBytes) {
+      throw new ToolInputError(
+        'maxTaskLogTotalBytes must be an integer of at least maxTaskLogBytes.',
+        ['maxTaskLogTotalBytes'],
+      );
     }
     if (!Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > 256) {
       throw new ToolInputError('maxTasks must be an integer between 1 and 256.', ['maxTasks']);
@@ -533,6 +556,9 @@ export class LocalToolRegistry implements ToolRegistry {
     this.#environment = options.environment ?? process.env;
     this.#shellPath = options.shellPath ?? '/bin/sh';
     this.#gitPath = options.gitPath ?? 'git';
+    this.#tempDir = options.tempDir ?? (options.dataDir === undefined ? null : join(options.dataDir, 'tmp'));
+    const taskLogDir = options.taskLogDir
+      ?? (options.dataDir === undefined ? null : join(options.dataDir, 'task-logs'));
     this.#defaultTimeoutMs = defaultTimeoutMs;
     this.#maxTimeoutMs = maxTimeoutMs;
     this.#maxOutputBytes = maxOutputBytes;
@@ -541,10 +567,12 @@ export class LocalToolRegistry implements ToolRegistry {
     this.#tasks = new ProcessTaskManager({
       shellPath: this.#shellPath,
       environment: taskEnvironment,
-      maxOutputBytes: maxTaskOutputBytes,
       maxTasks,
       graceMs: taskGraceMs,
       maxInputBytes: maxTaskInputBytes,
+      logRoot: taskLogDir,
+      maxLogBytes: maxTaskLogBytes,
+      maxLogTotalBytes: maxTaskLogTotalBytes,
     });
   }
 
@@ -688,16 +716,9 @@ export class LocalToolRegistry implements ToolRegistry {
       }
       case 'apply_patch': {
         const parsed = parseToolInput(ApplyPatchInput, 'apply_patch', input);
+        // Approval must precede every side effect: only parse and snapshot here.
+        // git apply --check and git apply both run in execute().
         const plans = planPatch(parsed.patch, this.#guard, MAX_READ_BYTES);
-        const environment: NodeJS.ProcessEnv = { ...this.#environment };
-        stripProviderKeys(environment);
-        const check = await runGitApply({
-          patch: parsed.patch, workspace: this.#guard.workspace, environment,
-          gitPath: this.#gitPath, checkOnly: true, timeoutMs: 30_000,
-        });
-        if (!check.ok) {
-          throw new ToolInputError('Patch does not apply: ' + (check.output || 'git apply rejected the patch.'), ['patch']);
-        }
         this.#prepared.set(call.id, { tool: 'apply_patch', patch: parsed.patch, plans });
         return { call, input: { patch: parsed.patch } };
       }
@@ -796,15 +817,15 @@ export class LocalToolRegistry implements ToolRegistry {
         case 'edit':
           return this.#edit(state, this.#recheckSource(state));
         case 'apply_patch':
-          return await this.#applyPatch(state);
+          return await this.#applyPatch(state, context.signal);
         case 'task_start':
           return await this.#taskStart(state, this.#recheckCwd(state), context.signal);
         case 'task_read':
           return this.#taskRead(state);
         case 'task_input':
-          return await this.#taskInput(state);
+          return await this.#taskInput(state, context.signal);
         case 'task_wait':
-          return await this.#taskWait(state);
+          return await this.#taskWait(state, context.signal);
         case 'task_stop':
           return await this.#taskStop(state);
         case 'task_list':
@@ -1036,27 +1057,65 @@ export class LocalToolRegistry implements ToolRegistry {
     };
   }
 
-  async #applyPatch(state: Extract<PreparedState, { tool: 'apply_patch' }>): Promise<ToolResult> {
+  async #applyPatch(
+    state: Extract<PreparedState, { tool: 'apply_patch' }>,
+    signal: AbortSignal,
+  ): Promise<ToolResult> {
+    if (signal.aborted) return errorResult('Patch cancelled before execution; no files were changed.');
     try {
       this.#assertPatchCurrent(state.plans);
     } catch (error) {
-      return errorResult(errorMessage(error) + ' No change was written.');
+      return errorResult(errorMessage(error) + ' No files were changed.');
     }
     const environment: NodeJS.ProcessEnv = { ...this.#environment };
     stripProviderKeys(environment);
-    const check = await runGitApply({
-      patch: state.patch, workspace: this.#guard.workspace, environment,
-      gitPath: this.#gitPath, checkOnly: true, timeoutMs: 30_000,
-    });
-    if (!check.ok) {
-      return errorResult('Patch no longer applies: ' + (check.output || 'git apply rejected the patch.'));
+    let check;
+    try {
+      check = await runGitApply({
+        patch: state.patch, workspace: this.#guard.workspace, environment,
+        gitPath: this.#gitPath, checkOnly: true, timeoutMs: 30_000, signal, tempDir: this.#tempDir,
+      });
+    } catch (error) {
+      return errorResult('git apply could not start; no files were changed. ' + errorMessage(error));
     }
-    const applied = await runGitApply({
-      patch: state.patch, workspace: this.#guard.workspace, environment,
-      gitPath: this.#gitPath, checkOnly: false, timeoutMs: 30_000,
-    });
+    if (check.aborted) {
+      return errorResult(
+        'Patch validation was cancelled before any write; no files were changed.' +
+        (check.output.length > 0 ? '\n' + check.output : ''),
+      );
+    }
+    if (!check.ok) {
+      return errorResult(
+        'Patch does not apply; git apply --check made no changes.' +
+        (check.output.length > 0 ? '\n' + check.output : ''),
+      );
+    }
+    if (signal.aborted) return errorResult('Patch cancelled before apply; no files were changed.');
+    try {
+      this.#assertPatchCurrent(state.plans);
+    } catch (error) {
+      return errorResult(errorMessage(error) + ' No files were changed.');
+    }
+    let applied;
+    try {
+      applied = await runGitApply({
+        patch: state.patch, workspace: this.#guard.workspace, environment,
+        gitPath: this.#gitPath, checkOnly: false, timeoutMs: 30_000, signal, tempDir: this.#tempDir,
+      });
+    } catch (error) {
+      return errorResult('git apply could not start; no files were changed. ' + errorMessage(error));
+    }
+    if (applied.aborted) {
+      return errorResult(
+        'Patch was cancelled after git apply started. On-disk changes are unverified and may be partial.' +
+        (applied.output.length > 0 ? '\n' + applied.output : ''),
+      );
+    }
     if (!applied.ok) {
-      return errorResult('Patch failed and git apply rolled back all files: ' + (applied.output || 'unknown error'));
+      return errorResult(
+        'git apply reported failure. On-disk changes are unverified and may be partial.' +
+        (applied.output.length > 0 ? '\n' + applied.output : ''),
+      );
     }
     return { content: 'Applied patch: ' + describePatchPlan(state.plans) + '.', isError: false };
   }
@@ -1128,9 +1187,12 @@ export class LocalToolRegistry implements ToolRegistry {
     }
   }
 
-  async #taskInput(state: Extract<PreparedState, { tool: 'task_input' }>): Promise<ToolResult> {
+  async #taskInput(
+    state: Extract<PreparedState, { tool: 'task_input' }>,
+    signal: AbortSignal,
+  ): Promise<ToolResult> {
     try {
-      const view = await this.#tasks.input(state.taskId, state.text, state.eof);
+      const view = await this.#tasks.input(state.taskId, state.text, state.eof, signal);
       return {
         content:
           'Wrote ' + Buffer.byteLength(state.text, 'utf8') + ' byte(s) to task ' + state.taskId + ' stdin' +
@@ -1142,10 +1204,20 @@ export class LocalToolRegistry implements ToolRegistry {
     }
   }
 
-  async #taskWait(state: Extract<PreparedState, { tool: 'task_wait' }>): Promise<ToolResult> {
+  async #taskWait(
+    state: Extract<PreparedState, { tool: 'task_wait' }>,
+    signal: AbortSignal,
+  ): Promise<ToolResult> {
     try {
-      await this.#tasks.wait(state.taskId, state.timeoutMs);
+      const initial = this.#tasks.read(state.taskId, state.offset, state.limit);
+      if (signal.aborted && initial.task.status === 'running') {
+        return errorResult('Wait cancelled before it started; the task continues.\n' + formatTaskPage(initial.task, initial));
+      }
+      const view = await this.#tasks.wait(state.taskId, state.timeoutMs, signal);
       const page = this.#tasks.read(state.taskId, state.offset, state.limit);
+      if (signal.aborted && view.status === 'running') {
+        return errorResult('Wait cancelled; the task continues.\n' + formatTaskPage(page.task, page));
+      }
       return { content: formatTaskPage(page.task, page), isError: false };
     } catch (error) {
       return errorResult(errorMessage(error));

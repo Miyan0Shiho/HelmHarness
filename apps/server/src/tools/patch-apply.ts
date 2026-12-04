@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { lstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { ToolInputError } from '@helmharness/runtime';
@@ -183,6 +183,8 @@ export function planPatch(
 
 export interface GitApplyResult {
   readonly ok: boolean;
+  /** The caller cancelled the run; the process was killed and awaited. */
+  readonly aborted: boolean;
   readonly output: string;
 }
 
@@ -190,6 +192,11 @@ export interface GitApplyResult {
  * Run the mature git-apply engine. `--check` performs validation only and is
  * safe before approval. The patch file lives in the OS temp directory, never
  * in the workspace; provider credentials are stripped by the caller.
+ *
+ * Cancellation kills the git process group with SIGKILL and waits for its
+ * close event (a short fallback only guards an unresponsive child). A
+ * cancelled actual apply may have reached the filesystem, so callers must not
+ * report it as a rollback.
  */
 export async function runGitApply(options: {
   readonly patch: string;
@@ -198,17 +205,66 @@ export async function runGitApply(options: {
   readonly gitPath: string;
   readonly checkOnly: boolean;
   readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+  readonly tempDir: string | null;
 }): Promise<GitApplyResult> {
-  const directory = mkdtempSync(join(tmpdir(), 'helmharness-patch-'));
+  if (options.signal.aborted) return { ok: false, aborted: true, output: 'Cancelled before git started.' };
+  const root = options.tempDir === null ? tmpdir() : options.tempDir;
+  if (options.tempDir !== null) mkdirSync(options.tempDir, { recursive: true, mode: 0o700 });
+  const directory = mkdtempSync(join(root, 'helmharness-patch-'));
   const patchFile = join(directory, 'change.diff');
   try {
     writeFileSync(patchFile, options.patch, { mode: 0o600 });
+    if (options.signal.aborted) return { ok: false, aborted: true, output: 'Cancelled before git started.' };
     const args = ['apply', '--whitespace=nowarn'];
     if (options.checkOnly) args.push('--check');
     args.push(patchFile);
     return await new Promise<GitApplyResult>(resolvePromise => {
       let settled = false;
+      let aborted = false;
+      let timedOut = false;
       let output = '';
+      let timer: NodeJS.Timeout | null = null;
+      let killFallback: NodeJS.Timeout | null = null;
+      let settle: (result: GitApplyResult) => void = () => undefined;
+      const clearAll = () => {
+        if (timer !== null) clearTimeout(timer);
+        if (killFallback !== null) clearTimeout(killFallback);
+        options.signal.removeEventListener('abort', onAbort);
+      };
+      const finish = (result: GitApplyResult) => {
+        if (settled) return;
+        settled = true;
+        clearAll();
+        resolvePromise(result);
+      };
+      settle = finish;
+      const terminate = (reason: 'abort' | 'timeout') => {
+        if (settled || aborted || timedOut) return;
+        if (reason === 'abort') aborted = true;
+        else timedOut = true;
+        try {
+          if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
+          else child.kill('SIGKILL');
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // The process group is already gone.
+          }
+        }
+        killFallback = setTimeout(() => {
+          finish({
+            ok: false,
+            aborted,
+            output: aborted
+              ? 'git apply was cancelled; process exit was not observed.'
+              : 'git apply timed out after ' + options.timeoutMs + ' ms.',
+          });
+        }, 10_000);
+        killFallback.unref();
+      };
+      const onAbort = () => terminate('abort');
       const environment: NodeJS.ProcessEnv = { ...options.environment, GIT_TERMINAL_PROMPT: '0' };
       delete environment.GIT_DIR;
       delete environment.GIT_WORK_TREE;
@@ -217,23 +273,9 @@ export async function runGitApply(options: {
       const child = spawn(options.gitPath, args, {
         cwd: options.workspace,
         env: environment,
+        detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      const timer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // The child is already gone.
-        }
-        settle({ ok: false, output: 'git apply timed out after ' + options.timeoutMs + ' ms.' });
-      }, options.timeoutMs);
-      timer.unref();
-      const settle = (result: GitApplyResult) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolvePromise(result);
-      };
       const collect = (chunk: string) => {
         if (output.length < 65_536) output += chunk;
       };
@@ -241,10 +283,24 @@ export async function runGitApply(options: {
       child.stderr?.setEncoding('utf8');
       child.stdout?.on('data', collect);
       child.stderr?.on('data', collect);
-      child.on('error', error => settle({ ok: false, output: 'Failed to start git: ' + error.message }));
-      child.on('close', code => {
-        settle({ ok: code === 0, output: output.trim() });
+      child.on('error', error => {
+        finish({ ok: false, aborted, output: 'Failed to start git: ' + error.message });
       });
+      child.on('close', code => {
+        if (aborted) {
+          finish({ ok: false, aborted: true, output: (output + '\ngit apply was cancelled.').trim() });
+          return;
+        }
+        if (timedOut) {
+          finish({ ok: false, aborted: false, output: 'git apply timed out after ' + options.timeoutMs + ' ms.' });
+          return;
+        }
+        finish({ ok: code === 0, aborted: false, output: output.trim() });
+      });
+      timer = setTimeout(() => terminate('timeout'), options.timeoutMs);
+      timer.unref();
+      options.signal.addEventListener('abort', onAbort, { once: true });
+      if (options.signal.aborted) onAbort();
     });
   } finally {
     try {
