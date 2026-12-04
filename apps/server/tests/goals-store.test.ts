@@ -87,6 +87,8 @@ test('pause, resume, blocker and completion transitions are durable and completi
       action: { kind: 'pause' },
     });
     assert.equal(goal.status, 'paused');
+    assert.throws(() => create(f.store), (error: unknown) =>
+      error instanceof GoalStoreError && error.code === 'GOAL_EXISTS' && /resume/i.test(error.message) && /complete/i.test(error.message));
     goal = f.store.update({
       sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
       action: { kind: 'resume' },
@@ -170,9 +172,14 @@ test('goal tools are session-scoped, revision-checked and require completion evi
     const preparedCreate = await registry.prepare(call('create_goal', createArgs), createArgs);
     const created = await registry.execute(preparedCreate, context('session-a'));
     assert.equal(created.isError, false);
-    const body = JSON.parse(created.content) as { goal: { goalId: string; revision: number; status: string } };
+    const body = JSON.parse(created.content) as {
+      goal: { goalId: string; revision: number; status: string };
+      continuation: { configured: boolean; armed: boolean; detail?: string };
+    };
     assert.equal(body.goal.status, 'active');
     assert.equal(body.goal.revision, 1);
+    assert.deepEqual(body.continuation.configured, false);
+    assert.deepEqual(body.continuation.armed, false);
 
     const get = await registry.prepare(call('get_goal', {}), {});
     const read = await registry.execute(get, context('session-a'));
@@ -207,5 +214,90 @@ test('goal tools are session-scoped, revision-checked and require completion evi
     const conflict = await registry.execute(stale, context('session-a'));
     assert.equal(conflict.isError, true);
     assert.equal((JSON.parse(conflict.content) as { error: { code: string } }).error.code, 'GOAL_REVISION_CONFLICT');
+  } finally { f.close(); }
+});
+test('goal control hooks report real armed state after create and resume', async () => {
+  const f = fixture();
+  try {
+    const calls: string[] = [];
+    const registry = createGoalTools(f.store, {
+      onCreated: goal => {
+        calls.push('created:' + goal.goalId);
+        return { armed: true, detail: 'driver armed for continuation' };
+      },
+      onResumed: goal => {
+        calls.push('resumed:' + goal.goalId);
+        return { armed: true, detail: 'driver resumed' };
+      },
+    });
+    const createArgs = {
+      objective: 'Wire the control hook', userRequest: 'User: keep this goal running across rounds.',
+    };
+    const created = await registry.execute(
+      await registry.prepare(call('create_goal', createArgs), createArgs),
+      context('session-a'),
+    );
+    assert.equal(created.isError, false);
+    const createdBody = JSON.parse(created.content) as {
+      goal: { goalId: string; revision: number };
+      continuation: { configured: boolean; armed: boolean; detail?: string };
+    };
+    assert.equal(createdBody.continuation.configured, true);
+    assert.equal(createdBody.continuation.armed, true);
+    assert.equal(createdBody.continuation.detail, 'driver armed for continuation');
+    assert.deepEqual(calls, ['created:' + createdBody.goal.goalId]);
+
+    const pauseArgs = {
+      goalId: createdBody.goal.goalId, expectedRevision: createdBody.goal.revision, action: 'pause',
+    };
+    const paused = await registry.execute(
+      await registry.prepare(call('update_goal', pauseArgs), pauseArgs),
+      context('session-a'),
+    );
+    const pausedBody = JSON.parse(paused.content) as { goal: { revision: number }; continuation?: unknown };
+    assert.equal(pausedBody.continuation, undefined);
+    assert.deepEqual(calls, ['created:' + createdBody.goal.goalId]);
+
+    const resumeArgs = {
+      goalId: createdBody.goal.goalId, expectedRevision: pausedBody.goal.revision, action: 'resume',
+    };
+    const resumed = await registry.execute(
+      await registry.prepare(call('update_goal', resumeArgs), resumeArgs),
+      context('session-a'),
+    );
+    const resumedBody = JSON.parse(resumed.content) as {
+      continuation: { configured: boolean; armed: boolean; detail?: string };
+    };
+    assert.equal(resumedBody.continuation.configured, true);
+    assert.equal(resumedBody.continuation.armed, true);
+    assert.equal(resumedBody.continuation.detail, 'driver resumed');
+    assert.deepEqual(calls, [
+      'created:' + createdBody.goal.goalId,
+      'resumed:' + createdBody.goal.goalId,
+    ]);
+  } finally { f.close(); }
+});
+
+test('a failing control hook keeps the goal and reports armed=false instead of pretending continuation', async () => {
+  const f = fixture();
+  try {
+    const registry = createGoalTools(f.store, {
+      onCreated: () => { throw new Error('driver unavailable'); },
+    });
+    const args = {
+      objective: 'Report the failure honestly', userRequest: 'User: continue this objective.',
+    };
+    const result = await registry.execute(
+      await registry.prepare(call('create_goal', args), args),
+      context('session-a'),
+    );
+    const body = JSON.parse(result.content) as {
+      goal: { goalId: string };
+      continuation: { configured: boolean; armed: boolean; detail?: string; error?: string };
+    };
+    assert.equal(body.continuation.configured, true);
+    assert.equal(body.continuation.armed, false);
+    assert.equal(body.continuation.error, 'driver unavailable');
+    assert.equal(f.store.getOpen('session-a')?.goalId, body.goal.goalId);
   } finally { f.close(); }
 });

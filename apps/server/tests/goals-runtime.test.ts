@@ -15,13 +15,13 @@ import {
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
-import { createLocalTools } from '../src/tools/index.ts';
+import { createCompositeTools, createLocalTools } from '../src/tools/index.ts';
 import {
   GoalDriver,
   GoalStore,
+  createDriverGoalControl,
   createGoalTools,
   createServiceGoalHost,
-  mergeToolRegistries,
 } from '../src/goals/index.ts';
 
 type Step = (request: ProviderRequest, signal: AbortSignal) => AsyncIterable<ProviderEvent>;
@@ -233,10 +233,10 @@ test('real runtime bridge: create_goal/get_goal tools execute through the ToolRe
   let runtime: ReturnType<typeof createRuntime> | undefined;
   try {
     const session = await db.store.createSession({ cwd: directory, title: 'Goal tools' });
-    const tools = mergeToolRegistries(
+    const tools = createCompositeTools([
       createLocalTools({ workspace: directory }),
       createGoalTools(goals),
-    );
+    ]);
     runtime = createRuntime({ store: db.store, provider, tools });
     provider.steps.push(
       toolResponse('Creating the goal.', [{
@@ -280,5 +280,120 @@ test('real runtime bridge: create_goal/get_goal tools execute through the ToolRe
     goals.close();
     db.close();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+test('duplicate host submits for the same run share one completion promise', async () => {
+  const f = await fixture();
+  try {
+    const session = await f.service.createSession({ title: 'Duplicate submit' });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.provider.steps.push(gatedResponse(gate));
+    const input = { sessionId: session.sessionId, requestId: 'duplicate-goal-round', text: 'Round once.' };
+    const first = await f.host.submit(input);
+    const second = await f.host.submit(input);
+    assert.equal(second.runId, first.runId);
+    assert.equal(second.requestId, first.requestId);
+    release();
+    const outcomes = await Promise.all([first.done, second.done]);
+    assert.deepEqual(outcomes, [
+      { status: 'completed', error: null },
+      { status: 'completed', error: null },
+    ]);
+    const after = await f.host.submit(input);
+    assert.deepEqual(await after.done, { status: 'completed', error: null });
+  } finally { await f.close(); }
+});
+
+test('host dispose settles pending completions and wakes waiters as aborted', async () => {
+  const f = await fixture();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const session = await f.service.createSession({ title: 'Dispose settlement' });
+    f.provider.steps.push(gatedResponse(gate));
+    const handle = await f.host.submit({ sessionId: session.sessionId, requestId: 'dispose-round', text: 'Round.' });
+    const controller = new AbortController();
+    const waiting = f.host.waitOrEvents({
+      sessionId: session.sessionId, timeoutMs: 60_000, signal: controller.signal,
+    });
+    f.host.dispose();
+    assert.deepEqual(await handle.done, {
+      status: 'interrupted',
+      error: 'Goal host was disposed before the run finished.',
+    });
+    assert.deepEqual(await waiting, { kind: 'aborted' });
+    assert.deepEqual(await f.host.waitOrEvents({
+      sessionId: session.sessionId, timeoutMs: 1000, signal: controller.signal,
+    }), { kind: 'aborted' });
+  } finally {
+    release();
+    await f.close();
+  }
+});
+test('production control: create arms the real driver and resume actually arms it again', async () => {
+  const f = await fixture();
+  let driver: GoalDriver | undefined;
+  try {
+    const session = await f.service.createSession({ title: 'Control wiring' });
+    f.provider.steps.push(async function* (_request, signal) {
+      await delay(60_000, undefined, { signal });
+      yield { type: 'content', delta: 'unreachable' };
+    });
+    driver = new GoalDriver({
+      store: f.goals, host: f.host, busyBackoffMs: 10, failureBackoffMs: 10,
+      idleWaitTimeoutMs: 20, maxIdleWaits: 100,
+    });
+    const tools = createGoalTools(f.goals, createDriverGoalControl(driver));
+    const createArgs = {
+      objective: 'Wire production continuation', userRequest: 'User: keep working across rounds.',
+      maxRounds: 2,
+    };
+    const created = await tools.execute(
+      await tools.prepare(
+        { id: 'control-create', name: 'create_goal', argumentsJson: JSON.stringify(createArgs) },
+        createArgs,
+      ),
+      { runId: 'tool-run', sessionId: session.sessionId, toolCallId: 'control-create', signal: new AbortController().signal },
+    );
+    const createdBody = JSON.parse(created.content) as {
+      goal: { goalId: string; revision: number };
+      continuation: { armed: boolean };
+    };
+    assert.equal(createdBody.continuation.armed, true);
+    await waitFor(() => f.goals.get(session.sessionId, createdBody.goal.goalId)?.roundsUsed === 1);
+    await waitFor(() => f.provider.requests.length === 1);
+
+    await driver.pause({ sessionId: session.sessionId, goalId: createdBody.goal.goalId });
+    const paused = f.goals.get(session.sessionId, createdBody.goal.goalId);
+    assert.ok(paused);
+    assert.equal(paused.status, 'paused');
+    assert.equal(paused.roundsUsed, 1);
+    f.provider.steps.push(response('Second round complete.'));
+
+    const resumeArgs = {
+      goalId: createdBody.goal.goalId, expectedRevision: paused.revision, action: 'resume',
+    };
+    const resumed = await tools.execute(
+      await tools.prepare(
+        { id: 'control-resume', name: 'update_goal', argumentsJson: JSON.stringify(resumeArgs) },
+        resumeArgs,
+      ),
+      { runId: 'tool-run', sessionId: session.sessionId, toolCallId: 'control-resume', signal: new AbortController().signal },
+    );
+    const resumedBody = JSON.parse(resumed.content) as {
+      continuation: { armed: boolean };
+    };
+    assert.equal(resumedBody.continuation.armed, true);
+    await waitFor(async () => (await driver!.report({
+      sessionId: session.sessionId, goalId: createdBody.goal.goalId,
+    })).lastAction === 'budget-exhausted');
+    const report = await driver.report({ sessionId: session.sessionId, goalId: createdBody.goal.goalId });
+    assert.equal(report.roundsUsed, 2);
+    assert.equal(report.armed, false);
+    assert.equal(report.status, 'active');
+  } finally {
+    await driver?.dispose();
+    await f.close();
   }
 });

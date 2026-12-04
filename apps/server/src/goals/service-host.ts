@@ -57,24 +57,42 @@ export class ServiceGoalHost implements GoalHostPort {
   async submit(input: GoalSubmitInput): Promise<GoalRunHandle> {
     if (this.#disposed) throw new Error('ServiceGoalHost is disposed.');
     const { run, duplicate } = await this.#service.submit(input);
-    const completion = deferred<GoalRunOutcome>();
-    const already = this.#terminal.get(run.runId);
-    if (already !== undefined) {
-      completion.resolve(already);
-    } else if (isTerminalStatus(run.status)) {
-      const outcome: GoalRunOutcome = { status: run.status, error: serializedMessage(run.error) };
-      this.#rememberTerminal(run.runId, outcome);
-      completion.resolve(outcome);
-    } else {
-      this.#done.set(run.runId, completion);
-    }
-    return {
+    const handle = (outcome: Promise<GoalRunOutcome>): GoalRunHandle => ({
       runId: run.runId,
       sessionId: run.sessionId,
       requestId: run.requestId,
       duplicate,
-      done: completion.promise,
-    };
+      done: outcome,
+    });
+
+    const already = this.#terminal.get(run.runId);
+    if (already !== undefined) {
+      const existing = this.#done.get(run.runId);
+      if (existing !== undefined) {
+        this.#done.delete(run.runId);
+        existing.resolve(already);
+      }
+      return handle(Promise.resolve(already));
+    }
+    if (isTerminalStatus(run.status)) {
+      const outcome: GoalRunOutcome = { status: run.status, error: serializedMessage(run.error) };
+      this.#rememberTerminal(run.runId, outcome);
+      const existing = this.#done.get(run.runId);
+      if (existing !== undefined) {
+        this.#done.delete(run.runId);
+        existing.resolve(outcome);
+      }
+      return handle(Promise.resolve(outcome));
+    }
+
+    // A duplicate submit for the same run must share the one completion
+    // promise; replacing it would leave the first caller hanging forever.
+    let completion = this.#done.get(run.runId);
+    if (completion === undefined) {
+      completion = deferred<GoalRunOutcome>();
+      this.#done.set(run.runId, completion);
+    }
+    return handle(completion.promise);
   }
 
   async waitOrEvents(input: GoalWaitInput): Promise<GoalHostUpdate> {
@@ -125,11 +143,17 @@ export class ServiceGoalHost implements GoalHostPort {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#unsubscribe();
+    const settled: GoalRunOutcome = {
+      status: 'interrupted',
+      error: 'Goal host was disposed before the run finished.',
+    };
+    for (const completion of this.#done.values()) completion.resolve(settled);
+    this.#done.clear();
     for (const waiter of [...this.#waiters]) {
       waiter.resolve({ kind: 'aborted' });
     }
     this.#waiters.clear();
-    this.#done.clear();
+    this.#terminal.clear();
   }
 
   #onNotification(notification: ServiceNotification): void {

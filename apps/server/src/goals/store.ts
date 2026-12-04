@@ -300,7 +300,7 @@ export class GoalStore {
         const existingGoalId = typeof open.goal_id === 'string' ? open.goal_id : null;
         throw new GoalStoreError(
           'GOAL_EXISTS',
-          'This session already has an unfinished goal. Use update_goal or complete it first.',
+          'This session already has an unfinished goal (active, paused or blocked). Use get_goal, then update_goal action=resume or action=complete before creating another.',
           existingGoalId === null ? {} : { existingGoalId },
         );
       }
@@ -314,7 +314,7 @@ export class GoalStore {
         `).run(goalId, parsed.sessionId, parsed.objective, parsed.sourceRequest, maxRounds, at, at);
       } catch (error) {
         if (sqliteCode(error) === 'SQLITE_CONSTRAINT_UNIQUE') {
-          throw new GoalStoreError('GOAL_EXISTS', 'This session already has an unfinished goal.');
+          throw new GoalStoreError('GOAL_EXISTS', 'This session already has an unfinished goal (active, paused or blocked). Resume or complete it before creating another.');
         }
         throw error;
       }
