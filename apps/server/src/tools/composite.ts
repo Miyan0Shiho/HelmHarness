@@ -48,7 +48,6 @@ export class CompositeToolRegistry implements ToolRegistry {
   }
 
   async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
-    this.#refresh();
     const registry = this.#routes.get(call.name);
     if (registry === undefined) {
       throw new ToolInputError('No composed registry provides tool "' + call.name + '".', ['name']);

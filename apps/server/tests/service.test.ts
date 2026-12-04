@@ -188,6 +188,35 @@ test('service executes approved file tool, pairs its result, deduplicates and re
   } finally { await f.close(); }
 });
 
+test('session tasks survive provider replacement and terminate when the service closes', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [{ id: 'background-start', name: 'task_start', argumentsJson: '{"command":"sleep 30"}' }]), response('Task is running.'));
+    await f.service.submit({ sessionId, requestId: 'start-background', text: 'Start the background task.' });
+    const pending = await until(f.service, sessionId, view => view.approvals.length === 1);
+    const approval = pending.approvals[0]; assert.ok(approval);
+    await f.service.approve({ approvalId: approval.approvalId, decision: 'approve' });
+    const started = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    const result = started.messages.find(message => message.role === 'tool' && message.toolCallId === 'background-start');
+    assert.ok(result?.role === 'tool' && !result.isError);
+    const pidMatch = /pid=(\d+)/.exec(result.content);
+    const taskMatch = /task_(?:[a-f0-9-]+)/.exec(result.content);
+    assert.ok(pidMatch?.[1]); assert.ok(taskMatch?.[0]);
+    const pid = Number(pidMatch[1]);
+    assert.doesNotThrow(() => process.kill(pid, 0));
+
+    f.service.updateSettings({ provider: { model: 'changed-task-provider' } });
+    f.provider.steps.push(response('', [{ id: 'background-list', name: 'task_list', argumentsJson: '{}' }]), response('The same task is still running.'));
+    await f.service.submit({ sessionId, requestId: 'inspect-background', text: 'Inspect the task after switching models.' });
+    const listed = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    const listResult = listed.messages.find(message => message.role === 'tool' && message.toolCallId === 'background-list');
+    assert.ok(listResult?.content.includes(taskMatch[0]));
+    await f.service.close();
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally { await f.close(); }
+});
+
 test('service denial and cancellation cannot produce a file or start a second competing run', async () => {
   const f = await fixture();
   try {

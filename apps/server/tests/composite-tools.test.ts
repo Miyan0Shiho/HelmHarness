@@ -116,3 +116,19 @@ test('composite rejects an unknown tool name without calling any provider', asyn
   );
   assert.deepEqual(registry.prepares, []);
 });
+
+test('a changed provider is published only on the next explicit catalog snapshot', async () => {
+  const first = new FakeRegistry('first', ['changed_tool']);
+  const second = new FakeRegistry('second', []);
+  const composite = createCompositeTools([first, second]);
+  const published = composite.list();
+  assert.equal(published[0]?.description, 'first changed_tool');
+  const moved = first.definitions.pop();
+  assert.ok(moved);
+  second.definitions.push({ ...moved, description: 'second changed_tool' });
+  const prepared = await composite.prepare(call('old-snapshot', 'changed_tool'), {});
+  assert.equal((await composite.execute(prepared, context('old-snapshot'))).content, 'first:changed_tool');
+  assert.equal(composite.list()[0]?.description, 'second changed_tool');
+  const next = await composite.prepare(call('new-snapshot', 'changed_tool'), {});
+  assert.equal((await composite.execute(next, context('new-snapshot'))).content, 'second:changed_tool');
+});

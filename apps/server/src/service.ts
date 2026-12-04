@@ -23,6 +23,7 @@ interface RuntimeEntry {
 interface SessionResources {
   readonly tools: ToolRegistry;
   readonly instructions: InstructionSource;
+  close(): Promise<void>;
 }
 
 export interface CreateServiceOptions {
@@ -130,6 +131,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       });
       extensions = {
         tools: createSkillToolRegistry({ skills, base: local, activationResult: 'receipt' }),
+        close: () => local.close(),
         instructions: { async load(context) {
           const text = await instructions.load(context);
           const active = skills.activated();
@@ -246,10 +248,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       if (closed) return;
       closed = true;
       await Promise.all([...locks.values()]);
-      await Promise.all([...entries.values()].map(async entry => {
-        await entry.runtime.close(); entry.unsubscribe();
+      const closedRuntimes = await Promise.allSettled([...entries.values()].map(async entry => {
+        try { await entry.runtime.close(); }
+        finally { entry.unsubscribe(); }
       }));
+      const closedResources = await Promise.allSettled([...resources.values()].map(extension => extension.close()));
       entries.clear(); resources.clear(); listeners.clear();
+      if ([...closedRuntimes, ...closedResources].some(result => result.status === 'rejected')) {
+        throw new ServiceFailure('RESOURCE_CLOSE_FAILED', 'One or more session resources could not be closed.', 500);
+      }
     },
   };
 }

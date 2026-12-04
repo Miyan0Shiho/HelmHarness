@@ -38,6 +38,10 @@ Skills d3c550a与1567563已分别以87622a6、df26653整合：改用yaml2.9.1解
 
 MCP 424b7fe与Web 9b8d6d2已分别以73dde9f、0c91257整合。主独立运行本地stdio/StreamableHTTP与网络协议fixture共32项全部通过：信任前不启动、发现与默认审批、资源/模板/prompts、凭据origin/重定向、超时/取消、断开重连不重放副作用、关闭进程、搜索/抓取参数/来源/字节边界/错误与限速。服务类型和架构正负例通过。尚未接入应用工具组合/设置前端，富结果保留仍待与核心统一，不能宣称用户界面中已可用。主审查发现list_changed异步发布定义可能与Runtime本轮旧schema不一致，已反馈MCP与组合registry执行者，要求在明确回合边界发布新快照；资源型server还需模型可调用的list/read工具入口，均已委派原负责人增量。
 
+工具边界bd86c60与本地工具96b8cae已分别以f1057a1、cfd83dd整合：丰富结果类型/校验/SQLite/DSH投影、组合registry、glob/grep/edit/apply_patch与task_start/read/input/wait/stop/list。主独立Node26 Runtime65项全过；组合/存储/DSH/本地工具/服务选择集69项全过，不将选择集称为服务端全量。主修正组合prepare重新刷新目录的问题，新增发布快照的提供者保持测试；会话资源接入local.close并跨provider替换保留manager，真实服务后台sleep进程经审批启动、换模型后仍可列出、service.close后PID不存在；两项新增整合测试通过，服务类型通过。
+
+工具待修已由主反馈原执行者：apply_patch prepare仍启动git --check并写临时文件，需移至审批后；补丁执行与task_wait/input的取消应及时生效；不能无依据宣称git失败/取消已回滚全部文件；环形日志丢旧输出需增加有明确磁盘上限的spool回读。真实图像wire投影仍待原核心执行者，文本fallback不作为视觉能力。以上未闭合前不能通过完整工具验收。目标a10b4b4已有提交待审，浏览器dd7580a/49716bc已有提交且控制语义增量仍在开发；LSP、桌面继续隔离分支推进。
+
 主实际检查本机为8GB内存、并行验证时load约32；已向重编译/测试任务执行者队列同步收窄相关检查，Vitest/Node测试各并发1、Swift编译并发2。已运行命令继续观察原句柄，不因观测超时重复启动。主在模块整合后统一全仓复验。
 
 ## v0.1.0 验收结果
