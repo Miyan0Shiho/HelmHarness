@@ -1,6 +1,8 @@
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative as relativePath, resolve, sep } from 'node:path';
 import { ToolInputError } from '@helmharness/runtime';
+import { parseDocument } from 'yaml';
+import { z } from 'zod';
 import { PathGuard } from '../tools/path-guard.ts';
 
 export type SkillSource = 'user' | 'project' | 'custom';
@@ -27,6 +29,7 @@ export interface SkillsOptions {
   readonly maxSkillDirectories?: number;
   readonly maxSkills?: number;
   readonly maxSkillFileBytes?: number;
+  readonly maxFrontmatterBytes?: number;
   readonly maxBodyBytes?: number;
   readonly maxDescriptionChars?: number;
   readonly maxResourceBytes?: number;
@@ -56,6 +59,7 @@ export type SkillDiagnosticCode =
   | 'name-directory-mismatch'
   | 'description-too-long'
   | 'skill-too-large'
+  | 'frontmatter-too-large'
   | 'skill-unreadable'
   | 'skill-invalid-utf8'
   | 'skill-binary'
@@ -169,72 +173,87 @@ function truncateUtf8(text: string, maxBytes: number): { text: string; truncated
   return { text: sliced + '\n\n... (skill body truncated at ' + String(maxBytes) + ' bytes)', truncated: true };
 }
 
+const DEFAULT_MAX_FRONTMATTER_BYTES = 64 * 1024;
+const MAX_FRONTMATTER_ALIASES = 20;
+const SKILL_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+
+const SkillFrontmatterSchema = z.object({
+  name: z.string().trim().min(1).max(64).regex(SKILL_NAME_PATTERN),
+  description: z.string().trim().min(1),
+}).passthrough();
+
 interface FrontmatterResult {
-  readonly fields: ReadonlyMap<string, string>;
-  readonly body: string;
+  readonly data?: unknown;
+  readonly body?: string;
+  readonly error?: { readonly code: SkillDiagnosticCode; readonly message: string };
 }
 
-function parseScalar(raw: string): string | null {
-  const value = raw.trim();
-  if (value.startsWith('"')) {
-    try {
-      const parsed: unknown = JSON.parse(value);
-      return typeof parsed === 'string' ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-  if (value.startsWith("'")) {
-    if (value.length < 2 || !value.endsWith("'")) return null;
-    return value.slice(1, -1).replace(/''/g, "'");
-  }
-  return value;
-}
-
-function parseFrontmatter(text: string): FrontmatterResult | null {
+/**
+ * Splits SKILL.md frontmatter and parses it with yaml's parseDocument. The raw
+ * frontmatter is capped before parsing and alias expansion is capped during
+ * toJS. Diagnostics are generic: they never echo frontmatter values.
+ */
+function parseFrontmatter(text: string, maxBytes: number): FrontmatterResult {
   const normalized = text.replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n');
-  if (lines[0] !== '---') return null;
+  if (lines[0] !== '---') {
+    return {
+      error: {
+        code: 'invalid-frontmatter',
+        message: 'SKILL.md must start with YAML frontmatter delimited by --- lines.',
+      },
+    };
+  }
   let end = -1;
   for (let index = 1; index < lines.length; index += 1) {
     if (lines[index] === '---') { end = index; break; }
   }
-  if (end === -1) return null;
-  const fields = new Map<string, string>();
-  let index = 1;
-  while (index < end) {
-    const line = lines[index] ?? '';
-    index += 1;
-    if (line.trim() === '' || /^\s/.test(line)) continue;
-    const match = /^([A-Za-z0-9_-]+):(.*)$/.exec(line);
-    if (match === null) continue;
-    const key = match[1] ?? '';
-    const raw = (match[2] ?? '').trim();
-    if (raw === '|' || raw === '>' || /^[|>][+-]?$/.test(raw)) {
-      const folded = raw.startsWith('>');
-      const block: string[] = [];
-      while (index < end) {
-        const next = lines[index] ?? '';
-        if (next.trim() !== '' && !/^\s/.test(next)) break;
-        block.push(next);
-        index += 1;
-      }
-      while (block.length > 0 && (block[0] ?? '').trim() === '') block.shift();
-      while (block.length > 0 && (block[block.length - 1] ?? '').trim() === '') block.pop();
-      const indents = block.filter(line => line.trim() !== '').map(line => /^\s*/.exec(line)?.[0].length ?? 0);
-      const indent = indents.length === 0 ? 0 : Math.min(...indents);
-      const content = block.map(line => line.slice(Math.min(indent, line.length)));
-      fields.set(key, folded ? content.join(' ').replace(/\s+/g, ' ').trim() : content.join('\n').trim());
-      continue;
-    }
-    const value = parseScalar(raw);
-    if (value !== null) fields.set(key, value);
+  if (end === -1) {
+    return {
+      error: {
+        code: 'invalid-frontmatter',
+        message: 'SKILL.md frontmatter has no closing --- delimiter.',
+      },
+    };
   }
-  return { fields, body: lines.slice(end + 1).join('\n').trim() };
-}
-
-function validName(name: string): boolean {
-  return /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(name);
+  const raw = lines.slice(1, end).join('\n');
+  if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+    return {
+      error: {
+        code: 'frontmatter-too-large',
+        message: 'Skill frontmatter exceeds the configured size limit.',
+      },
+    };
+  }
+  let document;
+  try {
+    document = parseDocument(raw, { prettyErrors: false, logLevel: 'silent' });
+  } catch {
+    return { error: { code: 'invalid-frontmatter', message: 'Skill frontmatter could not be parsed.' } };
+  }
+  if (document.errors.length > 0) {
+    return { error: { code: 'invalid-frontmatter', message: 'Skill frontmatter could not be parsed.' } };
+  }
+  let data: unknown;
+  try {
+    data = document.toJS({ maxAliasCount: MAX_FRONTMATTER_ALIASES });
+  } catch {
+    return {
+      error: {
+        code: 'invalid-frontmatter',
+        message: 'Skill frontmatter is too complex or exceeds the alias expansion limit.',
+      },
+    };
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    return {
+      error: {
+        code: 'invalid-frontmatter',
+        message: 'Skill frontmatter must be a YAML mapping.',
+      },
+    };
+  }
+  return { data, body: lines.slice(end + 1).join('\n').trim() };
 }
 
 interface ReadSkillResult {
@@ -246,6 +265,7 @@ interface ReadSkillResult {
 
 interface Limits {
   readonly maxSkillFileBytes: number;
+  readonly maxFrontmatterBytes: number;
   readonly maxBodyBytes: number;
   readonly maxDescriptionChars: number;
 }
@@ -305,35 +325,46 @@ function readSkillDefinition(
   } catch {
     return { diagnostic: { code: 'skill-invalid-utf8', path: skillPath, message: SKILL_FILE + ' is not valid UTF-8.' } };
   }
-  const parsed = parseFrontmatter(text);
-  if (parsed === null) {
+  const parsed = parseFrontmatter(text, limits.maxFrontmatterBytes);
+  if (parsed.error !== undefined) {
+    return { diagnostic: { ...parsed.error, path: skillPath } };
+  }
+  const record = parsed.data as Record<string, unknown>;
+  const rawName = record['name'];
+  const rawDescription = record['description'];
+  if (typeof rawName === 'string') {
+    const candidate = rawName.trim();
+    if (candidate.length === 0 || candidate.length > 64 || !SKILL_NAME_PATTERN.test(candidate)) {
+      return {
+        diagnostic: {
+          code: 'invalid-skill-name', path: skillPath,
+          message: 'Skill name must be 1-64 lowercase letters, digits or hyphens and must not start or end with a hyphen.',
+        },
+      };
+    }
+  }
+  if (typeof rawDescription === 'string') {
+    const candidate = rawDescription.trim();
+    if (candidate !== '' && [...candidate].length > limits.maxDescriptionChars) {
+      return {
+        diagnostic: {
+          code: 'description-too-long', path: skillPath,
+          message: 'Skill description must be 1-' + String(limits.maxDescriptionChars) + ' characters.',
+        },
+      };
+    }
+  }
+  const validated = SkillFrontmatterSchema.safeParse(parsed.data);
+  if (!validated.success) {
     return {
       diagnostic: {
         code: 'invalid-frontmatter', path: skillPath,
-        message: 'SKILL.md must start with YAML frontmatter delimited by --- lines.',
+        message: 'Frontmatter must define non-empty string name and description fields.',
       },
     };
   }
-  const name = parsed.fields.get('name');
-  const description = parsed.fields.get('description');
-  if (name === undefined || name.trim() === '' || description === undefined || description.trim() === '') {
-    return {
-      diagnostic: {
-        code: 'invalid-frontmatter', path: skillPath,
-        message: 'Frontmatter must define non-empty name and description strings.',
-      },
-    };
-  }
-  const trimmedName = name.trim();
-  const collapsedDescription = description.replace(/\s+/g, ' ').trim();
-  if (!validName(trimmedName) || trimmedName.length > 64) {
-    return {
-      diagnostic: {
-        code: 'invalid-skill-name', path: skillPath,
-        message: 'Skill name must be 1-64 lowercase letters, digits or hyphens and must not start or end with a hyphen.',
-      },
-    };
-  }
+  const trimmedName = validated.data.name.trim();
+  const collapsedDescription = validated.data.description.trim().replace(/\s+/g, ' ').trim();
   if (expectedName !== trimmedName) {
     return {
       diagnostic: {
@@ -342,16 +373,7 @@ function readSkillDefinition(
       },
     };
   }
-  const descriptionLength = [...collapsedDescription].length;
-  if (descriptionLength === 0 || descriptionLength > limits.maxDescriptionChars) {
-    return {
-      diagnostic: {
-        code: 'description-too-long', path: skillPath,
-        message: 'Skill description must be 1-' + String(limits.maxDescriptionChars) + ' characters.',
-      },
-    };
-  }
-  const body = truncateUtf8(parsed.body, limits.maxBodyBytes);
+  const body = truncateUtf8(parsed.body ?? '', limits.maxBodyBytes);
   return {
     record: {
       name: trimmedName, description: collapsedDescription, source,
@@ -435,6 +457,7 @@ export class SkillLibrary {
   readonly #directories: readonly NormalizedDirectory[];
   readonly #maxSkills: number;
   readonly #maxBodyBytes: number;
+  readonly #maxFrontmatterBytes: number;
   readonly #maxDescriptionChars: number;
   readonly #maxSkillFileBytes: number;
   readonly #maxResourceBytes: number;
@@ -451,6 +474,7 @@ export class SkillLibrary {
     if (!statSync(root).isDirectory()) throw new ToolInputError('workspaceRoot must be a directory.', ['workspaceRoot']);
     this.workspaceRoot = root;
     this.#maxBodyBytes = positive(options.maxBodyBytes, DEFAULT_MAX_BODY_BYTES, 'maxBodyBytes');
+    this.#maxFrontmatterBytes = positive(options.maxFrontmatterBytes, DEFAULT_MAX_FRONTMATTER_BYTES, 'maxFrontmatterBytes');
     this.#maxDescriptionChars = positive(options.maxDescriptionChars, DEFAULT_MAX_DESCRIPTION_CHARS, 'maxDescriptionChars');
     this.#maxSkillFileBytes = positive(options.maxSkillFileBytes, DEFAULT_MAX_SKILL_FILE_BYTES, 'maxSkillFileBytes');
     this.#maxResourceBytes = positive(options.maxResourceBytes, DEFAULT_MAX_RESOURCE_BYTES, 'maxResourceBytes');
@@ -539,6 +563,7 @@ export class SkillLibrary {
     const record = this.resolve(name, options.source);
     const limits: Limits = {
       maxSkillFileBytes: this.#maxSkillFileBytes,
+      maxFrontmatterBytes: this.#maxFrontmatterBytes,
       maxBodyBytes: this.#maxBodyBytes,
       maxDescriptionChars: this.#maxDescriptionChars,
     };
@@ -711,6 +736,7 @@ export class SkillLibrary {
         if (!isDirectory) continue;
         const limits: Limits = {
           maxSkillFileBytes: this.#maxSkillFileBytes,
+          maxFrontmatterBytes: this.#maxFrontmatterBytes,
           maxBodyBytes: this.#maxBodyBytes,
           maxDescriptionChars: this.#maxDescriptionChars,
         };
