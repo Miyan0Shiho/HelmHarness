@@ -1,5 +1,15 @@
 # 决定记录
 
+## 2026-12-04 · v0.2.0 扩展通过端口组合，Skills 指令独立于历史
+
+用户确认扩大工具、Skills、MCP、网络、LSP、浏览器/桌面操作、应用内浏览器面板和持续目标。实现保持独立单 Agent Runtime，大部分开发通过 HUD 交给 DeepSeek Harness 的隔离 worktree；主整合者维护统一依赖、接口、Git 检查点与验收。完整范围见 [v0.2.0 开发](work/v0.2.0.md)。
+
+比较把 AGENTS/Skill 正文作为普通消息追加、只在 Runtime 创建时读取、以及每个模型步骤独立读取三种接入方式，采用最后一种。普通历史会被压缩，创建时的固定快照无法使工具刚激活的 Skill 立即生效。InstructionSource 的每步快照既参与预算也进入模型请求，避免测量旧指令、发送新指令的偏差；服务负责发现与加载，内核仅接收文本和取消信号。完整历史不重复保存指令正文。
+
+MCP 使用[官方 TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)，当前固定 npm 1.32.2，stdio 与 Streamable HTTP 的协议实现留在服务适配器，不能为接入 MCP 导入上游 Harness 执行内核。Skill frontmatter 采用成熟 YAML 解析库，由主统一依赖版本，防止受限自制解析器与真实技能格式漂移。
+
+公开文档核对改变了图片与网络接入的实现前提：[DeepSeek Vision](https://api-docs.deepseek.com/guides/vision/) 已支持 flash 模型的 user/system/tool 图片块，当前项目的文本适配限制不能当作模型能力限制；需要同时改结果类型、持久化和出站投影。[Search](https://api-docs.deepseek.com/api/search/) 与 [Fetch](https://api-docs.deepseek.com/api/fetch/) 是独立请求，可直接获取结构化来源与 Markdown，优先采用；服务 API 的成功状态不能冒充目标网页状态或最终 URL。上述为协议与实现选择依据，本轮没有调用其计费端点；真实运行证据与范围仍以工作状态为准。
+
 ## 2026-12-03 · v0.1.0 原生审批、设置与收敛
 
 按用户要求，保留原生DSH审批消费者和设置容器，移除独立控制浮层。比较“完整兼容上游账户/凭据配置协议”和“原生设置容器中的本项目模型分区”；采用后者，数据继续走现有SettingsStore/REST，不引入账户、计费或上游执行内核。审批则使用原生Remote waterfall和composer卡片，明确决策才触发本项目服务，视图离开不当作拒绝。
