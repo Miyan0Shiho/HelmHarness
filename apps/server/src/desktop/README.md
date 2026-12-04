@@ -1,0 +1,159 @@
+# macOS 桌面工具模块
+
+本目录只承载 macOS 桌面能力的服务端适配：一个会话拥有一个 helper 连接和一个
+`ToolRegistry`。运行时仍由 `@helmharness/runtime` 统一负责回合、审批、取消和结果
+持久化；这里不自建 Agent 执行循环，也不依赖 DSH Host/agent/LLM 内核。
+
+## 选型：复用成熟独立 helper，而不是薄 Swift 替身
+
+比较过两条路：
+
+1. 写一个只实现“点一下/打一段字”的薄 Swift 可执行文件；
+2. 选择性 vendor 成熟的独立原生 helper。
+
+选择第 2 条。桌面能力真正困难的是 AX 树遍历与失效处理、窗口所有权/几何校验、
+按进程投递输入、按住键鼠的清理、取消与超时的部分副作用，以及 macOS TCC 归属；
+这些在成熟 helper 中已经实现并有独立测试。自行重写键鼠投递只会得到更脆的替身。
+
+来源与许可见 `vendor/macos-desktop/NOTICE.md` 与 `upstream.json`：固定本地来源
+`4b399c39a6d1479cd84ca591b4d7c88e24d38a96`，其中 adapted 输入/AX 行为来自
+`trycua/cua` cua-driver（MIT，`LICENSE.cua-driver` 完整保留）。只 vendor 原生
+运行时源码，不含上游测试、图标和打包脚本；没有导入 DSH Host/agent/LLM 代码。
+
+品牌、bundle ID 与运行目录均归 HelmHarness：
+
+- helper：`HelmHarness Desktop Helper.app`
+- bundle ID：`com.helmharness.desktop-helper`
+- 可执行文件：`helmharness-desktop-native`
+- helper socket：`/tmp/helmharness-desktop-<uid>`
+- 权限归属是该 helper 自己，不是终端、Node、DSH 或其他应用。
+
+## 集成契约
+
+```ts
+import { createDesktopSession } from '../desktop/index.ts';
+
+const desktop = createDesktopSession({
+  sessionId,
+  workspace,
+  artifactsDir,          // 截图落盘目录（建议在会话数据目录下）
+  helper: {              // 可选；默认查找 vendor/macos-desktop/bin/darwin-<arch>/
+    executablePath: '.../HelmHarness Desktop Helper.app/Contents/MacOS/helmharness-desktop-native',
+  },
+});
+// desktop.tools 实现 ToolRegistry：list / prepare / execute
+// 会话结束时必须显式 await desktop.close()
+```
+
+- 每个会话一个 `DesktopController`，一个 helper 连接，一个 `DesktopToolRegistry`。
+- `prepare` 只做 schema 校验与归一化，不启动 helper、不读桌面。
+- `execute` 先校验 `context.sessionId` 属于该 controller，再执行；跨会话调用返回
+  `DESKTOP_SESSION_MISMATCH`。
+- 工具名、描述与审批要求见 `tools.ts`；所有会改变桌面状态的动作
+  `requiresApproval: true`，只读观察不需要。
+- 服务关闭顺序由整合方负责：先停止回合，再 `close()`。`close()` 会中止在途动作、
+  释放按住键鼠、关闭 helper 连接；共享 helper 进程在最后一个连接清理后自行退出。
+
+## 权限
+
+只读预检 `getCapabilities` 不会弹窗、不会改 TCC、不会打开系统设置：
+
+- Accessibility：AX 树/元素动作/键盘/指针/激活。
+- Screen Recording：窗口截图。
+
+未授予时工具返回 `DESKTOP_PERMISSION_DENIED`，并附带精确路径：
+
+- System Settings > Privacy & Security > Accessibility: enable "HelmHarness Desktop Helper".
+- System Settings > Privacy & Security > Screen Recording: enable "HelmHarness Desktop Helper".
+
+首次授权步骤：
+
+1. `node scripts/desktop/build-helper.mjs`（默认 ad-hoc 签名；重建后 ad-hoc 身份变化
+   可能需要重新授权）。
+2. 首次运行 `node scripts/desktop/verify-native.mjs` 或真实会话，让 macOS 记录该
+   helper；不要删除 helper 的 TCC 条目。
+3. 按上面的路径手动开启两项权限，重启 helper 会话（`desktop_permissions` 会读到新值）。
+4. 再次运行 `node scripts/desktop/verify-native.mjs --act`，验证真实窗口观察、
+   截图与 fixture 按钮动作。
+
+本模块永不调用 `requestPermission`/`openPermissionSettings`，也不写 TCC 数据库。
+
+## 观察、revision 与过期目标
+
+- `desktop_observe` 返回 `snapshotId`、`revision`、树、元素和窗口。
+- 元素动作必须同时携带 `snapshotId` 与 `revision`；坐标动作必须携带 `revision`
+  和 `windowId`。
+- 新观察、离开/归还控制、截图都会推进 revision。revision 过期时工具在派发前拒绝
+  并返回 `DESKTOP_STALE_OBSERVATION`，要求重新观察；不会把旧 elementId 映射到新
+  快照后静默重放。
+- helper 自身还会校验 app 进程身份、窗口所有权和窗口几何；`STALE_APP`、
+  `STALE_SNAPSHOT`、`WINDOW_CHANGED` 等都会映射为同一个“重新观察”错误。
+
+## 控制权与取消
+
+- 控制状态为 `agent` 或 `human`。`desktop_control` 的 `take` 会先把状态切到
+  `human`，再中止所有在途动作；`release` 会重新读取权限与应用列表后才归还。
+- 人持有控制时，只读工具仍可用；所有输入动作返回 `DESKTOP_HUMAN_CONTROL`。
+- 取消会发送 `{"type":"cancel","id":...}`。若 helper 在宽限期内确认，结果是
+  `DESKTOP_CANCELLED` 且明确标注“可能已部分生效”；若没有确认，结果是
+  `DESKTOP_OUTCOME_UNKNOWN`。两种情况都不会自动重试，并会调用
+  `releaseHeldInputs`，把释放到的键/按钮附在错误 details 中。
+- 超时同样按“可能已部分生效”处理；先观察，再决定下一步。
+
+## 资源上限
+
+- AX：默认 800 元素/30 层，最大 2000/60；树文本截断 200k 字符。
+- 文本：20,000 字节；按键名 50 字符；修饰键最多 6 个。
+- 点击 hold 0–5000ms；拖拽 1–5000ms、1–240 步；滚动每轴 -10..10 且至少一轴非零。
+- helper 响应上限 32MiB；截图工具上限 16MiB，写入 0600 PNG。
+- helper 请求 1MiB；单操作默认 30s，截图 20s。
+
+## 截图语义
+
+`desktop_screenshot` 返回 PNG 路径、字节数、像素尺寸、窗口点尺寸和 sha256，
+并明确注明“图片字节没有附在回答里”。当前富结果/图片附件端口尚未接入，不能声称
+模型已经看到了图。
+
+## 构建、测试与真实入口
+
+```bash
+# 1. 构建并签名 helper（需要 Xcode Command Line Tools / Swift 6）
+node scripts/desktop/build-helper.mjs
+
+# 2. 只读 helper 冒烟（不请求权限）
+node scripts/desktop/smoke.mjs
+
+# 3. 单元/协议测试（不需要真实权限）
+cd apps/server && node --test tests/desktop-helper-client.test.ts tests/desktop-tools.test.ts
+
+# 4. 可 review 的真实本机入口：只启动 HelmHarness 自己的 fixture app
+node scripts/desktop/verify-native.mjs
+node scripts/desktop/verify-native.mjs --act   # 授权后验证截图与元素动作
+```
+
+fixture 是 `scripts/desktop/fixture/DesktopFixtureApp.swift` 构建的一个真实窗口
+应用（bundle ID `com.helmharness.desktop-fixture`），只用于验证，不操作任何用户
+应用或文档。
+
+## 已验证与未验证
+
+2026-12-04 在本机（macOS arm64，Swift 6.1）验证：
+
+- Swift helper 真实编译、ad-hoc 签名、通过 LaunchServices 启动、socket 握手；
+- `getCapabilities`/`permissionStatus`/`listApps` 真实返回（无弹窗、无权限请求）；
+- fixture app 真实窗口被发现，`getApp`/`listWindows` 返回真实窗口；
+- 当前机器两项权限均未授予，AX 树、截图和输入被明确阻塞并给出系统设置路径；
+- 11 项 fake-helper 测试覆盖启动/握手、prepare 无副作用、revision 过期、控制权、
+  取消/未知结果、截图落盘和关闭；服务端全部 74 项测试通过。
+
+未验证（需要用户手动授权后复跑）：
+
+- 真实 AX 树读取、真实窗口截图、真实点击/键盘输入、真实按住键释放；
+- 授权后 helper 重启与 TCC 重新授权流程（ad-hoc 签名重建可能触发）。
+
+## 明确边界
+
+- 不自动修改 TCC/全局权限，不弹权限请求，不抢焦点。
+- 不操作用户现有编辑器/文档；fixture 验证只针对自己创建的应用。
+- 不把浏览器能力当桌面能力，也不把截图路径当成“已看图”。
+- 不重放外部动作；部分输入后的未知结果如实报告。
