@@ -10,7 +10,7 @@ import type {
   ToolResult,
 } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
-import { GoalStoreError, type GoalUpdateAction } from './types.ts';
+import { GoalStoreError, type GoalRecord, type GoalUpdateAction } from './types.ts';
 import type { GoalStore } from './store.ts';
 
 const EvidenceInput = z.object({
@@ -106,10 +106,34 @@ const UPDATE_SCHEMA: JsonObject = {
   required: ['goalId', 'expectedRevision', 'action'],
 };
 
+/**
+ * Optional production hook for real autonomous continuation. The tool layer
+ * never arms a driver itself: without this control the store still works but
+ * the result must report armed=false instead of pretending a round will run.
+ */
+export interface GoalControlOutcome {
+  readonly armed: boolean;
+  readonly detail?: string | undefined;
+}
+
+export interface GoalToolControl {
+  /** Called after create_goal persisted an active goal. Return the real arm result. */
+  readonly onCreated?: (goal: GoalRecord) => Promise<GoalControlOutcome> | GoalControlOutcome;
+  /** Called after update_goal action=resume persisted active state. Return the real resume+arm result. */
+  readonly onResumed?: (goal: GoalRecord) => Promise<GoalControlOutcome> | GoalControlOutcome;
+}
+
+export interface GoalContinuationState {
+  readonly configured: boolean;
+  readonly armed: boolean;
+  readonly detail?: string | undefined;
+  readonly error?: string | undefined;
+}
+
 const DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: 'create_goal',
-    description: 'Create one persistent goal for this session ONLY when the user explicitly asks to pursue an objective across turns. Do not create a goal for an ordinary task, question or one-off request. A session can have at most one unfinished goal; complete or pause the current one first.',
+    description: 'Create one persistent goal for this session ONLY when the user explicitly asks to pursue an objective across turns. Do not create a goal for an ordinary task, question or one-off request. A session can have at most one unfinished goal (active, paused or blocked). Paused does not free the slot: call get_goal, then update_goal action=resume to continue it, or action=complete with evidence to finish it before creating another.',
     inputSchema: CREATE_SCHEMA,
     requiresApproval: false,
   },
@@ -196,9 +220,11 @@ function updateAction(input: z.infer<typeof UpdateInput>): GoalUpdateAction {
  */
 export class GoalToolRegistry implements ToolRegistry {
   readonly #store: GoalStore;
+  readonly #control: GoalToolControl | null;
 
-  constructor(store: GoalStore) {
+  constructor(store: GoalStore, control?: GoalToolControl) {
     this.#store = store;
+    this.#control = control ?? null;
   }
 
   list(): readonly ToolDefinition[] {
@@ -229,7 +255,8 @@ export class GoalToolRegistry implements ToolRegistry {
             sourceRequest: input.userRequest,
             ...(input.maxRounds === undefined ? {} : { maxRounds: input.maxRounds }),
           });
-          return successResult({ goal });
+          const continuation = await this.#runControl('onCreated', goal);
+          return successResult({ goal, continuation });
         }
         case 'get_goal': {
           parseInput(GetInput, prepared.call.name, prepared.input);
@@ -244,7 +271,9 @@ export class GoalToolRegistry implements ToolRegistry {
             expectedRevision: input.expectedRevision,
             action: updateAction(input),
           });
-          return successResult({ goal });
+          if (input.action !== 'resume') return successResult({ goal });
+          const continuation = await this.#runControl('onResumed', goal);
+          return successResult({ goal, continuation });
         }
         default:
           return errorResult(new ToolInputError('Unknown goal tool ' + prepared.call.name + '.', ['name']));
@@ -253,42 +282,46 @@ export class GoalToolRegistry implements ToolRegistry {
       return errorResult(error);
     }
   }
-}
 
-export function createGoalTools(store: GoalStore): ToolRegistry {
-  return new GoalToolRegistry(store);
-}
-
-/**
- * Compose independent tool registries (for example the workspace tools plus
- * goal tools) without changing either registry. Tool names must be unique.
- */
-export function mergeToolRegistries(...registries: readonly ToolRegistry[]): ToolRegistry {
-  const byName = new Map<string, ToolRegistry>();
-  for (const registry of registries) {
-    for (const definition of registry.list()) {
-      if (byName.has(definition.name)) {
-        throw new ToolInputError('Duplicate tool name ' + definition.name + '.', ['name']);
-      }
-      byName.set(definition.name, registry);
+  async #runControl(
+    hook: 'onCreated' | 'onResumed',
+    goal: GoalRecord,
+  ): Promise<GoalContinuationState> {
+    if (this.#control === null) {
+      return {
+        configured: false,
+        armed: false,
+        detail: 'No continuation control configured; the goal is stored only and no round will run.',
+      };
+    }
+    const callback = this.#control[hook];
+    if (callback === undefined) {
+      return {
+        configured: true,
+        armed: false,
+        detail: 'The configured goal control has no ' + hook + ' hook; no round will run.',
+      };
+    }
+    try {
+      const outcome = await callback(goal);
+      return {
+        configured: true,
+        armed: outcome.armed,
+        ...(outcome.detail === undefined ? {} : { detail: outcome.detail }),
+      };
+    } catch (error) {
+      return {
+        configured: true,
+        armed: false,
+        detail: 'Goal control ' + hook + ' failed; the stored goal is not armed.',
+        error: messageOf(error),
+      };
     }
   }
-  const definitions = registries.flatMap(registry => [...registry.list()]);
-  return {
-    list: () => definitions,
-    async prepare(call, input) {
-      const registry = byName.get(call.name);
-      if (registry === undefined) throw new ToolInputError('Unknown tool ' + call.name + '.', ['name']);
-      return registry.prepare(call, input);
-    },
-    async execute(prepared, context) {
-      const registry = byName.get(prepared.call.name);
-      if (registry === undefined) {
-        return { content: 'Unknown tool ' + prepared.call.name + '.', isError: true };
-      }
-      return registry.execute(prepared, context);
-    },
-  };
+}
+
+export function createGoalTools(store: GoalStore, control?: GoalToolControl): ToolRegistry {
+  return new GoalToolRegistry(store, control);
 }
 
 export { DEFINITIONS as GOAL_TOOL_DEFINITIONS, DEFINITION_BY_NAME as GOAL_TOOL_DEFINITIONS_BY_NAME };

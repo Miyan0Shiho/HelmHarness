@@ -3,9 +3,10 @@
  * autonomous continuation driver.
  *
  * The main composition root owns wiring: open GoalStore inside the existing
- * data directory/instance ownership, merge createGoalTools(store) into the
- * session tool registry, and construct a GoalDriver with the service host.
- * Everything is disarmed by default after a process restart.
+ * data directory/instance ownership, compose createGoalTools(store, control)
+ * with the other registries using tools/composite.ts, and construct a
+ * GoalDriver with the service host. Everything is disarmed by default after a
+ * process restart.
  */
 export {
   DEFAULT_GOAL_MAX_ROUNDS,
@@ -32,7 +33,11 @@ export {
   GOAL_TOOL_DEFINITIONS_BY_NAME,
   GoalToolRegistry,
   createGoalTools,
-  mergeToolRegistries,
+} from './tools.ts';
+export type {
+  GoalContinuationState,
+  GoalControlOutcome,
+  GoalToolControl,
 } from './tools.ts';
 export {
   GoalDriver,
@@ -54,3 +59,5 @@ export type {
   GoalWaitInput,
 } from './driver.ts';
 export { ServiceGoalHost, createServiceGoalHost } from './service-host.ts';
+export { createDriverGoalControl } from './control.ts';
+export type { GoalContinuationController } from './control.ts';
