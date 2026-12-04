@@ -87,6 +87,9 @@ test('real service discovers scoped rules, activates skills and retains them acr
     assert.ok(first?.instructions.includes('source-check (user)'));
     assert.ok(!first?.instructions.includes('ACTIVE_BODY_CANARY'));
     assert.ok(f.provider.requests[1]?.instructions.includes('ACTIVE_BODY_CANARY'));
+    assert.equal(JSON.stringify(f.provider.requests[1]).split('ACTIVE_BODY_CANARY').length - 1, 1);
+    const activatedView = await f.service.getSession({ sessionId });
+    assert.ok(activatedView.messages.every(message => message.role !== 'tool' || !message.content.includes('ACTIVE_BODY_CANARY')));
 
     f.service.updateSettings({ provider: { model: 'changed-fixture-model' } });
     f.provider.steps.push(response('Continued with the new provider settings.'));

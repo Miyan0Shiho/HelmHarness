@@ -129,7 +129,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])],
       });
       extensions = {
-        tools: createSkillToolRegistry({ skills, base: local }),
+        tools: createSkillToolRegistry({ skills, base: local, activationResult: 'receipt' }),
         instructions: { async load(context) {
           const text = await instructions.load(context);
           const active = skills.activated();

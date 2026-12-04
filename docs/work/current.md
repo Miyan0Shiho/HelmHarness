@@ -28,13 +28,15 @@ Node 26 基线已完整通过 pnpm check（Runtime56+server63、类型、架构�
 
 已独立阅读 Skills 模块 bb5b0f2 并以 d0594bb 整合；主已接入真实HarnessService并补齐恢复，service共6项通过：仓库根/子目录/显式用户规则、metadata目录→正文激活、模型设置替换与手动压缩后保留、跨会话隔离；压缩后关闭/重开SQLite和服务，成功激活恢复，资源读取不恢复激活，曾失败但重启前变可用的技能仍不激活。恢复匹配完整持久历史中的成功工具调用，按当前配置重新加载；缺失技能有提示，不依赖摘要中的名字猜测。Runtime构建、服务类型、架构正负例检查通过。启动配置使用`HELMHARNESS_SKILL_DIRS`和`HELMHARNESS_INSTRUCTION_FILES`绝对路径JSON数组，demo忽略。
 
-Skills d3c550a与1567563已分别以87622a6、df26653整合：改用yaml2.9.1解析frontmatter，支持多行/引用/嵌套metadata，限制原始大小与别名展开，诊断不回显解析内容；指令source适配器与Runtime端口对齐，主消除重复类型，服务实际使用其取消边界。主独立重跑Skills+service15项全部通过。激活receipt去重仍待原执行者增量，不宣称完整Skill验收。
+Skills d3c550a与1567563已分别以87622a6、df26653整合：改用yaml2.9.1解析frontmatter，支持多行/引用/嵌套metadata，限制原始大小与别名展开，诊断不回显解析内容；指令source适配器与Runtime端口对齐，主消除重复类型，服务实际使用其取消边界。e0a8b2f receipt去重已以d13bb1d整合并在真实服务启用：激活只将名称/来源/资源信息写进工具历史，正文由指令source在下一步注入；单独读资源仍返回内容。主独立重跑Skills+service16项全部通过，另加真实出站请求中的正文仅出现一次、工具持久历史不重复正文的断言后，整合路径再次通过。完整前端验收仍待新版工作台统一执行。
 
 本次服务整合后，主在Node26以`node --test --test-concurrency=1 apps/server/tests/*.test.ts`完整复验当前服务端74项，全部通过，包含原有DSH wire/审批、HTTP准入/SSE、设置凭据、SQLite恢复/跨进程锁和文件/进程工具。当前Runtime59项通过的输入源码未再修改；服务类型、架构正负例及文档检查均通过。尚未重跑真实前端浏览器验收，待工作台接入后统一完成；没有发出真实产品模型请求。
 
 浏览器工作树已有真实Chrome158预实验，报告`../.worktrees/HelmHarness/v02-browser/output/browser-desktop/2026-12-04T07-11-19-498Z/evidence.json`：41项全通过，涵盖独立profile、Cookie共享、DOM动作/截图/输入桥一致、iframe DENY、接管中断等待、归还后重观察和无遗留进程。报告对应该隔离工作树尚未提交的实验代码，不作为主分支功能验收。证据支持继续本地Web同实例流视图；已反馈接管未排空、归还观察窗口和实际Playwright在途输入取消的反例，需加验证。原生desktop另派，避免与browser只读核查重复。
 
 4831b00统一固定vscode-jsonrpc10.0.2、vscode-languageserver-protocol3.18.7、typescript-language-server6.0.1与pyright1.1.414；已通知LSP执行者从安装包固定入口启动，不依赖全局PATH。尚未整合LSP实现，依赖存在不证明导航已交付。
+
+MCP 424b7fe与Web 9b8d6d2已分别以73dde9f、0c91257整合。主独立运行本地stdio/StreamableHTTP与网络协议fixture共32项全部通过：信任前不启动、发现与默认审批、资源/模板/prompts、凭据origin/重定向、超时/取消、断开重连不重放副作用、关闭进程、搜索/抓取参数/来源/字节边界/错误与限速。服务类型和架构正负例通过。尚未接入应用工具组合/设置前端，富结果保留仍待与核心统一，不能宣称用户界面中已可用。主审查发现list_changed异步发布定义可能与Runtime本轮旧schema不一致，已反馈MCP与组合registry执行者，要求在明确回合边界发布新快照；资源型server还需模型可调用的list/read工具入口，均已委派原负责人增量。
 
 主实际检查本机为8GB内存、并行验证时load约32；已向重编译/测试任务执行者队列同步收窄相关检查，Vitest/Node测试各并发1、Swift编译并发2。已运行命令继续观察原句柄，不因观测超时重复启动。主在模块整合后统一全仓复验。
 
