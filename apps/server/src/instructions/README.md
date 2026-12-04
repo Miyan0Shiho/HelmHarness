@@ -68,6 +68,17 @@ roots must be configured explicitly through `directories`, each with a
 validates the name and does not activate. Execution checks `AbortSignal`
 before and after the file read, so cancellation never activates a skill.
 
+`activationResult` selects the tool-result shape:
+
+- `'body'` (default) includes the full SKILL.md body, preserving standalone
+  use and compatibility.
+- `'receipt'` still activates the skill but returns only its name, source and
+  relative resource paths. The body is left to the next
+  `createInstructionSource` step, so the same full text is not stored both in
+  durable tool history and system instructions. Resource reads always return
+  content in both modes. The service should enable `'receipt'` when it wires
+  the dynamic instruction source.
+
 ## Instructions provider and Runtime contract
 
 `createInstructionsProvider` composes, in order: an optional base prompt, the
@@ -95,7 +106,10 @@ AGENTS chain and activated skills present after compaction.
 
 Use one `SkillLibrary`, one `SkillToolRegistry` and one
 `createInstructionSource` per Runtime session; activation state is held by the
-library. For a Runtime source, leave `basePrompt` unset because the Runtime
+library. Keep that session instance when provider settings replace a Runtime,
+so activation survives provider reconfiguration. It does not survive a
+process restart or page refresh; persistence is future work and must not be
+claimed yet. For a Runtime source, leave `basePrompt` unset because the Runtime
 owns the fixed system prompt. The source checks `signal` before resolving and
 throws an `AbortError` when the step was cancelled.
 

@@ -239,6 +239,49 @@ test('frontmatter rejects invalid, oversized and alias-heavy input without echoi
   }
 });
 
+test('receipt activation avoids duplicating the body while still activating the skill', async () => {
+  const root = tempRoot();
+  const workspace = join(root, 'workspace');
+  const skills = join(workspace, 'skills');
+  write(join(skills, 'zeta', 'SKILL.md'), '---\nname: zeta\ndescription: Zeta skill.\n---\n\nZETA_BODY');
+  write(join(skills, 'zeta', 'references', 'guide.md'), 'zeta guide');
+
+  const agents = new AgentsResolver({ workspaceRoot: workspace });
+  const library = new SkillLibrary({ workspaceRoot: workspace, directories: [{ path: skills, source: 'project' }] });
+  const provider = createInstructionsProvider({ agents, skills: library });
+  const registry = createSkillToolRegistry({ skills: library, activationResult: 'receipt' });
+
+  assert.ok(registry.list().find(definition => definition.name === 'skill')?.description.includes('activation receipt'));
+
+  const prepared = await prepareSkill(registry, 'receipt-load', { name: 'zeta' });
+  const result = await registry.execute(prepared, context('receipt-load'));
+  assert.equal(result.isError, false);
+  assert.ok(result.content.includes('Loaded skill "zeta"'));
+  assert.ok(result.content.includes('source: project'));
+  assert.ok(result.content.includes('references/guide.md'));
+  assert.ok(result.content.includes('not repeated here'));
+  assert.ok(!result.content.includes('ZETA_BODY'));
+  assert.equal(library.activated().length, 1);
+
+  const injected = provider();
+  assert.ok(injected.includes('ZETA_BODY'));
+  assert.equal(injected.split('ZETA_BODY').length - 1, 1);
+
+  const resourcePrepared = await prepareSkill(registry, 'receipt-resource', {
+    name: 'zeta', resource: 'references/guide.md',
+  });
+  const resource = await registry.execute(resourcePrepared, context('receipt-resource'));
+  assert.equal(resource.isError, false);
+  assert.ok(resource.content.includes('zeta guide'));
+
+  const bodyRegistry = createSkillToolRegistry({ skills: library });
+  const bodyPrepared = await prepareSkill(bodyRegistry, 'body-load', { name: 'zeta' });
+  const bodyResult = await bodyRegistry.execute(bodyPrepared, context('body-load'));
+  assert.equal(bodyResult.isError, false);
+  assert.ok(bodyResult.content.includes('ZETA_BODY'));
+  assert.equal(library.activated().length, 1);
+});
+
 test('Runtime instruction source returns additional instructions and aborts cleanly', async () => {
   const root = tempRoot();
   const workspace = join(root, 'workspace');

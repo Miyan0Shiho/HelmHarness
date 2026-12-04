@@ -30,6 +30,7 @@ export {
   SkillToolRegistry,
   createSkillToolRegistry,
   type CreateSkillToolRegistryOptions,
+  type SkillActivationResult,
 } from './skill-tool.ts';
 export {
   createInstructionSource,

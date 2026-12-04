@@ -50,6 +50,15 @@ const SKILL_DEFINITION: ToolDefinition = {
   requiresApproval: false,
 };
 
+const SKILL_RECEIPT_DEFINITION: ToolDefinition = {
+  ...SKILL_DEFINITION,
+  description:
+    'Load a discovered Agent Skill by name, or read one of its resources. Loading returns an activation receipt '
+    + '(name, source and relative resource paths) without repeating the body; the active body is injected into '
+    + 'instructions on the next model step and re-injected after context compaction. Pass resource to read a file '
+    + 'inside the skill directory.',
+};
+
 interface PreparedSkill {
   readonly name: string;
   readonly source?: SkillSource;
@@ -75,16 +84,20 @@ function cancelled(): ToolResult {
   return errorResult('Skill loading was cancelled; no skill was activated.');
 }
 
-function formatLoad(skill: ReturnType<SkillLibrary['load']>): string {
+function formatLoad(skill: ReturnType<SkillLibrary['load']>, includeBody: boolean): string {
   const lines = [
     'Loaded skill "' + skill.name + '" (source: ' + skill.source + '; directory: ' + skill.directory + ').',
-    'This skill is active for the current session and its full body is re-injected after context compaction.',
+    includeBody
+      ? 'This skill is active for the current session and its full body is re-injected after context compaction.'
+      : 'This skill is active for the current session. The body is intentionally not repeated here; it is injected '
+        + 'into instructions before the next model step and re-injected after context compaction.',
     'Resource paths are relative to the skill directory:',
   ];
   if (skill.resources.length === 0) lines.push('- (no resources)');
   else for (const resource of skill.resources) lines.push('- ' + resource);
   if (skill.resourcesTruncated) lines.push('(resource listing truncated)');
-  lines.push('', '--- SKILL.md ---', skill.body);
+  if (skill.truncated) lines.push('(the active skill body was truncated at the configured limit)');
+  if (includeBody) lines.push('', '--- SKILL.md ---', skill.body);
   return lines.join('\n');
 }
 
@@ -97,10 +110,19 @@ function formatResource(resource: ReturnType<SkillLibrary['readResource']>): str
   ].join('\n');
 }
 
+export type SkillActivationResult = 'body' | 'receipt';
+
 export interface CreateSkillToolRegistryOptions {
   readonly skills: SkillLibrary;
   /** Optional existing registry whose tools are exposed alongside skill. */
   readonly base?: ToolRegistry;
+  /**
+   * 'body' (default) returns the loaded SKILL.md body in the tool result.
+   * 'receipt' activates the skill but returns only metadata and resource paths,
+   * leaving the body to the next instruction step and avoiding duplicate text
+   * in durable tool history. Resource reads always return content.
+   */
+  readonly activationResult?: SkillActivationResult;
 }
 
 /**
@@ -112,18 +134,25 @@ export interface CreateSkillToolRegistryOptions {
 export class SkillToolRegistry implements ToolRegistry {
   readonly #skills: SkillLibrary;
   readonly #base: ToolRegistry | undefined;
+  readonly #activationResult: SkillActivationResult;
+  readonly #definition: ToolDefinition;
   readonly #prepared = new Map<string, PreparedSkill>();
 
   constructor(options: CreateSkillToolRegistryOptions) {
     this.#skills = options.skills;
     this.#base = options.base;
+    this.#activationResult = options.activationResult ?? 'body';
+    if (this.#activationResult !== 'body' && this.#activationResult !== 'receipt') {
+      throw new ToolInputError("activationResult must be 'body' or 'receipt'.", ['activationResult']);
+    }
+    this.#definition = this.#activationResult === 'receipt' ? SKILL_RECEIPT_DEFINITION : SKILL_DEFINITION;
     if (options.base?.list().some(definition => definition.name === SKILL_DEFINITION.name) === true) {
       throw new ToolInputError('The base registry already defines a skill tool.', ['base']);
     }
   }
 
   list(): readonly ToolDefinition[] {
-    return [...(this.#base?.list() ?? []), SKILL_DEFINITION];
+    return [...(this.#base?.list() ?? []), this.#definition];
   }
 
   async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
@@ -174,7 +203,10 @@ export class SkillToolRegistry implements ToolRegistry {
             signal: context.signal,
           });
           if (context.signal.aborted) return cancelled();
-          return { content: formatLoad(skill), isError: false };
+          return {
+            content: formatLoad(skill, this.#activationResult === 'body'),
+            isError: false,
+          };
         }
         const resource = this.#skills.readResource(state.name, state.resource, {
           ...(state.source === undefined ? {} : { source: state.source }),
