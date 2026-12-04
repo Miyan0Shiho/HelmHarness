@@ -22,7 +22,9 @@ export interface WebSearchResponse {
   /** RFC 3339 timestamp captured after the API response arrived. */
   readonly retrievedAt: string;
   readonly results: readonly WebSearchItem[];
-  /** True when the formatted tool output was shortened. */
+  /** Number of lower-ranked results omitted to keep structuredContent within the runtime limit. */
+  readonly omittedResults: number;
+  /** True when result text or lower-ranked results were shortened. */
   readonly truncated: boolean;
 }
 
