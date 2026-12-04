@@ -11,7 +11,9 @@
 
 构建要求：macOS 14+、Xcode Command Line Tools、Swift 6。签名身份默认 `-`
 （ad-hoc）；发布构建可通过 `HELMHARNESS_DESKTOP_SIGN_IDENTITY` 指定已有证书，
-本脚本不会创建或修改证书。
+本脚本不会创建或修改证书。Swift 编译默认 `-j 2`，可用
+`HELMHARNESS_DESKTOP_SWIFT_JOBS` 调整；Node 测试建议
+`node --test --test-concurrency=1 tests/desktop-helper-client.test.ts tests/desktop-tools.test.ts`.
 
 生成物（`.fixture/`、`vendor/macos-desktop/bin/`、`vendor/macos-desktop/.build/`）
 不进入版本库。
