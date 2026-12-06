@@ -11,6 +11,7 @@ import { jsonValueSchema, type JsonObject, type JsonValue } from './contracts.ts
 import { createWebFrontend, type AllowRequest, type FrontendEvent, type WebFrontend } from './frontend.ts'
 import { createFixtureBackend, type FixtureBackend } from './fixture-backend.ts'
 import { createProductionRestFixture } from './production-rest-fixture.ts'
+import { createGoalRestFixture, type GoalRestFixture } from './goal-fixture.ts'
 
 export interface FakeHostOptions {
   /** Built shell directory (apps/web/dist). */
@@ -29,6 +30,8 @@ export interface FakeHost {
   readonly server: Server
   readonly frontend: WebFrontend
   readonly fixture: FixtureBackend
+  /** Test-only goal REST surface, independent of the DSH wire fixture. */
+  readonly goals: GoalRestFixture
   readonly workspacePath: string
   readonly logPath: string | undefined
   readonly pid: number
@@ -86,6 +89,7 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
   // `HELM_FAKE_MODE=normal` keeps the controlled fixture but reports a normal,
   // unconfigured service so the narrow no-key guidance can be exercised.
   const rest = createProductionRestFixture(fixture, { demo: process.env.HELM_FAKE_MODE !== 'normal' })
+  const goals = createGoalRestFixture()
 
   const backend: FrontendBackend = {
     async call(method, payload, callOptions): Promise<JsonValue> {
@@ -118,6 +122,7 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
+      if (await goals.handle(req, res)) return
       if (await rest.handle(req, res)) return
       await frontend.handleHttp(req, res)
     })().catch((error: unknown) => {
@@ -134,6 +139,7 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
     server,
     frontend,
     fixture,
+    goals,
     workspacePath: fixture.workspacePath,
     logPath: options.logFile,
     pid: process.pid,
@@ -154,6 +160,7 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
       })
     },
     async close(): Promise<void> {
+      goals.close()
       rest.close()
       await frontend.close()
       detach()
