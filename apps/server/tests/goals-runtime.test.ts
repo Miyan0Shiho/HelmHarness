@@ -397,3 +397,30 @@ test('production control: create arms the real driver and resume actually arms i
     await f.close();
   }
 });
+
+test('host disposal while submit is returning settles the late completion instead of registering a new waiter', async () => {
+  const f = await fixture();
+  let releaseSubmit = () => {};
+  let releaseRun = () => {};
+  let accepted = () => {};
+  const submitted = new Promise<void>(resolve => { accepted = resolve; });
+  const submitGate = new Promise<void>(resolve => { releaseSubmit = resolve; });
+  const runGate = new Promise<void>(resolve => { releaseRun = resolve; });
+  const host = createServiceGoalHost({ ...f.service, async submit(input) {
+    const result = await f.service.submit(input);
+    accepted();
+    await submitGate;
+    return result;
+  } });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(gatedResponse(runGate));
+    const pending = host.submit({ sessionId, requestId: 'late-submit', text: 'Start work.' });
+    await submitted;
+    host.dispose();
+    releaseSubmit();
+    const handle = await pending;
+    const outcome = await Promise.race([handle.done, delay(1000).then(() => 'unsettled')]);
+    assert.deepEqual(outcome, { status: 'interrupted', error: 'Goal host was disposed before the run finished.' });
+  } finally { host.dispose(); releaseSubmit(); releaseRun(); await f.close(); }
+});

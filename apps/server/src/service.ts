@@ -89,29 +89,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       if (locks.get(id) === tail) locks.delete(id);
     }
   }
-  async function runtimeFor(id: string): Promise<RuntimeEntry> {
-    const record = await session(id);
-    const existing = entries.get(id);
-    if (existing !== undefined) {
-      const snapshot = await store.loadSession(id);
-      // Never change provider/key or execution ownership underneath an active operation.
-      if (existing.revision === revision || snapshot.activeRun !== null || existing.compaction !== null) return existing;
-      await existing.runtime.close();
-      existing.unsubscribe();
-      entries.delete(id);
-    }
-    const view = settings.view();
-    const apiKey = view.hasApiKey ? settings.credentials().apiKey : undefined;
-    const provider = options.providerFactory?.({ provider: view.provider, apiKey })
-      ?? (() => {
-        const credentials = settings.credentials();
-        return createDeepSeekProvider({
-          apiKey: credentials.apiKey, baseURL: credentials.provider.baseUrl,
-          reasoningEffort: credentials.provider.reasoningEffort,
-          maxOutputTokens: credentials.provider.maxOutputTokens,
-          maxRetries: 0,
-        });
-      })();
+  async function resourcesFor(record: SessionRecord): Promise<SessionResources> {
+    const id = record.sessionId;
     let extensions = resources.get(id);
     if (extensions === undefined) {
       const root = projectRoot(record.cwd);
@@ -170,6 +149,32 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       };
       resources.set(id, extensions);
     }
+    return extensions;
+  }
+  async function runtimeFor(id: string): Promise<RuntimeEntry> {
+    const record = await session(id);
+    const existing = entries.get(id);
+    if (existing !== undefined) {
+      const snapshot = await store.loadSession(id);
+      // Never change provider/key or execution ownership underneath an active operation.
+      if (existing.revision === revision || snapshot.activeRun !== null || existing.compaction !== null) return existing;
+      await existing.runtime.close();
+      existing.unsubscribe();
+      entries.delete(id);
+    }
+    const view = settings.view();
+    const apiKey = view.hasApiKey ? settings.credentials().apiKey : undefined;
+    const provider = options.providerFactory?.({ provider: view.provider, apiKey })
+      ?? (() => {
+        const credentials = settings.credentials();
+        return createDeepSeekProvider({
+          apiKey: credentials.apiKey, baseURL: credentials.provider.baseUrl,
+          reasoningEffort: credentials.provider.reasoningEffort,
+          maxOutputTokens: credentials.provider.maxOutputTokens,
+          maxRetries: 0,
+        });
+      })();
+    const extensions = await resourcesFor(record);
     const runtime = createRuntime({
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
       config: {

@@ -1,6 +1,6 @@
 # 工作状态
 
-更新：2026-12-04。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`；开发分支 `codex/v0.2.0`；无远端，未推送或发布。
+更新：2026-12-06。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`；开发分支 `codex/v0.2.0`；无远端，未推送或发布。
 
 ## v0.2.0 当前工作
 
@@ -11,39 +11,36 @@
 | 能力 | 当前产物与证据 | 仍需完成 |
 | --- | --- | --- |
 | 动态指令与 Skills | 每个模型步骤加载 AGENTS/目录与已激活正文；预算和请求共用快照。成功激活从完整 SQLite 历史恢复，跨模型替换、压缩、重启保留；资源读取和失败激活不算激活。receipt 避免正文重复。Skills+service 16 项通过 | 新版工作台完整用户路径 |
-| 工具结果与组合 | canonical rich result、SQLite/DSH 保留、唯一工具路由、准备对象绑定提供者；发布目录后 prepare 不刷新。Runtime 65 项全量通过；相关服务选择集 69 项通过 | 图片真实 Provider wire、请求字节与图像 token 预算；MCP/Web 映射收口 |
-| 本地文件/进程 | glob/grep/edit/apply_patch 和后台任务 start/read/input/wait/stop/list。真实服务中任务跨 provider 替换保留、close 后 PID 消失，2 项整合回归通过 | 补丁审批前零进程/临时写入，补丁及等待取消，磁盘 spool 回读，由原负责人修正 |
-| MCP | 官方 SDK 1.32.2；显式信任后连接 stdio/HTTP，工具、资源/模板和 prompts；beginTurn 发布目录，UI读取不改变快照。最新 MCP+goals 选择集 39 项通过 | 应用会话组合、配置/连接 UI，canonical 富结果适配 |
-| 搜索与抓取 | 官方 Search/Fetch 协议、来源/时间、显式 origin 绑定凭据，超时/取消/体积/限速；原 MCP+Web 32 项本地 fixture 通过 | 当前配置的动态凭据接入、canonical structuredContent、应用路径 |
-| 代码导航 | 47d3ad9/747198a 已整合；固定语言服务器入口、TS/JS/Python，4 个只读语义工具。实际语言服务器 10 项通过；真实服务跨文件定义工具回合另 1 项通过 | 内置 tsserver 固定到应用包、关闭自动类型下载；真实工作台完整代码任务 |
-| 持续目标 | a10b4b4 已整合；独立 goals.sqlite、单会话一个未完成目标、CAS、证据、可见轮次预算、driver 与服务 host。重启默认 disarmed。延迟取消核对具体 runId，真实服务回归通过 | create/resume 真正接入 driver，应用控制/显示、停止不续跑、压缩和重启完整路径 |
-| 浏览器基础 | dd7580a/49716bc 已整合；controller/工具 5 项通过。真实 Chrome158 独立 profile 预实验 41 项通过，验证同实例 Cookie/DOM/流视图与输入桥、接管及清理 | 在途输入取消与排空、归还先观察、完整浏览器工具；实际应用面板与同实例后端接通 |
+| 工具结果与组合 | c5f24fb合入真实DeepSeek tool图片wire与图像预算，保留动态InstructionSource预算；未知模型默认文本回退、base64不入摘要。Node26 Runtime全量70项通过；bb5a640接read_image，实际Service/SQLite→后续模型请求回归通过 | 最终UI图片渲染与完整任务验收 |
+| 本地文件/进程 | 853b818合入审批后git校验/应用、取消、task_wait/input中止及磁盘spool；主接dataDir，更新旧工具描述与Skills组合断言。MCP/Web/补丁/进程选择集63项通过 | 真实工作台完整代码与后台任务路径；日志不跨服务重启 |
+| MCP | 6293223合入canonical rich result与唯一Composite，含真实SDK图片/资源/结构结果验证；beginTurn只在明确回合边界发布 | 配置/信任/连接管理及DSH设置由新执行者接续；主服务组合待接 |
+| 搜索与抓取 | 30bfea4合入有界structuredContent；bb5a640接真实会话。审批中改变origin后旧调用拒绝取新key，下一Runtime使用新配置，真实loopback整合回归通过 | 完整研究任务UI；尚无真实付费API验证 |
+| 代码导航 | d91be23固定host TypeScript 6.0.3并禁自动类型获取；真实恶意workspace tsserver marker未执行；TS/Python导航与生命周期已验，实际Service跨文件定义通过 | JS独立实际用例与真实工作台完整代码任务 |
+| 持续目标 | de67783/93cd8d4已接生产control hooks、host幂等、REST和driver。真实Service验证create→初轮结束→自动续行→证据完成、普通停止与重启disarmed；GET不arm | 紧凑DSH控制界面正在接续；压缩与后台任务组合路径待统一验收 |
+| 浏览器基础 | e18c1a4合入16工具、排空/隔离和归还观察；初期真实Chrome实验50项由执行者回报，主模块8项通过。c14b06f保留纯UI契约 | 现存未提交取消/人类输入增量由新负责人收口；同实例session/REST/面板整合待交付 |
 
-上述计数按各次被测范围记录，存在重叠，不求和为当前全仓测试总数。初期服务端全量 74 项是较早输入；当前新增模块后仍须统一复验。文档检查只证明目录与链接，fixture 不能证明真实付费服务或模型兼容。
+bb5a640业务源码的Node26服务端全量216项全部通过，Runtime70项全部通过；当前源码增加其它装配后仍需复验。上述计数按各次被测范围记录，存在重叠，不求和为当前全仓测试总数。初期服务端全量 74 项是较早输入；当前新增模块后仍须统一复验。文档检查只证明目录与链接，fixture 不能证明真实付费服务或模型兼容。
 
 ### 执行者与工作树
 
-所有目录在 `../.worktrees/HelmHarness/` 下；分支均为 `codex/` 加同名目录。表中状态是最近实际回报/产物状态，不将投递当作完成。
+2026-12-06恢复时，主分支ad9b713与暂停前一致、工作树干净；旧工作会话不在当前HUD清单，不能凭旧running记录等待。已有提交经审阅采纳，不重复开发；未完成工作在原工作树由新的唯一负责人接续。当前HUD已核实前4个会话running，第5个桌面协调任务已投递待确认，模型显示deepseek-flash，创建显式Flash+low；未独立读取逐请求effort，不声称全部已核实。
 
-| 负责人会话（均为 deepseek: 前缀） | 目录 | 当前职责 |
+| 当前执行者（deepseek:前缀） | 工作树 / 分支 | 交付范围 |
 | --- | --- | --- |
-| session-b07a7ef0-f853-4553-8743-b4010df4115e | v02-tool-core | 已交 rich 基础；继续真实图像 wire 与预算 |
-| session-dc654de6-a3ff-4762-a28f-ac46c71a2139 | v02-local-tools | 已交本地工具；继续取消/审批边界和 spool |
-| session-9c52ec11-ae97-43e4-b50a-0a859ca64865 | v02-skills | 已交并整合 bb5b0f2、d3c550a、1567563、e0a8b2f；当前无需重做 |
-| session-8b62452c-5afd-4421-ab9b-1cbd9691b15d | v02-browser | 已交预实验/controller；继续控制语义和工具深度 |
-| session-32ec670e-d9b9-4027-a1a5-cf69bbd883e6 | v02-mcp | 已交发现/资源/快照；继续 canonical 组合和富结果 |
-| session-e98e30b9-7829-4415-a0ae-6f5b6a58dae0 | v02-goals | 已交存储/driver；继续工具控制 hooks、host 幂等与 dispose |
-| session-7e69f255-c995-44c4-bd50-cdaaa4fef96e | v02-lsp | 已交实际导航；继续 host tsserver 固定及反例 |
-| session-9a2bc874-e9d5-4bcf-858f-4608897b5e2c | v02-web-tools | 已交网络协议；继续有界 canonical 结构结果 |
-| session-f1352243-7a31-4c90-8e1e-b942ae80fed6 | v02-desktop | 独立原生 Swift helper 与桌面工具，保留 MIT 来源；不操作私人应用或改 TCC |
-| session-452e9fb3-ed63-411e-95d8-740ff951fb7e | v02-browser-panel | DSH 原生右栏、权威 API 纯类型、同实例流视图与接管输入；受控 UI 验证后接真实后端 |
+| session-10725358-1684-4b1d-b51b-b722e9e26cb5 | v02-browser / codex/v02-browser | 保留未提交成果，补工具signal、人类动作/归还排空及会话/HTTP适配；不改主service/http |
+| session-59146ff5-c194-4289-91eb-c071ed3e71a2 | v02-browser-panel / codex/v02-browser-panel | 接续bc8a481和未提交原生面板，受控DSH渲染/交互及纯契约 |
+| session-25a5318d-f3e2-47c3-ad06-78a3fc56cace | v02-mcp-management / codex/v02-mcp-management | 配置持久化/精确信任/会话连接manager、纯契约及DSH设置；基线c14b06f |
+| session-1e4cd665-7ce1-4731-acee-6c94db1ca9e2 | v02-goal-ui / codex/v02-goal-ui | 接续ad9b713原工作树，目标状态/控制/预算/证据的紧凑原生入口 |
+| session-b55240ed-1266-4bb1-995f-7880a494a066 | v02-desktop-integration / codex/v02-desktop-integration | 审阅共享helper，完善全局人类接管/跨run输入租约与释放、惰性会话适配；基线bb5a640 |
 
-首四项基线 080ca60，MCP/goals/LSP/Web 从 6a595c7，desktop 从 4831b00，browser-panel 从 1f98b05 派生。首次创建均显式 Flash + low，HUD 最近显示 deepseek-flash；未独立读取请求头，不声称整个开发过程实际 effort 已逐请求核实。队列 follow-up 修正同一成果，不使用 steer 主动插话，不为等待创建定时任务。回报目标为当前 Codex 聊天 `01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
+工作树均在`../.worktrees/HelmHarness/`，主不覆盖其未提交改动；只用队列消息接续，不为等待创建定时任务。模块来源、已采纳SHA及原负责人保留在Git和对应局部README，旧工作状态见ad9b713历史。回报目标仍为当前Codex聊天`01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
+
+桌面7204277/983634a已以1b1cd54/b3183e0采纳。主3090d0c修正归还观察前误放行、排空失败隔离、连接中close释放及canonical截图；15项图片/桌面选择集通过，另1项无法排空隔离回归通过。真实helper自己的Accessibility/Screen Recording尚未授予；AX/截图/输入实机路径不能据fixture宣称完成。桌面的应用接线、人类控制入口与多会话物理桌面控制边界仍待闭合。
 
 ### 整合顺序与恢复条件
 
-1. 主服务已使用 canonical Composite 组合 local/Skills/LSP，统一会话资源所有权；继续接目标 driver/控制接口和 MCP/Web。资源跨 Provider 替换保留，关闭时全部尝试释放。
-2. 浏览器面板先提交 `apps/web/shared/browser-contract.ts`，主据此接真实 BrowserController；共享同一实例、状态与登录，不使用远程 iframe。接管/归还不能绕过在途动作排空和观察门禁。
+1. 主服务已使用canonical Composite接local/Skills/LSP/目标/图片/Web，统一会话资源所有权；继续接MCP、浏览器和桌面。资源跨 Provider 替换保留，关闭时全部尝试释放。
+2. 浏览器面板纯契约已提交`apps/web/shared/browser-contract.ts`，主据此接真实BrowserController；共享同一实例、状态与登录，不使用远程 iframe。接管/归还不能绕过在途动作排空和观察门禁。
 3. 桌面编译/自有 fixture 与权限只读探测由专人承担；宿主已有权限不证明独立 helper 获权。真实操作和必要用户授权单独记录。
 4. UI 交付后按设计技能进行两位不同执行者审查、轮间修改、性能和真实输入路径验证；当前不声明 UI 或整版验收完成。
 5. 模块整合后统一运行类型、架构正负例、Runtime/server 全量、前端兼容和真实用户路径，记录实际源码版本。维护机制/采用取舍/学习依据，与实现同步。

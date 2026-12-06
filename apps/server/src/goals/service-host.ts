@@ -64,6 +64,9 @@ export class ServiceGoalHost implements GoalHostPort {
       duplicate,
       done: outcome,
     });
+    if (this.#disposed) {
+      return handle(Promise.resolve({ status: 'interrupted', error: 'Goal host was disposed before the run finished.' }));
+    }
 
     const already = this.#terminal.get(run.runId);
     if (already !== undefined) {
