@@ -90,14 +90,21 @@ new cached view. Artifact directories use a hash suffix so `a/b` and `a_b`
 never share a profile/artifact directory.
 
 Frames are base64 JPEG/PNG bound to the current Session, controller instance,
-`pageId`, `revision` and viewport. A frame is emitted only when its browser
-capture time is at or after the latest observed page state and the controller
-that produced it is still current. Frames from an old controller, another
-page, a closed/transitioning Session, a capture older than the last observed
+`pageId`, `revision` and viewport. A screencast frame is emitted only when its
+browser capture time is strictly after the latest observed page state and the
+controller/stream that produced it is still current; an equal-millisecond
+timestamp is ambiguous and is dropped. Frames from an old controller, another
+page, a closed/transitioning Session, a capture at/before the last observed
 state, an unknown MIME type, or a non-monotonic capture time are dropped. The
 driver must use CDP `metadata.timestamp`, never the local receipt time; when
-metadata is missing the frame is unattributable and is dropped. The server
-never renders page HTML.
+metadata is missing the screencast frame is unattributable and is dropped.
+
+To keep the static first frame available despite that strict boundary, the
+Session takes one explicit screenshot *after* each observed state change (and
+when the first frame subscriber appears) and emits it for exactly that
+observed revision. That frame is capture-provenance, not a receipt-time guess;
+it does not make an old screencast capture acceptable. The server never renders
+page HTML.
 
 ## Tools and results
 

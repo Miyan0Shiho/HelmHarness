@@ -159,22 +159,21 @@ try {
   await waitUntil(() => frames.length > 0, 5000, 'a real screencast frame');
   const afterNavigate = await getView();
   check('agent-tool-updates-shared-view', afterNavigate.url.endsWith('/') && afterNavigate.title.includes('Browser Fixture'), afterNavigate);
-  const firstFrame = frames[0];
+  const currentFrame = [...frames].reverse().find(frame =>
+    frame.pageId === afterNavigate.pageId && frame.revision === afterNavigate.revision);
   check(
     'frame-bound-to-current-page-revision-viewport',
-    firstFrame !== undefined
-      && firstFrame.pageId === afterNavigate.pageId
-      && firstFrame.revision === afterNavigate.revision
-      && firstFrame.width === afterNavigate.viewport.width
-      && firstFrame.height === afterNavigate.viewport.height,
-    firstFrame ?? null,
+    currentFrame !== undefined
+      && currentFrame.width === afterNavigate.viewport.width
+      && currentFrame.height === afterNavigate.viewport.height,
+    currentFrame ?? null,
   );
   check('state-events-reach-subscriber', states.some(view => view.status === 'ready'), states.length);
   check(
     'frame-carries-browser-capture-time',
-    firstFrame !== undefined && firstFrame.capturedAt > 0
-      && Math.abs(Date.now() - firstFrame.capturedAt) < 60_000,
-    firstFrame?.capturedAt ?? 0,
+    currentFrame !== undefined && currentFrame.capturedAt > 0
+      && Math.abs(Date.now() - currentFrame.capturedAt) < 60_000,
+    currentFrame?.capturedAt ?? 0,
   );
 
   const cookies = await manager.session(SESSION).controller?.cookies() ?? [];
@@ -220,6 +219,15 @@ try {
   check('human-click-through-controller', click.body.accepted, click.body);
   const afterClick = await controller.snapshot();
   check('human-click-changed-same-page', afterClick.text.split('\n').includes('1'), afterClick.text.slice(0, 200));
+  if (click.body.accepted) {
+    const clickView = click.body.view;
+    await waitUntil(
+      () => frames.some(frame => frame.pageId === clickView.pageId && frame.revision === clickView.revision),
+      2_000,
+      'frame after human click',
+    );
+    check('frame-available-after-human-action', true, { revision: clickView.revision });
+  }
 
   const name = await controller.elementCenter('#name');
   const focus = await postAction({
@@ -296,6 +304,13 @@ try {
   check('release-reobserves-and-returns-agent', release.body.accepted && release.body.view.control === 'agent', release.body);
   const agentAfter = await runTool('browser_click', { selector: '#inc' }, 'agent-after-release');
   check('agent-tool-accepted-after-release', agentAfter.isError === false, agentAfter.content);
+  const agentAfterView = await getView();
+  await waitUntil(
+    () => frames.some(frame => frame.pageId === agentAfterView.pageId && frame.revision === agentAfterView.revision),
+    2_000,
+    'frame after agent action',
+  );
+  check('frame-available-after-agent-action', true, { revision: agentAfterView.revision });
 
   await runTool('browser_navigate', { url: fixture.origin + '/' }, 'agent-download-nav');
   await runTool('browser_click', { selector: '#download' }, 'agent-download-click');

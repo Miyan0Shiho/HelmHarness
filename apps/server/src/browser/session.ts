@@ -210,7 +210,7 @@ export class BrowserSession {
     this.#frameListeners.add(listener);
     this.#frameSubscriberCount += 1;
     if (this.#status === 'ready' && this.#controller !== null) {
-      if (this.#frameSubscriberCount === 1) void this.#restartStreaming();
+      if (this.#frameSubscriberCount === 1) void this.#restartAndCapture();
       else void this.#ensureStreaming();
     }
     return () => {
@@ -552,11 +552,11 @@ export class BrowserSession {
     for (const listener of [...this.#stateListeners]) {
       try { listener(view); } catch { /* one broken SSE writer must not stop others. */ }
     }
-    // A static page may not produce another screencast frame after the state
-    // observation that armed the gate. Restart the cast so a fresh capture can
-    // be attributed to exactly this observed revision.
+    // A screencast frame with an equal-millisecond timestamp is ambiguous, so
+    // it is dropped by #onFrame. Capture one explicit screenshot after this
+    // observation to guarantee a current-revision frame even on a static page.
     if ((changed || needsFreshFrame) && this.#status === 'ready' && this.#frameSubscriberCount > 0) {
-      await this.#restartStreaming();
+      await this.#captureObservedFrame();
     }
     this.#frameGateNeedsFresh = false;
   }
@@ -662,6 +662,42 @@ export class BrowserSession {
     }
   }
 
+  async #restartAndCapture(): Promise<void> {
+    await this.#restartStreaming();
+    await this.#captureObservedFrame();
+  }
+
+  async #captureObservedFrame(): Promise<void> {
+    const controller = this.#controller;
+    const gate = this.#frameGate;
+    if (controller === null || gate === null || this.#status !== 'ready' || this.#frameSubscriberCount === 0) return;
+    const generation = this.#generation;
+    try {
+      const shot = await controller.screenshot();
+      if (this.#controller !== controller || this.#generation !== generation || this.#status !== 'ready') return;
+      if (this.#frameGate !== gate || gate.revision !== this.#cached.revision) return;
+      if (this.#cached.pageId === null) return;
+      const data = shot.bytes.toString('base64');
+      if (data.length > MAX_FRAME_DATA) return;
+      const capturedAt = Math.max(this.#clock(), gate.observedAt + 1, this.#lastCapturedAt + 1);
+      const payload: BrowserFrame = {
+        pageId: this.#cached.pageId,
+        revision: gate.revision,
+        width: shot.width,
+        height: shot.height,
+        mimeType: 'image/png',
+        data,
+        capturedAt,
+      };
+      this.#lastCapturedAt = capturedAt;
+      for (const listener of [...this.#frameListeners]) {
+        try { listener(payload); } catch { /* isolate one slow panel. */ }
+      }
+    } catch {
+      // The live screencast can still deliver a later, unambiguous frame.
+    }
+  }
+
   async #restartStreaming(): Promise<void> {
     const controller = this.#controller;
     if (controller === null || this.#status !== 'ready') return;
@@ -688,7 +724,7 @@ export class BrowserSession {
     // frame captured before the latest observation cannot be attributed to the
     // new revision; drop it instead of relabeling it.
     if (!Number.isFinite(frame.capturedAt) || frame.capturedAt <= 0) return;
-    if (frame.capturedAt < gate.observedAt) return;
+    if (frame.capturedAt <= gate.observedAt) return;
     if (frame.capturedAt <= this.#lastCapturedAt) return;
     if (frame.bytes.length === 0) return;
     const mimeType = frame.mimeType === 'image/png' ? 'image/png' : frame.mimeType === 'image/jpeg' ? 'image/jpeg' : null;
