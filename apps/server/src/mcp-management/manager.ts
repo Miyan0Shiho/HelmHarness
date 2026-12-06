@@ -128,6 +128,7 @@ export class McpManagement {
     const server = this.#store.create(input);
     for (const state of this.#sessions.values()) {
       state.registry.addServer(toMcpServerConfig(server));
+      state.signature = this.#store.signature();
       state.updatedAt = this.#now();
     }
     this.#notify('servers');
@@ -149,8 +150,11 @@ export class McpManagement {
           this.#notify('session', state.sessionId);
           throw mapped;
         }
+        state.signature = this.#store.signature();
         state.updatedAt = this.#now();
       }
+    } else {
+      for (const state of this.#sessions.values()) state.signature = this.#store.signature();
     }
     this.#notify('servers');
     return this.serversView();
@@ -159,11 +163,12 @@ export class McpManagement {
   async removeServer(serverId: string): Promise<McpServersView> {
     this.#assertOpen();
     await this.#assertAllAttachedIdle();
-    const removed = this.#store.remove(serverId);
+    this.#store.remove(serverId);
     for (const state of this.#sessions.values()) {
       try {
         await state.registry.removeServer(serverId);
         state.errors.delete(serverId);
+        state.signature = this.#store.signature();
       } catch (error) {
         const mapped = asManagementError(error, 'MCP_DISCONNECT_FAILED');
         state.errors.set(serverId, mapped.toWire());
@@ -172,7 +177,6 @@ export class McpManagement {
       }
       state.updatedAt = this.#now();
     }
-    void removed;
     this.#notify('servers');
     return this.serversView();
   }
@@ -180,11 +184,12 @@ export class McpManagement {
   async setTrust(serverId: string, trusted: boolean, expectedFingerprint: string): Promise<McpServersView> {
     this.#assertOpen();
     await this.#assertAllAttachedIdle();
-    const server = this.#store.setTrust(serverId, trusted, expectedFingerprint);
+    this.#store.setTrust(serverId, trusted, expectedFingerprint);
     for (const state of this.#sessions.values()) {
       try {
         await state.registry.setTrusted(serverId, trusted);
         state.errors.delete(serverId);
+        state.signature = this.#store.signature();
       } catch (error) {
         const mapped = asManagementError(error, 'MCP_INTERNAL');
         state.errors.set(serverId, mapped.toWire());
@@ -288,6 +293,25 @@ export class McpManagement {
     state.errors.clear();
     state.updatedAt = this.#now();
     this.#notify('session', sessionId);
+  }
+
+  /**
+   * Synchronous run-boundary publication for an already staged, complete
+   * discovery snapshot. It performs no network request, starts no process and
+   * never waits for discovery. Returns false when nothing complete is staged
+   * or when discovery is in flight; the previous published catalog stays in
+   * force and a later boundary can adopt the newer snapshot. Main calls this
+   * inside the session lock after admitting a real new run.
+   */
+  publishReadyTurn(sessionId: string): boolean {
+    this.#assertOpen();
+    const state = this.#state(sessionId);
+    const published = state.registry.publishReadyTools();
+    if (published) {
+      state.updatedAt = this.#now();
+      this.#notify('session', sessionId);
+    }
+    return published;
   }
 
   /** Release one Session's connections and forget its wrapper state. */
