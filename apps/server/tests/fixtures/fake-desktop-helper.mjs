@@ -34,11 +34,11 @@ const readyPath = join(runtimeDirectory, runtimeKey + '.ready');
 function log(entry) {
   const file = process.env.FAKE_HELPER_LOG;
   if (file === undefined || file === '') return;
-  appendFileSync(file, JSON.stringify(entry) + '\n');
+  appendFileSync(file, JSON.stringify({ t: Date.now(), ...entry }) + '\n');
 }
 
-function remember(record) {
-  if (mode === '--serve') log(record);
+function remember(record, connection) {
+  if (mode === '--serve') log({ connection, ...record });
 }
 
 if (mode === '--ensure-shared') {
@@ -71,11 +71,13 @@ if (mode !== '--serve') {
 
 const instanceId = 'fixture-instance';
 let connections = 0;
+let connectionSeq = 0;
 let idleTimer = null;
 const server = createServer(socket => {
   connections += 1;
   if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
-  const held = [{ kind: 'key', key: 'Shift' }];
+  const connectionId = 'conn-' + String(++connectionSeq);
+  const held = new Map();
   let hello = false;
   let buffer = '';
   const timers = new Map();
@@ -105,12 +107,12 @@ const server = createServer(socket => {
         }
         continue;
       }
-      handle(socket, frame, timers, held);
+      handle(socket, frame, timers, held, connectionId);
     }
   });
   socket.on('close', () => {
     connections -= 1;
-    if (hello) log({ method: 'disconnect', released: held });
+    if (hello) log({ connection: connectionId, method: 'disconnect', released: [...held.values()] });
     if (connections === 0) {
       idleTimer = setTimeout(() => {
         server.close();
@@ -144,10 +146,10 @@ function reply(socket, id, value) {
   socket.write(JSON.stringify({ id, ...value }) + '\n');
 }
 
-function handle(socket, frame, timers, held) {
+function handle(socket, frame, timers, held, connectionId) {
   const { id, method, params } = frame;
   if (typeof id !== 'string' || typeof method !== 'string') return;
-  remember({ method, params });
+  remember({ method, params }, connectionId);
   const accessibility = process.env.FAKE_ACCESSIBILITY !== '0';
   const screenRecording = process.env.FAKE_SCREEN_RECORDING !== '0';
   const permissionError = !accessibility && method !== 'getCapabilities' && method !== 'permissionStatus' &&
@@ -194,16 +196,43 @@ function handle(socket, frame, timers, held) {
     case 'listActions':
       reply(socket, id, { result: ['AXPress'] });
       return;
-    case 'screenshot':
-      reply(socket, id, { result: { mimeType: 'image/png',
-        data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    case 'screenshot': {
+      const requestedBytes = Number(process.env.FAKE_SCREENSHOT_BYTES ?? 0);
+      const data = requestedBytes > 0
+        ? Buffer.alloc(requestedBytes, 7).toString('base64')
+        : 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      reply(socket, id, { result: { mimeType: 'image/png', data,
         pixelWidth: 1, pixelHeight: 1, bounds: { x: 0, y: 0, width: 800, height: 600 },
         coordinateSpace: 'window-points', windowId: typeof params.windowId === 'string' ? params.windowId : '101' } });
       return;
-    case 'releaseHeldInputs':
-    case 'getHeldInputs':
-      reply(socket, id, { result: process.env.FAKE_HELD_INPUTS === '0' ? [] : held });
+    }
+    case 'sendKeyEvent': {
+      if (params.direction === 'down') held.set('key:' + String(params.key), { kind: 'key', key: String(params.key) });
+      else if (params.direction === 'up') held.delete('key:' + String(params.key));
+      reply(socket, id, { result: { dispatched: true } });
       return;
+    }
+    case 'releaseHeldInputs':
+    case 'getHeldInputs': {
+      const answer = () => {
+        const values = process.env.FAKE_HELD_INPUTS === '0' ? [] : [...held.values()];
+        if (process.env.FAKE_HELD_INPUTS !== '0') held.clear();
+        if (method === 'releaseHeldInputs') log({ connection: connectionId, method: 'releaseHeldInputs:done', released: values });
+        reply(socket, id, { result: values });
+      };
+      if (method === 'releaseHeldInputs' && Number(process.env.FAKE_RELEASE_DELAY_MS ?? 0) > 0) {
+        const timer = setTimeout(answer, Number(process.env.FAKE_RELEASE_DELAY_MS));
+        timers.set(id, timer);
+        return;
+      }
+      // Release clears the ledger; a read-only getHeldInputs must report before clearing.
+      if (method === 'getHeldInputs') {
+        reply(socket, id, { result: process.env.FAKE_HELD_INPUTS === '0' ? [] : [...held.values()] });
+        return;
+      }
+      answer();
+      return;
+    }
     case 'hang':
       return;
     case 'nativeError':
@@ -211,11 +240,13 @@ function handle(socket, frame, timers, held) {
       return;
     default: {
       const delay = Number(process.env.FAKE_DELAY_MS ?? '0');
+      const delayText = process.env.FAKE_DELAY_TEXT;
       const respond = () => {
         timers.delete(id);
         reply(socket, id, { result: { dispatched: true } });
       };
-      if (delay > 0 && (method === 'click' || method === 'typeText')) {
+      const delayedText = method === 'typeText' && (delayText === undefined || String(params.text).includes(delayText));
+      if (delay > 0 && (method === 'click' || delayedText)) {
         const timer = setTimeout(respond, delay);
         timers.set(id, timer);
         return;

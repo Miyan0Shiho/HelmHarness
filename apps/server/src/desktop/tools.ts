@@ -433,12 +433,28 @@ function success(value: unknown): ToolResult {
   return { content: JSON.stringify(value), isError: false };
 }
 
+/**
+ * Application-level execution boundary injected by the desktop coordinator.
+ * It decides whether a tool may run now (global human gate, run lease) and
+ * may intercept control actions so they cannot bypass that gate.
+ */
+export interface DesktopToolGate {
+  execute(
+    tool: string,
+    input: JsonObject,
+    context: ToolExecutionContext,
+    run: () => Promise<ToolResult>,
+  ): Promise<ToolResult>;
+}
+
 export class DesktopToolRegistry implements ToolRegistry {
   readonly controller: DesktopController;
   readonly #prepared = new Map<string, PreparedState>();
+  readonly #gate: DesktopToolGate | undefined;
 
-  constructor(controller: DesktopController) {
+  constructor(controller: DesktopController, gate?: DesktopToolGate) {
     this.controller = controller;
+    this.#gate = gate;
   }
 
   list(): readonly ToolDefinition[] {
@@ -467,7 +483,8 @@ export class DesktopToolRegistry implements ToolRegistry {
       if (this.controller.closed) {
         throw new DesktopError('DESKTOP_CLOSED', 'Desktop session is closed.');
       }
-      return await this.#dispatch(state.tool, input, context);
+      const run = () => this.#dispatch(state.tool, input, context);
+      return this.#gate === undefined ? await run() : await this.#gate.execute(state.tool, input, context, run);
     } catch (error) {
       return failure(error);
     } finally {
@@ -520,11 +537,28 @@ export class DesktopToolRegistry implements ToolRegistry {
       }
       case 'desktop_screenshot': {
         const shot = await this.controller.screenshot(String(input.appHandle), String(input.windowId), { signal });
-        if (shot.bytes > TOOL_CONTENT_LIMITS.maxImageBytes) {
-          return { ...success({ ...shot, note: 'PNG saved. Image exceeds the inline 4 MiB limit and is not attached.' }), isError: true };
+        const inlineLimitBytes = TOOL_CONTENT_LIMITS.maxImageBytes;
+        if (shot.bytes > inlineLimitBytes) {
+          return {
+            ...success({
+              ...shot,
+              inline: false,
+              inlineLimitBytes,
+              note: 'PNG saved at ' + shot.path + ' (' + String(shot.bytes) + ' bytes). It exceeds the ' +
+                String(inlineLimitBytes) + '-byte (4 MiB) inline limit and was not attached to this result. ' +
+                'The model has not seen this image; read the file only through a provider/tool that can consume images.',
+            }),
+            isError: true,
+          };
         }
         return normalizeToolResult('desktop_screenshot', {
-          ...success({ ...shot, note: 'PNG saved and attached as image content.' }),
+          ...success({
+            ...shot,
+            inline: true,
+            inlineLimitBytes,
+            note: 'PNG saved at ' + shot.path + ' and attached as image content to this tool result. ' +
+              'Whether the model can actually see it depends on its declared vision capability.',
+          }),
           contentBlocks: [{ type: 'image', mimeType: 'image/png', data: readFileSync(shot.path).toString('base64'), name: 'Desktop screenshot' }],
         });
       }
@@ -798,6 +832,6 @@ function stringArray(value: JsonValue | undefined): string[] {
   return value.filter((item): item is string => typeof item === 'string');
 }
 
-export function createDesktopTools(controller: DesktopController): DesktopToolRegistry {
-  return new DesktopToolRegistry(controller);
+export function createDesktopTools(controller: DesktopController, gate?: DesktopToolGate): DesktopToolRegistry {
+  return new DesktopToolRegistry(controller, gate);
 }

@@ -10,7 +10,21 @@ export {
   type DesktopDragInput,
   type DesktopElementTarget,
 } from './controller.ts';
-export { DesktopToolRegistry, createDesktopTools } from './tools.ts';
+export { DesktopToolRegistry, createDesktopTools, type DesktopToolGate } from './tools.ts';
+export {
+  DesktopManager,
+  type DesktopControlOperation,
+  type DesktopControlResult,
+  type DesktopFinishRunReport,
+  type DesktopLeaseView,
+  type DesktopManagerMode,
+  type DesktopManagerOptions,
+  type DesktopManagerState,
+  type DesktopSessionHandle,
+  type DesktopSessionRecord,
+  type DesktopSessionStatus,
+  type DesktopSessionSummary,
+} from './coordinator.ts';
 export {
   DesktopHelperConnection,
   DEFAULT_DESKTOP_HELPER_LIMITS,
@@ -32,6 +46,7 @@ export {
   type DesktopPermissionState,
   type DesktopScreenshot,
   type DesktopTakeoverReport,
+  type DesktopTakeoverSessionReport,
   type DesktopWindow,
   type DesktopWindowBounds,
 } from './types.ts';
@@ -43,9 +58,9 @@ export interface DesktopSession {
 }
 
 /**
- * Minimal integration contract: one session/workspace owns one helper
- * connection and one tool registry. The service composes this registry next
- * to the other ToolRegistry ports; it adds no runtime path of its own.
+ * Minimal single-session integration contract kept for callers that do not
+ * need the application-wide coordinator. New service wiring should use
+ * DesktopManager so every Session shares the human gate and run lease.
  */
 export function createDesktopSession(options: DesktopControllerOptions): DesktopSession {
   const controller = new DesktopController(options);
