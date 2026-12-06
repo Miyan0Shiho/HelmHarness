@@ -18,7 +18,9 @@
     "build:plugins": "node scripts/build-plugins.ts",
     "test:control": "node scripts/build-plugins.ts && node tests/control-plane.ts",
     "test:browser": "node scripts/build-plugins.ts && node --test --test-concurrency=1 tests/browser-ui.ts && node tests/browser-panel.ts",
-    "test:mcp-ui": "node scripts/build-plugins.ts && node tests/mcp-settings.ts"
+    "test:mcp-ui": "node scripts/build-plugins.ts && node tests/mcp-settings.ts",
+    "test:goals": "node --test --test-concurrency=1 tests/goal-unit.ts && node tests/goal-controls.ts",
+    "test:goals:real": "node tests/goal-real-backend.ts"
   },
   "dependencies": {
     "@deepseek-ai/dsh-client-ui-sidebar": "0.2.3-alpha.2",
