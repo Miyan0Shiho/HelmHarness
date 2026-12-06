@@ -197,6 +197,34 @@ test('builtin TypeScript uses the host compiler and never executes a workspace t
     assert.equal(existsSync(marker), false, 'workspace TypeScript entry was executed during close');
   }
 });
+test('JavaScript cross-file definition, hover and references follow file changes', { timeout: 120_000 }, async () => {
+  const root = workspace();
+  write(root, 'package.json', '{"type":"module"}');
+  write(root, 'jsconfig.json', JSON.stringify({ compilerOptions: { checkJs: true, target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext' }, include: ['src/**/*.js'] }));
+  const lib = '/** @param {string} name */\nexport function welcome(name) { return "Hello " + name; }\n';
+  const use = 'import { welcome } from "./lib.js";\nconsole.log(welcome("world"));\n';
+  write(root, 'src/lib.js', lib);
+  write(root, 'src/use.js', use);
+  const registry = createLspTools({ workspace: root, requestTimeoutMs: 60_000 });
+  try {
+    const position = positionOf(use, 'welcome', 1);
+    const query = { path: 'src/use.js', ...position };
+    const definition = await invoke(registry, 'lsp_definition', query);
+    assert.equal(definition.isError, false, definition.content);
+    assert.match(definition.content, /src\/lib\.js:2:/);
+    const hover = await invoke(registry, 'lsp_hover', query);
+    assert.equal(hover.isError, false, hover.content);
+    assert.match(hover.content, /name: string/);
+    const references = await invoke(registry, 'lsp_references', { path: 'src/lib.js', ...positionOf(lib, 'welcome') });
+    assert.equal(references.isError, false, references.content);
+    assert.match(references.content, /src\/use\.js/);
+    write(root, 'src/lib.js', '// shifted\n\n' + lib);
+    const moved = await invoke(registry, 'lsp_definition', query);
+    assert.equal(moved.isError, false, moved.content);
+    assert.match(moved.content, /src\/lib\.js:4:/);
+  } finally { await registry.close(); }
+});
+
 test('Python cross-file definition, hover, references and implementation follow edits', { timeout: 180_000 }, async () => {
   const root = workspace();
   const models = [

@@ -116,7 +116,7 @@ export class TaskLog {
       };
     }
     const available = stored - start;
-    const buffer = Buffer.alloc(Math.min(limit + 4, available));
+    const buffer = Buffer.alloc(Math.min(limit + 8, available));
     let filled = 0;
     while (filled < buffer.length) {
       const count = readSync(this.#descriptor, buffer, filled, buffer.length - filled, start + filled);
@@ -127,6 +127,12 @@ export class TaskLog {
     while (from < filled && continuation(buffer[from] ?? 0)) from += 1;
     let to = Math.min(filled, from + limit);
     while (to > from && to < filled && continuation(buffer[to] ?? 0)) to -= 1;
+    // A byte budget smaller than one character must not produce an empty
+    // page with the same cursor forever. Return one complete UTF-8 character.
+    if (to === from && from < filled) {
+      to = from + 1;
+      while (to < Math.min(filled, from + 4) && continuation(buffer[to] ?? 0)) to += 1;
+    }
     return {
       text: buffer.subarray(from, to).toString('utf8'),
       offset: start,

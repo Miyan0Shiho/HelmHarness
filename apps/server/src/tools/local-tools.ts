@@ -207,7 +207,7 @@ const TASK_READ_SCHEMA: JsonObject = {
   properties: {
     taskId: { type: 'string', description: 'Task id returned by task_start.' },
     offset: { type: 'integer', minimum: 0, description: 'Byte offset into the retained log (default 0).' },
-    limit: { type: 'integer', minimum: 1, maximum: MAX_TASK_READ_BYTES, description: 'Maximum bytes to return.' },
+    limit: { type: 'integer', minimum: 1, maximum: MAX_TASK_READ_BYTES, description: 'Target output bytes; one complete UTF-8 character may use up to 3 extra bytes.' },
   },
   required: ['taskId'],
 };
@@ -228,7 +228,7 @@ const TASK_WAIT_SCHEMA: JsonObject = {
     taskId: { type: 'string', description: 'Task id returned by task_start.' },
     timeoutMs: { type: 'integer', minimum: 0, maximum: 300000, description: 'How long to wait (default 30000).' },
     offset: { type: 'integer', minimum: 0, description: 'Byte offset for output returned after the wait.' },
-    limit: { type: 'integer', minimum: 1, maximum: MAX_TASK_READ_BYTES, description: 'Maximum output bytes.' },
+    limit: { type: 'integer', minimum: 1, maximum: MAX_TASK_READ_BYTES, description: 'Target output bytes; one complete UTF-8 character may use up to 3 extra bytes.' },
   },
   required: ['taskId'],
 };

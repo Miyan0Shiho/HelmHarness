@@ -80,6 +80,28 @@ test('task_read pages retained output by byte offset', async () => {
   }
 });
 
+test('task_read makes progress and preserves Unicode when the page is smaller than one character', async () => {
+  const { workspace } = createTestWorkspace();
+  const registry = createLocalTools({ workspace });
+  try {
+    const started = await callTool(registry, 'task_start', { command: "printf '你好🌏'" });
+    const taskId = taskIdFrom(started.content);
+    await callTool(registry, 'task_wait', { taskId, timeoutMs: 3000 });
+    let offset = 0;
+    let text = '';
+    while (offset < Buffer.byteLength('你好🌏')) {
+      const page = await callTool(registry, 'task_read', { taskId, offset, limit: 1 });
+      const match = /next offset (\d+)/u.exec(page.content);
+      assert.ok(match);
+      const next = Number(match[1]);
+      assert.ok(next > offset, 'A non-empty UTF-8 page must advance its cursor.');
+      text += page.content.split('--- output ---\n')[1];
+      offset = next;
+    }
+    assert.equal(text, '你好🌏');
+  } finally { await registry.close(); }
+});
+
 test('task_input writes stdin and eof for a non-PTY command', async () => {
   const { workspace } = createTestWorkspace();
   const registry = createLocalTools({ workspace });
