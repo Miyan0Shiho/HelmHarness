@@ -17,6 +17,11 @@ const plugins = [
     outfile: 'src/browser/client.bundle.js',
     id: '@helmharness/browser-panel',
   },
+  {
+    entry: 'src/mcp/client.tsx',
+    outfile: 'src/mcp/client.bundle.js',
+    id: '@helmharness/mcp',
+  },
 ] as const
 
 for (const plugin of plugins) {

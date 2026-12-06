@@ -1,2 +1,3 @@
 src/production/client.bundle.js
 src/browser/client.bundle.js
+src/mcp/client.bundle.js
