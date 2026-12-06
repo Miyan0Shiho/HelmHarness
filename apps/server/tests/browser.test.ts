@@ -51,6 +51,7 @@ class FakeDriver implements BrowserDriver {
   frameCount = 0;
   profileRemoved = false;
   snapshotDelayMs = 0;
+  pageInfoDelayMs = 0;
   stubbornWaitMs = 0;
   stubbornClickMs = 0;
   openedTabs: string[] = [];
@@ -62,6 +63,7 @@ class FakeDriver implements BrowserDriver {
   lastKey: { key: string; modifiers: readonly BrowserModifier[] } | null = null;
   humanClickDelayMs = 0;
   frameCallback: ((frame: BrowserScreencastFrame) => void) | null = null;
+  frameClock: () => number = () => Date.now();
 
   async launch(): Promise<void> {
     this.launchCount += 1;
@@ -117,13 +119,11 @@ class FakeDriver implements BrowserDriver {
     }
     if (signal.aborted) throw signal.reason;
     this.clicks += 1;
-    this.selectedTab = selector;
   }
 
   async fill(selector: string, text: string, signal: AbortSignal): Promise<void> {
     if (signal.aborted) throw signal.reason;
     this.typed = text;
-    this.selectedTab = selector;
   }
 
   async press(key: string, signal: AbortSignal): Promise<void> {
@@ -203,6 +203,7 @@ class FakeDriver implements BrowserDriver {
   }
 
   async pageInfo(): Promise<BrowserPageInfo> {
+    if (this.pageInfoDelayMs > 0) await delay(this.pageInfoDelayMs);
     const tabs = this.tabs();
     const active = tabs.find(tab => tab.active);
     return { pageId: active?.pageId ?? null, url: active?.url ?? '', title: active?.title ?? '', tabs };
@@ -233,7 +234,7 @@ class FakeDriver implements BrowserDriver {
     this.streamActive = true;
     this.frameCount += 1;
     this.frameCallback = onFrame;
-    onFrame({ pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('frame'), capturedAt: Date.now() });
+    onFrame({ pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('frame'), capturedAt: this.frameClock() });
   }
 
   emitFrame(frame: BrowserScreencastFrame): void {
@@ -860,6 +861,202 @@ test('browser HTTP routes never launch on GET and return contract responses', as
     assert.equal((state.json() as { status: string }).status, 'ready');
   } finally {
     await app.close();
+    await manager.closeAll();
+  }
+});
+
+test('artifact directories hash-isolate colliding session ids', () => {
+  const manager = new BrowserSessionManager({ artifactsRoot: tempDirectory() });
+  const slash = manager.artifactsDirectory('a/b');
+  const underscore = manager.artifactsDirectory('a_b');
+  assert.notEqual(slash, underscore);
+  assert.equal(slash, manager.artifactsDirectory('a/b'));
+  assert.match(slash, /a_b-[0-9a-f]{16}$/);
+});
+
+test('frames from a previous controller are rejected after close/start', async () => {
+  const drivers: FakeDriver[] = [];
+  const manager = new BrowserSessionManager({
+    artifactsRoot: tempDirectory(),
+    driverFactory: () => { const driver = new FakeDriver(); drivers.push(driver); return driver; },
+  });
+  const first = await manager.dispatch('ses_frames', { kind: 'start', requestId: 'frames-start-1' });
+  assert.equal(first.accepted, true);
+  const frames: { pageId: string; revision: number }[] = [];
+  const unsubscribe = manager.subscribe('ses_frames', { frame: frame => frames.push(frame) });
+  await manager.dispatch('ses_frames', { kind: 'close', requestId: 'frames-close' });
+  const second = await manager.dispatch('ses_frames', { kind: 'start', requestId: 'frames-start-2' });
+  assert.equal(second.accepted, true);
+  if (!second.accepted) throw new Error('second start rejected');
+  frames.length = 0;
+
+  drivers[0]?.emitFrame({
+    pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('old-controller'), capturedAt: Date.now() + 1_000,
+  });
+  await delay(10);
+  assert.equal(frames.length, 0, 'old controller callback must be ignored');
+
+  drivers[1]?.emitFrame({
+    pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('new-controller'), capturedAt: Date.now() + 5_000,
+  });
+  await delay(10);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0]?.revision, second.view.revision);
+  unsubscribe();
+  await manager.closeAll();
+});
+
+test('a capture from before an action is not relabeled with the new revision', async () => {
+  const driver = new FakeDriver();
+  const manager = new BrowserSessionManager({ artifactsRoot: tempDirectory(), driverFactory: () => driver });
+  const started = await manager.dispatch('ses_capture', { kind: 'start', requestId: 'capture-start' });
+  assert.equal(started.accepted, true);
+  if (!started.accepted) throw new Error('start rejected');
+  const frames: { revision: number; data: string }[] = [];
+  const unsubscribe = manager.subscribe('ses_capture', { frame: frame => frames.push(frame) });
+  frames.length = 0;
+  const oldCapture = Date.now();
+
+  const tools = manager.tools('ses_capture');
+  const prepared = await tools.prepare(toolCall('capture-click', 'browser_click'), { selector: '#inc' });
+  const result = await tools.execute(prepared, toolContext('capture-click'));
+  assert.equal(result.isError, false);
+  const afterAction = await manager.view('ses_capture');
+  assert.ok(afterAction.revision > started.view.revision);
+
+  driver.emitFrame({
+    pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('pre-action-capture'), capturedAt: oldCapture,
+  });
+  await delay(10);
+  assert.equal(frames.length, 0, 'pre-action capture must not be relabeled');
+
+  driver.emitFrame({
+    pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('post-action-capture'), capturedAt: Date.now() + 2_000,
+  });
+  await delay(10);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0]?.revision, afterAction.revision);
+  unsubscribe();
+  await manager.closeAll();
+});
+
+test('pure reads do not re-arm the frame gate', async () => {
+  const driver = new FakeDriver();
+  let now = 1_000_000;
+  driver.frameClock = () => now;
+  const manager = new BrowserSessionManager({
+    artifactsRoot: tempDirectory(), driverFactory: () => driver, clock: () => now,
+  });
+  const started = await manager.dispatch('ses_read_gate', { kind: 'start', requestId: 'read-gate-start' });
+  assert.equal(started.accepted, true);
+  const frames: { revision: number }[] = [];
+  const unsubscribe = manager.subscribe('ses_read_gate', { frame: frame => frames.push(frame) });
+  frames.length = 0;
+  now += 10;
+  const capture = now;
+  now += 10;
+  await manager.view('ses_read_gate');
+  await manager.view('ses_read_gate');
+  driver.emitFrame({
+    pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('read-gate'), capturedAt: capture,
+  });
+  await delay(10);
+  assert.equal(frames.length, 1, 'a read must not invalidate an otherwise current frame');
+  unsubscribe();
+  await manager.closeAll();
+});
+
+test('SSE initial snapshot cannot overwrite a concurrent newer state', async () => {
+  const oldView = {
+    sessionId: 'ses_sse_order', status: 'ready', control: 'agent', revision: 4, pageId: 'page_1',
+    url: 'http://fixture.test/old', title: 'old', tabs: [], viewport: { width: 1280, height: 800 },
+    error: null, updatedAt: 100,
+  } as const;
+  const newView = {
+    ...oldView, revision: 5, url: 'http://fixture.test/new', title: 'new', updatedAt: 200,
+  } as const;
+  let subscribeCalled = false;
+  const fakeManager = {
+    view: async () => oldView,
+    subscribe: (_sessionId: string, listener: { state?: (view: unknown) => void }) => {
+      subscribeCalled = true;
+      listener.state?.(newView);
+      return () => {};
+    },
+    closeAll: async () => {},
+  } as unknown as BrowserSessionManager;
+  const app = Fastify();
+  registerBrowserRoutes(app, {
+    manager: fakeManager,
+    hasSession: async id => id === 'ses_sse_order',
+    closeOnServerClose: false,
+  });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const address = app.server.address();
+  if (address === null || typeof address === 'string') throw new Error('SSE ordering server did not bind');
+  const response = await fetch('http://127.0.0.1:' + String(address.port) + '/api/sessions/ses_sse_order/browser/stream');
+  const reader = response.body?.getReader();
+  if (reader === undefined) throw new Error('SSE ordering body missing');
+  const first = await reader.read();
+  const text = new TextDecoder().decode(first.value ?? new Uint8Array());
+  assert.equal(subscribeCalled, true);
+  assert.match(text, /"revision":5/);
+  assert.doesNotMatch(text, /"revision":4/);
+  try { await app.close(); } finally {
+    await reader.cancel().catch(() => {});
+  }
+});
+
+test('a late pageState cannot overwrite a newer view after close/start', async () => {
+  const drivers: FakeDriver[] = [];
+  const manager = new BrowserSessionManager({
+    artifactsRoot: tempDirectory(),
+    driverFactory: () => { const driver = new FakeDriver(); drivers.push(driver); return driver; },
+  });
+  const first = await manager.dispatch('ses_late_view', { kind: 'start', requestId: 'late-view-start-1' });
+  assert.equal(first.accepted, true);
+  if (drivers[0] === undefined) throw new Error('first driver missing');
+  drivers[0].pageInfoDelayMs = 150;
+  const late = manager.view('ses_late_view');
+  await delay(20);
+  await manager.dispatch('ses_late_view', { kind: 'close', requestId: 'late-view-close' });
+  const second = await manager.dispatch('ses_late_view', { kind: 'start', requestId: 'late-view-start-2' });
+  assert.equal(second.accepted, true);
+  if (!second.accepted) throw new Error('second start rejected');
+  const lateView = await late;
+  assert.equal(lateView.status, 'ready');
+  assert.equal(lateView.revision, second.view.revision);
+  assert.equal(lateView.pageId, second.view.pageId);
+  await manager.closeAll();
+});
+
+test('server close ends a held browser SSE without reader cancellation', async () => {
+  const manager = new BrowserSessionManager({ artifactsRoot: tempDirectory(), driverFactory: () => new FakeDriver() });
+  const app = Fastify();
+  registerBrowserRoutes(app, {
+    manager,
+    hasSession: async id => id === 'ses_sse',
+    closeOnServerClose: false,
+  });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const address = app.server.address();
+  if (address === null || typeof address === 'string') throw new Error('SSE test server did not bind');
+  const url = 'http://127.0.0.1:' + String(address.port) + '/api/sessions/ses_sse/browser/stream';
+  const response = await fetch(url);
+  const reader = response.body?.getReader();
+  if (reader === undefined) throw new Error('SSE body missing');
+  const first = await reader.read();
+  const text = new TextDecoder().decode(first.value ?? new Uint8Array());
+  assert.match(text, /event: state/);
+  assert.match(text, /"status":"stopped"/);
+
+  try {
+    await Promise.race([
+      app.close(),
+      delay(5_000).then(() => { throw new Error('app.close waited for the held SSE reader'); }),
+    ]);
+  } finally {
+    await reader.cancel().catch(() => {});
     await manager.closeAll();
   }
 });

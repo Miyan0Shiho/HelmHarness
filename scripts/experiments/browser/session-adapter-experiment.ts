@@ -170,6 +170,12 @@ try {
     firstFrame ?? null,
   );
   check('state-events-reach-subscriber', states.some(view => view.status === 'ready'), states.length);
+  check(
+    'frame-carries-browser-capture-time',
+    firstFrame !== undefined && firstFrame.capturedAt > 0
+      && Math.abs(Date.now() - firstFrame.capturedAt) < 60_000,
+    firstFrame?.capturedAt ?? 0,
+  );
 
   const cookies = await manager.session(SESSION).controller?.cookies() ?? [];
   check('fixture-cookie-in-same-context', cookies.some(cookie => cookie.name === 'fixture_session'), cookies);

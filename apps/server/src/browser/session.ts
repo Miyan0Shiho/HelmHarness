@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { ToolRegistry } from '@helmharness/runtime';
 import { BrowserControlError, BrowserController } from './controller.ts';
@@ -36,6 +37,14 @@ export interface BrowserSessionOptions {
 interface CachedResponse {
   readonly kind: string;
   readonly promise: Promise<BrowserActionResponse>;
+}
+
+/** Frames are only attributable to a state that was observed after capture. */
+interface FrameGate {
+  readonly generation: number;
+  readonly controller: BrowserController;
+  readonly revision: number;
+  readonly observedAt: number;
 }
 
 function browserError(code: BrowserErrorCode, message: string, retryable = false): BrowserError {
@@ -100,6 +109,13 @@ export class BrowserSession {
   #responses = new Map<string, CachedResponse>();
   #responseOrder: string[] = [];
   #generation = 0;
+  #frameGate: FrameGate | null = null;
+  #frameGateNeedsFresh = false;
+  #viewRequestSeq = 0;
+  #lastAppliedViewSeq = 0;
+  #publishSeq = 0;
+  #lastPublishedSeq = 0;
+  #lastPublished: BrowserView;
 
   constructor(options: BrowserSessionOptions) {
     this.#options = options;
@@ -107,9 +123,11 @@ export class BrowserSession {
     this.#viewport = options.viewport ?? DEFAULT_VIEWPORT;
     this.#updatedAt = this.#clock();
     this.#cached = this.#stoppedView();
+    this.#lastPublished = this.#cached;
     this.#tools = createBrowserTools(() => this.#controller, {
       artifactsDir: options.artifactsDir,
       ensureStarted: () => this.#ensureStarted(),
+      onBeforeChange: () => this.#invalidateFrameGate(),
       onChanged: () => this.#publish(),
     });
   }
@@ -137,17 +155,37 @@ export class BrowserSession {
 
   /** Read the current view. A GET must never create or launch Chromium. */
   async view(): Promise<BrowserView> {
-    if (this.#status !== 'ready' || this.#controller === null) {
-      return this.#cached;
-    }
+    const controller = this.#controller;
+    if (this.#status !== 'ready' || controller === null) return this.#cached;
+    const generation = this.#generation;
+    const sequence = ++this.#viewRequestSeq;
     try {
-      const page = await this.#controller.pageState();
-      this.#cached = this.#fromPageState(page);
-      this.#lastRevision = Math.max(this.#lastRevision, this.#cached.revision);
-      return this.#cached;
+      const page = await controller.pageState();
+      // close()/start() (or a newer view request) may have won while pageState
+      // was in flight. Never let an old page overwrite the new cached view.
+      if (this.#controller !== controller || this.#generation !== generation || this.#status !== 'ready') {
+        return this.#cached;
+      }
+      if (sequence < this.#lastAppliedViewSeq) return this.#cached;
+      if (page.revision < this.#cached.revision) return this.#cached;
+      this.#lastAppliedViewSeq = sequence;
+      const raw = this.#fromPageState(page, controller);
+      const same = this.#sameView(raw, this.#cached);
+      const next = same ? { ...raw, updatedAt: this.#cached.updatedAt } : { ...raw, updatedAt: this.#nextUpdatedAt() };
+      this.#cached = next;
+      this.#lastRevision = Math.max(this.#lastRevision, next.revision);
+      if (!same || this.#frameGate === null
+        || this.#frameGate.controller !== controller || this.#frameGate.revision !== next.revision) {
+        this.#armFrameGate(controller, generation, next);
+      }
+      return next;
     } catch (error) {
+      if (controller !== this.#controller || generation !== this.#generation || this.#status !== 'ready') {
+        return this.#cached;
+      }
       this.#status = 'failed';
       this.#error = controlError(error);
+      this.#frameGate = null;
       this.#cached = { ...this.#stoppedView(), status: 'failed', control: 'agent', error: this.#error };
       return this.#cached;
     }
@@ -171,7 +209,10 @@ export class BrowserSession {
   subscribeFrame(listener: (frame: BrowserFrame) => void): () => void {
     this.#frameListeners.add(listener);
     this.#frameSubscriberCount += 1;
-    if (this.#status === 'ready' && this.#controller !== null) void this.#ensureStreaming();
+    if (this.#status === 'ready' && this.#controller !== null) {
+      if (this.#frameSubscriberCount === 1) void this.#restartStreaming();
+      else void this.#ensureStreaming();
+    }
     return () => {
       if (!this.#frameListeners.delete(listener)) return;
       this.#frameSubscriberCount = Math.max(0, this.#frameSubscriberCount - 1);
@@ -215,6 +256,7 @@ export class BrowserSession {
     }
     const controller = this.#controller;
     const generation = this.#generation;
+    this.#frameGate = null;
     this.#status = 'starting';
     this.#error = null;
     this.#touch();
@@ -227,8 +269,9 @@ export class BrowserSession {
       }
       this.#status = 'ready';
       const page = await controller.pageState();
-      this.#cached = this.#fromPageState(page);
+      this.#cached = { ...this.#fromPageState(page, controller), updatedAt: this.#nextUpdatedAt() };
       this.#lastRevision = Math.max(this.#lastRevision, this.#cached.revision);
+      this.#armFrameGate(controller, generation, this.#cached);
       await this.#ensureStreaming();
       await this.#publish();
       return this.#cached;
@@ -320,6 +363,7 @@ export class BrowserSession {
     }
     const controller = this.#controller;
     if (controller === null) return this.#reject(action.requestId, 'not_started', 'Browser is not running.');
+    this.#invalidateFrameGate();
     try {
       const report = await controller.takeover('panel takeover');
       if (report.quarantined) {
@@ -334,6 +378,7 @@ export class BrowserSession {
       }
       return this.#accept(action.requestId, await this.#publishAndRead());
     } catch (error) {
+      await this.#publish();
       return this.#reject(action.requestId, controlError(error).code, messageOf(error));
     }
   }
@@ -346,6 +391,7 @@ export class BrowserSession {
     }
     const controller = this.#controller;
     if (controller === null) return this.#reject(action.requestId, 'not_started', 'Browser is not running.');
+    this.#invalidateFrameGate();
     try {
       const observation = await controller.release();
       this.#cached = {
@@ -387,6 +433,7 @@ export class BrowserSession {
     const controller = this.#controller;
     if (controller === null) return this.#reject(action.requestId, 'not_started', 'Browser is not running.');
     const expected = { revision: action.revision, ...(pageId === undefined ? {} : { pageId }) };
+    this.#invalidateFrameGate();
     try {
       switch (action.kind) {
         case 'navigate':
@@ -425,6 +472,7 @@ export class BrowserSession {
       }
       return this.#accept(action.requestId, await this.#publishAndRead());
     } catch (error) {
+      await this.#publish();
       const mapped = controlError(error);
       return this.#reject(action.requestId, mapped.code, mapped.message);
     }
@@ -433,6 +481,8 @@ export class BrowserSession {
   /** Stop the browser, release its profile and keep the Session restartable. */
   async close(): Promise<void> {
     this.#generation += 1;
+    this.#frameGate = null;
+    this.#frameGateNeedsFresh = false;
     const controller = this.#controller;
     this.#controller = null;
     this.#streaming = false;
@@ -488,12 +538,27 @@ export class BrowserSession {
   }
 
   async #publish(): Promise<void> {
+    const sequence = ++this.#publishSeq;
+    const needsFreshFrame = this.#frameGateNeedsFresh;
     const view = await this.view();
+    if (sequence < this.#lastPublishedSeq) return;
+    if (view.revision < this.#lastPublished.revision) return;
+    if (view.revision === this.#lastPublished.revision && view.updatedAt < this.#lastPublished.updatedAt) return;
+    const changed = !this.#sameView(view, this.#lastPublished);
+    this.#lastPublishedSeq = sequence;
+    this.#lastPublished = view;
     this.#cached = view;
     this.#updatedAt = view.updatedAt;
     for (const listener of [...this.#stateListeners]) {
       try { listener(view); } catch { /* one broken SSE writer must not stop others. */ }
     }
+    // A static page may not produce another screencast frame after the state
+    // observation that armed the gate. Restart the cast so a fresh capture can
+    // be attributed to exactly this observed revision.
+    if ((changed || needsFreshFrame) && this.#status === 'ready' && this.#frameSubscriberCount > 0) {
+      await this.#restartStreaming();
+    }
+    this.#frameGateNeedsFresh = false;
   }
 
   #accept(requestId: string, view: BrowserView): BrowserActionResponse {
@@ -509,14 +574,14 @@ export class BrowserSession {
     };
   }
 
-  #fromPageState(page: BrowserPageState): BrowserView {
+  #fromPageState(page: BrowserPageState, controller: BrowserController): BrowserView {
     const tabs: BrowserTab[] = page.tabs.map(tab => ({
       id: tab.pageId,
       url: tab.url,
       title: tab.title,
       active: tab.active,
     }));
-    const control: BrowserControl = this.#mapControl();
+    const control: BrowserControl = this.#mapControl(controller);
     return {
       sessionId: this.#options.sessionId,
       status: 'ready',
@@ -528,12 +593,28 @@ export class BrowserSession {
       tabs,
       viewport: page.viewport,
       error: null,
-      updatedAt: this.#nextUpdatedAt(),
+      updatedAt: this.#updatedAt,
     };
   }
 
-  #mapControl(): BrowserControl {
-    const control = this.#controller?.control ?? 'agent';
+  #sameView(left: BrowserView, right: BrowserView): boolean {
+    return left.status === right.status
+      && left.control === right.control
+      && left.revision === right.revision
+      && left.pageId === right.pageId
+      && left.url === right.url
+      && left.title === right.title
+      && left.error?.code === right.error?.code
+      && left.tabs.length === right.tabs.length
+      && left.tabs.every((tab, index) => {
+        const other = right.tabs[index];
+        return other !== undefined && tab.id === other.id && tab.url === other.url
+          && tab.title === other.title && tab.active === other.active;
+      });
+  }
+
+  #mapControl(controller: BrowserController): BrowserControl {
+    const control = controller.control;
     if (control === 'agent') return 'agent';
     if (control === 'human') return 'human';
     return 'transitioning';
@@ -566,13 +647,29 @@ export class BrowserSession {
   }
 
   async #ensureStreaming(): Promise<void> {
-    if (this.#streaming || this.#status !== 'ready' || this.#controller === null) return;
+    const controller = this.#controller;
+    if (this.#streaming || this.#status !== 'ready' || controller === null) return;
+    const generation = this.#generation;
     this.#streaming = true;
     try {
-      await this.#controller.startStreaming(frame => { this.#onFrame(frame); });
+      await controller.startStreaming(frame => { this.#onFrame(frame, controller, generation); });
+      if (controller !== this.#controller || generation !== this.#generation) {
+        try { await controller.stopStreaming(); } catch { /* current stream is separate */ }
+        this.#streaming = false;
+      }
     } catch {
       this.#streaming = false;
     }
+  }
+
+  async #restartStreaming(): Promise<void> {
+    const controller = this.#controller;
+    if (controller === null || this.#status !== 'ready') return;
+    if (this.#streaming) {
+      this.#streaming = false;
+      try { await controller.stopStreaming(); } catch { /* restart still tries */ }
+    }
+    await this.#ensureStreaming();
   }
 
   async #stopStreaming(): Promise<void> {
@@ -582,9 +679,16 @@ export class BrowserSession {
     try { await controller.stopStreaming(); } catch { /* close also stops the cast. */ }
   }
 
-  #onFrame(frame: BrowserScreencastFrame): void {
-    if (this.#status !== 'ready' || this.#controller === null) return;
+  #onFrame(frame: BrowserScreencastFrame, controller: BrowserController, generation: number): void {
+    if (this.#status !== 'ready' || this.#controller !== controller || this.#generation !== generation) return;
+    const gate = this.#frameGate;
+    if (gate === null || gate.controller !== controller || gate.generation !== generation) return;
     if (this.#cached.pageId === null || frame.pageId !== this.#cached.pageId) return;
+    // capturedAt must be the browser's capture time, not the receipt time. A
+    // frame captured before the latest observation cannot be attributed to the
+    // new revision; drop it instead of relabeling it.
+    if (!Number.isFinite(frame.capturedAt) || frame.capturedAt <= 0) return;
+    if (frame.capturedAt < gate.observedAt) return;
     if (frame.capturedAt <= this.#lastCapturedAt) return;
     if (frame.bytes.length === 0) return;
     const mimeType = frame.mimeType === 'image/png' ? 'image/png' : frame.mimeType === 'image/jpeg' ? 'image/jpeg' : null;
@@ -593,7 +697,7 @@ export class BrowserSession {
     if (data.length > MAX_FRAME_DATA) return;
     const payload: BrowserFrame = {
       pageId: this.#cached.pageId,
-      revision: this.#cached.revision,
+      revision: gate.revision,
       width: this.#cached.viewport.width,
       height: this.#cached.viewport.height,
       mimeType,
@@ -604,6 +708,15 @@ export class BrowserSession {
     for (const listener of [...this.#frameListeners]) {
       try { listener(payload); } catch { /* isolate one slow panel. */ }
     }
+  }
+
+  #armFrameGate(controller: BrowserController, generation: number, view: BrowserView): void {
+    this.#frameGate = { controller, generation, revision: view.revision, observedAt: this.#clock() };
+  }
+
+  #invalidateFrameGate(): void {
+    this.#frameGate = null;
+    this.#frameGateNeedsFresh = true;
   }
 }
 
@@ -632,7 +745,7 @@ export class BrowserSessionManager {
     if (session === undefined) {
       session = new BrowserSession({
         sessionId,
-        artifactsDir: join(this.#options.artifactsRoot, safeSegment(sessionId)),
+        artifactsDir: this.artifactsDirectory(sessionId),
         ...(this.#options.driverFactory === undefined ? {} : { driverFactory: this.#options.driverFactory }),
         ...(this.#options.viewport === undefined ? {} : { viewport: this.#options.viewport }),
         ...(this.#options.drainTimeoutMs === undefined ? {} : { drainTimeoutMs: this.#options.drainTimeoutMs }),
@@ -641,6 +754,10 @@ export class BrowserSessionManager {
       this.#sessions.set(sessionId, session);
     }
     return session;
+  }
+
+  artifactsDirectory(sessionId: string): string {
+    return join(this.#options.artifactsRoot, safeSegment(sessionId));
   }
 
   async view(sessionId: string): Promise<BrowserView> {
@@ -683,8 +800,11 @@ export class BrowserSessionManager {
 }
 
 function safeSegment(value: string): string {
-  const cleaned = value.replace(/[^A-Za-z0-9._-]/g, '_');
-  return cleaned.length === 0 ? 'session' : cleaned.slice(0, 120);
+  const cleaned = value.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'session';
+  // Filesystem-safe prefix for humans plus a stable digest so 'a/b' and
+  // 'a_b' can never share a profile/artifact directory.
+  const digest = createHash('sha256').update(value).digest('hex').slice(0, 16);
+  return cleaned + '-' + digest;
 }
 
 export type { BrowserArtifactOptions };

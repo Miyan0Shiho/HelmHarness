@@ -269,6 +269,8 @@ export interface BrowserArtifactOptions {
   readonly artifactsDir: string;
   /** Lazily create and launch the Session browser after approval. */
   readonly ensureStarted?: () => Promise<unknown>;
+  /** Called before a mutating tool so the panel stops trusting old frames. */
+  readonly onBeforeChange?: () => void;
   /** Called after a mutating tool so the shared panel state catches up. */
   readonly onChanged?: () => void | Promise<void>;
 }
@@ -278,6 +280,7 @@ type BrowserControllerSource = BrowserController | (() => BrowserController | nu
 export class BrowserToolRegistry implements ToolRegistry {
   readonly #controllerSource: () => BrowserController | null;
   readonly #ensureStarted: (() => Promise<unknown>) | undefined;
+  readonly #onBeforeChange: (() => void) | undefined;
   readonly #onChanged: (() => void | Promise<void>) | undefined;
   readonly #artifactsDir: string;
   readonly #prepared = new Map<string, PreparedState>();
@@ -285,6 +288,7 @@ export class BrowserToolRegistry implements ToolRegistry {
   constructor(controller: BrowserControllerSource, options: BrowserArtifactOptions) {
     this.#controllerSource = typeof controller === 'function' ? controller : () => controller;
     this.#ensureStarted = options.ensureStarted;
+    this.#onBeforeChange = options.onBeforeChange;
     this.#onChanged = options.onChanged;
     this.#artifactsDir = options.artifactsDir;
   }
@@ -332,6 +336,7 @@ export class BrowserToolRegistry implements ToolRegistry {
           return errorResult('Browser action cancelled before it started.');
         }
       }
+      if (definition?.requiresApproval === true) this.#onBeforeChange?.();
       const controller = this.#controller();
       switch (state.tool) {
         case 'browser_observe':

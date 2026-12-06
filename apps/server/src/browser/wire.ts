@@ -2,9 +2,10 @@
  * Server-side mirror of the authoritative panel wire contract.
  *
  * Source: ../v02-browser-panel/apps/web/shared/browser-contract.ts (bc8a481),
- * including the uncommitted BrowserActionKind alias. The server imports these
- * exact shapes until main points this module at apps/web/shared. No frontend
- * code is modified from this worktree.
+ * including the uncommitted BrowserActionKind alias. This is a transitional
+ * mirror only: the shared file remains the single authority. Main will replace
+ * these imports with a re-export of apps/web/shared and delete this copy. Do
+ * not extend or fork the shapes locally. No frontend code is modified here.
  */
 /**
  * Authoritative wire contract for the HelmHarness in-app browser panel.

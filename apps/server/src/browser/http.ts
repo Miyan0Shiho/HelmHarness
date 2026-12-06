@@ -54,6 +54,7 @@ async function readBody(request: FastifyRequest): Promise<unknown> {
  * Agent browser tool through the same manager) is the only launch trigger.
  */
 export function registerBrowserRoutes(app: FastifyInstance, options: BrowserHttpOptions): void {
+  const activeStreams = new Set<{ close(): void }>();
   const exists = async (sessionId: string): Promise<boolean> => {
     try {
       return await options.hasSession(sessionId);
@@ -98,7 +99,6 @@ export function registerBrowserRoutes(app: FastifyInstance, options: BrowserHttp
     if (sessionId === null || !(await exists(sessionId))) {
       return reply.code(404).send(errorResponse(actionError('unknown_session', 'Session does not exist.')));
     }
-    const initial = await options.manager.view(sessionId);
     reply.hijack();
     reply.raw.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -109,32 +109,57 @@ export function registerBrowserRoutes(app: FastifyInstance, options: BrowserHttp
     reply.raw.flushHeaders();
     let closed = false;
     let unsubscribe: () => void = () => {};
-    const cleanup = (): void => {
-      if (closed) return;
-      closed = true;
-      clearInterval(heartbeat);
-      unsubscribe();
-      reply.raw.end();
-    };
+    let heartbeat: NodeJS.Timeout | null = null;
+    let lastSent: BrowserView | undefined;
     const write = (chunk: string): void => {
       if (closed || reply.raw.writableEnded) return;
       if (reply.raw.writableLength > 4 * 1024 * 1024) return;
       reply.raw.write(chunk);
     };
     const sendState = (view: BrowserView): void => {
+      if (lastSent !== undefined
+        && (view.revision < lastSent.revision
+          || view.updatedAt < lastSent.updatedAt
+          || (view.revision === lastSent.revision && view.updatedAt === lastSent.updatedAt))) return;
+      lastSent = view;
       write('event: state\ndata: ' + JSON.stringify(view) + '\n\n');
     };
     const sendFrame = (frame: unknown): void => {
       write('event: frame\ndata: ' + JSON.stringify(frame) + '\n\n');
     };
-    const heartbeat = setInterval(() => {
-      if (reply.raw.writableLength > 1024 * 1024) cleanup();
+    const closeStream = (): void => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat !== null) clearInterval(heartbeat);
+      unsubscribe();
+      try { reply.raw.end(); } catch { /* already gone */ }
+    };
+    const entry = { close: closeStream };
+    activeStreams.add(entry);
+    const onClose = (): void => {
+      activeStreams.delete(entry);
+      closeStream();
+    };
+    reply.raw.once('close', onClose);
+    heartbeat = setInterval(() => {
+      if (reply.raw.writableLength > 1024 * 1024) closeStream();
       else write(': heartbeat\n\n');
     }, 15_000);
     heartbeat.unref();
-    reply.raw.once('close', cleanup);
     unsubscribe = options.manager.subscribe(sessionId, { state: sendState, frame: sendFrame });
+    // Subscribe before taking the snapshot. If a concurrent publish reaches the
+    // listener first, the older snapshot is dropped instead of overwriting it.
+    const initial = await options.manager.view(sessionId);
+    // If a concurrent publish already produced a newer view, sendState drops
+    // this older snapshot; if the snapshot is newer, it is still delivered.
     sendState(initial);
+  });
+
+  // A held SSE connection must not keep app.close() waiting for a client that
+  // never cancels its reader. End every stream in preClose, before onClose.
+  app.addHook('preClose', async () => {
+    for (const stream of [...activeStreams]) stream.close();
+    activeStreams.clear();
   });
 
   if (options.closeOnServerClose !== false) {
