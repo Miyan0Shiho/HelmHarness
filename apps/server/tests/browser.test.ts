@@ -1,17 +1,21 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { JsonObject, PreparedToolCall, ToolCall, ToolExecutionContext } from '@helmharness/runtime';
-import { BrowserControlError, BrowserController, createBrowserTools } from '../src/browser/index.ts';
+import { BrowserControlError, BrowserController, BrowserSessionManager, createBrowserTools, isBrowserFrame, isBrowserView, registerBrowserRoutes } from '../src/browser/index.ts';
+import Fastify from 'fastify';
 import type {
+  BrowserClickOptions,
   BrowserCookieSummary,
   BrowserDownload,
   BrowserDriver,
   BrowserElementInfo,
   BrowserFrameProbe,
+  BrowserModifier,
+  BrowserPageInfo,
   BrowserScreenshot,
   BrowserSnapshot,
   BrowserTab,
@@ -35,6 +39,7 @@ const TEST_TABS: BrowserTab[] = [
 
 class FakeDriver implements BrowserDriver {
   launched = false;
+  launchCount = 0;
   isClosed = false;
   clicks = 0;
   typed = '';
@@ -53,8 +58,13 @@ class FakeDriver implements BrowserDriver {
   historyCalls: string[] = [];
   scrolls: { x: number; y: number }[] = [];
   downloadList: BrowserDownload[] = [];
+  lastClickOptions: BrowserClickOptions | null = null;
+  lastKey: { key: string; modifiers: readonly BrowserModifier[] } | null = null;
+  humanClickDelayMs = 0;
+  frameCallback: ((frame: BrowserScreencastFrame) => void) | null = null;
 
   async launch(): Promise<void> {
+    this.launchCount += 1;
     this.launched = true;
   }
 
@@ -192,8 +202,16 @@ class FakeDriver implements BrowserDriver {
     return { x: 10, y: 20 };
   }
 
-  async humanClick(x: number, y: number): Promise<void> {
+  async pageInfo(): Promise<BrowserPageInfo> {
+    const tabs = this.tabs();
+    const active = tabs.find(tab => tab.active);
+    return { pageId: active?.pageId ?? null, url: active?.url ?? '', title: active?.title ?? '', tabs };
+  }
+
+  async humanClick(x: number, y: number, options: BrowserClickOptions): Promise<void> {
+    if (this.humanClickDelayMs > 0) await delay(this.humanClickDelayMs);
     this.clicks += 1;
+    this.lastClickOptions = options;
     this.typed += 'click@' + String(x) + ',' + String(y);
   }
 
@@ -201,14 +219,25 @@ class FakeDriver implements BrowserDriver {
     this.typed += text;
   }
 
-  async humanKey(key: string): Promise<void> {
+  async humanKey(key: string, modifiers: readonly BrowserModifier[]): Promise<void> {
+    this.lastKey = { key, modifiers };
     this.typed += '[' + key + ']';
+  }
+
+  async humanScroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void> {
+    this.typed += 'scroll@' + String(x) + ',' + String(y);
+    this.scrolls.push({ x: deltaX, y: deltaY });
   }
 
   async startScreencast(onFrame: (frame: BrowserScreencastFrame) => void): Promise<void> {
     this.streamActive = true;
     this.frameCount += 1;
+    this.frameCallback = onFrame;
     onFrame({ pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('frame'), capturedAt: Date.now() });
+  }
+
+  emitFrame(frame: BrowserScreencastFrame): void {
+    this.frameCallback?.(frame);
   }
 
   async stopScreencast(): Promise<void> {
@@ -289,6 +318,10 @@ function toolContext(id: string): ToolExecutionContext {
   return { runId: 'run_1', sessionId: 'ses_1', toolCallId: id, signal: new AbortController().signal };
 }
 
+function toolContextWithSignal(id: string, signal: AbortSignal): ToolExecutionContext {
+  return { runId: 'run_1', sessionId: 'ses_1', toolCallId: id, signal };
+}
+
 function toolCall(id: string, name: string): ToolCall {
   return { id, name, argumentsJson: '{}' };
 }
@@ -311,7 +344,7 @@ test('browser tools prepare without side effects and enforce the control gate', 
 
   const names = registry.list().map(definition => definition.name);
   assert.deepEqual(names, [
-    'browser_observe', 'browser_screenshot', 'browser_locate', 'browser_downloads',
+    'browser_observe', 'browser_screenshot', 'browser_locate', 'browser_downloads', 'browser_download_read',
     'browser_navigate', 'browser_click', 'browser_fill', 'browser_press', 'browser_wait',
     'browser_scroll', 'browser_history', 'browser_tabs', 'browser_tab_open', 'browser_tab_close',
     'browser_tab_select', 'browser_cookies',
@@ -343,9 +376,14 @@ test('browser tools prepare without side effects and enforce the control gate', 
   const screenshotCall = await prepareTool(registry, 'browser_screenshot', {}, 'call_4');
   const screenshot = await registry.execute(screenshotCall, toolContext('call_4'));
   assert.equal(screenshot.isError, false);
-  const shot = JSON.parse(screenshot.content) as { path: string; bytes: number };
-  assert.equal(shot.bytes, Buffer.byteLength('fake-png'));
-  assert.equal(existsSync(shot.path), true);
+  const blocks = (screenshot as { contentBlocks?: readonly { type: string; mimeType: string; data: string }[] }).contentBlocks;
+  assert.equal(blocks?.[0]?.type, 'image');
+  assert.equal(blocks?.[0]?.mimeType, 'image/png');
+  assert.equal(Buffer.from(blocks?.[0]?.data ?? '', 'base64').toString(), 'fake-png');
+  assert.doesNotMatch(screenshot.content, /ZmFrZS1wbmc=/);
+  const structured = (screenshot as { structuredContent?: { path: string; bytes: number } }).structuredContent;
+  assert.equal(structured?.bytes, Buffer.byteLength('fake-png'));
+  assert.equal(existsSync(structured?.path ?? ''), true);
 
   const tabsCall = await prepareTool(registry, 'browser_tabs', {}, 'call_5');
   const tabs = await registry.execute(tabsCall, toolContext('call_5'));
@@ -452,6 +490,378 @@ test('release keeps agent and human actions blocked until re-observation succeed
   assert.equal(controller.control, 'agent');
   await controller.click('#inc');
   assert.equal(driver.clicks, 1);
+});
+
+test('pre-cancelled registry context performs zero browser action', async () => {
+  const driver = new FakeDriver();
+  const controller = makeController(driver);
+  await controller.launch();
+  const registry = createBrowserTools(controller, { artifactsDir: tempDirectory() });
+  const aborted = new AbortController();
+  aborted.abort();
+  const prepared = await prepareTool(registry, 'browser_click', { selector: '#inc' }, 'cancel_1');
+  const result = await registry.execute(prepared, toolContextWithSignal('cancel_1', aborted.signal));
+  assert.equal(result.isError, true);
+  assert.match(result.content, /cancelled/);
+  assert.equal(driver.clicks, 0);
+  assert.equal(controller.control, 'agent');
+});
+
+test('aborting a run stops an in-flight wait and leaves control usable', async () => {
+  const driver = new FakeDriver();
+  const controller = makeController(driver);
+  await controller.launch();
+  const registry = createBrowserTools(controller, { artifactsDir: tempDirectory() });
+  const abort = new AbortController();
+  const prepared = await prepareTool(registry, 'browser_wait', { selector: '#never', timeoutMs: 5000 }, 'cancel_2');
+  const execution = registry.execute(prepared, toolContextWithSignal('cancel_2', abort.signal));
+  await delay(20);
+  abort.abort();
+  const result = await execution;
+  assert.equal(result.isError, true);
+  assert.match(result.content, /cancelled/);
+  assert.equal(controller.control, 'agent');
+  assert.deepEqual(controller.state().inflight, []);
+  await controller.click('#inc');
+  assert.equal(driver.clicks, 1);
+});
+
+test('an uncancellable click is drained before a cancelled tool returns', async () => {
+  const driver = new FakeDriver();
+  driver.stubbornClickMs = 220;
+  const controller = makeController(driver);
+  await controller.launch();
+  const registry = createBrowserTools(controller, { artifactsDir: tempDirectory() });
+  const abort = new AbortController();
+  const prepared = await prepareTool(registry, 'browser_click', { selector: '#inc' }, 'cancel_3');
+  const startedAt = Date.now();
+  const execution = registry.execute(prepared, toolContextWithSignal('cancel_3', abort.signal));
+  await delay(20);
+  abort.abort();
+  const result = await execution;
+  const elapsed = Date.now() - startedAt;
+  assert.equal(result.isError, true);
+  assert.match(result.content, /cancelled/);
+  assert.ok(elapsed >= 180, 'tool waited for the uncancellable click to settle, elapsed=' + String(elapsed));
+  assert.equal(driver.clicks, 1);
+  await delay(150);
+  assert.equal(driver.clicks, 1, 'no late click after the cancelled tool returned');
+  assert.equal(controller.control, 'agent');
+});
+
+test('human action API is human-only, serialized and boundary-checked', async () => {
+  const driver = new FakeDriver();
+  const controller = makeController(driver);
+  await controller.launch();
+  await assert.rejects(controller.humanClick(10, 10), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'agent-control');
+
+  await controller.takeover('panel human');
+  const before = controller.revision;
+  const navigated = await controller.humanNavigate('http://fixture.test/next');
+  assert.equal(navigated.pageId, 'page_1');
+  assert.equal(navigated.revision, before + 1);
+  assert.deepEqual(driver.navigations, ['http://fixture.test/next']);
+
+  const clicked = await controller.humanClick(10, 20, {
+    button: 'right', clickCount: 2, modifiers: ['Shift', 'Control'],
+  });
+  assert.equal(clicked.revision, before + 2);
+  assert.deepEqual(driver.lastClickOptions, { button: 'right', clickCount: 2, modifiers: ['Shift', 'Control'] });
+
+  await controller.humanKey('a', ['Meta']);
+  assert.deepEqual(driver.lastKey, { key: 'a', modifiers: ['Meta'] });
+
+  const scrolled = await controller.humanScroll(40, 50, 0, 320);
+  assert.equal(scrolled.revision, before + 4);
+  assert.deepEqual(driver.scrolls.at(-1), { x: 0, y: 320 });
+
+  await controller.humanHistory('forward');
+  assert.deepEqual(driver.historyCalls, ['forward']);
+  await controller.humanNewTab('http://fixture.test/popup');
+  assert.deepEqual(driver.openedTabs, ['http://fixture.test/popup']);
+  await controller.humanSelectTab('page_2');
+  assert.equal(controller.tabs().find(tab => tab.active)?.pageId, 'page_2');
+  await controller.humanCloseTab('page_2');
+  assert.deepEqual(driver.closedTabs, ['page_2']);
+
+  await assert.rejects(controller.humanClick(5000, 10), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'invalid-action');
+  await assert.rejects(controller.humanScroll(10, 10, 0, 20_000), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'invalid-action');
+  await assert.rejects(controller.humanNavigate('javascript:alert(1)'), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'invalid-action');
+  await assert.rejects(controller.humanSelectTab('missing'), (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'invalid-action');
+});
+
+test('queued human actions run one at a time', async () => {
+  const driver = new FakeDriver();
+  driver.humanClickDelayMs = 80;
+  const controller = makeController(driver);
+  await controller.launch();
+  await controller.takeover('panel human');
+  const first = controller.humanClick(10, 10);
+  const second = controller.humanClick(20, 20);
+  await delay(30);
+  assert.equal(driver.clicks, 0);
+  await delay(70);
+  assert.equal(driver.clicks, 1);
+  await Promise.all([first, second]);
+  assert.equal(driver.clicks, 2);
+});
+
+
+test('human actions re-check revision and page before dispatch', async () => {
+  const driver = new FakeDriver();
+  const controller = makeController(driver);
+  await controller.launch();
+  await controller.takeover('panel human');
+  const view = await controller.pageState();
+
+  await assert.rejects(
+    controller.humanClick(10, 10, {}, { revision: view.revision - 1, pageId: view.pageId }),
+    (error: unknown) => error instanceof BrowserControlError && error.code === 'stale-revision',
+  );
+  await assert.rejects(
+    controller.humanClick(10, 10, {}, { revision: view.revision, pageId: 'page_2' }),
+    (error: unknown) => error instanceof BrowserControlError && error.code === 'stale-page',
+  );
+  assert.equal(driver.clicks, 0);
+
+  const accepted = await controller.humanClick(10, 10, {}, { revision: view.revision, pageId: view.pageId });
+  assert.equal(driver.clicks, 1);
+  assert.ok(accepted.revision > view.revision);
+  await assert.rejects(
+    controller.humanClick(10, 10, {}, { revision: view.revision, pageId: view.pageId }),
+    (error: unknown) => error instanceof BrowserControlError && error.code === 'stale-revision',
+  );
+});
+
+test('release drains an in-flight human action before returning agent control', async () => {
+  const driver = new FakeDriver();
+  driver.humanClickDelayMs = 120;
+  const controller = makeController(driver);
+  await controller.launch();
+  await controller.takeover('panel human');
+  const click = controller.humanClick(10, 10);
+  await delay(20);
+  assert.deepEqual(controller.state().inflight, ['humanClick']);
+
+  const released = await controller.release();
+  assert.equal(released.control, 'agent');
+  assert.equal(controller.control, 'agent');
+  assert.equal(driver.clicks, 1);
+  await assert.rejects(click, (error: unknown) =>
+    error instanceof BrowserControlError && error.code === 'transitioning');
+  await delay(150);
+  assert.equal(driver.clicks, 1, 'the drained human click cannot land after release');
+});
+
+test('download read returns bounded real artifact bytes', async () => {
+  const driver = new FakeDriver();
+  const controller = makeController(driver);
+  await controller.launch();
+  const directory = tempDirectory();
+  const path = join(directory, 'fixture-download.txt');
+  writeFileSync(path, 'download fixture body' + String.fromCharCode(10));
+  driver.downloadList = [{
+    id: 'download_1', filename: 'fixture-download.txt', url: 'http://fixture.test/download.txt',
+    path, bytes: 22, failure: null, completedAt: Date.now(),
+  }];
+  const registry = createBrowserTools(controller, { artifactsDir: directory });
+
+  const first = await prepareTool(registry, 'browser_download_read', { id: 'download_1', maxBytes: 8 }, 'read_1');
+  const firstResult = await registry.execute(first, toolContext('read_1'));
+  assert.equal(firstResult.isError, false);
+  assert.equal(firstResult.content, 'download');
+  const firstMeta = (firstResult as { structuredContent?: { bytes: number; truncated: boolean; nextOffset: number | null } }).structuredContent;
+  assert.equal(firstMeta?.bytes, 8);
+  assert.equal(firstMeta?.truncated, true);
+  assert.equal(firstMeta?.nextOffset, 8);
+
+  const second = await prepareTool(registry, 'browser_download_read', { id: 'download_1', offset: 8 }, 'read_2');
+  const secondResult = await registry.execute(second, toolContext('read_2'));
+  assert.equal(secondResult.content, ' fixture body' + String.fromCharCode(10));
+  const secondMeta = (secondResult as { structuredContent?: { truncated: boolean } }).structuredContent;
+  assert.equal(secondMeta?.truncated, false);
+
+  await assert.rejects(
+    registry.prepare(toolCall('read_big', 'browser_download_read'), { id: 'download_1', maxBytes: 300_000 } as JsonObject),
+    /input does not match/,
+  );
+});
+
+test('session adapter lazily starts, isolates frames and serializes panel actions', async () => {
+  const driver = new FakeDriver();
+  let factoryCalls = 0;
+  const manager = new BrowserSessionManager({
+    artifactsRoot: tempDirectory(),
+    driverFactory: () => { factoryCalls += 1; return driver; },
+  });
+
+  const stopped = await manager.view('ses_1');
+  assert.equal(isBrowserView(stopped), true);
+  assert.equal(stopped.status, 'stopped');
+  assert.equal(stopped.control, 'agent');
+  assert.equal(stopped.pageId, null);
+  assert.equal(stopped.revision, 0);
+  assert.equal(factoryCalls, 0);
+  assert.equal(driver.launchCount, 0);
+
+  const tools = manager.tools('ses_1');
+  await tools.prepare(toolCall('prepared_1', 'browser_click'), { selector: '#inc' });
+  assert.equal(factoryCalls, 0);
+  assert.equal(driver.launchCount, 0);
+
+  const started = await manager.dispatch('ses_1', { kind: 'start', requestId: 'start_1' });
+  assert.equal(started.accepted, true);
+  if (!started.accepted) throw new Error('start rejected');
+  assert.equal(isBrowserView(started.view), true);
+  assert.equal(started.view.status, 'ready');
+  assert.equal(started.view.control, 'agent');
+  assert.equal(started.view.pageId, 'page_1');
+  assert.equal(started.view.tabs.length, 2);
+  assert.equal(factoryCalls, 1);
+  assert.equal(driver.launchCount, 1);
+
+  const frames: { pageId: string; revision: number; data: string }[] = [];
+  const unsubscribe = manager.subscribe('ses_1', { frame: frame => frames.push(frame) });
+  driver.emitFrame({ pageId: 'page_2', mimeType: 'image/jpeg', bytes: Buffer.from('other-page'), capturedAt: Date.now() + 1 });
+  assert.equal(frames.length, 0);
+  driver.emitFrame({ pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('same-page'), capturedAt: Date.now() + 2 });
+  assert.equal(frames.length, 1);
+  assert.equal(isBrowserFrame(frames[0]), true);
+  assert.equal(frames[0]?.revision, started.view.revision);
+  assert.equal(Buffer.from(frames[0]?.data ?? '', 'base64').toString(), 'same-page');
+
+  const takeover = await manager.dispatch('ses_1', {
+    kind: 'takeover', requestId: 'takeover_1', revision: started.view.revision,
+  });
+  assert.equal(takeover.accepted, true);
+  if (!takeover.accepted) throw new Error('takeover rejected');
+  assert.equal(takeover.view.control, 'human');
+
+  const agentClick = await tools.prepare(toolCall('agent_1', 'browser_click'), { selector: '#inc' });
+  const agentResult = await tools.execute(agentClick, toolContext('agent_1'));
+  assert.equal(agentResult.isError, true);
+  assert.match(agentResult.content, /human-control/);
+  assert.equal(driver.clicks, 0);
+
+  const stale = await manager.dispatch('ses_1', {
+    kind: 'click', requestId: 'stale_1', revision: takeover.view.revision, pageId: 'page_2', x: 1, y: 1,
+  });
+  assert.equal(stale.accepted, false);
+  if (stale.accepted) throw new Error('stale page accepted');
+  assert.equal(stale.error.code, 'stale_page');
+
+  const click = await manager.dispatch('ses_1', {
+    kind: 'click', requestId: 'click_1', revision: takeover.view.revision, pageId: 'page_1', x: 10, y: 10,
+  });
+  assert.equal(click.accepted, true);
+  assert.equal(driver.clicks, 1);
+  if (!click.accepted) throw new Error('click rejected');
+
+  const duplicate = await manager.dispatch('ses_1', {
+    kind: 'click', requestId: 'click_1', revision: takeover.view.revision, pageId: 'page_1', x: 10, y: 10,
+  });
+  assert.equal(duplicate.accepted, true);
+  assert.equal(driver.clicks, 1, 'duplicate requestId must not replay the click');
+
+  const release = await manager.dispatch('ses_1', {
+    kind: 'release', requestId: 'release_1', revision: click.view.revision,
+  });
+  assert.equal(release.accepted, true);
+  if (!release.accepted) throw new Error('release rejected');
+  assert.equal(release.view.control, 'agent');
+
+  const beforeAgentClick = await manager.view('ses_1');
+  const agentAfterRelease = await tools.prepare(toolCall('agent_2', 'browser_click'), { selector: '#inc' });
+  const agentAfterResult = await tools.execute(agentAfterRelease, toolContext('agent_2'));
+  assert.equal(agentAfterResult.isError, false);
+  const afterAgentClick = await manager.view('ses_1');
+  assert.ok(afterAgentClick.revision > beforeAgentClick.revision, 'agent tool publishes the new revision');
+
+  const closed = await manager.dispatch('ses_1', { kind: 'close', requestId: 'close_1' });
+  assert.equal(closed.accepted, true);
+  if (!closed.accepted) throw new Error('close rejected');
+  assert.equal(closed.view.status, 'stopped');
+  assert.equal(closed.view.pageId, null);
+  assert.equal(driver.closed(), true);
+  assert.equal(driver.profileRemoved, true);
+  unsubscribe();
+  await manager.closeAll();
+});
+
+test('session close then start recreates the browser with monotonic revision', async () => {
+  const drivers: FakeDriver[] = [];
+  const manager = new BrowserSessionManager({
+    artifactsRoot: tempDirectory(),
+    driverFactory: () => {
+      const next = new FakeDriver();
+      drivers.push(next);
+      return next;
+    },
+  });
+  const first = await manager.dispatch('ses_restart', { kind: 'start', requestId: 'restart-start-1' });
+  assert.equal(first.accepted, true);
+  if (!first.accepted) throw new Error('first start rejected');
+  const closed = await manager.dispatch('ses_restart', { kind: 'close', requestId: 'restart-close' });
+  assert.equal(closed.accepted, true);
+  if (!closed.accepted) throw new Error('close rejected');
+  assert.equal(drivers[0]?.closed(), true);
+
+  const second = await manager.dispatch('ses_restart', { kind: 'start', requestId: 'restart-start-2' });
+  assert.equal(second.accepted, true);
+  if (!second.accepted) throw new Error('second start rejected');
+  assert.equal(second.view.status, 'ready');
+  assert.ok(second.view.revision > first.view.revision);
+  assert.ok(second.view.revision > closed.view.revision);
+  assert.equal(drivers.length, 2);
+  assert.equal(drivers[1]?.launchCount, 1);
+  await manager.closeAll();
+});
+
+test('browser HTTP routes never launch on GET and return contract responses', async () => {
+  const driver = new FakeDriver();
+  const manager = new BrowserSessionManager({ artifactsRoot: tempDirectory(), driverFactory: () => driver });
+  const app = Fastify();
+  registerBrowserRoutes(app, {
+    manager,
+    hasSession: async id => id === 'ses_1',
+    closeOnServerClose: false,
+  });
+  try {
+    const get = await app.inject({ method: 'GET', url: '/api/sessions/ses_1/browser' });
+    assert.equal(get.statusCode, 200);
+    assert.equal((get.json() as { status: string }).status, 'stopped');
+    assert.equal(driver.launchCount, 0);
+
+    const missing = await app.inject({ method: 'GET', url: '/api/sessions/nope/browser' });
+    assert.equal(missing.statusCode, 404);
+
+    const invalid = await app.inject({
+      method: 'POST', url: '/api/sessions/ses_1/browser/actions',
+      payload: { kind: 'not-an-action', requestId: 'bad_1' },
+    });
+    assert.equal(invalid.statusCode, 400);
+    assert.equal((invalid.json() as { accepted: boolean }).accepted, false);
+    assert.equal(driver.launchCount, 0);
+
+    const start = await app.inject({
+      method: 'POST', url: '/api/sessions/ses_1/browser/actions',
+      payload: { kind: 'start', requestId: 'start_http' },
+    });
+    assert.equal(start.statusCode, 200);
+    assert.equal((start.json() as { accepted: boolean }).accepted, true);
+    assert.equal(driver.launchCount, 1);
+
+    const state = await app.inject({ method: 'GET', url: '/api/sessions/ses_1/browser' });
+    assert.equal((state.json() as { status: string }).status, 'ready');
+  } finally {
+    await app.close();
+    await manager.closeAll();
+  }
 });
 
 test('browser tool schemas reject malformed input and unprepared execution', async () => {
