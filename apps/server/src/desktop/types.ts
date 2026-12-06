@@ -91,6 +91,17 @@ export interface DesktopScreenshot {
   readonly revision: number;
 }
 
+/** One session's contribution to an application-wide takeover. */
+export interface DesktopTakeoverSessionReport {
+  readonly sessionId: string;
+  readonly aborted: number;
+  readonly drained: boolean;
+  readonly quarantined: boolean;
+  readonly remainingActions: readonly string[];
+  readonly releasedInputs: readonly string[];
+  readonly tookMs: number;
+}
+
 export interface DesktopTakeoverReport {
   readonly reason: string;
   readonly aborted: number;
@@ -99,6 +110,8 @@ export interface DesktopTakeoverReport {
   readonly remainingActions: readonly string[];
   readonly releasedInputs: readonly string[];
   readonly tookMs: number;
+  /** Present when an application-wide coordinator performed the takeover. */
+  readonly sessions?: readonly DesktopTakeoverSessionReport[];
 }
 
 export interface DesktopControlState {
@@ -125,6 +138,8 @@ export type DesktopErrorCode =
   | 'DESKTOP_CANCELLED'
   | 'DESKTOP_OUTCOME_UNKNOWN'
   | 'DESKTOP_HUMAN_CONTROL'
+  | 'DESKTOP_TRANSITION'
+  | 'DESKTOP_RUN_BUSY'
   | 'DESKTOP_SESSION_MISMATCH'
   | 'DESKTOP_STALE_OBSERVATION'
   | 'DESKTOP_PERMISSION_DENIED'

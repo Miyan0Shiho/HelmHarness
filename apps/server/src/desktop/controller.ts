@@ -387,10 +387,18 @@ export class DesktopController {
     return await connection.releaseHeldInputs();
   }
 
-  async takeover(reason: string): Promise<DesktopTakeoverReport> {
+  /**
+   * Abort and drain this connection's in-flight input without deciding the
+   * final control mode. An application-wide coordinator uses this to drain
+   * every session before it grants human control; a failed drain quarantines
+   * this connection and closes it. The caller must then call
+   * enterHumanMode(), returnToAgentAfterDrain(), or leave the connection
+   * closed.
+   */
+  async drainForTakeover(reason: string): Promise<DesktopTakeoverReport> {
     this.#ensureOpen();
     if (this.#control === 'draining' || this.#control === 'releasing') {
-      throw new DesktopError('DESKTOP_HUMAN_CONTROL', 'Desktop control is transitioning. Wait for it to finish.');
+      throw new DesktopError('DESKTOP_TRANSITION', 'Desktop control is transitioning. Wait for it to finish.');
     }
     const startedAt = Date.now();
     this.#control = 'draining';
@@ -409,8 +417,6 @@ export class DesktopController {
         throw error;
       }
       this.#ensureOpen();
-      this.#control = 'human';
-      this.#revision += 1;
     } else {
       this.#closed = true;
       await this.#disconnect();
@@ -426,6 +432,34 @@ export class DesktopController {
       tookMs: Date.now() - startedAt,
     };
     this.#lastTakeover = report;
+    return report;
+  }
+
+  /** Finish a successful drain by gating input behind human control. */
+  enterHumanMode(): void {
+    this.#ensureOpen();
+    this.#control = 'human';
+    this.#revision += 1;
+  }
+
+  /** Undo a drain that did not become a human takeover. Never opens a closed connection. */
+  returnToAgentAfterDrain(): void {
+    if (this.#closed) return;
+    if (this.#control !== 'draining') return;
+    this.#control = 'agent';
+    this.#revision += 1;
+  }
+
+  /** Adopt the application-wide human gate for a session created while it is held. */
+  adoptHumanMode(): void {
+    if (this.#closed || this.#control !== 'agent') return;
+    this.#control = 'human';
+    this.#revision += 1;
+  }
+
+  async takeover(reason: string): Promise<DesktopTakeoverReport> {
+    const report = await this.drainForTakeover(reason);
+    if (report.drained) this.enterHumanMode();
     return report;
   }
 

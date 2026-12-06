@@ -46,6 +46,7 @@ const desktop = createDesktopSession({
 ```
 
 - 每个会话一个 `DesktopController`，一个 helper 连接，一个 `DesktopToolRegistry`。
+- 正常服务接线应使用应用级 `DesktopManager`（见下节），而不是直接为每个会话创建一个孤立控制器；物理桌面是共享的。
 - `prepare` 只做 schema 校验与归一化，不启动 helper、不读桌面。
 - `execute` 先校验 `context.sessionId` 属于该 controller，再执行；跨会话调用返回
   `DESKTOP_SESSION_MISMATCH`。
@@ -53,6 +54,52 @@ const desktop = createDesktopSession({
   `requiresApproval: true`，只读观察不需要。
 - 服务关闭顺序由整合方负责：先停止回合，再 `close()`。`close()` 会中止在途动作、
   释放按住键鼠、关闭 helper 连接；共享 helper 进程在最后一个连接清理后自行退出。
+
+
+## 应用级协调器（DesktopManager）
+
+多个会话各有一个 `DesktopController`，但它们共享同一块物理 macOS 桌面。单独的控制器无法阻止 A 会话的人类接管后 B 会话继续输入，也无法保证一个会话的 terminal 释放不会越过另一个在途操作。`coordinator.ts` 在控制器之上增加两层应用级约束：
+
+1. **runId 输入租约**：所有 Agent 桌面输入共用一个全局租约。一个 run 首次输入时取得租约；`finishRun(runId)` / `onRunTerminal(runId)` 释放该 run 留下的按键/按钮，清理完成后才允许下一个 run 输入。等待中的 run 有界超时，返回 `DESKTOP_RUN_BUSY`，不会静默排队到无限。
+2. **全应用 human 门禁**：任何会话 `take` 都是对整块桌面的接管。协调器先对全部已知会话 `drainForTakeover`，中止并排空在途输入；全部排空后才进入 human。任一 drain 失败则隔离该会话，不宣称已交给人。`release` 要求先对每个 human 会话重新观察权限/应用，失败保持 human；成功后统一开闸。`draining`/`releasing` 期间双方拒绝输入（`DESKTOP_TRANSITION`）。
+
+```ts
+import { DesktopManager } from './coordinator.ts';
+
+const desktop = new DesktopManager({
+  artifactsRoot: join(dataDir, 'desktop-artifacts'),
+  defaultWorkspace,
+  helper: { /* executablePath/runtimeDirectory, optional */ },
+});
+
+// 惰性：只创建控制器与私有 artifact 目录，不启动 helper。
+const session = desktop.session({ sessionId, cwd });
+// session.tools 实现 ToolRegistry；session.controller 是该会话的控制器。
+// session.view() / session.control('take'|'release'|'release_inputs') / session.close()
+
+// service 在运行进入 terminal 时调用；释放 held inputs 和租约。
+await desktop.finishRun(runId);      // 或 desktop.onRunTerminal(runId)
+// 人类接管也应通过协调器，而不是直接调 controller.takeover。
+await desktop.takeover(sessionId, reason);
+// 隔离后的显式恢复入口；不需要重启整个服务。
+await desktop.recoverSession(sessionId);
+// 新会话仍可通过 desktop.session({ sessionId, cwd }) 重新建立。
+await desktop.close();
+```
+
+- artifact 目录不从 sessionId 直接拼接：`artifactsRoot/<sha256(sessionId) 前 32 位>`，目录权限 0700，截图文件 0600。
+- `GET /api/desktop`、`GET /api/sessions/:id/desktop`、`list()`、`prepare()` 和 `state()` 不启动 helper；只有显式权限/控制/输入操作才连接。
+- 可选 HTTP 注册：`registerDesktopRoutes(app, desktop, { resolveSession })`（`desktop/http.ts`）。它提供 state、per-session view、control 与 recover；主整合方负责接入 Fastify 和 session store。
+- 纯 wire 契约：`apps/web/shared/desktop-contract.ts`（无 Node/React/Runtime 依赖），包含形状、路径和结构校验。
+
+### 协调器测试
+
+```bash
+cd apps/server
+node --test --test-concurrency=1 tests/desktop-helper-client.test.ts tests/desktop-tools.test.ts tests/desktop-coordinator.test.ts
+```
+
+2026-12-06 的受控 fixture 覆盖：跨 session 输入租约互斥、terminal 清理后新 run、全局 human 门禁与 transition 拒绝、drain 失败隔离与 `recoverSession`、tool `release_inputs`、关闭时释放、4 MiB 以上截图准确报错、HTTP 读取不连接 helper。它们使用真实 Unix socket 的 fake helper，不证明真实 Accessibility/Screen Recording 权限已授予，也不替代主整合方的实机验证。
 
 ## 权限
 
