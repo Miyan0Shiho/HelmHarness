@@ -16,7 +16,8 @@
     "typecheck": "tsc --noEmit",
     "test:isolation-negative": "node scripts/isolation-negative.ts",
     "build:plugins": "node scripts/build-plugins.ts",
-    "test:control": "node scripts/build-plugins.ts && node tests/control-plane.ts"
+    "test:control": "node scripts/build-plugins.ts && node tests/control-plane.ts",
+    "test:mcp-ui": "node scripts/build-plugins.ts && node tests/mcp-settings.ts"
   },
   "dependencies": {
     "@deepseek-ai/dsh-client-ui-sidebar": "0.2.3-alpha.2",

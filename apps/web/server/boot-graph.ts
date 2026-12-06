@@ -61,12 +61,16 @@ export const LOCAL_BRAND_ID = '@helmharness/brand'
 /** Local HelmHarness native-controls plugin (settings page, approval detail, session actions). */
 export const LOCAL_PRODUCTION_ID = '@helmharness/production'
 
+/** Local HelmHarness MCP settings plugin. */
+export const LOCAL_MCP_ID = '@helmharness/mcp'
+
 /** Local client plugin rows, served from this repository rather than node_modules. */
-export const LOCAL_CLIENT_IDS = [LOCAL_BRAND_ID, LOCAL_PRODUCTION_ID] as const
+export const LOCAL_CLIENT_IDS = [LOCAL_BRAND_ID, LOCAL_PRODUCTION_ID, LOCAL_MCP_ID] as const
 
 const LOCAL_CLIENT_FILES: ReadonlyArray<{ id: string; file: string; fileName: string }> = [
   { id: LOCAL_BRAND_ID, file: 'src/brand/client.js', fileName: 'client.js' },
   { id: LOCAL_PRODUCTION_ID, file: 'src/production/client.bundle.js', fileName: 'client.bundle.js' },
+  { id: LOCAL_MCP_ID, file: 'src/mcp/client.bundle.js', fileName: 'client.bundle.js' },
 ]
 
 /** Shell release these published plugin bundles were built for. */

@@ -11,6 +11,7 @@ import { jsonValueSchema, type JsonObject, type JsonValue } from './contracts.ts
 import { createWebFrontend, type AllowRequest, type FrontendEvent, type WebFrontend } from './frontend.ts'
 import { createFixtureBackend, type FixtureBackend } from './fixture-backend.ts'
 import { createProductionRestFixture } from './production-rest-fixture.ts'
+import { createMcpRestFixture } from './mcp-rest-fixture.ts'
 
 export interface FakeHostOptions {
   /** Built shell directory (apps/web/dist). */
@@ -86,6 +87,7 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
   // `HELM_FAKE_MODE=normal` keeps the controlled fixture but reports a normal,
   // unconfigured service so the narrow no-key guidance can be exercised.
   const rest = createProductionRestFixture(fixture, { demo: process.env.HELM_FAKE_MODE !== 'normal' })
+  const mcp = createMcpRestFixture()
 
   const backend: FrontendBackend = {
     async call(method, payload, callOptions): Promise<JsonValue> {
@@ -118,6 +120,7 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
+      if (await mcp.handle(req, res)) return
       if (await rest.handle(req, res)) return
       await frontend.handleHttp(req, res)
     })().catch((error: unknown) => {
@@ -154,6 +157,7 @@ export function createFakeHost(options: FakeHostOptions): FakeHost {
       })
     },
     async close(): Promise<void> {
+      mcp.close()
       rest.close()
       await frontend.close()
       detach()
