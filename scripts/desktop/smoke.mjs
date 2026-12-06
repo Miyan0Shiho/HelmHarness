@@ -9,7 +9,9 @@
  * Usage: node scripts/desktop/smoke.mjs [--executable <path>]
  */
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +31,17 @@ if (!existsSync(executable)) {
 }
 console.log('smoke: helper ' + executable);
 console.log('smoke: home ' + homedir());
+const evidence = {
+  startedAt: new Date().toISOString(),
+  sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim(),
+  executable,
+  helperSha256: createHash('sha256').update(readFileSync(executable)).digest('hex'),
+  probeSha256: createHash('sha256').update(readFileSync(fileURLToPath(import.meta.url))).digest('hex'),
+  capabilities: null, permissionStatus: null, appCount: null, error: null,
+};
+// Permission status includes a launch-application icon; keep diagnostics and
+// evidence useful without printing that unrelated base64 payload.
+const publicJson = value => JSON.stringify(value, (key, item) => key === 'icon' ? '[icon omitted]' : item);
 const child = spawn(executable, [], { stdio: ['pipe', 'pipe', 'pipe'] });
 let buffer = '';
 const replies = new Map();
@@ -72,17 +85,28 @@ try {
   const capabilities = await request('getCapabilities', {});
   const status = await request('permissionStatus', {});
   const apps = await request('listApps', {});
-  console.log('smoke: getCapabilities ' + JSON.stringify(capabilities));
-  console.log('smoke: permissionStatus ' + JSON.stringify(status));
+  evidence.capabilities = capabilities.result ?? capabilities;
+  evidence.permissionStatus = JSON.parse(publicJson(status.result ?? status));
+  evidence.appCount = Array.isArray(apps.result) ? apps.result.length : null;
+  console.log('smoke: getCapabilities ' + publicJson(capabilities));
+  console.log('smoke: permissionStatus ' + publicJson(status));
   console.log('smoke: listApps count ' + (Array.isArray(apps.result) ? apps.result.length : 'error'));
   if (apps.error) console.log('smoke: listApps error ' + JSON.stringify(apps.error));
 } catch (error) {
+  evidence.error = error instanceof Error ? error.message : String(error);
   console.error('smoke: ' + (error instanceof Error ? error.message : String(error)));
   process.exitCode = 1;
 } finally {
   child.stdin.end();
-  const exited = new Promise(resolve => child.once('exit', resolve));
+  const exited = child.exitCode !== null || child.signalCode !== null ? Promise.resolve()
+    : new Promise(resolve => child.once('exit', resolve));
   const timer = setTimeout(() => child.kill('SIGTERM'), 5000);
   await exited;
   clearTimeout(timer);
+  const directory = join(repoRoot, 'output', 'desktop', 'smoke-' + evidence.startedAt.replace(/[:.]/g, '-'));
+  mkdirSync(directory, { recursive: true });
+  const path = join(directory, 'evidence.json');
+  writeFileSync(path, JSON.stringify({ ...evidence, proxyExitCode: child.exitCode, proxySignal: child.signalCode,
+    finishedAt: new Date().toISOString() }, null, 2) + '\n', { mode: 0o600 });
+  console.log('smoke: evidence ' + path);
 }
