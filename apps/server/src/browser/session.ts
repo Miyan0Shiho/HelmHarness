@@ -1,0 +1,690 @@
+import { join } from 'node:path';
+import type { ToolRegistry } from '@helmharness/runtime';
+import { BrowserControlError, BrowserController } from './controller.ts';
+import { PlaywrightDriver } from './playwright-driver.ts';
+import { createBrowserTools, type BrowserArtifactOptions, type BrowserToolRegistry } from './tools.ts';
+import type { BrowserPageState, BrowserDriver, BrowserScreencastFrame } from './types.ts';
+import type {
+  BrowserAction,
+  BrowserActionResponse,
+  BrowserControl,
+  BrowserError,
+  BrowserErrorCode,
+  BrowserFrame,
+  BrowserStatus,
+  BrowserTab,
+  BrowserView,
+  BrowserViewport,
+} from './wire.ts';
+import { isBrowserAction } from './wire.ts';
+
+const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
+const MAX_RESPONSE_CACHE = 256;
+const MAX_FRAME_DATA = 12 * 1024 * 1024;
+
+export interface BrowserSessionOptions {
+  readonly sessionId: string;
+  /** Per-Session directory for screenshots and other artifacts. */
+  readonly artifactsDir: string;
+  /** The engine is injected so tests can run without Chromium. */
+  readonly driverFactory?: () => BrowserDriver;
+  readonly viewport?: BrowserViewport;
+  readonly drainTimeoutMs?: number;
+  readonly clock?: () => number;
+}
+
+interface CachedResponse {
+  readonly kind: string;
+  readonly promise: Promise<BrowserActionResponse>;
+}
+
+function browserError(code: BrowserErrorCode, message: string, retryable = false): BrowserError {
+  return { code, message, retryable };
+}
+
+function controlError(error: unknown): BrowserError {
+  if (error instanceof BrowserControlError) {
+    switch (error.code) {
+      case 'stale-revision':
+        return browserError('stale_revision', error.message);
+      case 'stale-page':
+        return browserError('stale_page', error.message);
+      case 'human-control':
+        return browserError('human_control_required', error.message);
+      case 'agent-control':
+        return browserError('agent_control', error.message);
+      case 'transitioning':
+        return browserError('control_transition', error.message);
+      case 'not-launched':
+        return browserError('not_started', error.message);
+      case 'invalid-action':
+        return browserError('invalid_action', error.message);
+      case 'closed':
+        return browserError('failed', error.message, false);
+      case 'cancelled':
+        return browserError('invalid_action', error.message);
+      default:
+        return browserError('internal', error.message);
+    }
+  }
+  return browserError('internal', error instanceof Error ? error.message : String(error));
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * One Session's browser. It owns exactly one controller at a time, projects the
+ * authoritative BrowserView, serializes panel actions, and fans out state and
+ * screencast frames. It never launches Chromium until start() or an approved
+ * Agent action calls ensureStarted().
+ */
+export class BrowserSession {
+  readonly #options: BrowserSessionOptions;
+  readonly #clock: () => number;
+  readonly #viewport: BrowserViewport;
+  readonly #tools: BrowserToolRegistry;
+  #controller: BrowserController | null = null;
+  #status: BrowserStatus = 'stopped';
+  #error: BrowserError | null = null;
+  #lastRevision = 0;
+  #updatedAt: number;
+  #cached: BrowserView;
+  #startPromise: Promise<BrowserView> | null = null;
+  #stateListeners = new Set<(view: BrowserView) => void>();
+  #frameListeners = new Set<(frame: BrowserFrame) => void>();
+  #frameSubscriberCount = 0;
+  #streaming = false;
+  #lastCapturedAt = 0;
+  #responses = new Map<string, CachedResponse>();
+  #responseOrder: string[] = [];
+  #generation = 0;
+
+  constructor(options: BrowserSessionOptions) {
+    this.#options = options;
+    this.#clock = options.clock ?? (() => Date.now());
+    this.#viewport = options.viewport ?? DEFAULT_VIEWPORT;
+    this.#updatedAt = this.#clock();
+    this.#cached = this.#stoppedView();
+    this.#tools = createBrowserTools(() => this.#controller, {
+      artifactsDir: options.artifactsDir,
+      ensureStarted: () => this.#ensureStarted(),
+      onChanged: () => this.#publish(),
+    });
+  }
+
+  get sessionId(): string {
+    return this.#options.sessionId;
+  }
+
+  get status(): BrowserStatus {
+    return this.#status;
+  }
+
+  get controller(): BrowserController | null {
+    return this.#controller;
+  }
+
+  /** Stable registry bound to whichever controller is current for this Session. */
+  tools(): ToolRegistry {
+    return this.#tools;
+  }
+
+  profileDirectory(): string {
+    return this.#controller?.profileDirectory() ?? '';
+  }
+
+  /** Read the current view. A GET must never create or launch Chromium. */
+  async view(): Promise<BrowserView> {
+    if (this.#status !== 'ready' || this.#controller === null) {
+      return this.#cached;
+    }
+    try {
+      const page = await this.#controller.pageState();
+      this.#cached = this.#fromPageState(page);
+      this.#lastRevision = Math.max(this.#lastRevision, this.#cached.revision);
+      return this.#cached;
+    } catch (error) {
+      this.#status = 'failed';
+      this.#error = controlError(error);
+      this.#cached = { ...this.#stoppedView(), status: 'failed', control: 'agent', error: this.#error };
+      return this.#cached;
+    }
+  }
+
+  /** Contract-named alias for view(). */
+  async state(): Promise<BrowserView> {
+    return await this.view();
+  }
+
+  /** Contract-named alias for dispatch(). */
+  async action(action: BrowserAction): Promise<BrowserActionResponse> {
+    return await this.dispatch(action);
+  }
+
+  subscribeState(listener: (view: BrowserView) => void): () => void {
+    this.#stateListeners.add(listener);
+    return () => { this.#stateListeners.delete(listener); };
+  }
+
+  subscribeFrame(listener: (frame: BrowserFrame) => void): () => void {
+    this.#frameListeners.add(listener);
+    this.#frameSubscriberCount += 1;
+    if (this.#status === 'ready' && this.#controller !== null) void this.#ensureStreaming();
+    return () => {
+      if (!this.#frameListeners.delete(listener)) return;
+      this.#frameSubscriberCount = Math.max(0, this.#frameSubscriberCount - 1);
+      if (this.#frameSubscriberCount === 0) void this.#stopStreaming();
+    };
+  }
+
+  /** Lazily create and launch the browser. Idempotent while starting/ready. */
+  async start(): Promise<BrowserView> {
+    if (this.#status === 'ready' && this.#controller !== null) return await this.view();
+    if (this.#startPromise !== null) return await this.#startPromise;
+    this.#startPromise = this.#doStart();
+    try {
+      return await this.#startPromise;
+    } finally {
+      this.#startPromise = null;
+    }
+  }
+
+  /** Used by approved Agent tools; returns the live controller. */
+  async #ensureStarted(): Promise<BrowserController> {
+    await this.start();
+    const controller = this.#controller;
+    if (controller === null) throw new BrowserControlError('closed', 'Browser session could not be started.');
+    return controller;
+  }
+
+  async #doStart(): Promise<BrowserView> {
+    if (this.#controller !== null && this.#status === 'failed') {
+      const failed = this.#controller;
+      this.#controller = null;
+      try { await failed.close(); } catch { /* already unusable */ }
+    }
+    if (this.#controller === null) {
+      const driver = this.#options.driverFactory?.() ?? new PlaywrightDriver({ viewport: this.#viewport });
+      this.#controller = new BrowserController({
+        driver,
+        ...(this.#options.drainTimeoutMs === undefined ? {} : { drainTimeoutMs: this.#options.drainTimeoutMs }),
+        initialRevision: this.#lastRevision,
+      });
+    }
+    const controller = this.#controller;
+    const generation = this.#generation;
+    this.#status = 'starting';
+    this.#error = null;
+    this.#touch();
+    this.#cached = { ...this.#stoppedView(), status: 'starting', control: 'agent', error: null };
+    await this.#publish();
+    try {
+      await controller.launch();
+      if (generation !== this.#generation || this.#controller !== controller) {
+        throw new BrowserControlError('closed', 'Browser start was superseded by a close.');
+      }
+      this.#status = 'ready';
+      const page = await controller.pageState();
+      this.#cached = this.#fromPageState(page);
+      this.#lastRevision = Math.max(this.#lastRevision, this.#cached.revision);
+      await this.#ensureStreaming();
+      await this.#publish();
+      return this.#cached;
+    } catch (error) {
+      if (generation !== this.#generation) {
+        // close() won the race; do not resurrect a stopped Session as failed.
+        this.#controller = null;
+        this.#streaming = false;
+        try { await controller.close(); } catch { /* already closing */ }
+        throw error;
+      }
+      this.#status = 'failed';
+      this.#error = browserError('failed', 'Browser failed to start: ' + messageOf(error), true);
+      try {
+        await controller.close();
+      } catch {
+        // The driver is already unusable; release what is left.
+      }
+      this.#controller = null;
+      this.#streaming = false;
+      this.#touch();
+      this.#cached = { ...this.#stoppedView(), status: 'failed', control: 'agent', error: this.#error };
+      await this.#publish();
+      throw error;
+    }
+  }
+
+  /** Dispatch one panel action. Duplicate requestIds await the first result. */
+  async dispatch(action: BrowserAction): Promise<BrowserActionResponse> {
+    const candidate: unknown = action;
+    if (!isBrowserAction(candidate)) {
+      return this.#reject(action.requestId, 'invalid_action', 'Action does not match the browser contract.');
+    }
+    const previous = this.#responses.get(action.requestId);
+    if (previous !== undefined) {
+      if (previous.kind !== action.kind) {
+        return this.#reject(action.requestId, 'invalid_action', 'requestId was already used for another action.');
+      }
+      return await previous.promise;
+    }
+    const promise = this.#dispatch(action).catch(error => this.#reject(action.requestId, 'internal', messageOf(error)));
+    this.#responses.set(action.requestId, { kind: action.kind, promise });
+    this.#responseOrder.push(action.requestId);
+    while (this.#responseOrder.length > MAX_RESPONSE_CACHE) {
+      const oldest = this.#responseOrder.shift();
+      if (oldest !== undefined) this.#responses.delete(oldest);
+    }
+    return await promise;
+  }
+
+  async #dispatch(action: BrowserAction): Promise<BrowserActionResponse> {
+    switch (action.kind) {
+      case 'start': {
+        try {
+          const view = await this.start();
+          return this.#accept(action.requestId, view);
+        } catch (error) {
+          return this.#reject(action.requestId, 'failed', messageOf(error));
+        }
+      }
+      case 'close':
+        await this.close();
+        return this.#accept(action.requestId, this.#cached);
+      case 'takeover':
+        return await this.#takeover(action);
+      case 'release':
+        return await this.#release(action);
+      case 'navigate':
+      case 'back':
+      case 'forward':
+      case 'reload':
+      case 'new-tab':
+      case 'close-tab':
+      case 'select-tab':
+      case 'click':
+      case 'type':
+      case 'key':
+      case 'scroll':
+        return await this.#humanAction(action);
+    }
+  }
+
+  async #takeover(action: Extract<BrowserAction, { kind: 'takeover' }>): Promise<BrowserActionResponse> {
+    const view = await this.#requireReady(action.requestId, action.revision);
+    if ('error' in view) return view.error;
+    if (view.view.control !== 'agent') {
+      return this.#reject(action.requestId, view.view.control === 'human' ? 'agent_control' : 'control_transition',
+        'Takeover requires agent control (current: ' + view.view.control + ').');
+    }
+    const controller = this.#controller;
+    if (controller === null) return this.#reject(action.requestId, 'not_started', 'Browser is not running.');
+    try {
+      const report = await controller.takeover('panel takeover');
+      if (report.quarantined) {
+        this.#status = 'failed';
+        this.#error = browserError('failed', 'Browser was quarantined after a drain timeout.', true);
+        this.#controller = null;
+          this.#streaming = false;
+        this.#touch();
+        this.#cached = { ...this.#stoppedView(), status: 'failed', control: 'agent', error: this.#error };
+        await this.#publish();
+        return this.#reject(action.requestId, 'failed', 'Browser was quarantined after a drain timeout.', true);
+      }
+      return this.#accept(action.requestId, await this.#publishAndRead());
+    } catch (error) {
+      return this.#reject(action.requestId, controlError(error).code, messageOf(error));
+    }
+  }
+
+  async #release(action: Extract<BrowserAction, { kind: 'release' }>): Promise<BrowserActionResponse> {
+    const view = await this.#requireReady(action.requestId, action.revision);
+    if ('error' in view) return view.error;
+    if (view.view.control !== 'human') {
+      return this.#reject(action.requestId, 'human_control_required', 'Release requires human control.');
+    }
+    const controller = this.#controller;
+    if (controller === null) return this.#reject(action.requestId, 'not_started', 'Browser is not running.');
+    try {
+      const observation = await controller.release();
+      this.#cached = {
+        ...this.#cached,
+        control: 'agent',
+        revision: observation.revision,
+        updatedAt: this.#nextUpdatedAt(),
+      };
+      this.#lastRevision = Math.max(this.#lastRevision, observation.revision);
+      return this.#accept(action.requestId, await this.#publishAndRead());
+    } catch (error) {
+      const mapped = controlError(error);
+      const controller = this.#controller;
+      if (controller !== null && controller.state().closed) {
+        this.#controller = null;
+        this.#streaming = false;
+        this.#status = 'failed';
+        this.#error = mapped;
+        this.#touch();
+        this.#cached = { ...this.#stoppedView(), status: 'failed', control: 'agent', error: mapped };
+        await this.#publish();
+      } else {
+        await this.#publish();
+      }
+      return this.#reject(action.requestId, mapped.code, mapped.message);
+    }
+  }
+
+  async #humanAction(action: Exclude<BrowserAction, { kind: 'start' | 'close' | 'takeover' | 'release' }>): Promise<BrowserActionResponse> {
+    const view = await this.#requireReady(action.requestId, action.revision);
+    if ('error' in view) return view.error;
+    if (view.view.control !== 'human') {
+      return this.#reject(action.requestId, 'human_control_required', 'Human actions require human control.');
+    }
+    const pageId = 'pageId' in action ? action.pageId : undefined;
+    if (pageId !== undefined && pageId !== view.view.pageId) {
+      return this.#reject(action.requestId, 'stale_page', 'The active page changed before this action was dispatched.');
+    }
+    const controller = this.#controller;
+    if (controller === null) return this.#reject(action.requestId, 'not_started', 'Browser is not running.');
+    const expected = { revision: action.revision, ...(pageId === undefined ? {} : { pageId }) };
+    try {
+      switch (action.kind) {
+        case 'navigate':
+          await controller.humanNavigate(action.url, expected);
+          break;
+        case 'back':
+        case 'forward':
+        case 'reload':
+          await controller.humanHistory(action.kind, expected);
+          break;
+        case 'new-tab':
+          await controller.humanNewTab(action.url, expected);
+          break;
+        case 'close-tab':
+          await controller.humanCloseTab(action.tabId, expected);
+          break;
+        case 'select-tab':
+          await controller.humanSelectTab(action.tabId, expected);
+          break;
+        case 'click':
+          await controller.humanClick(action.x, action.y, {
+            ...(action.button === undefined ? {} : { button: action.button }),
+            ...(action.clickCount === undefined ? {} : { clickCount: action.clickCount }),
+            ...(action.modifiers === undefined ? {} : { modifiers: action.modifiers }),
+          }, expected);
+          break;
+        case 'type':
+          await controller.humanType(action.text, expected);
+          break;
+        case 'key':
+          await controller.humanKey(action.key, action.modifiers ?? [], expected);
+          break;
+        case 'scroll':
+          await controller.humanScroll(action.x, action.y, action.deltaX, action.deltaY, expected);
+          break;
+      }
+      return this.#accept(action.requestId, await this.#publishAndRead());
+    } catch (error) {
+      const mapped = controlError(error);
+      return this.#reject(action.requestId, mapped.code, mapped.message);
+    }
+  }
+
+  /** Stop the browser, release its profile and keep the Session restartable. */
+  async close(): Promise<void> {
+    this.#generation += 1;
+    const controller = this.#controller;
+    this.#controller = null;
+    this.#streaming = false;
+    this.#startPromise = null;
+    this.#lastCapturedAt = 0;
+    if (controller !== null) {
+      const revision = controller.revision;
+      try {
+        await controller.close();
+      } catch {
+        // Release is best effort; the profile cleanup is owned by the driver.
+      }
+      this.#lastRevision = Math.max(this.#lastRevision, revision);
+    }
+    this.#status = 'stopped';
+    this.#error = null;
+    this.#touch();
+    this.#cached = this.#stoppedView();
+    await this.#publish();
+  }
+
+  /** Terminal teardown used by the manager on server shutdown. */
+  async destroy(): Promise<void> {
+    await this.close();
+    this.#stateListeners.clear();
+    this.#frameListeners.clear();
+    this.#frameSubscriberCount = 0;
+    this.#responses.clear();
+    this.#responseOrder = [];
+  }
+
+  #requireReady(
+    requestId: string,
+    revision: number,
+  ): Promise<{ readonly view: BrowserView } | { readonly error: BrowserActionResponse }> {
+    return (async () => {
+      const view = await this.view();
+      if (view.status !== 'ready') {
+        return { error: this.#reject(requestId, view.status === 'failed' ? 'failed' : 'not_started',
+          view.error?.message ?? 'Browser is not ready.') };
+      }
+      if (view.revision !== revision) {
+        return { error: this.#reject(requestId, 'stale_revision',
+          'Action revision ' + String(revision) + ' is stale; current is ' + String(view.revision) + '.') };
+      }
+      return { view };
+    })();
+  }
+
+  async #publishAndRead(): Promise<BrowserView> {
+    await this.#publish();
+    return this.#cached;
+  }
+
+  async #publish(): Promise<void> {
+    const view = await this.view();
+    this.#cached = view;
+    this.#updatedAt = view.updatedAt;
+    for (const listener of [...this.#stateListeners]) {
+      try { listener(view); } catch { /* one broken SSE writer must not stop others. */ }
+    }
+  }
+
+  #accept(requestId: string, view: BrowserView): BrowserActionResponse {
+    return { requestId, accepted: true, view };
+  }
+
+  #reject(requestId: string, code: BrowserErrorCode, message: string, retryable = false): BrowserActionResponse {
+    return {
+      requestId,
+      accepted: false,
+      error: browserError(code, message, retryable),
+      view: this.#cached,
+    };
+  }
+
+  #fromPageState(page: BrowserPageState): BrowserView {
+    const tabs: BrowserTab[] = page.tabs.map(tab => ({
+      id: tab.pageId,
+      url: tab.url,
+      title: tab.title,
+      active: tab.active,
+    }));
+    const control: BrowserControl = this.#mapControl();
+    return {
+      sessionId: this.#options.sessionId,
+      status: 'ready',
+      control,
+      revision: page.revision,
+      pageId: page.pageId,
+      url: page.url,
+      title: page.title,
+      tabs,
+      viewport: page.viewport,
+      error: null,
+      updatedAt: this.#nextUpdatedAt(),
+    };
+  }
+
+  #mapControl(): BrowserControl {
+    const control = this.#controller?.control ?? 'agent';
+    if (control === 'agent') return 'agent';
+    if (control === 'human') return 'human';
+    return 'transitioning';
+  }
+
+  #stoppedView(): BrowserView {
+    return {
+      sessionId: this.#options.sessionId,
+      status: this.#status,
+      control: 'agent',
+      revision: this.#lastRevision,
+      pageId: null,
+      url: '',
+      title: '',
+      tabs: [],
+      viewport: this.#viewport,
+      error: this.#error,
+      updatedAt: this.#updatedAt,
+    };
+  }
+
+  #nextUpdatedAt(): number {
+    const now = this.#clock();
+    this.#updatedAt = Math.max(now, this.#updatedAt + 1);
+    return this.#updatedAt;
+  }
+
+  #touch(): void {
+    this.#nextUpdatedAt();
+  }
+
+  async #ensureStreaming(): Promise<void> {
+    if (this.#streaming || this.#status !== 'ready' || this.#controller === null) return;
+    this.#streaming = true;
+    try {
+      await this.#controller.startStreaming(frame => { this.#onFrame(frame); });
+    } catch {
+      this.#streaming = false;
+    }
+  }
+
+  async #stopStreaming(): Promise<void> {
+    const controller = this.#controller;
+    this.#streaming = false;
+    if (controller === null) return;
+    try { await controller.stopStreaming(); } catch { /* close also stops the cast. */ }
+  }
+
+  #onFrame(frame: BrowserScreencastFrame): void {
+    if (this.#status !== 'ready' || this.#controller === null) return;
+    if (this.#cached.pageId === null || frame.pageId !== this.#cached.pageId) return;
+    if (frame.capturedAt <= this.#lastCapturedAt) return;
+    if (frame.bytes.length === 0) return;
+    const mimeType = frame.mimeType === 'image/png' ? 'image/png' : frame.mimeType === 'image/jpeg' ? 'image/jpeg' : null;
+    if (mimeType === null) return;
+    const data = frame.bytes.toString('base64');
+    if (data.length > MAX_FRAME_DATA) return;
+    const payload: BrowserFrame = {
+      pageId: this.#cached.pageId,
+      revision: this.#cached.revision,
+      width: this.#cached.viewport.width,
+      height: this.#cached.viewport.height,
+      mimeType,
+      data,
+      capturedAt: frame.capturedAt,
+    };
+    this.#lastCapturedAt = frame.capturedAt;
+    for (const listener of [...this.#frameListeners]) {
+      try { listener(payload); } catch { /* isolate one slow panel. */ }
+    }
+  }
+}
+
+export interface BrowserSessionManagerOptions {
+  readonly artifactsRoot: string;
+  readonly driverFactory?: () => BrowserDriver;
+  readonly viewport?: BrowserViewport;
+  readonly drainTimeoutMs?: number;
+  readonly clock?: () => number;
+}
+
+/**
+ * Owns at most one BrowserSession per Session id. Creating a manager entry
+ * costs no Chromium; only start() or an approved Agent action does.
+ */
+export class BrowserSessionManager {
+  readonly #options: BrowserSessionManagerOptions;
+  readonly #sessions = new Map<string, BrowserSession>();
+
+  constructor(options: BrowserSessionManagerOptions) {
+    this.#options = options;
+  }
+
+  session(sessionId: string): BrowserSession {
+    let session = this.#sessions.get(sessionId);
+    if (session === undefined) {
+      session = new BrowserSession({
+        sessionId,
+        artifactsDir: join(this.#options.artifactsRoot, safeSegment(sessionId)),
+        ...(this.#options.driverFactory === undefined ? {} : { driverFactory: this.#options.driverFactory }),
+        ...(this.#options.viewport === undefined ? {} : { viewport: this.#options.viewport }),
+        ...(this.#options.drainTimeoutMs === undefined ? {} : { drainTimeoutMs: this.#options.drainTimeoutMs }),
+        ...(this.#options.clock === undefined ? {} : { clock: this.#options.clock }),
+      });
+      this.#sessions.set(sessionId, session);
+    }
+    return session;
+  }
+
+  async view(sessionId: string): Promise<BrowserView> {
+    return await this.session(sessionId).view();
+  }
+
+  async dispatch(sessionId: string, action: BrowserAction): Promise<BrowserActionResponse> {
+    return await this.session(sessionId).dispatch(action);
+  }
+
+  tools(sessionId: string): ToolRegistry {
+    return this.session(sessionId).tools();
+  }
+
+  subscribe(
+    sessionId: string,
+    listener: { readonly state?: (view: BrowserView) => void; readonly frame?: (frame: BrowserFrame) => void },
+  ): () => void {
+    const session = this.session(sessionId);
+    const removeState = listener.state === undefined ? () => {} : session.subscribeState(listener.state);
+    const removeFrame = listener.frame === undefined ? () => {} : session.subscribeFrame(listener.frame);
+    return () => {
+      removeState();
+      removeFrame();
+    };
+  }
+
+  async close(sessionId: string): Promise<void> {
+    const session = this.#sessions.get(sessionId);
+    if (session === undefined) return;
+    this.#sessions.delete(sessionId);
+    await session.destroy();
+  }
+
+  async closeAll(): Promise<void> {
+    const sessions = [...this.#sessions.values()];
+    this.#sessions.clear();
+    await Promise.all(sessions.map(session => session.destroy()));
+  }
+}
+
+function safeSegment(value: string): string {
+  const cleaned = value.replace(/[^A-Za-z0-9._-]/g, '_');
+  return cleaned.length === 0 ? 'session' : cleaned.slice(0, 120);
+}
+
+export type { BrowserArtifactOptions };

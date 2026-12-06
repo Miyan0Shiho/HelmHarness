@@ -175,13 +175,44 @@ try {
   });
 
   const nameCenter = await controller.elementCenter('#name');
-  await controller.humanClick(nameCenter.x, nameCenter.y);
+  const clickState = await controller.humanClick(nameCenter.x, nameCenter.y, { modifiers: ['Shift'] });
+  check('human-click-with-modifiers-accepted', clickState.pageId !== null, clickState.pageId);
+  const keyState = await controller.humanKey('ArrowLeft', ['Shift']);
+  check('human-key-with-modifiers-accepted', keyState.revision > clickState.revision, keyState.revision);
   await controller.humanType('Alice');
   const afterTyping = await controller.snapshot();
   check('human-input-bridge-types-into-same-page', afterTyping.text.includes('name=Alice'), afterTyping.text.slice(0, 300));
   const humanShot = await controller.screenshot();
   screenshotFile(humanShot, 'during-human-control.png');
   check('screenshot-works-while-human-controls', humanShot.bytes.length > 1000, humanShot.bytes.length);
+
+  const humanScrollNav = await controller.humanNavigate(fixture.origin + '/scroll.html');
+  check(
+    'human-navigate-updates-page-metadata',
+    humanScrollNav.url.includes('/scroll.html') && humanScrollNav.pageId !== null && humanScrollNav.revision > 0,
+    humanScrollNav,
+  );
+  const humanScrollState = await controller.humanScroll(640, 400, 0, 700);
+  check(
+    'human-scroll-accepted-and-bumps-revision',
+    humanScrollState.revision > humanScrollNav.revision && humanScrollState.pageId === humanScrollNav.pageId,
+    humanScrollState,
+  );
+  const humanBackState = await controller.humanHistory('back');
+  check('human-history-back-returns-to-main', humanBackState.url.endsWith('/'), humanBackState);
+  const mainPageId = humanBackState.pageId;
+  const humanTabState = await controller.humanNewTab(fixture.origin + '/popup.html');
+  const humanPopup = humanTabState.tabs.find(tab => tab.active && tab.url.includes('/popup.html'));
+  check('human-new-tab-active', humanPopup !== undefined, humanTabState.tabs);
+  if (mainPageId !== null) {
+    const selectedState = await controller.humanSelectTab(mainPageId);
+    check('human-select-tab-returns-to-main', selectedState.url.endsWith('/'), selectedState);
+    if (humanPopup !== undefined) {
+      const closedState = await controller.humanCloseTab(humanPopup.pageId);
+      check('human-close-tab-removes-tab', !closedState.tabs.some(tab => tab.pageId === humanPopup.pageId), closedState.tabs);
+    }
+  }
+
 
   let agentBlockedCode = '';
   try {
@@ -192,9 +223,11 @@ try {
   check('agent-actions-blocked-during-takeover', agentBlockedCode === 'human-control', agentBlockedCode);
 
   const released = await controller.release();
-  check('release-reobserves-page', released.control === 'agent' && released.text.includes('name=Alice'), {
-    control: released.control, revision: released.revision,
-  });
+  check(
+    'release-reobserves-page',
+    released.control === 'agent' && released.text.includes('Browser Fixture') && released.url.endsWith('/'),
+    { control: released.control, revision: released.revision, url: released.url },
+  );
   check('release-increments-revision', released.revision > 1, released.revision);
   await controller.fill('#name', 'Agent');
   const afterAgentFill = await controller.snapshot();
@@ -214,7 +247,7 @@ try {
 
   await controller.click('#download');
   await waitUntil(() => controller !== null && controller.downloads().length > 0, 5000, 'download');
-  const downloads = await controller.downloads();
+  const downloads = controller.downloads();
   const firstDownload = downloads[0];
   const downloadedBody = firstDownload === undefined ? '' : readFileSync(firstDownload.path, 'utf8');
   check(

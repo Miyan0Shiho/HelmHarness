@@ -1,0 +1,125 @@
+# Browser module
+
+This directory owns the controlled Chromium instance and the per-Session
+application adapter. It must stay the only path from Agent tools or the panel
+to the driver; callers must not hold a `BrowserDriver` and bypass control.
+
+## Authority and boundaries
+
+- Wire contract: `apps/web/shared/browser-contract.ts` in the panel worktree
+  (source commit `bc8a481`, plus the `BrowserActionKind` alias). This branch
+  vendors the exact types and guards in `wire.ts`; main should replace that
+  import with the shared file when integrating, without changing the shapes.
+- `BrowserController` owns input ownership, revision and in-flight actions.
+- `BrowserSession` owns one controller per Session and projects the contract.
+- `registerBrowserRoutes` only registers Fastify routes. It does not modify
+  `service.ts`, `service-contract.ts`, `http.ts` or `application.ts`.
+- Profiles are fresh temporary directories. Never attach to the user's Chrome,
+  personal profile, the normal 4317 instance or a native desktop TCC prompt.
+
+## Control state machine
+
+```
+agent --takeover--> draining --drained--> human
+                         \--drain timeout--> closed(quarantined)
+human --release--> releasing --drained + observed--> agent
+                         \--observation failure--> human
+```
+
+- Agent mutations require `agent`; panel input requires `human`.
+- Both sides are rejected while `draining`/`releasing`.
+- Takeover aborts Agent actions, waits for them to settle, and closes the
+  browser if the drain times out. A late click never shares a live page with a
+  human.
+- Release aborts and drains in-flight *human* actions too, then re-observes
+  before switching to `agent`.
+- Panel actions carry `revision` and, where applicable, `pageId`. The
+  controller re-checks both immediately before dispatch, so a queued action
+  based on an old view is rejected with `stale_revision`/`stale_page`.
+
+## Per-Session adapter
+
+`BrowserSessionManager` creates one `BrowserSession` per session id. Creating
+an entry costs no Chromium. The browser starts only when:
+
+1. the panel POSTs `start`, or
+2. an approved Agent browser tool executes (`requiresApproval: true`).
+
+GET state, list and `prepare` never launch Chrome. `manager.tools(sessionId)`
+returns a registry bound to whichever controller is current, so close/start
+does not leave a stale controller behind. Tool mutations call back into
+`#publish()`, which keeps the panel state and SSE stream current after Agent
+actions.
+
+```ts
+const manager = new BrowserSessionManager({
+  artifactsRoot: path.join(dataDir, 'browser-artifacts'),
+  driverFactory: () => new PlaywrightDriver({ headless: true }),
+  drainTimeoutMs: 5000,
+});
+
+registerBrowserRoutes(app, {
+  manager,
+  hasSession: async id => {
+    await service.getSession({ sessionId: id });
+    return true;
+  },
+});
+
+// Compose manager.tools(sessionId) into the same per-Session tool registry as
+// local/Skills/LSP/goals tools. The Runtime keeps approval and cancellation.
+```
+
+Routes are exactly:
+
+- `GET /api/sessions/:id/browser` -> `BrowserView`
+- `POST /api/sessions/:id/browser/actions` -> `BrowserActionResponse`
+- `GET /api/sessions/:id/browser/stream` -> SSE `state`/`frame`
+
+Duplicate `requestId` values await the first settled response and are never
+re-dispatched. A different action reusing an id is rejected. State is monotonic
+across close/start because a recreated controller receives `initialRevision`.
+
+Frames are base64 JPEG/PNG bound to the current Session, `pageId`, `revision`
+and viewport. Frames from another page, a closed/transitioning Session, an
+unknown MIME type, or a non-monotonic capture time are dropped. The server
+never renders page HTML.
+
+## Tools and results
+
+The browser tools are `browser_observe`, `browser_screenshot`,
+`browser_locate`, `browser_downloads`, `browser_download_read`,
+`browser_navigate`, `browser_click`, `browser_fill`, `browser_press`,
+`browser_wait`, `browser_scroll`, `browser_history`, `browser_tabs`,
+`browser_tab_open`, `browser_tab_close`, `browser_tab_select` and
+`browser_cookies`.
+
+- `context.signal` reaches the controller and driver. A pre-cancelled call
+  performs no browser action. Navigation and waits cancel promptly. Playwright
+  pointer/fill actions that cannot be aborted mid-flight are awaited and
+  drained; takeover/release quarantine the context on timeout instead of
+  racing and leaving a late side effect.
+- `browser_screenshot` returns a canonical image block in
+  `ToolResult.contentBlocks` (`type: 'image', mimeType: 'image/png', data`)
+  plus a plain-text fallback and a saved PNG artifact. The fallback never
+  embeds base64. Main's Runtime already accepts this canonical shape; this
+  branch predates it, so `rich-result.ts` carries only the narrow compat type.
+- `browser_download_read` reads the exact driver-captured path, never an
+  arbitrary path. It caps reads at 262144 bytes, returns text or base64,
+  and reports `offset/bytes/totalBytes/truncated/nextOffset/sha256`.
+
+## Verification
+
+Use Node 26 and a single concurrency:
+
+```sh
+export PATH=/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin:$PATH
+node --test --test-concurrency=1 apps/server/tests/browser.test.ts
+node scripts/experiments/browser/same-instance-experiment.ts
+node scripts/experiments/browser/session-adapter-experiment.ts
+```
+
+Evidence is written under `output/browser-desktop/<timestamp>/`. The real
+experiments launch a fresh Chrome profile, serve a local fixture, and check
+cookies, navigation, tabs, click/type/scroll, takeover/release, frames,
+downloads and profile/process cleanup.
