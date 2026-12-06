@@ -68,6 +68,9 @@ interface ApprovalCall {
 }
 
 class FakeService implements HarnessService {
+  get mcp(): never { throw new Error('DSH wire unexpectedly accessed MCP management.'); }
+  get browsers(): never { throw new Error('DSH wire unexpectedly accessed the browser manager.'); }
+  get desktops(): never { throw new Error('DSH wire unexpectedly accessed the desktop manager.'); }
   readonly sessions = new Map<string, SessionRecord>();
   readonly logs = new Map<string, StoredRuntimeEvent[]>();
   readonly runs = new Map<string, RunRecord>();

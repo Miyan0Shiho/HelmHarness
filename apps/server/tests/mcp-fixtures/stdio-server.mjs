@@ -124,6 +124,10 @@ let dynamicAdded = false;
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   listCalls += 1;
+  if (process.env.MCP_FIXTURE_RECORD_TOOLS === '1') logRpc('tools/list');
+  if (listCalls === 1 && Number(process.env.MCP_FIXTURE_FIRST_LIST_DELAY_MS ?? 0) > 0) {
+    await new Promise(resolve => setTimeout(resolve, Number(process.env.MCP_FIXTURE_FIRST_LIST_DELAY_MS)));
+  }
   if (listDelayMs > 0 && listCalls > 1) {
     await new Promise(resolve => setTimeout(resolve, listDelayMs));
   }
@@ -131,6 +135,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 });
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+  if (process.env.MCP_FIXTURE_RECORD_TOOLS === '1') logRpc('tools/call');
   const name = request.params.name;
   const args = request.params.arguments ?? {};
   switch (name) {

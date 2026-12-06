@@ -1,12 +1,15 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
-  createDeepSeekProvider, createRuntime, type AgentRuntime, type CompactionHandle,
+  createDeepSeekProvider, createRuntime, isTerminalStatus, type AgentRuntime, type CompactionHandle,
   type InstructionSource, type Provider, type RuntimeConfigOverrides, type ToolRegistry,
 } from '@helmharness/runtime';
 import { createCompositeTools, createImageTools, createLocalTools } from './tools/index.ts';
 import { createLspTools } from './lsp/index.ts';
 import { createWebTools } from './web/index.ts';
+import { McpConfigStore, McpManagement, McpManagementError } from './mcp-management/index.ts';
+import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
+import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
 import { restoreSessionSkills } from './session-instructions.ts';
@@ -37,6 +40,8 @@ export interface CreateServiceOptions {
   readonly demo?: boolean;
   readonly protectedPaths?: readonly string[];
   readonly runtimeConfig?: RuntimeConfigOverrides;
+  readonly browser?: Omit<BrowserSessionManagerOptions, 'artifactsRoot'>;
+  readonly desktop?: Omit<DesktopManagerOptions, 'artifactsRoot' | 'defaultWorkspace'>;
   /** Explicit user locations; project rules and skills are discovered in the session's project. */
   readonly instructions?: {
     readonly userInstructionFiles?: readonly string[];
@@ -61,6 +66,33 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   let goalDriver: GoalDriver;
   let revision = 0;
   let closed = false;
+  let admissions = 0;
+  let changingCapabilities = false;
+  const browsers = new BrowserSessionManager({ ...options.browser, artifactsRoot: join(options.dataDir, 'artifacts', 'browser') });
+  const desktops = new DesktopManager({ ...options.desktop, artifactsRoot: join(options.dataDir, 'artifacts', 'desktop'), defaultWorkspace });
+  const mcp = new McpManagement({
+    store: new McpConfigStore({ dataDir: options.dataDir }),
+    sessionExists: async id => (await store.getSession(id)) !== null,
+    isSessionIdle: async id => (await store.loadSession(id)).activeRun === null && entries.get(id)?.compaction == null,
+  });
+
+  async function admitted<T>(operation: () => Promise<T>): Promise<T> {
+    ensureOpen();
+    if (changingCapabilities) throw new ServiceFailure('SESSION_BUSY', 'Tool connections are being updated. Try again when the update finishes.', 409);
+    admissions += 1;
+    try { return await operation(); }
+    finally { admissions -= 1; }
+  }
+
+  async function changeCapabilities<T>(operation: () => Promise<T>): Promise<T> {
+    ensureOpen();
+    if (changingCapabilities || admissions > 0) {
+      throw new McpManagementError('MCP_SESSION_BUSY', 'A session or another tool update is being admitted. Try again after it finishes.');
+    }
+    changingCapabilities = true;
+    try { return await operation(); }
+    finally { changingCapabilities = false; }
+  }
 
   function ensureOpen(): void {
     if (closed) throw new ServiceFailure('SERVICE_CLOSED', 'Application is shutting down.', 503);
@@ -113,6 +145,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const local = createLocalTools({ workspace: record.cwd, protectedPaths, dataDir: resolve(options.dataDir) });
       const images = createImageTools({ workspace: record.cwd, protectedPaths });
       const lsp = createLspTools({ workspace: record.cwd, protectedPaths });
+      const desktop = desktops.session(record);
+      const mcpTools = mcp.toolsForSession(id);
       extensions = {
         createTools() {
           // A new Runtime gets the current endpoint, while durable session
@@ -125,10 +159,19 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             if (new URL(current.provider.baseUrl).origin !== origin) return null;
             return { apiKey: current.apiKey, origin };
           } })];
-          return createCompositeTools([
+          const combined = createCompositeTools([
             local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
             createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
+            mcpTools, browsers.tools(id), desktop.tools,
           ]);
+          return {
+            // Runtime calls list once, after reserving a genuinely new run.
+            // This publishes only a fully staged local snapshot: no discovery
+            // wait before run admission, and no change on duplicate submissions.
+            list() { mcp.publishReadyTurn(id); return combined.list(); },
+            prepare: combined.prepare.bind(combined),
+            execute: combined.execute.bind(combined),
+          };
         },
         async close() {
           const results = await Promise.allSettled([local.close(), lsp.close()]);
@@ -186,13 +229,30 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     });
     const entry: RuntimeEntry = {
       runtime, revision, compaction: null,
-      unsubscribe: runtime.subscribe(record => { notify({ kind: 'event', record }); }),
+      unsubscribe: runtime.subscribe(record => {
+        const event = record.event;
+        if (event.type === 'run.status' && event.runId !== null && isTerminalStatus(event.status)) {
+          void desktops.onRunTerminal(event.runId, event.sessionId).catch(() => {});
+        }
+        notify({ kind: 'event', record });
+      }),
     };
     entries.set(id, entry);
     return entry;
   }
 
   const service: HarnessService = {
+    browsers, desktops,
+    mcp: {
+      serversView: () => mcp.serversView(),
+      sessionView: id => mcp.sessionView(id),
+      createServer: input => changeCapabilities(() => mcp.createServer(input)),
+      updateServer: (id, input) => changeCapabilities(() => mcp.updateServer(id, input)),
+      removeServer: id => changeCapabilities(() => mcp.removeServer(id)),
+      setTrust: (id, trusted, fingerprint) => changeCapabilities(() => mcp.setTrust(id, trusted, fingerprint)),
+      connect: (id, serverId) => changeCapabilities(() => mcp.connect(id, serverId)),
+      disconnect: (id, serverId) => changeCapabilities(() => mcp.disconnect(id, serverId)),
+    },
     info: () => ({
       demo: options.demo ?? false, configured: (options.demo ?? false) || settings.view().hasApiKey,
       model: settings.view().provider.model, defaultWorkspace,
@@ -245,13 +305,13 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       return service.getGoal({ sessionId: input.sessionId });
     },
     async submit(input) {
-      return locked(input.sessionId, async () => {
+      return admitted(() => locked(input.sessionId, async () => {
         const entry = await runtimeFor(input.sessionId);
         const handle = await entry.runtime.submit(input);
         const run = await store.getRun(handle.runId);
         if (run === null) throw new ServiceFailure('RUN_NOT_FOUND', 'Reserved run was not persisted.', 500);
         return { run, duplicate: handle.duplicate };
-      });
+      }));
     },
     async cancel({ sessionId, runId }) {
       // Invalidate autonomous continuation before waiting for any terminal
@@ -284,7 +344,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       await entry.runtime.resolveApproval(input);
     },
     async compact(input) {
-      return locked(input.sessionId, async () => {
+      return admitted(() => locked(input.sessionId, async () => {
         const entry = await runtimeFor(input.sessionId);
         const handle = await entry.runtime.compact(input);
         entry.compaction = handle;
@@ -292,7 +352,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           if (entry.compaction === handle) entry.compaction = null;
         }).catch(() => {});
         return { compactionId: handle.compactionId };
-      });
+      }));
     },
     subscribe(listener) {
       ensureOpen(); listeners.add(listener); return () => { listeners.delete(listener); };
@@ -310,9 +370,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         finally { entry.unsubscribe(); }
       }));
       const closedResources = await Promise.allSettled([...resources.values()].map(extension => extension.close()));
+      const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close()]);
       entries.clear(); resources.clear(); listeners.clear();
       goals.close();
-      if ([...closedRuntimes, ...closedResources].some(result => result.status === 'rejected')) {
+      if ([...closedRuntimes, ...closedResources, ...closedCapabilities].some(result => result.status === 'rejected')) {
         throw new ServiceFailure('RESOURCE_CLOSE_FAILED', 'One or more session resources could not be closed.', 500);
       }
     },

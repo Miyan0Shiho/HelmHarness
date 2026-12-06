@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens,
   type AssistantMessage, type Provider, type ProviderEvent, type ProviderRequest, type ToolCall } from '@helmharness/runtime';
@@ -314,6 +315,85 @@ test('service read_image preserves image content in SQLite and the next model re
     const outbound = f.provider.requests[1]?.messages.find(message => message.role === 'tool' && message.toolCallId === 'read-picture');
     assert.ok(outbound?.role === 'tool');
     assert.deepEqual(outbound.contentBlocks, stored.contentBlocks);
+  } finally { await f.close(); }
+});
+
+test('real service shares trusted MCP connections across provider replacement and keeps calls approval-gated', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const pidFile = join(f.directory, 'mcp.pid');
+    const rpcLog = join(f.directory, 'mcp-rpc.log');
+    const marker = join(f.directory, 'mcp-start.log');
+    const configured = await f.service.mcp.createServer({ id: 'fixture', transport: { type: 'stdio', command: process.execPath,
+      args: [fileURLToPath(new URL('./mcp-fixtures/stdio-server.mjs', import.meta.url))],
+      env: { MCP_FIXTURE_PID_FILE: pidFile, MCP_FIXTURE_RPC_LOG: rpcLog, MCP_FIXTURE_START_LOG: marker, MCP_FIXTURE_RECORD_TOOLS: '1' } } });
+    assert.equal(existsSync(pidFile), false);
+    const server = configured.servers[0]; assert.ok(server);
+    await f.service.mcp.setTrust(server.id, true, server.fingerprint);
+    await f.service.mcp.connect(sessionId, server.id);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    async function echo(id: string) {
+      f.provider.steps.push(response('', [{ id, name: 'mcp__fixture__echo', argumentsJson: '{"text":"real service"}' }]), response('MCP checked.'));
+      await f.service.submit({ sessionId, requestId: id, text: 'Use the trusted local tool.' });
+      const waiting = await until(f.service, sessionId, view => view.approvals.length === 1);
+      assert.ok(waiting.approvals[0]);
+      await assert.rejects(f.service.mcp.disconnect(sessionId, 'fixture'), { code: 'MCP_SESSION_BUSY' });
+      await f.service.approve({ approvalId: waiting.approvals[0].approvalId, decision: 'approve' });
+      const view = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+      const tool = view.messages.find(message => message.role === 'tool' && message.toolCallId === id);
+      assert.ok(tool?.role === 'tool' && !tool.isError);
+      assert.equal(tool.content, 'echo: real service');
+    }
+    assert.ok(!readFileSync(rpcLog, 'utf8').includes('tools/call'));
+    await echo('first-mcp');
+    f.service.updateSettings({ provider: { model: 'new-controlled-model' } });
+    await echo('second-mcp');
+    assert.equal(readFileSync(marker, 'utf8').trim().split('\n').length, 1);
+    assert.equal(Number(readFileSync(pidFile, 'utf8')), pid);
+    await f.service.close();
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally { await f.close(); }
+});
+
+test('MCP mutation and run admission are fenced without queuing a stopped user submission', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const rpcLog = join(f.directory, 'slow-mcp.log');
+    const configured = await f.service.mcp.createServer({ id: 'slow', transport: { type: 'stdio', command: process.execPath,
+      args: [fileURLToPath(new URL('./mcp-fixtures/stdio-server.mjs', import.meta.url))],
+      env: { MCP_FIXTURE_FIRST_LIST_DELAY_MS: '500', MCP_FIXTURE_RPC_LOG: rpcLog, MCP_FIXTURE_RECORD_TOOLS: '1' } } });
+    const server = configured.servers[0]; assert.ok(server);
+    await f.service.mcp.setTrust(server.id, true, server.fingerprint);
+    const connecting = f.service.mcp.connect(sessionId, server.id);
+    await until(f.service, sessionId, () => existsSync(rpcLog) && readFileSync(rpcLog, 'utf8').includes('tools/list'), 5000);
+    await assert.rejects(f.service.submit({ sessionId, requestId: 'during-config', text: 'Do not queue this task.' }), { code: 'SESSION_BUSY' });
+    await f.service.cancel({ sessionId });
+    await connecting;
+    assert.equal(f.provider.requests.length, 0);
+    assert.equal((await f.service.getSession({ sessionId })).messages.length, 0);
+  } finally { await f.close(); }
+});
+
+test('an MCP edit cannot cross the async provider admission boundary before a run is reserved', async () => {
+  let current: Awaited<ReturnType<typeof fixture>> | undefined;
+  let outcome: Promise<string> | undefined;
+  const provider = new ScriptedProvider();
+  const f = await fixture({ providerFactory() {
+    assert.ok(current);
+    outcome = current.service.mcp.createServer({ id: 'racing', transport: { type: 'stdio', command: process.execPath } })
+      .then(() => 'unexpectedly accepted', (error: unknown) => error instanceof Error && 'code' in error ? String(error.code) : 'unknown error');
+    return provider;
+  } });
+  current = f;
+  try {
+    const { sessionId } = await f.service.createSession({});
+    provider.steps.push(response('Work completed.'));
+    await f.service.submit({ sessionId, requestId: 'admit-before-config', text: 'Work.' });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.equal(await outcome, 'MCP_SESSION_BUSY');
+    assert.equal(f.service.mcp.serversView().servers.length, 0);
   } finally { await f.close(); }
 });
 

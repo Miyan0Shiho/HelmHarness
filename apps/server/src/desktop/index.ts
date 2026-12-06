@@ -1,5 +1,6 @@
 import { DesktopController, type DesktopControllerOptions } from './controller.ts';
 import { DesktopToolRegistry } from './tools.ts';
+export { registerDesktopRoutes } from './http.ts';
 
 export {
   DesktopController,
