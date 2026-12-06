@@ -923,19 +923,25 @@ test('a capture from before an action is not relabeled with the new revision', a
   assert.equal(result.isError, false);
   const afterAction = await manager.view('ses_capture');
   assert.ok(afterAction.revision > started.view.revision);
+  const baseline = frames.length;
+  assert.ok(baseline >= 1, 'the explicit post-observation screenshot is present');
 
   driver.emitFrame({
     pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('pre-action-capture'), capturedAt: oldCapture,
   });
   await delay(10);
-  assert.equal(frames.length, 0, 'pre-action capture must not be relabeled');
+  assert.equal(frames.length, baseline, 'pre-action capture must not be relabeled');
+  assert.equal(
+    frames.some(frame => Buffer.from(frame.data, 'base64').toString() === 'pre-action-capture'),
+    false,
+  );
 
   driver.emitFrame({
     pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('post-action-capture'), capturedAt: Date.now() + 2_000,
   });
   await delay(10);
-  assert.equal(frames.length, 1);
-  assert.equal(frames[0]?.revision, afterAction.revision);
+  assert.equal(frames.length, baseline + 1);
+  assert.equal(frames.at(-1)?.revision, afterAction.revision);
   unsubscribe();
   await manager.closeAll();
 });
@@ -949,8 +955,9 @@ test('pure reads do not re-arm the frame gate', async () => {
   });
   const started = await manager.dispatch('ses_read_gate', { kind: 'start', requestId: 'read-gate-start' });
   assert.equal(started.accepted, true);
-  const frames: { revision: number }[] = [];
+  const frames: { revision: number; data: string }[] = [];
   const unsubscribe = manager.subscribe('ses_read_gate', { frame: frame => frames.push(frame) });
+  await delay(0);
   frames.length = 0;
   now += 10;
   const capture = now;
@@ -961,7 +968,11 @@ test('pure reads do not re-arm the frame gate', async () => {
     pageId: 'page_1', mimeType: 'image/jpeg', bytes: Buffer.from('read-gate'), capturedAt: capture,
   });
   await delay(10);
-  assert.equal(frames.length, 1, 'a read must not invalidate an otherwise current frame');
+  assert.equal(
+    frames.some(frame => Buffer.from(frame.data, 'base64').toString() === 'read-gate'),
+    true,
+    'a read must not invalidate an otherwise current frame',
+  );
   unsubscribe();
   await manager.closeAll();
 });
