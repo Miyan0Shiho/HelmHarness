@@ -8,50 +8,51 @@
 
 ### 已进入主分支
 
+当前整合源码为 `1f19644`；工作分支保留 v0.1.0 标签。下列“已验证”均限定在所写环境与路径，尚未完成整版验收。
+
 | 能力 | 当前产物与证据 | 仍需完成 |
 | --- | --- | --- |
-| 动态指令与 Skills | 每个模型步骤加载 AGENTS/目录与已激活正文；预算和请求共用快照。成功激活从完整 SQLite 历史恢复，跨模型替换、压缩、重启保留；资源读取和失败激活不算激活。receipt 避免正文重复。Skills+service 16 项通过 | 新版工作台完整用户路径 |
-| 工具结果与组合 | c5f24fb合入真实DeepSeek tool图片wire与图像预算，保留动态InstructionSource预算；未知模型默认文本回退、base64不入摘要。Node26 Runtime全量70项通过；bb5a640接read_image，实际Service/SQLite→后续模型请求回归通过 | 最终UI图片渲染与完整任务验收 |
-| 本地文件/进程 | 853b818合入审批后git校验/应用、取消、task_wait/input中止及磁盘spool；主接dataDir，更新旧工具描述与Skills组合断言。MCP/Web/补丁/进程选择集63项通过 | 真实工作台完整代码与后台任务路径；日志不跨服务重启 |
-| MCP | 6293223合入canonical rich result与唯一Composite，含真实SDK图片/资源/结构结果验证；beginTurn只在明确回合边界发布 | 配置/信任/连接管理及DSH设置由新执行者接续；主服务组合待接 |
-| 搜索与抓取 | 30bfea4合入有界structuredContent；bb5a640接真实会话。审批中改变origin后旧调用拒绝取新key，下一Runtime使用新配置，真实loopback整合回归通过 | 完整研究任务UI；尚无真实付费API验证 |
-| 代码导航 | d91be23固定host TypeScript 6.0.3并禁自动类型获取；真实恶意workspace tsserver marker未执行；TS/Python导航与生命周期已验，实际Service跨文件定义通过 | JS独立实际用例与真实工作台完整代码任务 |
-| 持续目标 | de67783/93cd8d4已接生产control hooks、host幂等、REST和driver。真实Service验证create→初轮结束→自动续行→证据完成、普通停止与重启disarmed；GET不arm | 紧凑DSH控制界面正在接续；压缩与后台任务组合路径待统一验收 |
-| 浏览器基础 | e18c1a4合入16工具、排空/隔离和归还观察；初期真实Chrome实验50项由执行者回报，主模块8项通过。c14b06f保留纯UI契约 | 现存未提交取消/人类输入增量由新负责人收口；同实例session/REST/面板整合待交付 |
+| 动态指令与 Skills | 每步加载 AGENTS/目录/已激活正文，预算与请求共用快照；成功激活从完整 SQLite 历史恢复，跨模型替换、压缩、重启保留；receipt 避免重复正文 | 新版工作台完整任务 |
+| 工具结果与组合 | canonical text/image/resource/structuredContent 全链路；DeepSeek Flash 图片 wire、预算、SQLite 恢复；read_image 已接真实 Service/后续 ProviderRequest | UI 图片呈现与完整任务 |
+| 本地文件/进程 | glob/grep/edit/patch/task_* 已接；patch 审批后才执行 git，取消结果如实；私有磁盘 spool 与 UTF-8 分页回归已修；模型替换保留任务 | 工作台代码与后台任务路径；日志不跨服务重启 |
+| MCP | `1f19644` 真实 service 装配配置/信任/会话连接、远端工具与资源；写入准入围栏、回合快照；真实本地 stdio 经 Runtime 审批、模型替换保留 PID、关闭回收通过 | 合并后设置 UI 与真实 backend 完整路径；在途 connect 关服回归正在补 |
+| 搜索与抓取 | 有界 canonical 结果；配置 origin 绑定；审批中换 origin 不把新 key 发往旧端；根或 /v1 gateway 前缀实测 | 工作台研究任务；本轮未发真实产品 API |
+| 代码导航 | 固定 host TypeScript，禁自动类型获取；真实 TS/JS/Python 跨文件、修改后位置、恶意 workspace tsserver 不执行已测；Service 定义查询通过 | 工作台完整代码任务 |
+| 持续目标 | 生产 driver/control hooks、幂等 host、REST、SQLite；实际多轮续行与证据完成、停止、重启 disarmed 已测；`8054bc6`/`9f75148` 合入原生 header 控件 | 合并后 UI 验收；活跃目标真实 UI/driver 闭环补验中 |
+| 浏览器 | 同一 BrowserSession 供 Agent/REST/SSE/原生右栏；工具 signal、draining/隔离、归还观察；`e96b4a2` 修同毫秒旧帧歧义，canonical 契约唯一维护 | 新 frame gate 真实 Chrome 证据与面板/生产 backend 整合路径 |
+| 桌面 | 独立原生 helper、canonical 截图、全局人类控制/跨 run 输入租约/终态释放/隔离恢复；真实 service/REST 已接 | 紧凑人类控制入口、fixture 真点击/输入/取消后释放的实机验收 |
 
-bb5a640业务源码的Node26服务端全量216项全部通过，Runtime70项全部通过；当前源码增加其它装配后仍需复验。上述计数按各次被测范围记录，存在重叠，不求和为当前全仓测试总数。初期服务端全量 74 项是较早输入；当前新增模块后仍须统一复验。文档检查只证明目录与链接，fixture 不能证明真实付费服务或模型兼容。
+### 当前验证与实例
 
-### 执行者与工作树
+- `1f19644` 业务源码：Node 26 服务端全量 **256/256** 通过（69.997s），日志 `/tmp/helmharness-v02-server-integration.log`；根 typecheck 通过，架构110源文件与违规负对照通过。早前 Runtime 全量70项通过，后续未修改 Runtime，不重复把重叠用例相加。
+- 新增 HTTP 组合回归单独 **6/6** 通过：无模型配置可读 MCP/浏览器/桌面、GET 零外部启动、不误交 DSH、外来 Origin 拒绝、未知会话404、MCP secret只写/未信任连接409。
+- 合并工作台的 frozen install、Runtime build 与前端 build 已在 `codex/v02-verification` / `../.worktrees/HelmHarness/v02-verification` 完成；前端兼容与各模块 UI 路径正在串行验收。该工作树不构建或替换正常4317实例的静态资源。
+- **桌面权限已生效**：2026-12-06 用户明确要求主帮助点击系统设置；通过 CUA 移除失效同名辅助功能条目，按主仓库准确路径重新加入辅助功能和录屏列表，没有修改其他应用权限、TCC数据库或系统防护。fresh helper PID11299 实测两项均 true；证据 `output/desktop/smoke-2026-12-06T09-36-05-644Z/evidence.json`。这仅证明权限与只读探测，尚不证明真实输入。helper 未重建。
+- Swift release/ad-hoc 编译已于本轮完成；宿主自身有权限不等于 helper 获权。真实输入限定主启动的项目 fixture PID/window，不操作用户其他应用。
 
-2026-12-06恢复时，主分支ad9b713与暂停前一致、工作树干净；旧工作会话不在当前HUD清单，不能凭旧running记录等待。已有提交经审阅采纳，不重复开发；未完成工作在原工作树由新的唯一负责人接续。当前HUD已核实前4个会话running，第5个桌面协调任务已投递待确认，模型显示deepseek-flash，创建显式Flash+low；未独立读取逐请求effort，不声称全部已核实。
+### 执行者与接续
 
-| 当前执行者（deepseek:前缀） | 工作树 / 分支 | 交付范围 |
+原模块成果已保留，当前只分派具体缺口；多数实现通过 DeepSeek Harness，主负责整合和独立验证，不覆盖工作树改动。最近 HUD 模型均显示 deepseek-flash，新会话显式 Flash+low；未读取逐请求 header，不声称全部实际 effort 已核实。
+
+| 当前执行者（deepseek:前缀） | 隔离分支 / 工作树 | 当前范围 |
 | --- | --- | --- |
-| session-10725358-1684-4b1d-b51b-b722e9e26cb5 | v02-browser / codex/v02-browser | 保留未提交成果，补工具signal、人类动作/归还排空及会话/HTTP适配；不改主service/http |
-| session-59146ff5-c194-4289-91eb-c071ed3e71a2 | v02-browser-panel / codex/v02-browser-panel | 接续bc8a481和未提交原生面板，受控DSH渲染/交互及纯契约 |
-| session-25a5318d-f3e2-47c3-ad06-78a3fc56cace | v02-mcp-management / codex/v02-mcp-management | 配置持久化/精确信任/会话连接manager、纯契约及DSH设置；基线c14b06f |
-| session-1e4cd665-7ce1-4731-acee-6c94db1ca9e2 | v02-goal-ui / codex/v02-goal-ui | 接续ad9b713原工作树，目标状态/控制/预算/证据的紧凑原生入口 |
-| session-b55240ed-1266-4bb1-995f-7880a494a066 | v02-desktop-integration / codex/v02-desktop-integration | 审阅共享helper，完善全局人类接管/跨run输入租约与释放、惰性会话适配；基线bb5a640 |
+| session-10725358-1684-4b1d-b51b-b722e9e26cb5 | codex/v02-browser / v02-browser | 真实 Chrome 验证新 BrowserSession frame gate、接管/归还与清理 |
+| session-25a5318d-f3e2-47c3-ad06-78a3fc56cace | codex/v02-app-close（新建） | HTTP connect 在途时应用关闭的有界取消与进程回收 |
+| session-1e4cd665-7ce1-4731-acee-6c94db1ca9e2 | v02-goal-ui 或独立增量分支 | 活跃目标真实 UI/Service/driver 验收，禁止直接 seed DB 代替创建 |
+| session-b55240ed-1266-4bb1-995f-7880a494a066 | codex/v02-desktop-integration | 改造自建窗口/实机入口，让点击与输入有实际回读结果；不自行驱动桌面 |
+| session-47814c62-f9ea-4778-b842-d65479dfb512 | codex/v02-desktop-ui / v02-desktop-ui | 惰性桌面状态、显式权限探测 REST 与紧凑原生控制入口 |
 
-工作树均在`../.worktrees/HelmHarness/`，主不覆盖其未提交改动；只用队列消息接续，不为等待创建定时任务。模块来源、已采纳SHA及原负责人保留在Git和对应局部README，旧工作状态见ad9b713历史。回报目标仍为当前Codex聊天`01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
+浏览器/MCP/目标 UI 作者已交付模块；合并后按设计技能安排两位不同执行者，完成“独立审查—修改—另一位实际操作审查”，作者自查不计独立审查。记录艺术指导、性能与明确未覆盖项。回报目标仍为 Codex 聊天 `01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
 
-桌面7204277/983634a已以1b1cd54/b3183e0采纳。主3090d0c修正归还观察前误放行、排空失败隔离、连接中close释放及canonical截图；15项图片/桌面选择集通过，另1项无法排空隔离回归通过。真实helper自己的Accessibility/Screen Recording尚未授予；AX/截图/输入实机路径不能据fixture宣称完成。桌面的应用接线、人类控制入口与多会话物理桌面控制边界仍待闭合。
+### 下一步与边界
 
-### 整合顺序与恢复条件
+1. 继续实际工作台兼容、MCP/目标/浏览器组合路径与独立设计审查，修复后复测。目标/压缩/后台任务的组合任务不能由单个模块通过代替。
+2. 采纳并验证应用关闭、原生 fixture、桌面控制入口与新 Chrome 证据；权限已经允许，真实桌面动作仍由主统一串行执行。
+3. 同步机制/决定/开发入口，保留最终源码、运行实例、证据范围；全版完成前不打 v0.2.0 发布标签。
 
-1. 主服务已使用canonical Composite接local/Skills/LSP/目标/图片/Web，统一会话资源所有权；继续接MCP、浏览器和桌面。资源跨 Provider 替换保留，关闭时全部尝试释放。
-2. 浏览器面板纯契约已提交`apps/web/shared/browser-contract.ts`，主据此接真实BrowserController；共享同一实例、状态与登录，不使用远程 iframe。接管/归还不能绕过在途动作排空和观察门禁。
-3. 桌面编译/自有 fixture 与权限只读探测由专人承担；宿主已有权限不证明独立 helper 获权。真实操作和必要用户授权单独记录。
-4. UI 交付后按设计技能进行两位不同执行者审查、轮间修改、性能和真实输入路径验证；当前不声明 UI 或整版验收完成。
-5. 模块整合后统一运行类型、架构正负例、Runtime/server 全量、前端兼容和真实用户路径，记录实际源码版本。维护机制/采用取舍/学习依据，与实现同步。
+开发使用 Node 26.14.0 / pnpm11.7.0：`PATH=/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin:$PATH`。8GB 本机收窄 Node/Vitest 并发1、Swift并发1–2；观测超时继续原句柄，不重复启动。旧 Node23 误跑不作指定环境证据。
 
-### 运行与证据边界
-
-开发使用已核实 Node 26.14.0：`PATH=/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin:$PATH`；pnpm 11.7.0。系统 Node23 的误跑不作指定环境证据。8GB 本机收窄 Node/Vitest 并发1、Swift并发2，观测超时继续原句柄，不重复启动相同命令。
-
-浏览器预实验报告在 `../.worktrees/HelmHarness/v02-browser/output/browser-desktop/2026-12-04T07-11-19-498Z/evidence.json`，代码现已提交整合；该报告不替代实际应用面板。主已核实官方 DeepSeek Flash 支持 tool 图片块，Search/Fetch 为独立接口；模块 fixture 不调用真实产品 API。
-
-**真实 API 边界：** v0.1.0 的4次授权已全部用尽，本版本目前零产品模型/搜索/抓取/余额请求。不读取根 `.env` 给隔离测试，不动用户正常4317实例/数据。暂无推送、发布或系统级权限改动。
+**真实 API 边界：** v0.1.0 的4次授权已用尽，本版本仍零产品模型/搜索/抓取/余额请求；不读取根 `.env` 给隔离测试，不驱动正常4317会话/数据。浏览器真实实验只用本地页面，受控 Provider 不证明真实模型兼容。无远端、未推送或发布。
 
 ## v0.1.0 验收结果
 
