@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { JsonObject, PreparedToolCall, ToolCall, ToolExecutionContext } from '@helmharness/runtime';
 import { BrowserControlError, BrowserController, BrowserSessionManager, createBrowserTools, isBrowserFrame, isBrowserView, registerBrowserRoutes } from '../src/browser/index.ts';
 import Fastify from 'fastify';
+import { z } from 'zod';
 import type {
   BrowserClickOptions,
   BrowserCookieSummary,
@@ -377,14 +378,14 @@ test('browser tools prepare without side effects and enforce the control gate', 
   const screenshotCall = await prepareTool(registry, 'browser_screenshot', {}, 'call_4');
   const screenshot = await registry.execute(screenshotCall, toolContext('call_4'));
   assert.equal(screenshot.isError, false);
-  const blocks = (screenshot as { contentBlocks?: readonly { type: string; mimeType: string; data: string }[] }).contentBlocks;
-  assert.equal(blocks?.[0]?.type, 'image');
-  assert.equal(blocks?.[0]?.mimeType, 'image/png');
-  assert.equal(Buffer.from(blocks?.[0]?.data ?? '', 'base64').toString(), 'fake-png');
+  const image = screenshot.contentBlocks?.[0];
+  assert.ok(image?.type === 'image');
+  assert.equal(image.mimeType, 'image/png');
+  assert.equal(Buffer.from(image.data, 'base64').toString(), 'fake-png');
   assert.doesNotMatch(screenshot.content, /ZmFrZS1wbmc=/);
-  const structured = (screenshot as { structuredContent?: { path: string; bytes: number } }).structuredContent;
-  assert.equal(structured?.bytes, Buffer.byteLength('fake-png'));
-  assert.equal(existsSync(structured?.path ?? ''), true);
+  const structured = z.object({ path: z.string(), bytes: z.number() }).parse(screenshot.structuredContent);
+  assert.equal(structured.bytes, Buffer.byteLength('fake-png'));
+  assert.equal(existsSync(structured.path), true);
 
   const tabsCall = await prepareTool(registry, 'browser_tabs', {}, 'call_5');
   const tabs = await registry.execute(tabsCall, toolContext('call_5'));
@@ -676,7 +677,7 @@ test('download read returns bounded real artifact bytes', async () => {
   const firstResult = await registry.execute(first, toolContext('read_1'));
   assert.equal(firstResult.isError, false);
   assert.equal(firstResult.content, 'download');
-  const firstMeta = (firstResult as { structuredContent?: { bytes: number; truncated: boolean; nextOffset: number | null } }).structuredContent;
+  const firstMeta = z.object({ bytes: z.number(), truncated: z.boolean(), nextOffset: z.number().nullable() }).parse(firstResult.structuredContent);
   assert.equal(firstMeta?.bytes, 8);
   assert.equal(firstMeta?.truncated, true);
   assert.equal(firstMeta?.nextOffset, 8);
@@ -684,7 +685,7 @@ test('download read returns bounded real artifact bytes', async () => {
   const second = await prepareTool(registry, 'browser_download_read', { id: 'download_1', offset: 8 }, 'read_2');
   const secondResult = await registry.execute(second, toolContext('read_2'));
   assert.equal(secondResult.content, ' fixture body' + String.fromCharCode(10));
-  const secondMeta = (secondResult as { structuredContent?: { truncated: boolean } }).structuredContent;
+  const secondMeta = z.object({ truncated: z.boolean() }).parse(secondResult.structuredContent);
   assert.equal(secondMeta?.truncated, false);
 
   await assert.rejects(
