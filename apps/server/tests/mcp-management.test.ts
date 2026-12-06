@@ -285,6 +285,28 @@ test('in-place config changes keep unrelated live connections across beginTurn',
   assert.equal(startCount(alphaMarker), 1);
   assert.equal(startCount(betaMarker), 1);
 
+  // Create / trust / remove of a third server must also not force a rebuild
+  // that disconnects alpha and beta at the next boundary.
+  const gammaMarker = join(directory, 'gamma.log');
+  await manager.createServer(namedStdio('gamma', gammaMarker));
+  await manager.beginTurn('session-a');
+  view = await manager.sessionView('session-a');
+  assert.equal(view.servers.find(server => server.config.id === 'alpha')?.status.state, 'ready');
+  assert.equal(view.servers.find(server => server.config.id === 'beta')?.status.state, 'ready');
+  const gamma = manager.serversView().servers.find(server => server.id === 'gamma')!;
+  await manager.setTrust('gamma', true, gamma.fingerprint);
+  await manager.beginTurn('session-a');
+  view = await manager.sessionView('session-a');
+  assert.equal(view.servers.find(server => server.config.id === 'alpha')?.status.state, 'ready');
+  assert.equal(view.servers.find(server => server.config.id === 'beta')?.status.state, 'ready');
+  await manager.removeServer('gamma');
+  await manager.beginTurn('session-a');
+  view = await manager.sessionView('session-a');
+  assert.equal(view.servers.find(server => server.config.id === 'alpha')?.status.state, 'ready');
+  assert.equal(view.servers.find(server => server.config.id === 'beta')?.status.state, 'ready');
+  assert.equal(startCount(alphaMarker), 1);
+  assert.equal(startCount(betaMarker), 1);
+
   // Substantive change to beta only: alpha's live connection must survive the
   // next turn boundary; beta requires a fresh review/connect.
   await manager.updateServer('beta', {
