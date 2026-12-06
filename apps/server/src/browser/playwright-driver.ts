@@ -38,6 +38,19 @@ export interface PlaywrightDriverOptions {
 interface ScreencastEvent {
   readonly data: string;
   readonly sessionId: number;
+  /** CDP Page.screencastFrame metadata; timestamp is epoch seconds. */
+  readonly metadata?: { readonly timestamp?: number };
+}
+
+/**
+ * Capture time must not be confused with the time this process received the
+ * event. When CDP omits metadata, return 0 so the consumer can reject the
+ * frame as unattributable instead of guessing.
+ */
+function captureTime(event: ScreencastEvent): number {
+  const seconds = event.metadata?.timestamp;
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return 0;
+  return Math.round(seconds * 1000);
 }
 
 function digest(value: string): string {
@@ -615,7 +628,7 @@ export class PlaywrightDriver implements BrowserDriver {
         pageId: this.#pages.get(page) ?? 'unknown',
         mimeType: 'image/jpeg',
         bytes: Buffer.from(event.data, 'base64'),
-        capturedAt: Date.now(),
+        capturedAt: captureTime(event),
       };
       this.#onFrame?.(frame);
       void cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => {});

@@ -8,8 +8,9 @@ to the driver; callers must not hold a `BrowserDriver` and bypass control.
 
 - Wire contract: `apps/web/shared/browser-contract.ts` in the panel worktree
   (source commit `bc8a481`, plus the `BrowserActionKind` alias). This branch
-  vendors the exact types and guards in `wire.ts`; main should replace that
-  import with the shared file when integrating, without changing the shapes.
+  vendors the exact types and guards in `wire.ts`; this mirror is transitional
+  and must not become a second authority. Main will re-export the single shared
+  file and delete/rewire `wire.ts` during integration, without changing shapes.
 - `BrowserController` owns input ownership, revision and in-flight actions.
 - `BrowserSession` owns one controller per Session and projects the contract.
 - `registerBrowserRoutes` only registers Fastify routes. It does not modify
@@ -70,6 +71,11 @@ registerBrowserRoutes(app, {
 // local/Skills/LSP/goals tools. The Runtime keeps approval and cancellation.
 ```
 
+SSE subscribes before taking its initial snapshot; if a live state arrives
+first, the older snapshot is skipped rather than emitted late. A `preClose`
+hook ends every active SSE response, so `app.close()` does not wait for a
+client that never cancels its reader; `onClose` then releases browser profiles.
+
 Routes are exactly:
 
 - `GET /api/sessions/:id/browser` -> `BrowserView`
@@ -78,11 +84,19 @@ Routes are exactly:
 
 Duplicate `requestId` values await the first settled response and are never
 re-dispatched. A different action reusing an id is rejected. State is monotonic
-across close/start because a recreated controller receives `initialRevision`.
+across close/start because a recreated controller receives `initialRevision`;
+a late `pageState()` from an old controller/generation cannot overwrite the
+new cached view. Artifact directories use a hash suffix so `a/b` and `a_b`
+never share a profile/artifact directory.
 
-Frames are base64 JPEG/PNG bound to the current Session, `pageId`, `revision`
-and viewport. Frames from another page, a closed/transitioning Session, an
-unknown MIME type, or a non-monotonic capture time are dropped. The server
+Frames are base64 JPEG/PNG bound to the current Session, controller instance,
+`pageId`, `revision` and viewport. A frame is emitted only when its browser
+capture time is at or after the latest observed page state and the controller
+that produced it is still current. Frames from an old controller, another
+page, a closed/transitioning Session, a capture older than the last observed
+state, an unknown MIME type, or a non-monotonic capture time are dropped. The
+driver must use CDP `metadata.timestamp`, never the local receipt time; when
+metadata is missing the frame is unattributable and is dropped. The server
 never renders page HTML.
 
 ## Tools and results
