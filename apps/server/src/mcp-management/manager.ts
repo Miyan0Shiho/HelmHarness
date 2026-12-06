@@ -63,7 +63,8 @@ interface SessionState {
   updatedAt: number;
 }
 
-const SECRET_MIN_REDACT = 4;
+// Redact every non-empty secret, even a short one; a diagnostic must not leak it.
+const SECRET_MIN_REDACT = 1;
 
 /**
  * Per-Session MCP lifecycle owner.
