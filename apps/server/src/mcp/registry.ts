@@ -70,6 +70,7 @@ const MAX_PREPARED_CALLS = 512;
  * requires approval. A prepared call is never rebound or replayed later.
  */
 export class McpToolRegistry implements ToolRegistry {
+  #options: McpRegistryOptions = {};
   readonly #configs = new Map<string, McpServerConfig>();
   readonly #connections = new Map<string, McpServerConnection>();
   #publishedToolsByServer = new Map<string, Tool[]>();
@@ -84,14 +85,19 @@ export class McpToolRegistry implements ToolRegistry {
 
   constructor(configs: readonly McpServerConfig[], options: McpRegistryOptions = {}) {
     validateMcpServerConfigs(configs);
+    this.#options = options;
     for (const config of configs) {
       this.#configs.set(config.id, config);
-      const connection = new McpServerConnection(config, options);
-      connection.onDisconnected = () => this.#scheduleStage();
-      connection.onReconnected = () => this.#scheduleStage();
-      connection.setListChangedHandler(() => this.#scheduleStage());
-      this.#connections.set(config.id, connection);
+      this.#connections.set(config.id, this.#makeConnection(config));
     }
+  }
+
+  #makeConnection(config: McpServerConfig): McpServerConnection {
+    const connection = new McpServerConnection(config, this.#options);
+    connection.onDisconnected = () => this.#scheduleStage();
+    connection.onReconnected = () => this.#scheduleStage();
+    connection.setListChangedHandler(() => this.#scheduleStage());
+    return connection;
   }
 
   /**
@@ -127,6 +133,115 @@ export class McpToolRegistry implements ToolRegistry {
     }
     if (failures.length > 0) {
       throw new McpConnectionError('registry', 'one or more servers failed to connect: ' + failures.join('; '));
+    }
+  }
+
+  /**
+   * Add an inert configuration. No process starts and no request is sent; the
+   * server only becomes usable after an explicit connect().
+   */
+  addServer(config: McpServerConfig): void {
+    if (this.#closed) throw new McpConnectionError('registry', 'the registry is closed.');
+    validateMcpServerConfigs([config]);
+    if (this.#configs.has(config.id)) throw new McpConfigError('Duplicate MCP server "' + config.id + '".', 'id');
+    this.#configs.set(config.id, config);
+    this.#connections.set(config.id, this.#makeConnection(config));
+    this.#rebuildSnapshot();
+  }
+
+  /**
+   * Replace one saved configuration. Any live connection for it is closed
+   * first; other servers keep their current connections and published tools.
+   * The replacement starts as a fresh inert connection.
+   */
+  async replaceServer(config: McpServerConfig): Promise<void> {
+    if (this.#closed) throw new McpConnectionError('registry', 'the registry is closed.');
+    validateMcpServerConfigs([config]);
+    const existing = this.#configs.get(config.id);
+    if (existing === undefined) throw new McpConfigError('Unknown MCP server "' + config.id + '".', 'id');
+    const connection = this.#connections.get(config.id);
+    let failure: unknown;
+    if (connection !== undefined) {
+      try { await connection.close(); } catch (error) { failure = error; }
+    }
+    this.#configs.set(config.id, config);
+    this.#connections.set(config.id, this.#makeConnection(config));
+    this.#publishedToolsByServer.delete(config.id);
+    this.#pendingToolsByServer.delete(config.id);
+    this.#rebuildSnapshot();
+    if (failure !== undefined) {
+      throw new McpConnectionError(config.id, 'replacing the configuration could not close the old connection: ' + messageOf(failure));
+    }
+  }
+
+  /** Remove one configuration and close its connection; other servers are untouched. */
+  async removeServer(serverId: string): Promise<void> {
+    if (this.#closed) throw new McpConnectionError('registry', 'the registry is closed.');
+    const config = this.#configs.get(serverId);
+    if (config === undefined) throw new McpConfigError('Unknown MCP server "' + serverId + '".', 'id');
+    const connection = this.#connections.get(serverId);
+    let failure: unknown;
+    if (connection !== undefined) {
+      try { await connection.close(); } catch (error) { failure = error; }
+    }
+    this.#configs.delete(serverId);
+    this.#connections.delete(serverId);
+    this.#publishedToolsByServer.delete(serverId);
+    this.#pendingToolsByServer.delete(serverId);
+    this.#rebuildSnapshot();
+    if (failure !== undefined) {
+      throw new McpConnectionError(serverId, 'removing the configuration could not close the connection: ' + messageOf(failure));
+    }
+  }
+
+  /**
+   * Update the explicit trust bit without changing the executable settings.
+   * The old connection is closed and replaced by an inert one so a later
+   * connect() sees the new trust decision.
+   */
+  async setTrusted(serverId: string, trusted: boolean): Promise<void> {
+    if (this.#closed) throw new McpConnectionError('registry', 'the registry is closed.');
+    const config = this.#configs.get(serverId);
+    if (config === undefined) throw new McpConfigError('Unknown MCP server "' + serverId + '".', 'id');
+    const next: McpServerConfig = { ...config, trusted };
+    validateMcpServerConfigs([next]);
+    const connection = this.#connections.get(serverId);
+    if (connection !== undefined) {
+      try { await connection.close(); } catch { /* The decision still takes effect. */ }
+    }
+    this.#configs.set(serverId, next);
+    this.#connections.set(serverId, this.#makeConnection(next));
+    this.#publishedToolsByServer.delete(serverId);
+    this.#pendingToolsByServer.delete(serverId);
+    this.#rebuildSnapshot();
+  }
+
+  /**
+   * Explicitly disconnect one server (or all of them). Each closed connection
+   * is replaced by a fresh inert one so a later connect() starts a new
+   * session; no tool call is replayed. Published tools for the disconnected
+   * server are removed immediately because disconnect is itself an explicit
+   * boundary chosen by the user while the Session is idle.
+   */
+  async disconnect(serverId?: string): Promise<void> {
+    if (this.#closed) throw new McpConnectionError('registry', 'the registry is closed.');
+    const targets = this.#targets(serverId);
+    const failures: string[] = [];
+    for (const target of targets) {
+      const connection = this.#connections.get(target.id);
+      if (connection === undefined) continue;
+      try {
+        await connection.close();
+      } catch (error) {
+        failures.push(target.id + ': ' + messageOf(error));
+      }
+      this.#connections.set(target.id, this.#makeConnection(target));
+      this.#publishedToolsByServer.delete(target.id);
+      this.#pendingToolsByServer.delete(target.id);
+    }
+    this.#rebuildSnapshot();
+    if (failures.length > 0) {
+      throw new McpConnectionError('registry', 'one or more servers failed to disconnect: ' + failures.join('; '));
     }
   }
 
