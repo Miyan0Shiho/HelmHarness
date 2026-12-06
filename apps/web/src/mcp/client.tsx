@@ -430,9 +430,18 @@ function ServersPage(): ReactNode {
     setBusy('refresh')
     setFailure(undefined)
     try {
-      const nextServers = await getMcpServers()
+      const [nextServers, nextSessions] = await Promise.all([getMcpServers(), listSessions()])
       setServers(nextServers)
-      if (selectedSession !== '') await readSession(selectedSession)
+      setSessions(nextSessions)
+      const selected = nextSessions.some(session => session.sessionId === selectedSession)
+        ? selectedSession
+        : nextSessions[0]?.sessionId ?? ''
+      if (selected !== selectedSession) {
+        setSelectedSession(selected)
+        if (selected === '') window.localStorage.removeItem(SELECTED_SESSION_KEY)
+        else window.localStorage.setItem(SELECTED_SESSION_KEY, selected)
+      }
+      await readSession(selected)
       setNotice('已刷新')
     } catch (error) {
       setFailure(describeMcpError(error))
