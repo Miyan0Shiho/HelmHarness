@@ -206,7 +206,12 @@ export interface BrowserKeyAction extends BrowserActionBase, BrowserPageRef {
   readonly modifiers?: readonly BrowserModifier[]
 }
 
-/** Scroll at viewport CSS coordinates; positive deltas reveal content above/left. */
+/**
+ * Scroll at viewport CSS coordinates, following the native wheel direction:
+ * positive deltaY scrolls the page down (revealing content below), positive
+ * deltaX scrolls right. The UI forwards native wheel deltas without inverting
+ * them, scaled by the displayed frame so the page moves with the pointer.
+ */
 export interface BrowserScrollAction extends BrowserActionBase, BrowserPageRef {
   readonly kind: 'scroll'
   readonly x: number
@@ -230,6 +235,9 @@ export type BrowserAction =
   | BrowserTypeAction
   | BrowserKeyAction
   | BrowserScrollAction
+
+/** Union of every action discriminant. */
+export type BrowserActionKind = BrowserAction['kind']
 
 /** Runtime list of action discriminants, kept beside the union. */
 export const BROWSER_ACTION_KINDS = [

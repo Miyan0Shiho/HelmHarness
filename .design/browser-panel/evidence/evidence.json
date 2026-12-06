@@ -1,0 +1,34 @@
+{
+  "kind": "browser-panel-fixture",
+  "host": "http://127.0.0.1:57127",
+  "startedAt": "2026-12-06T09:02:00.818Z",
+  "metrics": {
+    "firstFrameMs": 3785,
+    "takeoverMs": 308,
+    "clickToFrameMs": 140,
+    "browserRequests": 28,
+    "browserTransferBytes": 968990,
+    "maxLongTaskMs": 73,
+    "frameBytes": 51908
+  },
+  "screenshots": [
+    "01-stopped.png",
+    "02-ready-agent.png",
+    "03-human.png",
+    "04-clicked.png",
+    "05-ime.png",
+    "06-scrolled.png",
+    "07-second-page.png",
+    "08-tabs.png",
+    "09-action-error.png",
+    "10-released.png",
+    "11-reconnecting.png",
+    "12-failed.png",
+    "13-session-switch.png",
+    "14-narrow.png",
+    "15-narrow-360.png"
+  ],
+  "consoleErrors": [],
+  "pageErrors": [],
+  "conclusion": "passed (UI + controlled fixture backend; production BrowserController still pending main integration)"
+}
