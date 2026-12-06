@@ -7,7 +7,7 @@
  */
 import type { JsonObject } from '@helmharness/runtime';
 
-export type DesktopControl = 'agent' | 'human';
+export type DesktopControl = 'agent' | 'human' | 'draining' | 'releasing';
 
 export type DesktopPermission = 'accessibility' | 'screenRecording';
 
@@ -95,6 +95,7 @@ export interface DesktopTakeoverReport {
   readonly reason: string;
   readonly aborted: number;
   readonly drained: boolean;
+  readonly quarantined: boolean;
   readonly remainingActions: readonly string[];
   readonly releasedInputs: readonly string[];
   readonly tookMs: number;

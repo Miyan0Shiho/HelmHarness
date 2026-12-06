@@ -96,6 +96,7 @@ const server = createServer(socket => {
         continue;
       }
       if (frame.type === 'cancel') {
+        if (process.env.FAKE_IGNORE_CANCEL === '1') continue;
         const timer = timers.get(frame.id);
         if (timer !== undefined) {
           clearTimeout(timer);
@@ -168,7 +169,8 @@ function handle(socket, frame, timers, held) {
         parent: { pid: process.ppid } } });
       return;
     case 'listApps':
-      reply(socket, id, { result: [{ pid: 501, name: 'Fixture App', bundleId: 'com.example.fixture' }] });
+      setTimeout(() => reply(socket, id, { result: [{ pid: 501, name: 'Fixture App', bundleId: 'com.example.fixture' }] }),
+        Number(process.env.FAKE_LIST_APPS_DELAY_MS ?? 0));
       return;
     case 'findApps':
       reply(socket, id, { result: [{ id: 'com.example.fixture', displayName: 'Fixture App', path: '/tmp/Fixture.app', isRunning: true, pid: 501 }] });

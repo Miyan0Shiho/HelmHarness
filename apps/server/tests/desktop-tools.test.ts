@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import type { JsonObject, PreparedToolCall, ToolExecutionContext } from '@helmharness/runtime';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { JsonObject, PreparedToolCall, ToolExecutionContext, ToolResult } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
 import { DesktopController } from '../src/desktop/controller.ts';
 import { createDesktopTools, type DesktopToolRegistry } from '../src/desktop/tools.ts';
@@ -17,7 +18,7 @@ function setEnv(name: string, value: string): void {
   process.env[name] = value;
 }
 
-function makeSession(env: Record<string, string> = {}): {
+function makeSession(env: Record<string, string> = {}, drainTimeoutMs?: number): {
   controller: DesktopController;
   registry: DesktopToolRegistry;
   dir: string;
@@ -34,6 +35,7 @@ function makeSession(env: Record<string, string> = {}): {
     sessionId: 'ses_1',
     workspace: join(dir, 'workspace'),
     artifactsDir: join(dir, 'artifacts'),
+    ...(drainTimeoutMs === undefined ? {} : { drainTimeoutMs }),
     helper: {
       executablePath: process.execPath,
       executableArgs: [fixture],
@@ -62,7 +64,7 @@ afterEach(async () => {
 let sequence = 0;
 
 async function call(registry: DesktopToolRegistry, name: string, input: JsonObject,
-  sessionId = 'ses_1', signal: AbortSignal = new AbortController().signal): Promise<{ content: string; isError: boolean }> {
+  sessionId = 'ses_1', signal: AbortSignal = new AbortController().signal): Promise<ToolResult> {
   const id = 'call_' + String(++sequence);
   const prepared: PreparedToolCall = await registry.prepare(
     { id, name, argumentsJson: JSON.stringify(input) }, input);
@@ -159,7 +161,7 @@ test('coordinate click, text, and human takeover gate', async () => {
   assert.equal(allowed.isError, false, allowed.content);
 });
 
-test('screenshot returns a file path and metadata without claiming the image was seen', async () => {
+test('screenshot returns a file artifact and canonical image content without base64 in its fallback', async () => {
   const { registry } = makeSession();
   await call(registry, 'desktop_get_app', { selector: 'Fixture App' });
   await call(registry, 'desktop_observe', { appHandle: 'app-1' });
@@ -167,8 +169,51 @@ test('screenshot returns a file path and metadata without claiming the image was
   assert.equal(result.isError, false, result.content);
   const value = parse(result);
   assert.equal(existsSync(String(value.path)), true);
-  assert.match(String(value.note), /not attached/);
+  assert.match(String(value.note), /attached as image/);
   assert.equal('data' in value, false);
+  const image = result.contentBlocks?.[0];
+  assert.ok(image?.type === 'image');
+  assert.deepEqual(Buffer.from(image.data, 'base64'), readFileSync(String(value.path)));
+  assert.ok(!result.content.includes(image.data));
+});
+
+test('closing while the helper connects closes the late socket before any desktop request', async () => {
+  const { controller, log } = makeSession();
+  const pending = assert.rejects(controller.permissions(), { code: 'DESKTOP_CLOSED' });
+  await controller.close();
+  await pending;
+  assert.equal(controller.state().connected, false);
+  assert.equal(controller.closed, true);
+  const calls = existsSync(log) ? readFileSync(log, 'utf8') : '';
+  assert.ok(!calls.includes('"method":"getCapabilities"'));
+});
+
+test('desktop release rejects agent input until re-observation completes', async () => {
+  const { controller, registry, log } = makeSession({ FAKE_LIST_APPS_DELAY_MS: '150' });
+  await call(registry, 'desktop_get_app', { selector: 'Fixture App' });
+  await controller.takeover('Test release barrier');
+  const release = controller.release();
+  assert.equal(controller.control, 'releasing');
+  const blocked = await call(registry, 'desktop_type', { appHandle: 'app-1', text: 'must not arrive' });
+  assert.equal(blocked.isError, true);
+  await release;
+  assert.equal(controller.control, 'agent');
+  assert.ok(!readFileSync(log, 'utf8').includes('must not arrive'));
+});
+
+test('a desktop action that cannot drain quarantines its connection before human handover', async () => {
+  const { controller, registry, log } = makeSession({ FAKE_DELAY_MS: '5000', FAKE_IGNORE_CANCEL: '1' }, 10);
+  await call(registry, 'desktop_get_app', { selector: 'Fixture App' });
+  const pending = call(registry, 'desktop_type', { appHandle: 'app-1', text: 'delayed input' });
+  for (let attempt = 0; attempt < 100 && !readFileSync(log, 'utf8').includes('"method":"typeText"'); attempt += 1) await delay(5);
+  assert.ok(readFileSync(log, 'utf8').includes('"method":"typeText"'));
+  const report = await controller.takeover('Need human control');
+  assert.equal(report.drained, false);
+  assert.equal(report.quarantined, true);
+  assert.equal(controller.closed, true);
+  assert.equal(controller.state().connected, false);
+  assert.notEqual(controller.control, 'human');
+  assert.equal((await pending).isError, true);
 });
 
 test('missing permissions return a clear error with the System Settings path', async () => {

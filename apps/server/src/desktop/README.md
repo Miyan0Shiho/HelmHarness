@@ -91,8 +91,9 @@ const desktop = createDesktopSession({
 
 ## 控制权与取消
 
-- 控制状态为 `agent` 或 `human`。`desktop_control` 的 `take` 会先把状态切到
-  `human`，再中止所有在途动作；`release` 会重新读取权限与应用列表后才归还。
+- 控制经过 `agent → draining → human` 与 `human → releasing → agent`，过渡期间拒绝输入。
+  `take` 中止并排空所有在途动作；排空超时则关闭连接并报告 quarantined，不宣称已交给人。
+  `release` 完成权限和应用列表的重新观察后才接受 Agent 动作，失败保留 human 控制。
 - 人持有控制时，只读工具仍可用；所有输入动作返回 `DESKTOP_HUMAN_CONTROL`。
 - 取消会发送 `{"type":"cancel","id":...}`。若 helper 在宽限期内确认，结果是
   `DESKTOP_CANCELLED` 且明确标注“可能已部分生效”；若没有确认，结果是
@@ -110,9 +111,9 @@ const desktop = createDesktopSession({
 
 ## 截图语义
 
-`desktop_screenshot` 返回 PNG 路径、字节数、像素尺寸、窗口点尺寸和 sha256，
-并明确注明“图片字节没有附在回答里”。当前富结果/图片附件端口尚未接入，不能声称
-模型已经看到了图。
+`desktop_screenshot` 返回 PNG 路径、字节数、像素尺寸、窗口点尺寸和 sha256；4 MiB内
+附带 canonical image block，文本回退不含base64。超过内联上限时保留文件并明确报错说明
+没有附图。实际模型是否消费图片取决于Provider声明的视觉能力；本地fixture不证明真实模型已看图。
 
 ## 构建、测试与真实入口
 

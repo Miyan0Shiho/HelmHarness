@@ -2,10 +2,9 @@
  * Single owner of one session's macOS desktop connection.
  *
  * Control starts with the agent, but every action still passes through the
- * Runtime approval gate. A human takeover flips control before aborting, so a
- * concurrent tool call cannot slip an input through. Release re-observes the
- * desktop before returning control. Closing releases held keys/buttons and
- * closes the helper connection explicitly.
+ * Runtime approval gate. Takeover and release fence input while actions drain
+ * or observations refresh. A failed drain quarantines the connection. Closing
+ * releases held keys/buttons, including a connection still being established.
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -390,19 +389,38 @@ export class DesktopController {
 
   async takeover(reason: string): Promise<DesktopTakeoverReport> {
     this.#ensureOpen();
+    if (this.#control === 'draining' || this.#control === 'releasing') {
+      throw new DesktopError('DESKTOP_HUMAN_CONTROL', 'Desktop control is transitioning. Wait for it to finish.');
+    }
     const startedAt = Date.now();
-    this.#control = 'human';
+    this.#control = 'draining';
     this.#revision += 1;
     const victims = [...this.#inflight.values()];
     for (const action of victims) {
       action.abort.abort(new DesktopError('DESKTOP_HUMAN_CONTROL', 'Human took desktop control: ' + reason));
     }
     const drained = victims.length === 0 || await this.#waitForDrain(victims);
-    const releasedInputs = await this.releaseHeldInputs();
+    let releasedInputs: readonly string[] = [];
+    if (drained) {
+      try { releasedInputs = await this.releaseHeldInputs(); }
+      catch (error) {
+        this.#closed = true;
+        await this.#disconnect();
+        throw error;
+      }
+      this.#ensureOpen();
+      this.#control = 'human';
+      this.#revision += 1;
+    } else {
+      this.#closed = true;
+      await this.#disconnect();
+      this.#inflight.clear();
+    }
     const report: DesktopTakeoverReport = {
       reason,
       aborted: victims.length,
       drained,
+      quarantined: !drained,
       remainingActions: [...this.#inflight.values()].map(action => action.label),
       releasedInputs,
       tookMs: Date.now() - startedAt,
@@ -413,14 +431,20 @@ export class DesktopController {
 
   async release(): Promise<{ readonly permissions: DesktopPermissionState; readonly apps: readonly DesktopApplication[] }> {
     this.#ensureOpen();
-    this.#control = 'agent';
+    if (this.#control !== 'human') {
+      throw new DesktopError('DESKTOP_HUMAN_CONTROL', 'Returning desktop control requires a completed human takeover.');
+    }
+    this.#control = 'releasing';
     this.#revision += 1;
     try {
       const permissions = await this.permissions();
       const apps = await this.listApps();
+      this.#ensureOpen();
+      this.#control = 'agent';
+      this.#revision += 1;
       return { permissions, apps };
     } catch (error) {
-      this.#control = 'human';
+      if (!this.#closed) this.#control = 'human';
       this.#revision += 1;
       throw error;
     }
@@ -429,7 +453,7 @@ export class DesktopController {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    this.#control = 'human';
+    this.#control = 'draining';
     this.#revision += 1;
     const victims = [...this.#inflight.values()];
     for (const action of victims) {
@@ -437,6 +461,13 @@ export class DesktopController {
     }
     if (victims.length > 0) await this.#waitForDrain(victims);
     this.#inflight.clear();
+    await this.#disconnect();
+  }
+
+  async #disconnect(): Promise<void> {
+    // A launch already in progress still owns a socket. Wait for it to settle;
+    // #connected closes a connection arriving after shutdown before publishing it.
+    await this.#connecting?.catch(() => {});
     const connection = this.#connection;
     this.#connection = null;
     this.#connecting = null;
@@ -447,7 +478,11 @@ export class DesktopController {
     this.#ensureOpen();
     if (this.#connection !== null && !this.#connection.closed) return this.#connection;
     if (this.#connecting === null) {
-      this.#connecting = DesktopHelperConnection.connect(this.#helperOptions).then(connection => {
+      this.#connecting = DesktopHelperConnection.connect(this.#helperOptions).then(async connection => {
+        if (this.#closed) {
+          await connection.close();
+          throw new DesktopError('DESKTOP_CLOSED', 'Desktop controller closed while its helper was starting.');
+        }
         this.#connection = connection;
         return connection;
       }).finally(() => {
@@ -479,7 +514,7 @@ export class DesktopController {
   #assertControl(): void {
     if (this.#control !== 'agent') {
       throw new DesktopError('DESKTOP_HUMAN_CONTROL',
-        'Desktop action rejected because the human holds control. Wait for the user to release control.');
+        'Desktop action rejected while control is ' + this.#control + '. Wait for control to return to the agent.');
     }
   }
 

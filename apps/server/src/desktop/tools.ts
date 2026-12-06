@@ -7,6 +7,7 @@
  * Runtime approval; read-only observations do not.
  */
 import { z } from 'zod';
+import { readFileSync } from 'node:fs';
 import type {
   JsonObject,
   JsonValue,
@@ -17,7 +18,7 @@ import type {
   ToolRegistry,
   ToolResult,
 } from '@helmharness/runtime';
-import { ToolInputError } from '@helmharness/runtime';
+import { TOOL_CONTENT_LIMITS, ToolInputError, normalizeToolResult } from '@helmharness/runtime';
 import { DesktopController, type DesktopClickInput } from './controller.ts';
 import { DesktopError } from './types.ts';
 
@@ -460,6 +461,9 @@ export class DesktopToolRegistry implements ToolRegistry {
     try {
       const input = this.#validatePrepared(state, prepared.input);
       this.controller.assertOwner(context.sessionId);
+      if (context.signal.aborted) {
+        throw new DesktopError('DESKTOP_CANCELLED', 'Desktop operation cancelled before dispatch.', { outcome: 'not-dispatched' });
+      }
       if (this.controller.closed) {
         throw new DesktopError('DESKTOP_CLOSED', 'Desktop session is closed.');
       }
@@ -516,9 +520,12 @@ export class DesktopToolRegistry implements ToolRegistry {
       }
       case 'desktop_screenshot': {
         const shot = await this.controller.screenshot(String(input.appHandle), String(input.windowId), { signal });
-        return success({
-          ...shot,
-          note: 'PNG written to disk. The image bytes were not attached to this answer; inspect the path if the host supports image attachments.',
+        if (shot.bytes > TOOL_CONTENT_LIMITS.maxImageBytes) {
+          return { ...success({ ...shot, note: 'PNG saved. Image exceeds the inline 4 MiB limit and is not attached.' }), isError: true };
+        }
+        return normalizeToolResult('desktop_screenshot', {
+          ...success({ ...shot, note: 'PNG saved and attached as image content.' }),
+          contentBlocks: [{ type: 'image', mimeType: 'image/png', data: readFileSync(shot.path).toString('base64'), name: 'Desktop screenshot' }],
         });
       }
       case 'desktop_control_status':
