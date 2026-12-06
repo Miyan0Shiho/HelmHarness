@@ -8,6 +8,7 @@ import { createWebFrontend } from '../server/frontend.ts'
 import type { FrontendBackend } from '../server/backend.ts'
 import type { WebFrontend } from '../server/frontend.ts'
 import { createBrowserFixture } from './browser-fixture.ts'
+import { createGoalRestFixture } from '../server/goal-fixture.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webRoot = join(here, '..')
@@ -21,6 +22,7 @@ const rest = createProductionRestFixture(fixture, { demo: true })
 const browserFixture = createBrowserFixture({
   baseUrl: () => 'http://127.0.0.1:' + String(listeningPort),
 })
+const goals = createGoalRestFixture()
 
 const backend: FrontendBackend = {
   call: (method, payload, options) => fixture.backend.call(method, payload, options),
@@ -31,6 +33,7 @@ const frontend: WebFrontend = createWebFrontend({ distDir, packageRoot, backend 
 const server = createServer((req, res) => {
   void (async () => {
     if (await browserFixture.handle(req, res)) return
+    if (await goals.handle(req, res)) return
     if (await rest.handle(req, res)) return
     await frontend.handleHttp(req, res)
   })().catch((error: unknown) => {
@@ -58,6 +61,7 @@ async function shutdown(): Promise<void> {
   if (closing) return
   closing = true
   await browserFixture.close()
+  goals.close()
   rest.close()
   await frontend.close()
   detach()
