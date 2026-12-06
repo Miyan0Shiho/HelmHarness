@@ -81,6 +81,8 @@ export class McpToolRegistry implements ToolRegistry {
   #discoveryChain: Promise<void> = Promise.resolve();
   #stageTimer: NodeJS.Timeout | undefined;
   #pendingDirty = false;
+  #pendingComplete = false;
+  #discoveryInFlight = 0;
   #closed = false;
 
   constructor(configs: readonly McpServerConfig[], options: McpRegistryOptions = {}) {
@@ -146,6 +148,7 @@ export class McpToolRegistry implements ToolRegistry {
     if (this.#configs.has(config.id)) throw new McpConfigError('Duplicate MCP server "' + config.id + '".', 'id');
     this.#configs.set(config.id, config);
     this.#connections.set(config.id, this.#makeConnection(config));
+    this.#pendingComplete = false;
     this.#rebuildSnapshot();
   }
 
@@ -168,6 +171,7 @@ export class McpToolRegistry implements ToolRegistry {
     this.#connections.set(config.id, this.#makeConnection(config));
     this.#publishedToolsByServer.delete(config.id);
     this.#pendingToolsByServer.delete(config.id);
+    this.#pendingComplete = false;
     this.#rebuildSnapshot();
     if (failure !== undefined) {
       throw new McpConnectionError(config.id, 'replacing the configuration could not close the old connection: ' + messageOf(failure));
@@ -188,6 +192,7 @@ export class McpToolRegistry implements ToolRegistry {
     this.#connections.delete(serverId);
     this.#publishedToolsByServer.delete(serverId);
     this.#pendingToolsByServer.delete(serverId);
+    this.#pendingComplete = false;
     this.#rebuildSnapshot();
     if (failure !== undefined) {
       throw new McpConnectionError(serverId, 'removing the configuration could not close the connection: ' + messageOf(failure));
@@ -213,6 +218,7 @@ export class McpToolRegistry implements ToolRegistry {
     this.#connections.set(serverId, this.#makeConnection(next));
     this.#publishedToolsByServer.delete(serverId);
     this.#pendingToolsByServer.delete(serverId);
+    this.#pendingComplete = false;
     this.#rebuildSnapshot();
   }
 
@@ -238,6 +244,7 @@ export class McpToolRegistry implements ToolRegistry {
       this.#connections.set(target.id, this.#makeConnection(target));
       this.#publishedToolsByServer.delete(target.id);
       this.#pendingToolsByServer.delete(target.id);
+      this.#pendingComplete = false;
     }
     this.#rebuildSnapshot();
     if (failures.length > 0) {
@@ -263,6 +270,7 @@ export class McpToolRegistry implements ToolRegistry {
     this.#bindings.clear();
     this.#snapshot = [];
     this.#pendingDirty = false;
+    this.#pendingComplete = false;
     if (errors.length > 0) {
       throw new McpConnectionError('registry', 'close failed for one or more servers: ' + errors.map(messageOf).join('; '));
     }
@@ -339,6 +347,20 @@ export class McpToolRegistry implements ToolRegistry {
   /** Alias for an explicit turn boundary refresh. */
   async refreshTools(): Promise<void> {
     await this.beginTurn();
+  }
+
+  /**
+   * Synchronously publish a fully staged discovery snapshot at a run boundary.
+   * It starts no request or process and never waits for discovery. Returns
+   * false while no complete snapshot is staged or while discovery is still in
+   * flight; the previously published catalog stays in force and a later
+   * boundary can adopt the staged result.
+   */
+  publishReadyTools(): boolean {
+    if (this.#closed) throw new McpConnectionError('registry', 'the registry is closed.');
+    if (!this.#pendingDirty || !this.#pendingComplete || this.#discoveryInFlight > 0) return false;
+    this.#publishPending();
+    return true;
   }
 
   /**
@@ -483,7 +505,14 @@ export class McpToolRegistry implements ToolRegistry {
   }
 
   #enqueueDiscovery(throwOnError: boolean): Promise<void> {
-    const run = this.#discoveryChain.then(() => this.#discoverIntoPending(throwOnError));
+    this.#discoveryInFlight += 1;
+    const run = this.#discoveryChain.then(async () => {
+      try {
+        await this.#discoverIntoPending(throwOnError);
+      } finally {
+        this.#discoveryInFlight -= 1;
+      }
+    });
     this.#discoveryChain = run.then(() => undefined, () => undefined);
     return run;
   }
@@ -509,6 +538,7 @@ export class McpToolRegistry implements ToolRegistry {
         failures.push(id + ': ' + messageOf(error));
       }
     }
+    this.#pendingComplete = failures.length === 0;
     if (failures.length === 0) {
       this.#pendingToolsByServer = staged;
       this.#pendingDirty = true;
@@ -533,6 +563,7 @@ export class McpToolRegistry implements ToolRegistry {
     this.#publishedToolsByServer = this.#pendingToolsByServer;
     this.#pendingToolsByServer = new Map(this.#publishedToolsByServer);
     this.#pendingDirty = false;
+    this.#pendingComplete = false;
     this.#rebuildSnapshot();
   }
 

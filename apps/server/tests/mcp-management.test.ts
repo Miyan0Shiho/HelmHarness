@@ -44,6 +44,25 @@ function stdioInput(marker: string, overrides: Record<string, unknown> = {}) {
   };
 }
 
+function namedStdio(id: string, marker: string, extraEnv: Record<string, string> = {}) {
+  return {
+    id,
+    label: id,
+    transport: {
+      type: 'stdio' as const,
+      command: process.execPath,
+      args: [FIXTURE],
+      env: { MCP_FIXTURE_START_LOG: marker, ...extraEnv },
+    },
+  };
+}
+
+function startCount(file: string): number {
+  return readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).length;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
 async function trusted(manager: McpManagement): Promise<string> {
   const view = manager.serversView();
   const server = view.servers[0];
@@ -234,6 +253,109 @@ test('sessions are isolated; disconnect and reconnect do not replay a tool call'
   const afterOther = await manager.sessionView('session-b');
   assert.equal(afterOther.servers[0]?.status.state, 'idle');
   await manager.close();
+});
+
+test('in-place config changes keep unrelated live connections across beginTurn', async (t) => {
+  const directory = tempDirectory();
+  const alphaMarker = join(directory, 'alpha.log');
+  const betaMarker = join(directory, 'beta.log');
+  const manager = new McpManagement({ store: storeIn(directory), isSessionIdle: () => true, sessionExists: () => true });
+  t.after(() => manager.close());
+  await manager.createServer(namedStdio('alpha', alphaMarker));
+  await manager.createServer(namedStdio('beta', betaMarker));
+  for (const server of manager.serversView().servers) {
+    await manager.setTrust(server.id, true, server.fingerprint);
+  }
+  await manager.connect('session-a');
+  let view = await manager.sessionView('session-a');
+  assert.equal(view.servers.find(server => server.config.id === 'alpha')?.status.state, 'ready');
+  assert.equal(view.servers.find(server => server.config.id === 'beta')?.status.state, 'ready');
+  assert.equal(startCount(alphaMarker), 1);
+  assert.equal(startCount(betaMarker), 1);
+
+  // Label-only change: the fingerprint and every live connection stay valid.
+  await manager.updateServer('alpha', {
+    label: 'Alpha renamed',
+    transport: { type: 'stdio', command: process.execPath, args: [FIXTURE] },
+  });
+  await manager.beginTurn('session-a');
+  view = await manager.sessionView('session-a');
+  assert.equal(view.servers.find(server => server.config.id === 'alpha')?.status.state, 'ready');
+  assert.equal(view.servers.find(server => server.config.id === 'beta')?.status.state, 'ready');
+  assert.equal(startCount(alphaMarker), 1);
+  assert.equal(startCount(betaMarker), 1);
+
+  // Substantive change to beta only: alpha's live connection must survive the
+  // next turn boundary; beta requires a fresh review/connect.
+  await manager.updateServer('beta', {
+    transport: { type: 'stdio', command: process.execPath, args: [FIXTURE, '--changed'] },
+  });
+  view = await manager.sessionView('session-a');
+  assert.equal(view.servers.find(server => server.config.id === 'alpha')?.status.state, 'ready');
+  assert.equal(view.servers.find(server => server.config.id === 'beta')?.status.state, 'idle');
+  await manager.beginTurn('session-a');
+  view = await manager.sessionView('session-a');
+  assert.equal(view.servers.find(server => server.config.id === 'alpha')?.status.state, 'ready');
+  assert.equal(view.servers.find(server => server.config.id === 'beta')?.status.state, 'idle');
+  assert.equal(startCount(alphaMarker), 1);
+  assert.equal(startCount(betaMarker), 1);
+
+  // Re-trust and reconnect beta; alpha is still not restarted.
+  const beta = manager.serversView().servers.find(server => server.id === 'beta')!;
+  await manager.setTrust('beta', true, beta.fingerprint);
+  await manager.connect('session-a', 'beta');
+  await manager.beginTurn('session-a');
+  view = await manager.sessionView('session-a');
+  assert.equal(view.servers.find(server => server.config.id === 'alpha')?.status.state, 'ready');
+  assert.equal(view.servers.find(server => server.config.id === 'beta')?.status.state, 'ready');
+  assert.equal(startCount(alphaMarker), 1);
+  assert.equal(startCount(betaMarker), 2);
+});
+
+test('publishReadyTurn publishes a complete staged snapshot without discovery or waiting', async (t) => {
+  const directory = tempDirectory();
+  const marker = join(directory, 'slow.log');
+  const manager = new McpManagement({ store: storeIn(directory), isSessionIdle: () => true, sessionExists: () => true });
+  t.after(() => manager.close());
+  await manager.createServer(namedStdio('slow', marker, { MCP_FIXTURE_LIST_DELAY_MS: '400' }));
+  const server = manager.serversView().servers[0]!;
+  await manager.setTrust(server.id, true, server.fingerprint);
+  await manager.connect('session-a', 'slow');
+  const tools = manager.toolsForSession('session-a');
+  assert.equal(tools.list().some(tool => tool.name.endsWith('__dynamic_echo')), false);
+
+  // Add a tool on the server; its list_changed triggers background discovery,
+  // which is held for 400ms by the fixture.
+  const add = tools.list().find(tool => tool.name.endsWith('__add_dynamic'));
+  assert.ok(add);
+  const call: ToolCall = { id: 'call-add', name: add.name, argumentsJson: '{}' };
+  const prepared = await tools.prepare(call, {});
+  await tools.execute(prepared, {
+    runId: 'run-add', sessionId: 'session-a', toolCallId: 'call-add', signal: new AbortController().signal,
+  });
+  await sleep(30);
+  const started = Date.now();
+  const published = manager.publishReadyTurn('session-a');
+  const elapsed = Date.now() - started;
+  assert.equal(published, false);
+  assert.ok(elapsed < 150, 'publishReadyTurn returns without waiting for discovery, took ' + String(elapsed) + 'ms');
+  assert.equal(tools.list().some(tool => tool.name.endsWith('__dynamic_echo')), false);
+
+  // Status and prepare/list reads never publish the pending catalog.
+  let view = await manager.sessionView('session-a');
+  for (let attempt = 0; attempt < 50 && view.servers[0]?.status.pendingToolUpdate !== true; attempt += 1) {
+    await sleep(50);
+    view = await manager.sessionView('session-a');
+  }
+  assert.equal(view.servers[0]?.status.pendingToolUpdate, true);
+  assert.equal(tools.list().some(tool => tool.name.endsWith('__dynamic_echo')), false);
+
+  assert.equal(manager.publishReadyTurn('session-a'), true);
+  assert.equal(tools.list().some(tool => tool.name.endsWith('__dynamic_echo')), true);
+  assert.equal(startCount(marker), 1);
+  view = await manager.sessionView('session-a');
+  assert.equal(view.servers[0]?.status.toolCount, 12);
+  assert.equal(view.servers[0]?.status.pendingToolUpdate, false);
 });
 
 test('REST adapter validates, redacts secrets and exposes trust / connect / disconnect', async () => {

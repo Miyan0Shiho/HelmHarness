@@ -18,6 +18,8 @@ const counterFile = process.env.MCP_FIXTURE_COUNTER;
 const cancelLog = process.env.MCP_FIXTURE_CANCEL_LOG;
 const rpcLog = process.env.MCP_FIXTURE_RPC_LOG;
 const resourceOnly = process.env.MCP_FIXTURE_RESOURCE_ONLY === '1';
+const listDelayMs = Number(process.env.MCP_FIXTURE_LIST_DELAY_MS ?? '0');
+let listCalls = 0;
 
 function logRpc(method) {
   if (rpcLog) appendFileSync(rpcLog, method + '\n');
@@ -120,7 +122,13 @@ const server = new Server(
 
 let dynamicAdded = false;
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: resourceOnly ? [] : TOOLS }));
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  listCalls += 1;
+  if (listDelayMs > 0 && listCalls > 1) {
+    await new Promise(resolve => setTimeout(resolve, listDelayMs));
+  }
+  return { tools: resourceOnly ? [] : TOOLS };
+});
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const name = request.params.name;

@@ -41,12 +41,17 @@ const mcpTools = mcp.toolsForSession(sessionId);
 // include mcpTools in the session's composite tools; resources survive
 // provider settings changes because this manager is owned beside them.
 
-// Before an admitted run, inside the session lock, after the idle gate:
-await mcp.beginTurn(sessionId);
+// Before an admitted (non-duplicate, non-busy) run, inside the session lock:
+// publish only an already staged, complete catalog. This is synchronous:
+// no network, no process, no wait. It returns false and keeps the previous
+// catalog when nothing complete is staged or discovery is still in flight.
+mcp.publishReadyTurn(sessionId);
 ```
 
 ```ts
 // http.ts, after creating the Fastify app:
+// The adapter accepts the Pick<McpManagement, ...> public API, so main may
+// pass a wrapper that applies its admission fence.
 registerMcpManagementRoutes(app, { manager: mcp });
 ```
 
@@ -54,6 +59,11 @@ On application close call `mcp.close()` (it releases every connection). On
 Session close call `mcp.closeSession(sessionId)`. The canonical per-tool
 `requiresApproval: true` is untouched, so every real MCP call still goes through
 the Runtime approval path.
+
+`beginTurn()` remains the explicit refresh/status-discovery entry point; it
+performs a fresh discovery. A run boundary must use `publishReadyTurn()`, which
+never discovers. Background notifications and reconnects stage snapshots only;
+UI/status reads never publish them.
 
 ## REST
 

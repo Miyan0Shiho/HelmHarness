@@ -4,6 +4,11 @@ import type { McpServerCreateInput, McpServerUpdateInput } from '../../../web/sh
 import { asManagementError, McpManagementError } from './errors.ts';
 import type { McpManagement } from './manager.ts';
 
+/** Public manager surface the HTTP adapter needs; a host may wrap it with an admission fence. */
+export type McpManagementApi = Pick<McpManagement,
+  | 'serversView' | 'sessionView' | 'createServer' | 'updateServer' | 'removeServer'
+  | 'setTrust' | 'connect' | 'disconnect'>;
+
 const Id = z.string().min(1).max(64);
 const EnvRecord = z.record(z.string().min(1).max(256), z.string().max(32_768));
 const Timeout = z.number().int().min(100).max(600_000);
@@ -63,7 +68,7 @@ async function replyWith<T>(reply: FastifyReply, work: () => Promise<T> | T): Pr
  */
 export function registerMcpManagementRoutes(
   app: FastifyInstance,
-  options: { readonly manager: McpManagement },
+  options: { readonly manager: McpManagementApi },
 ): void {
   const manager = options.manager;
 
