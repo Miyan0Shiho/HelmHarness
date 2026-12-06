@@ -1,4 +1,5 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type {
@@ -13,6 +14,7 @@ import type {
 } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
 import { BrowserControlError, type BrowserController } from './controller.ts';
+import type { BrowserRichToolResult } from './rich-result.ts';
 
 const EmptyInput = z.object({}).strict();
 const NavigateInput = z.object({ url: z.string().min(1).max(4096) }).strict();
@@ -36,6 +38,12 @@ const ScrollInput = z.object({
 const LocateInput = z.object({
   selector: z.string().min(1).max(500),
   limit: z.number().int().min(1).max(50).default(10),
+}).strict();
+const DownloadReadInput = z.object({
+  id: z.string().min(1).max(100),
+  offset: z.number().int().min(0).max(64 * 1024 * 1024).default(0),
+  maxBytes: z.number().int().min(1).max(256 * 1024).default(64 * 1024),
+  encoding: z.enum(['text', 'base64']).default('text'),
 }).strict();
 
 const EMPTY_SCHEMA: JsonObject = { type: 'object', additionalProperties: false, properties: {}, required: [] };
@@ -99,6 +107,16 @@ const SCROLL_SCHEMA: JsonObject = {
   },
   required: [],
 };
+const DOWNLOAD_READ_SCHEMA: JsonObject = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    id: { type: 'string', description: 'Download id returned by browser_downloads.' },
+    offset: { type: 'integer', minimum: 0, description: 'Byte offset (default 0).' },
+    maxBytes: { type: 'integer', minimum: 1, maximum: 262144, description: 'Maximum bytes to read (default 65536, cap 262144).' },
+    encoding: { type: 'string', enum: ['text', 'base64'], description: 'Text or base64 output (default text).' },
+  },
+  required: ['id'],
+};
 const LOCATE_SCHEMA: JsonObject = {
   type: 'object', additionalProperties: false,
   properties: {
@@ -131,6 +149,12 @@ const DEFINITIONS: readonly ToolDefinition[] = [
     name: 'browser_downloads',
     description: 'List downloads captured by the controlled browser, including sanitized filename and local path. Read-only.',
     inputSchema: EMPTY_SCHEMA,
+    requiresApproval: false,
+  },
+  {
+    name: 'browser_download_read',
+    description: 'Read a bounded chunk of one captured download by id. Text is returned directly; binary data requires encoding=base64. Reads are capped at 262144 bytes.',
+    inputSchema: DOWNLOAD_READ_SCHEMA,
     requiresApproval: false,
   },
   {
@@ -243,16 +267,34 @@ function controlFailure(error: unknown): ToolResult | null {
 export interface BrowserArtifactOptions {
   /** Absolute directory for screenshots captured through tools. */
   readonly artifactsDir: string;
+  /** Lazily create and launch the Session browser after approval. */
+  readonly ensureStarted?: () => Promise<unknown>;
+  /** Called after a mutating tool so the shared panel state catches up. */
+  readonly onChanged?: () => void | Promise<void>;
 }
 
+type BrowserControllerSource = BrowserController | (() => BrowserController | null);
+
 export class BrowserToolRegistry implements ToolRegistry {
-  readonly #controller: BrowserController;
+  readonly #controllerSource: () => BrowserController | null;
+  readonly #ensureStarted: (() => Promise<unknown>) | undefined;
+  readonly #onChanged: (() => void | Promise<void>) | undefined;
   readonly #artifactsDir: string;
   readonly #prepared = new Map<string, PreparedState>();
 
-  constructor(controller: BrowserController, options: BrowserArtifactOptions) {
-    this.#controller = controller;
+  constructor(controller: BrowserControllerSource, options: BrowserArtifactOptions) {
+    this.#controllerSource = typeof controller === 'function' ? controller : () => controller;
+    this.#ensureStarted = options.ensureStarted;
+    this.#onChanged = options.onChanged;
     this.#artifactsDir = options.artifactsDir;
+  }
+
+  #controller(): BrowserController {
+    const controller = this.#controllerSource();
+    if (controller === null) {
+      throw new BrowserControlError('closed', 'The browser session is not running.');
+    }
+    return controller;
   }
 
   list(): readonly ToolDefinition[] {
@@ -274,62 +316,88 @@ export class BrowserToolRegistry implements ToolRegistry {
     if (prepared.call.id !== context.toolCallId || prepared.call.name !== state.tool) {
       throw new ToolInputError('Prepared tool call does not match its execution context.', []);
     }
+    if (context.signal.aborted) {
+      this.#prepared.delete(context.toolCallId);
+      return errorResult('Browser action cancelled before it started.');
+    }
+    let mutated = false;
     try {
       const input = this.#validatePrepared(state, prepared.input);
+      const definition = DEFINITIONS.find(item => item.name === state.tool);
+      // GET/list/prepare never launch Chrome. Only the execution of an action
+      // that passed Runtime approval may create the Session controller/browser.
+      if (definition?.requiresApproval === true && this.#ensureStarted !== undefined) {
+        await this.#ensureStarted();
+        if (context.signal.aborted) {
+          return errorResult('Browser action cancelled before it started.');
+        }
+      }
+      const controller = this.#controller();
       switch (state.tool) {
         case 'browser_observe':
-          return await this.#observe();
+          return await this.#observe(controller);
         case 'browser_screenshot':
-          return await this.#screenshot();
+          return await this.#screenshot(controller);
         case 'browser_locate': {
-          const elements = await this.#controller.locate(String(input.selector), Number(input.limit));
+          const elements = await controller.locate(String(input.selector), Number(input.limit));
           return { content: JSON.stringify({ elements }), isError: false };
         }
         case 'browser_downloads': {
-          const downloads = await this.#controller.downloads();
+          const downloads = await controller.downloads();
           return { content: JSON.stringify({ downloads }), isError: false };
         }
+        case 'browser_download_read':
+          return await this.#readDownload(controller, input);
         case 'browser_tabs':
-          return { content: JSON.stringify({ tabs: this.#controller.tabs() }), isError: false };
+          return { content: JSON.stringify({ tabs: controller.tabs() }), isError: false };
         case 'browser_cookies':
-          return { content: JSON.stringify({ cookies: await this.#controller.cookies() }), isError: false };
+          return { content: JSON.stringify({ cookies: await controller.cookies() }), isError: false };
         case 'browser_navigate':
-          await this.#controller.navigate(String(input.url));
+          mutated = true;
+          await controller.navigate(String(input.url), context.signal);
           return { content: 'Navigated to ' + String(input.url) + '.', isError: false };
         case 'browser_click':
-          await this.#controller.click(String(input.selector));
+          mutated = true;
+          await controller.click(String(input.selector), context.signal);
           return { content: 'Clicked ' + String(input.selector) + '.', isError: false };
         case 'browser_fill':
-          await this.#controller.fill(String(input.selector), String(input.text));
+          mutated = true;
+          await controller.fill(String(input.selector), String(input.text), context.signal);
           return { content: 'Filled ' + String(input.selector) + '.', isError: false };
         case 'browser_press':
-          await this.#controller.press(String(input.key));
+          mutated = true;
+          await controller.press(String(input.key), context.signal);
           return { content: 'Pressed ' + String(input.key) + '.', isError: false };
         case 'browser_wait':
-          await this.#controller.waitFor(String(input.selector), Number(input.timeoutMs));
+          await controller.waitFor(String(input.selector), Number(input.timeoutMs), context.signal);
           return { content: 'Selector ' + String(input.selector) + ' is present.', isError: false };
         case 'browser_scroll': {
-          const position = await this.#controller.scroll(Number(input.deltaX), Number(input.deltaY));
+          mutated = true;
+          const position = await controller.scroll(Number(input.deltaX), Number(input.deltaY), context.signal);
           return { content: JSON.stringify({ position }), isError: false };
         }
         case 'browser_history': {
+          mutated = true;
           const action = String(input.action) as 'back' | 'forward' | 'reload';
-          const url = await this.#controller.history(action);
+          const url = await controller.history(action, context.signal);
           return {
             content: url === null ? 'History ' + action + ' had no entry.' : 'History ' + action + ' -> ' + url,
             isError: false,
           };
         }
         case 'browser_tab_open': {
+          mutated = true;
           const url = input.url === undefined ? undefined : String(input.url);
-          const pageId = url === undefined ? await this.#controller.newTab() : await this.#controller.newTab(url);
+          const pageId = url === undefined ? await controller.newTab(undefined, context.signal) : await controller.newTab(url, context.signal);
           return { content: 'Opened tab ' + pageId + '.', isError: false };
         }
         case 'browser_tab_close':
-          await this.#controller.closeTab(String(input.pageId));
+          mutated = true;
+          await controller.closeTab(String(input.pageId), context.signal);
           return { content: 'Closed tab ' + String(input.pageId) + '.', isError: false };
         case 'browser_tab_select':
-          await this.#controller.selectTab(String(input.pageId));
+          mutated = true;
+          await controller.selectTab(String(input.pageId), context.signal);
           return { content: 'Selected tab ' + String(input.pageId) + '.', isError: false };
         default:
           throw new ToolInputError('Unknown tool: ' + state.tool + '.', ['name']);
@@ -340,6 +408,9 @@ export class BrowserToolRegistry implements ToolRegistry {
       return errorResult(state.tool + ' failed: ' + messageOf(error));
     } finally {
       this.#prepared.delete(context.toolCallId);
+      if (mutated) {
+        try { await this.#onChanged?.(); } catch { /* the action result already stands. */ }
+      }
     }
   }
 
@@ -364,6 +435,15 @@ export class BrowserToolRegistry implements ToolRegistry {
       case 'browser_locate': {
         const parsed = parseToolInput(LocateInput, name, input);
         return { selector: parsed.selector, limit: parsed.limit };
+      }
+      case 'browser_download_read': {
+        const parsed = parseToolInput(DownloadReadInput, name, input);
+        return {
+          id: parsed.id,
+          offset: parsed.offset,
+          maxBytes: parsed.maxBytes,
+          encoding: parsed.encoding,
+        };
       }
       case 'browser_navigate': {
         const parsed = parseToolInput(NavigateInput, name, input);
@@ -408,8 +488,8 @@ export class BrowserToolRegistry implements ToolRegistry {
     }
   }
 
-  async #observe(): Promise<ToolResult> {
-    const observation = await this.#controller.observe();
+  async #observe(controller: BrowserController): Promise<ToolResult> {
+    const observation = await controller.observe();
     const content = {
       url: observation.url,
       title: observation.title,
@@ -424,27 +504,96 @@ export class BrowserToolRegistry implements ToolRegistry {
     return { content: JSON.stringify(content), isError: false };
   }
 
-  async #screenshot(): Promise<ToolResult> {
-    const shot = await this.#controller.screenshot();
+  async #screenshot(controller: BrowserController): Promise<BrowserRichToolResult> {
+    const shot = await controller.screenshot();
     mkdirSync(this.#artifactsDir, { recursive: true });
     const name = 'browser-' + new Date().toISOString().replace(/[:.]/g, '-') + '-' + shot.sha256.slice(0, 8) + '.png';
     const path = join(this.#artifactsDir, name);
     writeFileSync(path, shot.bytes, { mode: 0o600 });
+    const data = shot.bytes.toString('base64');
     return {
-      content: JSON.stringify({
+      content: 'Screenshot saved to ' + path + ' (PNG, ' + String(shot.width) + 'x' + String(shot.height)
+        + ', ' + String(shot.bytes.length) + ' bytes, sha256 ' + shot.sha256 + ').',
+      isError: false,
+      contentBlocks: [{
+        type: 'image',
+        mimeType: 'image/png',
+        data,
+        name,
+        alt: 'Controlled browser viewport ' + String(shot.width) + 'x' + String(shot.height),
+      }],
+      structuredContent: {
         path,
         bytes: shot.bytes.length,
         width: shot.width,
         height: shot.height,
         sha256: shot.sha256,
-      }),
+      },
+    };
+  }
+
+  async #readDownload(controller: BrowserController, input: JsonObject): Promise<BrowserRichToolResult> {
+    const id = String(input.id);
+    const offset = Number(input.offset);
+    const maxBytes = Number(input.maxBytes);
+    const encoding = String(input.encoding);
+    if (!Number.isSafeInteger(offset) || offset < 0) return errorResult('Download offset is invalid');
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 256 * 1024) {
+      return errorResult('Download read is limited to 262144 bytes');
+    }
+    if (encoding !== 'text' && encoding !== 'base64') return errorResult('Download encoding is invalid');
+    const download = controller.downloads().find(item => item.id === id);
+    if (download === undefined) return errorResult('Unknown download: ' + id + '.');
+    if (download.failure !== null) return errorResult('Download failed: ' + download.failure);
+    let size: number;
+    try {
+      const stat = statSync(download.path);
+      if (!stat.isFile()) return errorResult('Download artifact is not a regular file.');
+      size = stat.size;
+    } catch {
+      return errorResult('Download artifact is no longer readable.');
+    }
+    if (offset > size) return errorResult('Download offset is past the end of the file.');
+    const length = Math.min(maxBytes, size - offset);
+    const buffer = Buffer.alloc(length);
+    const fd = openSync(download.path, 'r');
+    try {
+      let read = 0;
+      while (read < length) {
+        const count = readSync(fd, buffer, read, length - read, offset + read);
+        if (count === 0) break;
+        read += count;
+      }
+      if (read !== length) return errorResult('Download artifact changed while it was being read.');
+    } finally {
+      closeSync(fd);
+    }
+    if (encoding === 'text' && buffer.includes(0)) {
+      return errorResult('Download is binary; request it with encoding=base64.');
+    }
+    const chunk = encoding === 'base64' ? buffer.toString('base64') : buffer.toString('utf8');
+    const nextOffset = offset + length < size ? offset + length : null;
+    const sha256 = createHash('sha256').update(buffer).digest('hex');
+    return {
+      content: chunk,
       isError: false,
+      structuredContent: {
+        id: download.id,
+        filename: download.filename,
+        offset,
+        bytes: length,
+        totalBytes: size,
+        truncated: nextOffset !== null,
+        nextOffset,
+        encoding,
+        sha256,
+      },
     };
   }
 }
 
 export function createBrowserTools(
-  controller: BrowserController,
+  controller: BrowserController | (() => BrowserController | null),
   options: BrowserArtifactOptions,
 ): BrowserToolRegistry {
   return new BrowserToolRegistry(controller, options);

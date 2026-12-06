@@ -5,11 +5,14 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserContext, CDPSession, ConsoleMessage, Download, Page } from 'playwright';
 import type {
+  BrowserClickOptions,
   BrowserCookieSummary,
   BrowserDownload,
   BrowserDriver,
   BrowserElementInfo,
   BrowserFrameProbe,
+  BrowserModifier,
+  BrowserPageInfo,
   BrowserScreencastFrame,
   BrowserScreenshot,
   BrowserScrollPosition,
@@ -39,6 +42,15 @@ interface ScreencastEvent {
 
 function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
+function modifierMask(modifiers: readonly BrowserModifier[]): number {
+  let mask = 0;
+  if (modifiers.includes('Alt')) mask |= 1;
+  if (modifiers.includes('Control')) mask |= 2;
+  if (modifiers.includes('Meta')) mask |= 4;
+  if (modifiers.includes('Shift')) mask |= 8;
+  return mask;
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -180,6 +192,18 @@ export class PlaywrightDriver implements BrowserDriver {
       });
     }
     return probes;
+  }
+
+  async pageInfo(): Promise<BrowserPageInfo> {
+    await this.#refreshMeta();
+    const tabs = this.tabs();
+    const active = tabs.find(tab => tab.active);
+    return {
+      pageId: active?.pageId ?? null,
+      url: active?.url ?? '',
+      title: active?.title ?? '',
+      tabs,
+    };
   }
 
   consoleTail(): readonly { type: string; text: string }[] {
@@ -442,16 +466,25 @@ export class PlaywrightDriver implements BrowserDriver {
     return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   }
 
-  async humanClick(x: number, y: number): Promise<void> {
+  async humanClick(x: number, y: number, options: BrowserClickOptions): Promise<void> {
     const page = await this.#ensurePage();
     const size = page.viewportSize() ?? this.viewport();
     if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > size.width || y > size.height) {
       throw new Error('Human click is outside the browser viewport.');
     }
+    const button = options.button ?? 'left';
+    const count = options.clickCount ?? 1;
+    const modifiers = modifierMask(options.modifiers ?? []);
     const cdp = await this.#cdpFor(page);
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', modifiers });
+    for (let press = 1; press <= count; press += 1) {
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed', x, y, button, clickCount: press, modifiers,
+      });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased', x, y, button, clickCount: press, modifiers,
+      });
+    }
   }
 
   async humanType(text: string): Promise<void> {
@@ -462,28 +495,64 @@ export class PlaywrightDriver implements BrowserDriver {
     }
   }
 
-  async humanKey(key: string): Promise<void> {
+  async humanKey(key: string, modifiers: readonly BrowserModifier[]): Promise<void> {
     const page = await this.#ensurePage();
     const cdp = await this.#cdpFor(page);
+    const mask = modifierMask(modifiers);
     const map: Record<string, { code: string; vk: number }> = {
       Enter: { code: 'Enter', vk: 13 },
       Tab: { code: 'Tab', vk: 9 },
       Escape: { code: 'Escape', vk: 27 },
       Backspace: { code: 'Backspace', vk: 8 },
+      Delete: { code: 'Delete', vk: 46 },
       ArrowLeft: { code: 'ArrowLeft', vk: 37 },
       ArrowUp: { code: 'ArrowUp', vk: 38 },
       ArrowRight: { code: 'ArrowRight', vk: 39 },
       ArrowDown: { code: 'ArrowDown', vk: 40 },
+      Home: { code: 'Home', vk: 36 },
+      End: { code: 'End', vk: 35 },
+      PageUp: { code: 'PageUp', vk: 33 },
+      PageDown: { code: 'PageDown', vk: 34 },
+      ' ': { code: 'Space', vk: 32 },
     };
     const entry = map[key];
-    if (entry === undefined) throw new Error('Unsupported human key: ' + key + '.');
+    if (entry !== undefined) {
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key, code: entry.code, modifiers: mask,
+        windowsVirtualKeyCode: entry.vk, nativeVirtualKeyCode: entry.vk,
+      });
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyUp', key, code: entry.code, modifiers: mask,
+        windowsVirtualKeyCode: entry.vk, nativeVirtualKeyCode: entry.vk,
+      });
+      return;
+    }
+    if ([...key].length !== 1) throw new Error('Unsupported human key: ' + key + '.');
+    const upper = key.toUpperCase();
+    const code = /[A-Z]/u.test(upper)
+      ? 'Key' + upper
+      : /[0-9]/u.test(key) ? 'Digit' + key : '';
+    const vk = upper.charCodeAt(0);
     await cdp.send('Input.dispatchKeyEvent', {
-      type: 'keyDown', key, code: entry.code,
-      windowsVirtualKeyCode: entry.vk, nativeVirtualKeyCode: entry.vk,
+      type: 'keyDown', key, code, modifiers: mask, text: key, unmodifiedText: key,
+      windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
     });
     await cdp.send('Input.dispatchKeyEvent', {
-      type: 'keyUp', key, code: entry.code,
-      windowsVirtualKeyCode: entry.vk, nativeVirtualKeyCode: entry.vk,
+      type: 'keyUp', key, code, modifiers: mask,
+      windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+    });
+  }
+
+  async humanScroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void> {
+    const page = await this.#ensurePage();
+    const size = page.viewportSize() ?? this.viewport();
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > size.width || y > size.height) {
+      throw new Error('Human scroll is outside the browser viewport.');
+    }
+    const cdp = await this.#cdpFor(page);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x, y, deltaX, deltaY,
     });
   }
 

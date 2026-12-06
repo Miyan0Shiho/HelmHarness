@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
+  BrowserClickOptions,
   BrowserControl,
   BrowserControllerState,
   BrowserCookieSummary,
@@ -7,7 +8,9 @@ import type {
   BrowserDriver,
   BrowserElementInfo,
   BrowserFrameProbe,
+  BrowserModifier,
   BrowserObservation,
+  BrowserPageState,
   BrowserScreencastFrame,
   BrowserScreenshot,
   BrowserScrollPosition,
@@ -25,6 +28,10 @@ export type BrowserControlErrorCode =
   | 'human-control'
   | 'agent-control'
   | 'transitioning'
+  | 'cancelled'
+  | 'invalid-action'
+  | 'stale-revision'
+  | 'stale-page'
   | 'unknown-action';
 
 export class BrowserControlError extends Error {
@@ -47,10 +54,62 @@ interface InflightAction {
 export interface BrowserControllerOptions {
   readonly driver: BrowserDriver;
   readonly drainTimeoutMs?: number;
+  /** Continue revision numbers across a re-created controller for one Session. */
+  readonly initialRevision?: number;
+}
+
+/** State reference a panel action was based on. */
+export interface BrowserActionExpectation {
+  readonly revision: number;
+  readonly pageId?: string | null;
 }
 
 function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+const MODIFIERS: readonly BrowserModifier[] = ['Alt', 'Control', 'Meta', 'Shift'];
+
+function validateModifiers(modifiers: readonly BrowserModifier[]): void {
+  for (const modifier of modifiers) {
+    if (!MODIFIERS.includes(modifier)) {
+      throw new BrowserControlError('invalid-action', 'Unknown modifier: ' + String(modifier) + '.');
+    }
+  }
+}
+
+function validateClickOptions(options: BrowserClickOptions): void {
+  if (options.button !== undefined && options.button !== 'left' && options.button !== 'right' && options.button !== 'middle') {
+    throw new BrowserControlError('invalid-action', 'Unknown pointer button.');
+  }
+  if (options.clickCount !== undefined && options.clickCount !== 1 && options.clickCount !== 2 && options.clickCount !== 3) {
+    throw new BrowserControlError('invalid-action', 'clickCount must be 1, 2 or 3.');
+  }
+  if (options.modifiers !== undefined) validateModifiers(options.modifiers);
+}
+
+function validateDelta(value: number, name: string): void {
+  if (!Number.isFinite(value) || Math.abs(value) > 10_000) {
+    throw new BrowserControlError('invalid-action', name + ' is outside the supported range.');
+  }
+}
+
+function validateNavigationUrl(value: string): void {
+  if (value.length === 0 || value.length > 4096) {
+    throw new BrowserControlError('invalid-action', 'URL length is invalid.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new BrowserControlError('invalid-action', 'URL is not valid.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new BrowserControlError('invalid-action', 'Only http and https URLs are supported.');
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new BrowserControlError('invalid-action', 'URLs must not contain credentials.');
+  }
 }
 
 /**
@@ -78,10 +137,13 @@ export class BrowserController {
   #frameListener: ((frame: BrowserScreencastFrame) => void) | null = null;
   #stream: BrowserStreamStats = { active: false, frames: 0, lastFrameAt: null, lastFrameBytes: null };
   #lastTakeover: BrowserTakeoverReport | null = null;
+  #humanChain: Promise<void> = Promise.resolve();
+  #launchPromise: Promise<void> | null = null;
 
   constructor(options: BrowserControllerOptions) {
     this.#driver = options.driver;
     this.#drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+    this.#revision = options.initialRevision ?? 0;
   }
 
   get control(): BrowserControl {
@@ -115,8 +177,17 @@ export class BrowserController {
   async launch(): Promise<void> {
     this.#ensureOpen();
     if (this.#launched) return;
-    await this.#driver.launch();
-    this.#launched = true;
+    if (this.#launchPromise !== null) return await this.#launchPromise;
+    this.#launchPromise = (async () => {
+      await this.#driver.launch();
+      this.#launched = true;
+      this.#revision += 1;
+    })();
+    try {
+      await this.#launchPromise;
+    } finally {
+      this.#launchPromise = null;
+    }
   }
 
   async snapshot(): Promise<{ readonly url: string; readonly title: string; readonly text: string }> {
@@ -160,51 +231,51 @@ export class BrowserController {
     return { ...screenshot, sha256: sha256(screenshot.bytes) };
   }
 
-  async navigate(url: string): Promise<void> {
-    await this.#agentAction('navigate', signal => this.#driver.navigate(url, signal));
+  async navigate(url: string, signal?: AbortSignal): Promise<void> {
+    await this.#agentAction('navigate', inner => this.#driver.navigate(url, inner), signal);
   }
 
-  async click(selector: string): Promise<void> {
-    await this.#agentAction('click ' + selector, signal => this.#driver.click(selector, signal));
+  async click(selector: string, signal?: AbortSignal): Promise<void> {
+    await this.#agentAction('click ' + selector, inner => this.#driver.click(selector, inner), signal);
   }
 
-  async fill(selector: string, text: string): Promise<void> {
-    await this.#agentAction('fill ' + selector, signal => this.#driver.fill(selector, text, signal));
+  async fill(selector: string, text: string, signal?: AbortSignal): Promise<void> {
+    await this.#agentAction('fill ' + selector, inner => this.#driver.fill(selector, text, inner), signal);
   }
 
-  async press(key: string): Promise<void> {
-    await this.#agentAction('press ' + key, signal => this.#driver.press(key, signal));
+  async press(key: string, signal?: AbortSignal): Promise<void> {
+    await this.#agentAction('press ' + key, inner => this.#driver.press(key, inner), signal);
   }
 
-  async waitFor(selector: string, timeoutMs = 5000): Promise<void> {
-    await this.#agentAction('waitFor ' + selector, signal => this.#driver.waitFor(selector, timeoutMs, signal));
+  async waitFor(selector: string, timeoutMs = 5000, signal?: AbortSignal): Promise<void> {
+    await this.#agentAction('waitFor ' + selector, inner => this.#driver.waitFor(selector, timeoutMs, inner), signal, false);
   }
 
-  async selectTab(pageId: string): Promise<void> {
-    await this.#agentAction('selectTab ' + pageId, async signal => {
-      if (signal.aborted) throw new BrowserControlError('human-control', 'selectTab was aborted.');
+  async selectTab(pageId: string, signal?: AbortSignal): Promise<void> {
+    await this.#agentAction('selectTab ' + pageId, async inner => {
+      if (inner.aborted) throw new BrowserControlError('human-control', 'selectTab was aborted.');
       await this.#driver.selectTab(pageId);
-    });
+    }, signal);
   }
 
-  async newTab(url?: string): Promise<string> {
-    return await this.#agentAction('newTab', signal => this.#driver.openTab(url ?? null, signal));
+  async newTab(url?: string, signal?: AbortSignal): Promise<string> {
+    return await this.#agentAction('newTab', inner => this.#driver.openTab(url ?? null, inner), signal);
   }
 
-  async closeTab(pageId: string): Promise<void> {
-    await this.#agentAction('closeTab ' + pageId, signal => {
-      if (signal.aborted) throw new BrowserControlError('human-control', 'closeTab was aborted.');
+  async closeTab(pageId: string, signal?: AbortSignal): Promise<void> {
+    await this.#agentAction('closeTab ' + pageId, inner => {
+      if (inner.aborted) throw new BrowserControlError('human-control', 'closeTab was aborted.');
       return this.#driver.closeTab(pageId);
-    });
+    }, signal);
   }
 
-  async history(direction: 'back' | 'forward' | 'reload'): Promise<string | null> {
-    return await this.#agentAction('history ' + direction, signal => this.#driver.history(direction, signal));
+  async history(direction: 'back' | 'forward' | 'reload', signal?: AbortSignal): Promise<string | null> {
+    return await this.#agentAction('history ' + direction, inner => this.#driver.history(direction, inner), signal);
   }
 
-  async scroll(deltaX: number, deltaY: number): Promise<BrowserScrollPosition> {
-    return await this.#agentAction('scroll ' + String(deltaX) + ',' + String(deltaY), signal =>
-      this.#driver.scroll(deltaX, deltaY, signal));
+  async scroll(deltaX: number, deltaY: number, signal?: AbortSignal): Promise<BrowserScrollPosition> {
+    return await this.#agentAction('scroll ' + String(deltaX) + ',' + String(deltaY), inner =>
+      this.#driver.scroll(deltaX, deltaY, inner), signal);
   }
 
   async locate(selector: string, limit = 10): Promise<readonly BrowserElementInfo[]> {
@@ -219,6 +290,20 @@ export class BrowserController {
 
   tabs(): readonly BrowserTab[] {
     return this.#driver.tabs();
+  }
+
+  /** Metadata the service uses to bind frames to pageId + revision. */
+  async pageState(): Promise<BrowserPageState> {
+    this.#ensureOpen();
+    const info = await this.#driver.pageInfo();
+    return {
+      revision: this.#revision,
+      pageId: info.pageId,
+      url: info.url,
+      title: info.title,
+      tabs: info.tabs,
+      viewport: this.#driver.viewport(),
+    };
   }
 
   async cookies(): Promise<readonly BrowserCookieSummary[]> {
@@ -240,20 +325,110 @@ export class BrowserController {
     return await this.#driver.elementCenter(selector);
   }
 
-  /** Human input is only accepted while the human holds control. */
-  async humanClick(x: number, y: number): Promise<void> {
-    this.#assertHuman('humanClick');
-    await this.#driver.humanClick(x, y);
+  /**
+   * Human action API. Every method requires control "human", rejects during
+   * draining/releasing, validates boundaries before touching the page and is
+   * serialized through one queue so two panel inputs cannot interleave.
+   *
+   * `expected` is the state the panel acted on. It is re-checked immediately
+   * before dispatch, not only when the action was queued, so a stale revision
+   * or page never reaches Playwright.
+   */
+  async humanNavigate(url: string, expected?: BrowserActionExpectation): Promise<BrowserPageState> {
+    validateNavigationUrl(url);
+    return await this.#humanAction('humanNavigate', expected, async signal => {
+      await this.#driver.navigate(url, signal);
+    });
   }
 
-  async humanType(text: string): Promise<void> {
-    this.#assertHuman('humanType');
-    await this.#driver.humanType(text);
+  async humanHistory(
+    direction: 'back' | 'forward' | 'reload',
+    expected?: BrowserActionExpectation,
+  ): Promise<BrowserPageState> {
+    if (direction !== 'back' && direction !== 'forward' && direction !== 'reload') {
+      throw new BrowserControlError('invalid-action', 'Unknown history direction.');
+    }
+    return await this.#humanAction('humanHistory', expected, async signal => {
+      await this.#driver.history(direction, signal);
+    });
   }
 
-  async humanKey(key: string): Promise<void> {
-    this.#assertHuman('humanKey');
-    await this.#driver.humanKey(key);
+  async humanNewTab(url?: string, expected?: BrowserActionExpectation): Promise<BrowserPageState> {
+    if (url !== undefined) validateNavigationUrl(url);
+    return await this.#humanAction('humanNewTab', expected, async signal => {
+      await this.#driver.openTab(url ?? null, signal);
+    });
+  }
+
+  async humanCloseTab(pageId: string, expected?: BrowserActionExpectation): Promise<BrowserPageState> {
+    if (pageId.length === 0 || pageId.length > 100) {
+      throw new BrowserControlError('invalid-action', 'Invalid tab id.');
+    }
+    if (!this.#driver.tabs().some(tab => tab.pageId === pageId)) {
+      throw new BrowserControlError('invalid-action', 'Unknown tab: ' + pageId + '.');
+    }
+    return await this.#humanAction('humanCloseTab', expected, async () => {
+      await this.#driver.closeTab(pageId);
+    });
+  }
+
+  async humanSelectTab(pageId: string, expected?: BrowserActionExpectation): Promise<BrowserPageState> {
+    if (pageId.length === 0 || pageId.length > 100) {
+      throw new BrowserControlError('invalid-action', 'Invalid tab id.');
+    }
+    if (!this.#driver.tabs().some(tab => tab.pageId === pageId)) {
+      throw new BrowserControlError('invalid-action', 'Unknown tab: ' + pageId + '.');
+    }
+    return await this.#humanAction('humanSelectTab', expected, async () => {
+      await this.#driver.selectTab(pageId);
+    });
+  }
+
+  async humanClick(
+    x: number,
+    y: number,
+    options: BrowserClickOptions = {},
+    expected?: BrowserActionExpectation,
+  ): Promise<BrowserPageState> {
+    this.#validatePoint(x, y, 'click');
+    validateClickOptions(options);
+    return await this.#humanAction('humanClick', expected, async () => {
+      await this.#driver.humanClick(x, y, options);
+    });
+  }
+
+  async humanType(text: string, expected?: BrowserActionExpectation): Promise<BrowserPageState> {
+    if (text.length > 20_000) throw new BrowserControlError('invalid-action', 'Typed text exceeds 20000 characters.');
+    return await this.#humanAction('humanType', expected, async () => {
+      await this.#driver.humanType(text);
+    });
+  }
+
+  async humanKey(
+    key: string,
+    modifiers: readonly BrowserModifier[] = [],
+    expected?: BrowserActionExpectation,
+  ): Promise<BrowserPageState> {
+    if (key.length === 0 || key.length > 50) throw new BrowserControlError('invalid-action', 'Invalid key.');
+    validateModifiers(modifiers);
+    return await this.#humanAction('humanKey', expected, async () => {
+      await this.#driver.humanKey(key, modifiers);
+    });
+  }
+
+  async humanScroll(
+    x: number,
+    y: number,
+    deltaX: number,
+    deltaY: number,
+    expected?: BrowserActionExpectation,
+  ): Promise<BrowserPageState> {
+    this.#validatePoint(x, y, 'scroll');
+    validateDelta(deltaX, 'deltaX');
+    validateDelta(deltaY, 'deltaY');
+    return await this.#humanAction('humanScroll', expected, async () => {
+      await this.#driver.humanScroll(x, y, deltaX, deltaY);
+    });
   }
 
   async startStreaming(listener?: (frame: BrowserScreencastFrame) => void): Promise<BrowserStreamStats> {
@@ -261,6 +436,12 @@ export class BrowserController {
     if (listener !== undefined) this.#frameListener = listener;
     if (this.#stream.active) return this.streamStats();
     await this.#driver.startScreencast(frame => {
+      if (this.#closed) return;
+      if (this.#control === 'draining' || this.#control === 'releasing') return;
+      // A late frame from a tab that is no longer active must never be
+      // stamped with the current page identity.
+      const active = this.#driver.tabs().find(tab => tab.active);
+      if (active === undefined || active.pageId !== frame.pageId) return;
       this.#stream = {
         active: true,
         frames: this.#stream.frames + 1,
@@ -352,6 +533,28 @@ export class BrowserController {
     }
     this.#control = 'releasing';
     this.#revision += 1;
+
+    // Human actions have the same late-side-effect problem as agent actions.
+    // Drain them before observing, otherwise a queued navigation or click can
+    // land after the Agent already resumed on the same page.
+    const victims = [...this.#inflight.values()];
+    for (const action of victims) {
+      action.abort.abort(new BrowserControlError('transitioning', 'Release interrupted an in-flight human action.'));
+    }
+    const drained = victims.length === 0 ? true : await this.#waitForDrain(victims);
+    if (!drained) {
+      this.#closed = true;
+      this.#revision += 1;
+      try {
+        await this.#driver.close();
+      } catch {
+        // The browser is unusable either way; report the quarantine as closed.
+      }
+      this.#inflight.clear();
+      this.#stream = { ...this.#stream, active: false };
+      throw new BrowserControlError('closed', 'Human actions did not drain; browser was quarantined.');
+    }
+
     let observation: BrowserObservation;
     try {
       observation = await this.observe();
@@ -411,30 +614,116 @@ export class BrowserController {
     if (this.#closed) throw new BrowserControlError('closed', 'Browser has been closed.');
   }
 
-  async #agentAction<T>(label: string, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  #humanAction(
+    label: string,
+    expected: BrowserActionExpectation | undefined,
+    operation: (signal: AbortSignal) => Promise<void>,
+  ): Promise<BrowserPageState> {
+    this.#ensureOpen();
+    this.#assertHuman(label);
+    const run = this.#humanChain.then(async () => {
+      this.#assertHuman(label);
+      await this.#assertExpectation(label, expected);
+      const id = 'human_' + String(++this.#actionSeq);
+      const internal = new AbortController();
+      let resolveDone: () => void = () => {};
+      const done = new Promise<void>(resolve => {
+        resolveDone = resolve;
+      });
+      const entry: InflightAction = { id, label, abort: internal, done, resolveDone };
+      this.#inflight.set(id, entry);
+      try {
+        await operation(internal.signal);
+        if (internal.signal.aborted) {
+          throw new BrowserControlError('transitioning', label + ' was interrupted by control handover.');
+        }
+        this.#revision += 1;
+        return await this.pageState();
+      } catch (error) {
+        if (internal.signal.aborted && !(error instanceof BrowserControlError)) {
+          throw new BrowserControlError('transitioning', label + ' was interrupted by control handover.');
+        }
+        throw error;
+      } finally {
+        this.#inflight.delete(id);
+        resolveDone();
+      }
+    });
+    this.#humanChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async #assertExpectation(label: string, expected: BrowserActionExpectation | undefined): Promise<void> {
+    if (expected === undefined) return;
+    if (expected.revision !== this.#revision) {
+      throw new BrowserControlError(
+        'stale-revision',
+        label + ' expected revision ' + String(expected.revision) + ' but current is ' + String(this.#revision) + '.',
+      );
+    }
+    if (expected.pageId !== undefined) {
+      const info = await this.#driver.pageInfo();
+      if (info.pageId !== expected.pageId) {
+        throw new BrowserControlError(
+          'stale-page',
+          label + ' expected page ' + String(expected.pageId) + ' but current is ' + String(info.pageId) + '.',
+        );
+      }
+    }
+  }
+
+  #validatePoint(x: number, y: number, operation: string): void {
+    const size = this.#driver.viewport();
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new BrowserControlError('invalid-action', operation + ' coordinates must be finite.');
+    }
+    if (x < 0 || y < 0 || x > size.width || y > size.height) {
+      throw new BrowserControlError('invalid-action', operation + ' coordinates are outside the viewport.');
+    }
+  }
+
+  async #agentAction<T>(
+    label: string,
+    action: (signal: AbortSignal) => Promise<T>,
+    externalSignal?: AbortSignal,
+    mutates = true,
+  ): Promise<T> {
     this.#ensureOpen();
     if (!this.#launched) throw new BrowserControlError('not-launched', 'Browser was not launched.');
+    if (externalSignal?.aborted === true) {
+      throw new BrowserControlError('cancelled', label + ' was cancelled before it started.');
+    }
     if (this.#control !== 'agent') {
       const code = this.#control === 'human' ? 'human-control' : 'transitioning';
       throw new BrowserControlError(code, label + ' was rejected because control is ' + this.#control + '.');
     }
     const id = 'action_' + String(++this.#actionSeq);
-    const abort = new AbortController();
+    const internal = new AbortController();
+    const signal = externalSignal === undefined
+      ? internal.signal
+      : AbortSignal.any([internal.signal, externalSignal]);
     let resolveDone: () => void = () => {};
     const done = new Promise<void>(resolve => {
       resolveDone = resolve;
     });
-    const entry: InflightAction = { id, label, abort, done, resolveDone };
+    const entry: InflightAction = { id, label, abort: internal, done, resolveDone };
     this.#inflight.set(id, entry);
     try {
-      const result = await action(abort.signal);
-      if (abort.signal.aborted) {
-        throw new BrowserControlError('human-control', label + ' was interrupted by human takeover.');
+      const result = await action(signal);
+      if (signal.aborted) {
+        if (internal.signal.aborted) {
+          throw new BrowserControlError('human-control', label + ' was interrupted by human takeover.');
+        }
+        throw new BrowserControlError('cancelled', label + ' was cancelled by the run.');
       }
+      if (mutates) this.#revision += 1;
       return result;
     } catch (error) {
-      if (abort.signal.aborted && !(error instanceof BrowserControlError)) {
-        throw new BrowserControlError('human-control', label + ' was interrupted by human takeover.');
+      if (signal.aborted && !(error instanceof BrowserControlError)) {
+        if (internal.signal.aborted) {
+          throw new BrowserControlError('human-control', label + ' was interrupted by human takeover.');
+        }
+        throw new BrowserControlError('cancelled', label + ' was cancelled by the run.');
       }
       throw error;
     } finally {

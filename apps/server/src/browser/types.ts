@@ -9,6 +9,31 @@
 
 export type BrowserControl = 'agent' | 'human' | 'draining' | 'releasing';
 
+export type BrowserPointerButton = 'left' | 'right' | 'middle';
+export type BrowserModifier = 'Alt' | 'Control' | 'Meta' | 'Shift';
+
+export interface BrowserClickOptions {
+  readonly button?: BrowserPointerButton;
+  readonly clickCount?: 1 | 2 | 3;
+  readonly modifiers?: readonly BrowserModifier[];
+}
+
+export interface BrowserPageState {
+  readonly revision: number;
+  readonly pageId: string | null;
+  readonly url: string;
+  readonly title: string;
+  readonly tabs: readonly BrowserTab[];
+  readonly viewport: { readonly width: number; readonly height: number };
+}
+
+export interface BrowserPageInfo {
+  readonly pageId: string | null;
+  readonly url: string;
+  readonly title: string;
+  readonly tabs: readonly BrowserTab[];
+}
+
 export interface BrowserTab {
   readonly pageId: string;
   readonly url: string;
@@ -151,10 +176,12 @@ export interface BrowserDriver {
   locate(selector: string, limit: number): Promise<readonly BrowserElementInfo[]>;
   downloads(): readonly BrowserDownload[];
 
+  pageInfo(): Promise<BrowserPageInfo>;
   elementCenter(selector: string): Promise<{ readonly x: number; readonly y: number }>;
-  humanClick(x: number, y: number): Promise<void>;
+  humanClick(x: number, y: number, options: BrowserClickOptions): Promise<void>;
   humanType(text: string): Promise<void>;
-  humanKey(key: string): Promise<void>;
+  humanKey(key: string, modifiers: readonly BrowserModifier[]): Promise<void>;
+  humanScroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void>;
 
   startScreencast(onFrame: (frame: BrowserScreencastFrame) => void): Promise<void>;
   stopScreencast(): Promise<void>;
