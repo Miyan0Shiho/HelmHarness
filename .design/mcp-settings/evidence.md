@@ -15,7 +15,7 @@
 | 第一轮审查 | .design/mcp-settings/review.md：lead 自审（本任务要求不转委派）；6 项问题：选择器高度、页头换行、审阅面板挡连接、缺少未信任提示、错误重复、缺少失败态证据 |
 | 轮间修改 | review1-before-connected.png → mcp-connected.png；review1-before-narrow.png → mcp-narrow-390.png；同时新增失败态截图 mcp-connect-error.png |
 | 第二轮审查 | .design/mcp-settings/review.md：修改后复看 6 张真实 DSH 截图，保留问题仅为原生 select 对长路径的截断，不影响操作 |
-| 性能 | settingsOpenMs=280（headless Chrome、1280×900、本地 loopback、同进程冷进入设置）；pluginBundleBytes=71059；见 apps/web/test-results/product-web/mcp-settings.json |
+| 性能 | settingsOpenMs=481（headless Chrome、1280×900、本地 loopback、同进程冷进入设置；前次运行 280，范围 280–481）；pluginBundleBytes=71496；见 apps/web/test-results/product-web/mcp-settings.json |
 | 运行证据 | apps/web/test-results/product-web/mcp-settings.json、mcp-host.jsonl、mcp-trace.zip、6 张截图 |
 
 ## 功能证据
