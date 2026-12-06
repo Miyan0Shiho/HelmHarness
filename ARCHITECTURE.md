@@ -40,7 +40,9 @@
 
 当前内核新增 `InstructionSource.load({sessionId, runId, signal})`。每个模型步骤在预算计算前读取一次宿主提供的有效项目规则和已激活技能；该快照同时用于本次预算与模型请求，与固定 systemPrompt 合并，不写进完整历史。前一步的 skill 激活可立即影响后一步；压缩仅改变历史投影，不会删除独立的有效指令。等待指令加载时收到取消，不能继续发模型请求。文件发现、作用域和 Skill 格式解析由服务适配器负责，内核不读文件或依赖特定 Skill 目录。
 
-当前工具结果可持久化 `contentBlocks` 和 `structuredContent`，保留文本回退并校验大小；完整SQLite历史与DSH投影保留丰富数据。当前DeepSeek适配仍将图像转为文本描述，真实图片wire投影正在补齐，不能据存储成功声称模型已经看到图片。MCP/Web适配器已合入并通过独立本地服务检查，应用装配仍在推进。
+当前工具结果可持久化 `contentBlocks` 和 `structuredContent`，保留有界文本回退；完整SQLite历史与DSH投影保留丰富数据。DeepSeek按模型能力发送tool图片块，未知模型默认只发文本，预算计入每图1024 token，适配器另限单图与整个JSON请求字节。base64不进入文本回退或摘要。`read_image`已接实际会话，MCP/Web已改为canonical富结果；Provider图片wire经loopback请求验证，未调用真实付费模型。
+
+搜索/抓取沿用当前模型设置的服务地址和origin绑定凭据，仍需工具审批。会话资源可为替换后的Runtime创建新工具组合，保留本地进程、技能与LSP管理器；旧待审工具继续绑定旧服务地址，凭据origin改变后旧调用不可取得新地址的key。后台任务按会话落私有有界磁盘spool，保留已存开头、计数未保存字节，服务close结束进程并清理该会话日志；它不宣称跨崩溃恢复任务。
 
 会话扩展由服务的SessionResources拥有，Runtime因模型设置替换时保留Skill激活、后台进程和LSP管理器。local、Skills、LSP与目标工具使用同一Composite；LSP按查询懒启动应用固定语言服务器/编译器，不默认执行工作目录内的tsserver或自动下载类型。关闭先停止回合，再释放各会话资源，即使某一步失败也继续尝试其余释放；复合工具目录只在显式list快照时更新，prepare不自行替换已发布的提供者。浏览器和桌面的应用装配仍在推进。
 

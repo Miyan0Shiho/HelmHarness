@@ -328,8 +328,10 @@ test('skill tool composes with local tools, respects cancellation and feeds the 
 
   const agents = new AgentsResolver({ workspaceRoot: workspace });
   const library = new SkillLibrary({ workspaceRoot: workspace, directories: [{ path: skills, source: 'project' }] });
-  const registry = createSkillToolRegistry({ skills: library, base: createLocalTools({ workspace }) });
-  assert.deepEqual(registry.list().map(definition => definition.name), ['list', 'read_file', 'write_file', 'shell', 'skill']);
+  const base = createLocalTools({ workspace });
+  const registry = createSkillToolRegistry({ skills: library, base });
+  assert.deepEqual(registry.list().filter(definition => definition.name !== 'skill'), base.list());
+  assert.equal(registry.list().filter(definition => definition.name === 'skill').length, 1);
 
   const cancelledPrepared = await prepareSkill(registry, 'cancelled', { name: 'delta' });
   const aborted = new AbortController();

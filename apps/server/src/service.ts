@@ -4,8 +4,9 @@ import {
   createDeepSeekProvider, createRuntime, type AgentRuntime, type CompactionHandle,
   type InstructionSource, type Provider, type RuntimeConfigOverrides, type ToolRegistry,
 } from '@helmharness/runtime';
-import { createCompositeTools, createLocalTools } from './tools/index.ts';
+import { createCompositeTools, createImageTools, createLocalTools } from './tools/index.ts';
 import { createLspTools } from './lsp/index.ts';
+import { createWebTools } from './web/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
 import { restoreSessionSkills } from './session-instructions.ts';
@@ -23,7 +24,7 @@ interface RuntimeEntry {
 }
 
 interface SessionResources {
-  readonly tools: ToolRegistry;
+  createTools(): ToolRegistry;
   readonly instructions: InstructionSource;
   close(): Promise<void>;
 }
@@ -130,13 +131,26 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const instructions = createInstructionSource({ agents, skills });
       const protectedPaths = [resolve(options.dataDir), join(defaultWorkspace, '.env'),
         join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])];
-      const local = createLocalTools({ workspace: record.cwd, protectedPaths });
+      const local = createLocalTools({ workspace: record.cwd, protectedPaths, dataDir: resolve(options.dataDir) });
+      const images = createImageTools({ workspace: record.cwd, protectedPaths });
       const lsp = createLspTools({ workspace: record.cwd, protectedPaths });
       extensions = {
-        tools: createCompositeTools([
-          local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
-          createGoalTools(goals, createDriverGoalControl(goalDriver)),
-        ]),
+        createTools() {
+          // A new Runtime gets the current endpoint, while durable session
+          // resources remain alive. Pending approvals keep their old registry.
+          const baseUrl = settings.view().provider.baseUrl;
+          const origin = new URL(baseUrl).origin;
+          const web = options.demo ? [] : [createWebTools({ baseUrl, credentials() {
+            if (!settings.view().hasApiKey) return null;
+            const current = settings.credentials();
+            if (new URL(current.provider.baseUrl).origin !== origin) return null;
+            return { apiKey: current.apiKey, origin };
+          } })];
+          return createCompositeTools([
+            local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
+            createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
+          ]);
+        },
         async close() {
           const results = await Promise.allSettled([local.close(), lsp.close()]);
           if (results.some(result => result.status === 'rejected')) {
@@ -157,7 +171,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       resources.set(id, extensions);
     }
     const runtime = createRuntime({
-      store, provider, tools: extensions.tools, instructions: extensions.instructions,
+      store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
       config: {
         ...options.runtimeConfig, model: view.provider.model,
         contextWindowTokens: view.provider.contextWindow,

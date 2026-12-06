@@ -293,7 +293,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'apply_patch',
-    description: 'Apply a standard unified diff to one or more workspace files with git apply. All files apply or none do. Requires user approval.',
+    description: 'Validate and apply a standard unified diff to workspace files with git apply after approval. Cancellation during application may leave partial changes; inspect the reported outcome before retrying.',
     inputSchema: APPLY_PATCH_SCHEMA,
     requiresApproval: true,
   },
@@ -305,7 +305,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'task_read',
-    description: 'Read a byte range of a background task output log without stopping it. Output beyond the retention cap is dropped from the front.',
+    description: 'Read a byte range of a background task output log without stopping it. The retained beginning remains readable; output beyond the retention cap is counted and discarded.',
     inputSchema: TASK_READ_SCHEMA,
     requiresApproval: false,
   },

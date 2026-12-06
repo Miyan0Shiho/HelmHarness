@@ -1,4 +1,5 @@
 export { PathGuard } from './path-guard.ts';
+export { createImageTools } from './image-tools.ts';
 export {
   CompositeToolRegistry,
   createCompositeTools,

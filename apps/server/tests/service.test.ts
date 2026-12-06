@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens,
   type AssistantMessage, type Provider, type ProviderEvent, type ProviderRequest, type ToolCall } from '@helmharness/runtime';
@@ -238,6 +239,81 @@ test('real service advertises semantic navigation and returns a cross-file defin
     assert.match(result.content, /types\.ts/);
     assert.match(result.content, /export function greet/);
     assert.equal(finished.approvals.length, 0);
+  } finally { await f.close(); }
+});
+
+test('service web tools follow configured endpoints and never send a new-origin key through an old approval', async () => {
+  const requests: { name: string; authorization: string | undefined }[] = [];
+  async function api(name: string) {
+    const server = createServer((request, reply) => {
+      requests.push({ name, authorization: request.headers.authorization });
+      request.resume();
+      reply.writeHead(200, { 'content-type': 'application/json' });
+      reply.end(JSON.stringify({ results: [{ title: name + ' source', url: 'https://source.example/' + name, snippet: 'Local fixture result.' }] }));
+    });
+    await new Promise<void>(resolve => { server.listen(0, '127.0.0.1', resolve); });
+    const address = server.address();
+    assert.ok(address !== null && typeof address !== 'string');
+    return { origin: 'http://127.0.0.1:' + address.port, async close() {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    } };
+  }
+  const a = await api('A');
+  const b = await api('B');
+  const f = await fixture();
+  try {
+    f.service.updateSettings({ provider: { baseUrl: a.origin }, apiKey: 'fixture-A-key' });
+    const { sessionId } = await f.service.createSession({});
+    async function search(id: string, beforeApproval?: () => void) {
+      f.provider.steps.push(response('', [{ id, name: 'web_search', argumentsJson: '{"query":"local fixture","count":1}' }]), response('Search checked.'));
+      await f.service.submit({ sessionId, requestId: id, text: 'Search local evidence.' });
+      const waiting = await until(f.service, sessionId, view => view.approvals.length === 1);
+      assert.ok(waiting.approvals[0]);
+      beforeApproval?.();
+      await f.service.approve({ approvalId: waiting.approvals[0].approvalId, decision: 'approve' });
+      const view = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+      const result = view.messages.find(message => message.role === 'tool' && message.toolCallId === id);
+      assert.ok(result?.role === 'tool');
+      return result;
+    }
+    const first = await search('search-A');
+    assert.equal(first.isError, false);
+    assert.match(first.content, /A source/);
+    assert.ok(first.structuredContent);
+    const oldApproval = await search('old-origin-approval', () => {
+      f.service.updateSettings({ provider: { baseUrl: b.origin }, apiKey: 'fixture-B-key' });
+    });
+    assert.equal(oldApproval.isError, true);
+    assert.deepEqual(requests, [{ name: 'A', authorization: 'Bearer fixture-A-key' }]);
+    const latest = await search('search-B');
+    assert.equal(latest.isError, false);
+    assert.match(latest.content, /B source/);
+    assert.deepEqual(requests, [
+      { name: 'A', authorization: 'Bearer fixture-A-key' }, { name: 'B', authorization: 'Bearer fixture-B-key' },
+    ]);
+    assert.ok(!JSON.stringify(await f.service.getSession({ sessionId })).includes('fixture-B-key'));
+  } finally { await f.close(); await a.close(); await b.close(); }
+});
+
+test('service read_image preserves image content in SQLite and the next model request without duplicating it in fallback', async () => {
+  const f = await fixture();
+  try {
+    const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    writeFileSync(join(f.directory, 'tiny.png'), image);
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [{ id: 'read-picture', name: 'read_image', argumentsJson: '{"path":"tiny.png"}' }]), response('Image received.'));
+    await f.service.submit({ sessionId, requestId: 'image-round', text: 'Inspect tiny.png.' });
+    const view = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    const stored = view.messages.find(message => message.role === 'tool' && message.toolCallId === 'read-picture');
+    assert.ok(stored?.role === 'tool');
+    assert.equal(stored.isError, false);
+    assert.ok(stored.contentBlocks?.[0]?.type === 'image');
+    assert.equal(stored.contentBlocks[0].data, image.toString('base64'));
+    assert.ok(!stored.content.includes(image.toString('base64')));
+    const outbound = f.provider.requests[1]?.messages.find(message => message.role === 'tool' && message.toolCallId === 'read-picture');
+    assert.ok(outbound?.role === 'tool');
+    assert.deepEqual(outbound.contentBlocks, stored.contentBlocks);
   } finally { await f.close(); }
 });
 

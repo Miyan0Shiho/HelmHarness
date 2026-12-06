@@ -46,6 +46,14 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 控制接口：`GET /api/sessions/:id/goal`返回当前未完成目标（或最近完成目标）及driver状态，读取不启动工作。`POST /api/sessions/:id/goal/control`接受`{goalId, action:"resume"|"pause"|"stop"}`；修改预算用`{goalId, action:"budget", expectedRevision, maxRounds}`，旧revision返回409。接口沿用本地Origin/Host准入和会话隔离。界面入口仍在开发，这些服务接口的受控验证不代表新版界面验收完成。
 
+### v0.2.0 图片、搜索与后台日志
+
+`read_image`读取工作区内PNG/JPEG/WebP/GIF，按文件头识别格式，单图上限4MiB，沿用路径保护；返回图片块及文件信息，文本中不重复base64。DeepSeek Flash的图片wire和预算已经接入；未知模型默认文本回退。图片写入工具历史不等于真实模型已识别内容，当前验证使用本地受控Provider/HTTP协议服务。
+
+正常会话包含需要审批的`web_search`和`web_fetch`，使用模型设置中的服务地址与已绑定origin的API key；不猜测其他环境凭据。变更地址后，旧待审调用不会携新origin的key发往旧地址；下一Runtime使用新配置。网关须实现对应Search/Fetch协议，否则返回可识别错误。demo不装配这两个网络工具。v0.2.0尚未调用真实付费Search/Fetch。
+
+`task_start/read/input/wait/stop/list`管理本会话后台进程，当前stdin为管道，不是PTY。日志位于数据目录`task-logs`下的私有会话目录，支持byte offset分页；每任务及会话有保留上限，已存开头可继续回读，超限后的输出计数但不保存，进程继续运行。取消等待不停止后台任务；明确停止或服务close结束进程，close清理本会话日志。补丁在审批后才运行git校验/应用；应用阶段取消不能保证回滚，需按返回信息检查磁盘状态。
+
 `.env.example` 列出配置变量；正常入口加载根 `.env`，key 只按已经绑定的 origin 使用，不读取 OPENAI_API_KEY 作猜测。首版 DeepSeek Chat Completions 显式采用配置的 effort 和输出预算，默认 low/8192。应用公开设置从不返回密钥。
 
 新实现使用数据目录中的 `settings-v1.json` 与 `harness-v2.sqlite`，不覆盖清理前的旧 settings.json/harness.sqlite。启动顺序是实例锁、业务库、恢复、监听；不要删除 instance-lock.sqlite 以绕过单实例保护。显式 demo 使用独立默认目录 `.helmharness-demo` 且不加载根 `.env`，受控模型结果不作为真实 API 验收。
