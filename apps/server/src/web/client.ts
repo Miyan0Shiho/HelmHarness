@@ -122,8 +122,9 @@ export class WebApiClient {
   constructor(config: ResolvedWebToolsConfig) {
     this.#config = config;
     const root = config.baseUrl.endsWith('/') ? config.baseUrl : config.baseUrl + '/';
-    this.#searchUrl = new URL('v1/tools/search', root).toString();
-    this.#fetchUrl = new URL('v1/tools/fetch', root).toString();
+    const prefix = new URL(root).pathname.endsWith('/v1/') ? '' : 'v1/';
+    this.#searchUrl = new URL(prefix + 'tools/search', root).toString();
+    this.#fetchUrl = new URL(prefix + 'tools/fetch', root).toString();
   }
 
   get endpointOrigin(): string {

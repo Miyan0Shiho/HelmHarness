@@ -7,7 +7,7 @@
 ```ts
 const web = createWebTools({
   credentials: () => ({ apiKey, origin }), // 每次请求重新读取；不要回退到 env/.env
-  // baseUrl 默认 https://api.deepseek.com
+  // baseUrl 默认 https://api.deepseek.com，也支持模型设置常用的 /v1 结尾。
 });
 ```
 

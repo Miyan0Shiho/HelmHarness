@@ -174,6 +174,19 @@ test('defines approval-gated web tools and validates input before network I/O', 
   assert.equal(fixture.requests.length, 0);
 });
 
+test('a versioned model base URL does not duplicate v1 in search and fetch paths', async () => {
+  const fixture = await startFixture((request, response) => json(response, 200,
+    request.url?.endsWith('/search') ? { results: [] } : { title: 'Page', content: 'Local content.' }));
+  const registry = createWebTools({
+    baseUrl: fixture.baseUrl + '/gateway/v1/', credentials: () => credential(fixture), minRequestIntervalMs: 0,
+  });
+  const search = await callTool(registry, 'web_search', { query: 'local' });
+  const fetched = await callTool(registry, 'web_fetch', { url: 'https://example.com/page' });
+  assert.equal(search.isError, false, search.content);
+  assert.equal(fetched.isError, false, fetched.content);
+  assert.deepEqual(fixture.requests.map(request => request.path), ['/gateway/v1/tools/search', '/gateway/v1/tools/fetch']);
+});
+
 test('is explicitly unavailable without a credential and never falls back to environment keys', async () => {
   const fixture = await startFixture((_request, response) => json(response, 200, { results: [] }));
   const registry = createWebTools({
