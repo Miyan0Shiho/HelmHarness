@@ -40,7 +40,11 @@
 export PATH=/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin:$PATH
 node --test tests/goal-unit.ts       # 纯状态/契约
 node tests/goal-controls.ts          # 真实 DSH shell + 受控 goal fixture
-node tests/goal-real-backend.ts      # 真实 Service/SQLite/DSH，demo provider，无产品模型
+node tests/goal-real-backend.ts      # 真实 Service/Runtime/SQLite/DSH/driver，受控 Provider，真实进程重启
 ```
 
-证据在 `test-results/goal-controls/`（截图、trace、host log、goal-evidence.json）与 `test-results/goal-real-backend/`。受控 fixture 证明 UI 状态与竞态；真 backend smoke 只覆盖无目标读取、GOAL_NOT_FOUND 与真实 shell 渲染，活跃目标的 driver 行为由服务负责人验证。
+真实后端入口需要先在仓库根完成 `pnpm install --frozen-lockfile`、`pnpm --filter @helmharness/runtime build`，并在 `apps/web` 安装锁定依赖和构建。它通过 `tests/goal-real-host.ts` 启动两个独立的真实应用进程，共用隔离 SQLite；只有 Provider 是脚本，不调用产品模型，不读取根 `.env`，不访问正常 4317 实例。
+
+证据在 `test-results/goal-controls/`（受控 REST fixture 的截图、trace、host log）和 `test-results/goal-real-backend/<UTC时间>/`（真实后端的 `real-evidence.json`、Provider 事件、7张截图、重启前后 trace）。后者从真实对话发出明确请求，由 Runtime 实际执行 `create_goal` 并开启 driver；用原生控件暂停、恢复、改预算与停止，核对 Provider 的 AbortSignal 和停止后无迟到续行；更换进程后验证 active 目标/预算/轮次恢复而 driver 未激活，显式恢复后经 `get_goal` / `update_goal` 写入完成摘要与证据。没有直接 seed 目标库或用 debug setter 替代控制。截图等待有限进场动画结束，保留无限状态脉冲。
+
+这条验收覆盖真实工作台与运行机制，不能证明真实模型会正确识别创建意图或自主判断完成。目标工具本身免审批，其他工具的审批、窄屏/深浅主题、并发/409/断网恢复仍分别由服务端与 `goal-controls.ts` 的专项路径覆盖。一次通过不是任意输入或时序的普遍证明。
