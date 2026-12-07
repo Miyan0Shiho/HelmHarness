@@ -20,6 +20,9 @@
  *   POST /api/sessions/:id/desktop/recover
  *     body DesktopRecoverAction
  *     -> 200 DesktopActionResponse
+ *   POST /api/sessions/:id/desktop/permissions
+ *     body DesktopPermissionsAction
+ *     -> 200 DesktopPermissionsResponse (starts helper; never prompts)
  *
  * Reading these endpoints and preparing desktop tools never starts or connects
  * the native helper. Permission probes are explicit operations. Human control
@@ -121,6 +124,24 @@ export interface DesktopRecoverAction {
   readonly requestId: string;
 }
 
+export interface DesktopPermissionsAction {
+  readonly requestId: string;
+}
+
+/** A read-only native probe. It never asks macOS to grant permission. */
+export interface DesktopPermissionsView {
+  readonly accessibility: boolean;
+  readonly screenRecording: boolean;
+  readonly sessionLocked: boolean | null;
+  readonly platform: 'darwin';
+  readonly helperPid?: number;
+  readonly helperPath?: string;
+  readonly settings: {
+    readonly accessibility: string;
+    readonly screenRecording: string;
+  };
+}
+
 export type DesktopActionResponse =
   | {
     readonly requestId: string;
@@ -136,6 +157,10 @@ export type DesktopActionResponse =
     readonly session?: DesktopSessionView;
   };
 
+export type DesktopPermissionsResponse =
+  | { readonly requestId: string; readonly accepted: true; readonly permissions: DesktopPermissionsView }
+  | Extract<DesktopActionResponse, { readonly accepted: false }>;
+
 export function desktopStatePath(): string {
   return '/api/desktop';
 }
@@ -150,6 +175,10 @@ export function desktopControlPath(sessionId: string): string {
 
 export function desktopRecoverPath(sessionId: string): string {
   return desktopSessionPath(sessionId) + '/recover';
+}
+
+export function desktopPermissionsPath(sessionId: string): string {
+  return desktopSessionPath(sessionId) + '/permissions';
 }
 
 const MODES: readonly string[] = ['agent', 'human', 'draining', 'releasing'];
@@ -260,6 +289,25 @@ export function isDesktopActionResponse(value: unknown): value is DesktopActionR
   if (value['view'] !== undefined && !isDesktopManagerView(value['view'])) return false;
   if (value['session'] !== undefined && !isDesktopSessionView(value['session'])) return false;
   return true;
+}
+
+export function isDesktopPermissionsView(value: unknown): value is DesktopPermissionsView {
+  if (!isRecord(value) || !isRecord(value['settings'])) return false;
+  return typeof value['accessibility'] === 'boolean'
+    && typeof value['screenRecording'] === 'boolean'
+    && (value['sessionLocked'] === null || typeof value['sessionLocked'] === 'boolean')
+    && value['platform'] === 'darwin'
+    && (value['helperPid'] === undefined || isNonNegativeInteger(value['helperPid']))
+    && (value['helperPath'] === undefined || isNonEmptyString(value['helperPath']))
+    && typeof value['settings']['accessibility'] === 'string'
+    && typeof value['settings']['screenRecording'] === 'string';
+}
+
+export function isDesktopPermissionsResponse(value: unknown): value is DesktopPermissionsResponse {
+  if (!isRecord(value) || !isNonEmptyString(value['requestId'])) return false;
+  return value['accepted'] === true
+    ? isDesktopPermissionsView(value['permissions'])
+    : isDesktopActionResponse(value);
 }
 
 /** Map a server error code to the wire vocabulary without importing server code. */

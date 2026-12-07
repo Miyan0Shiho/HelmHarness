@@ -13,6 +13,7 @@ import {
   type DesktopActionResponse,
   type DesktopErrorCode,
   type DesktopManagerView,
+  type DesktopPermissionsResponse,
   type DesktopSessionView,
 } from '../../../web/shared/desktop-contract.ts';
 import type {
@@ -97,6 +98,25 @@ export function registerDesktopRoutes(app: FastifyInstance, manager: DesktopMana
       const record = await options.resolveSession?.(sessionId);
       manager.session(record ?? { sessionId });
       return accepted(parsed.data.requestId, manager.state(), sessionId);
+    } catch (error) {
+      return sendFailure(reply, parsed.data.requestId, error, manager.state(), sessionId);
+    }
+  });
+
+  app.post('/api/sessions/:id/desktop/permissions', async (request, reply) => {
+    const sessionId = SessionParams.parse(request.params).id;
+    const requestId = requestIdOf(request.body);
+    const parsed = RecoverBody.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send(rejection(requestId, 'invalid_action', 'Desktop permission probe body is invalid.'));
+    }
+    const session = await ensureSession(sessionId);
+    if (session === null) {
+      return reply.code(404).send(rejection(requestId, 'unknown_session', 'Session does not exist.'));
+    }
+    try {
+      return { requestId: parsed.data.requestId, accepted: true,
+        permissions: await manager.permissions(sessionId) } satisfies DesktopPermissionsResponse;
     } catch (error) {
       return sendFailure(reply, parsed.data.requestId, error, manager.state(), sessionId);
     }
