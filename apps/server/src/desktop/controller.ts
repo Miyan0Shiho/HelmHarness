@@ -618,18 +618,20 @@ export class DesktopController {
       }
       return result;
     } catch (error) {
-      if (abort.signal.aborted && !(error instanceof DesktopError && error.code === 'DESKTOP_CANCELLED')) {
-        throw new DesktopError('DESKTOP_CANCELLED',
+      const interrupted = error instanceof DesktopError &&
+        (error.code === 'DESKTOP_CANCELLED' || error.code === 'DESKTOP_OUTCOME_UNKNOWN' || error.code === 'DESKTOP_TIMEOUT');
+      const failure = abort.signal.aborted && !interrupted
+        ? new DesktopError('DESKTOP_CANCELLED',
           label + ' was interrupted; its side effects may be partial. Observe before deciding what to do.',
-          { method: label, outcome: 'partial-or-unknown' });
-      }
-      if (error instanceof DesktopError &&
-          (error.code === 'DESKTOP_CANCELLED' || error.code === 'DESKTOP_OUTCOME_UNKNOWN' || error.code === 'DESKTOP_TIMEOUT')) {
+          { method: label, outcome: 'partial-or-unknown' })
+        : error;
+      if (failure instanceof DesktopError &&
+          (failure.code === 'DESKTOP_CANCELLED' || failure.code === 'DESKTOP_OUTCOME_UNKNOWN' || failure.code === 'DESKTOP_TIMEOUT')) {
         const released = await this.releaseHeldInputs();
-        throw new DesktopError(error.code, error.message,
-          { ...error.details, releasedInputs: released });
+        throw new DesktopError(failure.code, failure.message,
+          { ...failure.details, releasedInputs: released });
       }
-      throw error;
+      throw failure;
     } finally {
       signal.removeEventListener('abort', forward);
       this.#inflight.delete(id);
