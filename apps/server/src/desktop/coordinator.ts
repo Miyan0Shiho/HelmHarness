@@ -229,6 +229,12 @@ export class DesktopManager {
     return this.#sessions.get(sessionId)?.view() ?? null;
   }
 
+  /** Explicit read-only probe; ordinary state reads stay disconnected. */
+  async permissions(sessionId: string): Promise<DesktopPermissionState> {
+    this.#ensureOpen();
+    return await this.#requireSession(sessionId).controller.permissions();
+  }
+
   state(): DesktopManagerState {
     return {
       mode: this.#mode,
