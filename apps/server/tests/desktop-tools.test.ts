@@ -7,11 +7,33 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { JsonObject, PreparedToolCall, ToolExecutionContext, ToolResult } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
 import { DesktopController } from '../src/desktop/controller.ts';
+import { DesktopError } from '../src/desktop/types.ts';
 import { createDesktopTools, type DesktopToolRegistry } from '../src/desktop/tools.ts';
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-desktop-helper.mjs', import.meta.url));
 const created: { controller: DesktopController; dir: string; runtime: string }[] = [];
 const saved = new Map<string, string | undefined>();
+
+test('unacknowledged cancellation keeps its uncertain outcome and releases prior held inputs', async () => {
+  const { controller, log } = makeSession({ FAKE_DELAY_MS: '800', FAKE_IGNORE_CANCEL: '1' });
+  await controller.getApp('Fixture App');
+  const observed = await controller.observe({ appHandle: 'app-1' });
+  await controller.keyEvent('app-1', 'a', 'down', { signal: new AbortController().signal });
+  const abort = new AbortController();
+  const outcome = controller.click({ appHandle: 'app-1', windowId: '101', x: 10, y: 10,
+    revision: observed.revision }, { signal: abort.signal }).then(() => null, error => error);
+  const started = Date.now();
+  while (!readFileSync(log, 'utf8').includes('"method":"click"')) {
+    assert.ok(Date.now() - started < 2000);
+    await delay(5);
+  }
+  abort.abort();
+  const error: unknown = await outcome;
+  assert.ok(error instanceof DesktopError);
+  assert.equal(error.code, 'DESKTOP_OUTCOME_UNKNOWN');
+  assert.deepEqual(error.details.releasedInputs, ['key:a']);
+  assert.ok(readFileSync(log, 'utf8').includes('"method":"releaseHeldInputs"'));
+});
 
 function setEnv(name: string, value: string): void {
   if (!saved.has(name)) saved.set(name, process.env[name]);
