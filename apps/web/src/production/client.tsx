@@ -30,6 +30,7 @@ import {
   type SettingsView,
 } from './api.ts'
 import { GoalControl } from '../goals/GoalControl.tsx'
+import { DesktopControl } from '../desktop/DesktopControl.tsx'
 
 interface SlotsApi {
   inject(name: string, callback: () => (() => void) | Iterable<() => void>): () => void
@@ -789,6 +790,11 @@ export function apply(context: HarnessContext): void {
     id: 'helmharness-goal',
     order: 38,
   }, GoalControl))
+  context.slots.inject('conversation.session.header.utilities', () => context.slots.register({
+    name: 'conversation.session.header.utilities',
+    id: 'helmharness-desktop',
+    order: 37,
+  }, DesktopControl))
   context.slots.inject('conversation.header.leading', () => context.slots.register({
     name: 'conversation.header.leading',
   }, NewSessionAction))
