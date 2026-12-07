@@ -73,14 +73,20 @@ export async function createApplication(options: ApplicationOptions) {
       },
       close(): Promise<void> {
         closing ??= (async () => {
-          try { await app.close(); }
-          finally {
-            try { await activeBackend.dispose?.(); }
-            finally {
-              try { await activeService.close(); }
-              finally { database.close(); }
-            }
-          }
+          // A live HTTP handler may be waiting for MCP discovery. Cancel
+          // service work while HTTP drains, so neither waits on the other.
+          const outcomes = await Promise.allSettled([
+            Promise.resolve().then(() => activeService.close()).finally(() => {
+              app.server.closeIdleConnections();
+            }),
+            Promise.resolve().then(() => app.close()),
+            Promise.resolve().then(() => activeBackend.dispose?.()),
+          ]);
+          // Keep storage open until every owner has finished its cleanup.
+          try {
+            const failed = outcomes.find(outcome => outcome.status === 'rejected');
+            if (failed?.status === 'rejected') throw failed.reason;
+          } finally { database.close(); }
         })();
         return closing;
       },
