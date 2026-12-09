@@ -581,7 +581,7 @@ export function GoalControl({ sessionId, useSession }: GoalControlProps): ReactN
     })
   }
 
-  const chipLabel = '目标'
+  const chipLabel = goal === null ? '目标' : compact ? meta.label : '目标 · ' + meta.label
   const chipTitle = goal === null
     ? '持续目标：无目标'
     : '持续目标：' + meta.label + (armed ? '，自动续行已开启' : '，自动续行未开启') + '，' + String(goal.roundsUsed) + '/' + String(goal.maxRounds) + ' 轮'

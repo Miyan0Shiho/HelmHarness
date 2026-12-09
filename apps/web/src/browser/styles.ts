@@ -225,14 +225,35 @@ export const BROWSER_PANEL_CSS = `
   justify-content: center;
   flex: 1 1 auto;
   min-height: 0;
-  padding: 26px 12px 12px;
+  padding: 42px 12px 12px;
   overflow: hidden;
   background: var(--hhb-stage);
 }
-.hhb-readout {
+.hhb-viewTools {
   position: absolute;
   top: 8px;
   right: 12px;
+  left: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.hhb-scaleOptions { display: inline-flex; border: 1px solid var(--hhb-line); border-radius: 6px; overflow: hidden; }
+.hhb-scaleOptions button, .hhb-panToggle {
+  min-height: 26px;
+  padding: 0 9px;
+  border: 0;
+  background: var(--hhb-surface);
+  color: var(--hhb-ink-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.hhb-scaleOptions button + button { border-left: 1px solid var(--hhb-line); }
+.hhb-panToggle { border: 1px solid var(--hhb-line); border-radius: 6px; }
+.hhb-scaleOptions button[aria-pressed="true"], .hhb-panToggle[aria-pressed="true"] { color: var(--hhb-ink); background: var(--dsw-alias-bg-layer-2, #e9ebee); font-weight: 600; }
+.hhb-scaleOptions button:disabled { opacity: 0.45; cursor: default; }
+.hhb-readout {
+  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -246,14 +267,13 @@ export const BROWSER_PANEL_CSS = `
 .hhb-readoutDot { width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: 0.55; }
 .hhb-stageBody {
   position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  overflow: auto;
   width: 100%;
   height: 100%;
   min-width: 0;
   min-height: 0;
 }
+.hhb-frameCanvas { display: flex; align-items: center; justify-content: center; min-width: 100%; min-height: 100%; width: max-content; }
 .hhb-frame {
   position: relative;
   flex: 0 0 auto;
@@ -284,6 +304,8 @@ export const BROWSER_PANEL_CSS = `
   touch-action: none;
   cursor: default;
 }
+.hhb-overlay[data-moving="true"] { cursor: grab; }
+.hhb-overlay[data-moving="true"]:active { cursor: grabbing; }
 .hhb-framePlaceholder {
   display: flex;
   flex-direction: column;
@@ -467,9 +489,9 @@ export const BROWSER_PANEL_CSS = `
 @container (max-width: 440px) {
   .hhb-toolbar { flex-wrap: wrap; padding-bottom: 8px; }
   .hhb-addressWrap { order: 10; flex: 1 0 100%; margin: 4px 0 0; }
-  .hhb-stage { padding: 24px 8px 8px; }
-  .hhb-stageBody { align-items: flex-start; }
-  .hhb-readout { right: 8px; }
+  .hhb-stage { padding: 42px 8px 8px; }
+  .hhb-frameCanvas { align-items: flex-start; }
+  .hhb-viewTools { right: 8px; left: 8px; }
   .hhb-status { flex-wrap: wrap; row-gap: 8px; }
   .hhb-statusRight { width: 100%; margin-left: 0; justify-content: flex-end; }
   .hhb-controlButton { flex: 1 1 auto; }

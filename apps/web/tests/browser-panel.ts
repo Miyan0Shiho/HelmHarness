@@ -173,6 +173,7 @@ async function main(): Promise<void> {
   let expectingRejectedAction = false
   const screenshots: string[] = []
   const metrics: Record<string, number> = {}
+  let remoteActions = 0
   const evidence: Record<string, unknown> = { kind: 'browser-panel-fixture', host: host.url, startedAt: new Date().toISOString() }
 
   try {
@@ -180,6 +181,7 @@ async function main(): Promise<void> {
     context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' })
     await context.tracing.start({ screenshots: true, snapshots: true })
     const page = await context.newPage()
+    page.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/browser/actions')) remoteActions += 1 })
     page.on('console', message => {
       if (message.type() !== 'error') return
       const text = message.text()
@@ -434,6 +436,91 @@ async function main(): Promise<void> {
     assert(await page.locator('[data-browser-address]').isVisible(), 'narrow overview keeps the address field')
     await capture('14-narrow.png')
 
+    // 100% is a local viewing scale. Moving the view must not become a page
+    // action, while a click after panning must still hit the viewport target.
+    if (await page.locator('[data-browser-panel]').getAttribute('data-control') !== 'human') {
+      await page.locator('[data-browser-control-action="takeover"]').click()
+      await waitControl(page, 'human')
+      await waitObservation(page)
+    }
+    await page.locator('[data-browser-address]').fill(host.url + '/__browser/page')
+    await page.locator('[data-browser-address]').press('Enter')
+    await waitObservation(page)
+    await page.locator('[data-browser-scale="actual"]').click()
+    const actualFrame = await page.locator('[data-browser-frame]').boundingBox()
+    assert(actualFrame !== null && actualFrame.width === 1024 && actualFrame.height === 700, '100% preserves viewport CSS-pixel size')
+    assert(await page.locator('[data-browser-move-view]').getAttribute('aria-pressed') === 'true', '100% initially offers local movement')
+    const stage = await page.locator('[data-browser-view-scroll]').boundingBox()
+    assert(stage !== null, 'viewing region is visible')
+    await capture('16-narrow-actual.png')
+    const localStarted = Date.now()
+    const beforeLocal = await debug(host.url, sessionB)
+    const beforeLocalActions = remoteActions
+    await page.mouse.move(stage.x + stage.width * 0.8, stage.y + stage.height * 0.55)
+    await page.mouse.down()
+    await page.mouse.move(stage.x + stage.width * 0.25, stage.y + stage.height * 0.3, { steps: 8 })
+    await page.mouse.up()
+    await page.mouse.wheel(90, 70)
+    await page.waitForTimeout(100)
+    const moved = await page.locator('[data-browser-view-scroll]').evaluate(element => ({ left: element.scrollLeft, top: element.scrollTop }))
+    assert(moved.left > 100 && moved.top > 0, 'pointer drag and wheel move the local view')
+    assert(remoteActions === beforeLocalActions, 'local movement sends no browser actions')
+    assert((await debug(host.url, sessionB)).scrollY === beforeLocal.scrollY, 'local movement does not scroll the remote page')
+
+    const revealBox = async (box: { x: number; y: number; width: number; height: number }): Promise<void> => {
+      await page.locator('[data-browser-overlay]').focus()
+      for (let attempt = 0; attempt < 18; attempt += 1) {
+        const rect = await page.locator('[data-browser-frame]').boundingBox()
+        assert(rect !== null, 'actual-size image remains present')
+        const x = rect.x + box.x + box.width / 2
+        const y = rect.y + box.y + box.height / 2
+        const key = x < stage.x + 20 ? 'ArrowLeft' : x > stage.x + stage.width - 20 ? 'ArrowRight'
+          : y < stage.y + 20 ? 'ArrowUp' : y > stage.y + stage.height - 20 ? 'ArrowDown' : undefined
+        if (key === undefined) return
+        await page.keyboard.press(key)
+      }
+      throw new Error('local keyboard movement did not reveal the page target')
+    }
+    const boxes = (await debug(host.url, sessionB)).boxes
+    assert(boxes !== null, 'actual fixture reports interactive targets')
+    await revealBox(boxes.primary)
+    assert(remoteActions === beforeLocalActions, 'local arrow movement sends no page keys')
+    await page.keyboard.press('Escape')
+    assert(await page.locator('[data-browser-panel]').getAttribute('data-moving-view') === 'false', 'Escape exits local movement')
+    assert(remoteActions === beforeLocalActions, 'exiting local movement does not send Escape to the page')
+    const pannedClickStamp = await frameCapturedAt(page)
+    await clickBox(page, boxes.primary)
+    await waitFrameAfter(page, pannedClickStamp)
+    await waitObservation(page)
+    assert((await debug(host.url, sessionB)).clicks === beforeLocal.clicks + 1, 'click after local panning hits the actual viewport target')
+    await page.locator('[data-browser-move-view]').click()
+    await revealBox(boxes.note)
+    await page.locator('[data-browser-move-view]').click()
+    await clickBox(page, boxes.note)
+    await waitObservation(page)
+    await page.keyboard.insertText('100% 可读输入')
+    await page.waitForTimeout(150)
+    await waitObservation(page)
+    assert((await debug(host.url, sessionB)).inputValue.includes('100% 可读输入'), 'typed text reaches the field after panning')
+    await capture('17-narrow-actual-input.png')
+    const remoteScrollBefore = (await debug(host.url, sessionB)).scrollY
+    await page.mouse.move(stage.x + stage.width * 0.5, stage.y + stage.height * 0.5)
+    await page.mouse.wheel(0, 260)
+    await page.waitForTimeout(150)
+    await waitObservation(page)
+    assert((await debug(host.url, sessionB)).scrollY > remoteScrollBefore, 'wheel returns to the remote page when movement is off')
+    metrics.actualSizeInteractionMs = Date.now() - localStarted
+    metrics.actualFrameWidth = actualFrame.width
+    metrics.localPanLeft = moved.left
+    metrics.localPanTop = moved.top
+    evidence.readableScale = { scale: 1, localMovementHasNoRemoteActions: true, escapeExitsLocally: true, pannedClick: true, pannedInput: true, remoteWheel: true }
+    await page.locator('[data-browser-scale="fit"]').click()
+    const refit = await page.locator('[data-browser-frame]').boundingBox()
+    assert(refit !== null && refit.width <= 390, 'returning to overview fits the panel again')
+    assert(await page.locator('[data-browser-panel]').getAttribute('data-moving-view') === 'false', 'overview exits local movement')
+    const resetScroll = await page.locator('[data-browser-view-scroll]').evaluate(element => ({ left: element.scrollLeft, top: element.scrollTop }))
+    assert(resetScroll.left === 0 && resetScroll.top === 0, 'returning to overview resets the local crop')
+
     await page.setViewportSize({ width: 360, height: 800 })
     await page.waitForTimeout(700)
     const narrow360 = await page.evaluate(() => {
@@ -452,6 +539,12 @@ async function main(): Promise<void> {
     assert(narrow360.frameWidth > 280, '360px page frame keeps a usable width')
     assert(narrow360.controlWidth > 100, '360px takeover control stays a full-width target')
     await capture('15-narrow-360.png')
+    await page.locator('[data-browser-scale="actual"]').click()
+    const actual360 = await page.locator('[data-browser-frame]').boundingBox()
+    assert(actual360 !== null && actual360.width === 1024, '360px layout also offers the readable 100% scale')
+    assert(await page.evaluate(() => document.documentElement.scrollWidth) <= 360, 'actual-size content stays inside the 360px scroll region')
+    await capture('18-narrow-360-actual.png')
+    await page.locator('[data-browser-scale="fit"]').click()
 
     const resourceTiming = await page.evaluate(() => performance.getEntriesByType('resource')
       .filter(entry => entry.name.includes('/browser'))
@@ -465,7 +558,7 @@ async function main(): Promise<void> {
     evidence.screenshots = screenshots
     evidence.consoleErrors = consoleErrors
     evidence.pageErrors = pageErrors
-    evidence.conclusion = 'passed (UI + controlled fixture backend; production BrowserController still pending main integration)'
+    evidence.conclusion = 'passed (real DSH UI + controlled local browser fixture; production BrowserController not exercised by this test)'
 
     assert(consoleErrors.length === 0, 'no console errors: ' + consoleErrors.join(' | '))
     assert(pageErrors.length === 0, 'no page errors: ' + pageErrors.join(' | '))
