@@ -2,6 +2,7 @@
  * Persisted conversation history and the subset exposed to a model provider.
  * Reasoning is kept separate from assistant content and never merged into it.
  */
+import { z } from 'zod';
 import type { JsonValue } from './json.js';
 import type { ToolContentBlock } from './tool-content.js';
 
@@ -14,9 +15,17 @@ export interface ToolCall {
   readonly argumentsJson: string;
 }
 
+/** Host-supplied display metadata. The complete content remains model/audit input. */
+export const UserMessageOriginSchema = z.object({
+  kind: z.literal('automation'),
+  label: z.string().trim().min(1).max(120).regex(/^[^\u0000-\u001f\u007f]+$/u),
+}).strict().readonly();
+export type UserMessageOrigin = z.infer<typeof UserMessageOriginSchema>;
+
 export interface UserMessage {
   readonly role: 'user';
   readonly content: string;
+  readonly origin?: UserMessageOrigin | undefined;
 }
 
 export interface AssistantMessage {
