@@ -1,5 +1,5 @@
 import type {
-  ApprovalRequest, CompactionCheckpoint, HistoryMessage, RunRecord, StoredRuntimeEvent,
+  ApprovalRequest, CompactionCheckpoint, HistoryMessage, RunRecord, StoredRuntimeEvent, SubmitInput,
 } from '@helmharness/runtime';
 import type { SessionRecord } from './storage/index.ts';
 import type { SettingsStore } from './settings.ts';
@@ -65,7 +65,7 @@ export interface HarnessService {
   events(input: { readonly sessionId: string; readonly afterSeq?: number; readonly limit?: number }): Promise<readonly StoredRuntimeEvent[]>;
   getGoal(input: { readonly sessionId: string }): Promise<GoalView>;
   controlGoal(input: GoalControlInput): Promise<GoalView>;
-  submit(input: { readonly sessionId: string; readonly requestId: string; readonly text: string }): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
+  submit(input: SubmitInput): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
   /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
   cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;
   approve(input: { readonly approvalId: string; readonly decision: 'approve' | 'deny' }): Promise<void>;

@@ -66,6 +66,7 @@ await compaction.done;
 - **DeepSeek 请求参数**：`createDeepSeekProvider` 快照 `reasoningEffort`（默认 `low`）、`maxOutputTokens`（默认 `8192`）与 `thinking`（默认 `enabled`），并以 `reasoning_effort`、`max_tokens`、顶层 `thinking:{type}` 发送；非法值在构造时被 Zod 拒绝。请求携带 tools 时，所有历史 assistant 轮（包括没有工具调用的轮次）的 `reasoning_content` 都会回传；不带 tools 时不回传。
 - **ToolRegistry**：`list` 声明 `inputSchema` 与 `requiresApproval`；`prepare` 只做无副作用归一化。Runtime 在副作用前校验工具名、唯一 id、完整 JSON、JSON Schema，持久化 `tool.started`，然后执行。
 - **事件**：`message.user`、`message.assistant`、`tool.finished` 是完整历史；`assistant.delta` 仅用于流式展示；`run.status` 终态后迟到结果被丢弃。`message.user.requestId?`、`message.assistant.model?/providerId?` 是可选 journal 身份字段，由 Runtime 发射，旧历史无需这些字段。
+- **宿主消息来源**：可信宿主可在 `submit` 中设置可选 `origin: { kind: 'automation', label }`；Runtime 校验并快照标签，与原始 `content` 一起持久化。标签仅供展示，Provider、token 估算和压缩仍使用完整正文。HTTP/DSH 等外部适配器不能转发调用者提供的来源；旧消息缺少 `origin` 时保持原文。
 - **Compaction**：完整历史保留在 Store，`compaction.completed` 事件携带检查点；模型可见历史 = 摘要 system message + `cutIndex` 之后的最近消息。摘要失败/为空/未缩小/取消都不替换检查点。
 - **自动上下文预算**：每次 provider 调用前估算投影 + system instructions + tool schemas，并扣除 `reservedOutputTokens` 与 `contextSafetyMarginTokens`。超预算时在同一 run 内自动压缩一次：只在闭合工具边界切分，更新持久 checkpoint 后用 summary + 近期尾部继续；取消 run 会同时中止摘要。无法缩小/摘要失败/压缩后仍超预算时以 `CONTEXT_BUDGET_EXCEEDED` 失败，不会盲发超限请求或无限重试。
 - **摘要请求预算**：manual 与 auto 共用 `summarizeBounded`；前缀滚动为多个摘要请求，每段都按 `instructions + messages` 校验预算。超大单条消息拆为带续段标记的片段，旧 summary 用 omission 标记限幅，最多 64 段；任何中间失败都不写 checkpoint。

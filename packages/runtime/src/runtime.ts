@@ -17,7 +17,9 @@ import type {
   ToolCall,
   ToolMessage,
   UserMessage,
+  UserMessageOrigin,
 } from './domain/messages.js';
+import { UserMessageOriginSchema } from './domain/messages.js';
 import { ProviderError, RuntimeError, isAbortError, serializeError } from './domain/errors.js';
 import { assertAssistantMessage } from './domain/assistant-turn.js';
 import type { SessionSnapshot, Store } from './ports/store.js';
@@ -89,6 +91,8 @@ export interface SubmitInput {
   readonly sessionId: string;
   readonly requestId: string;
   readonly text: string;
+  /** Trusted host metadata; external transports must not forward caller-supplied origins. */
+  readonly origin?: UserMessageOrigin;
 }
 
 export interface RunHandle {
@@ -273,6 +277,14 @@ export class AgentRuntime {
     requireNonEmpty(input.sessionId, 'sessionId');
     requireNonEmpty(input.requestId, 'requestId');
     requireNonEmpty(input.text, 'text');
+    const parsedOrigin = input.origin === undefined ? undefined : UserMessageOriginSchema.safeParse(input.origin);
+    if (parsedOrigin !== undefined && !parsedOrigin.success) {
+      throw new RuntimeError('INVALID_INPUT', 'Message origin must have a bounded automation label.');
+    }
+    const userMessage: UserMessage = {
+      role: 'user', content: input.text,
+      ...(parsedOrigin?.success ? { origin: parsedOrigin.data } : {}),
+    };
     const sessionId = input.sessionId;
     const requestId = input.requestId;
 
@@ -360,7 +372,7 @@ export class AgentRuntime {
       this.activeBySession.set(sessionId, run);
       this.requestIndex.set(key, run.runId);
 
-      void this.executeRun(run, input.text, snapshot).catch((error: unknown) => {
+      void this.executeRun(run, userMessage, snapshot).catch((error: unknown) => {
         if (run.terminal) return;
         void this.finish(run, 'failed', serializeError(error), null, 'internal_error');
       });
@@ -553,12 +565,11 @@ export class AgentRuntime {
 
   private async executeRun(
     run: ActiveRun,
-    text: string,
+    userMessage: UserMessage,
     snapshot: SessionSnapshot,
   ): Promise<void> {
     try {
       await this.transition(run, 'running', 'submitted');
-      const userMessage: UserMessage = { role: 'user', content: text };
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
         type: 'message.user',

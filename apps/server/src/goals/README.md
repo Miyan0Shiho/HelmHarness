@@ -37,6 +37,14 @@ interface GoalHostPort {
 `cancel` receives the exact continuation runId: a delayed goal cancellation
 must never stop a newer user run.
 
+`ServiceGoalHost` adds trusted `origin: { kind: 'automation', label: '继续目标' }`
+when submitting a continuation. SQLite stores it beside the complete prompt in
+the existing message/event payload; DSH shows the label while Provider requests
+and compaction use the original text. An untitled session uses the label as its
+automatic title; an existing title is preserved. User prompts and historical
+rows without an origin retain their exact text, regardless of their content or
+requestId.
+
 ## Wiring
 
 1. Open `GoalStore({ dataDir })` after the application owns the data directory.

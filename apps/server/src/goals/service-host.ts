@@ -56,7 +56,9 @@ export class ServiceGoalHost implements GoalHostPort {
 
   async submit(input: GoalSubmitInput): Promise<GoalRunHandle> {
     if (this.#disposed) throw new Error('ServiceGoalHost is disposed.');
-    const { run, duplicate } = await this.#service.submit(input);
+    const { run, duplicate } = await this.#service.submit({
+      ...input, origin: { kind: 'automation', label: '继续目标' },
+    });
     const handle = (outcome: Promise<GoalRunOutcome>): GoalRunHandle => ({
       runId: run.runId,
       sessionId: run.sessionId,

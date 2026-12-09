@@ -31,7 +31,9 @@ const controls: string[] = []
 const sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
 const requestText = '请创建持续目标并跨回合推进：验证真实目标控制、暂停恢复、预算与重启后的显式续行。'
 const sessionSchema = z.object({ activity: z.object({ kind: z.string() }), approvals: z.array(z.unknown()),
-  messages: z.array(z.object({ role: z.string(), content: z.string(), toolCalls: z.array(z.object({ name: z.string() })).optional() }).passthrough()) })
+  messages: z.array(z.object({ role: z.string(), content: z.string(),
+    origin: z.object({ kind: z.literal('automation'), label: z.string() }).optional(),
+    toolCalls: z.array(z.object({ name: z.string() })).optional() }).passthrough()) })
 const logSchema = z.array(z.object({ kind: z.string(), phase: z.enum(['hold', 'complete']), pid: z.number(), name: z.string().optional() }).passthrough())
 type Host = { child: ReturnType<typeof spawn>; url: string; stderr(): string }
 let host: Host | undefined
@@ -176,7 +178,11 @@ try {
   assert(logs().filter(item => item.kind === 'tool-request' && item.name === 'create_goal').length === 1, 'Provider actually requests create_goal exactly once')
   assert((await readSession(sessionId)).approvals.length === 0, 'goal tools are correctly approval-free')
   await openGoal(page); await chip(page, 'active'); await page.locator('[data-goal-objective]').waitFor()
+  assert(await page.getByText('继续目标', { exact: true }).count() === 1, 'actual automated user bubble displays the host label')
+  assert(!(await page.locator('body').innerText()).includes('You are continuing a persistent goal'), 'internal continuation instructions are absent from the rendered chat')
+  checks.automationShowsLabelInsteadOfInternalPrompt = true
   await shoot(page, '02-real-continuing'); checks.toolCreationAndAutomaticContinuation = true
+  await closeGoal(page); await shoot(page, '02b-real-continuation-chat'); await openGoal(page)
 
   await page.locator('[data-goal-action="pause"]').click()
   await until(async () => { const value = await goal(sessionId); return value.goal?.status === 'paused' && value.driver?.armed === false && (await readSession(sessionId)).activity.kind === 'idle' }, 'UI pause cancels continuation')
@@ -210,6 +216,7 @@ try {
   const restored = await snapshot('restartedDisarmed', sessionId)
   assert(restored.goal?.status === 'active' && restored.goal.maxRounds === 9 && restored.goal.roundsUsed === 3 && restored.driver?.armed === false, 'SQLite active goal survives actual restart but is disarmed')
   page = await openPage(sessionId); await openGoal(page); await chip(page, 'unarmed')
+  assert(await page.getByText('继续目标', { exact: true }).count() === 3, 'all three saved automated turns restore their short display after process restart')
   await shoot(page, '06-real-restarted-disarmed')
   await page.reload({ waitUntil: 'load' }); await openSession(page, sessionId); await openGoal(page); await chip(page, 'unarmed')
   assert(logs().every(item => item.phase !== 'complete' || item.kind !== 'request'), 'restart reads and reload never implicitly call the Provider')
@@ -223,6 +230,12 @@ try {
   assert((await page.locator('[data-helm-goal-dialog]').innerText()).includes('ui-runtime-sqlite'), 'UI renders actual evidence')
   assert(await page.locator('[data-goal-action]').count() === 0, 'completed goal has no further run controls')
   const finalSession = await readSession(sessionId)
+  const automated = finalSession.messages.filter(message => message.origin?.kind === 'automation')
+  assert(automated.length === 4 && automated.every(message => message.origin?.label === '继续目标' && message.content.includes('You are continuing a persistent goal')), 'SQLite retains all four original prompts and their trusted origin')
+  const modelContinuations = z.array(z.object({ userContent: z.string() })).parse(logs().filter(item => item.kind === 'request' && item.continuation === true))
+  assert(modelContinuations.length === 4 && modelContinuations.every(item => item.userContent.includes('Goal revision:')), 'actual Provider requests retain original revision instructions')
+  assert(!(await page.locator('body').innerText()).includes('Goal revision:'), 'rendered chat contains no raw internal revision instructions')
+  checks.originPersistsWhileProviderKeepsOriginalInstructions = true
   const toolNames = finalSession.messages.flatMap(message => message.toolCalls?.map(call => call.name) ?? [])
   assert(['create_goal', 'get_goal', 'update_goal'].every(name => toolNames.includes(name)), 'persisted history includes all actual goal tool calls')
   await shoot(page, '07-real-complete'); checks.evidencedToolCompletionRenders = true
