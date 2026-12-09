@@ -92,6 +92,7 @@ export interface DesktopManagerState {
 export interface DesktopFinishRunReport {
   readonly runId: string;
   readonly sessionId?: string;
+  /** True only when this call confirmed the owning controller's input cleanup. */
   readonly released: boolean;
   readonly releasedInputs: readonly string[];
 }
@@ -376,8 +377,8 @@ export class DesktopManager {
   }
 
   /**
-   * Runs when a run reaches a terminal state. It releases every key/button the
-   * run left held and only then admits a new run to the desktop.
+   * Runs when a run reaches a terminal state. It confirms input release or
+   * disconnects the quarantined connection before admitting a new run.
    */
   async finishRun(runId: string, sessionId?: string): Promise<DesktopFinishRunReport> {
     const lease = this.#lease;
@@ -387,18 +388,17 @@ export class DesktopManager {
     this.#lease = null;
     this.#revision += 1;
     const session = this.#sessions.get(lease.sessionId);
-    const cleanup = (async (): Promise<readonly string[]> => {
-      if (session === undefined || session.controller.closed) return [];
+    const cleanup = (async (): Promise<readonly string[] | null> => {
+      if (session === undefined || session.controller.closed) return null;
       return await session.controller.releaseHeldInputs();
     })();
     const cleanupWait = cleanup.then(() => undefined, () => undefined);
     this.#cleanup = cleanupWait;
-    let releasedInputs: readonly string[] = [];
     try {
-      releasedInputs = await cleanup;
-      return { runId, sessionId: lease.sessionId, released: true, releasedInputs };
+      const releasedInputs = await cleanup;
+      return { runId, sessionId: lease.sessionId, released: releasedInputs !== null, releasedInputs: releasedInputs ?? [] };
     } catch {
-      return { runId, sessionId: lease.sessionId, released: true, releasedInputs: [] };
+      return { runId, sessionId: lease.sessionId, released: false, releasedInputs: [] };
     } finally {
       if (this.#cleanup === cleanupWait) this.#cleanup = null;
       this.#pump();
@@ -573,7 +573,7 @@ export class DesktopManager {
 function sessionSummary(session: ManagedSession): DesktopSessionSummary {
   const state = session.controller.state();
   const status: DesktopSessionStatus = session.controller.closed
-    ? state.lastTakeover?.quarantined === true ? 'quarantined' : 'closed'
+    ? session.controller.quarantined ? 'quarantined' : 'closed'
     : state.connected ? 'connected' : 'idle';
   return {
     sessionId: session.sessionId,

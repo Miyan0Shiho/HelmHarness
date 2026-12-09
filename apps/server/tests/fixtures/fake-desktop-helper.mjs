@@ -10,6 +10,9 @@
  *   FAKE_SCREEN_RECORDING=0   report missing Screen Recording permission
  *   FAKE_HELD_INPUTS=0        report no held keys/buttons on release
  *   FAKE_DELAY_MS             delay click/typeText replies (cancellable)
+ *   FAKE_RELEASE_FAILURE      error, malformed, malformed-entry, hang or disconnect
+ *   FAKE_RELEASE_FAILURE_FILE read the failure mode from this file on each release
+ *   FAKE_RELEASE_FAILURE_KEY  fail only while this key is held by the connection
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -111,6 +114,8 @@ const server = createServer(socket => {
     }
   });
   socket.on('close', () => {
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
     connections -= 1;
     if (hello) log({ connection: connectionId, method: 'disconnect', released: [...held.values()] });
     if (connections === 0) {
@@ -214,6 +219,27 @@ function handle(socket, frame, timers, held, connectionId) {
     }
     case 'releaseHeldInputs':
     case 'getHeldInputs': {
+      if (method === 'releaseHeldInputs') {
+        const failureFile = process.env.FAKE_RELEASE_FAILURE_FILE;
+        const failure = failureFile === undefined ? process.env.FAKE_RELEASE_FAILURE
+          : existsSync(failureFile) ? readFileSync(failureFile, 'utf8').trim() : '';
+        const failureKey = process.env.FAKE_RELEASE_FAILURE_KEY;
+        if (failureKey === undefined || held.has('key:' + failureKey)) {
+          if (failure === 'error') {
+            reply(socket, id, { error: { code: 'INPUT_CLEANUP_FAILED', message: 'fixture held-input release failed' } });
+            return;
+          }
+          if (failure === 'malformed' || failure === 'malformed-entry') {
+            reply(socket, id, { result: failure === 'malformed' ? { released: [] } : [{ kind: 'key' }] });
+            return;
+          }
+          if (failure === 'hang') return;
+          if (failure === 'disconnect') {
+            socket.destroy();
+            return;
+          }
+        }
+      }
       const answer = () => {
         const values = process.env.FAKE_HELD_INPUTS === '0' ? [] : [...held.values()];
         if (process.env.FAKE_HELD_INPUTS !== '0') held.clear();

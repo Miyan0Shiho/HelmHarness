@@ -35,6 +35,38 @@ test('unacknowledged cancellation keeps its uncertain outcome and releases prior
   assert.ok(readFileSync(log, 'utf8').includes('"method":"releaseHeldInputs"'));
 });
 
+for (const ignoreCancel of ['0', '1']) {
+  test('cancellation with unconfirmed input release quarantines its controller: ignoreCancel=' + ignoreCancel, async () => {
+    const { controller, log } = makeSession({ FAKE_DELAY_MS: '800', FAKE_IGNORE_CANCEL: ignoreCancel,
+      FAKE_RELEASE_FAILURE: 'error' });
+    await controller.getApp('Fixture App');
+    await controller.keyEvent('app-1', 'Shift', 'down', { signal: new AbortController().signal });
+    const abort = new AbortController();
+    const pending = controller.typeText('app-1', 'cancelled input', { signal: abort.signal });
+    const rejected = assert.rejects(pending, (error: unknown) => {
+      assert.ok(error instanceof DesktopError);
+      assert.equal(error.code, 'DESKTOP_OUTCOME_UNKNOWN');
+      assert.equal(error.details.releaseConfirmed, false);
+      assert.equal(error.details.interruptedCode, ignoreCancel === '1' ? 'DESKTOP_OUTCOME_UNKNOWN' : 'DESKTOP_CANCELLED');
+      return true;
+    });
+    const deadline = Date.now() + 2000;
+    while (!readFileSync(log, 'utf8').includes('"method":"typeText"')) {
+      assert.ok(Date.now() < deadline);
+      await delay(5);
+    }
+    abort.abort();
+    await rejected;
+    assert.equal(controller.closed, true);
+    assert.equal(controller.state().connected, false);
+    await assert.rejects(controller.typeText('app-1', 'must not dispatch', { signal: new AbortController().signal }),
+      { code: 'DESKTOP_CLOSED' });
+    assert.equal(readFileSync(log, 'utf8').includes('must not dispatch'), false);
+    await controller.close();
+    await controller.close();
+  });
+}
+
 function setEnv(name: string, value: string): void {
   if (!saved.has(name)) saved.set(name, process.env[name]);
   process.env[name] = value;
