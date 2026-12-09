@@ -324,11 +324,12 @@ try {
     await controller.keyEvent(controllerApp.appHandle, 'a', 'down', { signal: never.signal });
     await waitForState(state => state.aKeyDowns > beforeCancel.aKeyDowns, 3000, 'held key down');
     const controllerObserved = await controller.observe({ appHandle: controllerApp.appHandle, windowId, maxElements: 200, maxDepth: 20 });
-    const cancelTarget = findElement(controllerObserved.elements, 'fixture-input', 'Fixture Input');
-    if (cancelTarget === undefined) throw new Error('cancel target is absent');
     const aborter = new AbortController();
     const clickOutcome = controller.click({
-      appHandle: controllerApp.appHandle, windowId, elementId: cancelTarget.elementId, snapshotId: controllerObserved.snapshotId,
+      // Use the fixture's empty content area. A prior run over NSTextField's
+      // native selection loop did not expose mouse-up to the local monitor;
+      // this target lets the fixture observe both sides of the same gesture.
+      appHandle: controllerApp.appHandle, windowId, x: 440, y: 260,
       revision: controllerObserved.revision, holdMs: 5000,
     }, { signal: aborter.signal }).then(() => null, error => error);
     await waitForState(state => state.mouseDowns > beforeCancel.mouseDowns, 3000, 'slow pointer down dispatched');

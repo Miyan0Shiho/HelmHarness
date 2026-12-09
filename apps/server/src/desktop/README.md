@@ -205,19 +205,23 @@ fixture 是 `scripts/desktop/fixture/DesktopFixtureApp.swift` 构建的一个真
 
 ## 已验证与未验证
 
-2026-12-04 在本机（macOS arm64，Swift 6.1）验证：
+2026-12-09 在主源码 `e58d3f6` 上复验，使用原已签名 helper，不重建或重新签名：
 
-- Swift helper 真实编译、ad-hoc 签名、通过 LaunchServices 启动、socket 握手；
-- `getCapabilities`/`permissionStatus`/`listApps` 真实返回（无弹窗、无权限请求）；
-- fixture app 真实窗口被发现，`getApp`/`listWindows` 返回真实窗口；
-- 当前机器两项权限均未授予，AX 树、截图和输入被明确阻塞并给出系统设置路径；
-- 11 项 fake-helper 测试覆盖启动/握手、prepare 无副作用、revision 过期、控制权、
-  取消/未知结果、截图落盘和关闭；服务端全部 74 项测试通过。
+- helper 自己的 Accessibility / Screen Recording 均为 true；
+- 只启动项目自建 fixture，核对 PID、可见窗口与 AX，按钮 0→1；
+- 自有窗口截图为 1040×776，文字写入同时由真实状态文件与 AX 回读，Return 计数 0→1；
+- 通过生产 `DesktopController` 按住键、长按指针后取消，fixture 实际收到各 1 次 keyUp / mouseUp，返回 `DESKTOP_CANCELLED`；
+- 截图仅为测试窗口，已人工查看，不据此声称模型读取了图片。
 
-未验证（需要用户手动授权后复跑）：
+证据：`output/desktop-native/evidence-2026-12-09T07-05-42-584Z.json`。记录绑定
+`e58d3f6` 及本次脚本 SHA256 `28eab348f8135e817d17b037189992379a2dde5c7109b57bc1d7913465000802`。
+helper SHA256 保持 `8245ac12b4f863d1094ec4e3f81c4e402b16fcad5d4f14ba894081b66e85a9b3`。
 
-- 真实 AX 树读取、真实窗口截图、真实点击/键盘输入、真实按住键释放；
-- 授权后 helper 重启与 TCC 重新授权流程（ad-hoc 签名重建可能触发）。
+前一次在文本框上长按的验收未观察到 mouseUp，保留失败证据
+`evidence-2026-12-09T07-04-30-991Z.json`；将测试目标改为同一自有窗口的空白区域后，
+同时观察到真实 keyUp / mouseUp。未为此改动原生 helper 或放宽释放断言。
+
+未覆盖其他应用的输入行为、重新签名后的 TCC 授权迁移。两者不由自有 fixture 的通过推断。
 
 ## 明确边界
 
