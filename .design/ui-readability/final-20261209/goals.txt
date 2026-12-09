@@ -1,0 +1,83 @@
+$ node --test --test-concurrency=1 tests/goal-unit.ts && node tests/goal-controls.ts
+✔ display state separates durable status from the armed driver (0.784917ms)
+✔ action availability never offers resume on an exhausted budget (0.784667ms)
+✔ round ratio and budget validation stay bounded (0.227125ms)
+✔ status vocabulary names armed and disarmed separately (0.237625ms)
+✔ GoalView schema accepts the service projection and rejects bad budgets (4.440958ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 175.492541
+PASS goal controls controlled browser acceptance
+{
+  "counts": {
+    "get": 25,
+    "control": 10
+  },
+  "timings": {
+    "dialogOpenMs": 55.4
+  },
+  "performance": {
+    "goalResourceCount": 21,
+    "goalTransferBytes": 20903,
+    "domNodes": 1280,
+    "taskDurationSeconds": 0.000014,
+    "jsHeapUsedBytes": 41585960,
+    "nodes": 5333,
+    "hiddenFiveSecondGoalReads": 0,
+    "visibleResumeReadDelta": 3
+  },
+  "assertions": {
+    "emptyGoalDoesNotWrite": true,
+    "getDoesNotArm": true,
+    "resumeArms": true,
+    "rapidClickGuard": true,
+    "budgetUpdate": true,
+    "reloadReadsPersistence": true,
+    "revisionConflict": true,
+    "manualRetryAfter409": true,
+    "stopPauses": true,
+    "blockedResume": true,
+    "completeState": true,
+    "lateResponseIsolation": true,
+    "networkFailureNoRetry": true,
+    "badRequestNoRetry": true,
+    "keyboardAndFocus": true,
+    "backgroundThrottle": true,
+    "narrow390": true,
+    "darkTheme": "rgb(21, 21, 23)",
+    "visibleHeader:续行中": true,
+    "visibleHeader:未续行": true,
+    "visibleHeader:已暂停": true,
+    "visibleHeader:已阻塞": true,
+    "visibleHeader:已完成": true,
+    "visibleHeader:预算用尽": true,
+    "visibleWideHeader": true,
+    "noModelRequest": true
+  },
+  "artifacts": {
+    "hostLog": "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-host.jsonl",
+    "trace": "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-trace.zip",
+    "screenshots": [
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-none.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-unarmed.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-paused.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-blocked.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-complete.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-dark.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-0-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-1-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-2-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-3-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-4-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-5-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-wide.png"
+    ],
+    "evidence": "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-evidence.json"
+  }
+}

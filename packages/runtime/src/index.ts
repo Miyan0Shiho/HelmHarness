@@ -9,8 +9,8 @@
 export type { JsonPrimitive, JsonValue, JsonObject } from './domain/json.js';
 export { isJsonObject } from './domain/json.js';
 
-export type { FinishReason, ToolCall, UserMessage, AssistantMessage, ToolMessage, HistoryMessage, SystemMessage, ModelMessage, TokenUsage } from './domain/messages.js';
-export { EMPTY_USAGE } from './domain/messages.js';
+export type { FinishReason, ToolCall, UserMessageOrigin, UserMessage, AssistantMessage, ToolMessage, HistoryMessage, SystemMessage, ModelMessage, TokenUsage } from './domain/messages.js';
+export { EMPTY_USAGE, UserMessageOriginSchema } from './domain/messages.js';
 
 export type {
   ToolContentBlock,

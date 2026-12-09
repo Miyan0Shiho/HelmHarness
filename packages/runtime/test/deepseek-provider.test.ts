@@ -104,6 +104,15 @@ async function collect(
 }
 
 describe('DeepSeek Chat Completions adapter', () => {
+  it('sends full automation content without projecting its display metadata into the model wire', async () => {
+    fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
+    await collect(provider(), request({ messages: [{ role: 'user', content: 'CANARY_RETAIN_FULL_PROMPT',
+      origin: { kind: 'automation', label: 'short display label' } }], tools: [] }));
+    expect(fixture.requests[0]?.body['messages']).toContainEqual({ role: 'user', content: 'CANARY_RETAIN_FULL_PROMPT' });
+    expect(JSON.stringify(fixture.requests[0]?.body['messages'])).not.toContain('short display label');
+    expect(JSON.stringify(fixture.requests[0]?.body['messages'])).not.toContain('"origin"');
+  });
+
   it('does not mark a custom model as vision-capable by default', () => {
     expect(provider().capabilities).toMatchObject({
       imageInputModels: DEEPSEEK_VISION_MODELS,

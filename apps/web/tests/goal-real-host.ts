@@ -41,7 +41,8 @@ const provider: Provider = {
     if (++calls > 24) throw new Error('Controlled acceptance exceeded its model-step limit.')
     const last = request.messages.at(-1)
     const continuation = last?.role === 'user' && last.content.includes('persistent goal')
-    record({ kind: 'request', call: calls, role: last?.role, continuation })
+    record({ kind: 'request', call: calls, role: last?.role, continuation,
+      ...(last?.role === 'user' ? { userContent: last.content, origin: last.origin } : {}) })
     if (last?.role === 'tool') {
       if (last.isError) throw new Error('Real goal tool failed: ' + last.content)
       const name = caller(request, last.toolCallId)

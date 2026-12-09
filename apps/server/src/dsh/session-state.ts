@@ -465,7 +465,7 @@ export class WireSession {
     if (event.runId === null) return;
     const run = this.ensureRun(event.runId, event.at);
     if (run === null) return;
-    const text = event.message.content;
+    const text = event.message.origin?.label ?? event.message.content;
     if (this.firstUserText === null && text.trim() !== '') this.firstUserText = text;
     const rpcId = identity.requestId;
     const data: JsonObject = {

@@ -17,6 +17,7 @@ import {
   RuntimeError,
   TOOL_CONTENT_LIMITS,
   base64DecodedBytes,
+  UserMessageOriginSchema,
 } from '@helmharness/runtime';
 
 const finiteNumber = z.number().refine(Number.isFinite, 'Expected a finite JSON number.');
@@ -105,6 +106,7 @@ export const ToolContentBlockSchema: z.ZodType<ToolContentBlock> = z.discriminat
 const UserMessageSchema = z.object({
   role: z.literal('user'),
   content: z.string(),
+  origin: UserMessageOriginSchema.optional(),
 }).strict();
 
 const AssistantMessageSchema = z.object({
