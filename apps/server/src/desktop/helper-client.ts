@@ -103,6 +103,7 @@ export class DesktopHelperConnection {
   #nextId = 0;
   #tail: Promise<unknown> = Promise.resolve();
   #closed = false;
+  #closing: Promise<void> | null = null;
   #diagnostics = '';
   #launcherStderr = '';
 
@@ -125,7 +126,7 @@ export class DesktopHelperConnection {
   }
 
   get closed(): boolean {
-    return this.#closed;
+    return this.#closed || this.#closing !== null;
   }
 
   diagnostics(): string {
@@ -178,7 +179,7 @@ export class DesktopHelperConnection {
     readonly timeoutMs?: number;
     readonly kind?: 'operation' | 'screenshot';
   } = {}): Promise<JsonValue> {
-    if (this.#closed) throw new DesktopError('DESKTOP_CLOSED', 'Desktop helper connection is closed.');
+    if (this.closed) throw new DesktopError('DESKTOP_CLOSED', 'Desktop helper connection is closed.');
     // A queued request must reject promptly when cancelled instead of waiting
     // behind the current operation and then dispatching after a takeover.
     const gate = { aborted: false, dispatched: false };
@@ -210,14 +211,40 @@ export class DesktopHelperConnection {
     });
   }
 
-  /** Release every key/button this connection still holds. Never throws. */
+  /** Only a valid helper reply confirms release; failure fences and disconnects this connection. */
   async releaseHeldInputs(): Promise<readonly string[]> {
-    if (this.#closed) return [];
-    try {
-      return parseHeldInputs(await this.request('releaseHeldInputs', {}, { timeoutMs: 5000 }));
-    } catch {
-      return [];
+    if (this.closed) {
+      throw new DesktopError('DESKTOP_CLOSED', 'A closed desktop helper connection cannot confirm held-input release.',
+        { method: 'releaseHeldInputs', outcome: 'unknown', releaseConfirmed: false });
     }
+    // Keep validation and the failure fence inside the serialization queue:
+    // a later operation must not dispatch between an RPC rejection and cleanup.
+    const run = this.#tail.then(async () => {
+      try {
+        return parseHeldInputs(await this.#dispatch('releaseHeldInputs', {}, { timeoutMs: 5000 }));
+      } catch (error) {
+        const failure = new DesktopError('DESKTOP_OUTCOME_UNKNOWN',
+          'Desktop helper did not confirm held-input release. Its connection was closed; ' +
+          'explicitly recover this desktop session before using it again.',
+          {
+            ...(error instanceof DesktopError ? error.details : {}),
+            method: 'releaseHeldInputs', outcome: 'unknown', releaseConfirmed: false,
+            causeCode: error instanceof DesktopError ? error.code : 'Error',
+            causeMessage: error instanceof Error ? error.message : String(error),
+          });
+        this.#closed = true;
+        this.#failAll(failure);
+        if (!this.#socket.closed) {
+          await new Promise<void>(resolve => {
+            this.#socket.once('close', () => resolve());
+            this.#socket.destroy();
+          });
+        }
+        throw failure;
+      }
+    });
+    this.#tail = run.then(() => undefined, () => undefined);
+    return await run;
   }
 
   /** Release through a direct frame that does not wait behind a wedged operation. */
@@ -248,11 +275,18 @@ export class DesktopHelperConnection {
   }
 
   async close(): Promise<void> {
+    if (this.#closing !== null) return await this.#closing;
     if (this.#closed) return;
+    this.#closing = this.#close();
+    return await this.#closing;
+  }
+
+  async #close(): Promise<void> {
     try {
       await this.#releaseDirect();
     } finally {
       this.#closed = true;
+      if (this.#socket.closed) return;
       const closed = new Promise<void>(resolve => {
         this.#socket.once('close', () => resolve());
       });
@@ -334,7 +368,7 @@ export class DesktopHelperConnection {
     readonly timeoutMs?: number;
     readonly kind?: 'operation' | 'screenshot';
   }): Promise<JsonValue> {
-    if (this.#closed) return Promise.reject(new DesktopError('DESKTOP_CLOSED', 'Desktop helper connection is closed.'));
+    if (this.closed) return Promise.reject(new DesktopError('DESKTOP_CLOSED', 'Desktop helper connection is closed.'));
     if (options.signal?.aborted === true) {
       return Promise.reject(new DesktopError('DESKTOP_CANCELLED', 'Desktop operation was cancelled before dispatch.',
         { method, outcome: 'not-dispatched' }));
@@ -490,13 +524,14 @@ export class DesktopHelperConnection {
 }
 
 function parseHeldInputs(result: JsonValue): readonly string[] {
-  if (!Array.isArray(result)) return [];
+  if (!Array.isArray(result)) {
+    throw new DesktopError('DESKTOP_PROTOCOL', 'Held-input release did not return an array.');
+  }
   return result.map(value => {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'unknown input';
-    const record = value as JsonObject;
-    const kind = typeof record.kind === 'string' ? record.kind : 'input';
-    const key = typeof record.key === 'string' ? record.key : typeof record.button === 'string' ? record.button : '';
-    return key === '' ? kind : kind + ':' + key;
+    const record = asObject(value);
+    if (record.kind === 'key' && typeof record.key === 'string' && record.key !== '') return 'key:' + record.key;
+    if (record.kind === 'mouse' && typeof record.button === 'string' && record.button !== '') return 'mouse:' + record.button;
+    throw new DesktopError('DESKTOP_PROTOCOL', 'Held-input release contained an invalid input record.');
   });
 }
 

@@ -3,8 +3,9 @@
  *
  * Control starts with the agent, but every action still passes through the
  * Runtime approval gate. Takeover and release fence input while actions drain
- * or observations refresh. A failed drain quarantines the connection. Closing
- * releases held keys/buttons, including a connection still being established.
+ * or observations refresh. A failed drain or unconfirmed held-input release
+ * quarantines the connection. Closing attempts release and disconnects,
+ * including a connection still being established.
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -121,6 +122,7 @@ export class DesktopController {
   #control: DesktopControl = 'agent';
   #revision = 0;
   #closed = false;
+  #quarantined = false;
   #inflight = new Map<string, InflightAction>();
   #actionSeq = 0;
   #lastTakeover: DesktopTakeoverReport | null = null;
@@ -139,6 +141,7 @@ export class DesktopController {
   get control(): DesktopControl { return this.#control; }
   get revision(): number { return this.#revision; }
   get closed(): boolean { return this.#closed; }
+  get quarantined(): boolean { return this.#quarantined; }
 
   assertOwner(sessionId: string): void {
     if (sessionId !== this.sessionId) {
@@ -383,8 +386,16 @@ export class DesktopController {
 
   async releaseHeldInputs(): Promise<readonly string[]> {
     const connection = this.#connection;
-    if (connection === null) return [];
-    return await connection.releaseHeldInputs();
+    if (connection === null) {
+      this.#ensureOpen();
+      return [];
+    }
+    try {
+      return await connection.releaseHeldInputs();
+    } catch (error) {
+      await this.#quarantine();
+      throw error;
+    }
   }
 
   /**
@@ -410,16 +421,10 @@ export class DesktopController {
     const drained = victims.length === 0 || await this.#waitForDrain(victims);
     let releasedInputs: readonly string[] = [];
     if (drained) {
-      try { releasedInputs = await this.releaseHeldInputs(); }
-      catch (error) {
-        this.#closed = true;
-        await this.#disconnect();
-        throw error;
-      }
+      releasedInputs = await this.releaseHeldInputs();
       this.#ensureOpen();
     } else {
-      this.#closed = true;
-      await this.#disconnect();
+      await this.#quarantine();
       this.#inflight.clear();
     }
     const report: DesktopTakeoverReport = {
@@ -506,6 +511,17 @@ export class DesktopController {
     this.#connection = null;
     this.#connecting = null;
     if (connection !== null) await connection.close();
+  }
+
+  async #quarantine(): Promise<void> {
+    this.#closed = true;
+    this.#quarantined = true;
+    this.#control = 'draining';
+    this.#revision += 1;
+    for (const action of this.#inflight.values()) action.abort.abort();
+    // This may run inside an action's cancellation cleanup; do not wait on
+    // that action's own done promise as close() would.
+    await this.#disconnect();
   }
 
   async #connected(): Promise<DesktopHelperConnection> {
@@ -627,9 +643,24 @@ export class DesktopController {
         : error;
       if (failure instanceof DesktopError &&
           (failure.code === 'DESKTOP_CANCELLED' || failure.code === 'DESKTOP_OUTCOME_UNKNOWN' || failure.code === 'DESKTOP_TIMEOUT')) {
-        const released = await this.releaseHeldInputs();
+        let released: readonly string[];
+        try {
+          released = await this.releaseHeldInputs();
+        } catch (releaseError) {
+          throw new DesktopError('DESKTOP_OUTCOME_UNKNOWN',
+            failure.message + ' Held-input release could not be confirmed; this desktop session is closed. ' +
+            'Explicitly recover it before using it again.',
+            {
+              ...failure.details, outcome: 'unknown', releaseConfirmed: false, interruptedCode: failure.code,
+              releaseError: {
+                code: releaseError instanceof DesktopError ? releaseError.code : 'Error',
+                message: messageOf(releaseError),
+                ...(releaseError instanceof DesktopError ? { details: releaseError.details } : {}),
+              },
+            });
+        }
         throw new DesktopError(failure.code, failure.message,
-          { ...failure.details, releasedInputs: released });
+          { ...failure.details, releaseConfirmed: true, releasedInputs: released });
       }
       throw failure;
     } finally {

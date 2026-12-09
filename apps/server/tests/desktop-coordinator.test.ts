@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -107,6 +107,7 @@ test('session handles stay stable and list/prepare/state never start the helper'
   const first = session(harness, 'ses_a');
   assert.equal(session(harness, 'ses_a'), first);
   assert.equal(first.controller.state().connected, false);
+  assert.deepEqual(await first.controller.releaseHeldInputs(), []);
   assert.equal(first.tools.list().some(definition => definition.name === 'desktop_observe'), true);
   const id = 'call_prepare';
   await first.tools.prepare(
@@ -249,6 +250,80 @@ test('terminal cleanup releases held keys and explicit release_inputs keeps the 
   const allowed = await call(b, 'desktop_type', { appHandle: 'app-1', text: 'now-allowed' }, 'run_b', 'ses_b');
   assert.equal(allowed.isError, false, allowed.content);
   await harness.manager.finishRun('run_b');
+});
+
+test('failed terminal release reports unconfirmed cleanup and requires explicit session recovery', async () => {
+  const harness = makeManager();
+  const failureFile = join(harness.dir, 'release-failure');
+  setEnv('FAKE_RELEASE_FAILURE_FILE', failureFile);
+  const a = session(harness, 'ses_a');
+  const b = session(harness, 'ses_b');
+  assert.equal((await call(a, 'desktop_key', { appHandle: 'app-1', key: 'Shift', event: 'down' }, 'run_a', 'ses_a')).isError, false);
+  writeFileSync(failureFile, 'error');
+  const finished = await harness.manager.finishRun('run_a', 'ses_a');
+  assert.equal(finished.released, false, 'release failure cannot be reported as confirmed cleanup');
+  assert.deepEqual(finished.releasedInputs, []);
+  assert.equal(a.controller.closed, true);
+  assert.equal(a.view().status, 'quarantined');
+  assert.equal(session(harness, 'ses_a'), a, 'session(record) cannot bypass explicit recovery');
+  assert.equal(errorCode(await call(a, 'desktop_type', { appHandle: 'app-1', text: 'must not dispatch' }, 'run_a2', 'ses_a')),
+    'DESKTOP_CLOSED');
+  assert.equal(calls(harness.log).some(entry => entry.params?.text === 'must not dispatch'), false);
+
+  rmSync(failureFile);
+  assert.equal((await call(b, 'desktop_key', { appHandle: 'app-1', key: 'Control', event: 'down' }, 'run_b', 'ses_b')).isError, false);
+  const releaseCount = calls(harness.log).filter(entry => entry.method === 'releaseHeldInputs').length;
+  assert.equal((await harness.manager.finishRun('run_a', 'ses_a')).released, false);
+  await a.controller.close();
+  await harness.manager.recoverSession('ses_a');
+  assert.equal(harness.manager.state().lease?.runId, 'run_b');
+  assert.equal(calls(harness.log).filter(entry => entry.method === 'releaseHeldInputs').length, releaseCount,
+    'duplicate terminal, close and recovery of A cannot release B inputs');
+  const finishedB = await harness.manager.finishRun('run_b', 'ses_b');
+  assert.deepEqual(finishedB.releasedInputs, ['key:Control']);
+  const recovered = session(harness, 'ses_a');
+  assert.notEqual(recovered, a);
+  assert.equal((await call(recovered, 'desktop_type', { appHandle: 'app-1', text: 'recovered' }, 'run_a3', 'ses_a')).isError, false);
+  assert.equal((await harness.manager.finishRun('run_a3', 'ses_a')).released, true,
+    'confirmed empty held-input cleanup remains successful');
+});
+
+test('explicit release_inputs failure closes the session and terminal does not claim success', async () => {
+  const harness = makeManager({ FAKE_RELEASE_FAILURE: 'error' });
+  const a = session(harness, 'ses_a');
+  await call(a, 'desktop_key', { appHandle: 'app-1', key: 'Shift', event: 'down' }, 'run_a', 'ses_a');
+  const releaseInputs = await call(a, 'desktop_control', { action: 'release_inputs' }, 'run_a', 'ses_a');
+  assert.equal(errorCode(releaseInputs), 'DESKTOP_OUTCOME_UNKNOWN');
+  assert.equal(a.controller.closed, true);
+  assert.equal((await harness.manager.finishRun('run_a', 'ses_a')).released, false);
+});
+
+test('takeover cannot claim handover after failed release and recovery preserves the human gate', async () => {
+  const harness = makeManager({ FAKE_RELEASE_FAILURE: 'error', FAKE_RELEASE_FAILURE_KEY: 'Shift' });
+  const a = session(harness, 'ses_a');
+  const b = session(harness, 'ses_b');
+  await call(a, 'desktop_key', { appHandle: 'app-1', key: 'Shift', event: 'down' }, 'run_a', 'ses_a');
+  await b.controller.getApp('Fixture App');
+  const failed = await harness.manager.takeover('ses_a', 'release must fail');
+  assert.equal(failed.drained, false);
+  assert.equal(failed.quarantined, true);
+  assert.equal(a.controller.closed, true);
+  assert.equal(a.view().status, 'quarantined');
+  assert.equal(b.controller.closed, false);
+  assert.equal(harness.manager.state().mode, 'agent');
+  assert.equal((await call(b, 'desktop_type', { appHandle: 'app-1', text: 'healthy session' }, 'run_b', 'ses_b')).isError, false);
+  await harness.manager.finishRun('run_b');
+
+  assert.equal((await harness.manager.takeover('ses_b', 'human control')).drained, true);
+  assert.equal(harness.manager.state().mode, 'human');
+  await harness.manager.recoverSession('ses_a');
+  const recovered = session(harness, 'ses_a');
+  assert.equal(harness.manager.state().mode, 'human');
+  assert.equal(recovered.controller.control, 'human');
+  assert.equal(errorCode(await call(recovered, 'desktop_type', { appHandle: 'app-1', text: 'human blocked' }, 'run_a2', 'ses_a')),
+    'DESKTOP_HUMAN_CONTROL');
+  await harness.manager.release('ses_b');
+  assert.equal((await call(recovered, 'desktop_type', { appHandle: 'app-1', text: 'after handback' }, 'run_a2', 'ses_a')).isError, false);
 });
 
 test('close aborts in-flight input and rejects a run waiting for the lease', async () => {

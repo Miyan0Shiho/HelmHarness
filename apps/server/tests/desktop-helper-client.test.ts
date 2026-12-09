@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { DesktopError } from '../src/desktop/types.ts';
 import { DesktopHelperConnection, type DesktopHelperConnectOptions } from '../src/desktop/helper-client.ts';
@@ -108,3 +109,70 @@ test('rejects requests after close', async () => {
     return true;
   });
 });
+
+test('a confirmed empty release is valid but a closed connection cannot confirm release', async () => {
+  const directory = tempDir();
+  const connection = await DesktopHelperConnection.connect(options(directory));
+  connections.push(connection);
+  assert.deepEqual(await connection.releaseHeldInputs(), []);
+  await connection.request('sendKeyEvent', { key: 'Shift', direction: 'down' });
+  assert.deepEqual(await connection.releaseHeldInputs(), ['key:Shift']);
+  assert.deepEqual(await connection.releaseHeldInputs(), []);
+  await connection.close();
+  await assert.rejects(connection.releaseHeldInputs(), { code: 'DESKTOP_CLOSED' });
+});
+
+for (const failure of ['error', 'malformed', 'malformed-entry', 'hang', 'disconnect']) {
+  test('unconfirmed held-input release closes the helper connection: ' + failure, async () => {
+    const directory = tempDir();
+    const log = join(directory, 'calls.jsonl');
+    setEnv('FAKE_HELPER_LOG', log);
+    setEnv('FAKE_RELEASE_FAILURE', failure);
+    const connection = await DesktopHelperConnection.connect(options(directory));
+    connections.push(connection);
+    await connection.request('sendKeyEvent', { key: 'Shift', direction: 'down' });
+    const releasing = connection.releaseHeldInputs();
+    const releaseRejected = assert.rejects(releasing, (error: unknown) => {
+      assert.ok(error instanceof DesktopError);
+      assert.equal(error.code, 'DESKTOP_OUTCOME_UNKNOWN');
+      assert.equal(error.details.releaseConfirmed, false);
+      assert.equal(error.details.outcome, 'unknown');
+      if (failure === 'error') assert.equal(error.details.nativeCode, 'INPUT_CLEANUP_FAILED');
+      return true;
+    });
+    const queuedRejected = assert.rejects(connection.request('typeText', { text: 'queued after release' }),
+      { code: 'DESKTOP_CLOSED' });
+    await Promise.all([releaseRejected, queuedRejected]);
+    assert.equal(connection.closed, true);
+    assert.equal(readFileSync(log, 'utf8').includes('queued after release'), false,
+      'the request after a failed release must be rejected before native dispatch');
+    await assert.rejects(connection.request('typeText', { text: 'must not dispatch' }), { code: 'DESKTOP_CLOSED' });
+  });
+}
+
+for (const failure of ['error', 'hang']) {
+  test('close disconnects after a best-effort release failure and remains idempotent: ' + failure, async () => {
+    const directory = tempDir();
+    const log = join(directory, 'calls.jsonl');
+    setEnv('FAKE_HELPER_LOG', log);
+    setEnv('FAKE_RELEASE_FAILURE', failure);
+    const connection = await DesktopHelperConnection.connect(options(directory));
+    connections.push(connection);
+    await connection.request('sendKeyEvent', { key: 'Shift', direction: 'down' });
+    const closing = connection.close();
+    const duplicateClose = connection.close();
+    await assert.rejects(connection.request('typeText', { text: 'must not dispatch during close' }), { code: 'DESKTOP_CLOSED' });
+    await Promise.all([closing, duplicateClose]);
+    await connection.close();
+    assert.equal(connection.closed, true);
+    const deadline = Date.now() + 2000;
+    while (!readFileSync(log, 'utf8').includes('"method":"disconnect"')) {
+      assert.ok(Date.now() < deadline, 'close must disconnect even without a confirmed release');
+      await delay(5);
+    }
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { method: string });
+    assert.equal(calls.filter(call => call.method === 'releaseHeldInputs').length, 1);
+    assert.equal(calls.some(call => call.method === 'releaseHeldInputs:done'), false);
+    assert.equal(readFileSync(log, 'utf8').includes('must not dispatch during close'), false);
+  });
+}
