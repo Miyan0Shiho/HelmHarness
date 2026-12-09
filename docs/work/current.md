@@ -1,14 +1,14 @@
 # 工作状态
 
-更新：2026-12-06。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`；开发分支 `codex/v0.2.0`；无远端，未推送或发布。
+更新：2026-12-09。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`；开发分支 `codex/v0.2.0`；无远端，未推送或发布。
 
 ## v0.2.0 当前工作
 
-持续目标：扩展 Agent 执行能力，遵守工程纪律、保留本地 Git 检查点，大部分开发由 DeepSeek Harness 承担，主 Codex 负责接口、整合与独立验证。全量范围和验收定义见 [v0.2.0 开发与验收](v0.2.0.md)。当前处于模块交付与真实服务整合，尚未完成整个版本；v0.1.0 标签保留，无远端、未推送或发布。
+持续目标：扩展 Agent 执行能力，遵守工程纪律、保留本地 Git 检查点，前期模块由 DeepSeek Harness 交付，主 Codex 负责接口、整合与独立验证；2026-12-07 用户明确改由主 Codex 与原生子 Agent 继续，不再向 DeepSeek Harness 派新任务。全量范围和验收定义见 [v0.2.0 开发与验收](v0.2.0.md)。当前处于模块交付与真实服务整合，尚未完成整个版本；v0.1.0 标签保留，无远端、未推送或发布。
 
 ### 已进入主分支
 
-当前整合源码为 `1f19644`；工作分支保留 v0.1.0 标签。下列“已验证”均限定在所写环境与路径，尚未完成整版验收。
+能力装配基线为 `1f19644`，当前收尾源码为 `40cd708`；工作分支保留 v0.1.0 标签。下列“已验证”均限定在所写环境与路径，尚未完成整版验收。
 
 | 能力 | 当前产物与证据 | 仍需完成 |
 | --- | --- | --- |
@@ -24,6 +24,10 @@
 
 ### 当前验证与实例
 
+- `79e7ee6` 修应用关服：取消Service/DSH与HTTP排空并行，取消后关闭空闲连接，所有owner完成后才关SQLite；旧顺序真实回归失败，修后取消在途15秒MCP发现、回收子进程、HTTP结算及重复close通过（3.35s）。后续HTTP/权限组合选择集9/9通过。
+- `96d964e` 实机入口已验证真实AX、按钮0→1、1040×776自有窗口截图、文字与回车回读，以及取消后fixture实际收到keyUp/mouseUp。证据 `output/desktop-native/evidence-2026-12-07T06-50-58-969Z.json` 绑定当时未提交脚本SHA；主已查看截图，fixture PID27230已退出。追加归属断言后的只读默认路径在96d964e通过，`evidence-2026-12-07T06-53-43-930Z.json` 明确act=false/无输入。helper SHA不变，未重建helper或操作个人窗口。
+- 活跃目标真实DSH/Service/Runtime/SQLite/driver的9条路径通过，含暂停→AbortSignal、恢复/预算/停止、真实进程27361→27432重启后active+disarmed、显式恢复后有证据complete/round4。报告`.design/goal-real-backend.md`，证据在v02-goal-real的`apps/web/test-results/goal-real-backend/2026-12-07T06-51-10-808Z/real-evidence.json`。发现英文内部续行prompt暴露，正作生产修正；受控Provider不证明真实模型。
+- 合并前端的原有compat、浏览器面板、MCP设置、目标控件专项均通过，零页面/console错误；浏览器fixture缺目标GET导致405的首次失败已保留，0d5e302补齐fixture后重跑通过。新frame gate的真实Chrome来源证据已核实42/42（v02-browser/output/browser-desktop/2026-12-06T09-27-01-157Z），页面操作后新revision有explicit PNG；实际生产面板/backend组合路径仍待补。
 - `1f19644` 业务源码：Node 26 服务端全量 **256/256** 通过（69.997s），日志 `/tmp/helmharness-v02-server-integration.log`；根 typecheck 通过，架构110源文件与违规负对照通过。早前 Runtime 全量70项通过，后续未修改 Runtime，不重复把重叠用例相加。
 - 新增 HTTP 组合回归单独 **6/6** 通过：无模型配置可读 MCP/浏览器/桌面、GET 零外部启动、不误交 DSH、外来 Origin 拒绝、未知会话404、MCP secret只写/未信任连接409。
 - 合并工作台的 frozen install、Runtime build 与前端 build 已在 `codex/v02-verification` / `../.worktrees/HelmHarness/v02-verification` 完成；前端兼容与各模块 UI 路径正在串行验收。该工作树不构建或替换正常4317实例的静态资源。
@@ -32,21 +36,21 @@
 
 ### 执行者与接续
 
-原模块成果已保留，当前只分派具体缺口；多数实现通过 DeepSeek Harness，主负责整合和独立验证，不覆盖工作树改动。最近 HUD 模型均显示 deepseek-flash，新会话显式 Flash+low；未读取逐请求 header，不声称全部实际 effort 已核实。
+2026-12-06 后续 DeepSeek 会话实际返回 `402 ACCOUNT_QUOTA / Insufficient Balance`；已停止该通道重试，保留所有分支与未提交草稿。用户于2026-12-07明确要求主与Codex子Agent自行完成后续工作；不再派DeepSeek。旧模块作者与SHA由Git/局部README保留，历史HUD“开工/完成”回报不重新触发已采纳的任务。
 
-| 当前执行者（deepseek:前缀） | 隔离分支 / 工作树 | 当前范围 |
+| 负责人 | 隔离分支 / 工作树 | 当前范围 |
 | --- | --- | --- |
-| session-10725358-1684-4b1d-b51b-b722e9e26cb5 | codex/v02-browser / v02-browser | 真实 Chrome 验证新 BrowserSession frame gate、接管/归还与清理 |
-| session-25a5318d-f3e2-47c3-ad06-78a3fc56cace | codex/v02-app-close（新建） | HTTP connect 在途时应用关闭的有界取消与进程回收 |
-| session-1e4cd665-7ce1-4731-acee-6c94db1ca9e2 | v02-goal-ui 或独立增量分支 | 活跃目标真实 UI/Service/driver 验收，禁止直接 seed DB 代替创建 |
-| session-b55240ed-1266-4bb1-995f-7880a494a066 | codex/v02-desktop-integration | 改造自建窗口/实机入口，让点击与输入有实际回读结果；不自行驱动桌面 |
-| session-47814c62-f9ea-4778-b842-d65479dfb512 | codex/v02-desktop-ui / v02-desktop-ui | 惰性桌面状态、显式权限探测 REST 与紧凑原生控制入口 |
+| 主 Codex | codex/v0.2.0 / 主仓库 | 组合、资源关闭、原生实机、最终统一验收与文档 |
+| `/root/desktop_cleanup_finish` | codex/v02-desktop-ui / v02-desktop-ui | 显式权限端点4772e8f已以45321db采纳；原生header桌面控制UI与受控渲染 |
+| `/root/origin_finish` | codex/v02-goal-real / v02-goal-real | 活跃目标真实UI/进程重启验收49ef39b已交付；继续修自动续行内部提示的持久来源与简洁DSH投影 |
+| `/root/design_review_a` | 只读v02-verification | A已完成，实际操作核实P1浏览器缩微与P2目标入口缺可见状态；未参与制作 |
+| `/root/readability_finish` | codex/v02-ui-refine / v02-ui-refine | 采纳A的两项反馈：浏览器可读尺度/本地移动与准确坐标，目标header可见状态词 |
 
-浏览器/MCP/目标 UI 作者已交付模块；合并后按设计技能安排两位不同执行者，完成“独立审查—修改—另一位实际操作审查”，作者自查不计独立审查。记录艺术指导、性能与明确未覆盖项。回报目标仍为 Codex 聊天 `01a23fc0-4a0c-7390-9c87-5b384d0d7790`。
+A报告：`../.worktrees/HelmHarness/v02-verification/output/review-a/report.md`。键盘接管/Tab/Esc、目标回焦点已测正常，MCP未发现阻断项；疑点经实际运行排除后不列缺陷。修改前后证据由修复者保留，改后仍需另一位B实际操作；桌面新增UI尚不在该A原范围。原生子Agent此前也遇宿主额度限制。2026-12-09 核对旧线程已不在live agent清单，以上3项由新的唯一子Agent沿原隔离树接续，保留所有dirty改动，不用空闲状态冒充完成。
 
 ### 下一步与边界
 
-1. 继续实际工作台兼容、MCP/目标/浏览器组合路径与独立设计审查，修复后复测。目标/压缩/后台任务的组合任务不能由单个模块通过代替。
+1. 继续MCP/浏览器生产backend组合路径、桌面UI与改后B审查，修复后复测。目标/压缩/后台任务的组合任务不能由单个模块通过代替。
 2. 采纳并验证应用关闭、原生 fixture、桌面控制入口与新 Chrome 证据；权限已经允许，真实桌面动作仍由主统一串行执行。
 3. 同步机制/决定/开发入口，保留最终源码、运行实例、证据范围；全版完成前不打 v0.2.0 发布标签。
 
