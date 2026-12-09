@@ -439,6 +439,34 @@ async function main(): Promise<void> {
     timings.dialogOpenMs = Math.round((performance.now() - dialogOpenStart) * 10) / 10
     await closeGoal(page)
 
+    // The persistent entry must communicate state without color or hovering,
+    // including when narrow layout hides the secondary round counter.
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.evaluate(() => { document.body.removeAttribute('data-ds-dark-theme') })
+    const headerStates: ReadonlyArray<{ status: 'active' | 'paused' | 'blocked' | 'complete'; armed: boolean; roundsUsed: number; label: string }> = [
+      { status: 'active', armed: true, roundsUsed: 2, label: '续行中' },
+      { status: 'active', armed: false, roundsUsed: 2, label: '未续行' },
+      { status: 'paused', armed: false, roundsUsed: 2, label: '已暂停' },
+      { status: 'blocked', armed: false, roundsUsed: 2, label: '已阻塞' },
+      { status: 'complete', armed: false, roundsUsed: 2, label: '已完成' },
+      { status: 'active', armed: false, roundsUsed: 12, label: '预算用尽' },
+    ]
+    for (const [index, state] of headerStates.entries()) {
+      host.goals.seed(sessionB, { status: state.status, armed: state.armed, roundsUsed: state.roundsUsed, maxRounds: 12, revision: 100 + index })
+      await refreshFromFocus(page)
+      await page.waitForFunction(label => document.querySelector('[data-helm-goal-entry]')?.textContent?.includes(label), state.label)
+      const entry = page.locator('[data-helm-goal-entry]')
+      const rect = await entry.boundingBox()
+      assert(rect !== null && rect.x >= 0 && rect.x + rect.width <= 391, 'narrow header keeps the visible state inside the viewport: ' + state.label)
+      assertions['visibleHeader:' + state.label] = (await entry.innerText()).includes(state.label)
+      await shoot(page, 'goal-entry-state-' + String(index) + '-390.png')
+    }
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.waitForFunction(() => document.querySelector('[data-helm-goal-entry]')?.textContent?.includes('目标 · 预算用尽'))
+    assertions.visibleWideHeader = (await page.locator('[data-helm-goal-entry]').innerText()).includes('12/12')
+    assert(assertions.visibleWideHeader, 'wide header shows the goal state and secondary round counter')
+    await shoot(page, 'goal-entry-state-wide.png')
+
     const counts = host.goals.counts()
     const logEntries = readFileSync(hostLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { kind?: string; method?: string })
     assert(!logEntries.some(entry => entry.kind === 'rpc' && entry.method === 'session/prompt'), 'the goal UI never sends a model prompt')

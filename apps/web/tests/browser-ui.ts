@@ -28,6 +28,9 @@ test('mapPointerToViewport maps and clamps into the page viewport', () => {
   assert.deepEqual(mapPointerToViewport({ clientX: 100, clientY: 50 }, image, { width: 1024, height: 700 }), { x: 0, y: 0 })
   assert.equal(mapPointerToViewport({ clientX: 99, clientY: 50 }, image, { width: 1024, height: 700 }), undefined)
   assert.equal(mapPointerToViewport({ clientX: 356, clientY: 225 }, { ...image, width: 0 }, { width: 1024, height: 700 }), undefined)
+  // At 100%, local panning changes the image origin, not its viewport scale.
+  assert.deepEqual(mapPointerToViewport({ clientX: 64, clientY: 220 }, { left: -160, top: 120, width: 1024, height: 700 },
+    { width: 1024, height: 700 }), { x: 224, y: 100 })
 })
 
 test('fitViewport preserves aspect ratio inside the content box', () => {

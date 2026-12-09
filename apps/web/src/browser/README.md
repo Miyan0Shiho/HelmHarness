@@ -19,6 +19,8 @@
 - 人类输入只在 `status=ready && control=human` 且已收到当前 revision 的新帧时启用；transitioning 时禁用并等待新状态/新帧。
 - 任何动作被拒绝都不自动重放；stale 错误只触发一次状态刷新。
 - 点击坐标从取景框映射回页面 CSS 像素；滚轮符号保持原生方向，数值按取景框缩放折算。
+- “适应”显示全页概览；“100%”按页面 CSS 像素显示，避免窄屏微字。100%默认开启“移动画面”：拖动、滚轮、方向键只移动本地取景，不操作网页；关闭“移动画面”后恢复网页点击、输入和滚轮。远端视口与布局保持不变。
+- 本地取景移动后的点击仍按图像实际边界换算；Esc 可退出移动模式。切回“适应”重置本地滚动并退出移动。
 - 键盘输入经隐藏 textarea 汇聚；composition 期间不发动作，`compositionend` 一次性提交。
 - 关闭 DSH 原生页签会卸载面板；浏览器后端状态由 Controller 持有，重新打开会重新取快照与最新帧。
 
@@ -30,4 +32,4 @@ pnpm --dir apps/web build
 pnpm --dir apps/web test:browser
 ```
 
-受控 fixture 证据在 [`.design/browser-panel/evidence`](../../../../.design/browser-panel/evidence/README.md)。真实 BrowserController 整合仍由主流程完成。
+受控 fixture 证据在 [`.design/browser-panel/evidence`](../../../../.design/browser-panel/evidence/README.md)，本轮阅读尺度修正见 [可读性验收](../../../../.design/ui-readability/art-direction.md)。这些 UI 测试不验证生产 BrowserController。

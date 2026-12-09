@@ -90,10 +90,13 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
   const scrollTimerRef = useRef<number | undefined>(undefined)
   const scrollAccumRef = useRef({ dx: 0, dy: 0, x: 0, y: 0 })
   const composingRef = useRef(false)
+  const panRef = useRef<{ pointerId: number; x: number; y: number; left: number; top: number } | null>(null)
   const [box, setBox] = useState({ width: 0, height: 0 })
   const [address, setAddress] = useState('')
   const [addressFocused, setAddressFocused] = useState(false)
   const [inputFocused, setInputFocused] = useState(false)
+  const [viewScale, setViewScale] = useState<'fit' | 'actual'>('fit')
+  const [movingView, setMovingView] = useState(false)
 
   useEffect(() => {
     const element = stageBodyRef.current
@@ -121,8 +124,12 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
   const humanInput = canHumanAct(view, observationReady, state.pending !== undefined)
   const canEditAddress = view?.status === 'ready' && view.control === 'human' && state.pending === undefined
   const fit = view !== undefined && view.status === 'ready'
-    ? fitViewport(view.viewport, box.width, box.height)
+    ? viewScale === 'actual'
+      ? { ...view.viewport, scale: 1 }
+      : fitViewport(view.viewport, box.width, box.height)
     : undefined
+  const panning = view?.status === 'ready' && viewScale === 'actual' && movingView
+  const pageInput = humanInput && !panning
   const controlAction = controlActionOf(state)
   const status = view?.status ?? (state.phase === 'error' ? 'failed' : 'starting')
   const statusText = statusCopy(status)
@@ -149,7 +156,7 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
 
   useEffect(() => {
     const overlay = overlayRef.current
-    if (overlay === null || !humanInput || view === undefined) return
+    if (overlay === null || !pageInput || view === undefined) return
     const onWheel = (event: WheelEvent): void => {
       event.preventDefault()
       const rect = overlay.getBoundingClientRect()
@@ -172,11 +179,12 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
         window.clearTimeout(scrollTimerRef.current)
         scrollTimerRef.current = undefined
       }
+      scrollAccumRef.current = { dx: 0, dy: 0, x: 0, y: 0 }
     }
-  }, [flushScroll, humanInput, view])
+  }, [flushScroll, pageInput, view])
 
   useEffect(() => {
-    if (!humanInput) {
+    if (!pageInput) {
       setInputFocused(false)
       if (document.activeElement === sinkRef.current) sinkRef.current?.blur()
       return
@@ -185,15 +193,30 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
     if (active === null || active === document.body || active === overlayRef.current || active === sinkRef.current) {
       sinkRef.current?.focus({ preventScroll: true })
     }
-  }, [humanInput])
+  }, [pageInput])
 
   const focusSink = useCallback((): void => {
-    if (!humanInput) return
+    if (!pageInput) return
     sinkRef.current?.focus({ preventScroll: true })
-  }, [humanInput])
+  }, [pageInput])
+
+  const changeViewScale = (scale: 'fit' | 'actual'): void => {
+    setViewScale(scale)
+    setMovingView(scale === 'actual')
+    panRef.current = null
+    stageBodyRef.current?.scrollTo({ left: 0, top: 0 })
+  }
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    if (!humanInput || view === undefined) return
+    const stage = stageBodyRef.current
+    if (panning && stage !== null) {
+      event.preventDefault()
+      panRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, left: stage.scrollLeft, top: stage.scrollTop }
+      event.currentTarget.setPointerCapture(event.pointerId)
+      event.currentTarget.focus({ preventScroll: true })
+      return
+    }
+    if (!pageInput || view === undefined) return
     event.preventDefault()
     const point = mapPointerToViewport(event, event.currentTarget.getBoundingClientRect(), view.viewport)
     if (point === undefined) return
@@ -209,6 +232,7 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
   }
 
   const onSinkKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
+    if (!pageInput) return
     if (composingRef.current || event.nativeEvent.isComposing) return
     const command = event.metaKey || event.ctrlKey || event.altKey
     if (event.key.length === 1 && !command) return
@@ -218,6 +242,7 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
   }
 
   const onSinkInput = (event: FormEvent<HTMLTextAreaElement>): void => {
+    if (!pageInput) return
     const composing = (event.nativeEvent as InputEvent).isComposing === true
     if (composingRef.current || composing) return
     const value = event.currentTarget.value
@@ -227,6 +252,25 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
   }
 
   const onRootKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (panning && document.activeElement === overlayRef.current) {
+      const distance = event.shiftKey ? 240 : 80
+      const movements: Readonly<Record<string, readonly [number, number]>> = {
+        ArrowLeft: [-distance, 0], ArrowRight: [distance, 0], ArrowUp: [0, -distance], ArrowDown: [0, distance],
+      }
+      const movement = movements[event.key]
+      if (movement !== undefined) {
+        event.preventDefault()
+        event.stopPropagation()
+        stageBodyRef.current?.scrollBy({ left: movement[0], top: movement[1] })
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setMovingView(false)
+        return
+      }
+    }
     const command = event.metaKey || event.ctrlKey
     if (command && event.key.toLowerCase() === 'l') {
       event.preventDefault()
@@ -344,6 +388,8 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
       data-stream={state.stream}
       data-observation-ready={observationReady ? 'true' : 'false'}
       data-pending={state.pending ?? ''}
+      data-view-scale={viewScale}
+      data-moving-view={panning ? 'true' : 'false'}
       onKeyDownCapture={onRootKeyDown}
     >
       {disconnected && (
@@ -436,50 +482,73 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
       </div>
 
       <div className="hhb-stage" data-browser-stage>
-        <div className="hhb-readout" aria-hidden="true">
-          <span className="hhb-readoutDot" />
-          <span>{viewportLabel(view)}</span>
+        <div className="hhb-viewTools">
+          <div className="hhb-scaleOptions" role="group" aria-label="画面显示比例">
+            <button type="button" aria-pressed={viewScale === 'fit'} data-browser-scale="fit" onClick={() => { changeViewScale('fit') }}>适应</button>
+            <button type="button" aria-pressed={viewScale === 'actual'} data-browser-scale="actual" disabled={view?.status !== 'ready'} onClick={() => { changeViewScale('actual') }}>100%</button>
+          </div>
+          {viewScale === 'actual' && (
+            <button type="button" className="hhb-panToggle" data-browser-move-view aria-pressed={panning} disabled={view?.status !== 'ready'} onClick={() => { setMovingView(!movingView); panRef.current = null }}>移动画面</button>
+          )}
+          <span className="hhb-readout" aria-hidden="true"><span className="hhb-readoutDot" />{viewportLabel(view)}</span>
         </div>
-        <div ref={stageBodyRef} className="hhb-stageBody">
+        <div ref={stageBodyRef} className="hhb-stageBody" data-browser-view-scroll>
           {view === undefined || view.status !== 'ready' || fit === undefined || fit.width === 0
-            ? stageEmpty()
+            ? <div className="hhb-frameCanvas">{stageEmpty()}</div>
             : (
-              <div
-                className="hhb-frame"
-                data-frame-tone={tone}
-                data-input-focused={inputFocused ? 'true' : 'false'}
-                style={{ width: fit.width, height: fit.height }}
-              >
-                {frameMatches && frame !== undefined
-                  ? (
-                    <>
-                      <img
-                        className="hhb-frameImage"
-                        data-browser-frame
-                        data-frame-revision={frame.revision}
-                        data-frame-captured-at={frame.capturedAt}
-                        src={frame.url}
-                        alt="浏览器页面画面"
-                        draggable={false}
-                      />
-                      <div
-                        ref={overlayRef}
-                        className="hhb-overlay"
-                        data-browser-overlay
-                        aria-hidden="true"
-                        tabIndex={-1}
-                        onPointerDown={onPointerDown}
-                        onFocus={() => { if (humanInput) sinkRef.current?.focus({ preventScroll: true }) }}
-                        onContextMenu={event => { event.preventDefault() }}
-                      />
-                    </>
-                  )
-                  : (
-                    <div className="hhb-framePlaceholder" role="status" aria-busy="true">
-                      <div className="hhb-progress"><div className="hhb-progressBar" /></div>
-                      <span>正在获取页面画面…</span>
-                    </div>
-                  )}
+              <div className="hhb-frameCanvas">
+                <div
+                  className="hhb-frame"
+                  data-frame-tone={tone}
+                  data-input-focused={inputFocused ? 'true' : 'false'}
+                  style={{ width: fit.width, height: fit.height }}
+                >
+                  {frameMatches && frame !== undefined
+                    ? (
+                      <>
+                        <img
+                          className="hhb-frameImage"
+                          data-browser-frame
+                          data-frame-revision={frame.revision}
+                          data-frame-captured-at={frame.capturedAt}
+                          src={frame.url}
+                          alt="浏览器页面画面"
+                          draggable={false}
+                        />
+                        <div
+                          ref={overlayRef}
+                          className="hhb-overlay"
+                          data-browser-overlay
+                          data-moving={panning ? 'true' : 'false'}
+                          aria-hidden={panning ? undefined : true}
+                          aria-label={panning ? '移动浏览器画面' : undefined}
+                          role={panning ? 'region' : undefined}
+                          tabIndex={panning ? 0 : -1}
+                          onPointerDown={onPointerDown}
+                          onPointerMove={event => {
+                            const pan = panRef.current
+                            if (!panning || pan === null || pan.pointerId !== event.pointerId) return
+                            stageBodyRef.current?.scrollTo({ left: pan.left + pan.x - event.clientX, top: pan.top + pan.y - event.clientY })
+                          }}
+                          onPointerUp={event => {
+                            if (panRef.current?.pointerId !== event.pointerId) return
+                            panRef.current = null
+                            event.currentTarget.releasePointerCapture(event.pointerId)
+                          }}
+                          onPointerCancel={() => { panRef.current = null }}
+                          onLostPointerCapture={() => { panRef.current = null }}
+                          onFocus={() => { if (pageInput) sinkRef.current?.focus({ preventScroll: true }) }}
+                          onContextMenu={event => { event.preventDefault() }}
+                        />
+                      </>
+                    )
+                    : (
+                      <div className="hhb-framePlaceholder" role="status" aria-busy="true">
+                        <div className="hhb-progress"><div className="hhb-progressBar" /></div>
+                        <span>正在获取页面画面…</span>
+                      </div>
+                    )}
+                </div>
               </div>
             )}
         </div>
@@ -499,7 +568,8 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
           >
             {actionError !== undefined ? '操作失败：' + actionError : (view?.control === 'human' && view.status === 'ready' && !observationReady
               ? '等待新的画面，输入暂时禁用'
-              : status === 'ready' ? controlText.hint : statusText.hint)}
+              : panning ? view?.control === 'human' ? '拖动或滚轮移动画面；关闭“移动画面”后可操作网页' : '拖动或滚轮移动画面；接管后可操作网页'
+                : status === 'ready' ? controlText.hint : statusText.hint)}
           </span>
         </div>
         <div className="hhb-statusRight">
@@ -540,7 +610,7 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
           composingRef.current = false
           const value = event.currentTarget.value
           event.currentTarget.value = ''
-          if (value !== '') actions.typeText(value)
+          if (value !== '' && pageInput) actions.typeText(value)
         }}
         onFocus={() => { setInputFocused(true) }}
         onBlur={() => { setInputFocused(false) }}

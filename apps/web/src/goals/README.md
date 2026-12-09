@@ -7,6 +7,8 @@
 - 注册：`conversation.session.header.utilities`，id `helmharness-goal`，order 38；使用原生 `Button` 与 `Modal`，主题只取 `--dsw-alias-*` token。
 - 无目标：header 中只有一个小"目标"入口；详情解释目标由明确请求/工具创建，读取不会启动续行。
 - 目标状态：active + armed = 续行中；active + 未 armed = 未续行；roundsUsed >= maxRounds = 预算用尽；另有 paused / blocked / complete。
+- header 直接显示“续行中/未续行/已暂停/已阻塞/已完成/预算用尽”；窄屏优先保留状态词，轮数放在详情，颜色与悬停说明只作补充。
+- 六种状态的窄屏实拍与宽屏轮数检查见 [可读性验收](../../../../.design/ui-readability/art-direction.md)。
 - 操作：resume / pause / stop；预算用 `{action:'budget', expectedRevision, maxRounds}`，1–1000。complete 不显示操作；exhausted 先要求提高预算，不提供无效的 resume。
 - 证据：progress、blockers、completionSummary、evidence 用连续行账本展示；轮次用真实 roundsUsed/maxRounds 的刻度，不伪造百分比。
 

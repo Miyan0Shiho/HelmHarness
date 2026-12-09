@@ -1,0 +1,347 @@
+{
+  "checkedAt": "2026-12-07T07:00:39.627Z",
+  "url": "http://127.0.0.1:50458",
+  "hostPid": 31073,
+  "mode": "controlled fixture: real DSH shell + local goal REST fixture; no real model/service call",
+  "scope": {
+    "realDshRendering": true,
+    "productionPluginBundle": "src/production/client.bundle.js",
+    "goalREST": "server/goal-fixture.ts (controlled, mirrors GoalView in service-contract.ts)",
+    "realServiceDriver": "not exercised here; verified separately by the service owner"
+  },
+  "assertions": {
+    "emptyGoalDoesNotWrite": true,
+    "getDoesNotArm": true,
+    "resumeArms": true,
+    "rapidClickGuard": true,
+    "budgetUpdate": true,
+    "reloadReadsPersistence": true,
+    "revisionConflict": true,
+    "manualRetryAfter409": true,
+    "stopPauses": true,
+    "blockedResume": true,
+    "completeState": true,
+    "lateResponseIsolation": true,
+    "networkFailureNoRetry": true,
+    "badRequestNoRetry": true,
+    "keyboardAndFocus": true,
+    "backgroundThrottle": true,
+    "narrow390": true,
+    "darkTheme": "rgb(21, 21, 23)",
+    "visibleHeader:续行中": true,
+    "visibleHeader:未续行": true,
+    "visibleHeader:已暂停": true,
+    "visibleHeader:已阻塞": true,
+    "visibleHeader:已完成": true,
+    "visibleHeader:预算用尽": true,
+    "noModelRequest": true
+  },
+  "counts": {
+    "get": 25,
+    "control": 10
+  },
+  "timings": {
+    "dialogOpenMs": 110.1
+  },
+  "performance": {
+    "goalResourceCount": 21,
+    "goalTransferBytes": 20903,
+    "domNodes": 1280,
+    "taskDurationSeconds": 0.000029,
+    "jsHeapUsedBytes": 41389308,
+    "nodes": 6341,
+    "hiddenFiveSecondGoalReads": 0,
+    "visibleResumeReadDelta": 3
+  },
+  "requests": [
+    {
+      "kind": "get",
+      "sessionId": "demo-session-1",
+      "at": 1796626815354,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626815514,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626816024,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626816154,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626816590,
+      "action": "resume",
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626816628,
+      "action": "pause",
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626817004,
+      "action": "resume",
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626817139,
+      "action": "budget",
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626817649,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626817808,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626817941,
+      "action": "budget",
+      "ok": false,
+      "status": 409
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626817953,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626818728,
+      "action": "budget",
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626818790,
+      "action": "stop",
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626818823,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626819639,
+      "action": "resume",
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626819672,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626820571,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626820788,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-620f3eb3",
+      "at": 1796626821609,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626822356,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626822488,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626823438,
+      "action": "resume",
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "control",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626823504,
+      "ok": false,
+      "status": 400
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626824615,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626830824,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626832531,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626833356,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626834483,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626834652,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626835374,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626836108,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626836841,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626837575,
+      "ok": true,
+      "status": 200
+    },
+    {
+      "kind": "get",
+      "sessionId": "web-4d70ff64",
+      "at": 1796626838284,
+      "ok": true,
+      "status": 200
+    }
+  ],
+  "artifacts": {
+    "hostLog": "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-host.jsonl",
+    "trace": "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-trace.zip",
+    "screenshots": [
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-none.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-unarmed.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-paused.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-blocked.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-complete.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-detail-dark.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-0-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-1-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-2-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-3-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-4-390.png",
+      "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-entry-state-5-390.png"
+    ],
+    "evidence": "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-ui-refine/apps/web/test-results/goal-controls/goal-evidence.json"
+  },
+  "sessions": {
+    "sessionA": "web-620f3eb3",
+    "sessionB": "web-4d70ff64"
+  },
+  "consoleErrors": [],
+  "expectedGoalConsoleErrors": [
+    "Failed to load resource: the server responded with a status of 409 (Conflict)",
+    "Failed to load resource: net::ERR_FAILED",
+    "Failed to load resource: the server responded with a status of 400 (Bad Request)"
+  ],
+  "pageErrors": [],
+  "badResponses": [
+    "409 http://127.0.0.1:50458/api/sessions/web-620f3eb3/goal/control",
+    "400 http://127.0.0.1:50458/api/sessions/web-4d70ff64/goal/control"
+  ]
+}

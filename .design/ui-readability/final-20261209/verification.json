@@ -1,0 +1,46 @@
+{
+  "baseCommit": "79e7ee6",
+  "branch": "codex/v02-ui-refine",
+  "checkedAt": "2026-12-09",
+  "mode": "real DSH shell + controlled local fixtures; no production API, model, desktop or paid service",
+  "files": {
+    "apps/web/src/browser/BrowserPanel.tsx": "a1a89e0cefc709714841bd60bbcc86574939bb3dce14d2ae91ba4ec476a5868a",
+    "apps/web/src/browser/styles.ts": "2d66f88bef5cd3b9e50f9150b82a543a36c8e714043bdf8ee4c0ea3667ca79dc",
+    "apps/web/src/browser/README.md": "d2571f07a23da92fa22511dc105b1d933d49f70da05fb26455e84785b186dc23",
+    "apps/web/src/goals/GoalControl.tsx": "deac61a1a5066b4aee9fe86aa54a2d12654e31f55881364647563cf8acae3084",
+    "apps/web/src/goals/README.md": "65fc7a95287678a8c468165d8643bc2895c39564e49c2fae1d512a98603e01e4",
+    "apps/web/tests/browser-panel.ts": "048edf97a5adeba15496886abc23875fda88a660eab2f7eaf306ce55023594f1",
+    "apps/web/tests/browser-ui.ts": "ae4a5cc356802525978f6fa09174f3e5ce7ed428a66988495e7c101b29683a09",
+    "apps/web/tests/goal-controls.ts": "8a677f9a81972c2e418959f98c717a3c8d2ac6988d7ef24fd6346d44a441b7ab"
+  },
+  "checks": {
+    "build": {
+      "exitCode": 0,
+      "log": "build.txt"
+    },
+    "typecheck": {
+      "exitCode": 0,
+      "log": "typecheck.txt"
+    },
+    "browser": {
+      "exitCode": 0,
+      "unitTests": 4,
+      "log": "browser.txt"
+    },
+    "goals": {
+      "exitCode": 0,
+      "unitTests": 5,
+      "log": "goals.txt"
+    },
+    "repositoryDocs": {
+      "exitCode": 0
+    },
+    "isolation": {
+      "exitCode": 0,
+      "log": "isolation.txt",
+      "scope": "static module-edge check"
+    }
+  },
+  "cleanup": "Test browser contexts and fixture hosts closed by finally; no matching test processes remain.",
+  "independentReview": "Correction owner self-check only. Does not count as independent B."
+}
