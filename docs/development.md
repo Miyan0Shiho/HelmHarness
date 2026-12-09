@@ -44,7 +44,17 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 用户明确要求跨回合持续推进时，Agent可调用 `create_goal`；普通问题不创建目标。每个会话最多一个未完成目标，默认续行预算20轮，最大1000轮；暂停仍占用当前目标位置。状态、进展、阻塞与完成证据保存在数据目录 `goals.sqlite`，与完整聊天历史并存。创建或显式恢复目标会激活本进程driver，等当前回合完成后继续；完成需要结果说明和证据。普通停止会暂停目标并阻止自动续跑；服务重启后保留目标且默认不激活。
 
-控制接口：`GET /api/sessions/:id/goal`返回当前未完成目标（或最近完成目标）及driver状态，读取不启动工作。`POST /api/sessions/:id/goal/control`接受`{goalId, action:"resume"|"pause"|"stop"}`；修改预算用`{goalId, action:"budget", expectedRevision, maxRounds}`，旧revision返回409。接口沿用本地Origin/Host准入和会话隔离。界面入口仍在开发，这些服务接口的受控验证不代表新版界面验收完成。
+控制接口：`GET /api/sessions/:id/goal`返回当前未完成目标（或最近完成目标）及driver状态，读取不启动工作。`POST /api/sessions/:id/goal/control`接受`{goalId, action:"resume"|"pause"|"stop"}`；修改预算用`{goalId, action:"budget", expectedRevision, maxRounds}`，旧revision返回409。接口沿用本地Origin/Host准入和会话隔离。DSH 会话 header 的“目标”入口展示状态、预算与证据，支持暂停、恢复与停止；合并后的完整 UI 验收范围见工作状态。
+
+### v0.2.0 MCP、浏览器与桌面
+
+“设置 → MCP 服务器”保存本机配置，env/header 值只写、公开视图只列名称；配置变更使旧信任失效。审核并信任当前指纹后，显式为会话连接；服务重启不自动连接。MCP 连接更新期间新任务可能返回忙，请在更新完成后重试。工具与资源调用仍经过 Runtime 审批，状态读取不会启动进程或网络。
+
+右侧栏“浏览器”展示该会话的真实受控 Chrome 画面。启动后与 Agent 共享标签、页面和 cookie；人类接管后才能在面板中操作，归还会重新观察。浏览器状态、动作、帧流分别在 `/api/sessions/:id/browser`、`.../browser/actions`、`.../browser/stream`；关闭服务会回收实例。页面内容是截图流，不是 iframe。
+
+macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs`，在系统设置的“辅助功能”和“录屏与系统录音”中添加构建出的 `vendor/macos-desktop/bin/darwin-arm64/HelmHarness Desktop Helper.app`；仅授权要使用的本机能力。`node scripts/desktop/smoke.mjs` 读取实际权限，不弹授权框。如果列表显示已开启但 fresh helper 仍报告 false，核对准确路径，移除失效同名条目后重新添加；不要通过修改 TCC 数据库解决。重建 ad-hoc helper 后可能需要重新授权。
+
+真实桌面验收入口为 `node scripts/desktop/verify-native.mjs --act`，仅针对脚本自己创建的 fixture。桌面状态用 `GET /api/desktop` / `GET /api/sessions/:id/desktop`，控制用 `POST .../desktop/control` 的 `take/release/release_inputs`；只读 GET 不启动 helper。桌面输入在全机共享，由全局接管和 run 租约协调；不会为每个会话复制物理桌面。截图、树与输入的实际验证范围见工作状态。
 
 ### v0.2.0 图片、搜索与后台日志
 

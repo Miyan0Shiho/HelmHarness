@@ -5,24 +5,85 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createDemoProvider } from '../src/demo-provider.ts';
 import { createHttpServer, type FrontendTransport } from '../src/http.ts';
-import { createHarnessService } from '../src/service.ts';
+import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
 import { GoalStore } from '../src/goals/index.ts';
 
-async function fixture(frontend?: FrontendTransport) {
+async function fixture(frontend?: FrontendTransport, overrides: Partial<CreateServiceOptions> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'helmharness-http-'));
   const db = await openHarnessStore({ dataDir: join(directory, '.data') });
   const service = createHarnessService({
     store: db.store, settings: new SettingsStore({ dataDir: join(directory, '.data'), environment: {} }),
     defaultWorkspace: directory, dataDir: join(directory, '.data'), demo: true,
-    providerFactory: createDemoProvider,
+    providerFactory: createDemoProvider, ...overrides,
   });
   const app = createHttpServer({ service, ...(frontend === undefined ? {} : { frontend }) });
   return { app, service, dataDir: join(directory, '.data'), async close() {
     await app.close(); await service.close(); db.close(); rmSync(directory, { recursive: true, force: true });
   } };
 }
+
+test('capability REST stays available without a model and reads never launch tools or fall through to DSH', async () => {
+  let forwarded = 0;
+  let launches = 0;
+  const frontend: FrontendTransport = {
+    async handleHttp(_request, response) { forwarded += 1; response.end('unexpected frontend route'); },
+    attach: () => () => {}, async close() {},
+  };
+  const f = await fixture(frontend, {
+    demo: false,
+    providerFactory: () => { throw new Error('reading capabilities must not construct a Provider'); },
+    browser: { driverFactory: () => { launches += 1; throw new Error('unexpected browser launch'); } },
+    desktop: { helper: { executablePath: '/nonexistent/helmharness-test-helper' } },
+  });
+  try {
+    assert.equal(f.service.info().configured, false);
+    const { sessionId } = await f.service.createSession({});
+    for (const path of ['/api/desktop', '/api/mcp/servers', `/api/sessions/${sessionId}/desktop`,
+      `/api/sessions/${sessionId}/browser`, `/api/sessions/${sessionId}/mcp`]) {
+      const response = await f.app.inject({ url: path });
+      assert.equal(response.statusCode, 200, path + ': ' + response.body);
+    }
+    assert.equal(f.service.browsers.session(sessionId).controller, null);
+    assert.equal(f.service.desktops.sessionView(sessionId)?.connected, false);
+    assert.equal(launches, 0);
+    assert.equal(forwarded, 0);
+    for (const suffix of ['browser', 'desktop', 'mcp']) {
+      assert.equal((await f.app.inject({ url: `/api/sessions/missing/${suffix}` })).statusCode, 404);
+    }
+    for (const [url, payload] of [
+      [`/api/sessions/${sessionId}/browser/actions`, { requestId: 'foreign-browser', action: 'start' }],
+      [`/api/sessions/${sessionId}/desktop/control`, { requestId: 'foreign-desktop', action: 'take' }],
+      ['/api/mcp/servers', { id: 'foreign', transport: { type: 'stdio', command: 'missing' } }],
+    ] as const) {
+      const denied = await f.app.inject({ method: 'POST', url, payload, headers: { origin: 'https://foreign.example' } });
+      assert.equal(denied.statusCode, 403, url);
+    }
+    assert.equal(f.service.desktops.state().mode, 'agent');
+    assert.equal(launches, 0);
+    assert.equal(forwarded, 0);
+  } finally { await f.close(); }
+});
+
+test('real MCP management REST persists write-only secrets and rejects an untrusted connect before spawning', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const created = await f.app.inject({ method: 'POST', url: '/api/mcp/servers', payload: {
+      id: 'local-proof', transport: { type: 'stdio', command: '/nonexistent/untrusted-mcp-helper', env: { FIXTURE_SECRET: 'mcp-secret-never-public' } },
+    } });
+    assert.equal(created.statusCode, 201, created.body);
+    assert.equal(created.body.includes('mcp-secret-never-public'), false);
+    const publicView = await f.app.inject({ url: '/api/mcp/servers' });
+    assert.equal(publicView.statusCode, 200);
+    assert.equal(publicView.body.includes('FIXTURE_SECRET'), true);
+    assert.equal(publicView.body.includes('mcp-secret-never-public'), false);
+    const connected = await f.app.inject({ method: 'POST', url: `/api/sessions/${sessionId}/mcp/local-proof/connect` });
+    assert.equal(connected.statusCode, 409, connected.body);
+    assert.equal(connected.json<{ error: { code: string } }>().error.code, 'MCP_TRUST_REQUIRED');
+  } finally { await f.close(); }
+});
 
 test('HTTP routes validate input, hide saved keys and reject foreign browser origins before mutation', async () => {
   const f = await fixture();
