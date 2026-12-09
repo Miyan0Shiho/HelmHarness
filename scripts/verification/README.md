@@ -1,5 +1,7 @@
 # 组合任务验收
 
+本轮结果见[验收报告](workflow-acceptance.md)，执行入口为[组合任务脚本](../../apps/web/tests/workflow-combinations.ts)。
+
 在仓库根目录、Node 26.14+ 环境下运行：
 
 ```sh
