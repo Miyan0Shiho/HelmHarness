@@ -69,7 +69,12 @@ function observeStep(): Step {
 }
 function target(title: string): object {
   assert.ok(snapshot)
+  // AppKit text fields expose their label in the AX tree, while the native
+  // element's title can be null. Resolve the unique field described by that
+  // same observation rather than assuming every AX role has a title.
+  const fields = snapshot.elements.filter(item => item.role === 'AXTextField')
   const element = snapshot.elements.find(item => item.title === title)
+    ?? (title === 'Fixture Input' && fields.length === 1 && snapshot.tree.includes('"Fixture Input"') ? fields[0] : undefined)
   assert.ok(element, title + ' must be an actual observed element')
   return { appHandle, windowId: snapshot.windowId, snapshotId: snapshot.snapshotId,
     revision: snapshot.revision, elementId: element.elementId }
