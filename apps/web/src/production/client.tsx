@@ -31,6 +31,7 @@ import {
 } from './api.ts'
 import { GoalControl } from '../goals/GoalControl.tsx'
 import { DesktopControl } from '../desktop/DesktopControl.tsx'
+import { installImageToolViews, observeImageToolEvent, observeImageToolSnapshot } from '../tool-results/client.tsx'
 
 interface SlotsApi {
   inject(name: string, callback: () => (() => void) | Iterable<() => void>): () => void
@@ -584,7 +585,10 @@ function SessionActions({ sessionId, useSession }: HeaderActionProps): ReactNode
       const ticket = ++revision
       try {
         const view = await getSession(sessionId, controller.signal)
-        if (active && current.current === sessionId && ticket === revision) setSnapshot({ sessionId, view })
+        if (active && current.current === sessionId && ticket === revision) {
+          observeImageToolSnapshot(view.messages)
+          setSnapshot({ sessionId, view })
+        }
         return view
       } catch (error) {
         if (active && current.current === sessionId && ticket === revision) setFailure(describeError(error))
@@ -596,6 +600,7 @@ function SessionActions({ sessionId, useSession }: HeaderActionProps): ReactNode
       if (event instanceof MessageEvent) {
         try {
           const record = streamRecordSchema.parse(JSON.parse(event.data))
+          observeImageToolEvent(record.event)
           const entry = compactionNotice(record.event)
           if (entry !== undefined) {
             if (compactPending.current) {
@@ -763,6 +768,7 @@ let ctx: HarnessContext
 /** Register the HelmHarness pieces into native DSH slots. */
 export function apply(context: HarnessContext): void {
   ctx = context
+  installImageToolViews(context.slots)
   context.slots.inject('settings.section', () => context.slots.register({
     name: 'settings.section',
     id: SETTINGS_SECTION_ID,

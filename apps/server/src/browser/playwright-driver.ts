@@ -512,6 +512,7 @@ export class PlaywrightDriver implements BrowserDriver {
     const page = await this.#ensurePage();
     const cdp = await this.#cdpFor(page);
     const mask = modifierMask(modifiers);
+    const characterInput = modifiers.every(modifier => modifier === 'Shift');
     const map: Record<string, { code: string; vk: number }> = {
       Enter: { code: 'Enter', vk: 13 },
       Tab: { code: 'Tab', vk: 9 },
@@ -530,8 +531,11 @@ export class PlaywrightDriver implements BrowserDriver {
     };
     const entry = map[key];
     if (entry !== undefined) {
+      // Match Playwright's key descriptions: Enter/Space carry characters, shortcuts do not.
+      const text = characterInput ? key === 'Enter' ? '\r' : key === ' ' ? ' ' : '' : '';
       await cdp.send('Input.dispatchKeyEvent', {
-        type: 'keyDown', key, code: entry.code, modifiers: mask,
+        type: text === '' ? 'rawKeyDown' : 'keyDown', key, code: entry.code, modifiers: mask,
+        text, unmodifiedText: text,
         windowsVirtualKeyCode: entry.vk, nativeVirtualKeyCode: entry.vk,
       });
       await cdp.send('Input.dispatchKeyEvent', {
@@ -546,8 +550,9 @@ export class PlaywrightDriver implements BrowserDriver {
       ? 'Key' + upper
       : /[0-9]/u.test(key) ? 'Digit' + key : '';
     const vk = upper.charCodeAt(0);
+    const text = characterInput ? key : '';
     await cdp.send('Input.dispatchKeyEvent', {
-      type: 'keyDown', key, code, modifiers: mask, text: key, unmodifiedText: key,
+      type: text === '' ? 'rawKeyDown' : 'keyDown', key, code, modifiers: mask, text, unmodifiedText: text,
       windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
     });
     await cdp.send('Input.dispatchKeyEvent', {

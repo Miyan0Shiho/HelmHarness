@@ -821,11 +821,12 @@ test('follow emits the durable turn shape, ordered live frames, tools, reasoning
   assert.deepEqual(arrayOf(toolResult['sourceEventSeqs']), [4]);
   const toolResultMessage = objectOf(objectOf(toolResult['data'])['message']);
   const toolResultContent = arrayOf(toolResultMessage['content']);
-  assert.deepEqual(toolResultContent.map(block => textOf(objectOf(block)['type'])), ['text', 'image', 'text']);
+  assert.deepEqual(toolResultContent.map(block => textOf(objectOf(block)['type'])), ['text', 'text', 'text']);
   assert.equal(textOf(objectOf(toolResultContent[0])['text']), 'file body');
-  assert.equal(textOf(objectOf(toolResultContent[1])['mediaType']), 'image/png');
-  assert.equal(textOf(objectOf(toolResultContent[1])['data']), screenshot);
-  assert.equal(textOf(objectOf(toolResultContent[1])['name']), 'preview.png');
+  assert.match(textOf(objectOf(toolResultContent[1])['text']), /image image\/png, 12 bytes, name: preview.png/u);
+  assert.equal(JSON.stringify(toolResultContent).includes(screenshot), false);
+  const images = arrayOf(objectOf(objectOf(toolResult['data'])['meta'])['helmHarnessImages']);
+  assert.deepEqual(images, [{ type: 'image', mimeType: 'image/png', data: screenshot, name: 'preview.png' }]);
   assert.deepEqual(JSON.parse(textOf(objectOf(toolResultContent[2])['text'])), { path: 'a.txt', bytes: 9 });
   const turnEnd = objectOf(durableEvents[7]);
   assert.equal(textOf(objectOf(objectOf(turnEnd['data'])['reason'])['kind']), 'completed');

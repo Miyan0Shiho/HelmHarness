@@ -17,6 +17,7 @@ const pidFile = process.env.MCP_FIXTURE_PID_FILE;
 const counterFile = process.env.MCP_FIXTURE_COUNTER;
 const cancelLog = process.env.MCP_FIXTURE_CANCEL_LOG;
 const rpcLog = process.env.MCP_FIXTURE_RPC_LOG;
+const imageToolName = process.env.MCP_FIXTURE_IMAGE_TOOL ?? 'image';
 const resourceOnly = process.env.MCP_FIXTURE_RESOURCE_ONLY === '1';
 const listDelayMs = Number(process.env.MCP_FIXTURE_LIST_DELAY_MS ?? '0');
 let listCalls = 0;
@@ -57,9 +58,9 @@ const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
   },
   {
-    name: 'image',
-    description: 'Return a tiny image block.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+    name: imageToolName,
+    description: 'Return a tiny image block, or a later text/error result from the same tool.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { mode: { type: 'string', enum: ['image', 'text', 'error'] } } },
   },
   {
     name: 'structured',
@@ -162,7 +163,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     case 'boom':
       if (counterFile) appendFileSync(counterFile, 'boom\n');
       throw new Error('fixture boom after side effect');
-    case 'image':
+    case imageToolName:
+      if (args.mode === 'text') return { content: [{ type: 'text', text: 'same image tool, later text result' }] };
+      if (args.mode === 'error') return { isError: true, content: [{ type: 'text', text: 'same image tool, later error result' }] };
       return {
         content: [
           { type: 'text', text: 'image follows' },
