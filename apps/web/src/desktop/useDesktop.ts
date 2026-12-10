@@ -26,6 +26,8 @@ export function useDesktop(sessionId: string, open: boolean) {
   const readAbort = useRef<AbortController | null>(null)
   const writing = useRef(false)
   const mounted = useRef(true)
+  const visible = useRef(open)
+  visible.current = open
 
   const refresh = useCallback(async (): Promise<void> => {
     const owner = sessionId
@@ -39,6 +41,7 @@ export function useDesktop(sessionId: string, open: boolean) {
       if (!mounted.current || current.current !== owner || generation !== epoch.current || serial !== ticket.current) return
       setSnapshot(next)
       setError(null)
+      setActionError(null)
       setUncertain(false)
       setFeedback(previous => previous !== null && next.manager.revision > previous.revision ? null : previous)
     } catch (failure) {
@@ -62,7 +65,7 @@ export function useDesktop(sessionId: string, open: boolean) {
   }, [sessionId])
 
   useEffect(() => {
-    if (!open) { ++ticket.current; readAbort.current?.abort(); setFeedback(null); return }
+    if (!open) { ++ticket.current; readAbort.current?.abort(); setSnapshot(null); setFeedback(null); return }
     const update = (): void => {
       if (document.visibilityState === 'visible' && !writing.current && readAbort.current === null) void refresh()
     }
@@ -95,7 +98,8 @@ export function useDesktop(sessionId: string, open: boolean) {
       } else {
         const next = await controlDesktop(owner, operation)
         if (!mounted.current || current.current !== owner || generation !== epoch.current) return
-        setSnapshot(next); setUncertain(false)
+        if (visible.current) setSnapshot(next)
+        setUncertain(false)
         if (operation === 'recover') setPermissions(null)
         setFeedback({ text: SUCCESS[operation], revision: next.manager.revision, generation })
       }

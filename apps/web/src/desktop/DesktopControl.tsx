@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
-import { CONNECTION, CONTROL_STATE, OPERATION, permissionLabel, primaryControl } from './display.ts'
+import { CONNECTION, CONTROL_STATE, OPERATION, UNKNOWN_CONTROL, permissionLabel, primaryControl } from './display.ts'
 import { useDesktop } from './useDesktop.ts'
 
 const HAIRLINE = 'var(--dsw-alias-border-l1)'
@@ -29,11 +29,11 @@ export function DesktopControl({ sessionId }: { readonly sessionId: string }): R
   const controller = useDesktop(sessionId, open)
   const snapshot = controller.snapshot
   const mode = snapshot?.manager.mode
-  const state = mode === undefined ? null : CONTROL_STATE[mode]
+  const state = controller.uncertain ? UNKNOWN_CONTROL : mode === undefined ? null : CONTROL_STATE[mode]
   const operation = mode === undefined ? null : primaryControl(mode)
   const busy = controller.pending !== null
   const transitioning = mode === 'draining' || mode === 'releasing'
-  const isolated = snapshot?.session.status === 'quarantined' || snapshot?.session.status === 'closed'
+  const isolated = !controller.uncertain && (snapshot?.session.status === 'quarantined' || snapshot?.session.status === 'closed')
   const permission = controller.permissions?.value
   const missing = permission !== undefined && (!permission.accessibility || !permission.screenRecording)
   const currentInput = snapshot?.manager.lease?.sessionId === sessionId
@@ -43,10 +43,10 @@ export function DesktopControl({ sessionId }: { readonly sessionId: string }): R
   return <>
     <Button size="sm" variant="ghost" data-helm-desktop-entry data-desktop-session={sessionId}
       aria-label="桌面控制" aria-haspopup="dialog" aria-expanded={open}
-      title={state === null ? '桌面控制' : state.title}
-      style={{ color: mode === 'human' || transitioning ? WARN : undefined, flex: 'none' }}
+      title={!open || state === null ? '桌面控制' : state.title}
+      style={{ color: open && (controller.uncertain || mode === 'human' || transitioning) ? WARN : undefined, flex: 'none' }}
       onClick={() => { setOpen(true) }}>
-      <DesktopGlyph /><span>{mode === 'human' ? '桌面已接管' : transitioning ? '桌面交接中' : '桌面'}</span>
+      <DesktopGlyph /><span>{!open ? '桌面' : controller.uncertain ? '桌面待确认' : mode === 'human' ? '桌面已接管' : transitioning ? '桌面交接中' : '桌面'}</span>
     </Button>
     <Modal open={open} onClose={() => { setOpen(false) }} title="桌面控制" closeLabel="关闭"
       description="查看这台 Mac 的控制权与权限。"
@@ -54,8 +54,8 @@ export function DesktopControl({ sessionId }: { readonly sessionId: string }): R
         <span style={HINT}>接管影响所有会话。</span>
         <Button size="sm" variant="outline" data-desktop-close onClick={() => { setOpen(false) }}>关闭</Button>
       </div>}>
-      <div style={BODY} data-helm-desktop-dialog data-desktop-session={sessionId} data-desktop-mode={mode ?? 'loading'}>
-        {state === null || snapshot === null ? <div style={GROUP}>
+      <div style={BODY} data-helm-desktop-dialog data-desktop-session={sessionId} data-desktop-mode={controller.uncertain ? 'unknown' : mode ?? 'loading'}>
+        {state === null ? <div style={GROUP}>
           <p style={{ margin: 0 }}>{error === null ? '正在读取桌面状态…' : '暂时无法读取桌面状态。'}</p>
           {error !== null && <Button size="sm" variant="outline" onClick={controller.refresh}>重新读取</Button>}
         </div> : <>
@@ -65,31 +65,33 @@ export function DesktopControl({ sessionId }: { readonly sessionId: string }): R
               <p style={{ margin: '8px 0 0', color: SECONDARY }}>{state.detail}</p>
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <Button size="sm" variant="primary" data-desktop-primary data-modal-autofocus="true"
+              {controller.uncertain ? <Button size="sm" variant="primary" data-desktop-refresh data-modal-autofocus="true"
+                disabled={busy} onClick={controller.refresh}>重新读取</Button>
+                : <Button size="sm" variant="primary" data-desktop-primary data-modal-autofocus="true"
                 disabled={busy || transitioning || controller.uncertain || isolated || operation === null}
                 onClick={() => { if (operation !== null) controller.perform(operation) }}>
                 {controller.pending !== null && controller.pending !== 'permissions' ? OPERATION[controller.pending]
                   : operation === 'release' ? '交还 Agent' : transitioning ? '交接中…' : '接管桌面'}
-              </Button>
+              </Button>}
               <Button size="sm" variant="ghost" data-desktop-release-inputs
                 disabled={busy || transitioning || !snapshot?.session.connected || controller.uncertain}
                 onClick={() => { controller.perform('release_inputs') }}>释放按住的键与按钮</Button>
             </div>
             <p style={HINT}>所有会话共用这台 Mac。接管会先停止并排空 Agent 的桌面操作。</p>
           </section>
-          <section aria-label="桌面连接">
+          {snapshot !== null && <section aria-label="桌面连接">
             <div style={LINE}>
               <span>当前会话</span>
               <strong style={{ fontWeight: 500, color: isolated ? ERROR : SECONDARY }} data-desktop-connection>
-                {CONNECTION[snapshot.session.status]}{currentInput ? ' · 正在操作' : ''}
+                {controller.uncertain ? '待确认' : CONNECTION[snapshot.session.status]}{currentInput && !controller.uncertain ? ' · 正在操作' : ''}
               </strong>
             </div>
-            {otherConnections > 0 && <p style={{ ...HINT, marginTop: 8 }}>另有 {otherConnections} 个会话共享桌面连接。</p>}
+            {otherConnections > 0 && !controller.uncertain && <p style={{ ...HINT, marginTop: 8 }}>另有 {otherConnections} 个会话共享桌面连接。</p>}
             {isolated && <p style={{ margin: '10px 0 0', color: ERROR }}>连接未能安全结束，已隔离。重置后再继续。</p>}
-            {(isolated || error !== null) && <Button size="sm" variant="outline" data-desktop-recover
+            {isolated && <Button size="sm" variant="outline" data-desktop-recover
               style={{ marginTop: 10 }} disabled={busy || transitioning}
               onClick={() => { controller.perform('recover') }}>重置连接</Button>}
-          </section>
+          </section>}
           <section aria-label="桌面权限">
             <div style={ROW}>
               <h4 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>macOS 权限</h4>
@@ -119,7 +121,6 @@ export function DesktopControl({ sessionId }: { readonly sessionId: string }): R
         {controller.feedback !== null && <p role="status" style={{ margin: 0, color: 'var(--dsw-alias-state-success-primary)' }}>{controller.feedback}</p>}
         {error !== null && <div role="alert" style={GROUP} data-desktop-error>
           <p style={{ margin: 0, color: ERROR }}>{error}</p>
-          {snapshot !== null && <Button size="sm" variant="outline" disabled={busy} onClick={controller.refresh}>重新读取</Button>}
         </div>}
       </div>
     </Modal>

@@ -1,0 +1,81 @@
+{
+  "kind": "desktop-controls-ui-fixture",
+  "source": "production component, controlled native route fixture",
+  "node": "v26.14.0",
+  "sourceCommit": "e58d3f6442fce4951375ca672d3ab9821db45d00",
+  "sourceFiles": {
+    "DesktopControl.tsx": "9ae3030bff429bf5f4e03a623c647d5ee5264cefa8531d1a87b37c82372d896a",
+    "api.ts": "36a66a74d5cc02ba9397daa39e23c50abd2c064174d53cd788c8e5f0354502ab",
+    "display.ts": "8bc1f9cdb357a4f1348238f7f5a6b2c9434ac2a51b3665016387f69070e8cc26",
+    "useDesktop.ts": "5a3f655cd3988496eebf7eef1806ce1482bb377b70774ddae6741048ac221e9d"
+  },
+  "checks": {
+    "closedIdle": true,
+    "noImplicitProbe": true,
+    "permissions": true,
+    "takeReturn": true,
+    "duplicateWrite": true,
+    "releaseInputs": true,
+    "failedReturnRecovery": true,
+    "quarantineRecovery": true,
+    "narrow": true,
+    "keyboardFocus": true,
+    "pollingDisposed": true,
+    "reloadIdle": true,
+    "sessionSwitch": true,
+    "lateResponseGeneration": true,
+    "unknownWriteResponseRecovery": true,
+    "pollingClearsUnconfirmedActionError": true
+  },
+  "faultChecks": [
+    {
+      "action": "take",
+      "actualMode": "human",
+      "readsWhileUnknown": 4,
+      "recovery": "polling"
+    },
+    {
+      "action": "release",
+      "actualMode": "agent",
+      "readsWhileUnknown": 4,
+      "recovery": "keyboard"
+    }
+  ],
+  "closedHeaderAcrossSessions": true,
+  "counts": {
+    "reads": 36,
+    "permissions": 4,
+    "take": 3,
+    "release": 4,
+    "release_inputs": 1,
+    "recover": 1
+  },
+  "metrics": {
+    "firstPaintMs": 4150.613165999999,
+    "openMs": 685.9312920000011,
+    "openTaskMs": 228.38,
+    "unknownTimings": [
+      217.19683400000213,
+      188.02845800000068
+    ],
+    "longTaskMaxMs": 138,
+    "resourceRequests": 64,
+    "transferBytes": 6242289
+  },
+  "screenshots": [
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/01-entry.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/02-agent.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/03-permissions-missing.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/04-human.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/09-multi-session-neutral.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/05-return-error.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/10-unknown-take-390-light.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/10-unknown-release-390-dark.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/11-reconciled-agent-390-dark.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/06-quarantined.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/07-narrow.png",
+    "/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls/08-dark.png"
+  ],
+  "errors": [],
+  "pageErrors": []
+}

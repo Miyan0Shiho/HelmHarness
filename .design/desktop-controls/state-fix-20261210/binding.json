@@ -1,0 +1,49 @@
+{
+  "baseCommit": "e58d3f6442fce4951375ca672d3ab9821db45d00",
+  "sourceState": "base plus tested source changes; evidence hashes bind the final committed sources",
+  "sourcePatchSha256": "ac8be6d69334d2f67b7361dcf3ea7b2c24b99b8bfb18cc1b76279591421a4357",
+  "fileSha256": {
+    "apps/web/src/desktop/DesktopControl.tsx": "9ae3030bff429bf5f4e03a623c647d5ee5264cefa8531d1a87b37c82372d896a",
+    "apps/web/src/desktop/api.ts": "36a66a74d5cc02ba9397daa39e23c50abd2c064174d53cd788c8e5f0354502ab",
+    "apps/web/src/desktop/display.ts": "8bc1f9cdb357a4f1348238f7f5a6b2c9434ac2a51b3665016387f69070e8cc26",
+    "apps/web/src/desktop/useDesktop.ts": "5a3f655cd3988496eebf7eef1806ce1482bb377b70774ddae6741048ac221e9d",
+    "apps/web/tests/desktop-controls.ts": "14cbeebf49da4c7feae4225c65358be5fe0bdeb188d611cb088d8037671cf8cb",
+    "apps/web/src/production/client.bundle.js": "9c8087fdc5c46e79b3ed186f7594622696d3bdd340b2412eaef1a7a9da4ba6a6",
+    "apps/web/dist/index.html": "caa4152c8c0c2ce3af62daf78bd8cd4b0b54a80ad96715e234b3417c02cefb32"
+  },
+  "checks": [
+    {
+      "command": "pnpm --dir apps/web typecheck",
+      "exitCode": 0
+    },
+    {
+      "command": "node --test --test-concurrency=1 apps/web/tests/desktop-unit.ts",
+      "exitCode": 0,
+      "passed": 2,
+      "log": "unit.log"
+    },
+    {
+      "command": "pnpm --dir apps/web build",
+      "exitCode": 0,
+      "log": "build.log"
+    },
+    {
+      "command": "node apps/web/tests/desktop-controls.ts",
+      "exitCode": 0,
+      "log": "fixture.log"
+    }
+  ],
+  "execution": {
+    "node": "v26.14.0",
+    "pnpm": "11.7.0",
+    "testConcurrency": 1,
+    "maxChromeInstances": 1,
+    "maxPages": 2
+  },
+  "externalCleanup": {
+    "port": 55949,
+    "listenerAbsent": true,
+    "runnerPid": 26020,
+    "runnerAbsent": true
+  }
+}

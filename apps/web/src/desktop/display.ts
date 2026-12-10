@@ -7,6 +7,9 @@ export const CONTROL_STATE: Record<DesktopManagerMode, { readonly title: string;
   draining: { title: '正在交给你', detail: '正在停止并排空 Agent 的桌面操作。' },
   releasing: { title: '正在交还 Agent', detail: '正在重新观察桌面，完成后再允许 Agent 操作。' },
 }
+export const UNKNOWN_CONTROL = {
+  title: '控制权待确认', detail: '暂时无法确认谁能操作桌面。重新读取状态后再继续。',
+}
 export const CONNECTION: Record<DesktopSessionStatus, string> = {
   idle: '尚未连接', connected: '已连接', quarantined: '已隔离', closed: '连接已关闭',
 }
