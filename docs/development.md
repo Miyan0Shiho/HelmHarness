@@ -21,6 +21,8 @@ pnpm verify:release
 
 v0.1.0 整合基线为内核56项、服务端63项行为测试和1项架构负对照测试；v0.2.0新增测试与实际被测版本见工作状态。`verify:release` 当前仍为v0.1.0脚本，使用隔离目录和真实本地服务、Runtime、SQLite、文件工具与Chrome，模型固定为无网络受控provider；覆盖原生审批/刷新/跨会话/取消、设置保存/清除/重启、压缩生成检查点/摘要后续行/停止保留与390宽。证据写到output/v0.1.0，进程由脚本关闭，不读取根.env。它与fixture上的check:compat分开，均不调用真实模型，不能代替v0.2.0完整验收。此前真实API核心工具与压缩续行按4请求上限验收；被测版本见工作状态。单独重跑服务端需先构建Runtime。`node scripts/check-runtime.mjs`拒绝不支持的Node。
 
+v0.2.0 的完整代码、研究与目标/后台任务/压缩组合入口见[组合验收](../scripts/verification/README.md)，证据范围见其[实际报告](../scripts/verification/workflow-acceptance.md)。它使用真实本地服务、文件、进程、LSP 和 Chrome，Provider 与 Search/Fetch 对端受控；不能由 v0.1.0 的 release 脚本代替。
+
 `python3 scripts/check_repository.py` 只检查文档结构、入口长度与本地链接。前端隔离检查与根架构检查是静态模块边检查，不代表任意程序不会联网。
 
 ## 配置与数据

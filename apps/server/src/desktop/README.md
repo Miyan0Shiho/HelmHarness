@@ -192,7 +192,7 @@ node scripts/desktop/build-helper.mjs
 node scripts/desktop/smoke.mjs
 
 # 3. 单元/协议测试（不需要真实权限；低资源机器串行执行文件）
-cd apps/server && node --test --test-concurrency=1 tests/desktop-helper-client.test.ts tests/desktop-tools.test.ts
+node --test --test-concurrency=1 apps/server/tests/desktop-helper-client.test.ts apps/server/tests/desktop-tools.test.ts
 
 # 4. 可 review 的真实本机入口：只启动 HelmHarness 自己的 fixture app
 node scripts/desktop/verify-native.mjs

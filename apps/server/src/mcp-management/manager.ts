@@ -71,8 +71,9 @@ const SECRET_MIN_REDACT = 1;
  *
  * Construction, toolsForSession(), sessionView(), serversView() and the tool
  * wrapper's list()/prepare() are inert: they never spawn a process or send a
- * request. Only connect() starts a server. An explicit beginTurn() is the sole
- * boundary that publishes a new tool catalog to the model; status reads do not.
+ * request. Only connect() starts a server. beginTurn() explicitly discovers a
+ * catalog; publishReadyTurn() synchronously adopts an already complete staged
+ * catalog at the accepted run boundary. Status reads do neither.
  */
 export class McpManagement {
   readonly #store: McpConfigStore;

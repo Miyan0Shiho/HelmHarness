@@ -13,9 +13,11 @@ lifecycle owner rather than replacing them.
 - `McpManagement.toolsForSession()` returns a stable `ToolRegistry` wrapping
   `createMcpModelToolRegistry(McpToolRegistry)`. The wrapper is inert; only an
   explicit `connect()` starts a server.
-- A new catalog is published to the model only by `beginTurn()`. `sessionView()`,
-  `serversView()` and the tool wrapper's `list()`/`prepare()` never discover or
-  refresh tools.
+- A newly accepted run publishes a complete staged catalog with synchronous
+  `publishReadyTurn()` at its tool-list boundary; it performs no network wait.
+  `beginTurn()` is the explicit discovery/refresh entry. `sessionView()`,
+  `serversView()` and `prepare()` do not discover or publish catalogs; already
+  prepared calls retain their original provider binding.
 - Every mutating management operation requires `isSessionIdle(sessionId)` to be
   true for every attached Session. Main must pass this adapter; otherwise a
   config/trust/connect/disconnect could replace an in-flight run schema or a
@@ -26,7 +28,7 @@ lifecycle owner rather than replacing them.
 - Public views expose env/header names only. Updates keep omitted values; only
   `clearEnv` / `clearHeaders` remove one. There is no masked placeholder.
 
-## Composition (main owns these edits)
+## Current service composition
 
 ```ts
 // service.ts (inside the session/resource composition, once per service):

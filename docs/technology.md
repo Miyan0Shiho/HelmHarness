@@ -4,6 +4,8 @@
 
 当前为Node 26.14、pnpm 11.7、TypeScript 6、Fastify 5、better-sqlite3 13与OpenAI Node SDK 7.68；内核使用Vitest，服务端使用Node test，浏览器使用Playwright。前端保留DSH alpha.2已验证的React 18.3.1/Vite 6.4.3，在apps/web使用独立锁文件。没有采用Drizzle、Tailwind、ESLint/Prettier或@fastify/sse作为当前实现层；实际命令以开发说明与package清单为准。DSH聊天使用HTTP/WS，原生设置分区与header操作使用REST，状态提示另用SSE。
 
+v0.2.0 扩展使用官方 MCP TypeScript SDK 1.32.2、yaml 2.9.1、typescript-language-server 6.0.1 / TypeScript 6.0.3、Pyright 1.1.414；浏览器使用已安装 Chrome 与 Playwright 1.65.1，桌面选择性 vendor 独立 MIT 原生 helper。协议与原生进程均留在服务适配器，不进入 Runtime。具体生命周期、能力边界与复跑依据见[架构](../ARCHITECTURE.md)、[决定记录](decisions.md)和[开发说明](development.md)。
+
 以下为清理前的选型与预实验历史，不能覆盖本段的当前采用。
 
 > 历史记录：2026-12-03 对应未跟踪实现、应用配置与生成物已按用户要求清理。下文的路径、命令、测试与实现状态仅对应清理前工作树，不代表当前应用或重写决定。最新要求与停点见[工作状态](work/current.md)。
