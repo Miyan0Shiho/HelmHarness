@@ -175,6 +175,23 @@ try {
   ])
   checks.runtimeApprovedNativeActionAndAxReadback = true
   await shot('01-agent-completed')
+  // Exercise the actual nested DSH disclosures before checking presentation.
+  const imageTool = ui.locator('[data-tool="desktop_screenshot"]').last()
+  await imageTool.waitFor({ state: 'attached' })
+  const group = imageTool.locator('xpath=ancestor::*[@data-chat-group-key][1]')
+  const turn = await group.getAttribute('data-chat-turn'); assert.ok(turn)
+  const outer = ui.locator('[data-turn-process="' + turn + '"]')
+  if (await outer.getAttribute('aria-expanded') === 'false') await outer.click()
+  const groupToggle = group.locator('[data-process-activity]')
+  if (await groupToggle.isVisible() && await groupToggle.getAttribute('aria-expanded') === 'false') await groupToggle.click()
+  await imageTool.waitFor({ state: 'visible' })
+  const toolToggle = imageTool.getByRole('button').first()
+  if (await toolToggle.getAttribute('aria-expanded') !== 'true') await toolToggle.click()
+  await until(() => imageTool.locator('img').evaluateAll(images => images.some(image => image instanceof HTMLImageElement
+    && image.complete && image.naturalWidth > 200 && image.naturalHeight > 100)), 'real fixture screenshot decoded in DSH')
+  assert.ok(!await imageTool.innerText().then(text => text.includes('iVBORw0KGgoAAAANSUhEUg')))
+  checks.realNativeScreenshotDisplayedInDsh = true
+  await shot('01b-native-image-visible')
   await ui.locator('[data-helm-desktop-entry]').click()
   await ui.locator('[data-desktop-owner]').filter({ hasText: '控制权在 Agent' }).waitFor()
   await ui.locator('[data-desktop-probe]').click()
