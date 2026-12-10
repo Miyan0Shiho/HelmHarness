@@ -225,18 +225,23 @@ try {
 } finally {
   await browser?.close()
   await application?.close()
-  if (fixture?.exitCode === null) {
+  if (fixture?.exitCode === null && fixture.signalCode === null) {
     const exit = new Promise<void>(done => fixture?.once('exit', () => { done() }))
     fixture.kill('SIGTERM')
     const timer = setTimeout(() => fixture?.kill('SIGKILL'), 2000)
     await exit; clearTimeout(timer)
   }
-  checks.ownedFixtureExited = fixture !== undefined && fixture.exitCode !== null
+  checks.ownedFixtureExited = fixture !== undefined && (fixture.exitCode !== null || fixture.signalCode !== null)
+  if (fixture?.pid !== undefined) {
+    try { process.kill(fixture.pid, 0); checks.ownedFixtureExited = false }
+    catch (error) { assert.ok(error instanceof Error && 'code' in error && error.code === 'ESRCH') }
+  }
   const report = { startedAt, checkedAt: new Date().toISOString(), sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
     scriptSha256: createHash('sha256').update(readFileSync(import.meta.filename)).digest('hex'),
     helperSha256: createHash('sha256').update(readFileSync(helperPath)).digest('hex'),
     fixturePid: fixture?.pid, checks, providerSteps: requests.length, approvals, toolResults, errors, screenshots,
     failure, passed: failure === undefined && Object.values(checks).every(Boolean), output }
   writeFileSync(join(output, 'evidence.json'), JSON.stringify(report, null, 2))
+  if (!report.passed) process.exitCode = 1
   console.log(JSON.stringify(report, null, 2))
 }
