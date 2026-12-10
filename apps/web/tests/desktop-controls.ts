@@ -25,6 +25,8 @@ let permissionsAllowed = false
 let holdTake = false
 let releaseTake: (() => void) | null = null
 let rejectRelease = false
+let loseResponse: 'take' | 'release' | null = null
+let failReads = false
 let holdProbe = false
 let releaseProbe: (() => void) | null = null
 let browser: Browser | undefined
@@ -34,6 +36,9 @@ const screenshots: string[] = []
 const errors: string[] = []
 const pageErrors: string[] = []
 const sessions = new Map<string, DesktopSessionView>()
+const pageReads = new Map<Page, number>()
+const unknownTimings: number[] = []
+const faultChecks: Array<{ action: 'take' | 'release'; actualMode: DesktopManagerMode; readsWhileUnknown: number; recovery: 'polling' | 'keyboard' }> = []
 const actions = z.object({ requestId: z.string(), action: z.enum(['take', 'release', 'release_inputs']).optional() })
 
 function session(id: string): DesktopSessionView {
@@ -75,17 +80,26 @@ try {
     observer.observe({ type: 'longtask', buffered: true })
     Object.defineProperty(window, '__desktopLongTasks', { value: durations })
   })
-  await page.route('**/api/**', async route => {
+  await context.route('**/api/**', async route => {
     const url = new URL(route.request().url())
     const match = /^\/api\/sessions\/([^/]+)\/desktop(?:\/(control|recover|permissions))?$/.exec(url.pathname)
     if (url.pathname === '/api/desktop') {
       counts.reads += 1
+      const source = route.request().frame().page()
+      pageReads.set(source, (pageReads.get(source) ?? 0) + 1)
+      if (failReads) return route.fulfill({ status: 503, json: { error: { code: 'fixture_offline', message: '桌面状态暂时不可读。' } } })
       return route.fulfill({ json: view() })
     }
     if (match === null) return route.continue()
     const id = decodeURIComponent(match[1] ?? '')
     const current = session(id)
-    if (route.request().method() === 'GET') { counts.reads += 1; return route.fulfill({ json: current }) }
+    if (route.request().method() === 'GET') {
+      counts.reads += 1
+      const source = route.request().frame().page()
+      pageReads.set(source, (pageReads.get(source) ?? 0) + 1)
+      if (failReads) return route.fulfill({ status: 503, json: { error: { code: 'fixture_offline', message: '桌面状态暂时不可读。' } } })
+      return route.fulfill({ json: current })
+    }
     const input = actions.parse(route.request().postDataJSON())
     if (match[2] === 'permissions') {
       counts.permissions += 1
@@ -112,6 +126,11 @@ try {
       if (input.action === 'release') mode = 'agent'
     }
     revision += 1
+    if (input.action === loseResponse) {
+      loseResponse = null
+      failReads = true
+      return route.abort('failed')
+    }
     return route.fulfill({ json: { requestId: input.requestId, accepted: true, view: view(), session: session(id) } })
   })
 
@@ -164,6 +183,33 @@ try {
   holdTake = false
   await page.locator('[data-desktop-owner]').filter({ hasText: '你在控制桌面' }).waitFor()
   await shoot('04-human.png')
+
+  await page.locator('[data-desktop-close]').click()
+  await dialog.waitFor({ state: 'detached' })
+  assert.equal(await entry.innerText(), '桌面', 'closed header must not promise cached ownership')
+  const otherPage = await context.newPage()
+  otherPage.on('pageerror', error => { pageErrors.push(error.message) })
+  await otherPage.goto(origin, { waitUntil: 'load' })
+  await otherPage.locator('[data-row-key="session:' + second + '"]').click()
+  await otherPage.locator('[data-helm-desktop-entry][data-desktop-session="' + second + '"]').click()
+  await otherPage.locator('[data-desktop-owner]').filter({ hasText: '你在控制桌面' }).waitFor()
+  await otherPage.locator('[data-desktop-primary]').click()
+  await otherPage.locator('[data-desktop-owner]').filter({ hasText: '控制权在 Agent' }).waitFor()
+  assert.equal(mode, 'agent')
+  await otherPage.locator('[data-desktop-close]').click()
+  const closedReads = pageReads.get(page) ?? 0
+  await page.bringToFront()
+  await page.waitForTimeout(2200)
+  assert.equal(pageReads.get(page) ?? 0, closedReads, 'another session and focus must not restart closed polling')
+  assert.equal(await entry.innerText(), '桌面')
+  assert.equal(await entry.getAttribute('title'), '桌面控制')
+  await shoot('09-multi-session-neutral.png')
+  await entry.click()
+  await page.locator('[data-desktop-owner]').filter({ hasText: '控制权在 Agent' }).waitFor()
+  await page.locator('[data-desktop-primary]').click()
+  await page.locator('[data-desktop-owner]').filter({ hasText: '你在控制桌面' }).waitFor()
+  await otherPage.close()
+
   await page.locator('[data-desktop-release-inputs]').click()
   await page.getByRole('status').filter({ hasText: '按住的键与按钮已释放' }).waitFor()
   assert.equal(counts.release_inputs, 1)
@@ -176,7 +222,68 @@ try {
   await page.locator('[data-desktop-error]').waitFor({ state: 'detached' })
   await page.locator('[data-desktop-primary]').click()
   await page.locator('[data-desktop-owner]').filter({ hasText: '控制权在 Agent' }).waitFor()
-  assert.equal(counts.release, 2)
+  assert.equal(counts.release, 3)
+
+  permissionsAllowed = false
+  await page.locator('[data-desktop-probe]').click()
+  await page.locator('[data-desktop-permission-guide]').waitFor()
+  await page.setViewportSize({ width: 390, height: 844 })
+  for (const action of ['take', 'release'] satisfies Array<'take' | 'release'>) {
+    if (action === 'release') {
+      await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+      await page.evaluate(() => { document.body.toggleAttribute('data-ds-dark-theme', true) })
+    }
+    loseResponse = action
+    const beforeWrite = counts[action]
+    const faultStart = performance.now()
+    await page.locator('[data-desktop-primary]').click()
+    await page.locator('[data-desktop-owner]').filter({ hasText: '控制权待确认' }).waitFor()
+    unknownTimings.push(performance.now() - faultStart)
+    assert.equal(mode, action === 'take' ? 'human' : 'agent', 'fixture accepts action before losing its response')
+    assert.equal(await entry.innerText(), '桌面待确认')
+    assert.equal(await entry.getAttribute('title'), '控制权待确认')
+    assert.equal(await dialog.getAttribute('data-desktop-mode'), 'unknown')
+    assert.equal(await page.locator('[data-desktop-primary]').count(), 0, 'unknown state cannot offer a cached ownership action')
+    assert.equal(await page.locator('[data-desktop-release-inputs]').isDisabled(), true)
+    assert.equal(await page.locator('[data-desktop-connection]').innerText(), '待确认')
+    assert.equal(await dialog.getByText('Agent 的鼠标与键盘操作已暂停。', { exact: true }).count(), 0)
+    const reread = page.locator('[data-desktop-refresh]')
+    const bodyBox = await dialog.boundingBox()
+    const retryBox = await reread.boundingBox()
+    assert.ok(bodyBox && retryBox)
+    assert.ok(retryBox.y >= bodyBox.y && retryBox.y + retryBox.height <= bodyBox.y + bodyBox.height,
+      'reconciliation action must be visible without scrolling at 390px')
+    const readsBeforeUnknown = counts.reads
+    if (action === 'release') await reread.click()
+    await page.waitForTimeout(2200)
+    assert.ok(counts.reads > readsBeforeUnknown, 'periodic reads attempt reconciliation during 503')
+    assert.equal(await page.locator('[data-desktop-owner]').innerText(), '控制权待确认')
+    if (action === 'take') assert.match(await page.locator('[data-desktop-error]').innerText(), /请求结果尚未确认/,
+      'automatic recovery must start with the unconfirmed action error still present')
+    assert.equal(counts[action], beforeWrite + 1, 'transport failure must not replay accepted control writes')
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+    assert.equal(await dialog.evaluate(element => element.scrollWidth > element.clientWidth), false)
+    await shoot('10-unknown-' + action + '-390' + (action === 'release' ? '-dark' : '-light') + '.png')
+    for (let index = 0; index < 8; index += 1) {
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement?.closest('[role="dialog"]') !== null), true)
+    }
+    failReads = false
+    if (action === 'release') {
+      await reread.focus()
+      await page.keyboard.press('Enter')
+    }
+    await page.locator('[data-desktop-owner]').filter({ hasText: action === 'take' ? '你在控制桌面' : '控制权在 Agent' }).waitFor()
+    await page.locator('[data-desktop-error]').waitFor({ state: 'detached' })
+    assert.equal(await page.locator('[data-desktop-refresh]').count(), 0)
+    assert.equal(counts[action], beforeWrite + 1)
+    faultChecks.push({ action, actualMode: mode, readsWhileUnknown: counts.reads - readsBeforeUnknown,
+      recovery: action === 'release' ? 'keyboard' : 'polling' })
+  }
+  await shoot('11-reconciled-agent-390-dark.png')
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' })
+  await page.evaluate(() => { document.body.toggleAttribute('data-ds-dark-theme', false) })
+  await page.setViewportSize({ width: 1280, height: 900 })
 
   sessions.set(first, { ...session(first), status: 'quarantined', connected: false })
   revision += 1
@@ -249,8 +356,10 @@ try {
     node: process.version, sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: webRoot, encoding: 'utf8' }).trim(), sourceFiles,
     checks: { closedIdle: true, noImplicitProbe: true, permissions: true, takeReturn: true, duplicateWrite: true,
       releaseInputs: true, failedReturnRecovery: true, quarantineRecovery: true, narrow: true, keyboardFocus: true,
-      pollingDisposed: true, reloadIdle: true, sessionSwitch: true, lateResponseGeneration: true },
-    counts, metrics: { firstPaintMs, openMs, openTaskMs, ...metrics }, screenshots, errors, pageErrors }, null, 2) + '\n')
+      pollingDisposed: true, reloadIdle: true, sessionSwitch: true, lateResponseGeneration: true,
+      unknownWriteResponseRecovery: true, pollingClearsUnconfirmedActionError: true },
+    faultChecks, closedHeaderAcrossSessions: true,
+    counts, metrics: { firstPaintMs, openMs, openTaskMs, unknownTimings, ...metrics }, screenshots, errors, pageErrors }, null, 2) + '\n')
   console.log(JSON.stringify({ passed: true, output, counts, metrics: { firstPaintMs, openMs, openTaskMs, ...metrics } }))
 } catch (error) {
   await activePage?.screenshot({ path: join(output, 'failure.png'), fullPage: true }).catch(() => {})
@@ -265,4 +374,6 @@ try {
   await browser?.close()
   await host.close()
   rmSync(temp, { recursive: true, force: true })
+  writeFileSync(join(output, 'cleanup.json'), JSON.stringify({ browserClosed: true, hostClosed: true,
+    workspaceRemoved: true, origin, runnerPid: process.pid }, null, 2) + '\n')
 }
