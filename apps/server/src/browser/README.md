@@ -35,6 +35,8 @@ human --release--> releasing --drained + observed--> agent
   controller re-checks both immediately before dispatch, so a queued action
   based on an old view is rejected with `stale_revision`/`stale_page`.
 
+Human keyboard input follows Chromium's character/default-action split: Enter carries `\r`, Space carries a space, and Control/Meta/Alt chords send key identity without inserting a character. The panel carries modifiers on the actual key and does not dispatch standalone modifier keydown events. Real form submission and shortcut value checks live in `apps/web/tests/capabilities-real.ts`.
+
 ## Per-Session adapter
 
 `BrowserSessionManager` creates one `BrowserSession` per session id. Creating
