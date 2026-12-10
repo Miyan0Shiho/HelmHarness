@@ -6,11 +6,8 @@ to the driver; callers must not hold a `BrowserDriver` and bypass control.
 
 ## Authority and boundaries
 
-- Wire contract: `apps/web/shared/browser-contract.ts` in the panel worktree
-  (source commit `bc8a481`, plus the `BrowserActionKind` alias). This branch
-  vendors the exact types and guards in `wire.ts`; this mirror is transitional
-  and must not become a second authority. Main will re-export the single shared
-  file and delete/rewire `wire.ts` during integration, without changing shapes.
+- Wire contract: `apps/web/shared/browser-contract.ts` is the single source
+  for server and panel types/guards. `wire.ts` only re-exports that contract.
 - `BrowserController` owns input ownership, revision and in-flight actions.
 - `BrowserSession` owns one controller per Session and projects the contract.
 - `registerBrowserRoutes` only registers Fastify routes. It does not modify
@@ -37,6 +34,8 @@ human --release--> releasing --drained + observed--> agent
 - Panel actions carry `revision` and, where applicable, `pageId`. The
   controller re-checks both immediately before dispatch, so a queued action
   based on an old view is rejected with `stale_revision`/`stale_page`.
+
+Human keyboard input follows Chromium's character/default-action split: Enter carries `\r`, Space carries a space, and Control/Meta/Alt chords send key identity without inserting a character. The panel carries modifiers on the actual key and does not dispatch standalone modifier keydown events. Real form submission and shortcut value checks live in `apps/web/tests/capabilities-real.ts`.
 
 ## Per-Session adapter
 
@@ -123,8 +122,8 @@ The browser tools are `browser_observe`, `browser_screenshot`,
 - `browser_screenshot` returns a canonical image block in
   `ToolResult.contentBlocks` (`type: 'image', mimeType: 'image/png', data`)
   plus a plain-text fallback and a saved PNG artifact. The fallback never
-  embeds base64. Main's Runtime already accepts this canonical shape; this
-  branch predates it, so `rich-result.ts` carries only the narrow compat type.
+  embeds base64. `rich-result.ts` re-exports the Runtime canonical types; it
+  does not define a parallel compatibility schema.
 - `browser_download_read` reads the exact driver-captured path, never an
   arbitrary path. It caps reads at 262144 bytes, returns text or base64,
   and reports `offset/bytes/totalBytes/truncated/nextOffset/sha256`.

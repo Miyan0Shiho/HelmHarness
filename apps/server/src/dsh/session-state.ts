@@ -106,9 +106,9 @@ const persistedIdentitySchema = z.object({
 
 /**
  * DSH tool/result content blocks. Text providers already saw the fallback;
- * this projection is for the UI and keeps images as data blocks while plain
- * text stays plain text. No duplicate fallback is emitted when it is exactly
- * the rendered block text.
+ * the generic DSH card only accepts attachment-backed images. Keep its text
+ * safe and put canonical image bytes in presentation metadata for our tool slot.
+ * No duplicate fallback is emitted when it is exactly the rendered block text.
  */
 function toolResultWireContent(message: ToolMessage): JsonValue[] {
   const blocks = message.contentBlocks;
@@ -133,12 +133,7 @@ function toolResultWireContent(message: ToolMessage): JsonValue[] {
       if (block.type === 'text') {
         content.push({ type: 'text', text: block.text });
       } else if (block.type === 'image') {
-        content.push({
-          type: 'image',
-          mediaType: block.mimeType,
-          data: block.data,
-          ...(block.name === undefined ? {} : { name: block.name }),
-        });
+        content.push({ type: 'text', text: renderToolContentText([block]) });
       } else {
         const mime = block.mimeType === undefined ? '' : ` (${block.mimeType})`;
         content.push({
@@ -602,9 +597,17 @@ export class WireSession {
     this.ensureStep(event.at);
     const callId = event.message.toolCallId;
     const callSeq = this.ensureToolCall(run, callId, event.toolName, {}, event.at);
+    const images = event.message.contentBlocks?.filter(block => block.type === 'image');
     const data: JsonObject = {
       turn: run.turn,
       step: run.step,
+      ...(images === undefined || images.length === 0 ? {} : {
+        meta: { helmHarnessImages: images.map(image => ({
+          type: image.type, mimeType: image.mimeType, data: image.data,
+          ...(image.name === undefined ? {} : { name: image.name }),
+          ...(image.alt === undefined ? {} : { alt: image.alt }),
+        })) },
+      }),
       message: {
         id: event.id,
         role: 'tool',

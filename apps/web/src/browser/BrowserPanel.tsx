@@ -234,6 +234,7 @@ export function BrowserPanel({ sessionId }: BrowserPanelProps): ReactNode {
   const onSinkKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
     if (!pageInput) return
     if (composingRef.current || event.nativeEvent.isComposing) return
+    if (['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) return
     const command = event.metaKey || event.ctrlKey || event.altKey
     if (event.key.length === 1 && !command) return
     event.preventDefault()

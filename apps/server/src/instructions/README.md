@@ -3,8 +3,7 @@
 This module resolves the instructions that apply to a working directory and
 implements progressive Agent Skill loading. It is composed by the server; it
 does not modify the Runtime, the service, or the local file tools. Frontmatter
-parsing depends on `yaml@2.9.1`; the integrating branch pins it in the server
-package (this worktree added it only temporarily for tests).
+parsing uses `yaml@2.9.1`, pinned in the server package and root lockfile.
 
 ## AGENTS.md resolution
 
@@ -32,9 +31,10 @@ roots must be configured explicitly through `directories`, each with a
 `source` (`user`, `project` or `custom`) and an optional priority.
 
 - Discovery and the instructions catalog inject only `name`, `description`
-  and `source`. A full body enters durable history only when the model
-  explicitly calls the skill tool; the instructions provider re-injects active
-  bodies on later steps without appending another history message.
+  and `source`. Standalone body mode returns the body as a tool result. The
+  production service uses receipt mode: durable history stores the activation
+  receipt and requested resource contents; active bodies are independently
+  injected on each later step without duplicating them in history.
 - Frontmatter is parsed with `yaml@2.9.1` `parseDocument`; the raw
   frontmatter is capped at 64 KiB (`maxFrontmatterBytes`) before parsing and
   alias expansion is capped at 20 during `toJS`. Unknown metadata keys and
@@ -56,9 +56,12 @@ roots must be configured explicitly through `directories`, each with a
 - `readResource()` resolves inside the skill directory, rejects `..` and
   absolute escapes (including symlink escapes), binary files and resources
   above `maxResourceBytes` (256 KiB default).
-- Activation is idempotent and kept in memory for the lifetime of this
-  `SkillLibrary`. Create one library per session; restarting the process clears
-  activation, and a later integration can pass activated names in explicitly.
+- Activation is idempotent and held in one `SkillLibrary` per session. The
+  service retains it across provider changes and page refreshes. After process
+  restart, `session-instructions.ts` restores successful activations from full
+  durable tool history and re-reads the current configured Skill files. Failed
+  activation and resource reads do not activate a body; removed Skills produce
+  an explicit unavailable diagnostic.
 
 ## Skill tool and composition
 
@@ -76,7 +79,7 @@ before and after the file read, so cancellation never activates a skill.
   relative resource paths. The body is left to the next
   `createInstructionSource` step, so the same full text is not stored both in
   durable tool history and system instructions. Resource reads always return
-  content in both modes. The service should enable `'receipt'` when it wires
+  content in both modes. The production service enables `'receipt'` alongside
   the dynamic instruction source.
 
 ## Instructions provider and Runtime contract
@@ -107,9 +110,10 @@ AGENTS chain and activated skills present after compaction.
 Use one `SkillLibrary`, one `SkillToolRegistry` and one
 `createInstructionSource` per Runtime session; activation state is held by the
 library. Keep that session instance when provider settings replace a Runtime,
-so activation survives provider reconfiguration. It does not survive a
-process restart or page refresh; persistence is future work and must not be
-claimed yet. For a Runtime source, leave `basePrompt` unset because the Runtime
+so activation survives provider reconfiguration and page refresh. The service
+restores successful activation after a process restart as described above;
+the library itself is not a persistence store. For a Runtime source, leave
+`basePrompt` unset because the Runtime
 owns the fixed system prompt. The source checks `signal` before resolving and
 throws an `AbortError` when the step was cancelled.
 
