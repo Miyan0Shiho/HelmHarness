@@ -53,7 +53,8 @@ const desktop = createDesktopSession({
 - 工具名、描述与审批要求见 `tools.ts`；所有会改变桌面状态的动作
   `requiresApproval: true`，只读观察不需要。
 - 服务关闭顺序由整合方负责：先停止回合，再 `close()`。`close()` 会中止在途动作、
-  释放按住键鼠、关闭 helper 连接；共享 helper 进程在最后一个连接清理后自行退出。
+  尝试释放按住键鼠并关闭 helper 连接；释放 RPC 失败或超时也会断开 socket，交给
+  helper 的断连清理。`close()` 不返回释放确认；共享 helper 进程在最后一个连接清理后自行退出。
 
 
 ## 应用级协调器（DesktopManager）
@@ -62,6 +63,17 @@ const desktop = createDesktopSession({
 
 1. **runId 输入租约**：所有 Agent 桌面输入共用一个全局租约。一个 run 首次输入时取得租约；`finishRun(runId)` / `onRunTerminal(runId)` 释放该 run 留下的按键/按钮，清理完成后才允许下一个 run 输入。等待中的 run 有界超时，返回 `DESKTOP_RUN_BUSY`，不会静默排队到无限。
 2. **全应用 human 门禁**：任何会话 `take` 都是对整块桌面的接管。协调器先对全部已知会话 `drainForTakeover`，中止并排空在途输入；全部排空后才进入 human。任一 drain 失败则隔离该会话，不宣称已交给人。`release` 要求先对每个 human 会话重新观察权限/应用，失败保持 human；成功后统一开闸。`draining`/`releasing` 期间双方拒绝输入（`DESKTOP_TRANSITION`）。
+
+`releaseHeldInputs()` 只有收到有效的 helper 数组回复才确认成功；正常的空数组表示该
+连接没有待释放输入，尚未连接的惰性控制器也直接返回空数组。RPC 错误、超时、断连
+或无效回复会抛出 `DESKTOP_OUTCOME_UNKNOWN`（`releaseConfirmed: false`），保留原始
+错误信息并断开连接。响应解析与断连处于同一串行队列内，后续已排队输入也不会派发。
+对应 controller 标为 `quarantined`，旧 handle 继续拒绝操作；必须调用 `recoverSession`
+后重建 handle 才能使用。恢复只处理该会话，不解除全应用 human 门禁。
+
+`finishRun` 在清理未获确认或 controller 已关闭时返回 `released: false`，正常确认的
+空数组仍返回 `released: true`。它只处理匹配的 run/session 租约，重复 terminal 不会
+释放其他 run 的输入。隔离会话完成断连后，其他健康会话仍按原有租约规则继续工作。
 
 ```ts
 import { DesktopManager } from './coordinator.ts';
@@ -96,10 +108,16 @@ await desktop.close();
 
 ```bash
 cd apps/server
-node --test --test-concurrency=1 tests/desktop-helper-client.test.ts tests/desktop-tools.test.ts tests/desktop-coordinator.test.ts
+node --test --test-concurrency=1 tests/desktop-helper-client.test.ts tests/desktop-tools.test.ts tests/desktop-coordinator.test.ts tests/desktop-permissions.test.ts
 ```
 
 2026-12-06 的受控 fixture 覆盖：跨 session 输入租约互斥、terminal 清理后新 run、全局 human 门禁与 transition 拒绝、drain 失败隔离与 `recoverSession`、tool `release_inputs`、关闭时释放、4 MiB 以上截图准确报错、HTTP 读取不连接 helper。它们使用真实 Unix socket 的 fake helper，不证明真实 Accessibility/Screen Recording 权限已授予，也不替代主整合方的实机验证。
+
+2026-12-09 的增量反例覆盖释放 RPC 报错、超时、断连、非数组/无效条目，及其后的排队
+输入、两种取消确认、terminal、显式 `release_inputs`、接管、单会话恢复和关闭失败。
+11 个核心反例在修复前失败；关闭失败另核对并发/重复 close 只尝试一次释放，始终断连。
+Node 26.14.0 下上述四文件串行 38 项通过，服务端类型检查通过；被测源码为本增量提交。
+这些检查只运行 fake helper，不操作原生桌面、不重建 helper，也不调用真实产品 API。
 
 ## 权限
 
@@ -145,7 +163,9 @@ node --test --test-concurrency=1 tests/desktop-helper-client.test.ts tests/deskt
 - 取消会发送 `{"type":"cancel","id":...}`。若 helper 在宽限期内确认，结果是
   `DESKTOP_CANCELLED` 且明确标注“可能已部分生效”；若没有确认，结果是
   `DESKTOP_OUTCOME_UNKNOWN`。两种情况都不会自动重试，并会调用
-  `releaseHeldInputs`，把释放到的键/按钮附在错误 details 中。
+  `releaseHeldInputs`，把确认释放到的键/按钮附在错误 details 中。释放失败时结果为
+  `DESKTOP_OUTCOME_UNKNOWN`，附带 `releaseConfirmed: false`、原中断错误和释放错误，
+  关闭并隔离该会话，不能用空数组表示已释放。
 - 超时同样按“可能已部分生效”处理；先观察，再决定下一步。
 
 ## 资源上限
@@ -185,19 +205,23 @@ fixture 是 `scripts/desktop/fixture/DesktopFixtureApp.swift` 构建的一个真
 
 ## 已验证与未验证
 
-2026-12-04 在本机（macOS arm64，Swift 6.1）验证：
+2026-12-09 在主源码 `e58d3f6` 上复验，使用原已签名 helper，不重建或重新签名：
 
-- Swift helper 真实编译、ad-hoc 签名、通过 LaunchServices 启动、socket 握手；
-- `getCapabilities`/`permissionStatus`/`listApps` 真实返回（无弹窗、无权限请求）；
-- fixture app 真实窗口被发现，`getApp`/`listWindows` 返回真实窗口；
-- 当前机器两项权限均未授予，AX 树、截图和输入被明确阻塞并给出系统设置路径；
-- 11 项 fake-helper 测试覆盖启动/握手、prepare 无副作用、revision 过期、控制权、
-  取消/未知结果、截图落盘和关闭；服务端全部 74 项测试通过。
+- helper 自己的 Accessibility / Screen Recording 均为 true；
+- 只启动项目自建 fixture，核对 PID、可见窗口与 AX，按钮 0→1；
+- 自有窗口截图为 1040×776，文字写入同时由真实状态文件与 AX 回读，Return 计数 0→1；
+- 通过生产 `DesktopController` 按住键、长按指针后取消，fixture 实际收到各 1 次 keyUp / mouseUp，返回 `DESKTOP_CANCELLED`；
+- 截图仅为测试窗口，已人工查看，不据此声称模型读取了图片。
 
-未验证（需要用户手动授权后复跑）：
+证据：`output/desktop-native/evidence-2026-12-09T07-05-42-584Z.json`。记录绑定
+`e58d3f6` 及本次脚本 SHA256 `28eab348f8135e817d17b037189992379a2dde5c7109b57bc1d7913465000802`。
+helper SHA256 保持 `8245ac12b4f863d1094ec4e3f81c4e402b16fcad5d4f14ba894081b66e85a9b3`。
 
-- 真实 AX 树读取、真实窗口截图、真实点击/键盘输入、真实按住键释放；
-- 授权后 helper 重启与 TCC 重新授权流程（ad-hoc 签名重建可能触发）。
+前一次在文本框上长按的验收未观察到 mouseUp，保留失败证据
+`evidence-2026-12-09T07-04-30-991Z.json`；将测试目标改为同一自有窗口的空白区域后，
+同时观察到真实 keyUp / mouseUp。未为此改动原生 helper 或放宽释放断言。
+
+未覆盖其他应用的输入行为、重新签名后的 TCC 授权迁移。两者不由自有 fixture 的通过推断。
 
 ## 明确边界
 

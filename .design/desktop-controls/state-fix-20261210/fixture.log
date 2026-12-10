@@ -1,0 +1,1 @@
+{"passed":true,"output":"/Users/liuminxuan/.codex/worktrees/v02-desktop-state-fix/HelmHarness/apps/web/test-results/desktop-controls","counts":{"reads":36,"permissions":4,"take":3,"release":4,"release_inputs":1,"recover":1},"metrics":{"firstPaintMs":4150.613165999999,"openMs":685.9312920000011,"openTaskMs":228.38,"longTaskMaxMs":138,"resourceRequests":64,"transferBytes":6242289}}
