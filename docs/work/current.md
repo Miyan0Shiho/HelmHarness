@@ -1,6 +1,6 @@
 # 工作状态
 
-更新：2026-12-10。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`，开发分支 `codex/v0.2.0`；v0.1.0 标签保留，无远端、未推送或发布。
+更新：2026-12-11。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`，开发分支 `codex/v0.2.0`；v0.1.0 标签保留，无远端、未推送或发布。
 
 ## v0.2.0 当前工作
 
@@ -16,19 +16,19 @@
 | 本地工具/进程 | 编辑、patch、搜索、read_image、task_* 已生产组合；真实代码修改→审批→后台检查→产物回读通过，原 PID 跨目标暂停/压缩/恢复 | stdin 管道，非 PTY；任务和日志不跨服务重启 |
 | 网络与 LSP | 真实 loopback Search/Fetch → 来源 → Chrome 动态 DOM → 引用产物，404 脱敏/HTTP 取消；真实 TS 跨文件代码任务。TS/JS/Python修改后导航另有模块证据 | 未调用本版付费供应商；Python implementation 明确不支持 |
 | 持续目标 | 真实 DSH/Service/Runtime/SQLite/driver 11项，含重启 disarmed、显式恢复、有证据完成；另有后台任务+真实压缩组合。自动续行持久可信来源，聊天显示“继续目标” | 没有用户请求不创建目标；停止不暗中续行；后台任务不随目标暂停而结束 |
-| MCP | 配置/指纹信任/会话显式连接、协议工具/资源/模板/富结果、审批和回合快照；真实设置→信任→stdio进程已验证 | 图片实际界面展示正在修复与复测；重启不自动连接 |
-| 浏览器与面板 | 同会话受控 Chrome、DOM/面板共享标签和cookie，接管排空/归还观察，当前revision截图；100%尺度+本地移动已合入 | 模块真实Chrome42项与面板fixture已通过；完整生产面板/backend路径待本轮capabilities成功到达 |
-| macOS 桌面 | 全局接管/run输入租约/取消释放/失败隔离，生产HTTP和工具已接；自有窗口实机AX、截图、按钮、文字/Return、取消后真实keyUp/mouseUp已观察 | 完整DSH审批→原生动作→UI接管阻止输入→归还继续的功能断言已跑通；最终脚本清理判定修正后待复跑 |
-| 界面与说明 | 浏览器/目标独立A后已返工；桌面A两P1已修：关闭详情入口中性、未知控制首屏待确认/重读，成功轮询清旧错误；原生DSH fixture通过 | 不同执行者的独立B正在做最终操作验收；全量最终检查尚待合入图片修复 |
+| MCP | 配置/指纹信任/会话显式连接、协议工具/资源/模板/富结果、审批和回合快照；真实设置→信任→stdio进程已验证 | 任意 MCP 名图片实际解码、刷新恢复和同名后续文本/错误通过；重启不自动连接 |
+| 浏览器与面板 | 同会话受控 Chrome、DOM/面板共享标签和cookie，接管排空/归还观察，当前revision截图；100%尺度+本地移动已合入 | 完整生产面板→真实点击/输入/Enter保存→归还后同page/cookie续接通过；最终整合版本再核对 |
+| macOS 桌面 | 全局接管/run输入租约/取消释放/失败隔离，生产HTTP和工具已接；自有窗口实机AX、截图、按钮、文字/Return、取消后真实keyUp/mouseUp已观察 | 完整DSH审批→原生动作→UI接管阻止输入→归还继续及截图显示11项通过，fixture PID退出已确认 |
+| 界面与说明 | 浏览器/目标独立A后已返工；桌面A两P1已修：关闭详情入口中性、未知控制首屏待确认/重读，成功轮询清旧错误；原生DSH fixture通过 | 独立B已完成6条实际路径，正在补四格式图片解码；最终全量检查通过Runtime75/server280/类型/架构/文档 |
 
 ### 复查入口
 
 - [完整组合任务](../../scripts/verification/workflow-acceptance.md)：来源 `8bfa2d5`，19行为断言，39受控Provider请求、1实际压缩、2续行；文件/进程/LSP/Chrome/Service/Runtime/SQLite真实运行。原始证据在 `~/.codex/worktrees/v02-workflow-acceptance/HelmHarness/apps/web/test-results/workflow-combinations/2026-12-09T07-04-16-484Z/`。独立覆盖审计核对156源文件，非桌面路径152项与当时主源码同SHA。
 - 目标11项来源 `9aa802f`：`../.worktrees/HelmHarness/v02-goal-real/apps/web/test-results/goal-real-backend/2026-12-09T06-49-49-792Z/real-evidence.json`，实际服务PID23304→23331重启；完整目标记录、预算、显式恢复与证据完成。没有据此声称后台进程跨重启。
 - 原生桌面来源 `e58d3f6` + 实际脚本hash：`output/desktop-native/evidence-2026-12-09T07-05-42-584Z.json`，AX、1040×776截图、按钮0→1、文字/Return、取消后各1次keyUp/mouseUp。helper SHA `8245ac12b4f863d1094ec4e3f81c4e402b16fcad5d4f14ba894081b66e85a9b3` 未变，未重编。首次文本框长按未观察到mouseUp的失败证据保留，空白区域复验未放宽断言。
-- 新桌面完整服务脚本 [desktop-real-backend.ts](../../apps/web/tests/desktop-real-backend.ts)：前两轮证明审批原生动作、真实截图、全局UI接管、已批准动作仍被human门禁阻止、归还重观察/继续及持久结果。首轮脚本假设AXTextField有title而失败，第二轮功能通过但SIGTERM后exitCode为null导致清理误报；已改用signalCode并确认PID不存在，最终通过证据待复跑，不把这两份写成passed。
+- [桌面完整服务报告](../../scripts/verification/desktop-acceptance.md)：主源码 `fd81ed2`，`apps/web/test-results/desktop-real-backend/2026-12-11T14-28-56.301Z/` 11项全部true、15步受控Provider，真实图片显示、审批/原生动作/接管门禁/归还继续/持久结果/实际PID清理。前两轮AX定位与SIGTERM清理判定的脚本失败均保留，没有写成passed。
 - 界面A：`../.worktrees/HelmHarness/v02-verification/output/review-a/report.md` 与 `desktop-addendum/report.md`。返工来源 `e112d90` / `b2f6957`；桌面增量截图/指标在 [状态修复报告](../../.design/desktop-controls/state-fix-20261210/report.md)。作者复测不充当独立B。
-- MCP图片失败保留 `v02-verification/output/v0.2.0/capabilities-{ZM38dP,SQ8oy0,vu9Fs9}`。补开真正嵌套tool disclosure后，已确认结果settled/text存在，但泛型renderer把inline image序列化成含base64 JSON；修复保持Runtime canonical，单独适配DSH展示。失败脚本后面的面板断言尚未执行，不能算通过。
+- MCP图片失败保留 `v02-verification/output/v0.2.0/capabilities-{ZM38dP,SQ8oy0,vu9Fs9}`。补开嵌套disclosure确认结果settled，但泛型renderer把inline image打印为含base64 JSON；`fd81ed2`保持Runtime canonical，适配DSH图片展示。实际通过证据在 `~/.codex/worktrees/v02-tool-image/HelmHarness/output/v0.2.0/capabilities-tNLefI/evidence.json`，11项全部true、12步受控Provider、0页面/console错误，含生产共享面板全部后半段。最终整合树复跑待归档。
 - [独立需求/证据审计](../../scripts/verification/v02-coverage-audit.md) 绑定 `02d7556`，5组文档漂移已随后修正；[机制与追问](../mechanisms.md)补齐v0.2。审计不替代实际最终行为检查。
 
 ### 当前负责人与下一步
@@ -36,12 +36,12 @@
 | 负责人 | 唯一范围 / 状态 |
 | --- | --- |
 | 主 Codex | 主整合、原生自有fixture、桌面完整服务路径、最终统一检查和版本/文档；普通细节自主处理 |
-| `/root/tool_image_finish` | `codex/v02-tool-image` / `~/.codex/worktrees/v02-tool-image/HelmHarness`；工具图片DSH展示、任意MCP名与reload、实际共享面板后半段验收 |
-| `/root/final_ui_review_b` | 只读最终界面首见与真实操作，等待图片合入后验证；不参与制作 |
+| `/root/tool_image_finish` | `c8a2ff5`已采纳为`fd81ed2`；图片、MCP和共享面板11项已交付并清理，不重启完成任务 |
+| `/root/final_ui_review_b` | 只读最终界面与真实操作，6路径已跑通，补四格式解码/报告；不参与制作 |
 | `/root/desktop_state_finish` | `b2f6957`已采纳为`e80d268`，工作树干净、Chrome/host已清理，不重启已完成任务 |
 | `/root/v02_coverage_audit` | 审计已交付，未改主、未占浏览器/桌面；结论与已知剩余路径已记录 |
 
-按依赖继续：图片修复及真实MCP/面板→最终桌面脚本→独立B问题修正→统一 `pnpm check` 与隔离前端检查→完整要求逐项核验、版本/本地Git归档。未通过完整验收前不打v0.2.0标签。前端只在 `codex/v02-verification` 等隔离树构建，不替换正常4317实例的资源或数据。
+按依赖继续：独立B报告→最终整合树MCP/面板证据与隔离前端检查→完整要求逐项核验、版本/本地Git归档。`pnpm check` 在 `fd81ed2` 已通过，日志 `/tmp/helmharness-v02-final-check.log`。未通过完整验收前不打v0.2.0标签。前端只在 `codex/v02-verification` 等隔离树构建，不替换正常4317实例的资源或数据。
 
 Node26.14.0 / pnpm11.7.0：`PATH=/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin:$PATH`。8GB本机单测试并发、Chrome验收排队；只操作主自行启动的项目fixture PID/window，不操作个人应用。2026-12-06用户已明确允许帮助授权helper，两项权限fresh实测均true，未改TCC数据库或其他应用权限，不重新构建已授权helper。
 

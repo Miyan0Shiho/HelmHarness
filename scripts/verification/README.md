@@ -1,4 +1,18 @@
-# 组合任务验收
+# v0.2 验证入口
+
+基础检查为 `pnpm check`（Runtime、服务端、类型、架构、文档），前端回归为 `pnpm check:compat`。以下完整路径使用真实应用与本地受控 Provider；按顺序运行，避免同时占用多个 Chrome 或物理桌面。不把 `pnpm verify:release` 的 v0.1.0 基线当作 v0.2 全版证明。
+
+| 完整路径 | 仓库根运行命令 | 证据范围 |
+| --- | --- | --- |
+| 代码、研究、目标与后台进程/压缩 | `node apps/web/tests/workflow-combinations.ts` | [组合报告](workflow-acceptance.md) |
+| 目标预算、服务重启与证据完成 | `node apps/web/tests/goal-real-backend.ts` | `apps/web/test-results/goal-real-backend/` |
+| MCP 图片与实际共享浏览器面板 | `node apps/web/tests/capabilities-real.ts` | `output/v0.2.0/capabilities-*/evidence.json` |
+| macOS 完整桌面路径 | `node apps/web/tests/desktop-real-backend.ts` | [桌面报告](desktop-acceptance.md) |
+| macOS 长按取消与输入释放 | `node scripts/desktop/verify-native.mjs --act` | `output/desktop-native/` |
+
+前四项需要已构建 Runtime 与真实 Web 前端。桌面两项还要求已构建 helper 和项目 fixture、用户为准确的 helper 路径授予辅助功能与屏幕录制；构建与权限入口见 [desktop README](../desktop/README.md)。只操作脚本创建的窗口，验收时不要与其他桌面输入任务并行。`desktop-real-backend.ts` 可用 `HELMHARNESS_VERIFY_WEB_ROOT` 指向隔离树的已构建 `apps/web`，避免覆盖正在使用的前端资源。
+
+## 组合任务
 
 本轮结果见[验收报告](workflow-acceptance.md)，执行入口为[组合任务脚本](../../apps/web/tests/workflow-combinations.ts)。
 
