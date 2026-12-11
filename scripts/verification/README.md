@@ -2,11 +2,13 @@
 
 基础检查为 `pnpm check`（Runtime、服务端、类型、架构、文档），前端回归为 `pnpm check:compat`。以下完整路径使用真实应用与本地受控 Provider；按顺序运行，避免同时占用多个 Chrome 或物理桌面。不把 `pnpm verify:release` 的 v0.1.0 基线当作 v0.2 全版证明。
 
+本次最终结果见 [v0.2.0 验收](v02-acceptance.md)与[原始证据清单](v02-evidence.json)。
+
 | 完整路径 | 仓库根运行命令 | 证据范围 |
 | --- | --- | --- |
 | 代码、研究、目标与后台进程/压缩 | `node apps/web/tests/workflow-combinations.ts` | [组合报告](workflow-acceptance.md) |
 | 目标预算、服务重启与证据完成 | `node apps/web/tests/goal-real-backend.ts` | `apps/web/test-results/goal-real-backend/` |
-| MCP 图片与实际共享浏览器面板 | `node apps/web/tests/capabilities-real.ts` | `output/v0.2.0/capabilities-*/evidence.json` |
+| MCP 图片与实际共享浏览器面板 | `node apps/web/tests/capabilities-real.ts` | [图片与共享面板报告](capabilities-acceptance.md) |
 | macOS 完整桌面路径 | `node apps/web/tests/desktop-real-backend.ts` | [桌面报告](desktop-acceptance.md) |
 | macOS 长按取消与输入释放 | `node scripts/desktop/verify-native.mjs --act` | `output/desktop-native/` |
 

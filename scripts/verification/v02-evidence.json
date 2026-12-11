@@ -1,0 +1,143 @@
+{
+  "format": "helmharness-v02-acceptance/v1",
+  "auditedAtUtc": "2026-12-11T14:39:08.428751+00:00",
+  "businessCommit": "fd81ed2dcafba04971e71f951576c06a7dfe2776",
+  "integrationCommit": "85200e9075b78af53edb07c55956dac798dd8d0f",
+  "roots": {
+    "main": "/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness",
+    "v02-verification": "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-verification"
+  },
+  "scope": "Real local application/adapters with controlled Providers and loopback Search/Fetch. Native desktop uses only the self-created fixture. No new paid APIs or normal 4317 data. Generated artifacts stay local.",
+  "evidence": [
+    {
+      "name": "capabilities",
+      "root": "v02-verification",
+      "path": "output/v0.2.0/capabilities-D0JpEl/evidence.json",
+      "sha256": "20bafb72d6b1e71265967b51e937ed608ff583082b4f7809084867d267dcdafd",
+      "commit": "85200e9075b78af53edb07c55956dac798dd8d0f"
+    },
+    {
+      "name": "workflow",
+      "root": "v02-verification",
+      "path": "apps/web/test-results/workflow-combinations/2026-12-11T14-34-34-172Z/evidence.json",
+      "sha256": "07c04e32f410c7fe89cb16e697b324b047c2628c5818c9a174b04e6cf8efaded",
+      "commit": "85200e9075b78af53edb07c55956dac798dd8d0f"
+    },
+    {
+      "name": "goals",
+      "root": "v02-verification",
+      "path": "apps/web/test-results/goal-real-backend/2026-12-11T14-34-55-093Z/real-evidence.json",
+      "sha256": "65ce9b731ab281b37a821bf49a1ae44d404a211d823f61ad4cc3224065003fb0",
+      "commit": "85200e9075b78af53edb07c55956dac798dd8d0f"
+    },
+    {
+      "name": "v01-regression",
+      "root": "v02-verification",
+      "path": "output/v0.1.0/verification-bt9eTF/evidence.json",
+      "sha256": "3769e6454494c11ae3d88866074dc687b5a4daf3303fb4e86f104a15a7d68d16",
+      "commit": "85200e9075b78af53edb07c55956dac798dd8d0f"
+    },
+    {
+      "name": "ui-b",
+      "root": "v02-verification",
+      "path": "output/review-b/evidence.json",
+      "sha256": "026877fe348871095f19a2f75f8bd0e4c467c23f8e99a53611c877da8705c6cb",
+      "commit": "fdb41e90e4b9204605f5aa8c46548d5418edc500"
+    },
+    {
+      "name": "ui-b-formats",
+      "root": "v02-verification",
+      "path": "output/review-b/image-formats/evidence.json",
+      "sha256": "e085ad6953301e3a8cb85d2e58ca3b052e31a80de7fec72d1fc628ad9fff0eed",
+      "commit": "fdb41e90e4b9204605f5aa8c46548d5418edc500"
+    },
+    {
+      "name": "ui-b-header",
+      "root": "v02-verification",
+      "path": "output/review-b/header-check/evidence.json",
+      "sha256": "f0c441df845f61ef2ec517e84b116c1413446b905a5cf68dbb91a380b708c7fa",
+      "commit": "fdb41e90e4b9204605f5aa8c46548d5418edc500"
+    },
+    {
+      "name": "native-desktop",
+      "root": "main",
+      "path": "apps/web/test-results/desktop-real-backend/2026-12-11T14-28-56.301Z/evidence.json",
+      "sha256": "e1fdfa0f70e9f89406768b0bf28ca8a54d1dfed45bc5e5ef06e4ffb5bd9e7750",
+      "commit": "fd81ed2dcafba04971e71f951576c06a7dfe2776"
+    }
+  ],
+  "logs": [
+    {
+      "name": "check",
+      "path": "output/v0.2.0/final-20261211/logs/check.log",
+      "sha256": "2017650ba3d6ced23f1ef5ef1370e84293daf2630bb830c05892e35d9255b36a",
+      "lastModifiedUtc": "2026-12-10T02:26:39.613684+00:00",
+      "exitCode": 0
+    },
+    {
+      "name": "web-build",
+      "path": "output/v0.2.0/final-20261211/logs/web-build.log",
+      "sha256": "8c2f0935dfd218c521b27f8e1edea73c52d5a21350b4bc38f4d63651dcc1cd6e",
+      "lastModifiedUtc": "2026-12-11T14:33:55.794165+00:00",
+      "exitCode": 0
+    },
+    {
+      "name": "compat",
+      "path": "output/v0.2.0/final-20261211/logs/compat.log",
+      "sha256": "ef3e44eafd2a0538b9a40be582958a7da1871883daef82a611a3e352433dae83",
+      "lastModifiedUtc": "2026-12-11T14:34:32.990903+00:00",
+      "exitCode": 0
+    },
+    {
+      "name": "workflows",
+      "path": "output/v0.2.0/final-20261211/logs/workflows.log",
+      "sha256": "2d791fc6d046752d555f83cef773836fee2530b1c4dde4c5fefc2c60f6e99c1c",
+      "lastModifiedUtc": "2026-12-11T14:34:54.498133+00:00",
+      "exitCode": 0
+    },
+    {
+      "name": "goals",
+      "path": "output/v0.2.0/final-20261211/logs/goals.log",
+      "sha256": "69b9a5fe6aabce1b175d63b455c2ddf3774bce293d939850148302fd5907fc3d",
+      "lastModifiedUtc": "2026-12-11T14:35:14.890175+00:00",
+      "exitCode": 0
+    },
+    {
+      "name": "v01-regression",
+      "path": "output/v0.2.0/final-20261211/logs/v01-regression.log",
+      "sha256": "f691e1379e747803f7ba55d52ed8cef5f7bf002eb436d41bfaaab596aee544e3",
+      "lastModifiedUtc": "2026-12-11T14:35:36.384839+00:00",
+      "exitCode": 0
+    },
+    {
+      "name": "root-frozen-offline-lockcheck",
+      "path": "output/v0.2.0/final-20261211/logs/root-lockcheck.log",
+      "sha256": "c7116ac8510f9f3c190baf76a7d9580f4e2ea6039d3725a1ee0b0d3e243521e0",
+      "exitCode": 0
+    },
+    {
+      "name": "web-frozen-offline-lockcheck",
+      "path": "output/v0.2.0/final-20261211/logs/web-lockcheck.log",
+      "sha256": "c260d55bfdcce3c3015e1611af786a371ad25518b4f83b19d671b7f0a0d790da",
+      "exitCode": 0
+    }
+  ],
+  "sourceAudit": {
+    "workflowProductionFilesMatched": 159,
+    "capabilitySourceFilesMatched": 7,
+    "businessSourceDiffFromTestedCommit": [],
+    "packageVersions": {
+      "root": "0.2.0",
+      "runtime": "0.2.0",
+      "server": "0.2.0",
+      "web": "0.2.0"
+    },
+    "lockfilesUnchanged": true
+  },
+  "independentReview": {
+    "reviewer": "/root/final_ui_review_b",
+    "path": "/Users/liuminxuan/Desktop/job-prep/02-projects/.worktrees/HelmHarness/v02-verification/output/review-b/report.md",
+    "sha256": "10a6a311cce68a675996e6af071bdc0292e94f45ede1e90a0900b1486cf4641c",
+    "remainingBlockers": []
+  }
+}

@@ -1,12 +1,12 @@
-# HelmHarness v0.1.0
+# HelmHarness v0.2.0
 
 开源的本地单 Agent Harness，macOS 优先。执行内核独立实现，Web 界面采用固定版本的 DeepSeek Harness 前端；用于实际任务、Harness/LLM 学习与简历准备。
 
-当前可运行版本包含文本流、会话与工作目录、真实文件/进程工具、逐次审批、停止、持久化恢复，以及手动/自动上下文压缩。完整浏览器路径已在无网络受控模型下验证；真实 DeepSeek 的读取工具、历史压缩与无重读续行也已在批准的4次请求预算内通过。
+当前版本在流式对话、审批、停止、持久化与上下文压缩上，加入精确编辑/补丁、后台进程、AGENTS 与 Skills、MCP、搜索抓取、LSP、共享浏览器面板、macOS 桌面和持续目标。
 
-审批在聊天区原生卡片中处理；模型配置位于左下角“设置 → HelmHarness 模型”。独立的“Harness 控制”浮层已移除，停止和压缩保留在会话顶部。
+审批在聊天区原生卡片中处理；模型与 MCP 配置位于左下角“设置”。右栏“浏览器”与 Agent 共享同一受控实例；会话顶部可控制目标、桌面、停止与压缩。人类接管后暂停对应自动输入，归还时重新观察。
 
-v0.2.0 正在扩展工具、Skills、MCP、网络、代码导航、共享浏览器面板、macOS 桌面与持续目标；有效范围和验收进度见[版本工作状态](docs/work/current.md)。
+代码任务、搜索到动态网页资料、后台进程跨暂停/压缩恢复、真实原生桌面、MCP 图片与面板操作均有完整本地验收。Provider 与 Search/Fetch 对端受控，本版没有新增真实付费 API 调用；v0.1 的4次真实 DeepSeek 核心验收单独保留。[最终报告](scripts/verification/v02-acceptance.md)区分这些证据。
 
 ## 运行
 
@@ -22,17 +22,18 @@ pnpm start
 ```bash
 pnpm check          # Runtime / 服务端行为、类型、架构正负例、文档
 pnpm check:compat   # 真实 DSH 前端的受控浏览器验证
-pnpm verify:release # 真实本地服务/SQLite/工具的原生界面验收，无模型网络请求
+pnpm verify:release # v0.1 审批/设置/压缩基线回归，无模型网络请求
 ```
 
 - [运行、数据与验证](docs/development.md)
-- [v0.1.0 版本记录](CHANGELOG.md)
+- [v0.2.0 完整路径复跑与证据](scripts/verification/README.md)
+- [版本记录](CHANGELOG.md)
 - [当前成果、被测版本与剩余事项](docs/work/current.md)
 - [架构与模块边界](ARCHITECTURE.md)
 - [机制、实际反例与面试追问](docs/mechanisms.md)
 - [产品范围](docs/product.md) / [学习目标](docs/learning.md) / [采用与取舍](docs/decisions.md)
 - [前端来源和许可](vendor/dsh-web/README.md) / [文档索引](docs/README.md)
 
-文件写入与 shell 需要逐次批准。文件工具限制在会话工作目录，已批准的 shell 拥有当前用户的本机权限，不能当作 OS 沙箱。v0.1.0 暂不提供文件树/代码预览、变更审查、内嵌浏览器、交互终端、附件、队列、steer、会话改名/删除与子 Agent。
+文件修改、进程输入及外部工具按调用审批；文件读取受工作目录和保护路径限制，已批准的 shell 使用当前本机用户权限，不能当作 OS 沙箱。后台 stdin 为管道，非 PTY；任务不跨服务重启，目标重启保留但需显式恢复，MCP 重启需重新连接。桌面须先构建 helper 并授权辅助功能/屏幕录制，搜索网关需实现对应协议，具体见开发说明。
 
-旧的未跟踪实现已清理，恢复副本在仓库外；本次从 `f7730e5` 开始保留本地 Git 检查点。未推送或发布。
+文件树/代码预览、变更审查、交互终端、用户附件、队列、steer、会话改名/删除、子 Agent 与远程部署仍不在本版。版本保留本地 Git 检查点与标签，未推送或发布。

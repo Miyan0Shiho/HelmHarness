@@ -21,7 +21,7 @@ pnpm verify:release
 
 v0.1.0 整合基线为内核56项、服务端63项行为测试和1项架构负对照测试；v0.2.0新增测试与实际被测版本见工作状态。`verify:release` 当前仍为v0.1.0脚本，使用隔离目录和真实本地服务、Runtime、SQLite、文件工具与Chrome，模型固定为无网络受控provider；覆盖原生审批/刷新/跨会话/取消、设置保存/清除/重启、压缩生成检查点/摘要后续行/停止保留与390宽。证据写到output/v0.1.0，进程由脚本关闭，不读取根.env。它与fixture上的check:compat分开，均不调用真实模型，不能代替v0.2.0完整验收。此前真实API核心工具与压缩续行按4请求上限验收；被测版本见工作状态。单独重跑服务端需先构建Runtime。`node scripts/check-runtime.mjs`拒绝不支持的Node。
 
-v0.2.0 的完整代码、研究与目标/后台任务/压缩组合入口见[组合验收](../scripts/verification/README.md)，证据范围见其[实际报告](../scripts/verification/workflow-acceptance.md)。它使用真实本地服务、文件、进程、LSP 和 Chrome，Provider 与 Search/Fetch 对端受控；不能由 v0.1.0 的 release 脚本代替。
+v0.2.0 的代码、研究、目标/后台任务/压缩、图片/共享浏览器和实机桌面完整路径见[验证入口](../scripts/verification/README.md)，其中分别链接原始脚本与实际报告。它们使用真实本地服务、文件、进程、LSP、Chrome 或原生 helper，Provider 与 Search/Fetch 对端受控；不能由 v0.1.0 的 release 脚本代替。
 
 `python3 scripts/check_repository.py` 只检查文档结构、入口长度与本地链接。前端隔离检查与根架构检查是静态模块边检查，不代表任意程序不会联网。
 
@@ -38,7 +38,7 @@ HELMHARNESS_SKILL_DIRS='["/absolute/path/to/skills"]' \
 HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 ```
 
-这两项不启动脚本或外部服务；demo 忽略它们。每个会话独立保留激活状态，切换模型设置或压缩不会使其丢失。服务重启后，从完整持久历史中恢复成功完成的激活，按当前配置重新读取技能；资源读取和失败调用不会被当作激活。技能已移除或配置已变时明确提示，不能声称其正文已加载。解析与加载模块的已知限制及后续改进见工作状态。新版其他能力正逐项整合，下面的 v0.1.0 验收记录不能当作新版完整验收。
+这两项不启动脚本或外部服务；demo 忽略它们。每个会话独立保留激活状态，切换模型设置或压缩不会使其丢失。服务重启后，从完整持久历史中恢复成功完成的激活，按当前配置重新读取技能；资源读取和失败调用不会被当作激活。技能已移除或配置已变时明确提示，不能声称其正文已加载。解析与加载模块的边界见局部 README；当前验收见工作状态，v0.1.0 记录保留为历史。
 
 ### v0.2.0 代码导航与持续目标
 
@@ -60,7 +60,7 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 
 ### v0.2.0 图片、搜索与后台日志
 
-`read_image`读取工作区内PNG/JPEG/WebP/GIF，按文件头识别格式，单图上限4MiB，沿用路径保护；返回图片块及文件信息，文本中不重复base64。DeepSeek Flash的图片wire和预算已经接入；未知模型默认文本回退。图片写入工具历史不等于真实模型已识别内容，当前验证使用本地受控Provider/HTTP协议服务。
+`read_image`读取工作区内PNG/JPEG/WebP/GIF，按文件头识别格式，单图上限4MiB，沿用路径保护；返回图片块及文件信息，文本中不重复base64。真实 DSH 工具行展开后展示 canonical 图片，刷新从历史恢复；MCP、浏览器和桌面图片共用此入口。DeepSeek Flash的图片wire和预算已经接入；未知模型默认文本回退。图片写入工具历史不等于真实模型已识别内容，当前验证使用本地受控Provider/HTTP协议服务。
 
 正常会话包含需要审批的`web_search`和`web_fetch`，使用模型设置中的服务地址与已绑定origin的API key；不猜测其他环境凭据。变更地址后，旧待审调用不会携新origin的key发往旧地址；下一Runtime使用新配置。网关须实现对应Search/Fetch协议，否则返回可识别错误。demo不装配这两个网络工具。v0.2.0尚未调用真实付费Search/Fetch。
 

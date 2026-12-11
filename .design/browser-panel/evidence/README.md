@@ -1,5 +1,7 @@
 # 浏览器面板 · 受控验收证据
 
+本页保留12月6日受控fixture的历史记录。后续已完成100%阅读修正、独立A/B与生产同实例面板验收，当前交付见 [v0.2汇总](../../v02-delivery.md)，不以本页“待主整合”描述当前状态。
+
 日期：2026-12-06。被测树：`codex/v02-browser-panel`（提交见最终回执），在此基础上未提交的 UI 收敛完成后重跑。
 环境：macOS，Node 26.14.0，pnpm 11.7.0，Playwright 1.65.1，Chrome stable（`channel: 'chrome'`, headless），fixture 使用临时端口。非生产 Controller、非真实模型、非真实登录站点。
 
