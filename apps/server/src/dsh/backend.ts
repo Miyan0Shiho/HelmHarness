@@ -393,11 +393,14 @@ class DshBackendImpl implements DshBackend {
   private async sessionPrompt(payload: unknown): Promise<JsonValue> {
     const request = parsePayload(promptRequestSchema, payload, 'session/prompt').request;
     if (request.mode === 'steer') {
-      throw new DshBackendFailure(
-        'session/steer-unavailable',
-        'This runtime queues prompts as new turns; steering an active turn is not implemented.',
-        {},
-      );
+      if (request.content.some(part => part.type !== 'text')) {
+        throw new DshBackendFailure('session/attachment-invalid', 'Steering accepts text only.', {});
+      }
+      const view = await this.service.getSession({ sessionId: request.sessionId });
+      if (view.activity.kind !== 'run') throw new DshBackendFailure('session/steer-unavailable', 'No active run to steer.', {});
+      await this.service.steer({ sessionId: request.sessionId, runId: view.activity.run.runId,
+        requestId: request.requestId, text: request.content.map(part => part.type === 'text' ? part.text : '').join('') });
+      return { accepted: true };
     }
     for (const part of request.content) {
       if (part.type !== 'text') {

@@ -23,6 +23,8 @@ export interface ToolExecutionContext {
   readonly toolCallId: string;
   /** Aborted when the run is cancelled; executors should stop promptly. */
   readonly signal: AbortSignal;
+  /** Runtime-owned dispatch for programmatic calls; adapters must never bypass it. */
+  readonly invokeTool?: (name: string, input: JsonValue, options?: { readonly signal?: AbortSignal }) => Promise<ToolResult>;
 }
 
 export interface ToolResult {

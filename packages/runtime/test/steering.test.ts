@@ -1,0 +1,51 @@
+import { expect, it } from 'vitest';
+import { createRuntime } from '../src/runtime.js';
+import { MemoryStore } from './support/memory-store.js';
+import { ScriptedProvider, textEvents, toolEvents, toolCall } from './support/scripted-provider.js';
+import { ScriptedTools } from './support/scripted-tools.js';
+import { deferred, waitFor } from './support/deferred.js';
+
+it('applies a durable correction in the same run after closing old tools without executing them', async () => {
+  const store = new MemoryStore();
+  const provider = new ScriptedProvider();
+  const tools = new ScriptedTools();
+  tools.add('write', { requiresApproval: true, run: () => ({ content: 'written', isError: false }) });
+  const gate = deferred<void>();
+  provider.enqueue({ kind: 'gated-events', gate: gate.promise, events: toolEvents([toolCall('old', 'write', {})]) });
+  provider.enqueueEvents(textEvents('followed the correction'));
+  const runtime = createRuntime({ store, provider, tools });
+  try {
+    const run = await runtime.submit({ sessionId: 's', requestId: 'start', text: 'write' });
+    await waitFor(() => provider.requests.length === 1, 'provider');
+    const input = { sessionId: 's', runId: run.runId, requestId: 'fix', text: 'Only explain; do not write.' };
+    expect((await runtime.steer(input)).duplicate).toBe(false);
+    expect((await runtime.steer(input)).duplicate).toBe(true);
+    await expect(runtime.steer({ ...input, text: 'different' })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    gate.resolve();
+    expect((await run.done).status).toBe('completed');
+    expect(tools.executions).toHaveLength(0);
+    expect(provider.requests[1]?.messages.at(-1)).toMatchObject({ role: 'user', content: input.text });
+    expect(store.messagesOf('s').map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'user', 'assistant']);
+    expect(store.eventsOfType('steering.queued')).toHaveLength(1);
+    await expect(runtime.steer({ ...input, requestId: 'late' })).rejects.toMatchObject({ code: 'RUN_ALREADY_FINISHED' });
+  } finally { await runtime.close(); }
+});
+
+it('cancels an old pending approval and continues with the new instruction', async () => {
+  const store = new MemoryStore();
+  const provider = new ScriptedProvider();
+  const tools = new ScriptedTools();
+  tools.add('write', { requiresApproval: true, run: () => ({ content: 'written', isError: false }) });
+  provider.enqueueEvents(toolEvents([toolCall('old', 'write', {})]));
+  provider.enqueueEvents(textEvents('no writes'));
+  const runtime = createRuntime({ store, provider, tools });
+  try {
+    const run = await runtime.submit({ sessionId: 's', requestId: 'start', text: 'write' });
+    await waitFor(() => store.eventsOfType('approval.requested').length === 1, 'approval');
+    await expect(runtime.steer({ sessionId: 'other', runId: run.runId, requestId: 'cross', text: 'wrong' })).rejects.toMatchObject({ code: 'RUN_ALREADY_FINISHED' });
+    await runtime.steer({ sessionId: 's', runId: run.runId, requestId: 'fix', text: 'Do not write' });
+    expect((await run.done).status).toBe('completed');
+    expect(tools.executions).toHaveLength(0);
+    expect(store.eventsOfType('approval.resolved')[0]?.decision).toBe('cancelled');
+  } finally { await runtime.close(); }
+});

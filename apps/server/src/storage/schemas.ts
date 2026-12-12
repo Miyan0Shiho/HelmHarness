@@ -209,6 +209,15 @@ const ApprovalRequestedEventSchema = z.object({
   input: JsonValueSchema,
 }).strict();
 
+const ToolSubcallStartedEventSchema = ToolStartedEventSchema.extend({
+  type: z.literal('tool.subcall.started'),
+  parentToolCallId: z.string().min(1),
+});
+const ToolSubcallFinishedEventSchema = ToolFinishedEventSchema.extend({
+  type: z.literal('tool.subcall.finished'),
+  parentToolCallId: z.string().min(1),
+});
+
 const ApprovalResolvedEventSchema = z.object({
   ...eventBase,
   type: z.literal('approval.resolved'),
@@ -255,12 +264,15 @@ const CompactionCancelledEventSchema = z.object({
 
 /** Runtime event contract. `appendEvent` validates through this before touching SQL. */
 const RuntimeEventData = z.discriminatedUnion('type', [
+  z.object({ ...eventBase, type: z.literal('steering.queued'), requestId: z.string().min(1), message: UserMessageSchema }).strict(),
   RunStatusEventSchema,
   UserMessageEventSchema,
   AssistantDeltaEventSchema,
   AssistantMessageEventSchema,
   ToolStartedEventSchema,
   ToolFinishedEventSchema,
+  ToolSubcallStartedEventSchema,
+  ToolSubcallFinishedEventSchema,
   ApprovalRequestedEventSchema,
   ApprovalResolvedEventSchema,
   CompactionStartedEventSchema,

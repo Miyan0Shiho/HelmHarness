@@ -1,4 +1,5 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import {
   createDeepSeekProvider, createRuntime, isTerminalStatus, type AgentRuntime, type CompactionHandle,
@@ -6,6 +7,10 @@ import {
 } from '@helmharness/runtime';
 import { createCompositeTools, createImageTools, createLocalTools } from './tools/index.ts';
 import { createLspTools } from './lsp/index.ts';
+import { createCodeModeTools } from './code-mode/index.ts';
+import { ManagedWorktrees, collectReview, reviewInstructions, readonlyReviewTools } from './workflows/index.ts';
+import { WorkflowProfiles } from './workflow-profile.ts';
+import type { ExecutionPolicy } from './execution/index.ts';
 import { createWebTools } from './web/index.ts';
 import { McpConfigStore, McpManagement, McpManagementError } from './mcp-management/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
@@ -40,6 +45,8 @@ export interface CreateServiceOptions {
   readonly demo?: boolean;
   readonly protectedPaths?: readonly string[];
   readonly runtimeConfig?: RuntimeConfigOverrides;
+  readonly executionPolicy?: ExecutionPolicy;
+  readonly worktreeRoot?: string;
   readonly browser?: Omit<BrowserSessionManagerOptions, 'artifactsRoot'>;
   readonly desktop?: Omit<DesktopManagerOptions, 'artifactsRoot' | 'defaultWorkspace'>;
   /** Explicit user locations; project rules and skills are discovered in the session's project. */
@@ -63,6 +70,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const locks = new Map<string, Promise<void>>();
   const listeners = new Set<(notification: ServiceNotification) => void>();
   const goals = GoalStore.open({ dataDir: options.dataDir });
+  const profiles = new WorkflowProfiles(join(options.dataDir, 'workflow-profiles'));
+  const worktrees = new ManagedWorktrees({ root: options.worktreeRoot ?? resolve(options.dataDir) + '-worktrees' });
   let goalDriver: GoalDriver;
   let revision = 0;
   let closed = false;
@@ -142,7 +151,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const instructions = createInstructionSource({ agents, skills });
       const protectedPaths = [resolve(options.dataDir), join(defaultWorkspace, '.env'),
         join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])];
-      const local = createLocalTools({ workspace: record.cwd, protectedPaths, dataDir: resolve(options.dataDir) });
+      const local = createLocalTools({ workspace: record.cwd, protectedPaths, dataDir: resolve(options.dataDir),
+        ...(options.executionPolicy === undefined ? {} : { executionPolicy: options.executionPolicy }) });
       const images = createImageTools({ workspace: record.cwd, protectedPaths });
       const lsp = createLspTools({ workspace: record.cwd, protectedPaths });
       const desktop = desktops.session(record);
@@ -162,15 +172,16 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           const combined = createCompositeTools([
             local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
             createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
-            mcpTools, browsers.tools(id), desktop.tools,
+            mcpTools, browsers.tools(id), desktop.tools, createCodeModeTools(),
           ]);
+          const selected = profiles.get(id).kind === 'review' ? readonlyReviewTools(combined) : combined;
           return {
             // Runtime calls list once, after reserving a genuinely new run.
             // This publishes only a fully staged local snapshot: no discovery
             // wait before run admission, and no change on duplicate submissions.
-            list() { mcp.publishReadyTurn(id); return combined.list(); },
-            prepare: combined.prepare.bind(combined),
-            execute: combined.execute.bind(combined),
+            list() { mcp.publishReadyTurn(id); return selected.list(); },
+            prepare: selected.prepare.bind(selected),
+            execute: selected.execute.bind(selected),
           };
         },
         async close() {
@@ -312,6 +323,59 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         if (run === null) throw new ServiceFailure('RUN_NOT_FOUND', 'Reserved run was not persisted.', 500);
         return { run, duplicate: handle.duplicate };
       }));
+    },
+    async steer(input) {
+      return admitted(() => locked(input.sessionId, async () => {
+        await session(input.sessionId);
+        const entry = entries.get(input.sessionId);
+        if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'No active run belongs to this process.', 409);
+        return entry.runtime.steer(input);
+      }));
+    },
+    async getWorkflow({ sessionId }) {
+      ensureOpen(); await session(sessionId);
+      return { profile: profiles.get(sessionId), lineage: await store.getSessionLineage(sessionId),
+        execution: { mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on' } };
+    },
+    async forkSession(input) {
+      return admitted(() => locked(input.sessionId, async () => {
+        const source = await session(input.sessionId);
+        if ((await store.loadSession(input.sessionId)).activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
+          throw new ServiceFailure('SESSION_BUSY', 'Stop the source session before forking it.', 409);
+        }
+        const sessionId = randomUUID();
+        const profile = profiles.get(input.sessionId);
+        profiles.create(sessionId, profile);
+        const worktree = input.worktree ? await worktrees.create({ cwd: source.cwd }) : null;
+        try {
+          const fork = await store.forkSession({ sourceSessionId: source.sessionId, sessionId,
+            cwd: worktree?.path ?? source.cwd,
+            ...(input.title === undefined ? {} : { title: input.title }),
+            ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) });
+          notify({ kind: 'session-created', session: fork });
+          return fork;
+        } catch (error) {
+          if (worktree !== null) await worktrees.remove(worktree.id).catch(() => {});
+          throw error;
+        }
+      }));
+    },
+    async startReview(input) {
+      const record = await locked(input.sessionId, async () => {
+        const source = await session(input.sessionId);
+        if ((await store.loadSession(input.sessionId)).activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
+          throw new ServiceFailure('SESSION_BUSY', 'Wait for the source session to finish before collecting a review snapshot.', 409);
+        }
+        const snapshot = await collectReview({ cwd: source.cwd, target: input.target,
+          protectedPaths: [resolve(options.dataDir), join(defaultWorkspace, '.env'), ...(options.protectedPaths ?? [])] });
+        const sessionId = randomUUID();
+        profiles.create(sessionId, { kind: 'review', target: snapshot.target, headCommit: snapshot.headCommit,
+          baseCommit: snapshot.baseCommit, files: [...snapshot.files] });
+        const review = await service.createSession({ sessionId, cwd: snapshot.repositoryRoot, title: '代码审查 · ' + (source.title ?? '工作区') });
+        return { review, text: reviewInstructions(snapshot) };
+      });
+      const result = await service.submit({ sessionId: record.review.sessionId, requestId: randomUUID(), text: record.text });
+      return { session: record.review, run: result.run };
     },
     async cancel({ sessionId, runId }) {
       // Invalidate autonomous continuation before waiting for any terminal

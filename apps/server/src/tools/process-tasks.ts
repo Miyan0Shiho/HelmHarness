@@ -1,9 +1,10 @@
-import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { TaskLog, type TaskLogPage } from './task-log.ts';
+import { killExecutionGroup, launchExecution, validateTerminalSize, type ExecutionHandle } from '../execution/launcher.ts';
+import { executionEnvironment, snapshotExecutionPolicy, type ExecutionPolicySnapshot } from '../execution/policy.ts';
 
 export type ProcessTaskStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'timed-out';
 
@@ -17,6 +18,7 @@ export interface ProcessTaskOptions {
   readonly logRoot: string | null;
   readonly maxLogBytes: number;
   readonly maxLogTotalBytes: number;
+  readonly executionPolicy?: ExecutionPolicySnapshot;
 }
 
 export interface TaskStartRequest {
@@ -24,6 +26,9 @@ export interface TaskStartRequest {
   readonly cwd: string;
   readonly timeoutMs: number | null;
   readonly name: string | null;
+  readonly pty?: boolean;
+  readonly cols?: number;
+  readonly rows?: number;
 }
 
 export interface ProcessTaskView {
@@ -42,6 +47,9 @@ export interface ProcessTaskView {
   readonly storedOutputBytes: number;
   readonly discardedOutputBytes: number;
   readonly error: string | null;
+  readonly pty: boolean;
+  readonly cols: number | null;
+  readonly rows: number | null;
 }
 
 export type TaskOutputPage = TaskLogPage;
@@ -62,7 +70,7 @@ interface Task {
   readonly name: string;
   readonly command: string;
   readonly cwd: string;
-  readonly child: ChildProcess;
+  readonly execution: ExecutionHandle;
   readonly pid: number | null;
   readonly startedAt: number;
   readonly log: TaskLog;
@@ -76,6 +84,8 @@ interface Task {
   stopReason: 'stop' | 'timeout' | 'close' | null;
   timeoutTimer: NodeJS.Timeout | null;
   killTimer: NodeJS.Timeout | null;
+  cols: number | null;
+  rows: number | null;
 }
 
 function commandName(command: string): string {
@@ -100,13 +110,15 @@ export class ProcessTaskManager {
   readonly #maxLogBytes: number;
   readonly #logRoot: string | null;
   readonly #logBudget: { used: number; limit: number };
+  readonly #executionPolicy: ExecutionPolicySnapshot | undefined;
   readonly #tasks = new Map<string, Task>();
   #logDirectory: string | null = null;
   #closed = false;
 
   constructor(options: ProcessTaskOptions) {
     this.#shellPath = options.shellPath;
-    this.#environment = options.environment;
+    this.#environment = executionEnvironment(options.environment, true);
+    this.#executionPolicy = options.executionPolicy;
     this.#maxTasks = options.maxTasks;
     this.#graceMs = options.graceMs;
     this.#maxInputBytes = options.maxInputBytes;
@@ -132,6 +144,12 @@ export class ProcessTaskManager {
     if ([...this.#tasks.values()].filter(task => task.status === 'running').length >= this.#maxTasks) {
       throw new Error('Too many running tasks (limit ' + this.#maxTasks + '). Stop one first.');
     }
+    const cols = request.pty === true ? request.cols ?? 80 : null;
+    const rows = request.pty === true ? request.rows ?? 24 : null;
+    if (cols !== null && rows !== null) validateTerminalSize(cols, rows);
+    if (request.pty !== true && (request.cols !== undefined || request.rows !== undefined)) {
+      throw new Error('cols and rows require pty: true.');
+    }
     const id = 'task_' + randomUUID();
     let log: TaskLog;
     try {
@@ -139,13 +157,14 @@ export class ProcessTaskManager {
     } catch (error) {
       throw new Error('Cannot create the task log: ' + (error instanceof Error ? error.message : String(error)));
     }
-    let child: ChildProcess;
+    let execution: ExecutionHandle;
     try {
-      child = spawn(this.#shellPath, ['-c', request.command], {
-        cwd: request.cwd,
-        env: { ...this.#environment },
-        detached: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
+      execution = launchExecution({
+        shellPath: this.#shellPath, command: request.command, cwd: request.cwd,
+        environment: this.#environment,
+        policy: this.#executionPolicy ?? snapshotExecutionPolicy(request.cwd),
+        pty: request.pty === true,
+        ...(cols === null ? {} : { cols }), ...(rows === null ? {} : { rows }),
       });
     } catch (error) {
       log.remove();
@@ -156,8 +175,8 @@ export class ProcessTaskManager {
       name: request.name ?? commandName(request.command),
       command: request.command,
       cwd: request.cwd,
-      child,
-      pid: child.pid ?? null,
+      execution,
+      pid: execution.pid,
       startedAt: Date.now(),
       log,
       waiters: new Set(),
@@ -170,24 +189,36 @@ export class ProcessTaskManager {
       stopReason: null,
       timeoutTimer: null,
       killTimer: null,
+      cols, rows,
     };
     this.#tasks.set(task.id, task);
 
-    child.stdout?.on('data', (chunk: Buffer) => task.log.append(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => task.log.append(chunk));
-    child.stdin?.on('error', () => {
-      // EPIPE after the command stopped reading is normal; it must not turn a
-      // successful exit into a failed task.
-      task.stdinClosed = true;
-    });
-    child.on('error', error => {
-      task.error = 'Spawn failed: ' + error.message;
-      task.log.append(Buffer.from('[spawn error] ' + error.message + '\n', 'utf8'));
-      this.#finish(task, null, null);
-    });
-    child.on('close', (code, signal) => {
-      this.#finish(task, code, signal);
-    });
+    if (execution.kind === 'pty') {
+      execution.terminal.onData(chunk => task.log.append(Buffer.from(chunk, 'utf8')));
+      execution.terminal.onExit(event => {
+        this.#finish(task, event.exitCode, event.signal ? String(event.signal) : null);
+      });
+    } else {
+      const child = execution.child;
+      child.stdout?.on('data', (chunk: Buffer) => task.log.append(chunk));
+      child.stderr?.on('data', (chunk: Buffer) => task.log.append(chunk));
+      child.stdin?.on('error', () => {
+        // EPIPE after the command stopped reading is normal; it must not turn a
+        // successful exit into a failed task.
+        task.stdinClosed = true;
+      });
+      child.on('error', error => {
+        task.error = 'Spawn failed: ' + error.message;
+        task.log.append(Buffer.from('[spawn error] ' + error.message + '\n', 'utf8'));
+        this.#finish(task, null, null);
+      });
+      // A command that exits must not leave detached background children that
+      // still hold stdout open (and thereby prevent close from firing).
+      child.once('exit', () => this.#killGroup(task, 'SIGKILL'));
+      child.on('close', (code, signal) => {
+        this.#finish(task, code, signal);
+      });
+    }
     if (request.timeoutMs !== null) {
       task.timeoutTimer = setTimeout(() => {
         if (task.status !== 'running' || task.stopReason !== null) return;
@@ -214,7 +245,14 @@ export class ProcessTaskManager {
       throw new Error('Input exceeds the ' + this.#maxInputBytes + '-byte limit.');
     }
     if (signal?.aborted) throw new TaskCancelledError('Cancelled before any input was written.');
-    const stdin = task.child.stdin;
+    if (task.execution.kind === 'pty') {
+      if (text.length > 0) task.execution.terminal.write(text);
+      // A PTY has no half-close. Send terminal EOT to request EOF without
+      // closing its master, which would discard output and send SIGHUP.
+      if (eof) task.execution.terminal.write('\x04');
+      return this.#view(task);
+    }
+    const stdin = task.execution.child.stdin;
     if (stdin === null || stdin.destroyed || !stdin.writable) {
       throw new Error('stdin for task ' + taskId + ' is not writable.');
     }
@@ -255,6 +293,17 @@ export class ProcessTaskManager {
       task.stdinClosed = true;
       stdin.end();
     }
+    return this.#view(task);
+  }
+
+  resize(taskId: string, cols: number, rows: number): ProcessTaskView {
+    const task = this.#require(taskId);
+    if (task.status !== 'running') throw new Error('Task ' + taskId + ' has already ended (' + task.status + ').');
+    if (task.execution.kind !== 'pty') throw new Error('Task ' + taskId + ' does not have a PTY.');
+    validateTerminalSize(cols, rows);
+    task.execution.terminal.resize(cols, rows);
+    task.cols = cols;
+    task.rows = rows;
     return this.#view(task);
   }
 
@@ -360,21 +409,13 @@ export class ProcessTaskManager {
   }
 
   #killGroup(task: Task, signal: NodeJS.Signals): void {
-    const pid = task.pid;
-    if (pid === null) return;
-    try {
-      process.kill(-pid, signal);
-    } catch {
-      try {
-        task.child.kill(signal);
-      } catch {
-        // The process group is already gone.
-      }
-    }
+    killExecutionGroup(task.execution, signal);
   }
 
   #finish(task: Task, code: number | null, signal: string | null): void {
     if (task.status !== 'running') return;
+    this.#killGroup(task, 'SIGKILL');
+    task.stdinClosed = true;
     task.exitCode = code;
     task.signal = signal;
     task.endedAt = Date.now();
@@ -414,6 +455,7 @@ export class ProcessTaskManager {
       storedOutputBytes: task.log.storedBytes,
       discardedOutputBytes: task.log.discardedBytes,
       error: task.error ?? logError,
+      pty: task.execution.kind === 'pty', cols: task.cols, rows: task.rows,
     };
   }
 }

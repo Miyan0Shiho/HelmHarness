@@ -13,7 +13,17 @@ export type DatabaseHandle = BetterSqlite3.Database;
 /** Current file is the second-generation runtime database; schema revision is tracked separately. */
 export const HARNESS_DATABASE_FILE = 'harness-v2.sqlite';
 export const INSTANCE_LOCK_FILE = 'instance-lock.sqlite';
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
+
+const LINEAGE_SQL = `
+CREATE TABLE session_lineage (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+  source_session_id TEXT NOT NULL REFERENCES sessions(session_id),
+  source_message_count INTEGER NOT NULL CHECK (source_message_count >= 0),
+  source_last_seq INTEGER NOT NULL CHECK (source_last_seq >= 0),
+  created_at INTEGER NOT NULL
+) STRICT;
+`;
 
 const SCHEMA_SQL = `
 CREATE TABLE sessions (
@@ -123,6 +133,13 @@ function tableNames(db: DatabaseHandle): string[] {
 function migrate(db: DatabaseHandle): void {
   const version = readSchemaVersion(db);
   if (version === SCHEMA_VERSION) return;
+  if (version === 1) {
+    db.transaction(() => {
+      db.exec(LINEAGE_SQL);
+      db.pragma('user_version = ' + String(SCHEMA_VERSION));
+    })();
+    return;
+  }
   if (version !== 0) {
     throw new RuntimeError('STORE_FAILURE', 'Unsupported SQLite schema version ' + String(version) + '.');
   }
@@ -131,6 +148,7 @@ function migrate(db: DatabaseHandle): void {
   }
   db.transaction(() => {
     db.exec(SCHEMA_SQL);
+    db.exec(LINEAGE_SQL);
     db.pragma('user_version = ' + String(SCHEMA_VERSION));
   })();
 }

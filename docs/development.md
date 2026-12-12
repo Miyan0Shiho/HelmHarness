@@ -1,5 +1,13 @@
 # 开发与验证
 
+## 执行与开发工作流扩展（开发中）
+
+本轮新增沙箱、PTY、steer、fork/worktree、review 与 JavaScript 编排，尚未完成真实前端整体验收。范围和接续位置见[当前工作](work/current.md)与[扩展说明](work/execution-workflows.md)。
+
+生产入口默认命令沙箱为 workspace-write、network off；部署配置用 `HELMHARNESS_EXECUTION_MODE=read-only|workspace-write|full-access` 和 `HELMHARNESS_EXECUTION_NETWORK=off|on`，启动时确定，工具参数不能升级它。限制模式当前仅支持 macOS，无法建立 OS 限制时拒绝执行。文件、MCP、浏览器与桌面继续使用各自已有边界；命令沙箱不代表所有工具均由 OS 隔离。实现和反例见[执行模块](../apps/server/src/execution/README.md)。
+
+`run_code` 提供无状态 JavaScript 异步函数体，子调用仍需原有审批；不是宿主 Node REPL，也没有跨轮变量持久化，见[代码编排模块](../apps/server/src/code-mode/README.md)。分叉与审查入口在会话 header“工作流”；界面验收未收口前以当前工作列出的实际覆盖为准。
+
 ## 当前环境
 
 项目已在清理后基线 f7730e5 上恢复开发。系统默认 Node 为 23.11.0；本机已核实隔离 Node 26.14.0 位于 `/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin/node`，pnpm 位于 `/opt/homebrew/bin/pnpm`。该路径仅是本机已验证环境，不是安装说明。

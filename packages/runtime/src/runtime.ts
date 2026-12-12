@@ -95,6 +95,13 @@ export interface SubmitInput {
   readonly origin?: UserMessageOrigin;
 }
 
+export interface SteerInput {
+  readonly sessionId: string;
+  readonly runId: string;
+  readonly requestId: string;
+  readonly text: string;
+}
+
 export interface RunHandle {
   readonly runId: string;
   readonly sessionId: string;
@@ -176,6 +183,8 @@ interface ActiveRun {
   finishReason: FinishReason | null;
   error: import('./domain/errors.js').SerializedError | null;
   readonly pendingApprovals: Map<string, PendingApproval>;
+  readonly steering: Array<{ readonly requestId: string; readonly message: UserMessage; readonly persisted: Promise<void> }>;
+  readonly steeringIds: Map<string, string>;
 }
 
 interface CompactionEventState {
@@ -381,6 +390,59 @@ export class AgentRuntime {
     });
   }
 
+  async steer(input: SteerInput): Promise<{ readonly runId: string; readonly duplicate: boolean }> {
+    requireNonEmpty(input.sessionId, 'sessionId');
+    requireNonEmpty(input.runId, 'runId');
+    requireNonEmpty(input.requestId, 'requestId');
+    requireNonEmpty(input.text, 'text');
+    if (input.text.length > 1_000_000) throw new RuntimeError('INVALID_INPUT', 'Steering text is too large.');
+    return this.withSessionLock(input.sessionId, async () => {
+      const run = this.activeBySession.get(input.sessionId);
+      if (run === undefined || run.runId !== input.runId || run.terminal || run.stopRequested) {
+        throw new RuntimeError('RUN_ALREADY_FINISHED', 'The targeted run is no longer active. Send a new turn.');
+      }
+      const previous = run.steeringIds.get(input.requestId);
+      if (previous !== undefined) {
+        if (previous !== input.text) throw new RuntimeError('INVALID_INPUT', 'Steering requestId already has different text.');
+        return { runId: run.runId, duplicate: true };
+      }
+      if (run.steering.length >= 32) throw new RuntimeError('INVALID_INPUT', 'Too many pending steering messages.');
+      const message: UserMessage = { role: 'user', content: input.text };
+      // Reserve before awaiting persistence so the loop cannot complete over an accepted instruction.
+      const persistence = createDeferred<void>();
+      const item = { requestId: input.requestId, message, persisted: persistence.promise };
+      run.steering.push(item);
+      try {
+        await this.appendRunEvent(run, {
+          ...this.runEventBase(run), type: 'steering.queued', requestId: input.requestId, message,
+        });
+        run.steeringIds.set(input.requestId, input.text);
+      } catch (error) {
+        const index = run.steering.indexOf(item);
+        if (index >= 0) run.steering.splice(index, 1);
+        throw error;
+      } finally { persistence.resolve(); }
+      this.resolvePendingApprovals(run, 'cancelled', 'Superseded by a new user instruction.');
+      return { runId: run.runId, duplicate: false };
+    });
+  }
+
+  private hasPendingSteering(run: ActiveRun): boolean { return run.steering.length > 0; }
+
+  private async applySteering(run: ActiveRun, history: HistoryMessage[], preserveOnly = false): Promise<void> {
+    while (run.steering.length > 0 && (!run.stopRequested || preserveOnly)) {
+      const item = run.steering[0];
+      if (item === undefined) return;
+      await item.persisted;
+      if (run.steering[0] !== item) continue;
+      await this.appendRunEvent(run, {
+        ...this.runEventBase(run), type: 'message.user', requestId: item.requestId, message: item.message,
+      });
+      history.push(item.message);
+      run.steering.shift();
+    }
+  }
+
   async cancel(runId: string): Promise<RunOutcome> {
     const run = this.runs.get(runId);
     if (run === undefined) {
@@ -549,6 +611,8 @@ export class AgentRuntime {
       finishReason: null,
       error: null,
       pendingApprovals: new Map(),
+      steering: [],
+      steeringIds: new Map(),
     };
   }
 
@@ -607,6 +671,7 @@ export class AgentRuntime {
         return;
       }
 
+      await this.applySteering(run, history);
       // Take one snapshot for both the hard budget and this request. A skill
       // activated by the preceding tool is visible immediately on the next step.
       const additional = await this.instructions?.load({
@@ -628,8 +693,9 @@ export class AgentRuntime {
       history.push(turn.message);
 
       if (turn.message.toolCalls.length === 0) {
-        await this.finish(run, 'completed', null, turn.message.finishReason, 'completed');
-        return;
+        if (this.hasPendingSteering(run)) continue;
+        if (await this.finish(run, 'completed', null, turn.message.finishReason, 'completed')) return;
+        continue;
       }
 
       await this.executeToolGroup(run, turn.message, tools, history, existingToolCallIds);
@@ -1006,6 +1072,10 @@ export class AgentRuntime {
 
     try {
       for (const item of validation.valid) {
+        if (this.hasPendingSteering(run)) {
+          await close(item.call, { content: 'Tool execution superseded by new user instructions before start.', isError: true });
+          continue;
+        }
         if (run.stopRequested) {
           await close(item.call, {
             content: 'Tool execution cancelled before start.',
@@ -1050,7 +1120,7 @@ export class AgentRuntime {
           }
         }
 
-        if (run.stopRequested) {
+        if (run.stopRequested || this.hasPendingSteering(run)) {
           await close(item.call, {
             content: 'Tool execution cancelled before start.',
             isError: true,
@@ -1070,12 +1140,38 @@ export class AgentRuntime {
         });
 
         let result: ToolResult;
+        let subcallSequence = 0;
+        let childAdmissionClosed = false;
+        let childPersistenceFailure: RuntimeError | null = null;
+        const childAbort = new AbortController();
+        const children = new Set<Promise<ToolResult>>();
         try {
           result = await this.tools.execute(prepared, {
             runId: run.runId,
             sessionId: run.sessionId,
             toolCallId: item.call.id,
             signal: run.abort.signal,
+            invokeTool: (name, input, options) => {
+              if (childAdmissionClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
+                return Promise.reject(new Error('Parent tool is no longer accepting calls.'));
+              }
+              subcallSequence += 1;
+              if (subcallSequence > 64) return Promise.reject(new Error('Programmatic tool call limit exceeded (64).'));
+              let childId = `${item.call.id}:sub:${subcallSequence}`;
+              while (existingToolCallIds.has(childId)) childId += ':child';
+              existingToolCallIds.add(childId);
+              const childSignal = options?.signal === undefined ? childAbort.signal : AbortSignal.any([childAbort.signal, options.signal]);
+              const child = this.executeSubcall(run, item.call.id, childId, name, input, tools, childSignal);
+              children.add(child);
+              void child.then(() => children.delete(child), error => {
+                children.delete(child);
+                if (error instanceof RuntimeError && error.code === 'STORE_FAILURE') {
+                  childPersistenceFailure = error;
+                  childAbort.abort();
+                }
+              });
+              return child;
+            },
           });
         } catch (error) {
           if (run.stopRequested || isAbortError(error)) {
@@ -1087,7 +1183,15 @@ export class AgentRuntime {
           } else {
             result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
           }
+        } finally {
+          childAdmissionClosed = true;
+          // A program cannot hide an admitted side effect by omitting await.
+          await Promise.allSettled([...children]);
         }
+
+        // A script may catch ordinary tool errors, but cannot turn a failed
+        // durable audit append into a successful run or admit later effects.
+        if (childPersistenceFailure !== null) throw childPersistenceFailure;
 
         if (!run.stopRequested) {
           try {
@@ -1126,10 +1230,66 @@ export class AgentRuntime {
     }
   }
 
+  private async executeSubcall(
+    run: ActiveRun,
+    parentToolCallId: string,
+    childId: string,
+    name: string,
+    input: import('./domain/json.js').JsonValue,
+    tools: readonly ToolDefinition[],
+    childSignal?: AbortSignal,
+  ): Promise<ToolResult> {
+    const signal = childSignal === undefined ? run.abort.signal : AbortSignal.any([run.abort.signal, childSignal]);
+    const call: ToolCall = { id: childId, name, argumentsJson: JSON.stringify(input) };
+    const finish = async (result: ToolResult): Promise<ToolResult> => {
+      const normalized = normalizeToolResult(name, result);
+      await this.appendRunEvent(run, {
+        ...this.runEventBase(run), type: 'tool.subcall.finished', parentToolCallId, toolName: name,
+        message: { role: 'tool', toolCallId: call.id, ...normalized },
+      });
+      return normalized;
+    };
+    if (name === 'run_code') return finish({ content: 'Recursive run_code calls are not allowed.', isError: true });
+    if (call.argumentsJson.length > 1_048_576) return finish({ content: 'Programmatic tool arguments exceed 1 MiB.', isError: true });
+    const checked = validateToolCalls([call], tools, new Set());
+    if (checked.fatal !== null) throw checked.fatal;
+    const item = checked.valid[0];
+    if (item === undefined) return finish({ content: checked.invalid.get(call.id) ?? 'Invalid programmatic tool call.', isError: true });
+    if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) return finish({ content: 'Programmatic tool call cancelled or superseded before preparation.', isError: true });
+    let prepared: PreparedToolCall;
+    try {
+      prepared = await this.tools.prepare(call, item.input);
+      if (prepared.call.id !== call.id || prepared.call.name !== name) throw new Error('Prepared tool identity changed.');
+    } catch (error) {
+      return finish({ content: `Tool call rejected: ${messageOf(error)}`, isError: true });
+    }
+    let approvalId: string | null = null;
+    if (item.definition.requiresApproval && !signal.aborted && !run.stopRequested) {
+      const approval = await this.requestApproval(run, call, item.input, signal);
+      approvalId = approval.approvalId;
+      if (approval.decision !== 'approved') return finish({ content: `Tool execution ${approval.decision} by the user or execution cancellation.`, isError: true });
+    }
+    if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) return finish({ content: 'Programmatic tool call cancelled or superseded before execution.', isError: true });
+    await this.appendRunEvent(run, {
+      ...this.runEventBase(run), type: 'tool.subcall.started', parentToolCallId,
+      toolCallId: call.id, toolName: name, input: item.input, approvalId,
+    });
+    let result: ToolResult;
+    try {
+      result = await this.tools.execute(prepared, { runId: run.runId, sessionId: run.sessionId, toolCallId: call.id, signal });
+      result = normalizeToolResult(name, result);
+    } catch (error) {
+      result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
+    }
+    if (signal.aborted || run.stopRequested) result = { content: 'Tool cancelled; partial external effects are unknown and are not rolled back.', isError: true };
+    return finish(result);
+  }
+
   private async requestApproval(
     run: ActiveRun,
     call: ToolCall,
     input: import('./domain/json.js').JsonValue,
+    signal?: AbortSignal,
   ): Promise<ApprovalDecisionResult> {
     const approvalId = this.ids.approvalId();
     const request: ApprovalRequest = {
@@ -1161,7 +1321,14 @@ export class AgentRuntime {
       input,
     });
 
-    const result = await deferred.promise;
+    const abortApproval = () => {
+      if (pending.decided) return;
+      pending.decided = true;
+      pending.resolve({ decision: 'cancelled', reason: 'Programmatic execution cancelled.' });
+    };
+    signal?.addEventListener('abort', abortApproval, { once: true });
+    if (signal?.aborted) abortApproval();
+    const result = await deferred.promise.finally(() => signal?.removeEventListener('abort', abortApproval));
     run.pendingApprovals.delete(approvalId);
     this.pendingApprovals.delete(approvalId);
 
@@ -1173,7 +1340,7 @@ export class AgentRuntime {
       reason: result.reason,
     });
 
-    if (!run.terminal && !run.stopRequested) {
+    if (!run.terminal && !run.stopRequested && run.pendingApprovals.size === 0) {
       await this.transition(
         run,
         'running',
@@ -1485,8 +1652,34 @@ export class AgentRuntime {
     error: import('./domain/errors.js').SerializedError | null,
     finishReason: FinishReason | null,
     reason: string,
-  ): Promise<void> {
-    if (run.terminal) return;
+  ): Promise<boolean> {
+    return this.withSessionLock(run.sessionId, async () => this.finalizeRun(run, status, error, finishReason, reason));
+  }
+
+  private async finalizeRun(
+    run: ActiveRun,
+    status: Extract<RunStatus, 'completed' | 'failed' | 'cancelled' | 'interrupted'>,
+    error: import('./domain/errors.js').SerializedError | null,
+    finishReason: FinishReason | null,
+    reason: string,
+  ): Promise<boolean> {
+    if (run.terminal) return true;
+    if (status === 'completed' && run.steering.length > 0) return false;
+    // On stop, retain accepted corrections without executing them. An unfinished
+    // tool group is closed by crash recovery before it applies queued messages.
+    if (run.steering.length > 0) {
+      try {
+        const snapshot = await this.store.loadSession(run.sessionId);
+        const pending = new Set<string>();
+        for (const message of snapshot.messages) {
+          if (message.role === 'assistant') for (const call of message.toolCalls) pending.add(call.id);
+          else if (message.role === 'tool') pending.delete(message.toolCallId);
+        }
+        if (pending.size === 0) await this.applySteering(run, [...snapshot.messages], true);
+      } catch (failure) {
+        status = 'failed'; error = serializeError(failure); reason = 'steering_persistence_failed';
+      }
+    }
     run.terminal = true;
     run.status = status;
     run.error = error;
@@ -1544,6 +1737,7 @@ export class AgentRuntime {
       error: persistenceFailure ?? error,
       finishReason: persistenceFailure === null ? finishReason : null,
     });
+    return true;
   }
 
   private resolvePendingApprovals(

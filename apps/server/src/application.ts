@@ -10,6 +10,9 @@ import { createHarnessService, type CreateServiceOptions } from './service.ts';
 import type { HarnessService } from './service-contract.ts';
 import { SettingsStore } from './settings.ts';
 import { openHarnessStore } from './storage/index.ts';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 
 export interface ApplicationOptions {
   readonly dataDir: string;
@@ -19,6 +22,7 @@ export interface ApplicationOptions {
   readonly environment?: NodeJS.ProcessEnv;
   readonly providerFactory?: CreateServiceOptions['providerFactory'];
   readonly instructions?: CreateServiceOptions['instructions'];
+  readonly worktreeRoot?: string;
   readonly backendFactory: (service: HarnessService) => FrontendBackend & { dispose?(): Promise<void> };
 }
 
@@ -35,6 +39,12 @@ export async function createApplication(options: ApplicationOptions) {
     service = createHarnessService({
       store: database.store, settings, dataDir, defaultWorkspace: resolve(options.workspace),
       demo: options.demo ?? false,
+      worktreeRoot: options.worktreeRoot ?? join(homedir(), 'Library', 'Application Support', 'HelmHarness', 'worktrees', createHash('sha256').update(dataDir).digest('hex')),
+      executionPolicy: {
+        mode: z.enum(['read-only', 'workspace-write', 'full-access']).parse((options.environment ?? process.env).HELMHARNESS_EXECUTION_MODE ?? 'workspace-write'),
+        network: z.enum(['off', 'on']).parse((options.environment ?? process.env).HELMHARNESS_EXECUTION_NETWORK ?? 'off'),
+        protectedPaths: [join(homedir(), '.ssh'), join(homedir(), '.aws'), join(homedir(), '.codex'), join(homedir(), '.config')],
+      },
       ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
       ...(options.providerFactory !== undefined ? { providerFactory: options.providerFactory }
         : options.demo ? { providerFactory: createDemoProvider } : {}),

@@ -386,9 +386,11 @@ export class WireSession {
         this.applyAssistantMessage(event, live, persistedIdentityOf(event));
         break;
       case 'tool.started':
+      case 'tool.subcall.started':
         this.applyToolStarted(event);
         break;
       case 'tool.finished':
+      case 'tool.subcall.finished':
         this.applyToolFinished(event);
         break;
       case 'approval.requested':
@@ -579,7 +581,7 @@ export class WireSession {
   }
 
   private applyToolStarted(
-    event: Extract<StoredRuntimeEvent['event'], { type: 'tool.started' }>,
+    event: Extract<StoredRuntimeEvent['event'], { type: 'tool.started' | 'tool.subcall.started' }>,
   ): void {
     if (event.runId === null) return;
     const run = this.ensureRun(event.runId, event.at);
@@ -589,7 +591,7 @@ export class WireSession {
   }
 
   private applyToolFinished(
-    event: Extract<StoredRuntimeEvent['event'], { type: 'tool.finished' }>,
+    event: Extract<StoredRuntimeEvent['event'], { type: 'tool.finished' | 'tool.subcall.finished' }>,
   ): void {
     if (event.runId === null) return;
     const run = this.ensureRun(event.runId, event.at);

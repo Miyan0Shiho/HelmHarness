@@ -71,6 +71,10 @@ class FakeService implements HarnessService {
   get mcp(): never { throw new Error('DSH wire unexpectedly accessed MCP management.'); }
   get browsers(): never { throw new Error('DSH wire unexpectedly accessed the browser manager.'); }
   get desktops(): never { throw new Error('DSH wire unexpectedly accessed the desktop manager.'); }
+  async steer(): Promise<never> { throw new Error('No active steer fixture.'); }
+  async forkSession(): Promise<never> { throw new Error('No fork fixture.'); }
+  async startReview(): Promise<never> { throw new Error('No review fixture.'); }
+  async getWorkflow(): Promise<never> { throw new Error('No workflow fixture.'); }
   readonly sessions = new Map<string, SessionRecord>();
   readonly logs = new Map<string, StoredRuntimeEvent[]>();
   readonly runs = new Map<string, RunRecord>();

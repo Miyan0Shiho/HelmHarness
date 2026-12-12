@@ -10,6 +10,7 @@ import { GoalStoreError } from './goals/index.ts';
 import { registerMcpManagementRoutes } from './mcp-management/index.ts';
 import { registerBrowserRoutes } from './browser/index.ts';
 import { registerDesktopRoutes } from './desktop/index.ts';
+import { ReviewTargetSchema, WorkflowError } from './workflows/index.ts';
 
 export interface FrontendTransport {
   handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void>;
@@ -25,6 +26,8 @@ const Approval = z.object({ decision: z.enum(['approve', 'deny']) }).strict();
 const EventCursor = z.coerce.number().int().nonnegative();
 const Cursor = z.object({ after: EventCursor.optional() });
 const Empty = z.object({}).strict();
+const Steer = Submit.extend({ runId: Id }).strict();
+const Fork = z.object({ title: z.string().max(200).optional(), messageCount: z.number().int().nonnegative().optional(), worktree: z.boolean().optional() }).strict();
 const GoalControl = z.discriminatedUnion('action', [
   z.object({ action: z.enum(['resume', 'pause', 'stop']), goalId: Id }).strict(),
   z.object({ action: z.literal('budget'), goalId: Id,
@@ -68,6 +71,7 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     if (error instanceof z.ZodError) return reply.code(400).send({ error: { code: 'INVALID_INPUT', message: 'Request fields are invalid.' } });
     if (error instanceof ModelNotConfiguredError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
     if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
+    if (error instanceof WorkflowError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
     if (error instanceof GoalStoreError) {
       const status = error.code === 'GOAL_NOT_FOUND' ? 404 : error.code === 'GOAL_INPUT_INVALID' ? 400
         : error.code === 'GOAL_STORE_FAILURE' ? 500 : 409;
@@ -100,6 +104,17 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     sessionId: SessionParams.parse(request.params).id, ...GoalControl.parse(request.body),
   }));
   app.post('/api/sessions/:id/messages', async request => service.submit({ sessionId: SessionParams.parse(request.params).id, ...Submit.parse(request.body) }));
+  app.post('/api/sessions/:id/steer', async request => service.steer({ sessionId: SessionParams.parse(request.params).id, ...Steer.parse(request.body) }));
+  app.get('/api/sessions/:id/workflow', async request => service.getWorkflow({ sessionId: SessionParams.parse(request.params).id }));
+  app.post('/api/sessions/:id/fork', async request => {
+    const input = Fork.parse(request.body ?? {});
+    return service.forkSession({ sessionId: SessionParams.parse(request.params).id,
+      ...(input.title === undefined ? {} : { title: input.title }),
+      ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }),
+      ...(input.worktree === undefined ? {} : { worktree: input.worktree }) });
+  });
+  app.post('/api/sessions/:id/review', async request => service.startReview({ sessionId: SessionParams.parse(request.params).id,
+    target: z.object({ target: ReviewTargetSchema }).strict().parse(request.body).target }));
   app.post('/api/sessions/:id/cancel', async request => {
     Empty.parse(request.body ?? {});
     await service.cancel({ sessionId: SessionParams.parse(request.params).id }); return { ok: true };

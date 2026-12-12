@@ -7,6 +7,8 @@ import type { GoalDriverReport, GoalRecord } from './goals/index.ts';
 import type { McpManagementApi } from './mcp-management/http.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
 import type { DesktopManager } from './desktop/index.ts';
+import type { ReviewTarget } from './workflows/index.ts';
+import type { WorkflowProfile } from './workflow-profile.ts';
 
 export type SettingsView = ReturnType<SettingsStore['view']>;
 
@@ -66,6 +68,10 @@ export interface HarnessService {
   getGoal(input: { readonly sessionId: string }): Promise<GoalView>;
   controlGoal(input: GoalControlInput): Promise<GoalView>;
   submit(input: SubmitInput): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
+  steer(input: { readonly sessionId: string; readonly runId: string; readonly requestId: string; readonly text: string }): Promise<{ readonly runId: string; readonly duplicate: boolean }>;
+  forkSession(input: { readonly sessionId: string; readonly title?: string; readonly messageCount?: number; readonly worktree?: boolean }): Promise<SessionRecord>;
+  startReview(input: { readonly sessionId: string; readonly target: ReviewTarget }): Promise<{ readonly session: SessionRecord; readonly run: RunRecord }>;
+  getWorkflow(input: { readonly sessionId: string }): Promise<{ readonly profile: WorkflowProfile; readonly lineage: unknown; readonly execution: { readonly mode: string; readonly network: string } }>;
   /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
   cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;
   approve(input: { readonly approvalId: string; readonly decision: 'approve' | 'deny' }): Promise<void>;

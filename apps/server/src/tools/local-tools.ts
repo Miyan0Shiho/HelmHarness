@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants, closeSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { spawn } from 'node:child_process';
 import { z } from 'zod';
 import type {
   JsonObject,
@@ -19,6 +18,8 @@ import { assertGlobPattern, compileGrepPattern, globWorkspace, grepWorkspace } f
 import { FileChangedError, readFileSnapshot, writeFileAtomicChecked } from './file-snapshot.ts';
 import { describePatchPlan, planPatch, runGitApply, type PatchPlan } from './patch-apply.ts';
 import { ProcessTaskManager, type ProcessTaskView, type TaskOutputPage } from './process-tasks.ts';
+import { killExecutionGroup, launchExecution } from '../execution/launcher.ts';
+import { describeExecutionPolicy, executionEnvironment, snapshotExecutionPolicy, type ExecutionPolicy, type ExecutionPolicySnapshot } from '../execution/policy.ts';
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_READ_CHARS = 200_000;
@@ -85,7 +86,12 @@ const TaskStartInput = z.object({
   cwd: z.string().min(1).max(4096).optional(),
   timeoutMs: z.number().int().min(100).max(86_400_000).optional(),
   name: z.string().min(1).max(120).optional(),
-}).strict();
+  pty: z.boolean().default(false),
+  cols: z.number().int().min(1).max(1000).optional(),
+  rows: z.number().int().min(1).max(1000).optional(),
+}).strict().refine(value => value.pty || (value.cols === undefined && value.rows === undefined), {
+  message: 'cols and rows require pty: true.', path: ['pty'],
+});
 const TaskReadInput = z.object({
   taskId: z.string().min(1).max(200),
   offset: z.number().int().min(0).default(0),
@@ -108,6 +114,11 @@ const TaskWaitInput = z.object({
 const TaskStopInput = z.object({
   taskId: z.string().min(1).max(200),
   signal: z.enum(['SIGTERM', 'SIGINT', 'SIGKILL']).default('SIGTERM'),
+}).strict();
+const TaskResizeInput = z.object({
+  taskId: z.string().min(1).max(200),
+  cols: z.number().int().min(1).max(1000),
+  rows: z.number().int().min(1).max(1000),
 }).strict();
 const TaskListInput = z.object({}).strict();
 
@@ -198,6 +209,9 @@ const TASK_START_SCHEMA: JsonObject = {
     cwd: { type: 'string', description: 'Working directory inside the workspace.' },
     timeoutMs: { type: 'integer', minimum: 100, maximum: 86400000, description: 'Optional task timeout.' },
     name: { type: 'string', description: 'Optional short label for the task list.' },
+    pty: { type: 'boolean', description: 'Allocate a real terminal for interactive programs (default false; pipe stdin otherwise).' },
+    cols: { type: 'integer', minimum: 1, maximum: 1000, description: 'PTY columns (default 80; requires pty).' },
+    rows: { type: 'integer', minimum: 1, maximum: 1000, description: 'PTY rows (default 24; requires pty).' },
   },
   required: ['command'],
 };
@@ -217,7 +231,7 @@ const TASK_INPUT_SCHEMA: JsonObject = {
   properties: {
     taskId: { type: 'string', description: 'Task id returned by task_start.' },
     text: { type: 'string', description: 'Bytes written to the task stdin (no newline is added).' },
-    eof: { type: 'boolean', description: 'Close stdin after writing.' },
+    eof: { type: 'boolean', description: 'Close pipe stdin after writing; for a PTY send EOT (Ctrl-D), without closing the terminal.' },
   },
   required: ['taskId'],
 };
@@ -247,6 +261,15 @@ const TASK_LIST_SCHEMA: JsonObject = {
   properties: {},
   required: [],
 };
+const TASK_RESIZE_SCHEMA: JsonObject = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    taskId: { type: 'string', description: 'Task id returned by task_start.' },
+    cols: { type: 'integer', minimum: 1, maximum: 1000 },
+    rows: { type: 'integer', minimum: 1, maximum: 1000 },
+  },
+  required: ['taskId', 'cols', 'rows'],
+};
 
 const DEFINITIONS: readonly ToolDefinition[] = [
   {
@@ -269,7 +292,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'shell',
-    description: 'Run a local shell command in the session workspace. Requires user approval; this is not an OS sandbox.',
+    description: 'Run a local shell command under the session execution policy. Requires user approval.',
     inputSchema: SHELL_SCHEMA,
     requiresApproval: true,
   },
@@ -311,7 +334,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'task_input',
-    description: 'Write to a background task stdin (non-PTY). Optionally close stdin with eof. Requires user approval.',
+    description: 'Write to a background task pipe or PTY. eof closes a pipe or sends terminal EOT (Ctrl-D). Requires user approval.',
     inputSchema: TASK_INPUT_SCHEMA,
     requiresApproval: true,
   },
@@ -325,6 +348,12 @@ const DEFINITIONS: readonly ToolDefinition[] = [
     name: 'task_stop',
     description: 'Stop a background task by signalling its process group and waiting for termination. Requires user approval.',
     inputSchema: TASK_STOP_SCHEMA,
+    requiresApproval: true,
+  },
+  {
+    name: 'task_resize',
+    description: 'Resize a running PTY task and notify the terminal program. Requires user approval.',
+    inputSchema: TASK_RESIZE_SCHEMA,
     requiresApproval: true,
   },
   {
@@ -354,11 +383,13 @@ type PreparedState =
   | {
       readonly tool: 'task_start'; readonly sourceCwd: string | null; readonly cwd: string;
       readonly command: string; readonly timeoutMs: number | null; readonly name: string | null;
+      readonly pty: boolean; readonly cols: number | null; readonly rows: number | null;
     }
   | { readonly tool: 'task_read'; readonly taskId: string; readonly offset: number; readonly limit: number }
   | { readonly tool: 'task_input'; readonly taskId: string; readonly text: string; readonly eof: boolean }
   | { readonly tool: 'task_wait'; readonly taskId: string; readonly timeoutMs: number; readonly offset: number; readonly limit: number }
   | { readonly tool: 'task_stop'; readonly taskId: string; readonly signal: 'SIGTERM' | 'SIGINT' | 'SIGKILL' }
+  | { readonly tool: 'task_resize'; readonly taskId: string; readonly cols: number; readonly rows: number }
   | { readonly tool: 'task_list' };
 
 const PROVIDER_KEY_NAMES = new Set([
@@ -441,6 +472,7 @@ function formatTaskView(view: ProcessTaskView): string {
     'name: ' + view.name,
     'command: ' + view.command,
     'cwd: ' + view.cwd,
+    'terminal: ' + (view.pty ? 'PTY ' + view.cols + 'x' + view.rows : 'pipe'),
     'output: ' + view.totalOutputBytes + ' bytes (stored ' + view.storedOutputBytes +
       (view.discardedOutputBytes > 0 ? ', ' + view.discardedOutputBytes + ' not stored after the log cap' : '') + ')',
   ];
@@ -470,6 +502,8 @@ export interface CreateLocalToolsOptions {
   /** Service data directories, credential files and other paths the file tools must never touch. */
   readonly protectedPaths?: readonly string[];
   readonly environment?: NodeJS.ProcessEnv;
+  /** Fixed by the host, never model tool input. Omitted retains legacy full access. */
+  readonly executionPolicy?: ExecutionPolicy;
   readonly shellPath?: string;
   readonly gitPath?: string;
   readonly defaultTimeoutMs?: number;
@@ -499,13 +533,14 @@ export interface CreateLocalToolsOptions {
  * prepare() validates JSON, resolves paths and, for edit/patch, snapshots
  * content digests without side effects. execute() resolves again so a symlink
  * or renamed ancestor created after approval is rejected, and edit/patch fail
- * if content changed while approval was pending. The shell and tasks are
- * user-approved local processes, not an OS sandbox. Background tasks belong
+ * if content changed while approval was pending. Shell and tasks share an
+ * immutable host execution policy and OS sandbox launcher. Background tasks belong
  * to this registry (one session) and are released by close().
  */
 export class LocalToolRegistry implements ToolRegistry {
   readonly #guard: PathGuard;
   readonly #environment: NodeJS.ProcessEnv;
+  readonly #executionPolicy: ExecutionPolicySnapshot;
   readonly #shellPath: string;
   readonly #gitPath: string;
   readonly #tempDir: string | null;
@@ -553,7 +588,8 @@ export class LocalToolRegistry implements ToolRegistry {
       throw new ToolInputError('maxTaskInputBytes must be a positive integer.', ['maxTaskInputBytes']);
     }
     this.#guard = new PathGuard(options.workspace, options.protectedPaths ?? []);
-    this.#environment = options.environment ?? process.env;
+    this.#environment = executionEnvironment(options.environment ?? process.env, options.environment !== undefined);
+    this.#executionPolicy = snapshotExecutionPolicy(this.#guard.workspace, options.executionPolicy, options.protectedPaths);
     this.#shellPath = options.shellPath ?? '/bin/sh';
     this.#gitPath = options.gitPath ?? 'git';
     this.#tempDir = options.tempDir ?? (options.dataDir === undefined ? null : join(options.dataDir, 'tmp'));
@@ -573,11 +609,17 @@ export class LocalToolRegistry implements ToolRegistry {
       logRoot: taskLogDir,
       maxLogBytes: maxTaskLogBytes,
       maxLogTotalBytes: maxTaskLogTotalBytes,
+      executionPolicy: this.#executionPolicy,
     });
   }
 
   get workspace(): string {
     return this.#guard.workspace;
+  }
+
+  /** Safe status for host/UI; no method or tool can upgrade this snapshot. */
+  get executionPolicy(): ExecutionPolicySnapshot {
+    return this.#executionPolicy;
   }
 
   /**
@@ -737,11 +779,15 @@ export class LocalToolRegistry implements ToolRegistry {
         this.#prepared.set(call.id, {
           tool: 'task_start', sourceCwd: parsed.cwd ?? null, cwd,
           command: parsed.command, timeoutMs, name: parsed.name ?? null,
+          pty: parsed.pty, cols: parsed.cols ?? null, rows: parsed.rows ?? null,
         });
         const preparedInput: JsonObject = { command: parsed.command };
         if (parsed.cwd !== undefined) preparedInput.cwd = parsed.cwd;
         if (parsed.timeoutMs !== undefined) preparedInput.timeoutMs = parsed.timeoutMs;
         if (parsed.name !== undefined) preparedInput.name = parsed.name;
+        if (parsed.pty) preparedInput.pty = true;
+        if (parsed.cols !== undefined) preparedInput.cols = parsed.cols;
+        if (parsed.rows !== undefined) preparedInput.rows = parsed.rows;
         return { call, input: preparedInput };
       }
       case 'task_read': {
@@ -786,6 +832,12 @@ export class LocalToolRegistry implements ToolRegistry {
         this.#prepared.set(call.id, { tool: 'task_list' });
         return { call, input: {} };
       }
+      case 'task_resize': {
+        const parsed = parseToolInput(TaskResizeInput, 'task_resize', input);
+        this.#requireTask(parsed.taskId);
+        this.#prepared.set(call.id, { tool: 'task_resize', ...parsed });
+        return { call, input: { ...parsed } };
+      }
       default:
         throw new ToolInputError('Unknown tool: ' + call.name + '.', ['name']);
     }
@@ -828,6 +880,9 @@ export class LocalToolRegistry implements ToolRegistry {
           return await this.#taskWait(state, context.signal);
         case 'task_stop':
           return await this.#taskStop(state);
+        case 'task_resize':
+          if (context.signal.aborted) return errorResult('Task resize was cancelled before it started.');
+          return this.#taskResize(state);
         case 'task_list':
           return this.#taskList();
       }
@@ -901,7 +956,8 @@ export class LocalToolRegistry implements ToolRegistry {
         const parsed = parseToolInput(TaskStartInput, 'task_start', input);
         if (
           parsed.command !== state.command || (parsed.cwd ?? null) !== state.sourceCwd ||
-          (parsed.timeoutMs ?? null) !== state.timeoutMs || (parsed.name ?? null) !== state.name
+          (parsed.timeoutMs ?? null) !== state.timeoutMs || (parsed.name ?? null) !== state.name ||
+          parsed.pty !== state.pty || (parsed.cols ?? null) !== state.cols || (parsed.rows ?? null) !== state.rows
         ) {
           throw new ToolInputError('Prepared input changed after schema validation.', ['command']);
         }
@@ -940,6 +996,13 @@ export class LocalToolRegistry implements ToolRegistry {
       }
       case 'task_list': {
         parseToolInput(TaskListInput, 'task_list', input);
+        return;
+      }
+      case 'task_resize': {
+        const parsed = parseToolInput(TaskResizeInput, 'task_resize', input);
+        if (parsed.taskId !== state.taskId || parsed.cols !== state.cols || parsed.rows !== state.rows) {
+          throw new ToolInputError('Prepared input changed after schema validation.', ['cols']);
+        }
         return;
       }
     }
@@ -1158,6 +1221,9 @@ export class LocalToolRegistry implements ToolRegistry {
     try {
       view = this.#tasks.start({
         command: state.command, cwd, timeoutMs: state.timeoutMs, name: state.name,
+        pty: state.pty,
+        ...(state.cols === null ? {} : { cols: state.cols }),
+        ...(state.rows === null ? {} : { rows: state.rows }),
       });
     } catch (error) {
       return errorResult(errorMessage(error));
@@ -1172,7 +1238,7 @@ export class LocalToolRegistry implements ToolRegistry {
     }
     return {
       content:
-        'Started background task.\n' + formatTaskView(view) +
+        'Started background task.\nExecution policy: ' + describeExecutionPolicy(this.#executionPolicy) + '\n' + formatTaskView(view) +
         '\nUse task_read with an offset to page the log, task_wait to wait, task_input for stdin, task_stop to stop.',
       isError: false,
     };
@@ -1196,7 +1262,7 @@ export class LocalToolRegistry implements ToolRegistry {
       return {
         content:
           'Wrote ' + Buffer.byteLength(state.text, 'utf8') + ' byte(s) to task ' + state.taskId + ' stdin' +
-          (state.eof ? ' and closed stdin.' : '.') + '\n' + formatTaskView(view),
+          (state.eof ? (view.pty ? ' and sent EOT (Ctrl-D).' : ' and closed stdin.') : '.') + '\n' + formatTaskView(view),
         isError: false,
       };
     } catch (error) {
@@ -1234,6 +1300,14 @@ export class LocalToolRegistry implements ToolRegistry {
           ? 'Task had already ended.\n'
           : 'Task stopped.\n';
       return { content: prefix + formatTaskView(view), isError: stillRunning };
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+  }
+
+  #taskResize(state: Extract<PreparedState, { tool: 'task_resize' }>): ToolResult {
+    try {
+      return { content: 'Resized terminal.\n' + formatTaskView(this.#tasks.resize(state.taskId, state.cols, state.rows)), isError: false };
     } catch (error) {
       return errorResult(errorMessage(error));
     }
@@ -1400,19 +1474,18 @@ export class LocalToolRegistry implements ToolRegistry {
     signal: AbortSignal,
   ): Promise<ToolResult> {
     if (signal.aborted) return errorResult('Command was cancelled before it started.');
-    const environment: NodeJS.ProcessEnv = { ...this.#environment };
-    stripProviderKeys(environment);
-    let child;
+    let execution;
     try {
-      child = spawn(this.#shellPath, ['-c', state.command], {
-        cwd,
-        env: environment,
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+      execution = launchExecution({
+        shellPath: this.#shellPath, command: state.command, cwd,
+        environment: this.#environment, policy: this.#executionPolicy,
+        ignoreStdin: true,
       });
     } catch (error) {
       return errorResult('Failed to start command: ' + errorMessage(error));
     }
+    if (execution.kind !== 'pipe') throw new Error('Foreground shell requires pipe execution.');
+    const child = execution.child;
     const maxBytes = this.#maxOutputBytes;
     return await new Promise<ToolResult>(resolve => {
       let settled = false;
@@ -1434,17 +1507,7 @@ export class LocalToolRegistry implements ToolRegistry {
         resolve(result);
       };
       const killGroup = (signalName: NodeJS.Signals) => {
-        const pid = child.pid;
-        if (pid === undefined) return;
-        try {
-          process.kill(-pid, signalName);
-        } catch {
-          try {
-            child.kill(signalName);
-          } catch {
-            // The process group is already gone.
-          }
-        }
+        killExecutionGroup(execution, signalName);
       };
       const terminate = (reason: 'cancelled' | 'timeout' | 'output_limit') => {
         if (settled) return;
@@ -1457,6 +1520,7 @@ export class LocalToolRegistry implements ToolRegistry {
       };
       const onAbort = () => terminate('cancelled');
       signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
       timeoutTimer = setTimeout(() => terminate('timeout'), state.timeoutMs);
       timeoutTimer.unref();
       child.stdout?.setEncoding('utf8');
@@ -1471,6 +1535,7 @@ export class LocalToolRegistry implements ToolRegistry {
       child.stdout?.on('data', (chunk: string) => collect(chunk, 'stdout'));
       child.stderr?.on('data', (chunk: string) => collect(chunk, 'stderr'));
       child.on('error', error => settle(errorResult('Failed to run command: ' + errorMessage(error))));
+      child.once('exit', () => killGroup('SIGKILL'));
       child.on('close', (code, signalName) => {
         if (stopReason !== null) {
           let message = 'Command cancelled.';

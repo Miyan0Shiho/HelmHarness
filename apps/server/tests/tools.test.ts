@@ -59,7 +59,7 @@ test('tool definitions, schema boundaries and prepare have no side effects', asy
     registry.list().map(definition => definition.name),
     [
       'list', 'read_file', 'write_file', 'shell', 'glob', 'grep', 'edit',
-      'apply_patch', 'task_start', 'task_read', 'task_input', 'task_wait', 'task_stop', 'task_list',
+      'apply_patch', 'task_start', 'task_read', 'task_input', 'task_wait', 'task_stop', 'task_resize', 'task_list',
     ],
   );
   for (const name of ['write_file', 'shell', 'edit', 'apply_patch', 'task_start', 'task_input', 'task_stop']) {

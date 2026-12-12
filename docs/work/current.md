@@ -1,6 +1,37 @@
 # 工作状态
 
-更新：2026-12-11。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`，开发分支 `codex/v0.2.0`；v0.1.0 标签保留，无远端、未推送或发布。
+更新：2026-12-12。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`，开发分支 `codex/execution-workflows`；v0.1.0 标签保留，无远端、未推送或发布。
+
+## 执行与开发工作流扩展：进行中
+
+用户已决定实施六项扩展，范围与验收见[执行与开发工作流](execution-workflows.md)。输入 `7302e73`，开发分支 `codex/execution-workflows`。v0.2.0 标签与已验收实现保留。
+
+用户要求先提交 Git，换新对话继续；本次保存开发检查点，**六项扩展尚未完成整体验收**。新对话直接阅读本页及[扩展范围](execution-workflows.md)，不加载、唤醒或向旧 v0.2.0 超长聊天发消息。用户已明确反对这种高上下文成本的协作；使用当前聊天或只带必要信息的新子 Agent。
+
+### 已实现与验证
+
+- 沙箱：shell、后台 pipe/PTY 共用启动器，macOS Seatbelt 文件/网络隔离，策略冻结及不可用拒绝；生产入口默认 workspace-write/network off。命令策略不等于所有扩展工具的全局沙箱。
+- 终端：真实 node-pty，输入、resize、EOT、停止、超时和作业组清理；`task_start` 支持 pty/cols/rows，新增 `task_resize`。安装后脚本修复 macOS spawn-helper 可执行位。
+- Steer：同 run 接收指令，`steering.queued` 先持久化，闭合工具组后应用；取消旧待审、跳过未开始工具，已执行动作不回滚。重启恢复保留尚未应用指令。
+- 分叉：安全消息边界、压缩点和 lineage 持久化；schema v1→v2；不复制审批、目标和活动执行。worktree 使用独立 codex/ 分支，脏源树不自动搬运。
+- Review：工作区/提交/基准分支快照；独立审查会话以工具白名单实施只读，重启和分叉保留审查模式。
+- JavaScript：QuickJS WASM 的无状态 `run_code`，支持 await/循环/Promise.all/筛选；底层调用走 Runtime 审批与持久审计，中间结果不写入模型消息历史。子事件已接入 DSH 工具投影，尚待完成真实 UI 验收。
+- 本轮 `pnpm check` 完整通过：Runtime **77/77**、server **317/317**、双方及前端类型、**120** 源文件架构检查/负例、文档检查。原始日志 `output/execution-workflows/check.log`（本地产物不入 Git）。全部模型相关验证使用受控 Provider；未读取根 `.env` 或调用真实模型/搜索/余额 API。
+- 新增真实服务组合测试 `apps/server/tests/workflows-service.test.ts`，覆盖 REST steer、JS 调用、fork 后工具读取、worktree、review 只读与重启。分模块还有 QuickJS/SQLite/审批、OS 文件/网络负例、真实 PTY、Git/数据库恢复测试。
+
+### 已发现并修正的问题
+
+独立审查复现 P1：worktree 原先放在受保护 dataDir 内，导致 fork 后文件工具全部拒绝。已分离 worktree 与敏感状态目录，并增加 fork 后真实 Runtime/子工具 read_file 回归；全量检查通过。service 默认 worktreeRoot 为 dataDir 的兄弟目录，生产 application 默认使用 `~/Library/Application Support/HelmHarness/worktrees/<dataDir hash>/`。检查 fixture 可显式传入独立临时根。
+
+### 新对话继续的位置
+
+1. **完成真实前端验收及问题定位。** 新增脚本 `scripts/verification/execution-workflows-ui.ts` 已走到真实 DSH 页面、命令策略展示和 steer 接收/落盘；两次运行都停在工具展示的 `getByText('run_code', {exact:true})`。第二次已展开末尾“已完成，用时”区。需要检查原生工具行的显示名称/结构与子调用投影，不能直接放宽断言冒充通过，也不能仅据定位失败断言业务损坏。尚未跑完 UI 的 fork/review、390px 和刷新路径。
+2. 失败截图与文本：`output/execution-workflows/ui-2026-12-11T16-50-41.817Z/`、`.../ui-2026-12-11T16-52-16.425Z/`。它们没有最终 evidence.json；不是通过报告。截图包括 workflow-wide、steering-accepted、failure。
+3. 隔离前端完整构建成功，目录 `output/execution-workflows/checkout-ptuzgzyz/apps/web/`。它是临时源码副本，node_modules 链接现有依赖；后续修改需同步副本并重新生成 plugin。用 Node 26 直接执行该目录的 `scripts/build-plugins.ts` 与 Vite build；不要在副本直接 pnpm build（会因工作区/依赖状态触发安装）。不要覆盖正常4317的前端构建资源。
+4. 复跑示例：Node26环境下 `node scripts/verification/execution-workflows-ui.ts <隔离前端绝对路径>`。`HELMHARNESS_KEEP_VERIFICATION=1` 只供审查时临时保留预览，完成后清理自己创建的服务和浏览器。脚本使用随机端口/独立数据/受控 Provider，不调用真实模型。
+5. 完成 UI 与独立整合审查收口，再维护开发说明/架构/决定/机制材料中的最终行为，补真实交付证据。新脚本尚未纳入默认检查；`pnpm check:compat` 和旧 release 回归本轮尚未重跑。当前没有完整最终独立审查报告，不宣称所有问题闭合。
+
+提交收口时未发现本轮仍运行的 UI 验收服务或 `pnpm check` 进程；原测试退出且 finally 已关闭其应用和浏览器。未推送、未发布、未创建新版本标签，正常4317未重启或发送任务。
 
 ## v0.2.0 已验收
 

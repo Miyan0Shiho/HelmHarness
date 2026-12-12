@@ -34,6 +34,13 @@ export interface UserMessageEvent extends EventBase {
   readonly message: UserMessage;
 }
 
+/** Accepted while running; applied as message.user only at a closed tool boundary. */
+export interface SteeringQueuedEvent extends EventBase {
+  readonly type: 'steering.queued';
+  readonly requestId: string;
+  readonly message: UserMessage;
+}
+
 export interface AssistantDeltaEvent extends EventBase {
   readonly type: 'assistant.delta';
   readonly channel: 'content' | 'reasoning';
@@ -60,6 +67,23 @@ export interface ToolStartedEvent extends EventBase {
 
 export interface ToolFinishedEvent extends EventBase {
   readonly type: 'tool.finished';
+  readonly toolName: string;
+  readonly message: ToolMessage;
+}
+
+/** Programmatic child calls are audit events, never standalone model-history messages. */
+export interface ToolSubcallStartedEvent extends EventBase {
+  readonly type: 'tool.subcall.started';
+  readonly parentToolCallId: string;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly input: JsonValue;
+  readonly approvalId: string | null;
+}
+
+export interface ToolSubcallFinishedEvent extends EventBase {
+  readonly type: 'tool.subcall.finished';
+  readonly parentToolCallId: string;
   readonly toolName: string;
   readonly message: ToolMessage;
 }
@@ -113,10 +137,13 @@ export interface CompactionCancelledEvent extends EventBase {
 export type RuntimeEvent =
   | RunStatusEvent
   | UserMessageEvent
+  | SteeringQueuedEvent
   | AssistantDeltaEvent
   | AssistantMessageEvent
   | ToolStartedEvent
   | ToolFinishedEvent
+  | ToolSubcallStartedEvent
+  | ToolSubcallFinishedEvent
   | ApprovalRequestedEvent
   | ApprovalResolvedEvent
   | CompactionStartedEvent

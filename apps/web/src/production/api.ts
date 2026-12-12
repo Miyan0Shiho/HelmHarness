@@ -196,3 +196,30 @@ export function decideApproval(approvalId: string, decision: 'approve' | 'deny')
 export function streamPath(sessionId: string, after = 0): string {
   return '/api/sessions/' + encodeURIComponent(sessionId) + '/stream?after=' + String(after)
 }
+
+export const workflowViewSchema = z.object({
+  profile: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('work') }),
+    z.object({ kind: z.literal('review'), headCommit: z.string(), baseCommit: z.string().nullable(), files: z.array(z.string()) }),
+  ]),
+  lineage: z.unknown(),
+  execution: z.object({ mode: z.string(), network: z.string() }),
+})
+export function getWorkflow(sessionId: string, signal?: AbortSignal) {
+  return request('/api/sessions/' + encodeURIComponent(sessionId) + '/workflow', workflowViewSchema, { signal })
+}
+export function steerSession(sessionId: string, runId: string, requestId: string, text: string) {
+  return request('/api/sessions/' + encodeURIComponent(sessionId) + '/steer', z.object({ runId: z.string(), duplicate: z.boolean() }), {
+    method: 'POST', body: JSON.stringify({ runId, requestId, text }),
+  })
+}
+export function forkSession(sessionId: string, worktree: boolean) {
+  return request('/api/sessions/' + encodeURIComponent(sessionId) + '/fork', sessionRecordSchema, {
+    method: 'POST', body: JSON.stringify({ worktree }),
+  })
+}
+export function startReview(sessionId: string, target: { kind: 'uncommitted' } | { kind: 'commit'; commit: string } | { kind: 'base'; base: string }) {
+  return request('/api/sessions/' + encodeURIComponent(sessionId) + '/review', z.object({ session: sessionRecordSchema, run: runSchema }), {
+    method: 'POST', body: JSON.stringify({ target }),
+  })
+}
