@@ -1,8 +1,12 @@
 # 架构
 
-## 本轮开发检查点
+## 执行与开发工作流
 
-执行沙箱、PTY、steer、分叉/worktree、只读审查和 JavaScript 编排正在扩展，范围、接口变化与未验收路径见[当前工作](docs/work/current.md)和[扩展说明](docs/work/execution-workflows.md)。下述旧版本段落保留历史背景；其中“shell仅逐次批准”“不支持会话fork”等结论不能覆盖本轮新增实现。新能力尚未完成整版验收。
+- Runtime 管理运行、纠正指令与审批。Web 打开纠正表单时固定 runId，REST 和 DSH 都按该 ID 投递。工具准备可能跨越一次纠正，登记审批前须重新检查取消和纠正状态。QuickJS 通过同一个 Runtime 调用子工具，父子事件供审计和 UI 使用，模型只接收外层结果。
+- [执行模块](apps/server/src/execution/README.md)为前台命令、后台管道与 PTY 提供相同的启动策略。OS 限制只覆盖这条启动路径。浏览器、桌面与 MCP 另有权限边界。
+- SQLite 保存分叉来源、安全历史和压缩点。Git worktree 独立于敏感数据目录。只读审查会话持久化审查身份，工具注册表在准备和执行时限制能力，分叉继承该身份。比较范围和机制见[工作流说明](docs/work/execution-workflows.md)。
+
+后文涉及旧版本范围的描述按对应版本理解。
 
 ## 当前状态与选择
 

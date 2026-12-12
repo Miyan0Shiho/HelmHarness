@@ -50,6 +50,7 @@ const promptPartSchema = z.discriminatedUnion('type', [
 export const promptRequestSchema = requestEnvelope(z.object({
   sessionId: Id,
   requestId: Id,
+  runId: Id.optional(),
   mode: z.enum(['queue', 'steer']).optional(),
   content: z.array(promptPartSchema),
   clientTimeZone: z.string().optional(),

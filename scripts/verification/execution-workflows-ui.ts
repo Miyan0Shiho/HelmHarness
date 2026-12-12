@@ -52,7 +52,7 @@ async function openSession(id: string) {
   await page.locator('[data-helm-workflows]').waitFor();
 }
 async function openPanel() { await page.locator('[data-helm-workflows]').click(); await page.locator('[data-helm-workflow-panel]').waitFor(); }
-async function screenshot(name: string) { await page.screenshot({ path: join(out, name + '.png'), fullPage: true }); }
+async function screenshot(name: string) { await page.screenshot({ path: join(out, name + '.png'), fullPage: true, animations: 'disabled' }); }
 try {
   const session = await app.service.createSession({ title: '执行与开发验收' });
   await app.service.submit({ sessionId: session.sessionId, requestId: 'initial', text: '准备开始' });
@@ -61,26 +61,43 @@ try {
   await page.getByText('命令执行：工作区可写 · 网络关闭', { exact: true }).waitFor();
   await screenshot('workflow-wide'); checks.realShellAndPolicy = true;
   await page.getByRole('button', { name: '关闭', exact: true }).last().click();
-  await app.service.submit({ sessionId: session.sessionId, requestId: 'hold', text: 'hold for correction' });
+  const held = await app.service.submit({ sessionId: session.sessionId, requestId: 'hold', text: 'hold for correction' });
   await openPanel(); await page.locator('[data-helm-correction]').waitFor();
   await page.locator('[data-helm-correction]').fill('停止原来的方向，只解释当前结果。');
-  await page.locator('[data-helm-steer]').click(); await page.getByRole('status').filter({ hasText: '已接收' }).waitFor();
+  const steering = page.waitForResponse(response => response.url().endsWith('/' + session.sessionId + '/steer') && response.ok());
+  await page.locator('[data-helm-steer]').click();
+  assert.equal((await steering).request().postDataJSON().runId, held.run.runId);
+  await page.getByRole('status').filter({ hasText: '已接收' }).waitFor();
   await screenshot('steering-accepted'); release(); await idle(session.sessionId);
   const messages = (await app.service.getSession({ sessionId: session.sessionId })).messages;
   assert(messages.some(message => message.role === 'user' && message.content === '停止原来的方向，只解释当前结果。'));
   checks.steerSameRun = true;
   await page.getByRole('button', { name: '关闭', exact: true }).last().click();
   await app.service.submit({ sessionId: session.sessionId, requestId: 'js', text: 'JS proof' }); await idle(session.sessionId);
+  await page.getByText('JS proof', { exact: true }).waitFor();
   await page.getByText(/已完成，用时/).last().click();
-  console.log('TOOLS_VIEW ' + await page.locator('body').innerText());
-  await page.getByText('run_code', { exact: true }).first().waitFor({ timeout: 5000 });
-  await page.getByText('read_file', { exact: true }).first().waitFor();
+  await page.getByText('运行了代码并已调用工具', { exact: true }).click();
+  await page.getByText("const r = await tools.read_file({path:'sample.txt'}); return r.content;", { exact: true }).waitFor({ timeout: 5000 });
+  await page.getByText('read_file · sample.txt', { exact: true }).click();
+  const output = page.getByText(/sample\.txt — lines 1-1 of 1\s+changed for review/);
+  await output.waitFor({ timeout: 4000 });
+  await output.evaluate(element => element.scrollIntoView({ block: 'center', behavior: 'instant' }));
+  await output.click({ trial: true, timeout: 5000 });
+  await screenshot('code-and-child');
   checks.childCallsVisible = true;
   await openPanel();
   await page.locator('[data-helm-fork]').click();
   await page.locator('[data-helm-workflow-panel]').waitFor({ state: 'detached' });
-  const forks = (await app.service.listSessions()).filter(record => record.sessionId !== session.sessionId);
-  assert(forks.length === 1 && forks[0]?.cwd !== workspace);
+  const forks = [];
+  for (const record of await app.service.listSessions()) {
+    const workflow = await app.service.getWorkflow({ sessionId: record.sessionId });
+    const { lineage } = workflow;
+    if (lineage && typeof lineage === 'object' && 'sourceSessionId' in lineage && lineage.sourceSessionId === session.sessionId) {
+      forks.push(record);
+    }
+  }
+  assert.equal(forks.length, 1);
+  assert.notEqual(forks[0]!.cwd, session.cwd);
   assert.equal(readFileSync(join(forks[0]!.cwd, 'sample.txt'), 'utf8'), 'committed');
   assert.equal(readFileSync(join(workspace, 'sample.txt'), 'utf8'), 'changed for review'); checks.forkWorktree = true;
   await openSession(session.sessionId); await openPanel();
@@ -90,12 +107,17 @@ try {
   assert.equal(reviews.length, 1);
   await idle(reviews[0]!.sessionId); await openPanel(); await page.getByText('只读代码审查', { exact: true }).first().waitFor();
   assert.equal(await page.locator('[data-helm-review]').count(), 0);
+  await page.getByText('复制当前历史，新会话仍为只读审查。').waitFor();
+  assert.equal(await page.getByText(/命令执行：工作区可写/).count(), 0);
   await screenshot('review-readonly'); checks.reviewModeVisible = true;
   await page.getByRole('button', { name: '关闭', exact: true }).last().click();
   await page.setViewportSize({ width: 390, height: 844 });
-  await openPanel(); await screenshot('workflow-narrow');
+  await openPanel();
+  await page.getByText('本次审查范围', { exact: true }).waitFor();
+  await page.locator('[data-helm-fork]').click({ trial: true, timeout: 5000 });
+  await screenshot('workflow-narrow');
   const panel = page.locator('[data-helm-workflow-panel]');
-  assert(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+  assert(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1 && element.getBoundingClientRect().left >= 0 && element.getBoundingClientRect().right <= innerWidth));
   checks.narrowReadable = true;
   await page.reload();
   // A narrow shell may initially hide the rail; the selected session is restored by the native UI.
@@ -103,7 +125,7 @@ try {
   await openPanel(); await page.getByText('只读代码审查', { exact: true }).first().waitFor();
   checks.reloadKeepsReview = true;
   assert.deepEqual(errors, []);
-  writeFileSync(join(out, 'evidence.json'), JSON.stringify({ checks, errors, requests, url, workspace, webRoot, sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), dirty: true }, null, 2));
+  writeFileSync(join(out, 'evidence.json'), JSON.stringify({ checks, errors, requests, url, workspace, webRoot, sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), dirty: Boolean(execFileSync('git', ['status', '--porcelain'], { encoding: 'utf8' }).trim()) }, null, 2));
   console.log(JSON.stringify({ status: 'passed', out, checks, url }));
   if (process.env.HELMHARNESS_KEEP_VERIFICATION === '1') {
     console.log('WORKFLOW_PREVIEW_READY ' + url);

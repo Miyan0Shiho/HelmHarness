@@ -396,9 +396,8 @@ class DshBackendImpl implements DshBackend {
       if (request.content.some(part => part.type !== 'text')) {
         throw new DshBackendFailure('session/attachment-invalid', 'Steering accepts text only.', {});
       }
-      const view = await this.service.getSession({ sessionId: request.sessionId });
-      if (view.activity.kind !== 'run') throw new DshBackendFailure('session/steer-unavailable', 'No active run to steer.', {});
-      await this.service.steer({ sessionId: request.sessionId, runId: view.activity.run.runId,
+      if (!request.runId) throw new DshBackendFailure('gateway/bad-request', 'Steering requires the target runId.', {});
+      await this.service.steer({ sessionId: request.sessionId, runId: request.runId,
         requestId: request.requestId, text: request.content.map(part => part.type === 'text' ? part.text : '').join('') });
       return { accepted: true };
     }

@@ -109,3 +109,17 @@ test('review capability wrapper blocks writes, shell and disguised read names at
   assert.equal((await tools.execute(prepared, context)).content, 'read');
   assert.deepEqual(effects, ['read_file']);
 });
+
+test('merge review compares against the recorded first parent', async () => {
+  const cwd = repository();
+  const parent = git(cwd, 'rev-parse', 'HEAD');
+  git(cwd, 'checkout', '-qb', 'feature');
+  writeFileSync(join(cwd, 'feature.txt'), 'merged content\n');
+  git(cwd, 'add', '.'); git(cwd, 'commit', '-m', 'feature');
+  git(cwd, 'checkout', '-q', 'main');
+  git(cwd, 'merge', '--no-ff', 'feature', '-m', 'merge');
+  const review = await collectReview({ cwd, target: { kind: 'commit', commit: 'HEAD' } });
+  assert.equal(review.baseCommit, parent);
+  assert.deepEqual(review.files, ['feature.txt']);
+  assert.match(review.diff, /\+merged content/u);
+});

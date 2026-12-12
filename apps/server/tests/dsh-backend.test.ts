@@ -555,6 +555,13 @@ test('unary Session RPCs call the real service and validate untrusted payloads',
   assert.equal(fake.submits.length, 1);
   assert.deepEqual(fake.submits[0], { sessionId: 'ses-1', requestId: 'req-1', text: 'hello service' });
 
+  await expectCode(
+    () => backend.call('session/prompt', request({
+      sessionId: 'ses-1', requestId: 'correction', mode: 'steer', content: [{ type: 'text', text: 'change' }],
+    }), { signal }),
+    'gateway/bad-request',
+  );
+
   await backend.call('session/cancel', request({ sessionId: 'ses-1' }), { signal });
   assert.deepEqual(fake.cancels, ['ses-1']);
 

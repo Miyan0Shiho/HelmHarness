@@ -1,12 +1,14 @@
 # 开发与验证
 
-## 执行与开发工作流扩展（开发中）
+## 执行与开发工作流扩展
 
-本轮新增沙箱、PTY、steer、fork/worktree、review 与 JavaScript 编排，尚未完成真实前端整体验收。范围和接续位置见[当前工作](work/current.md)与[扩展说明](work/execution-workflows.md)。
+本轮新增沙箱、PTY、steer、fork/worktree、review 与 JavaScript 编排。范围和接续位置见[当前工作](work/current.md)与[扩展说明](work/execution-workflows.md)。
 
 生产入口默认命令沙箱为 workspace-write、network off；部署配置用 `HELMHARNESS_EXECUTION_MODE=read-only|workspace-write|full-access` 和 `HELMHARNESS_EXECUTION_NETWORK=off|on`，启动时确定，工具参数不能升级它。限制模式当前仅支持 macOS，无法建立 OS 限制时拒绝执行。文件、MCP、浏览器与桌面继续使用各自已有边界；命令沙箱不代表所有工具均由 OS 隔离。实现和反例见[执行模块](../apps/server/src/execution/README.md)。
 
-`run_code` 提供无状态 JavaScript 异步函数体，子调用仍需原有审批；不是宿主 Node REPL，也没有跨轮变量持久化，见[代码编排模块](../apps/server/src/code-mode/README.md)。分叉与审查入口在会话 header“工作流”；界面验收未收口前以当前工作列出的实际覆盖为准。
+`run_code` 提供无状态 JavaScript 异步函数体，子调用仍需原有审批；不是宿主 Node REPL，也没有跨轮变量持久化，见[代码编排模块](../apps/server/src/code-mode/README.md)。会话顶部的“工作流”可在运行中纠正方向，空闲时分叉或开始审查。DSH 的 session/prompt 使用 steer 模式时必须提交 runId，缺失时返回 gateway/bad-request。
+
+在 Node 26.14+（26.x）环境下先运行 `pnpm build`，再运行 `pnpm verify:workflows`。已准备好隔离构建时可将其 apps/web 绝对路径作为参数传给 `pnpm verify:workflows` 或 `pnpm verify:release`。工作流验证使用本机 Chrome、临时 Git 仓库、随机端口和受控 Provider，报告与截图写入 output/execution-workflows/ui-*/。常规 `pnpm check` 不启动这条浏览器路径。
 
 ## 当前环境
 

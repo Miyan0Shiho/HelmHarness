@@ -284,7 +284,7 @@ async function main(): Promise<void> {
     screenshots.push('native-no-key-prompt-390.png')
     await normalPage.screenshot({ path: join(outDir, 'native-no-key-prompt-390.png'), fullPage: true })
     await normalPage.locator('[data-helm-narrow-settings]').getByRole('button').click()
-    await normalPage.locator('[data-helm-settings]').waitFor({ timeout: 10_000 })
+    await normalPage.locator('[data-helm-settings]').filter({ hasText: '尚未配置 API key' }).waitFor({ timeout: 10_000 })
     assert((await normalPage.locator('[data-helm-settings]').innerText()).includes('尚未配置 API key'), 'narrow prompt opens the native model settings page')
     screenshots.push('native-no-key-390.png')
     await normalPage.screenshot({ path: join(outDir, 'native-no-key-390.png'), fullPage: true })

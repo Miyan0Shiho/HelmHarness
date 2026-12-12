@@ -46,7 +46,9 @@ export async function collectReview(input: {
     headCommit = await resolveCommit(root, target.commit, signal);
     const parents = (await git(['rev-list', '--parents', '-n', '1', headCommit], options)).trim().split(/\s+/u);
     baseCommit = parents[1] ?? null;
-    comparison = ['show', '--format=', '--root', '--no-ext-diff', '--no-textconv', '--no-renames', headCommit];
+    comparison = baseCommit === null
+      ? ['show', '--format=', '--root', '--no-ext-diff', '--no-textconv', '--no-renames', headCommit]
+      : ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', baseCommit, headCommit];
   } else {
     headCommit = head;
     const requestedBase = await resolveCommit(root, target.base, signal);

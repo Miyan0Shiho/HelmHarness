@@ -52,7 +52,7 @@ const controlledProvider: Provider = {
   },
 };
 const create = (demo: boolean) => createApplication({
-  dataDir, workspace, webRoot: join(root, 'apps/web'), demo, environment: {},
+  dataDir, workspace, webRoot: resolve(process.argv[2] ?? join(root, 'apps/web')), demo, environment: {},
   ...(demo ? { providerFactory: () => controlledProvider } : {}),
   backendFactory: service => createDshBackend(service, { approvalTransport: 'waterfall' }),
 });

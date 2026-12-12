@@ -49,3 +49,35 @@ it('cancels an old pending approval and continues with the new instruction', asy
     expect(store.eventsOfType('approval.resolved')[0]?.decision).toBe('cancelled');
   } finally { await runtime.close(); }
 });
+
+it.each(['write', 'run_code'])('skips stale approval when steering during prepare via %s', async (entry) => {
+  const store = new MemoryStore();
+  const provider = new ScriptedProvider();
+  const tools = new ScriptedTools();
+  tools.add('write', { requiresApproval: true, run: () => ({ content: 'written', isError: false }) });
+  tools.add('run_code', { run: (_, ctx) => ctx.invokeTool!('write', {}) });
+  const gate = deferred<void>();
+  const prepare = tools.prepare.bind(tools);
+  tools.prepare = async (call, input) => {
+    const prepared = await prepare(call, input);
+    if (call.name === 'write') await gate.promise;
+    return prepared;
+  };
+  provider.enqueueEvents(toolEvents([toolCall('old', entry, {})]));
+  provider.enqueueEvents(textEvents('no writes'));
+  const runtime = createRuntime({ store, provider, tools });
+  try {
+    const run = await runtime.submit({ sessionId: 's', requestId: 'start', text: 'write' });
+    await waitFor(() => tools.trace.includes('prepare:write'), 'write preparation');
+    await runtime.steer({ sessionId: 's', runId: run.runId, requestId: 'fix', text: 'Do not write' });
+    gate.resolve();
+    await waitFor(() => provider.requests.length > 1 || store.eventsOfType('approval.requested').length > 0, 'next step');
+    expect(store.eventsOfType('approval.requested')).toHaveLength(0);
+    expect((await run.done).status).toBe('completed');
+    expect(tools.trace).not.toContain('execute:write');
+    expect(provider.requests[1]?.messages.at(-1)).toMatchObject({ role: 'user', content: 'Do not write' });
+  } finally {
+    gate.resolve();
+    await runtime.close();
+  }
+});

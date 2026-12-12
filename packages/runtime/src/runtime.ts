@@ -156,7 +156,7 @@ function createDeferred<T>(): Deferred<T> {
 }
 
 interface ApprovalDecisionResult {
-  readonly approvalId: string;
+  readonly approvalId: string | null;
   readonly decision: ApprovalDecision;
   readonly reason: string | null;
 }
@@ -1291,6 +1291,11 @@ export class AgentRuntime {
     input: import('./domain/json.js').JsonValue,
     signal?: AbortSignal,
   ): Promise<ApprovalDecisionResult> {
+    // Steering or cancellation may have cleared pending approvals while prepare was awaiting.
+    // Keep this check and pending registration in the same synchronous turn.
+    if (run.stopRequested || run.terminal || signal?.aborted || this.hasPendingSteering(run)) {
+      return { approvalId: null, decision: 'cancelled', reason: 'Cancelled before approval registration.' };
+    }
     const approvalId = this.ids.approvalId();
     const request: ApprovalRequest = {
       approvalId,

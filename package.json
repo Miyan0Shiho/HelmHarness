@@ -22,6 +22,7 @@
     "start": "node scripts/check-runtime.mjs && node apps/server/src/main.ts",
     "demo": "node scripts/check-runtime.mjs && HELMHARNESS_DEMO=1 node apps/server/src/main.ts",
     "verify:real": "node scripts/check-runtime.mjs && node scripts/verify-real-api.ts",
+    "verify:workflows": "node scripts/check-runtime.mjs && node scripts/verification/execution-workflows-ui.ts",
     "verify:release": "node scripts/check-runtime.mjs && node scripts/verify-release.ts",
     "postinstall": "node scripts/prepare-terminal.mjs"
   },
