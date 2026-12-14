@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Check, X, Code2 } from 'lucide-react';
 import type { ApprovalRequest } from '../../api/types.ts';
-import { describeToolCall, prettyJson } from '../../lib/format.ts';
+import { describeToolCall, formatElapsed, prettyJson } from '../../lib/format.ts';
+import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { describeError } from '../../api/client.ts';
 import { Button } from '../ui/primitives.tsx';
 import { DiffView } from '../ui/DiffView.tsx';
@@ -16,9 +17,10 @@ export function ApprovalBar({
   const [showRaw, setShowRaw] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const current = approvals[0] ?? null;
+  const waitingMs = useElapsedMs(current?.createdAt ?? null, current !== null);
 
-  if (approvals.length === 0) return null;
-  const current = approvals[0]!;
+  if (!current) return null;
   const info = describeToolCall(current.toolName, current.input);
   const hasPreview = info.previewKind !== 'none' && Boolean(info.contentPreview);
 
@@ -103,27 +105,35 @@ export function ApprovalBar({
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 pt-0.5">
-            <Button
-              size="xs"
-              variant="outline"
-              data-approval-deny
-              disabled={busyId !== null}
-              onClick={() => { void act('deny'); }}
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <span
+              data-approval-elapsed
+              className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums"
             >
-              <X className="w-3.5 h-3.5" />
-              拒绝
-            </Button>
-            <Button
-              size="xs"
-              variant="primary"
-              data-approval-approve
-              disabled={busyId !== null}
-              onClick={() => { void act('approve'); }}
-            >
-              <Check className="w-3.5 h-3.5" />
-              {busyId === current.approvalId ? '提交中…' : '允许一次'}
-            </Button>
+              {waitingMs !== null && waitingMs >= 3000 ? `等待确认 · ${formatElapsed(waitingMs)}` : '等待确认'}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                size="xs"
+                variant="outline"
+                data-approval-deny
+                disabled={busyId !== null}
+                onClick={() => { void act('deny'); }}
+              >
+                <X className="w-3.5 h-3.5" />
+                拒绝
+              </Button>
+              <Button
+                size="xs"
+                variant="primary"
+                data-approval-approve
+                disabled={busyId !== null}
+                onClick={() => { void act('approve'); }}
+              >
+                <Check className="w-3.5 h-3.5" />
+                {busyId === current.approvalId ? '提交中…' : '允许一次'}
+              </Button>
+            </div>
           </div>
         </div>
       </div>

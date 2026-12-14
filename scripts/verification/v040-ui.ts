@@ -303,10 +303,14 @@ async function main() {
     await input.fill('');
     checks.mentionAutocomplete = true;
 
-    // 6. Mid-run Steer + Stop
+    // 6. Mid-run Steer + Live Elapsed Timer + Stop
     await input.fill('运行 SLOW_STEER_TEST');
     await page.locator('[data-composer-send]').click();
     await page.waitForFunction(() => document.querySelector('[data-composer]')?.getAttribute('data-composer-mode') === 'steer');
+    await page.locator('[data-live-elapsed]').waitFor({ state: 'visible', timeout: 5000 });
+    await page.locator('[data-header-elapsed]').waitFor({ state: 'visible', timeout: 5000 });
+    await page.screenshot({ path: join(outDir, '06b-live-waiting-timer.png') });
+    checks.liveWaitingTimers = true;
     await input.fill('请聚焦核心文件并精简输出');
     await page.locator('[data-composer-send]').click();
     await page.locator('[data-steer-notice]').waitFor({ state: 'visible', timeout: 8000 });

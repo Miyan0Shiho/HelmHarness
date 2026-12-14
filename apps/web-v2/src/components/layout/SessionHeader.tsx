@@ -39,7 +39,8 @@ import type {
 } from '../../api/types.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
-import { pathBasename } from '../../lib/format.ts';
+import { formatElapsed, pathBasename } from '../../lib/format.ts';
+import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { Badge, Button, HelmMark, Input, ModalDialog, SelectField } from '../ui/primitives.tsx';
 
 function GoalPopover({
@@ -431,6 +432,10 @@ export function SessionHeader({
   }, [session?.sessionId]);
 
   const isActive = activity.kind !== 'idle';
+  const runElapsedMs = useElapsedMs(
+    activity.kind === 'run' ? activity.run.createdAt : null,
+    activity.kind === 'run',
+  );
   const reviewing = workflow?.profile.kind === 'review';
   const desktopNeedsAttention = desktopState?.control === 'human' || desktopState?.status === 'quarantined';
 
@@ -536,6 +541,18 @@ export function SessionHeader({
             {reviewing && <Badge tone="accent">只读审查</Badge>}
             {workflow?.lineage && <Badge tone="neutral">分叉</Badge>}
             {info?.demo && <Badge tone="neutral">演示</Badge>}
+            {activity.kind === 'run' && runElapsedMs !== null && (
+              <span
+                data-header-elapsed
+                className="inline-flex items-center gap-1 text-[11px] text-[var(--hh-text-secondary)] tabular-nums shrink-0"
+              >
+                <HelmMark size={12} calibrating className="text-[var(--hh-accent)]" />
+                <span className="hidden @[420px]:inline">
+                  {activity.run.status === 'awaiting_approval' ? '等待确认' : '运行中'}
+                </span>
+                <span>{formatElapsed(runElapsedMs)}</span>
+              </span>
+            )}
             {streamStatus === 'reconnecting' && (
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-warn-bg)] text-[11px] font-medium text-[var(--hh-warn)] shrink-0">
                 <HelmMark size={12} calibrating className="text-[var(--hh-warn)]" />

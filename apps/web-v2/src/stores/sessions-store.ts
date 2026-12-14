@@ -6,6 +6,7 @@ import {
   deleteSession,
   fetchCheckpoints,
   fetchGoal,
+  fetchObservability,
   fetchSession,
   fetchSessionArtifacts,
   fetchSessionFiles,
@@ -27,6 +28,7 @@ import type {
   SessionActivity,
   SessionArtifactRecord,
   SessionFileRecord,
+  SessionObservabilityView,
   SessionRecord,
   StageCheckpointView,
   StoredRuntimeEvent,
@@ -87,6 +89,7 @@ interface SessionsState {
   sessionFiles: SessionFileRecord[];
   sessionArtifacts: SessionArtifactRecord[];
   sessionCheckpoints: StageCheckpointView[];
+  sessionObservability: SessionObservabilityView | null;
   lastSeq: number;
   streamStatus: 'idle' | 'connecting' | 'connected' | 'reconnecting';
   loadingSession: boolean;
@@ -391,6 +394,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     sessionFiles: [],
     sessionArtifacts: [],
     sessionCheckpoints: [],
+    sessionObservability: null,
     lastSeq: 0,
     streamStatus: 'idle',
     loadingSession: false,
@@ -445,6 +449,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           sessionFiles: [],
           sessionArtifacts: [],
           sessionCheckpoints: [],
+          sessionObservability: null,
           lastSeq: 0,
           streamStatus: 'idle',
           loadingSession: false,
@@ -476,13 +481,14 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       });
 
       try {
-        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes] = await Promise.all([
+        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes, obsView] = await Promise.all([
           fetchSession(sessionId, abort.signal),
           fetchWorkflow(sessionId, abort.signal).catch(() => null),
           fetchGoal(sessionId, abort.signal).catch(() => null),
           fetchSessionFiles(sessionId, abort.signal).catch(() => ({ files: [] })),
           fetchSessionArtifacts(sessionId, abort.signal).catch(() => ({ artifacts: [] })),
           fetchCheckpoints(sessionId, abort.signal).catch(() => ({ checkpoints: [] })),
+          fetchObservability(sessionId, abort.signal).catch(() => null),
         ]);
         if (gen !== loadGeneration || abort.signal.aborted) return;
 
@@ -497,6 +503,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           sessionFiles: filesRes.files,
           sessionArtifacts: artifactsRes.artifacts,
           sessionCheckpoints: checkpointsRes.checkpoints,
+          sessionObservability: obsView,
           lastSeq: view.lastSeq,
           loadingSession: false,
           sessionError: null,
@@ -521,13 +528,14 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       if (!id) return;
       const gen = loadGeneration;
       try {
-        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes] = await Promise.all([
+        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes, obsView] = await Promise.all([
           fetchSession(id),
           fetchWorkflow(id).catch(() => null),
           fetchGoal(id).catch(() => null),
           fetchSessionFiles(id).catch(() => ({ files: [] })),
           fetchSessionArtifacts(id).catch(() => ({ artifacts: [] })),
           fetchCheckpoints(id).catch(() => ({ checkpoints: [] })),
+          fetchObservability(id).catch(() => null),
         ]);
         if (gen !== loadGeneration || get().activeSessionId !== id) return;
         set(prev => ({
@@ -541,6 +549,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           sessionFiles: filesRes.files,
           sessionArtifacts: artifactsRes.artifacts,
           sessionCheckpoints: checkpointsRes.checkpoints,
+          sessionObservability: obsView ?? prev.sessionObservability,
           lastSeq: Math.max(prev.lastSeq, view.lastSeq),
         }));
       } catch {

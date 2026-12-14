@@ -64,6 +64,7 @@ export function App() {
   const sessionFiles = useSessionsStore(s => s.sessionFiles);
   const sessionArtifacts = useSessionsStore(s => s.sessionArtifacts);
   const sessionCheckpoints = useSessionsStore(s => s.sessionCheckpoints);
+  const sessionObservability = useSessionsStore(s => s.sessionObservability);
   const streamingContent = useSessionsStore(s => s.streamingContent);
   const streamingReasoning = useSessionsStore(s => s.streamingReasoning);
   const liveTools = useSessionsStore(s => s.liveTools);
@@ -355,6 +356,7 @@ export function App() {
                     messages={messages}
                     artifacts={sessionArtifacts}
                     stageCheckpoints={sessionCheckpoints}
+                    observability={sessionObservability}
                     hasPendingApproval={approvals.length > 0}
                     checkpoint={checkpoint}
                     activity={activity}

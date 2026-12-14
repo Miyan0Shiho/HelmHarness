@@ -11,7 +11,8 @@ import {
 import { clsx } from 'clsx';
 import type { HistoryMessage, ToolCall, ToolContentBlock } from '../../api/types.ts';
 import type { LiveSubcall, LiveToolEntry } from '../../stores/sessions-store.ts';
-import { describeToolCall, formatDuration, prettyJson } from '../../lib/format.ts';
+import { describeToolCall, formatDuration, formatElapsed, prettyJson } from '../../lib/format.ts';
+import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { HelmMark, ModalDialog } from '../ui/primitives.tsx';
 import { DiffView } from '../ui/DiffView.tsx';
 
@@ -20,6 +21,7 @@ export interface ToolTimelineNode {
   readonly name: string;
   readonly input: unknown;
   readonly status: 'running' | 'done' | 'error' | 'pending';
+  readonly startedAt?: number | null;
   readonly durationMs: number | null;
   readonly result?: Extract<HistoryMessage, { role: 'tool' }>;
   readonly subcalls: readonly LiveSubcall[];
@@ -29,6 +31,7 @@ export function buildToolNodes(
   calls: readonly ToolCall[],
   toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>,
   liveTools: Record<string, LiveToolEntry>,
+  persistedDurations?: Map<string, number>,
 ): ToolTimelineNode[] {
   return calls.map(call => {
     const result = toolResultMap.get(call.id);
@@ -40,13 +43,15 @@ export function buildToolNodes(
     const status: ToolTimelineNode['status'] = effectiveResult
       ? effectiveResult.isError ? 'error' : 'done'
       : live?.status ?? 'pending';
-    const durationMs = live && live.finishedAt !== null ? live.finishedAt - live.startedAt : null;
+    const liveDuration = live && live.finishedAt !== null ? live.finishedAt - live.startedAt : null;
+    const durationMs = liveDuration ?? persistedDurations?.get(call.id) ?? null;
 
     return {
       id: call.id,
       name: call.name,
       input: live?.input ?? parsedInput,
       status,
+      startedAt: live?.startedAt ?? null,
       durationMs,
       result: effectiveResult,
       subcalls: live?.subcalls ?? [],
@@ -110,6 +115,7 @@ function ToolRow({
 }) {
   const [open, setOpen] = useState(false);
   const [showRawJson, setShowRawJson] = useState(false);
+  const liveElapsedMs = useElapsedMs(node.startedAt ?? null, node.status === 'running');
   const info = describeToolCall(node.name, node.input);
   const images = node.result?.contentBlocks?.filter(b => b.type === 'image') ?? [];
   const hasSemanticPreview = info.previewKind !== 'none' && info.contentPreview;
@@ -160,11 +166,15 @@ function ToolRow({
               {images.length}
             </span>
           )}
-          {node.durationMs !== null && (
+          {node.status === 'running' && liveElapsedMs !== null ? (
+            <span className="text-[11px] text-[var(--hh-text-secondary)] tabular-nums shrink-0" data-tool-elapsed>
+              {formatElapsed(liveElapsedMs)}
+            </span>
+          ) : node.durationMs !== null ? (
             <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0">
               {formatDuration(node.durationMs)}
             </span>
-          )}
+          ) : null}
         </button>
 
         {info.filePath && onOpenFile && (
@@ -279,6 +289,7 @@ function ToolRow({
                 name: sub.toolName,
                 input: sub.input,
                 status: sub.status,
+                startedAt: sub.startedAt,
                 durationMs: sub.finishedAt !== null ? sub.finishedAt - sub.startedAt : null,
                 result: sub.message,
                 subcalls: [],

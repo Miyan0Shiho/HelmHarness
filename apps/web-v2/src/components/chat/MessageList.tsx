@@ -29,13 +29,25 @@ import type {
   HistoryMessage,
   SessionActivity,
   SessionArtifactRecord,
+  SessionObservabilityView,
   StageCheckpointView,
 } from '../../api/types.ts';
 import type { CompactionBanner, LiveToolEntry } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { toast } from '../../stores/toast-store.ts';
-import { formatBytes, formatTokens, pathBasename } from '../../lib/format.ts';
 import {
+  formatBytes,
+  formatClockTime,
+  formatDateTime,
+  formatDuration,
+  formatElapsed,
+  formatTokens,
+  friendlyToolName,
+  pathBasename,
+} from '../../lib/format.ts';
+import { useElapsedMs } from '../../lib/use-elapsed.ts';
+import {
+  buildToolDurationMap,
   groupMessagesIntoTurns,
   type ConversationTurn,
   type ProcessStep,
@@ -203,11 +215,13 @@ function ProcessStepView({
   step,
   toolResultMap,
   liveTools,
+  persistedDurations,
   onOpenFile,
 }: {
   readonly step: ProcessStep;
   readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
   readonly liveTools: Record<string, LiveToolEntry>;
+  readonly persistedDurations: Map<string, number>;
   readonly onOpenFile?: (relPath: string) => void;
 }) {
   if (step.kind === 'automation') {
@@ -224,7 +238,7 @@ function ProcessStepView({
       )}
       {msg.toolCalls.length > 0 && (
         <ToolTimeline
-          nodes={buildToolNodes(msg.toolCalls, toolResultMap, liveTools)}
+          nodes={buildToolNodes(msg.toolCalls, toolResultMap, liveTools, persistedDurations)}
           onOpenFile={onOpenFile}
           disableAutoCollapse
         />
@@ -245,6 +259,7 @@ function WorkProcessSection({
   hasPendingApproval,
   toolResultMap,
   liveTools,
+  persistedDurations,
   onOpenFile,
 }: {
   readonly turn: ConversationTurn;
@@ -252,6 +267,7 @@ function WorkProcessSection({
   readonly hasPendingApproval: boolean;
   readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
   readonly liveTools: Record<string, LiveToolEntry>;
+  readonly persistedDurations: Map<string, number>;
   readonly onOpenFile?: (relPath: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -312,6 +328,7 @@ function WorkProcessSection({
                     step={step}
                     toolResultMap={toolResultMap}
                     liveTools={liveTools}
+                    persistedDurations={persistedDurations}
                     onOpenFile={onOpenFile}
                   />
                 ))}
@@ -327,6 +344,7 @@ function WorkProcessSection({
               step={step}
               toolResultMap={toolResultMap}
               liveTools={liveTools}
+              persistedDurations={persistedDurations}
               onOpenFile={onOpenFile}
             />
           ))}
@@ -406,6 +424,7 @@ function WorkProcessSection({
               step={step}
               toolResultMap={toolResultMap}
               liveTools={liveTools}
+              persistedDurations={persistedDurations}
               onOpenFile={onOpenFile}
             />
           ))}
@@ -422,6 +441,7 @@ function TurnView({
   hasPendingApproval,
   toolResultMap,
   liveTools,
+  persistedDurations,
   onOpenFile,
   onRequestRewind,
 }: {
@@ -431,6 +451,7 @@ function TurnView({
   readonly hasPendingApproval: boolean;
   readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
   readonly liveTools: Record<string, LiveToolEntry>;
+  readonly persistedDurations: Map<string, number>;
   readonly onOpenFile?: (relPath: string) => void;
   readonly onRequestRewind: (rewind: TurnRewindInfo) => void;
 }) {
@@ -458,6 +479,7 @@ function TurnView({
             hasPendingApproval={hasPendingApproval}
             toolResultMap={toolResultMap}
             liveTools={liveTools}
+            persistedDurations={persistedDurations}
             onOpenFile={onOpenFile}
           />
 
@@ -502,9 +524,69 @@ function TurnView({
                   <span>回退</span>
                 </button>
               )}
+              {(turn.completedAt !== null || (turn.processSteps.length === 0 && turn.durationMs !== null && turn.durationMs >= 1000)) && (
+                <span
+                  className="ml-1.5 text-[11px] text-[var(--hh-text-tertiary)] tabular-nums select-none"
+                  title={turn.completedAt !== null ? formatDateTime(turn.completedAt) : undefined}
+                >
+                  {turn.processSteps.length === 0 && turn.durationMs !== null && turn.durationMs >= 1000
+                    ? `用时 ${formatDuration(turn.durationMs)}${turn.completedAt !== null ? ` · ${formatClockTime(turn.completedAt)}` : ''}`
+                    : turn.completedAt !== null
+                      ? formatClockTime(turn.completedAt)
+                      : null}
+                </span>
+              )}
             </div>
           )}
         </div>
+      )}
+    </div>
+  );
+}
+
+function LiveWaitingStatus({
+  activity,
+  streamingContent,
+  streamingReasoning,
+  liveTools,
+}: {
+  readonly activity: SessionActivity;
+  readonly streamingContent: string;
+  readonly streamingReasoning: string;
+  readonly liveTools: Record<string, LiveToolEntry>;
+}) {
+  const isRunning = activity.kind === 'run';
+  const startedAt = isRunning ? activity.run.createdAt : null;
+  const elapsedMs = useElapsedMs(startedAt, isRunning);
+
+  if (!isRunning) return null;
+
+  const runningTool = Object.values(liveTools).find(t => t.status === 'running') ?? null;
+  const phaseLabel =
+    activity.run.status === 'awaiting_approval'
+      ? '等待确认操作'
+      : runningTool
+        ? `正在${friendlyToolName(runningTool.toolName)}`
+        : streamingContent
+          ? '正在输出'
+          : streamingReasoning
+            ? '正在思考'
+            : '思考中';
+
+  return (
+    <div
+      data-live-status-bar
+      className="flex items-center gap-2 py-1.5 text-[12px] text-[var(--hh-text-secondary)]"
+    >
+      <HelmMark size={14} calibrating className="text-[var(--hh-accent)] shrink-0" />
+      <span>{phaseLabel}</span>
+      {elapsedMs !== null && (
+        <span
+          data-live-elapsed
+          className="text-[var(--hh-text-tertiary)] tabular-nums"
+        >
+          · {formatElapsed(elapsedMs)}
+        </span>
       )}
     </div>
   );
@@ -667,6 +749,7 @@ export function MessageList({
   messages,
   artifacts = [],
   stageCheckpoints = [],
+  observability = null,
   hasPendingApproval = false,
   checkpoint,
   activity,
@@ -688,6 +771,7 @@ export function MessageList({
   readonly messages: readonly HistoryMessage[];
   readonly artifacts?: readonly SessionArtifactRecord[];
   readonly stageCheckpoints?: readonly StageCheckpointView[];
+  readonly observability?: SessionObservabilityView | null;
   readonly hasPendingApproval?: boolean;
   readonly checkpoint: CompactionCheckpoint | null;
   readonly activity: SessionActivity;
@@ -736,19 +820,21 @@ export function MessageList({
     return map;
   }, [messages]);
 
+  const persistedDurations = useMemo(() => buildToolDurationMap(observability), [observability]);
+
   const { compactedTurns, activeTurns } = useMemo(() => {
     if (checkpoint !== null && checkpoint.cutIndex > 0) {
       const cut = Math.min(checkpoint.cutIndex, messages.length);
       return {
-        compactedTurns: groupMessagesIntoTurns(messages.slice(0, cut), 0, stageCheckpoints, toolResultMap, liveTools),
-        activeTurns: groupMessagesIntoTurns(messages.slice(cut), cut, stageCheckpoints, toolResultMap, liveTools),
+        compactedTurns: groupMessagesIntoTurns(messages.slice(0, cut), 0, stageCheckpoints, toolResultMap, liveTools, observability),
+        activeTurns: groupMessagesIntoTurns(messages.slice(cut), cut, stageCheckpoints, toolResultMap, liveTools, observability),
       };
     }
     return {
       compactedTurns: [] as ConversationTurn[],
-      activeTurns: groupMessagesIntoTurns(messages, 0, stageCheckpoints, toolResultMap, liveTools),
+      activeTurns: groupMessagesIntoTurns(messages, 0, stageCheckpoints, toolResultMap, liveTools, observability),
     };
-  }, [messages, checkpoint, stageCheckpoints, toolResultMap, liveTools]);
+  }, [messages, checkpoint, stageCheckpoints, toolResultMap, liveTools, observability]);
 
   useEffect(() => {
     if (stickBottomRef.current) {
@@ -788,6 +874,7 @@ export function MessageList({
         name: entry.toolName,
         input: entry.input,
         status: entry.status,
+        startedAt: entry.startedAt,
         durationMs: entry.finishedAt !== null ? entry.finishedAt - entry.startedAt : null,
         result: entry.message,
         subcalls: entry.subcalls,
@@ -910,6 +997,7 @@ export function MessageList({
                   hasPendingApproval={false}
                   toolResultMap={toolResultMap}
                   liveTools={liveTools}
+                  persistedDurations={persistedDurations}
                   onOpenFile={handleOpenFile}
                   onRequestRewind={openRewindModal}
                 />
@@ -941,6 +1029,7 @@ export function MessageList({
                 hasPendingApproval={isLast && hasPendingApproval}
                 toolResultMap={toolResultMap}
                 liveTools={liveTools}
+                persistedDurations={persistedDurations}
                 onOpenFile={handleOpenFile}
                 onRequestRewind={openRewindModal}
               />
@@ -959,16 +1048,12 @@ export function MessageList({
               {orphanLiveNodes.length > 0 && (
                 <ToolTimeline nodes={orphanLiveNodes} onOpenFile={handleOpenFile} />
               )}
-              {isRunning && !streamingContent && !streamingReasoning && orphanLiveNodes.length === 0 && (
-                <div className="flex items-center gap-2 py-2 text-[12px] text-[var(--hh-text-secondary)]">
-                  <HelmMark size={15} calibrating className="text-[var(--hh-accent)]" />
-                  <span>
-                    {activity.kind === 'run' && activity.run.status === 'awaiting_approval'
-                      ? '等待确认操作…'
-                      : '思考中…'}
-                  </span>
-                </div>
-              )}
+              <LiveWaitingStatus
+                activity={activity}
+                streamingContent={streamingContent}
+                streamingReasoning={streamingReasoning}
+                liveTools={liveTools}
+              />
             </div>
           )}
 

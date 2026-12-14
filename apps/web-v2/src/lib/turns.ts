@@ -2,10 +2,13 @@ import type {
   FileCheckpointView,
   HistoryMessage,
   NonRecoverableOp,
+  RunObservabilityTrace,
+  SessionObservabilityView,
   StageCheckpointView,
   ToolContentBlock,
 } from '../api/types.ts';
 import type { LiveToolEntry } from '../stores/sessions-store.ts';
+import { formatDuration } from './format.ts';
 
 export type ProcessStep =
   | {
@@ -50,6 +53,23 @@ export interface ConversationTurn {
   readonly stats: WorkProcessStats;
   readonly rewind: TurnRewindInfo | null;
   readonly images: readonly Extract<ToolContentBlock, { type: 'image' }>[];
+  readonly durationMs: number | null;
+  readonly completedAt: number | null;
+}
+
+export function buildToolDurationMap(
+  observability: SessionObservabilityView | null | undefined,
+): Map<string, number> {
+  const map = new Map<string, number>();
+  if (!observability) return map;
+  for (const run of observability.runs) {
+    for (const tool of run.tools) {
+      if (tool.durationMs !== null && Number.isFinite(tool.durationMs)) {
+        map.set(tool.toolCallId, tool.durationMs);
+      }
+    }
+  }
+  return map;
 }
 
 const READ_TOOLS = new Set([
@@ -93,6 +113,7 @@ function computeStats(
   steps: readonly ProcessStep[],
   toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>,
   liveTools: Record<string, LiveToolEntry>,
+  durationMs: number | null,
 ): WorkProcessStats {
   let toolCallCount = 0;
   let subcallCount = 0;
@@ -150,7 +171,12 @@ function computeStats(
         ? `已完成 ${automationRounds + 1} 轮持续工作`
         : `已完成 ${pureAssistantSteps} 段中间分析`;
 
-  const summaryLabel = parts.length > 0 ? `${headline} · ${parts.slice(0, 3).join(' · ')}` : headline;
+  const durationPart = durationMs !== null && durationMs >= 100 ? `用时 ${formatDuration(durationMs)}` : null;
+  const detailParts = [
+    ...(durationPart ? [durationPart] : []),
+    ...parts.slice(0, 3),
+  ];
+  const summaryLabel = detailParts.length > 0 ? `${headline} · ${detailParts.join(' · ')}` : headline;
 
   return {
     totalActions,
@@ -244,11 +270,36 @@ interface RawTurnBuilder {
   readonly rawSteps: ProcessStep[];
 }
 
+function matchTurnTiming(
+  toolCallIds: readonly string[],
+  matchedRuns: readonly RunObservabilityTrace[],
+): { durationMs: number | null; completedAt: number | null } {
+  if (matchedRuns.length === 0) return { durationMs: null, completedAt: null };
+  let totalDuration = 0;
+  let hasDuration = false;
+  let latestCompleted: number | null = null;
+  for (const run of matchedRuns) {
+    if (run.durationMs !== null && Number.isFinite(run.durationMs)) {
+      totalDuration += run.durationMs;
+      hasDuration = true;
+    } else if (run.finishedAt !== null) {
+      totalDuration += Math.max(0, run.finishedAt - run.startedAt);
+      hasDuration = true;
+    }
+    const ts = run.finishedAt ?? run.startedAt;
+    if (latestCompleted === null || ts > latestCompleted) latestCompleted = ts;
+  }
+  // Suppress meaningless zero if there were tool calls but no timing recorded
+  if (!hasDuration && toolCallIds.length > 0) return { durationMs: null, completedAt: latestCompleted };
+  return { durationMs: hasDuration ? totalDuration : null, completedAt: latestCompleted };
+}
+
 function finalizeTurn(
   raw: RawTurnBuilder,
   checkpoints: readonly StageCheckpointView[],
   toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>,
   liveTools: Record<string, LiveToolEntry>,
+  matchedRuns: readonly RunObservabilityTrace[],
 ): ConversationTurn {
   let finalReport: ConversationTurn['finalReport'] = null;
   let processSteps: ProcessStep[] = raw.rawSteps;
@@ -269,15 +320,19 @@ function finalizeTurn(
     }
   }
 
+  const timing = matchTurnTiming(toolCallIds, matchedRuns);
+
   return {
     id: `turn-${raw.startIndex}`,
     startIndex: raw.startIndex,
     userMessage: raw.userMessage,
     processSteps,
     finalReport,
-    stats: computeStats(processSteps, toolResultMap, liveTools),
+    stats: computeStats(processSteps, toolResultMap, liveTools, timing.durationMs),
     rewind: matchTurnRewind(toolCallIds, checkpoints),
     images: collectTurnImages(processSteps, toolResultMap, liveTools),
+    durationMs: timing.durationMs,
+    completedAt: timing.completedAt,
   };
 }
 
@@ -287,6 +342,7 @@ export function groupMessagesIntoTurns(
   checkpoints: readonly StageCheckpointView[],
   toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>,
   liveTools: Record<string, LiveToolEntry>,
+  observability?: SessionObservabilityView | null,
 ): ConversationTurn[] {
   const builders: RawTurnBuilder[] = [];
   let current: RawTurnBuilder | null = null;
@@ -329,5 +385,40 @@ export function groupMessagesIntoTurns(
     }
   }
 
-  return builders.map(b => finalizeTurn(b, checkpoints, toolResultMap, liveTools));
+  // Match observability runs to turns deterministically:
+  // 1) Exact match via toolCallId intersection;
+  // 2) For pure-text turns with 0 tool calls, pair remaining tool-less runs in chronological order when aligned.
+  const allRuns = observability?.runs ?? [];
+  const usedRunIds = new Set<string>();
+  const runsByBuilder: RunObservabilityTrace[][] = builders.map(b => {
+    const idSet = new Set<string>();
+    for (const s of b.rawSteps) {
+      if (s.kind === 'assistant_step') {
+        for (const c of s.message.toolCalls) idSet.add(c.id);
+      }
+    }
+    if (idSet.size === 0) return [];
+    const matched = allRuns.filter(r => r.tools.some(t => idSet.has(t.toolCallId)));
+    for (const r of matched) usedRunIds.add(r.runId);
+    return matched;
+  });
+
+  const remainingNoToolRuns = allRuns.filter(r => !usedRunIds.has(r.runId) && r.tools.length === 0);
+  const unmatchedBuilders = builders
+    .map((b, idx) => ({ b, idx }))
+    .filter(({ b, idx }) => runsByBuilder[idx]!.length === 0 && b.rawSteps.some(s => s.kind === 'assistant_step'));
+
+  if (remainingNoToolRuns.length > 0 && unmatchedBuilders.length > 0) {
+    // Align from the tail (most recent turns first) so post-compaction slices align accurately!
+    const pairCount = Math.min(remainingNoToolRuns.length, unmatchedBuilders.length);
+    for (let k = 0; k < pairCount; k += 1) {
+      const target = unmatchedBuilders[unmatchedBuilders.length - 1 - k]!;
+      const run = remainingNoToolRuns[remainingNoToolRuns.length - 1 - k]!;
+      runsByBuilder[target.idx]!.push(run);
+    }
+  }
+
+  return builders.map((b, idx) =>
+    finalizeTurn(b, checkpoints, toolResultMap, liveTools, runsByBuilder[idx]!),
+  );
 }
