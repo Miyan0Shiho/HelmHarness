@@ -95,6 +95,20 @@ const UsageSchema = z
     prompt_tokens: z.number().int().nonnegative(),
     completion_tokens: z.number().int().nonnegative(),
     total_tokens: z.number().int().nonnegative(),
+    prompt_cache_hit_tokens: z.number().int().nonnegative().nullish(),
+    prompt_cache_miss_tokens: z.number().int().nonnegative().nullish(),
+    prompt_tokens_details: z
+      .object({
+        cached_tokens: z.number().int().nonnegative().nullish(),
+      })
+      .loose()
+      .nullish(),
+    completion_tokens_details: z
+      .object({
+        reasoning_tokens: z.number().int().nonnegative().nullish(),
+      })
+      .loose()
+      .nullish(),
   })
   .loose();
 
@@ -546,10 +560,17 @@ function mapFinishReason(reason: string): FinishReason {
 }
 
 function toUsage(usage: z.infer<typeof UsageSchema>): TokenUsage {
+  const cachedPromptTokens =
+    usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? undefined;
+  const cacheMissPromptTokens = usage.prompt_cache_miss_tokens ?? undefined;
+  const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens ?? undefined;
   return {
     promptTokens: usage.prompt_tokens,
     completionTokens: usage.completion_tokens,
     totalTokens: usage.total_tokens,
+    ...(cachedPromptTokens === undefined ? {} : { cachedPromptTokens }),
+    ...(cacheMissPromptTokens === undefined ? {} : { cacheMissPromptTokens }),
+    ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
   };
 }
 

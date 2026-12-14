@@ -3,6 +3,8 @@ import type {
   ApprovalDecision,
   CompactionCheckpoint,
   CompactionSkipReason,
+  CompactionTrigger,
+  ContextBudgetSnapshot,
   FinishReason,
   HistoryMessage,
   JsonObject,
@@ -66,7 +68,25 @@ export const TokenUsageSchema: z.ZodType<TokenUsage> = z.object({
   promptTokens: nonNegativeInteger,
   completionTokens: nonNegativeInteger,
   totalTokens: nonNegativeInteger,
+  cachedPromptTokens: nonNegativeInteger.optional(),
+  cacheMissPromptTokens: nonNegativeInteger.optional(),
+  reasoningTokens: nonNegativeInteger.optional(),
 }).strict();
+
+const ContextBudgetSnapshotSchema: z.ZodType<ContextBudgetSnapshot> = z.object({
+  projectionTokens: nonNegativeInteger,
+  instructionTokens: nonNegativeInteger,
+  baseSystemTokens: nonNegativeInteger,
+  additionalInstructionTokens: nonNegativeInteger,
+  toolTokens: nonNegativeInteger,
+  inputTokens: nonNegativeInteger,
+  availableInputTokens: nonNegativeInteger,
+  contextWindowTokens: nonNegativeInteger,
+  reservedOutputTokens: nonNegativeInteger,
+  safetyMarginTokens: nonNegativeInteger,
+}).strict();
+
+const CompactionTriggerSchema: z.ZodType<CompactionTrigger> = z.enum(['manual', 'auto_budget']);
 
 const ToolCallSchema: z.ZodType<ToolCall> = z.object({
   id: z.string().min(1),
@@ -180,6 +200,9 @@ const AssistantMessageEventSchema = z.object({
   type: z.literal('message.assistant'),
   model: z.string().min(1).optional(),
   providerId: z.string().min(1).optional(),
+  step: nonNegativeInteger.optional(),
+  latencyMs: nonNegativeInteger.optional(),
+  budget: ContextBudgetSnapshotSchema.optional(),
   message: AssistantMessageSchema,
   usage: TokenUsageSchema.nullable(),
 }).strict();
@@ -232,6 +255,8 @@ const CompactionStartedEventSchema = z.object({
   compactionId: z.string().min(1),
   durableMessages: nonNegativeInteger,
   estimatedTokens: nonNegativeInteger,
+  trigger: CompactionTriggerSchema.optional(),
+  budget: ContextBudgetSnapshotSchema.optional(),
 }).strict();
 
 const CompactionCompletedEventSchema = z.object({
@@ -288,8 +313,23 @@ export const RuntimeEventSchema: z.ZodType<import('@helmharness/runtime').Runtim
     return { ...rest, ...(requestId === undefined ? {} : { requestId }) };
   }
   if (event.type === 'message.assistant') {
-    const { model, providerId, ...rest } = event;
-    return { ...rest, ...(model === undefined ? {} : { model }), ...(providerId === undefined ? {} : { providerId }) };
+    const { model, providerId, step, latencyMs, budget, ...rest } = event;
+    return {
+      ...rest,
+      ...(model === undefined ? {} : { model }),
+      ...(providerId === undefined ? {} : { providerId }),
+      ...(step === undefined ? {} : { step }),
+      ...(latencyMs === undefined ? {} : { latencyMs }),
+      ...(budget === undefined ? {} : { budget }),
+    };
+  }
+  if (event.type === 'compaction.started') {
+    const { trigger, budget, ...rest } = event;
+    return {
+      ...rest,
+      ...(trigger === undefined ? {} : { trigger }),
+      ...(budget === undefined ? {} : { budget }),
+    };
   }
   return event;
 });

@@ -47,12 +47,33 @@ export interface AssistantDeltaEvent extends EventBase {
   readonly text: string;
 }
 
+export interface ContextBudgetSnapshot {
+  readonly projectionTokens: number;
+  readonly instructionTokens: number;
+  readonly baseSystemTokens: number;
+  readonly additionalInstructionTokens: number;
+  readonly toolTokens: number;
+  readonly inputTokens: number;
+  readonly availableInputTokens: number;
+  readonly contextWindowTokens: number;
+  readonly reservedOutputTokens: number;
+  readonly safetyMarginTokens: number;
+}
+
+export type CompactionTrigger = 'manual' | 'auto_budget';
+
 export interface AssistantMessageEvent extends EventBase {
   readonly type: 'message.assistant';
   /** Model identity at emission; optional for older journals/fixtures. */
   readonly model?: string;
   /** Provider adapter identity at emission; optional for older journals/fixtures. */
   readonly providerId?: string;
+  /** 0-based model step inside the run; optional for older journals/fixtures. */
+  readonly step?: number;
+  /** Wall-clock latency of the provider request in milliseconds. */
+  readonly latencyMs?: number;
+  /** Local pre-request context budget breakdown; distinct from provider usage. */
+  readonly budget?: ContextBudgetSnapshot;
   readonly message: AssistantMessage;
   readonly usage: TokenUsage | null;
 }
@@ -108,6 +129,8 @@ export interface CompactionStartedEvent extends EventBase {
   readonly compactionId: string;
   readonly durableMessages: number;
   readonly estimatedTokens: number;
+  readonly trigger?: CompactionTrigger;
+  readonly budget?: ContextBudgetSnapshot;
 }
 
 export interface CompactionCompletedEvent extends EventBase {

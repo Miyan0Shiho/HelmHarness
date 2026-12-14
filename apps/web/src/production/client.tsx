@@ -32,6 +32,7 @@ import {
 import { WorkflowsControl } from '../workflows/WorkflowsControl.tsx'
 import { GoalControl } from '../goals/GoalControl.tsx'
 import { DesktopControl } from '../desktop/DesktopControl.tsx'
+import { ObservabilityControl } from '../observability/ObservabilityControl.tsx'
 import { installImageToolViews, observeImageToolEvent, observeImageToolSnapshot } from '../tool-results/client.tsx'
 
 interface SlotsApi {
@@ -806,6 +807,9 @@ export function apply(context: HarnessContext): void {
     name: 'conversation.session.header.utilities', id: 'helmharness-workflows', order: 36,
   }, (props: { sessionId: string; useSession: <T>(selector: (session: { running: boolean }) => T) => T }) =>
     <WorkflowsControl {...props} openSession={id => { void ctx.sessions.refresh(); ctx.uiWorkspace.openSession(id) }} />))
+  context.slots.inject('conversation.session.header.utilities', () => context.slots.register({
+    name: 'conversation.session.header.utilities', id: 'helmharness-observability', order: 35,
+  }, (props: { sessionId: string }) => <ObservabilityControl sessionId={props.sessionId} />))
   context.slots.inject('conversation.header.leading', () => context.slots.register({
     name: 'conversation.header.leading',
   }, NewSessionAction))

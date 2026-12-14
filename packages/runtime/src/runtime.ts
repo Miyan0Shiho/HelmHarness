@@ -8,7 +8,7 @@ import type {
 import { isTerminalStatus } from './domain/run.js';
 import type { CompactionCheckpoint, CompactionOutcome, CompactionSkipReason } from './domain/compaction.js';
 import type { JsonObject } from './domain/json.js';
-import type { RuntimeEvent, StoredRuntimeEvent } from './domain/events.js';
+import type { ContextBudgetSnapshot, RuntimeEvent, StoredRuntimeEvent } from './domain/events.js';
 import type {
   AssistantMessage,
   FinishReason,
@@ -201,16 +201,7 @@ interface CompactionState extends CompactionEventState {
   readonly resolveCompletion: (outcome: CompactionOutcome) => void;
 }
 
-interface ContextBudget {
-  readonly projectionTokens: number;
-  readonly instructionTokens: number;
-  readonly toolTokens: number;
-  readonly inputTokens: number;
-  readonly availableInputTokens: number;
-  readonly contextWindowTokens: number;
-  readonly reservedOutputTokens: number;
-  readonly safetyMarginTokens: number;
-}
+type ContextBudget = ContextBudgetSnapshot;
 
 /**
  * Owns every run's lifecycle: reserve/dedupe, provider streaming, tool
@@ -683,13 +674,18 @@ export class AgentRuntime {
       }
       const instructions = additional ? `${this.config.systemPrompt}\n\n${additional}` : this.config.systemPrompt;
       checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools, instructions);
+      const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
       const messages = buildModelMessages(history, checkpoint);
-      const turn = await this.consumeProvider(run, {
-        model: this.config.model,
-        instructions,
-        messages,
-        tools,
-      });
+      const turn = await this.consumeProvider(
+        run,
+        {
+          model: this.config.model,
+          instructions,
+          messages,
+          tools,
+        },
+        { step, budget },
+      );
       history.push(turn.message);
 
       if (turn.message.toolCalls.length === 0) {
@@ -768,6 +764,8 @@ export class AgentRuntime {
       imageTokensPerImage: this.imageTokensPerImage(),
     });
     const instructionTokens = estimateTokens(instructions);
+    const baseSystemTokens = estimateTokens(this.config.systemPrompt);
+    const additionalInstructionTokens = Math.max(0, instructionTokens - baseSystemTokens);
     const toolTokens = estimateToolDefinitionsTokens(tools);
     const inputTokens = projectionTokens + instructionTokens + toolTokens;
     const availableInputTokens =
@@ -777,6 +775,8 @@ export class AgentRuntime {
     return {
       projectionTokens,
       instructionTokens,
+      baseSystemTokens,
+      additionalInstructionTokens,
       toolTokens,
       inputTokens,
       availableInputTokens,
@@ -825,6 +825,8 @@ export class AgentRuntime {
       compactionId,
       durableMessages: history.length,
       estimatedTokens: plan.estimatedTokensBefore,
+      trigger: 'auto_budget',
+      budget,
     });
 
     let summary: string;
@@ -956,7 +958,9 @@ export class AgentRuntime {
   private async consumeProvider(
     run: ActiveRun,
     request: ProviderRequest,
+    telemetry: { readonly step: number; readonly budget: ContextBudget },
   ): Promise<{ readonly message: AssistantMessage }> {
+    const startedAt = this.clock.now();
     let terminal: AssistantMessage | null = null;
     let usage: import('./domain/messages.js').TokenUsage | null = null;
     const iterator = this.provider.stream(request, { signal: run.abort.signal })[Symbol.asyncIterator]();
@@ -1013,11 +1017,15 @@ export class AgentRuntime {
       throw new ProviderError('provider_protocol', 'Provider stream ended without a terminal turn');
     }
 
+    const latencyMs = Math.max(0, this.clock.now() - startedAt);
     await this.appendRunEvent(run, {
       ...this.runEventBase(run),
       type: 'message.assistant',
       model: this.config.model,
       providerId: this.provider.id,
+      step: telemetry.step,
+      latencyMs,
+      budget: telemetry.budget,
       message: terminal,
       usage,
     });
@@ -1389,6 +1397,7 @@ export class AgentRuntime {
         compactionId: state.compactionId,
         durableMessages: snapshot.messages.length,
         estimatedTokens: plan.estimatedTokensBefore,
+        trigger: 'manual',
       });
 
       const summary = await this.summarizeForCompaction(

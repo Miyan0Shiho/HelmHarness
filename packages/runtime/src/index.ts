@@ -38,6 +38,8 @@ export type {
 } from './domain/compaction.js';
 
 export type {
+  ContextBudgetSnapshot,
+  CompactionTrigger,
   RuntimeEvent,
   StoredRuntimeEvent,
   RunStatusEvent,

@@ -6,6 +6,7 @@ import type { SettingsStore } from './settings.ts';
 import type { GoalDriverReport, GoalRecord } from './goals/index.ts';
 import type { McpManagementApi } from './mcp-management/http.ts';
 import type { MemoryManagementApi } from './memory/index.ts';
+import type { SessionObservabilityView } from './observability/index.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
 import type { DesktopManager } from './desktop/index.ts';
 import type { ReviewTarget } from './workflows/index.ts';
@@ -74,6 +75,7 @@ export interface HarnessService {
   forkSession(input: { readonly sessionId: string; readonly title?: string; readonly messageCount?: number; readonly worktree?: boolean }): Promise<SessionRecord>;
   startReview(input: { readonly sessionId: string; readonly target: ReviewTarget }): Promise<{ readonly session: SessionRecord; readonly run: RunRecord }>;
   getWorkflow(input: { readonly sessionId: string }): Promise<{ readonly profile: WorkflowProfile; readonly lineage: unknown; readonly execution: { readonly mode: string; readonly network: string } }>;
+  getObservability(input: { readonly sessionId: string }): Promise<SessionObservabilityView>;
   /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
   cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;
   approve(input: { readonly approvalId: string; readonly decision: 'approve' | 'deny' }): Promise<void>;

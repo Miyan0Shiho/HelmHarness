@@ -9,6 +9,7 @@ import { ServiceFailure, type HarnessService } from './service-contract.ts';
 import { GoalStoreError } from './goals/index.ts';
 import { registerMcpManagementRoutes } from './mcp-management/index.ts';
 import { registerMemoryRoutes } from './memory/index.ts';
+import { registerObservabilityRoutes } from './observability/index.ts';
 import { registerBrowserRoutes } from './browser/index.ts';
 import { registerDesktopRoutes } from './desktop/index.ts';
 import { ReviewTargetSchema, WorkflowError } from './workflows/index.ts';
@@ -53,6 +54,9 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
       try { return (await service.getSession({ sessionId: id })).session.cwd; }
       catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
     },
+  });
+  registerObservabilityRoutes(app, {
+    getSessionObservability: sessionId => service.getObservability({ sessionId }),
   });
   registerBrowserRoutes(app, { manager: service.browsers, closeOnServerClose: false,
     hasSession: async id => { await service.getSession({ sessionId: id }); return true; } });

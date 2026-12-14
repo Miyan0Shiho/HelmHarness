@@ -66,6 +66,12 @@ export interface TokenUsage {
   readonly promptTokens: number;
   readonly completionTokens: number;
   readonly totalTokens: number;
+  /** Provider-reported prompt tokens served from cache, when available. */
+  readonly cachedPromptTokens?: number | undefined;
+  /** Provider-reported prompt tokens that missed cache, when available. */
+  readonly cacheMissPromptTokens?: number | undefined;
+  /** Provider-reported reasoning tokens inside completion, when available. */
+  readonly reasoningTokens?: number | undefined;
 }
 
 export const EMPTY_USAGE: TokenUsage = {

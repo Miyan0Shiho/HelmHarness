@@ -24,6 +24,8 @@
     "verify:real": "node scripts/check-runtime.mjs && node scripts/verify-real-api.ts",
     "verify:workflows": "node scripts/check-runtime.mjs && node scripts/verification/execution-workflows-ui.ts",
     "verify:release": "node scripts/check-runtime.mjs && node scripts/verify-release.ts",
+    "eval:baseline": "node scripts/check-runtime.mjs && node scripts/eval/run-eval.ts --write-baseline",
+    "eval:run": "node scripts/check-runtime.mjs && node scripts/eval/run-eval.ts",
     "postinstall": "node scripts/prepare-terminal.mjs"
   },
   "devDependencies": {

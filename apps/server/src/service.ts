@@ -20,6 +20,7 @@ import {
   type MemoryIdentity,
   type MemoryModel,
 } from './memory/index.ts';
+import { buildSessionObservability } from './observability/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
@@ -414,6 +415,28 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ensureOpen(); await session(sessionId);
       return { profile: profiles.get(sessionId), lineage: await store.getSessionLineage(sessionId),
         execution: { mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on' } };
+    },
+    async getObservability({ sessionId }) {
+      ensureOpen();
+      const record = await session(sessionId);
+      const allEvents: import('@helmharness/runtime').StoredRuntimeEvent[] = [];
+      let cursor = 0;
+      for (;;) {
+        const batch = await store.listEvents({ sessionId, afterSeq: cursor, limit: 500 });
+        if (batch.length === 0) break;
+        allEvents.push(...batch);
+        const last = batch[batch.length - 1];
+        if (last === undefined || batch.length < 500) break;
+        cursor = last.seq;
+      }
+      const memView = memory.sessionView(sessionId, record.cwd);
+      return buildSessionObservability({
+        sessionId,
+        events: allEvents,
+        memoryAudit: memView.audit,
+        lastPipelineReport: memory.status().lastReport,
+        hooks: [],
+      });
     },
     async forkSession(input) {
       return admitted(() => locked(input.sessionId, async () => {

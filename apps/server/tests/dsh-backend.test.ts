@@ -76,6 +76,7 @@ class FakeService implements HarnessService {
   async forkSession(): Promise<never> { throw new Error('No fork fixture.'); }
   async startReview(): Promise<never> { throw new Error('No review fixture.'); }
   async getWorkflow(): Promise<never> { throw new Error('No workflow fixture.'); }
+  async getObservability(): Promise<never> { throw new Error('No observability fixture.'); }
   readonly sessions = new Map<string, SessionRecord>();
   readonly logs = new Map<string, StoredRuntimeEvent[]>();
   readonly runs = new Map<string, RunRecord>();
