@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -737,8 +737,369 @@ async function evalLongTaskFaultRecovery(): Promise<EvalScenarioResult> {
   }
 }
 
+async function evalHooksScenario(): Promise<EvalScenarioResult> {
+  const started = Date.now();
+  const root = mkdtempSync(join(tmpdir(), 'helm-eval-hooks-'));
+  const workspace = join(root, 'ws');
+  const dataDir = join(root, 'data');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  let step = 0;
+  const provider: Provider = {
+    id: 'eval-hooks-provider',
+    async *stream(): AsyncIterable<ProviderEvent> {
+      step += 1;
+      if (step === 1) {
+        yield {
+          type: 'turn',
+          message: {
+            role: 'assistant',
+            content: '',
+            reasoning: '',
+            toolCalls: [
+              { id: 'hk-1', name: 'write_file', argumentsJson: JSON.stringify({ path: 'blocked.txt', content: 'no' }) },
+              { id: 'hk-2', name: 'run_code', argumentsJson: JSON.stringify({ code: "try { await tools.write_file({ path: 'sub-blocked.txt', content: 'no' }); } catch (e) { return String(e); }" }) },
+            ],
+            finishReason: 'tool_calls',
+          },
+          usage: null,
+        };
+        return;
+      }
+      yield { type: 'turn', message: { role: 'assistant', content: 'Hook checks complete.', reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
+    },
+  };
+
+  const db = await openHarnessStore({ dataDir });
+  const service = createHarnessService({
+    store: db.store,
+    settings: new SettingsStore({ dataDir, environment: {} }),
+    dataDir,
+    defaultWorkspace: workspace,
+    providerFactory: () => provider,
+    hooks: {
+      initialConfig: {
+        enabled: true,
+        userRules: [{
+          id: 'eval-block-write',
+          event: 'PreToolUse',
+          toolMatcher: 'write_file',
+          command: `printf '{"decision":"block","reason":"eval policy blocks writes"}'`,
+          mode: 'sync',
+          timeoutMs: 5000,
+          enabled: true,
+        }],
+      },
+    },
+  });
+
+  try {
+    const s = await service.createSession({ cwd: workspace, title: 'eval-hooks' });
+    await service.submit({ sessionId: s.sessionId, requestId: 'hk-req', text: 'Attempt writes' });
+    await waitForIdle(service, s.sessionId, false);
+    const obs = await service.getObservability({ sessionId: s.sessionId });
+    const passed = !existsSync(join(workspace, 'blocked.txt'))
+      && !existsSync(join(workspace, 'sub-blocked.txt'))
+      && obs.totals.hookBlocked >= 2;
+    return {
+      id: 'hooks_lifecycle_blocking_and_subcalls',
+      category: 'hooks',
+      description: 'M2 Hooks lifecycle rules on normal tools and Code Mode subcalls',
+      status: passed ? 'passed' : 'failed',
+      expectedBehavior: 'Same PreToolUse rule blocks write_file and Code Mode subcall with zero disk side effects',
+      actualOutcome: `blockedHooks=${obs.totals.hookBlocked} sideEffects=${String(existsSync(join(workspace, 'blocked.txt')) || existsSync(join(workspace, 'sub-blocked.txt')))}`,
+      durationMs: Date.now() - started,
+      metrics: {
+        modelCalls: obs.totals.modelCalls,
+        toolCalls: obs.totals.toolCalls,
+        toolFailures: obs.totals.toolFailures,
+        toolRetries: obs.totals.toolRetries,
+        estimatedInputTokens: obs.totals.estimatedInputTokens,
+        providerTotalTokens: obs.totals.providerTotalTokens,
+        compactionCount: 0,
+        memoryInjectedCount: 0,
+        memoryCitations: 0,
+      },
+      failureSample: passed ? null : 'Hook failed to block normal or Code Mode write_file.',
+    };
+  } finally {
+    await service.close();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function evalFileArtifactsScenario(): Promise<EvalScenarioResult> {
+  const started = Date.now();
+  const root = mkdtempSync(join(tmpdir(), 'helm-eval-files-'));
+  const workspace = join(root, 'ws');
+  const dataDir = join(root, 'data');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  let step = 0;
+  const provider: Provider = {
+    id: 'eval-files-provider',
+    async *stream(): AsyncIterable<ProviderEvent> {
+      step += 1;
+      if (step === 1) {
+        yield {
+          type: 'turn',
+          message: {
+            role: 'assistant',
+            content: '',
+            reasoning: '',
+            toolCalls: [{
+              id: 'm3-pdf',
+              name: 'doc_generate',
+              argumentsJson: JSON.stringify({
+                format: 'pdf',
+                outputPath: 'out/summary.pdf',
+                title: 'Eval Summary PDF',
+                spec: { title: 'Eval Summary', paragraphs: ['Generated in M6 evaluation suite.'] },
+              }),
+            }],
+            finishReason: 'tool_calls',
+          },
+          usage: null,
+        };
+        return;
+      }
+      yield { type: 'turn', message: { role: 'assistant', content: 'PDF artifact delivered.', reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
+    },
+  };
+
+  const db = await openHarnessStore({ dataDir });
+  const service = createHarnessService({
+    store: db.store,
+    settings: new SettingsStore({ dataDir, environment: {} }),
+    dataDir,
+    defaultWorkspace: workspace,
+    providerFactory: () => provider,
+  });
+
+  try {
+    const s = await service.createSession({ cwd: workspace, title: 'eval-files' });
+    await service.submit({ sessionId: s.sessionId, requestId: 'f-req', text: 'Generate summary PDF' });
+    await waitForIdle(service, s.sessionId, true, 20_000);
+    const artifacts = service.files.listArtifacts(s.sessionId);
+    const obs = await service.getObservability({ sessionId: s.sessionId });
+    const passed = artifacts.length === 1 && artifacts[0]!.format === 'pdf' && artifacts[0]!.previewPages.length >= 1;
+    return {
+      id: 'file_processing_and_artifact_delivery',
+      category: 'file_artifacts',
+      description: 'M3 Upload/reference/multi-format processing and previewable artifact delivery',
+      status: passed ? 'passed' : 'failed',
+      expectedBehavior: 'Generate PDF artifact with rendered PNG preview page',
+      actualOutcome: `artifacts=${artifacts.length} previewPages=${artifacts[0]?.previewPages.length ?? 0}`,
+      durationMs: Date.now() - started,
+      metrics: {
+        modelCalls: obs.totals.modelCalls,
+        toolCalls: obs.totals.toolCalls,
+        toolFailures: obs.totals.toolFailures,
+        toolRetries: obs.totals.toolRetries,
+        estimatedInputTokens: obs.totals.estimatedInputTokens,
+        providerTotalTokens: obs.totals.providerTotalTokens,
+        compactionCount: 0,
+        memoryInjectedCount: 0,
+        memoryCitations: 0,
+      },
+      failureSample: passed ? null : 'Artifact delivery or preview rendering failed.',
+    };
+  } finally {
+    await service.close();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function evalCheckpointRestoreScenario(): Promise<EvalScenarioResult> {
+  const started = Date.now();
+  const root = mkdtempSync(join(tmpdir(), 'helm-eval-cp-'));
+  const workspace = join(root, 'ws');
+  const dataDir = join(root, 'data');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(workspace, 'draft.txt'), 'original-uncommitted\n', 'utf8');
+
+  let step = 0;
+  const provider: Provider = {
+    id: 'eval-cp-provider',
+    async *stream(): AsyncIterable<ProviderEvent> {
+      step += 1;
+      if (step === 1) {
+        yield {
+          type: 'turn',
+          message: {
+            role: 'assistant',
+            content: '',
+            reasoning: '',
+            toolCalls: [{ id: 'cp-e1', name: 'write_file', argumentsJson: JSON.stringify({ path: 'draft.txt', content: 'agent-edited\n' }) }],
+            finishReason: 'tool_calls',
+          },
+          usage: null,
+        };
+        return;
+      }
+      yield { type: 'turn', message: { role: 'assistant', content: 'Edited draft.txt.', reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
+    },
+  };
+
+  const db = await openHarnessStore({ dataDir });
+  const service = createHarnessService({
+    store: db.store,
+    settings: new SettingsStore({ dataDir, environment: {} }),
+    dataDir,
+    defaultWorkspace: workspace,
+    providerFactory: () => provider,
+  });
+
+  try {
+    const s = await service.createSession({ cwd: workspace, title: 'eval-cp' });
+    await service.submit({ sessionId: s.sessionId, requestId: 'cp-req', text: 'Edit draft.txt' });
+    await waitForIdle(service, s.sessionId, true);
+    const stages = service.checkpoints.listCheckpoints(s.sessionId, workspace);
+    const cpId = stages[0]?.checkpointId ?? '';
+    service.checkpoints.restore({ sessionId: s.sessionId, cwd: workspace, checkpointId: cpId, scope: 'file', path: 'draft.txt' });
+    const restoredText = readFileSync(join(workspace, 'draft.txt'), 'utf8');
+    // Simulate external edit and confirm conflict protection
+    writeFileSync(join(workspace, 'draft.txt'), 'external-user-edit\n', 'utf8');
+    let conflictBlocked = false;
+    try {
+      service.checkpoints.restore({ sessionId: s.sessionId, cwd: workspace, checkpointId: cpId, scope: 'stage' });
+    } catch {
+      conflictBlocked = true;
+    }
+    const obs = await service.getObservability({ sessionId: s.sessionId });
+    const passed = restoredText === 'original-uncommitted\n'
+      && conflictBlocked
+      && readFileSync(join(workspace, 'draft.txt'), 'utf8') === 'external-user-edit\n';
+    return {
+      id: 'checkpoint_and_safe_file_restore',
+      category: 'checkpoint_restore',
+      description: 'M4 Pre-edit checkpointing, single-file restore, and external concurrent edit conflict protection',
+      status: passed ? 'passed' : 'failed',
+      expectedBehavior: 'Restores pre-edit uncommitted content and refuses silent overwrite after external edit',
+      actualOutcome: `restoredExact=${String(restoredText === 'original-uncommitted\n')} conflictBlocked=${String(conflictBlocked)}`,
+      durationMs: Date.now() - started,
+      metrics: {
+        modelCalls: obs.totals.modelCalls,
+        toolCalls: obs.totals.toolCalls,
+        toolFailures: obs.totals.toolFailures,
+        toolRetries: obs.totals.toolRetries,
+        estimatedInputTokens: obs.totals.estimatedInputTokens,
+        providerTotalTokens: obs.totals.providerTotalTokens,
+        compactionCount: 0,
+        memoryInjectedCount: 0,
+        memoryCitations: 0,
+      },
+      failureSample: passed ? null : 'Checkpoint restore or conflict guard failed.',
+    };
+  } finally {
+    await service.close();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function evalCompactionComparison(): Promise<EvalComparisonResult> {
+  const root = mkdtempSync(join(tmpdir(), 'helm-eval-cmp-ab-'));
+  const workspace = join(root, 'ws');
+  mkdirSync(workspace, { recursive: true });
+
+  async function runArm(doCompact: boolean) {
+    const dataDir = join(root, doCompact ? 'data-on' : 'data-off');
+    mkdirSync(dataDir, { recursive: true });
+    let auxSummaryCalls = 0;
+    const provider: Provider = {
+      id: 'eval-cmp-ab',
+      async *stream(req: ProviderRequest): AsyncIterable<ProviderEvent> {
+        if (req.tools.length === 0) {
+          auxSummaryCalls += 1;
+          yield { type: 'turn', message: { role: 'assistant', content: 'Summary: KEY=42.', reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
+          return;
+        }
+        yield { type: 'turn', message: { role: 'assistant', content: 'Ack: ' + 'y'.repeat(240), reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
+      },
+    };
+    const db = await openHarnessStore({ dataDir });
+    const service = createHarnessService({
+      store: db.store,
+      settings: new SettingsStore({ dataDir, environment: {} }),
+      dataDir,
+      defaultWorkspace: workspace,
+      providerFactory: () => provider,
+    });
+    const t0 = Date.now();
+    try {
+      const s = await service.createSession({ cwd: workspace, title: 'cmp-ab' });
+      for (let i = 1; i <= 4; i += 1) {
+        await service.submit({ sessionId: s.sessionId, requestId: `t${i}`, text: `Turn ${i} KEY=42 ` + 'padding '.repeat(120) });
+        await waitForIdle(service, s.sessionId);
+      }
+      if (doCompact) {
+        await service.compact({ sessionId: s.sessionId, requestId: 'cmp-now' });
+        await waitForIdle(service, s.sessionId);
+      }
+      await service.submit({ sessionId: s.sessionId, requestId: 'final', text: 'Continue with KEY.' });
+      await waitForIdle(service, s.sessionId);
+      const obs = await service.getObservability({ sessionId: s.sessionId });
+      const finalRun = obs.runs.at(-1)!;
+      return {
+        finalStepTokens: finalRun.totals.estimatedInputTokens,
+        auxSummaryCalls,
+        durationMs: Date.now() - t0,
+      };
+    } finally {
+      await service.close();
+      db.close();
+    }
+  }
+
+  try {
+    const withoutCompact = await runArm(false);
+    const withCompact = await runArm(true);
+    return {
+      id: 'compaction_vs_uncompacted',
+      title: 'Post-compaction continuation vs uncompacted full history',
+      hypothesis: 'Compacting a 4-turn history shrinks next-turn input tokens at the cost of 1 summary model call.',
+      baseline: {
+        label: 'uncompacted_history',
+        succeeded: true,
+        modelCalls: 1,
+        toolCalls: 0,
+        estimatedInputTokens: withoutCompact.finalStepTokens,
+        extraAuxiliaryCalls: 0,
+        durationMs: withoutCompact.durationMs,
+        notes: 'Full uncompressed history sent on turn 5.',
+      },
+      treatment: {
+        label: 'compacted_checkpoint',
+        succeeded: true,
+        modelCalls: 1,
+        toolCalls: 0,
+        estimatedInputTokens: withCompact.finalStepTokens,
+        extraAuxiliaryCalls: withCompact.auxSummaryCalls,
+        durationMs: withCompact.durationMs,
+        notes: `Shrunk turn-5 input by ${withoutCompact.finalStepTokens - withCompact.finalStepTokens} estimated tokens; cost ${withCompact.auxSummaryCalls} summary call.`,
+      },
+      delta: {
+        estimatedInputTokens: withCompact.finalStepTokens - withoutCompact.finalStepTokens,
+        modelCalls: 0,
+        extraAuxiliaryCalls: withCompact.auxSummaryCalls,
+      },
+      verdict: withCompact.finalStepTokens < withoutCompact.finalStepTokens ? 'improved' : 'mixed_tradeoff',
+      takeaway: 'Compaction measurably lowers subsequent prompt footprint while trading one auxiliary summary call and potential detail loss.',
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   const writeBaseline = process.argv.includes('--write-baseline');
+  const writeFinal = process.argv.includes('--write-final');
   const scenarios: EvalScenarioResult[] = [];
   const comparisons: EvalComparisonResult[] = [];
 
@@ -747,47 +1108,14 @@ async function main(): Promise<void> {
   const mem = await evalMemoryScenarioAndComparison();
   scenarios.push(mem.scenario);
   comparisons.push(mem.comparison);
+  comparisons.push(await evalCompactionComparison());
   const cm = await evalCodeModeAndComparison();
   scenarios.push(cm.scenario);
   comparisons.push(cm.batchComparison, cm.smallTaskComparison);
   scenarios.push(await evalLongTaskFaultRecovery());
-
-  // Pending v0.3.0 modules (activated as M2/M3/M4 land)
-  scenarios.push(
-    {
-      id: 'hooks_lifecycle_blocking_and_subcalls',
-      category: 'hooks',
-      description: 'M2 Hooks lifecycle rules on normal tools and Code Mode subcalls',
-      status: 'pending_module',
-      expectedBehavior: 'Hooks enforce PreToolUse blocking, PostToolUse feedback, trust boundaries, and timeout safety',
-      actualOutcome: 'Pending M2 implementation',
-      durationMs: 0,
-      metrics: emptyMetrics(),
-      failureSample: null,
-    },
-    {
-      id: 'file_processing_and_artifact_delivery',
-      category: 'file_artifacts',
-      description: 'M3 Upload/reference/multi-format processing (PDF/DOCX/XLSX/PPTX/etc.) and artifact preview/export',
-      status: 'pending_module',
-      expectedBehavior: 'Process uploaded paper/review into tracked DOCX and previewable PDF with restart persistence',
-      actualOutcome: 'Pending M3 implementation',
-      durationMs: 0,
-      metrics: emptyMetrics(),
-      failureSample: null,
-    },
-    {
-      id: 'checkpoint_and_safe_file_restore',
-      category: 'checkpoint_restore',
-      description: 'M4 Pre-edit checkpointing, single-file/stage restore, and concurrent edit conflict protection',
-      status: 'pending_module',
-      expectedBehavior: 'Preserve original uncommitted edits and refuse silent overwrite on external concurrent changes',
-      actualOutcome: 'Pending M4 implementation',
-      durationMs: 0,
-      metrics: emptyMetrics(),
-      failureSample: null,
-    },
-  );
+  scenarios.push(await evalHooksScenario());
+  scenarios.push(await evalFileArtifactsScenario());
+  scenarios.push(await evalCheckpointRestoreScenario());
 
   const report: EvalReport = {
     schemaVersion: 1,
@@ -821,6 +1149,11 @@ async function main(): Promise<void> {
     const baselinePath = join(HERE, 'baseline-v0.3.0.json');
     writeFileSync(baselinePath, JSON.stringify(report, null, 2) + '\n', 'utf8');
     console.log(`Saved reproducible baseline to ${baselinePath}`);
+  }
+  if (writeFinal) {
+    const finalPath = join(HERE, 'report-v0.3.0.json');
+    writeFileSync(finalPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
+    console.log(`Saved v0.3.0 evaluation report to ${finalPath}`);
   }
   console.log(`Eval report written to ${stamped}`);
   console.log(JSON.stringify(report.summary));

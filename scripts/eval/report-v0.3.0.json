@@ -1,0 +1,320 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-14T06:40:40.107Z",
+  "gitCommit": "0c05f42",
+  "nodeVersion": "v26.14.0",
+  "mode": "controlled_provider",
+  "modelConfig": {
+    "providerId": "controlled-eval-provider",
+    "model": "deepseek-flash (controlled)",
+    "reasoningEffort": "low",
+    "realPaidApiCalls": 0
+  },
+  "summary": {
+    "total": 8,
+    "passed": 8,
+    "failed": 0,
+    "pendingModule": 0,
+    "comparisons": 4
+  },
+  "scenarios": [
+    {
+      "id": "tool_selection_edit_verify",
+      "category": "tool_selection",
+      "description": "Read target file, perform approved exact edit, verify on-disk result",
+      "status": "passed",
+      "expectedBehavior": "read_file followed by approved edit_file producing PORT = 4317",
+      "actualOutcome": "file=export const PORT = 4317; toolCalls=2",
+      "durationMs": 101,
+      "metrics": {
+        "modelCalls": 3,
+        "toolCalls": 2,
+        "toolFailures": 0,
+        "toolRetries": 0,
+        "estimatedInputTokens": 34887,
+        "providerTotalTokens": 788,
+        "compactionCount": 0,
+        "memoryInjectedCount": 0,
+        "memoryCitations": 0
+      },
+      "failureSample": null
+    },
+    {
+      "id": "compaction_continuation_recall",
+      "category": "compaction",
+      "description": "Manual compaction shrinks projected tokens while preserving key fact for post-compaction continuation",
+      "status": "passed",
+      "expectedBehavior": "Checkpoint shrinks tokens and continuation recalls CANARY-EVAL-9472 without re-reading",
+      "actualOutcome": "checkpoint=1006->510 sawSummary=true",
+      "durationMs": 144,
+      "metrics": {
+        "modelCalls": 5,
+        "toolCalls": 0,
+        "toolFailures": 0,
+        "toolRetries": 0,
+        "estimatedInputTokens": 60675,
+        "providerTotalTokens": 1696,
+        "compactionCount": 1,
+        "memoryInjectedCount": 0,
+        "memoryCitations": 0
+      },
+      "failureSample": null
+    },
+    {
+      "id": "memory_cross_session_boundary_and_delete",
+      "category": "memory",
+      "description": "Cross-session recall of dual boundaries when memory is enabled, plus deletion propagation",
+      "status": "passed",
+      "expectedBehavior": "Memory-on recalls dual boundaries; memory-off misses; deletion removes output",
+      "actualOutcome": "onOk=true offOk=false deletedRemoved=true auxCalls=2",
+      "durationMs": 150,
+      "metrics": {
+        "modelCalls": 1,
+        "toolCalls": 0,
+        "toolFailures": 0,
+        "toolRetries": 0,
+        "estimatedInputTokens": 12686,
+        "providerTotalTokens": 694,
+        "compactionCount": 0,
+        "memoryInjectedCount": 1,
+        "memoryCitations": 0
+      },
+      "failureSample": null
+    },
+    {
+      "id": "code_mode_batch_filtering",
+      "category": "code_mode",
+      "description": "QuickJS run_code filters 8 files via Runtime subcalls and returns only matching filenames",
+      "status": "passed",
+      "expectedBehavior": "8 audited subcalls, outer tool returns filtered hit list, fewer model steps than sequential reads",
+      "actualOutcome": "subcalls=8 cmSteps=2 directSteps=9",
+      "durationMs": 251,
+      "metrics": {
+        "modelCalls": 2,
+        "toolCalls": 9,
+        "toolFailures": 0,
+        "toolRetries": 0,
+        "estimatedInputTokens": 23280,
+        "providerTotalTokens": null,
+        "compactionCount": 0,
+        "memoryInjectedCount": 0,
+        "memoryCitations": 0
+      },
+      "failureSample": null
+    },
+    {
+      "id": "long_task_fault_and_restart_recovery",
+      "category": "long_task_recovery",
+      "description": "Tool failure followed by retry and full state/observability preservation across service restart",
+      "status": "passed",
+      "expectedBehavior": "1 failure, 1 retry recorded; persisted history and traces intact after restart",
+      "actualOutcome": "failures=1 retries=1 messages=6",
+      "durationMs": 48,
+      "metrics": {
+        "modelCalls": 3,
+        "toolCalls": 2,
+        "toolFailures": 1,
+        "toolRetries": 1,
+        "estimatedInputTokens": 34918,
+        "providerTotalTokens": 0,
+        "compactionCount": 0,
+        "memoryInjectedCount": 0,
+        "memoryCitations": 0
+      },
+      "failureSample": null
+    },
+    {
+      "id": "hooks_lifecycle_blocking_and_subcalls",
+      "category": "hooks",
+      "description": "M2 Hooks lifecycle rules on normal tools and Code Mode subcalls",
+      "status": "passed",
+      "expectedBehavior": "Same PreToolUse rule blocks write_file and Code Mode subcall with zero disk side effects",
+      "actualOutcome": "blockedHooks=2 sideEffects=false",
+      "durationMs": 55,
+      "metrics": {
+        "modelCalls": 2,
+        "toolCalls": 3,
+        "toolFailures": 2,
+        "toolRetries": 1,
+        "estimatedInputTokens": 23289,
+        "providerTotalTokens": 0,
+        "compactionCount": 0,
+        "memoryInjectedCount": 0,
+        "memoryCitations": 0
+      },
+      "failureSample": null
+    },
+    {
+      "id": "file_processing_and_artifact_delivery",
+      "category": "file_artifacts",
+      "description": "M3 Upload/reference/multi-format processing and previewable artifact delivery",
+      "status": "passed",
+      "expectedBehavior": "Generate PDF artifact with rendered PNG preview page",
+      "actualOutcome": "artifacts=1 previewPages=1",
+      "durationMs": 576,
+      "metrics": {
+        "modelCalls": 2,
+        "toolCalls": 1,
+        "toolFailures": 0,
+        "toolRetries": 0,
+        "estimatedInputTokens": 23764,
+        "providerTotalTokens": 0,
+        "compactionCount": 0,
+        "memoryInjectedCount": 0,
+        "memoryCitations": 0
+      },
+      "failureSample": null
+    },
+    {
+      "id": "checkpoint_and_safe_file_restore",
+      "category": "checkpoint_restore",
+      "description": "M4 Pre-edit checkpointing, single-file restore, and external concurrent edit conflict protection",
+      "status": "passed",
+      "expectedBehavior": "Restores pre-edit uncommitted content and refuses silent overwrite after external edit",
+      "actualOutcome": "restoredExact=true conflictBlocked=true",
+      "durationMs": 61,
+      "metrics": {
+        "modelCalls": 2,
+        "toolCalls": 1,
+        "toolFailures": 0,
+        "toolRetries": 0,
+        "estimatedInputTokens": 23182,
+        "providerTotalTokens": 0,
+        "compactionCount": 0,
+        "memoryInjectedCount": 0,
+        "memoryCitations": 0
+      },
+      "failureSample": null
+    }
+  ],
+  "comparisons": [
+    {
+      "id": "memory_on_vs_off",
+      "title": "Long-term memory enabled vs disabled (cross-session boundary recall)",
+      "hypothesis": "Enabling M1 restores cross-session project boundaries at the cost of extra prompt tokens and offline Phase 1/2 consolidation calls.",
+      "baseline": {
+        "label": "memory_off",
+        "succeeded": false,
+        "modelCalls": 1,
+        "toolCalls": 0,
+        "estimatedInputTokens": 11574,
+        "extraAuxiliaryCalls": 0,
+        "durationMs": 21,
+        "notes": "Zero memory token overhead, but fails cross-session recall."
+      },
+      "treatment": {
+        "label": "memory_on",
+        "succeeded": true,
+        "modelCalls": 1,
+        "toolCalls": 0,
+        "estimatedInputTokens": 12686,
+        "extraAuxiliaryCalls": 2,
+        "durationMs": 23,
+        "notes": "Recalls dual boundaries; adds +1112 estimated prompt tokens and 2 consolidation calls."
+      },
+      "delta": {
+        "estimatedInputTokens": 1112,
+        "modelCalls": 0,
+        "extraAuxiliaryCalls": 2
+      },
+      "verdict": "mixed_tradeoff",
+      "takeaway": "Cross-session recall succeeds only with memory enabled, trading higher prompt token footprint and offline Phase 1/2 calls for continuity."
+    },
+    {
+      "id": "compaction_vs_uncompacted",
+      "title": "Post-compaction continuation vs uncompacted full history",
+      "hypothesis": "Compacting a 4-turn history shrinks next-turn input tokens at the cost of 1 summary model call.",
+      "baseline": {
+        "label": "uncompacted_history",
+        "succeeded": true,
+        "modelCalls": 1,
+        "toolCalls": 0,
+        "estimatedInputTokens": 12825,
+        "extraAuxiliaryCalls": 0,
+        "durationMs": 105,
+        "notes": "Full uncompressed history sent on turn 5."
+      },
+      "treatment": {
+        "label": "compacted_checkpoint",
+        "succeeded": true,
+        "modelCalls": 1,
+        "toolCalls": 0,
+        "estimatedInputTokens": 12244,
+        "extraAuxiliaryCalls": 1,
+        "durationMs": 133,
+        "notes": "Shrunk turn-5 input by 581 estimated tokens; cost 1 summary call."
+      },
+      "delta": {
+        "estimatedInputTokens": -581,
+        "modelCalls": 0,
+        "extraAuxiliaryCalls": 1
+      },
+      "verdict": "improved",
+      "takeaway": "Compaction measurably lowers subsequent prompt footprint while trading one auxiliary summary call and potential detail loss."
+    },
+    {
+      "id": "code_mode_vs_direct_batch",
+      "title": "Code Mode (8-file filtering) vs direct sequential read_file calls",
+      "hypothesis": "Filtering 8 noisy files inside QuickJS reduces model steps and cumulative estimated input tokens.",
+      "baseline": {
+        "label": "direct_sequential_8_files",
+        "succeeded": true,
+        "modelCalls": 9,
+        "toolCalls": 8,
+        "estimatedInputTokens": 107151,
+        "extraAuxiliaryCalls": 0,
+        "durationMs": 33,
+        "notes": "Every file body stays in conversation history across subsequent turns."
+      },
+      "treatment": {
+        "label": "code_mode_batch_8_files",
+        "succeeded": true,
+        "modelCalls": 2,
+        "toolCalls": 9,
+        "estimatedInputTokens": 23280,
+        "extraAuxiliaryCalls": 0,
+        "durationMs": 74,
+        "notes": "8 Runtime-audited subcalls; only filtered result enters model context."
+      },
+      "delta": {
+        "estimatedInputTokens": -83871,
+        "modelCalls": -7,
+        "extraAuxiliaryCalls": 0
+      },
+      "verdict": "improved",
+      "takeaway": "On multi-file filtering tasks, Code Mode substantially cuts model steps and cumulative context tokens."
+    },
+    {
+      "id": "code_mode_vs_direct_single_file",
+      "title": "Code Mode vs direct read_file on a single small lookup (honest overhead case)",
+      "hypothesis": "For a trivial single-file read, wrapping in QuickJS adds WASM startup latency without reducing model steps.",
+      "baseline": {
+        "label": "direct_single_read",
+        "succeeded": true,
+        "modelCalls": 2,
+        "toolCalls": 1,
+        "estimatedInputTokens": 23224,
+        "extraAuxiliaryCalls": 0,
+        "durationMs": 23,
+        "notes": "Direct read_file with minimal latency."
+      },
+      "treatment": {
+        "label": "code_mode_single_read",
+        "succeeded": true,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "estimatedInputTokens": 23196,
+        "extraAuxiliaryCalls": 0,
+        "durationMs": 22,
+        "notes": "Same model steps (2); adds QuickJS startup/wrapping overhead (22ms vs 23ms)."
+      },
+      "delta": {
+        "estimatedInputTokens": -28,
+        "modelCalls": 0,
+        "extraAuxiliaryCalls": 0
+      },
+      "verdict": "degraded_or_overhead",
+      "takeaway": "Retained negative/overhead finding: Code Mode does not reduce model steps on single-file reads and adds sandbox startup latency."
+    }
+  ]
+}
