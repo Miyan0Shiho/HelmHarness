@@ -90,7 +90,7 @@ export function ControlCenter() {
         {active && (
           <span
             aria-hidden="true"
-            className="hidden md:block absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-[var(--hh-accent)]"
+            className="hidden sm:block absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-[var(--hh-accent)]"
           />
         )}
         <span className={active ? 'text-[var(--hh-accent)]' : 'text-[var(--hh-text-tertiary)]'}>
@@ -106,12 +106,12 @@ export function ControlCenter() {
       data-control-center
       {...(isSettings ? { 'data-settings-page': '' } : {})}
       {...(isExtensions ? { 'data-extensions-hub': '' } : {})}
-      className="h-full w-full flex flex-col md:flex-row overflow-hidden bg-[var(--hh-bg-canvas)] text-[var(--hh-text-primary)]"
+      className="h-full w-full flex flex-col sm:flex-row overflow-hidden bg-[var(--hh-bg-canvas)] text-[var(--hh-text-primary)]"
     >
       {/* Dedicated Standalone Left Navigation Rail */}
       <aside
         data-control-nav
-        className="md:w-[232px] shrink-0 bg-[var(--hh-bg-subtle)] border-b md:border-b-0 md:border-r border-[var(--hh-border)] flex flex-col select-none"
+        className="sm:w-[208px] lg:w-[232px] shrink-0 bg-[var(--hh-bg-subtle)] border-b sm:border-b-0 sm:border-r border-[var(--hh-border)] flex flex-col select-none"
       >
         {/* Top Return Bar */}
         <div className="h-11 px-3 border-b border-[var(--hh-border)] flex items-center justify-between gap-2 shrink-0">
@@ -124,7 +124,7 @@ export function ControlCenter() {
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>返回对话</span>
           </button>
-          <kbd className="hidden md:inline-block px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-hover)] text-[10.5px] font-mono text-[var(--hh-text-tertiary)]">
+          <kbd className="hidden sm:inline-block px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-hover)] text-[10.5px] font-mono text-[var(--hh-text-tertiary)]">
             Esc
           </kbd>
         </div>
@@ -132,21 +132,21 @@ export function ControlCenter() {
         {/* Unified Settings + Extensions Navigation */}
         <nav
           aria-label="设置与扩展导航"
-          className="flex md:flex-col gap-1 md:gap-0 p-2 md:px-2.5 md:py-3 overflow-x-auto md:overflow-x-hidden md:overflow-y-auto no-scrollbar md:flex-1"
+          className="flex sm:flex-col gap-1 sm:gap-0 p-2 sm:px-2.5 sm:py-3 overflow-x-auto sm:overflow-x-hidden sm:overflow-y-auto no-scrollbar sm:flex-1"
         >
           {/* Settings Group */}
-          <div className="flex md:flex-col gap-0.5 shrink-0">
-            <div className="hidden md:block px-2.5 pb-1.5 pt-0.5 text-[11px] font-medium uppercase tracking-wider text-[var(--hh-text-tertiary)]">
+          <div className="flex sm:flex-col gap-0.5 shrink-0">
+            <div className="hidden sm:block px-2.5 pb-1.5 pt-0.5 text-[11px] font-medium uppercase tracking-wider text-[var(--hh-text-tertiary)]">
               设置
             </div>
             {SETTINGS_NAV.map(renderNavButton)}
           </div>
 
-          <div className="w-px my-1 bg-[var(--hh-border)] md:w-auto md:h-px md:my-3 md:mx-2 shrink-0" />
+          <div className="w-px my-1 bg-[var(--hh-border)] sm:w-auto sm:h-px sm:my-3 sm:mx-2 shrink-0" />
 
           {/* Extensions Group */}
-          <div className="flex md:flex-col gap-0.5 shrink-0">
-            <div className="hidden md:block px-2.5 pb-1.5 pt-0.5 text-[11px] font-medium uppercase tracking-wider text-[var(--hh-text-tertiary)]">
+          <div className="flex sm:flex-col gap-0.5 shrink-0">
+            <div className="hidden sm:block px-2.5 pb-1.5 pt-0.5 text-[11px] font-medium uppercase tracking-wider text-[var(--hh-text-tertiary)]">
               扩展中心
             </div>
             {EXTENSIONS_NAV.map(renderNavButton)}
@@ -154,7 +154,7 @@ export function ControlCenter() {
         </nav>
 
         {/* Quiet Footer Brand */}
-        <div className="hidden md:flex items-center gap-2 px-4 py-3 border-t border-[var(--hh-border)] text-[11.5px] text-[var(--hh-text-tertiary)] shrink-0">
+        <div className="hidden sm:flex items-center gap-2 px-4 py-3 border-t border-[var(--hh-border)] text-[11.5px] text-[var(--hh-text-tertiary)] shrink-0">
           <HelmLogo size={14} className="text-[var(--hh-accent)]" />
           <span>HelmHarness 控制台</span>
         </div>
