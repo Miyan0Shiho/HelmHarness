@@ -1,4 +1,8 @@
-# DeepSeek Harness 研究入口
+# 研究入口
+
+- [v0.3.0 长期记忆技术调研](long-term-memory/README.md)
+
+## DeepSeek Harness 历史研究
 
 ## 来源和使用范围
 

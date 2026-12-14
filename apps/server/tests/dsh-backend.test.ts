@@ -69,6 +69,7 @@ interface ApprovalCall {
 
 class FakeService implements HarnessService {
   get mcp(): never { throw new Error('DSH wire unexpectedly accessed MCP management.'); }
+  get memory(): never { throw new Error('DSH wire unexpectedly accessed memory management.'); }
   get browsers(): never { throw new Error('DSH wire unexpectedly accessed the browser manager.'); }
   get desktops(): never { throw new Error('DSH wire unexpectedly accessed the desktop manager.'); }
   async steer(): Promise<never> { throw new Error('No active steer fixture.'); }

@@ -64,15 +64,17 @@ export const LOCAL_PRODUCTION_ID = '@helmharness/production'
 /** Local browser-panel plugin (native right-Sidebar tab type and body). */
 export const LOCAL_BROWSER_PANEL_ID = '@helmharness/browser-panel'
 export const LOCAL_MCP_ID = '@helmharness/mcp'
+export const LOCAL_MEMORY_ID = '@helmharness/memory'
 
 /** Local client plugin rows, served from this repository rather than node_modules. */
-export const LOCAL_CLIENT_IDS = [LOCAL_BRAND_ID, LOCAL_PRODUCTION_ID, LOCAL_BROWSER_PANEL_ID, LOCAL_MCP_ID] as const
+export const LOCAL_CLIENT_IDS = [LOCAL_BRAND_ID, LOCAL_PRODUCTION_ID, LOCAL_BROWSER_PANEL_ID, LOCAL_MCP_ID, LOCAL_MEMORY_ID] as const
 
 const LOCAL_CLIENT_FILES: ReadonlyArray<{ id: string; file: string; fileName: string }> = [
   { id: LOCAL_BRAND_ID, file: 'src/brand/client.js', fileName: 'client.js' },
   { id: LOCAL_PRODUCTION_ID, file: 'src/production/client.bundle.js', fileName: 'client.bundle.js' },
   { id: LOCAL_BROWSER_PANEL_ID, file: 'src/browser/client.bundle.js', fileName: 'client.bundle.js' },
   { id: LOCAL_MCP_ID, file: 'src/mcp/client.bundle.js', fileName: 'client.bundle.js' },
+  { id: LOCAL_MEMORY_ID, file: 'src/memory/client.bundle.js', fileName: 'client.bundle.js' },
 ]
 
 /** Shell release these published plugin bundles were built for. */

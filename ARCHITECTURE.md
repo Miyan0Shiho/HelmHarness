@@ -1,5 +1,12 @@
 # 架构
 
+## 长期记忆（v0.3.0 M1）
+
+- [长期记忆模块](apps/server/src/memory/README.md)独立于 `packages/runtime`，由 `apps/server` 的 `MemoryManager` 拥有，使用 `<dataDir>/memories.sqlite`（WAL + FULL + FTS5，权限 0600）与 `<dataDir>/memory-config.json`（原子写入 0600），共用主实例锁，不改写对话主库。
+- 两阶段流水线与提示词移植自 OpenAI Codex `codex-rs/memories/`（Apache-2.0，见模块 `NOTICE.md`）：Phase 1 带 SQLite 租约与失败退避并发提取空闲非活动会话，支持 `succeeded_no_output` 与落盘前密钥脱敏；Phase 2 按 `(userId, agentId, projectScope)` 串行巩固，以内容哈希 diff 驱动单次无工具模型调用，无变更零调用，拒绝指向已删来源的摘要。
+- Git worktree 经 `.git` 文件与 `commondir` 归并回主仓库 `projectScope`，分叉与 worktree 共享项目记忆，无关项目和不同身份由 SQL 与工具层确定性隔离。读路径经 `InstructionSource.load` 注入，不进入持久历史且不授予任何工具执行权限；Phase 1 渲染历史时省略 `memory_read`/`memory_search` 工具输出与引用块，防止已删记忆经后续会话回流。
+- 记忆工具 `memory_read`（支持 `includeSourceQuotes` 追溯原始用户原话）、`memory_search` 和 `memory_note` 通过 `ToolRegistry` 组合；只读审查仅允许前两个只读工具，拒绝 `memory_note`。REST 接口位于 `/api/memory/*` 与 `/api/sessions/:id/memory`，前端以 `@helmharness/memory` 本地插件挂入原生设置容器。
+
 ## 执行与开发工作流
 
 - Runtime 管理运行、纠正指令与审批。Web 打开纠正表单时固定 runId，REST 和 DSH 都按该 ID 投递。工具准备可能跨越一次纠正，登记审批前须重新检查取消和纠正状态。QuickJS 通过同一个 Runtime 调用子工具，父子事件供审计和 UI 使用，模型只接收外层结果。

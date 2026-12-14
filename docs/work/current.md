@@ -1,6 +1,26 @@
 # 工作状态
 
-更新：2026-12-12。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`，开发分支 `codex/execution-workflows`；v0.1.0 标签保留，无远端、未推送或发布。
+更新：2026-12-14。当前工作树 `/Users/liuminxuan/.gemini/antigravity/worktrees/HelmHarness/helmharness_v030_development`，分支 `helmharness_v030_development`（基线 `e993394`，已整合 M1 长期记忆与 v0.3.0 需求文档）；主仓库 `v0.1.0` / `v0.2.0` 标签保留，无远端、未推送或发布。
+
+## v0.3.0 M1 长期记忆系统
+
+需求见[v0.3.0 范围](v0.3.0.md)，调研与选型依据见[选型调研](../research/long-term-memory/02-adopt-existing-solution.md)与[决定记录](../decisions.md)。已按用户选定的路线 B，参考 OpenAI Codex 开源实现（`codex-rs/memories/`，commit `8b7448bd`，Apache-2.0）完成独立长期记忆模块、服务集成、REST 接口、原生 DSH 设置页及 M1 受控验收测试。
+
+### 已交付实现
+
+- **独立记忆内核（[模块说明](../../apps/server/src/memory/README.md)）**：独立存储于 `<dataDir>/memories.sqlite`（WAL + FULL + FTS5，0600）和 `<dataDir>/memory-config.json`（原子写入 0600），主开关默认关闭（可由设置页或 `HELMHARNESS_MEMORY_ENABLED=1` 启用）。`packages/runtime` 零新增依赖。
+- **两阶段流水线**：Phase 1（`phase1.ts`）带租约与失败退避并发提取空闲非活动会话，支持 `succeeded_no_output`、落盘前密钥脱敏，并在渲染历史时省略 `memory_read`/`memory_search` 工具输出与引用块防止已删记忆回流；Phase 2（`phase2.ts`）按 `(userId, agentId, projectScope)` 串行巩固，以内容哈希 diff 驱动单次无工具模型调用，无变更零调用，拒绝指向已删来源的摘要。
+- **作用域与隔离（`scope.ts`）**：提取、检索（FTS5 + 中文/标识符子串混合）、读取、笔记与合并摘要按 `(userId, agentId, projectScope)` 确定性隔离；Git worktree 经 `.git` 文件与 `commondir` 自动归并回主仓库 `projectScope`。
+- **读路径、工具与安全边界**：读路径经 `InstructionSource.load` 注入 `MEMORY_SUMMARY`，不进入持久历史且不授予执行权限；工具 `memory_read`（支持 `includeSourceQuotes` 追溯原话）、`memory_search`、`memory_note` 经 `ToolRegistry` 组合，只读审查仅开放前两项只读工具；解析 `<helm-mem-citation>` 统计 `usage_count` 并写入每会话审计日志（注入/读取/引用/检索/笔记）。
+- **REST 与原生 DSH 设置页**：`/api/memory/*` 与 `/api/sessions/:id/memory` 复用 loopback Host/Origin 准入；前端以 `@helmharness/memory` 插件挂入原生“设置 → 长期记忆”，支持总开关/会话开关、立即整理、查看合并摘要与会话引用审计、条目原话追溯/编辑/删除、笔记增删与清空全部记忆。
+
+### 本地验证与未验证范围
+
+- Node 26.14.0：
+  - `pnpm check`（含 `packages/runtime` 79/79、`apps/server` 324/324，含新增 3 组 M1 测试 `memory-store.test.ts`、`memory-pipeline.test.ts`、`memory-http.test.ts`）、三包 `typecheck`、137 源文件架构正负门禁及 `scripts/check_repository.py` 文档检查全部通过。
+  - M1 受控验收覆盖：双边界（内核独立 + 前端复用）跨会话保留、原话追溯与引用计数、删除后立即擦除指针与再巩固防复现、服务重启持久、Git worktree 分叉继承、无关项目与不同身份严格隔离、历史记忆不授予 `write_file` 审批权限、只读审查阻断 `memory_note`、失败退避恢复、幂等零调用以及记忆开关对照指标。
+  - `pnpm check:compat` 全流程通过（含 `@helmharness/memory` 插件打包、`tsc`、34 个 boot row 的静态隔离正负门禁、真实 Chrome `e2e.ts` 与 `control-plane.ts`）。
+- **未验证范围**：未调用真实付费模型验证自然语言提取/巩固质量或真实 token 账单开销；未在真实浏览器中对“设置 → 长期记忆”页面的全部交互按钮做单独 Playwright 端到端点击验收（仅验证了插件打包、类型、静态隔离及真浏览器壳加载无回归）。
 
 ## 执行与开发工作流扩展
 

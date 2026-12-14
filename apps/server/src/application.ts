@@ -46,6 +46,7 @@ export async function createApplication(options: ApplicationOptions) {
         protectedPaths: [join(homedir(), '.ssh'), join(homedir(), '.aws'), join(homedir(), '.codex'), join(homedir(), '.config')],
       },
       ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
+      memory: { environment: options.demo ? {} : options.environment ?? process.env },
       ...(options.providerFactory !== undefined ? { providerFactory: options.providerFactory }
         : options.demo ? { providerFactory: createDemoProvider } : {}),
     });

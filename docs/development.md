@@ -1,5 +1,13 @@
 # 开发与验证
 
+## 长期记忆（v0.3.0 M1）
+
+长期记忆默认关闭（与 Codex 本地记忆一致）。可通过“设置 → 长期记忆”打开主开关，或启动时设置 `HELMHARNESS_MEMORY_ENABLED=1`，亦可经 `PUT /api/memory/config` 配置。数据存于数据目录 `memories.sqlite` 与 `memory-config.json`，沿用主实例锁与本地 loopback Origin/Host 准入。
+
+- 后台自动巩固在回合结束后按空闲窗口（默认 6 小时，跳过活动运行）触发；设置页“立即整理”或 `POST /api/memory/consolidate`（`forceIdle: true`）可立即整理已结束的空闲会话。
+- 记忆检索、读取与合并严格按 `(userId, agentId, projectScope)` 隔离，Git worktree 自动归并回主仓库作用域；历史记忆只作不可信参考，不授予工具审批权限。只读审查会话仅开放 `memory_read` / `memory_search`，禁止 `memory_note`。
+- 单元测试与 M1 受控验收：`node --test --test-concurrency=1 apps/server/tests/memory-store.test.ts apps/server/tests/memory-pipeline.test.ts apps/server/tests/memory-http.test.ts`（亦包含在 `pnpm check` 中）。
+
 ## 执行与开发工作流扩展
 
 本轮新增沙箱、PTY、steer、fork/worktree、review 与 JavaScript 编排。范围和接续位置见[当前工作](work/current.md)与[扩展说明](work/execution-workflows.md)。

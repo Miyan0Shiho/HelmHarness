@@ -13,6 +13,13 @@ import { WorkflowProfiles } from './workflow-profile.ts';
 import type { ExecutionPolicy } from './execution/index.ts';
 import { createWebTools } from './web/index.ts';
 import { McpConfigStore, McpManagement, McpManagementError } from './mcp-management/index.ts';
+import {
+  MemoryManager,
+  providerMemoryModel,
+  type MemoryConfig,
+  type MemoryIdentity,
+  type MemoryModel,
+} from './memory/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
@@ -54,6 +61,13 @@ export interface CreateServiceOptions {
     readonly userInstructionFiles?: readonly string[];
     readonly userSkillDirectories?: readonly string[];
   };
+  readonly memory?: {
+    readonly identity?: MemoryIdentity;
+    readonly initialConfig?: Partial<MemoryConfig>;
+    readonly environment?: NodeJS.ProcessEnv;
+    readonly modelFactory?: () => MemoryModel | null;
+    readonly now?: () => number;
+  };
   readonly providerFactory?: (configuration: {
     readonly provider: ProviderSettings; readonly apiKey: string | undefined;
   }) => Provider;
@@ -83,6 +97,55 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     store: new McpConfigStore({ dataDir: options.dataDir }),
     sessionExists: async id => (await store.getSession(id)) !== null,
     isSessionIdle: async id => (await store.loadSession(id)).activeRun === null && entries.get(id)?.compaction == null,
+  });
+  const memory = new MemoryManager({
+    dataDir: options.dataDir,
+    ...(options.memory?.identity === undefined ? {} : { identity: options.memory.identity }),
+    ...(options.memory?.initialConfig === undefined ? {} : { initialConfig: options.memory.initialConfig }),
+    ...(options.memory?.environment === undefined ? {} : { environment: options.memory.environment }),
+    ...(options.memory?.now === undefined ? {} : { now: options.memory.now }),
+    sessions: {
+      async listSessions() {
+        const list = await store.listSessions({ limit: 500 });
+        return Promise.all(list.map(async record => {
+          const lineage = await store.getSessionLineage(record.sessionId);
+          return {
+            sessionId: record.sessionId,
+            cwd: record.cwd,
+            title: record.title,
+            updatedAt: record.updatedAt,
+            ...(options.memory?.identity === undefined ? {} : { identity: options.memory.identity }),
+            sourceSessionId: lineage?.sourceSessionId ?? null,
+          };
+        }));
+      },
+      async sessionExists(id) {
+        return (await store.getSession(id)) !== null;
+      },
+      async loadMessages(id) {
+        return (await store.loadSession(id)).messages;
+      },
+      async isActive(id) {
+        return (await store.loadSession(id)).activeRun !== null || entries.get(id)?.compaction != null;
+      },
+    },
+    getModel() {
+      if (options.memory?.modelFactory !== undefined) return options.memory.modelFactory();
+      const view = settings.view();
+      if (options.providerFactory !== undefined) {
+        const apiKey = view.hasApiKey ? settings.credentials().apiKey : undefined;
+        return providerMemoryModel(options.providerFactory({ provider: view.provider, apiKey }), view.provider.model);
+      }
+      if (!view.hasApiKey) return null;
+      const credentials = settings.credentials();
+      return providerMemoryModel(createDeepSeekProvider({
+        apiKey: credentials.apiKey,
+        baseURL: credentials.provider.baseUrl,
+        reasoningEffort: credentials.provider.reasoningEffort,
+        maxOutputTokens: Math.min(credentials.provider.maxOutputTokens, 4096),
+        maxRetries: 0,
+      }), credentials.provider.model);
+    },
   });
 
   async function admitted<T>(operation: () => Promise<T>): Promise<T> {
@@ -157,6 +220,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const lsp = createLspTools({ workspace: record.cwd, protectedPaths });
       const desktop = desktops.session(record);
       const mcpTools = mcp.toolsForSession(id);
+      const memoryTools = memory.toolsForSession({ sessionId: id, cwd: record.cwd });
       extensions = {
         createTools() {
           // A new Runtime gets the current endpoint, while durable session
@@ -172,7 +236,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           const combined = createCompositeTools([
             local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
             createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
-            mcpTools, browsers.tools(id), desktop.tools, createCodeModeTools(),
+            mcpTools, browsers.tools(id), desktop.tools, createCodeModeTools(), memoryTools,
           ]);
           const selected = profiles.get(id).kind === 'review' ? readonlyReviewTools(combined) : combined;
           return {
@@ -198,7 +262,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           const notice = unavailable.length === 0 ? ''
             : 'Previously activated skills are unavailable in the current configuration: '
               + unavailable.map(skill => skill.name).join(', ') + '. Their instructions are not loaded.';
-          return [text, notice].filter(Boolean).join('\n\n');
+          const memoryBlock = memory.instructionForSession({
+            sessionId: id,
+            runId: context.runId,
+            cwd: record.cwd,
+          })?.text ?? '';
+          return [text, notice, memoryBlock].filter(Boolean).join('\n\n');
         } },
       };
       resources.set(id, extensions);
@@ -240,12 +309,21 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     });
     const entry: RuntimeEntry = {
       runtime, revision, compaction: null,
-      unsubscribe: runtime.subscribe(record => {
-        const event = record.event;
+      unsubscribe: runtime.subscribe(runtimeRecord => {
+        const event = runtimeRecord.event;
+        if (event.type === 'message.assistant' && event.message.content.trim() !== '') {
+          memory.onAssistantMessage({
+            sessionId: event.sessionId,
+            runId: event.runId,
+            cwd: record.cwd,
+            text: event.message.content,
+          });
+        }
         if (event.type === 'run.status' && event.runId !== null && isTerminalStatus(event.status)) {
           void desktops.onRunTerminal(event.runId, event.sessionId).catch(() => {});
+          memory.scheduleBackgroundConsolidation();
         }
-        notify({ kind: 'event', record });
+        notify({ kind: 'event', record: runtimeRecord });
       }),
     };
     entries.set(id, entry);
@@ -253,7 +331,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   }
 
   const service: HarnessService = {
-    browsers, desktops,
+    browsers, desktops, memory,
     mcp: {
       serversView: () => mcp.serversView(),
       sessionView: id => mcp.sessionView(id),
@@ -434,7 +512,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         finally { entry.unsubscribe(); }
       }));
       const closedResources = await Promise.allSettled([...resources.values()].map(extension => extension.close()));
-      const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close()]);
+      const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close()]);
       entries.clear(); resources.clear(); listeners.clear();
       goals.close();
       if ([...closedRuntimes, ...closedResources, ...closedCapabilities].some(result => result.status === 'rejected')) {

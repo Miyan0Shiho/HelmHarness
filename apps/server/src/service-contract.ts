@@ -5,6 +5,7 @@ import type { SessionRecord } from './storage/index.ts';
 import type { SettingsStore } from './settings.ts';
 import type { GoalDriverReport, GoalRecord } from './goals/index.ts';
 import type { McpManagementApi } from './mcp-management/http.ts';
+import type { MemoryManagementApi } from './memory/index.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
 import type { DesktopManager } from './desktop/index.ts';
 import type { ReviewTarget } from './workflows/index.ts';
@@ -56,6 +57,7 @@ export type ServiceNotification =
 /** Application operations shared by the REST and DSH wire adapters. */
 export interface HarnessService {
   readonly mcp: McpManagementApi;
+  readonly memory: MemoryManagementApi;
   readonly browsers: BrowserSessionManager;
   readonly desktops: DesktopManager;
   info(): ServiceInfo;

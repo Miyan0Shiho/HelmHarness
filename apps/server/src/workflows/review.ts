@@ -102,7 +102,11 @@ export function reviewInstructions(snapshot: ReviewSnapshot): string {
   ].join('\n\n');
 }
 
-const READ_ONLY_TOOLS = new Set(['list', 'read_file', 'glob', 'grep', 'read_image', 'lsp_definition', 'lsp_references', 'lsp_implementation', 'lsp_hover']);
+const READ_ONLY_TOOLS = new Set([
+  'list', 'read_file', 'glob', 'grep', 'read_image',
+  'lsp_definition', 'lsp_references', 'lsp_implementation', 'lsp_hover',
+  'memory_read', 'memory_search',
+]);
 
 /** Capabilities are filtered at prepare AND execute, independently of the model's instructions. */
 export function readonlyReviewTools(registry: ToolRegistry): ToolRegistry {

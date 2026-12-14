@@ -8,6 +8,7 @@ import { ModelNotConfiguredError } from './settings.ts';
 import { ServiceFailure, type HarnessService } from './service-contract.ts';
 import { GoalStoreError } from './goals/index.ts';
 import { registerMcpManagementRoutes } from './mcp-management/index.ts';
+import { registerMemoryRoutes } from './memory/index.ts';
 import { registerBrowserRoutes } from './browser/index.ts';
 import { registerDesktopRoutes } from './desktop/index.ts';
 import { ReviewTargetSchema, WorkflowError } from './workflows/index.ts';
@@ -33,7 +34,7 @@ const GoalControl = z.discriminatedUnion('action', [
   z.object({ action: z.literal('budget'), goalId: Id,
     expectedRevision: z.number().int().positive(), maxRounds: z.number().int().min(1).max(1000) }).strict(),
 ]);
-const restPath = /^\/api\/(?:(?:sessions|approvals|mcp)(?:\/|\?|$)|(?:info|settings|health|desktop)(?:\?|$))/;
+const restPath = /^\/api\/(?:(?:sessions|approvals|mcp|memory)(?:\/|\?|$)|(?:info|settings|health|desktop)(?:\?|$))/;
 
 /** REST and DSH share one service and one loopback admission rule. */
 export function createHttpServer({ service, frontend }: { service: HarnessService; frontend?: FrontendTransport }) {
@@ -46,6 +47,13 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
   const detach = frontend?.attach(app.server);
   const activeStreams = new Set<AbortController>();
   registerMcpManagementRoutes(app, { manager: service.mcp });
+  registerMemoryRoutes(app, {
+    manager: service.memory,
+    resolveSessionCwd: async id => {
+      try { return (await service.getSession({ sessionId: id })).session.cwd; }
+      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
+    },
+  });
   registerBrowserRoutes(app, { manager: service.browsers, closeOnServerClose: false,
     hasSession: async id => { await service.getSession({ sessionId: id }); return true; } });
   registerDesktopRoutes(app, service.desktops, { resolveSession: async id => {

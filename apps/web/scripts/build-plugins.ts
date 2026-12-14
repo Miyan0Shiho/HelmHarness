@@ -22,6 +22,11 @@ const plugins = [
     outfile: 'src/mcp/client.bundle.js',
     id: '@helmharness/mcp',
   },
+  {
+    entry: 'src/memory/client.tsx',
+    outfile: 'src/memory/client.bundle.js',
+    id: '@helmharness/memory',
+  },
 ] as const
 
 for (const plugin of plugins) {

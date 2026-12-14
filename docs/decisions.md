@@ -1,5 +1,21 @@
 # 决定记录
 
+## 2026-12-14 · v0.3.0 范围与长期记忆归属
+
+用户确认[v0.3.0 开发需求](work/v0.3.0.md)。单个 Agent 跨会话积累经验应当在独立使用时就能成立，因此长期记忆归 HelmHarness，模块负责记忆生命周期、来源和作用域约束。TimeHelm 后续负责多 Agent 之间的协调及共享策略。本版保持单 Agent，无需常驻服务或独立部署记忆系统。
+
+## 2026-12-14 · v0.3.0 M1 长期记忆采用 Codex 架构移植与确定性作用域隔离
+
+对比引入第三方记忆插件（如 MemOS）与移植 OpenAI Codex 开源两阶段记忆流水线（`codex-rs/memories/`，commit `8b7448bd`，Apache-2.0），经用户确认采用后者：避免对外部 beta 插件效果与删除传播语义的不可控依赖，同时直接复用成熟的两阶段提取/巩固架构、租约/退避状态机与经验证的提示词约束，不重复做零起点实验。
+
+相对 Codex 原版做了四项刻意工程取舍：
+- **SQLite + FTS5/子串混合检索替代本地 git 工作树**：记忆独立存放于 `memories.sqlite`（与 `goals.sqlite` 同模式，无独立部署），用内容哈希计算 Phase 2 增/改/删差异，补齐中文与代码标识符检索。
+- **单次无工具模型调用替代整理子 Agent**：符合 v0.3.0 不引入 Subagent 的边界，由结构化校验（`v1`、固定四段标题、字节上限、已删来源指针拦截）兜底。
+- **确定性 `(userId, agentId, projectScope)` 分区隔离**：弥补 Codex 全局单份摘要在多项目与多身份隔离上的不足；Git worktree 通过 `.git` 与 `commondir` 归并回主仓库，使分叉与 worktree 继承同项目记忆而不跨项目/跨身份泄露。
+- **防回流与立即擦除**：删除会话记忆时立即擦除当前摘要中的对应指针行、关闭该会话自动提取并置签名失效；Phase 1 渲染历史时省略 `memory_read`/`memory_search` 结果与 `<helm-mem-citation>` 块，阻断已删记忆经后续阅读会话被重新提取。主开关默认关闭（可通过设置或 `HELMHARNESS_MEMORY_ENABLED=1` 开启），保持既有回归零扰动。
+
+细节见[长期记忆模块](../apps/server/src/memory/README.md)与[选型调研](research/long-term-memory/02-adopt-existing-solution.md)。
+
 ## 2026-12-12 · 纠正、分叉与只读审查
 
 纠正必须绑定用户看到的运行。提交时临时查询最新运行会让迟到的请求改变另一轮任务。检查也要放在异步准备结束后，否则旧审批可能在取消动作之后才登记。普通工具和 JavaScript 子调用共用登记入口，相关反例见 [Runtime 回归](../packages/runtime/test/steering.test.ts)。
