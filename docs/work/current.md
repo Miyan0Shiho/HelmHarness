@@ -1,6 +1,6 @@
 # 工作状态
 
-更新：2026-12-14。当前工作树 `/Users/liuminxuan/.gemini/antigravity/worktrees/HelmHarness/helmharness_v030_development`，分支 `helmharness_v030_development`（基线 `e993394`，已整合 M1 并完成 M2–M6 与全量集成回归）；主仓库 `v0.1.0` / `v0.2.0` 标签保留，无远端、未推送或发布。
+更新：2026-12-14。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`，分支 `codex/execution-workflows`（已快进合入 `helmharness_v030_development` 并建立本地 `v0.3.0` 标签）；`v0.1.0` / `v0.2.0` / `v0.3.0` 本地标签保留，无远端推送或公开发布。
 
 ## v0.3.0 全量交付与受控验收（M1–M6 + E1–E6 集成回归）
 
@@ -30,7 +30,7 @@
 
 - 本轮全部验收与 M6 评估使用受控 Provider，**零付费真实模型/Search/Fetch/余额 API 调用**；受控证据证明内核、协议、工具、权限、持久化、渲染与界面链路，不代替真实模型自主规划或自然语言交付质量评测。
 - 未在本次无头会话中重跑依赖物理 TCC 桌面的 `desktop-real-backend.ts` 与 `scripts/desktop/verify-native.mjs --act`（保留 v0.2.0 实机证据）；未验证 Safari/Firefox、触屏、读屏或非 macOS 操作系统。
-- 后续工作按 [v0.3.0 范围](v0.3.0.md) 原则上冻结新增功能，待用户决定是否授权一轮有预算上限的真实模型自然任务评估或合并至主分支。
+- 后续工作按 [v0.3.0 范围](v0.3.0.md) 原则上冻结新增功能，转向真实使用、可靠性、性能和体验打磨；如需真实模型自然任务评估，待另行授权。
 
 ## v0.3.0 M1 长期记忆系统（原始整合明细）
 
