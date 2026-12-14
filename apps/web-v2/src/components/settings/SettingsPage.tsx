@@ -5,6 +5,11 @@ import {
   Quote,
   Plus,
   Check,
+  Copy,
+  Eye,
+  EyeOff,
+  ChevronRight,
+  RotateCcw,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import {
@@ -90,12 +95,23 @@ export function GeneralSection() {
   const density = useUiStore(s => s.density);
   const setDensity = useUiStore(s => s.setDensity);
   const info = useSystemStore(s => s.info);
+  const [copiedPath, setCopiedPath] = useState(false);
 
   const themes: { id: ThemePreference; label: string }[] = [
     { id: 'light', label: '浅色' },
     { id: 'dark', label: '深色' },
     { id: 'system', label: '跟随系统' },
   ];
+
+  const copyWorkspace = async () => {
+    if (!info?.defaultWorkspace) return;
+    try {
+      await navigator.clipboard.writeText(info.defaultWorkspace);
+      setCopiedPath(true);
+      toast.success('已复制默认工作区路径');
+      setTimeout(() => setCopiedPath(false), 1500);
+    } catch { /* ignore */ }
+  };
 
   return (
     <div className="space-y-6" data-settings-general>
@@ -106,9 +122,9 @@ export function GeneralSection() {
         </p>
       </div>
 
-      <div className="divide-y divide-[var(--hh-border)] border-t border-[var(--hh-border)]">
-        {/* Visual Theme Preview Cards */}
-        <section className="py-5 space-y-3">
+      {/* Visual Theme Preview Cards */}
+      <section className="rounded-[10px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)]/55 p-4 space-y-4">
+        <div className="space-y-3">
           <div>
             <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">主题外观</div>
             <div className="text-[12px] text-[var(--hh-text-tertiary)] mt-0.5">选择界面配色风格</div>
@@ -125,8 +141,8 @@ export function GeneralSection() {
                   className={clsx(
                     'group text-left p-2 rounded-[8px] border transition-colors cursor-pointer space-y-2',
                     active
-                      ? 'border-[var(--hh-border-focus)] bg-[var(--hh-bg-subtle)]'
-                      : 'border-[var(--hh-border)] hover:border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)]',
+                      ? 'border-[var(--hh-border-focus)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-sm)]'
+                      : 'border-[var(--hh-border)] hover:border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)]/70',
                   )}
                 >
                   <ThemeThumbnail mode={item.id} />
@@ -140,14 +156,14 @@ export function GeneralSection() {
               );
             })}
           </div>
-        </section>
+        </div>
 
-        <section className="py-4 flex items-center justify-between gap-4">
+        <div className="pt-4 border-t border-[var(--hh-border)] flex items-center justify-between gap-4">
           <div>
             <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">阅读密度</div>
             <div className="text-[12px] text-[var(--hh-text-tertiary)] mt-0.5">调整对话流的行距与留白</div>
           </div>
-          <div className="inline-flex items-center p-0.5 rounded-[7px] bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)]">
+          <div className="inline-flex items-center p-0.5 rounded-[7px] bg-[var(--hh-bg-muted)]">
             <button
               type="button"
               onClick={() => setDensity('comfortable')}
@@ -173,52 +189,127 @@ export function GeneralSection() {
               紧凑
             </button>
           </div>
-        </section>
+        </div>
+      </section>
 
-        {info && (
-          <section className="py-4 space-y-3 text-[12px]">
-            <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">本机服务</div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-2.5 gap-x-8 text-[var(--hh-text-secondary)]">
-              <div className="space-y-0.5">
-                <div className="text-[11px] text-[var(--hh-text-tertiary)]">默认工作区</div>
-                <div className="font-mono text-[var(--hh-text-primary)] break-all">{info.defaultWorkspace}</div>
-              </div>
-              <div className="space-y-0.5">
-                <div className="text-[11px] text-[var(--hh-text-tertiary)]">当前模型</div>
-                <div className="font-mono text-[var(--hh-text-primary)]">{info.model}</div>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-[var(--hh-text-tertiary)]">运行模式</span>
-                <Badge tone={info.demo ? 'warn' : 'ok'}>{info.demo ? '演示模式' : '本地服务'}</Badge>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-[var(--hh-text-tertiary)]">密钥状态</span>
-                <Badge tone={info.configured ? 'ok' : 'warn'}>{info.configured ? '已配置' : '未配置'}</Badge>
-              </div>
+      {info && (
+        <section className="rounded-[10px] border border-[var(--hh-border)] divide-y divide-[var(--hh-border)] text-[12px]">
+          <div className="px-4 py-3 flex items-center justify-between gap-4">
+            <span className="text-[var(--hh-text-secondary)] shrink-0">默认工作区</span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-mono text-[var(--hh-text-primary)] truncate max-w-[340px]" title={info.defaultWorkspace}>
+                {info.defaultWorkspace}
+              </span>
+              <button
+                type="button"
+                onClick={() => { void copyWorkspace(); }}
+                title="复制路径"
+                className="p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
+              >
+                {copiedPath ? <Check className="w-3.5 h-3.5 text-[var(--hh-ok)]" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
             </div>
-          </section>
-        )}
-
-        <section className="py-4 space-y-3 text-[12px]">
-          <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">快捷键</div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-2 gap-x-8 text-[var(--hh-text-secondary)]">
-            <div className="flex items-center justify-between"><span>快速筛选会话</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘K</kbd></div>
-            <div className="flex items-center justify-between"><span>新建会话</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘N</kbd></div>
-            <div className="flex items-center justify-between"><span>收起/展开左侧栏</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘B</kbd></div>
-            <div className="flex items-center justify-between"><span>收起/展开工作台</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘⇧B</kbd></div>
-            <div className="flex items-center justify-between"><span>打开设置</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘,</kbd></div>
-            <div className="flex items-center justify-between"><span>发送 / 换行</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">Enter / ⇧Enter</kbd></div>
+          </div>
+          <div className="px-4 py-3 flex items-center justify-between gap-4">
+            <span className="text-[var(--hh-text-secondary)]">当前模型</span>
+            <span className="font-mono text-[var(--hh-text-primary)]">{info.model}</span>
+          </div>
+          <div className="px-4 py-3 flex items-center justify-between gap-4">
+            <span className="text-[var(--hh-text-secondary)]">运行状态</span>
+            <div className="flex items-center gap-2">
+              <Badge tone={info.demo ? 'warn' : 'ok'}>{info.demo ? '演示模式' : '本地服务'}</Badge>
+              <Badge tone={info.configured ? 'ok' : 'neutral'}>{info.configured ? '密钥就绪' : '未配置密钥'}</Badge>
+            </div>
           </div>
         </section>
-      </div>
+      )}
+
+      <section className="space-y-2.5 text-[12px]">
+        <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">快捷键</div>
+        <div className="rounded-[10px] border border-[var(--hh-border)] px-4 py-3 grid grid-cols-1 sm:grid-cols-2 gap-y-2.5 gap-x-8 text-[var(--hh-text-secondary)]">
+          <div className="flex items-center justify-between"><span>快速筛选会话</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘K</kbd></div>
+          <div className="flex items-center justify-between"><span>新建会话</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘N</kbd></div>
+          <div className="flex items-center justify-between"><span>收起/展开左侧栏</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘B</kbd></div>
+          <div className="flex items-center justify-between"><span>收起/展开工作台</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘⇧B</kbd></div>
+          <div className="flex items-center justify-between"><span>打开设置</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘,</kbd></div>
+          <div className="flex items-center justify-between"><span>发送 / 换行</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">Enter / ⇧Enter</kbd></div>
+        </div>
+      </section>
     </div>
   );
 }
 
-const EFFORT_OPTIONS: readonly { readonly value: ReasoningEffort; readonly label: string }[] = [
-  { value: 'low', label: '低 · 响应更快' },
-  { value: 'high', label: '高 · 深入推理' },
-  { value: 'max', label: '最大 · 深度规划' },
+interface ProviderPreset {
+  readonly id: 'deepseek' | 'openai' | 'openrouter' | 'ollama' | 'custom';
+  readonly label: string;
+  readonly baseUrl: string;
+  readonly defaultModel: string;
+  readonly models: readonly string[];
+  readonly contextWindow: number;
+  readonly maxOutputTokens: number;
+}
+
+const PROVIDER_PRESETS: readonly ProviderPreset[] = [
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com',
+    defaultModel: 'deepseek-chat',
+    models: ['deepseek-flash', 'deepseek-chat', 'deepseek-reasoner'],
+    contextWindow: 1_048_576,
+    maxOutputTokens: 8192,
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-5.4',
+    models: ['gpt-5.4', 'gpt-5-mini', 'o3'],
+    contextWindow: 400_000,
+    maxOutputTokens: 16384,
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'anthropic/claude-sonnet-4',
+    models: ['anthropic/claude-sonnet-4', 'openai/gpt-5.4', 'deepseek/deepseek-r1'],
+    contextWindow: 200_000,
+    maxOutputTokens: 8192,
+  },
+  {
+    id: 'ollama',
+    label: '本地 Ollama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: 'qwen3:32b',
+    models: ['qwen3:32b', 'deepseek-r1:32b', 'llama3.3'],
+    contextWindow: 131_072,
+    maxOutputTokens: 8192,
+  },
+];
+
+function detectPresetId(baseUrl: string): ProviderPreset['id'] {
+  const norm = baseUrl.trim().replace(/\/+$/, '').toLowerCase();
+  for (const p of PROVIDER_PRESETS) {
+    if (norm === p.baseUrl.toLowerCase() || (p.id === 'deepseek' && norm.includes('api.deepseek.com'))) {
+      return p.id;
+    }
+  }
+  return 'custom';
+}
+
+function hostFromUrl(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+const EFFORT_SEGMENTS: readonly { readonly value: ReasoningEffort; readonly label: string; readonly hint: string }[] = [
+  { value: 'low', label: '低', hint: '响应快' },
+  { value: 'high', label: '高', hint: '深入推理' },
+  { value: 'max', label: '最大', hint: '深度规划' },
 ];
 
 export function ModelSection() {
@@ -229,6 +320,8 @@ export function ModelSection() {
 
   const [form, setForm] = useState<ProviderSettings | null>(settings?.provider ?? null);
   const [keyInput, setKeyInput] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [busy, setBusy] = useState<'save' | 'clear' | null>(null);
   const [savedHint, setSavedHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -236,6 +329,38 @@ export function ModelSection() {
   useEffect(() => {
     if (settings) setForm({ ...settings.provider });
   }, [settings]);
+
+  const isDirty = Boolean(
+    form &&
+    settings &&
+    (keyInput.trim() !== '' ||
+      form.baseUrl.trim() !== settings.provider.baseUrl ||
+      form.model.trim() !== settings.provider.model ||
+      form.reasoningEffort !== settings.provider.reasoningEffort ||
+      Number(form.contextWindow) !== settings.provider.contextWindow ||
+      Number(form.maxOutputTokens) !== settings.provider.maxOutputTokens),
+  );
+
+  const applyPreset = (preset: ProviderPreset) => {
+    if (!form) return;
+    setSavedHint(null);
+    setError(null);
+    setForm({
+      ...form,
+      baseUrl: preset.baseUrl,
+      model: preset.models.includes(form.model) ? form.model : preset.defaultModel,
+      contextWindow: preset.contextWindow,
+      maxOutputTokens: preset.maxOutputTokens,
+    });
+  };
+
+  const handleReset = () => {
+    if (!settings) return;
+    setForm({ ...settings.provider });
+    setKeyInput('');
+    setError(null);
+    setSavedHint(null);
+  };
 
   const handleSave = async () => {
     if (!form || !settings) return;
@@ -254,6 +379,7 @@ export function ModelSection() {
       });
       const originChanged = prev.provider.baseUrl !== next.provider.baseUrl;
       setKeyInput('');
+      setShowKey(false);
       const msg = prev.hasApiKey && !next.hasApiKey && originChanged
         ? '服务地址已变更，请重新填写 API 密钥'
         : '设置已保存';
@@ -275,7 +401,7 @@ export function ModelSection() {
     } catch (err) {
       setError(describeError(err));
     } finally {
-      setBusy(null);
+      setBusy(false ? null : null);
     }
   };
 
@@ -283,149 +409,279 @@ export function ModelSection() {
     return (
       <div className="space-y-4">
         <div className="hh-skeleton h-6 w-32" />
-        <div className="hh-skeleton h-9 w-full" />
-        <div className="hh-skeleton h-9 w-full" />
+        <div className="hh-skeleton h-16 w-full rounded-[10px]" />
+        <div className="hh-skeleton h-40 w-full rounded-[10px]" />
         <Button size="xs" variant="ghost" onClick={() => { void refresh(); }}>重试加载</Button>
       </div>
     );
   }
 
+  const activePresetId = detectPresetId(form.baseUrl);
+  const activePreset = PROVIDER_PRESETS.find(p => p.id === activePresetId) ?? null;
+
   const credLabel = !settings.hasApiKey
     ? '未配置'
     : settings.credentialSource === 'saved'
-      ? '已保存在本机'
-      : '来自环境变量';
+      ? '本机已保存'
+      : '环境变量';
 
   return (
     <div className="space-y-6" data-settings-model>
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h2 className="text-[18px] font-semibold m-0 tracking-tight">模型与密钥</h2>
-          <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
-            配置模型服务地址、密钥与推理参数。
-          </p>
-        </div>
-        {info?.demo && <Badge tone="warn">演示模式</Badge>}
+      <div>
+        <h2 className="text-[18px] font-semibold m-0 tracking-tight">模型与密钥</h2>
+        <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
+          选择模型服务商、配置访问密钥与默认推理深度。
+        </p>
       </div>
 
-      {!settings.hasApiKey && !info?.demo && (
-        <div className="pl-3 border-l-2 border-[var(--hh-warn)] py-1 text-[12px] text-[var(--hh-warn)]">
-          尚未配置 API 密钥，保存后即可开始对话。
-        </div>
-      )}
-
-      <div className="divide-y divide-[var(--hh-border)] border-t border-[var(--hh-border)]">
-        <section className="py-5 space-y-4">
-          <div className="space-y-1.5">
-            <label htmlFor="hh-origin" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">服务地址</label>
-            <Input
-              id="hh-origin"
-              data-setting-origin
-              value={form.baseUrl}
-              onChange={e => setForm({ ...form, baseUrl: e.target.value })}
-              placeholder="https://api.deepseek.com"
-            />
-            <p className="m-0 text-[11px] text-[var(--hh-text-tertiary)]">更改地址后需重新绑定密钥</p>
+      {/* Active Connection Overview Banner */}
+      <div className="rounded-[10px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)]/65 px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="font-mono text-[13px] font-semibold text-[var(--hh-text-primary)]">
+              {settings.provider.model}
+            </span>
+            <span className="text-[var(--hh-border-strong)]">·</span>
+            <span className="font-mono text-[12px] text-[var(--hh-text-secondary)] truncate">
+              {hostFromUrl(settings.provider.baseUrl)}
+            </span>
           </div>
+          <div className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
+            窗口 {formatTokenWindowHint(settings.provider.contextWindow)} · 输出上限 {formatTokenWindowHint(settings.provider.maxOutputTokens)}
+          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {info?.demo && <Badge tone="warn">演示模式</Badge>}
+          <Badge tone={settings.hasApiKey ? 'ok' : 'warn'}>{credLabel}</Badge>
+        </div>
+      </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <label htmlFor="hh-apikey" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">API 密钥</label>
-              <Badge tone={settings.hasApiKey ? 'ok' : 'neutral'}>{credLabel}</Badge>
-            </div>
-            <div className="flex items-center gap-2">
+      {/* Group 1: Provider Connection & API Key */}
+      <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-4">
+        <div className="space-y-2">
+          <div className="text-[12px] font-medium text-[var(--hh-text-secondary)]">服务商预设</div>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {PROVIDER_PRESETS.map(preset => {
+              const selected = activePresetId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => applyPreset(preset)}
+                  className={clsx(
+                    'h-7 px-2.5 rounded-[6px] text-[12px] transition-colors cursor-pointer border',
+                    selected
+                      ? 'bg-[var(--hh-primary)] text-[var(--hh-primary-fg)] border-transparent font-medium'
+                      : 'bg-[var(--hh-bg-surface)] text-[var(--hh-text-secondary)] border-[var(--hh-border)] hover:border-[var(--hh-border-strong)] hover:text-[var(--hh-text-primary)]',
+                  )}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+            <span
+              className={clsx(
+                'h-7 px-2.5 inline-flex items-center rounded-[6px] text-[12px] border',
+                activePresetId === 'custom'
+                  ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)] border-[var(--hh-border-strong)] font-medium'
+                  : 'border-transparent text-[var(--hh-text-tertiary)]',
+              )}
+            >
+              {activePresetId === 'custom' ? '自定义兼容接口' : '或自定义地址'}
+            </span>
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="hh-origin" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">服务地址</label>
+          <Input
+            id="hh-origin"
+            data-setting-origin
+            value={form.baseUrl}
+            onChange={e => setForm({ ...form, baseUrl: e.target.value })}
+            placeholder="https://api.deepseek.com"
+            className="font-mono"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label htmlFor="hh-apikey" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">API 密钥</label>
+            <span className="text-[11px] text-[var(--hh-text-tertiary)]">仅保存本机，切换地址需重绑</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
               <Input
                 id="hh-apikey"
                 data-setting-apikey
-                type="password"
+                type={showKey ? 'text' : 'password'}
                 autoComplete="new-password"
                 value={keyInput}
                 onChange={e => setKeyInput(e.target.value)}
-                placeholder={settings.hasApiKey ? '已保存，输入新密钥可替换' : '输入 API 密钥'}
+                placeholder={settings.hasApiKey ? '已保存，输入新密钥可替换' : 'sk-...'}
+                className="pr-9 font-mono"
               />
-              <Button
-                size="md"
-                variant="outline"
-                data-setting-clear-key
-                disabled={busy !== null || !settings.hasApiKey}
-                onClick={() => { void handleClear(); }}
-              >
-                {busy === 'clear' ? '清除中…' : '清除密钥'}
-              </Button>
+              {keyInput && (
+                <button
+                  type="button"
+                  onClick={() => setShowKey(v => !v)}
+                  aria-label={showKey ? '隐藏密钥' : '显示密钥'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+                >
+                  {showKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              )}
             </div>
+            <Button
+              size="md"
+              variant="outline"
+              data-setting-clear-key
+              disabled={busy !== null || !settings.hasApiKey}
+              onClick={() => { void handleClear(); }}
+            >
+              {busy === 'clear' ? '清除中…' : '清除密钥'}
+            </Button>
           </div>
-        </section>
+        </div>
+      </section>
 
-        <section className="py-5 space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <label htmlFor="hh-model" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">模型名称</label>
-              <Input
-                id="hh-model"
-                data-setting-model
-                value={form.model}
-                onChange={e => setForm({ ...form, model: e.target.value })}
-              />
+      {/* Group 2: Model Selection & Reasoning Effort */}
+      <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-4">
+        <div className="space-y-1.5">
+          <label htmlFor="hh-model" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">模型名称</label>
+          <Input
+            id="hh-model"
+            data-setting-model
+            value={form.model}
+            onChange={e => setForm({ ...form, model: e.target.value })}
+            className="font-mono"
+          />
+          {activePreset && (
+            <div className="flex items-center gap-1.5 flex-wrap pt-1">
+              {activePreset.models.map(m => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setForm({ ...form, model: m })}
+                  className={clsx(
+                    'px-2 py-0.5 rounded-[5px] font-mono text-[11px] cursor-pointer transition-colors',
+                    form.model === m
+                      ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)] font-medium'
+                      : 'bg-[var(--hh-bg-subtle)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)]',
+                  )}
+                >
+                  {m}
+                </button>
+              ))}
             </div>
-            <div className="space-y-1.5">
-              <label htmlFor="hh-effort" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">默认推理强度</label>
-              <SelectField
-                id="hh-effort"
-                dataAttr="data-setting-effort"
-                value={form.reasoningEffort}
-                onValueChange={val => setForm({ ...form, reasoningEffort: val })}
-                options={EFFORT_OPTIONS}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label htmlFor="hh-ctx" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">上下文窗口</label>
-                {form.contextWindow > 0 && (
+          )}
+        </div>
+
+        {/* 3-Way Segmented Reasoning Effort Control */}
+        <div className="space-y-1.5">
+          <div className="text-[12px] font-medium text-[var(--hh-text-secondary)]">默认推理强度</div>
+          <div
+            data-setting-effort
+            className="grid grid-cols-3 gap-2"
+          >
+            {EFFORT_SEGMENTS.map(seg => {
+              const active = form.reasoningEffort === seg.value;
+              return (
+                <button
+                  key={seg.value}
+                  type="button"
+                  onClick={() => setForm({ ...form, reasoningEffort: seg.value })}
+                  className={clsx(
+                    'px-3 py-2 rounded-[8px] border text-left transition-colors cursor-pointer',
+                    active
+                      ? 'border-[var(--hh-border-focus)] bg-[var(--hh-bg-subtle)] text-[var(--hh-text-primary)]'
+                      : 'border-[var(--hh-border)] bg-[var(--hh-bg-surface)] text-[var(--hh-text-secondary)] hover:border-[var(--hh-border-strong)]',
+                  )}
+                >
+                  <div className="text-[13px] font-medium">{seg.label}</div>
+                  <div className="text-[11px] text-[var(--hh-text-tertiary)] mt-0.5">{seg.hint}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Collapsible Advanced Token Budgets (Progressive Disclosure) */}
+        <div className="pt-2 border-t border-[var(--hh-border)]">
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen(v => !v)}
+            className="w-full flex items-center justify-between py-1 text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] cursor-pointer transition-colors"
+          >
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <ChevronRight className={clsx('w-3.5 h-3.5 text-[var(--hh-text-tertiary)] transition-transform', advancedOpen && 'rotate-90')} />
+              <span>高级参数</span>
+            </span>
+            <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
+              上下文 {formatTokenWindowHint(form.contextWindow)} · 输出上限 {formatTokenWindowHint(form.maxOutputTokens)}
+            </span>
+          </button>
+
+          {advancedOpen && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 hh-animate-in">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="hh-ctx" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">上下文窗口</label>
                   <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
                     {formatTokenWindowHint(form.contextWindow)} tokens
                   </span>
-                )}
+                </div>
+                <Input
+                  id="hh-ctx"
+                  type="number"
+                  value={form.contextWindow}
+                  onChange={e => setForm({ ...form, contextWindow: Number(e.target.value) })}
+                  className="tabular-nums font-mono"
+                />
               </div>
-              <Input
-                id="hh-ctx"
-                type="number"
-                value={form.contextWindow}
-                onChange={e => setForm({ ...form, contextWindow: Number(e.target.value) })}
-                className="tabular-nums"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label htmlFor="hh-maxout" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">最大输出上限</label>
-                {form.maxOutputTokens > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="hh-maxout" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">最大输出上限</label>
                   <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
                     {formatTokenWindowHint(form.maxOutputTokens)} tokens
                   </span>
-                )}
+                </div>
+                <Input
+                  id="hh-maxout"
+                  type="number"
+                  value={form.maxOutputTokens}
+                  onChange={e => setForm({ ...form, maxOutputTokens: Number(e.target.value) })}
+                  className="tabular-nums font-mono"
+                />
               </div>
-              <Input
-                id="hh-maxout"
-                type="number"
-                value={form.maxOutputTokens}
-                onChange={e => setForm({ ...form, maxOutputTokens: Number(e.target.value) })}
-                className="tabular-nums"
-              />
             </div>
-          </div>
+          )}
+        </div>
+      </section>
 
-          {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+      {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
 
-          <div className="flex items-center justify-end gap-3 pt-2">
-            {savedHint && (
-              <span role="status" className="text-[12px] text-[var(--hh-text-tertiary)]">
-                {savedHint}
-              </span>
-            )}
-            <Button size="md" variant="primary" data-setting-save disabled={busy !== null} onClick={() => { void handleSave(); }}>
-              {busy === 'save' ? '保存中…' : '保存更改'}
+      {/* Dirty-State Save Bar */}
+      <div className="flex items-center justify-between gap-3 pt-1">
+        <span role="status" className="text-[12px] text-[var(--hh-text-tertiary)]">
+          {savedHint ?? (isDirty ? '有未保存的更改' : '配置已是最新')}
+        </span>
+        <div className="flex items-center gap-2">
+          {isDirty && (
+            <Button size="md" variant="ghost" disabled={busy !== null} onClick={handleReset}>
+              <RotateCcw className="w-3.5 h-3.5" /> 还原
             </Button>
-          </div>
-        </section>
+          )}
+          <Button
+            size="md"
+            variant="primary"
+            data-setting-save
+            disabled={busy !== null || !isDirty}
+            onClick={() => { void handleSave(); }}
+          >
+            {busy === 'save' ? '保存中…' : '保存更改'}
+          </Button>
+        </div>
       </div>
     </div>
   );
@@ -565,7 +821,7 @@ export function MemorySection() {
       {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
 
       {status && (
-        <section className="py-4 border-t border-[var(--hh-border)] space-y-3.5">
+        <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-3.5">
           <div className="flex items-center justify-between gap-4">
             <div>
               <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">启用长期记忆</div>
@@ -580,7 +836,7 @@ export function MemorySection() {
               onCheckedChange={checked => { void toggleGlobal({ enabled: checked }); }}
             />
           </div>
-          <div className="flex items-center gap-6 pt-1 text-[12px] text-[var(--hh-text-secondary)] flex-wrap">
+          <div className="flex items-center gap-6 pt-3 border-t border-[var(--hh-border)] text-[12px] text-[var(--hh-text-secondary)] flex-wrap">
             <label className="flex items-center gap-2 cursor-pointer">
               <Switch
                 aria-label="允许自动整理"
@@ -603,9 +859,8 @@ export function MemorySection() {
         </section>
       )}
 
-      {/* Project Memory Summary rendered with MarkdownView */}
       {sessions.length > 0 && (
-        <section className="py-4 border-t border-[var(--hh-border)] space-y-3">
+        <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-3">
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <span className="text-[13px] font-medium text-[var(--hh-text-primary)]">项目记忆摘要</span>
             <SelectField
@@ -641,17 +896,16 @@ export function MemorySection() {
         </section>
       )}
 
-      {/* Extracted Memory Entries */}
-      <section className="py-4 border-t border-[var(--hh-border)] space-y-2.5">
+      <section className="space-y-2.5">
         <h3 className="text-[13px] font-medium text-[var(--hh-text-primary)] m-0">
           记忆条目 · {outputs.length}
         </h3>
         {outputs.length === 0 ? (
           <div className="py-2 text-[12px] text-[var(--hh-text-tertiary)]">暂无记录</div>
         ) : (
-          <div className="divide-y divide-[var(--hh-border)]">
+          <div className="rounded-[10px] border border-[var(--hh-border)] divide-y divide-[var(--hh-border)]">
             {outputs.map(out => (
-              <div key={out.sessionId} className="py-3 space-y-2">
+              <div key={out.sessionId} className="p-4 space-y-2">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
                     <span className="text-[13px] font-medium text-[var(--hh-text-primary)]">{out.slug || '会话记录'}</span>
@@ -739,8 +993,7 @@ export function MemorySection() {
         )}
       </section>
 
-      {/* Manual Notes */}
-      <section className="py-4 border-t border-[var(--hh-border)] space-y-3">
+      <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-3">
         <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">手工笔记 · {notes.length}</div>
         <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
           <SelectField
@@ -762,7 +1015,7 @@ export function MemorySection() {
           </Button>
         </div>
         {notes.length > 0 && (
-          <div className="divide-y divide-[var(--hh-border)]">
+          <div className="divide-y divide-[var(--hh-border)] pt-1">
             {notes.map(n => {
               const kind = formatMemoryKind(n.kind);
               return (
@@ -790,11 +1043,10 @@ export function MemorySection() {
         )}
       </section>
 
-      {/* Danger Zone */}
-      <section className="py-4 border-t border-[var(--hh-border)] flex items-center justify-between gap-3">
+      <section className="rounded-[10px] border border-[var(--hh-err-border)] bg-[var(--hh-err-bg)]/40 px-4 py-3.5 flex items-center justify-between gap-3">
         <div>
           <div className="text-[13px] font-medium text-[var(--hh-err)]">清空全部记忆</div>
-          <div className="text-[12px] text-[var(--hh-text-tertiary)] mt-0.5">删除所有记忆条目、摘要和笔记，不影响对话记录</div>
+          <div className="text-[12px] text-[var(--hh-text-secondary)] mt-0.5">删除所有记忆条目、摘要和笔记，不影响对话记录</div>
         </div>
         <Button size="sm" variant="danger" onClick={() => setConfirmClear(true)}>清空全部</Button>
       </section>

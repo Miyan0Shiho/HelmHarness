@@ -4,14 +4,14 @@ import { clsx } from 'clsx';
 import { useUiStore, type WorkbenchTab } from '../../stores/ui-store.ts';
 import { clampPx, RIGHTBAR_MIN } from '../../lib/layout.ts';
 import { WorkspaceTab } from './WorkspaceTab.tsx';
-import { FilesArtifactsTab } from './FilesArtifactsTab.tsx';
+import { SourcesTab } from './SourcesTab.tsx';
 import { BrowserTab } from './BrowserTab.tsx';
 import { CheckpointsTab } from './CheckpointsTab.tsx';
 import { ObservabilityTab } from './ObservabilityTab.tsx';
 
 const PRIMARY_TABS: readonly { readonly id: Exclude<WorkbenchTab, 'observability'>; readonly label: string }[] = [
   { id: 'workspace', label: '工作区' },
-  { id: 'files', label: '文件成果' },
+  { id: 'sources', label: '来源' },
   { id: 'browser', label: '浏览器' },
   { id: 'checkpoints', label: '恢复点' },
 ];
@@ -161,8 +161,8 @@ export function RightWorkbench({
       {/* Active Body */}
       <div className="flex-1 min-h-0 overflow-hidden">
         {workbench.tab === 'workspace' && <WorkspaceTab sessionId={sessionId} revision={revision} />}
-        {workbench.tab === 'files' && (
-          <FilesArtifactsTab sessionId={sessionId} revision={revision} onFilesMutated={onFilesMutated} />
+        {workbench.tab === 'sources' && (
+          <SourcesTab sessionId={sessionId} onFilesMutated={onFilesMutated} />
         )}
         {workbench.tab === 'browser' && <BrowserTab sessionId={sessionId} />}
         {workbench.tab === 'checkpoints' && <CheckpointsTab sessionId={sessionId} revision={revision} />}

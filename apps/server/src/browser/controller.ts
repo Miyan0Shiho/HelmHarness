@@ -568,6 +568,25 @@ export class BrowserController {
     return { ...observation, control: 'agent', revision: this.#revision };
   }
 
+  async resizeViewport(width: number, height: number): Promise<BrowserPageState> {
+    this.#ensureOpen();
+    if (!this.#launched) throw new BrowserControlError('not-launched', 'Browser was not launched.');
+    if (this.#control === 'draining' || this.#control === 'releasing') {
+      throw new BrowserControlError('transitioning', 'Viewport resize cannot run during control handover.');
+    }
+    const clampedW = Math.max(320, Math.min(1920, Math.round(width)));
+    const clampedH = Math.max(240, Math.min(1200, Math.round(height)));
+    const current = this.#driver.viewport();
+    if (current.width === clampedW && current.height === clampedH) {
+      return await this.pageState();
+    }
+    if (this.#driver.resizeViewport) {
+      await this.#driver.resizeViewport(clampedW, clampedH);
+      this.#revision += 1;
+    }
+    return await this.pageState();
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;

@@ -92,7 +92,7 @@ function messageOf(error: unknown): string {
 export class BrowserSession {
   readonly #options: BrowserSessionOptions;
   readonly #clock: () => number;
-  readonly #viewport: BrowserViewport;
+  #viewport: BrowserViewport;
   readonly #tools: BrowserToolRegistry;
   #controller: BrowserController | null = null;
   #status: BrowserStatus = 'stopped';
@@ -326,6 +326,12 @@ export class BrowserSession {
     switch (action.kind) {
       case 'start': {
         try {
+          if (action.viewport) {
+            this.#viewport = {
+              width: Math.max(320, Math.min(1920, Math.round(action.viewport.width))),
+              height: Math.max(240, Math.min(1200, Math.round(action.viewport.height))),
+            };
+          }
           const view = await this.start();
           return this.#accept(action.requestId, view);
         } catch (error) {
@@ -335,6 +341,8 @@ export class BrowserSession {
       case 'close':
         await this.close();
         return this.#accept(action.requestId, this.#cached);
+      case 'resize':
+        return await this.#resize(action);
       case 'takeover':
         return await this.#takeover(action);
       case 'release':
@@ -420,7 +428,26 @@ export class BrowserSession {
     }
   }
 
-  async #humanAction(action: Exclude<BrowserAction, { kind: 'start' | 'close' | 'takeover' | 'release' }>): Promise<BrowserActionResponse> {
+  async #resize(action: Extract<BrowserAction, { kind: 'resize' }>): Promise<BrowserActionResponse> {
+    const width = Math.max(320, Math.min(1920, Math.round(action.width)));
+    const height = Math.max(240, Math.min(1200, Math.round(action.height)));
+    this.#viewport = { width, height };
+    const controller = this.#controller;
+    if (this.#status !== 'ready' || controller === null) {
+      return this.#accept(action.requestId, this.#cached);
+    }
+    this.#invalidateFrameGate();
+    try {
+      await controller.resizeViewport(width, height);
+      return this.#accept(action.requestId, await this.#publishAndRead());
+    } catch (error) {
+      await this.#publish();
+      const mapped = controlError(error);
+      return this.#reject(action.requestId, mapped.code, mapped.message);
+    }
+  }
+
+  async #humanAction(action: Exclude<BrowserAction, { kind: 'start' | 'close' | 'resize' | 'takeover' | 'release' }>): Promise<BrowserActionResponse> {
     const view = await this.#requireReady(action.requestId, action.revision);
     if ('error' in view) return view.error;
     if (view.view.control !== 'human') {

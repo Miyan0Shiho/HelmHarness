@@ -81,6 +81,7 @@ function abortError(signal: AbortSignal): Error {
  */
 export class PlaywrightDriver implements BrowserDriver {
   readonly #options: PlaywrightDriverOptions;
+  #viewport: { width: number; height: number };
   #context: BrowserContext | null = null;
   #profile: string | null = null;
   #closed = false;
@@ -101,6 +102,7 @@ export class PlaywrightDriver implements BrowserDriver {
 
   constructor(options: PlaywrightDriverOptions = {}) {
     this.#options = options;
+    this.#viewport = { ...(options.viewport ?? DEFAULT_VIEWPORT) };
   }
 
   async launch(): Promise<void> {
@@ -112,7 +114,7 @@ export class PlaywrightDriver implements BrowserDriver {
     const context = await chromium.launchPersistentContext(this.#profile, {
       channel: this.#options.channel ?? 'chrome',
       headless: this.#options.headless ?? true,
-      viewport: this.#options.viewport ?? DEFAULT_VIEWPORT,
+      viewport: this.#viewport,
       deviceScaleFactor: 1,
       locale: 'en-US',
       timezoneId: 'UTC',
@@ -154,7 +156,26 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   viewport(): { width: number; height: number } {
-    return this.#options.viewport ?? DEFAULT_VIEWPORT;
+    return { ...this.#viewport };
+  }
+
+  async resizeViewport(width: number, height: number): Promise<void> {
+    const clampedWidth = Math.max(320, Math.min(1920, Math.round(width)));
+    const clampedHeight = Math.max(240, Math.min(1200, Math.round(height)));
+    if (this.#viewport.width === clampedWidth && this.#viewport.height === clampedHeight) return;
+    this.#viewport = { width: clampedWidth, height: clampedHeight };
+    if (!this.#launched || this.#closed) return;
+    for (const page of this.#pages.keys()) {
+      if (page.isClosed()) continue;
+      try {
+        await page.setViewportSize({ width: clampedWidth, height: clampedHeight });
+      } catch {
+        // Ignore pages closing concurrently.
+      }
+    }
+    if (this.#streaming) {
+      await this.#restartScreencast();
+    }
   }
 
   async snapshot(): Promise<BrowserSnapshot> {

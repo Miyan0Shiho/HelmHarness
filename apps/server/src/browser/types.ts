@@ -153,6 +153,7 @@ export interface BrowserDriver {
   closed(): boolean;
   profileDirectory(): string;
   viewport(): { readonly width: number; readonly height: number };
+  resizeViewport?(width: number, height: number): Promise<void>;
 
   snapshot(): Promise<BrowserSnapshot>;
   screenshot(): Promise<BrowserScreenshot>;

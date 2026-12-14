@@ -62,6 +62,7 @@ export function App() {
   const workflow = useSessionsStore(s => s.workflow);
   const goal = useSessionsStore(s => s.goal);
   const sessionFiles = useSessionsStore(s => s.sessionFiles);
+  const sessionArtifacts = useSessionsStore(s => s.sessionArtifacts);
   const streamingContent = useSessionsStore(s => s.streamingContent);
   const streamingReasoning = useSessionsStore(s => s.streamingReasoning);
   const liveTools = useSessionsStore(s => s.liveTools);
@@ -350,6 +351,7 @@ export function App() {
                     workspacePath={activeSession?.cwd}
                     loadingSession={loadingSession}
                     messages={messages}
+                    artifacts={sessionArtifacts}
                     checkpoint={checkpoint}
                     activity={activity}
                     streamingContent={streamingContent}

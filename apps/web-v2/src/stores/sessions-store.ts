@@ -6,6 +6,7 @@ import {
   deleteSession,
   fetchGoal,
   fetchSession,
+  fetchSessionArtifacts,
   fetchSessionFiles,
   fetchSessions,
   fetchWorkflow,
@@ -23,6 +24,7 @@ import type {
   GoalView,
   HistoryMessage,
   SessionActivity,
+  SessionArtifactRecord,
   SessionFileRecord,
   SessionRecord,
   StoredRuntimeEvent,
@@ -81,6 +83,7 @@ interface SessionsState {
   workflow: WorkflowView | null;
   goal: GoalView | null;
   sessionFiles: SessionFileRecord[];
+  sessionArtifacts: SessionArtifactRecord[];
   lastSeq: number;
   streamStatus: 'idle' | 'connecting' | 'connected' | 'reconnecting';
   loadingSession: boolean;
@@ -382,6 +385,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     workflow: null,
     goal: null,
     sessionFiles: [],
+    sessionArtifacts: [],
     lastSeq: 0,
     streamStatus: 'idle',
     loadingSession: false,
@@ -434,6 +438,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           workflow: null,
           goal: null,
           sessionFiles: [],
+          sessionArtifacts: [],
           lastSeq: 0,
           streamStatus: 'idle',
           loadingSession: false,
@@ -465,11 +470,12 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       });
 
       try {
-        const [view, workflow, goal, filesRes] = await Promise.all([
+        const [view, workflow, goal, filesRes, artifactsRes] = await Promise.all([
           fetchSession(sessionId, abort.signal),
           fetchWorkflow(sessionId, abort.signal).catch(() => null),
           fetchGoal(sessionId, abort.signal).catch(() => null),
           fetchSessionFiles(sessionId, abort.signal).catch(() => ({ files: [] })),
+          fetchSessionArtifacts(sessionId, abort.signal).catch(() => ({ artifacts: [] })),
         ]);
         if (gen !== loadGeneration || abort.signal.aborted) return;
 
@@ -482,6 +488,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           workflow,
           goal,
           sessionFiles: filesRes.files,
+          sessionArtifacts: artifactsRes.artifacts,
           lastSeq: view.lastSeq,
           loadingSession: false,
           sessionError: null,
@@ -506,11 +513,12 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       if (!id) return;
       const gen = loadGeneration;
       try {
-        const [view, workflow, goal, filesRes] = await Promise.all([
+        const [view, workflow, goal, filesRes, artifactsRes] = await Promise.all([
           fetchSession(id),
           fetchWorkflow(id).catch(() => null),
           fetchGoal(id).catch(() => null),
           fetchSessionFiles(id).catch(() => ({ files: [] })),
+          fetchSessionArtifacts(id).catch(() => ({ artifacts: [] })),
         ]);
         if (gen !== loadGeneration || get().activeSessionId !== id) return;
         set(prev => ({
@@ -522,6 +530,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           workflow: workflow ?? prev.workflow,
           goal: goal ?? prev.goal,
           sessionFiles: filesRes.files,
+          sessionArtifacts: artifactsRes.artifacts,
           lastSeq: Math.max(prev.lastSeq, view.lastSeq),
         }));
       } catch {

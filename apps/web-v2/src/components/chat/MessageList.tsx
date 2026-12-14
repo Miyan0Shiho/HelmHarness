@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
+  ChevronLeft,
   AlertTriangle,
   Target,
   FileText,
@@ -9,12 +10,20 @@ import {
   Check,
   ArrowDown,
   Plus,
+  Eye,
+  Download,
+  ExternalLink,
 } from 'lucide-react';
 import { clsx } from 'clsx';
-import type { CompactionCheckpoint, HistoryMessage, SessionActivity } from '../../api/types.ts';
+import {
+  artifactDownloadUrl,
+  artifactPreviewPageUrl,
+  artifactPreviewPdfUrl,
+} from '../../api/endpoints.ts';
+import type { CompactionCheckpoint, HistoryMessage, SessionActivity, SessionArtifactRecord } from '../../api/types.ts';
 import type { CompactionBanner, LiveToolEntry } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
-import { formatTokens, pathBasename } from '../../lib/format.ts';
+import { formatBytes, formatTokens, pathBasename } from '../../lib/format.ts';
 import { Badge, Button, HelmMark, ModalDialog } from '../ui/primitives.tsx';
 import { MarkdownView } from './MarkdownView.tsx';
 import { ToolTimeline, buildToolNodes } from './ToolTimeline.tsx';
@@ -138,6 +147,150 @@ function CopyMessageButton({ content }: { readonly content: string }) {
   );
 }
 
+function InlineDeliverablesStrip({
+  sessionId,
+  artifacts,
+}: {
+  readonly sessionId: string;
+  readonly artifacts: readonly SessionArtifactRecord[];
+}) {
+  const [selected, setSelected] = useState<SessionArtifactRecord | null>(null);
+  const [pageIdx, setPageIdx] = useState(0);
+
+  useEffect(() => {
+    if (!selected || selected.previewPages.length <= 1) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft') setPageIdx(p => Math.max(0, p - 1));
+      else if (e.key === 'ArrowRight') setPageIdx(p => Math.min(selected.previewPages.length - 1, p + 1));
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected]);
+
+  if (artifacts.length === 0) return null;
+
+  return (
+    <>
+      <div
+        data-inline-deliverables
+        className="pt-2 border-t border-[var(--hh-border)] space-y-2"
+      >
+        <div className="text-[11px] font-medium text-[var(--hh-text-tertiary)]">
+          已生成结果 · {artifacts.length}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {artifacts.map(art => (
+            <div
+              key={art.artifactId}
+              data-artifact-item={art.artifactId}
+              className="rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] px-3 py-2.5 flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FileText className="w-4 h-4 text-[var(--hh-text-secondary)] shrink-0" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[13px] font-medium text-[var(--hh-text-primary)] truncate">{art.title}</span>
+                    <Badge tone="neutral">{art.format.toUpperCase()}</Badge>
+                  </div>
+                  <div className="text-[11px] font-mono text-[var(--hh-text-tertiary)] truncate">
+                    {art.fileName} · {formatBytes(art.sizeBytes)}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                {art.previewPages.length > 0 && (
+                  <button
+                    type="button"
+                    data-artifact-preview-btn={art.artifactId}
+                    onClick={() => { setSelected(art); setPageIdx(0); }}
+                    title="预览"
+                    className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>预览</span>
+                  </button>
+                )}
+                <a
+                  href={artifactDownloadUrl(sessionId, art.artifactId)}
+                  download={art.fileName}
+                  title="导出下载"
+                  className="inline-flex items-center justify-center w-7 h-7 rounded-[6px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                </a>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <ModalDialog
+        open={selected !== null}
+        onOpenChange={open => { if (!open) setSelected(null); }}
+        title={selected?.title ?? '成果预览'}
+        description={selected ? `${selected.fileName} · ${formatBytes(selected.sizeBytes)}` : undefined}
+        maxWidth="max-w-4xl"
+        footer={
+          selected && (
+            <div className="w-full flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                {selected.previewPages.length > 1 && (
+                  <>
+                    <Button size="xs" variant="outline" disabled={pageIdx <= 0} onClick={() => setPageIdx(p => Math.max(0, p - 1))}>
+                      <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                    </Button>
+                    <span className="text-[12px] tabular-nums text-[var(--hh-text-secondary)]">
+                      {pageIdx + 1} / {selected.previewPages.length}
+                    </span>
+                    <Button size="xs" variant="outline" disabled={pageIdx >= selected.previewPages.length - 1} onClick={() => setPageIdx(p => Math.min(selected.previewPages.length - 1, p + 1))}>
+                      下一页 <ChevronRight className="w-3.5 h-3.5" />
+                    </Button>
+                  </>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {selected.previewPdfPath && (
+                  <a
+                    href={artifactPreviewPdfUrl(sessionId, selected.artifactId)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--hh-border-strong)] text-[12px] text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" /> 打开 PDF
+                  </a>
+                )}
+                <a
+                  href={artifactDownloadUrl(sessionId, selected.artifactId)}
+                  download={selected.fileName}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] bg-[var(--hh-primary)] text-[var(--hh-primary-fg)] hover:bg-[var(--hh-primary-hover)] text-[12px] font-medium"
+                >
+                  <Download className="w-3.5 h-3.5" /> 导出原文件
+                </a>
+              </div>
+            </div>
+          )
+        }
+      >
+        {selected && selected.previewPages.length > 0 && (
+          <div className="space-y-3">
+            {selected.changeSummary && (
+              <p className="m-0 text-[12px] text-[var(--hh-text-secondary)]">{selected.changeSummary}</p>
+            )}
+            <div className="flex items-center justify-center bg-[var(--hh-bg-subtle)] rounded-[8px] p-4 min-h-[320px]">
+              <img
+                data-artifact-preview-img
+                src={artifactPreviewPageUrl(sessionId, selected.artifactId, pageIdx)}
+                alt={`${selected.title} 第 ${pageIdx + 1} 页`}
+                className="max-h-[66vh] max-w-full object-contain rounded shadow-[var(--hh-shadow-sm)]"
+              />
+            </div>
+          </div>
+        )}
+      </ModalDialog>
+    </>
+  );
+}
+
 const QUICK_STARTERS = [
   { label: '梳理项目结构', prompt: '先浏览当前工作区的目录结构，总结核心模块和入口文件。' },
   { label: '审查未提交改动', prompt: '检查当前工作区的未提交代码变更，指出潜在风险与边界问题。' },
@@ -149,6 +302,7 @@ export function MessageList({
   workspacePath,
   loadingSession = false,
   messages,
+  artifacts = [],
   checkpoint,
   activity,
   streamingContent,
@@ -166,6 +320,7 @@ export function MessageList({
   readonly workspacePath?: string;
   readonly loadingSession?: boolean;
   readonly messages: readonly HistoryMessage[];
+  readonly artifacts?: readonly SessionArtifactRecord[];
   readonly checkpoint: CompactionCheckpoint | null;
   readonly activity: SessionActivity;
   readonly streamingContent: string;
@@ -388,6 +543,11 @@ export function MessageList({
                 </div>
               )}
             </div>
+          )}
+
+          {/* Inline Session Deliverables — shown naturally after conversation output */}
+          {sessionId && artifacts.length > 0 && !isRunning && (
+            <InlineDeliverablesStrip sessionId={sessionId} artifacts={artifacts} />
           )}
 
           {steerNotice && (

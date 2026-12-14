@@ -2,7 +2,7 @@ import { create } from 'zustand';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export type MainView = 'chat' | 'extensions' | 'settings';
-export type WorkbenchTab = 'workspace' | 'files' | 'browser' | 'checkpoints' | 'observability';
+export type WorkbenchTab = 'workspace' | 'sources' | 'browser' | 'checkpoints' | 'observability';
 export type ExtensionsTab = 'mcp' | 'skills' | 'hooks' | 'toolchain';
 export type SettingsTab = 'general' | 'model' | 'memory';
 
@@ -149,7 +149,11 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   getWorkbench(sessionId) {
     if (!sessionId) return { open: false, tab: 'workspace' };
-    return get().workbenchBySession[sessionId] ?? { open: false, tab: 'workspace' };
+    const stored = get().workbenchBySession[sessionId];
+    if (!stored) return { open: false, tab: 'workspace' };
+    // Migrate legacy persisted 'files' tab key cleanly to 'sources'
+    const tab = (stored.tab as string) === 'files' ? 'sources' : stored.tab;
+    return { open: stored.open, tab };
   },
 
   setWorkbenchOpen(sessionId, open) {

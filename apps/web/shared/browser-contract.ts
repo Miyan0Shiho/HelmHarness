@@ -136,6 +136,14 @@ interface BrowserPageRef extends BrowserRevisionRef {
 /** Start the per-Session browser (idempotent while starting/ready). */
 export interface BrowserStartAction extends BrowserActionBase {
   readonly kind: 'start'
+  readonly viewport?: BrowserViewport
+}
+
+/** Resize the controlled browser viewport to match the host panel or a preset. */
+export interface BrowserResizeAction extends BrowserActionBase {
+  readonly kind: 'resize'
+  readonly width: number
+  readonly height: number
 }
 
 /** Stop the browser and release its pages. */
@@ -224,6 +232,7 @@ export interface BrowserScrollAction extends BrowserActionBase, BrowserPageRef {
 export type BrowserAction =
   | BrowserStartAction
   | BrowserCloseAction
+  | BrowserResizeAction
   | BrowserTakeoverAction
   | BrowserReleaseAction
   | BrowserNavigateAction
@@ -243,6 +252,7 @@ export type BrowserActionKind = BrowserAction['kind']
 export const BROWSER_ACTION_KINDS = [
   'start',
   'close',
+  'resize',
   'takeover',
   'release',
   'navigate',
@@ -369,8 +379,14 @@ export function isBrowserAction(value: unknown): value is BrowserAction {
   if (!isNonEmptyString(value['requestId'])) return false
   switch (value['kind']) {
     case 'start':
+      return value['viewport'] === undefined
+        || (isRecord(value['viewport'])
+          && isPositiveInteger(value['viewport']['width'])
+          && isPositiveInteger(value['viewport']['height']))
     case 'close':
       return true
+    case 'resize':
+      return isPositiveInteger(value['width']) && isPositiveInteger(value['height'])
     case 'takeover':
     case 'release':
       return isNonNegativeInteger(value['revision'])

@@ -239,18 +239,18 @@ async function main() {
     await page.screenshot({ path: join(outDir, '04-workbench-workspace-preview.png') });
     checks.workspaceTabPreview = true;
 
-    // 4b. Files & Artifacts tab -> attach workspace ref
-    await page.locator('[data-workbench-tab="files"]').click();
-    await page.locator('[data-files-artifacts-tab]').waitFor({ state: 'visible' });
-    await page.locator('[data-files-artifacts-tab] input:not([type="file"])').fill('README.md');
-    await page.locator('[data-files-artifacts-tab] button:has-text("引用")').click();
-    await page.locator('[data-session-file]').first().waitFor({ state: 'visible' });
-    await page.locator('[data-composer-attachments]').waitFor({ state: 'visible' });
-    checks.filesArtifactsTab = true;
+    // 4b. Sources tab -> automatically surfaces hello-v040.txt without upload form or manual path input
+    await page.locator('[data-workbench-tab="sources"]').click();
+    await page.locator('[data-sources-tab]').waitFor({ state: 'visible' });
+    await page.locator('[data-source-file="hello-v040.txt"]').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('[data-sources-tab] input').count(), 0, 'Sources tab must have zero upload/path form inputs');
+    await page.screenshot({ path: join(outDir, '04b-workbench-sources.png') });
+    checks.sourcesTab = true;
 
     // 4c. Browser tab
     await page.locator('[data-workbench-tab="browser"]').click();
     await page.locator('[data-browser-tab]').waitFor({ state: 'visible' });
+    await page.screenshot({ path: join(outDir, '04c-workbench-browser.png') });
     checks.browserTab = true;
 
     // 4d. Checkpoints tab -> confirm checkpoint for hello-v040.txt exists

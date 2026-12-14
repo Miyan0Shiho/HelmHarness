@@ -83,6 +83,7 @@ export function Composer({
   const saveSettings = useSystemStore(s => s.saveSettings);
   const openView = useUiStore(s => s.openView);
   const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
+  const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
   const pendingInsert = useUiStore(s => s.pendingComposerInsert);
   const queueComposerInsert = useUiStore(s => s.queueComposerInsert);
 
@@ -483,7 +484,10 @@ export function Composer({
                   <FileText className="w-3 h-3 text-[var(--hh-text-tertiary)] shrink-0" />
                   <button
                     type="button"
-                    onClick={() => openWorkbenchTab(sessionId, 'files')}
+                    onClick={() => {
+                      if (file.workspaceRelPath) openWorkspaceFile(sessionId, file.workspaceRelPath);
+                      else openWorkbenchTab(sessionId, 'sources');
+                    }}
                     className="truncate hover:underline cursor-pointer"
                     title={file.workspaceRelPath ?? file.originalName}
                   >
