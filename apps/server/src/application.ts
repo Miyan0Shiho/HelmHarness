@@ -4,7 +4,8 @@ import { createWebFrontend } from '../../web/server/frontend.ts';
 import { BackendFailure, type FrontendBackend } from '../../web/server/backend.ts';
 import { jsonValueSchema } from '../../web/server/contracts.ts';
 import { createDemoProvider } from './demo-provider.ts';
-import { createHttpServer } from './http.ts';
+import { createHttpServer, type FrontendTransport } from './http.ts';
+import { createStaticWebFrontend } from './static-web.ts';
 import { createLocalRequestPolicy } from './request-policy.ts';
 import { createHarnessService, type CreateServiceOptions } from './service.ts';
 import type { HarnessService } from './service-contract.ts';
@@ -18,6 +19,7 @@ export interface ApplicationOptions {
   readonly dataDir: string;
   readonly workspace: string;
   readonly webRoot: string;
+  readonly webMode?: 'dsh' | 'static';
   readonly demo?: boolean;
   readonly environment?: NodeJS.ProcessEnv;
   readonly providerFactory?: CreateServiceOptions['providerFactory'];
@@ -51,31 +53,37 @@ export async function createApplication(options: ApplicationOptions) {
         : options.demo ? { providerFactory: createDemoProvider } : {}),
     });
     const permitted = createLocalRequestPolicy();
-    backend = options.backendFactory(service);
-    const activeBackend = backend;
-    const transportBackend: FrontendBackend = {
-      async call(method, payload, callOptions) {
-        try { return await activeBackend.call(method, payload, callOptions); }
-        catch (error) { throw transportFailure(error); }
-      },
-      openStream(method, payload, streamOptions) {
-        try { return activeBackend.openStream(method, payload, streamOptions); }
-        catch (error) { throw transportFailure(error); }
-      },
-    };
-    const frontend = createWebFrontend({
-      packageRoot: resolve(options.webRoot, 'node_modules'), distDir: resolve(options.webRoot, 'dist'),
-      backend: transportBackend,
-      allowRequest: request => {
-        if (request.secFetchSite === 'cross-site') return false;
-        return permitted({ headers: {
-          ...(request.host === undefined ? {} : { host: request.host }),
-          ...(request.origin === undefined ? {} : { origin: request.origin }),
-        } });
-      },
-    });
+    let frontend: FrontendTransport;
+    if (options.webMode === 'static') {
+      frontend = createStaticWebFrontend({ distDir: resolve(options.webRoot, 'dist') });
+    } else {
+      backend = options.backendFactory(service);
+      const activeBackend = backend;
+      const transportBackend: FrontendBackend = {
+        async call(method, payload, callOptions) {
+          try { return await activeBackend.call(method, payload, callOptions); }
+          catch (error) { throw transportFailure(error); }
+        },
+        openStream(method, payload, streamOptions) {
+          try { return activeBackend.openStream(method, payload, streamOptions); }
+          catch (error) { throw transportFailure(error); }
+        },
+      };
+      frontend = createWebFrontend({
+        packageRoot: resolve(options.webRoot, 'node_modules'), distDir: resolve(options.webRoot, 'dist'),
+        backend: transportBackend,
+        allowRequest: request => {
+          if (request.secFetchSite === 'cross-site') return false;
+          return permitted({ headers: {
+            ...(request.host === undefined ? {} : { host: request.host }),
+            ...(request.origin === undefined ? {} : { origin: request.origin }),
+          } });
+        },
+      });
+    }
     const app = createHttpServer({ service, frontend });
     const activeService = service;
+    const activeBackendRef = backend;
     let closing: Promise<void> | undefined;
     return {
       app, service: activeService,
@@ -91,7 +99,7 @@ export async function createApplication(options: ApplicationOptions) {
               app.server.closeIdleConnections();
             }),
             Promise.resolve().then(() => app.close()),
-            Promise.resolve().then(() => activeBackend.dispose?.()),
+            Promise.resolve().then(() => activeBackendRef?.dispose?.()),
           ]);
           // Keep storage open until every owner has finished its cleanup.
           try {

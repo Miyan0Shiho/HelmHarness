@@ -14,6 +14,30 @@ import type { BrowserSessionManager } from './browser/index.ts';
 import type { DesktopManager } from './desktop/index.ts';
 import type { ReviewTarget } from './workflows/index.ts';
 import type { WorkflowProfile } from './workflow-profile.ts';
+import type { InstructionDiagnostic, SkillDiagnostic, SkillNameConflict, SkillSource } from './instructions/index.ts';
+
+export interface InstructionsView {
+  readonly cwd: string;
+  readonly projectRoot: string;
+  readonly agents: readonly {
+    readonly path: string;
+    readonly scope: string;
+    readonly bytes: number;
+  }[];
+  readonly agentsDiagnostics: readonly InstructionDiagnostic[];
+  readonly skills: readonly {
+    readonly name: string;
+    readonly description: string;
+    readonly source: SkillSource;
+    readonly path: string;
+  }[];
+  readonly skillDiagnostics: readonly SkillDiagnostic[];
+  readonly skillConflicts: readonly SkillNameConflict[];
+  readonly activatedSkills: readonly {
+    readonly name: string;
+    readonly source: SkillSource;
+  }[];
+}
 
 export type SettingsView = ReturnType<SettingsStore['view']>;
 
@@ -56,6 +80,8 @@ export type GoalControlInput = {
 export type ServiceNotification =
   | { readonly kind: 'event'; readonly record: StoredRuntimeEvent }
   | { readonly kind: 'session-created'; readonly session: SessionRecord }
+  | { readonly kind: 'session-updated'; readonly session: SessionRecord }
+  | { readonly kind: 'session-deleted'; readonly sessionId: string }
   | { readonly kind: 'settings-changed'; readonly settings: SettingsView };
 
 /** Application operations shared by the REST and DSH wire adapters. */
@@ -67,12 +93,16 @@ export interface HarnessService {
   readonly checkpoints: CheckpointManagementApi;
   readonly browsers: BrowserSessionManager;
   readonly desktops: DesktopManager;
+  readonly protectedPaths: readonly string[];
   info(): ServiceInfo;
   settings(): SettingsView;
   updateSettings(input: unknown): SettingsView;
   createSession(input: { readonly sessionId?: string; readonly cwd?: string; readonly title?: string }): Promise<SessionRecord>;
+  renameSession(input: { readonly sessionId: string; readonly title: string }): Promise<SessionRecord>;
+  deleteSession(input: { readonly sessionId: string }): Promise<void>;
   listSessions(): Promise<readonly SessionRecord[]>;
   getSession(input: { readonly sessionId: string }): Promise<SessionView>;
+  getInstructions(input: { readonly sessionId?: string; readonly cwd?: string }): Promise<InstructionsView>;
   events(input: { readonly sessionId: string; readonly afterSeq?: number; readonly limit?: number }): Promise<readonly StoredRuntimeEvent[]>;
   getGoal(input: { readonly sessionId: string }): Promise<GoalView>;
   controlGoal(input: GoalControlInput): Promise<GoalView>;

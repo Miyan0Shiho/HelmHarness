@@ -16,6 +16,7 @@ import { registerObservabilityRoutes } from './observability/index.ts';
 import { DEEPSEEK_VISION_MODELS } from '@helmharness/runtime';
 import { registerBrowserRoutes } from './browser/index.ts';
 import { registerDesktopRoutes } from './desktop/index.ts';
+import { registerWorkspaceRoutes } from './workspace/index.ts';
 import { ReviewTargetSchema, WorkflowError } from './workflows/index.ts';
 
 export interface FrontendTransport {
@@ -39,7 +40,9 @@ const GoalControl = z.discriminatedUnion('action', [
   z.object({ action: z.literal('budget'), goalId: Id,
     expectedRevision: z.number().int().positive(), maxRounds: z.number().int().min(1).max(1000) }).strict(),
 ]);
-const restPath = /^\/api\/(?:(?:sessions|approvals|mcp|memory|hooks|files)(?:\/|\?|$)|(?:info|settings|health|desktop)(?:\?|$))/;
+const RenameSession = z.object({ title: z.string().trim().min(1).max(200) }).strict();
+const InstructionsQuery = z.object({ cwd: z.string().min(1).max(4096).optional() });
+const restPath = /^\/api\/(?:(?:sessions|approvals|mcp|memory|hooks|files)(?:\/|\?|$)|(?:info|settings|health|desktop|instructions)(?:\?|$))/;
 
 /** REST and DSH share one service and one loopback admission rule. */
 export function createHttpServer({ service, frontend }: { service: HarnessService; frontend?: FrontendTransport }) {
@@ -87,6 +90,13 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     try { return (await service.getSession({ sessionId: id })).session; }
     catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
   } });
+  registerWorkspaceRoutes(app, {
+    resolveSessionCwd: async id => {
+      try { return (await service.getSession({ sessionId: id })).session.cwd; }
+      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
+    },
+    protectedPaths: service.protectedPaths,
+  });
 
   app.addHook('onRequest', async (request, reply) => {
     if (!permitted(request.raw) || request.headers['sec-fetch-site'] === 'cross-site') {
@@ -136,6 +146,21 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     });
   });
   app.get('/api/sessions/:id', async request => service.getSession({ sessionId: SessionParams.parse(request.params).id }));
+  app.patch('/api/sessions/:id', async request => service.renameSession({
+    sessionId: SessionParams.parse(request.params).id,
+    title: RenameSession.parse(request.body).title,
+  }));
+  app.delete('/api/sessions/:id', async request => {
+    await service.deleteSession({ sessionId: SessionParams.parse(request.params).id });
+    return { ok: true };
+  });
+  app.get('/api/sessions/:id/instructions', async request => service.getInstructions({
+    sessionId: SessionParams.parse(request.params).id,
+  }));
+  app.get('/api/instructions', async request => {
+    const query = InstructionsQuery.parse(request.query);
+    return service.getInstructions(query.cwd === undefined ? {} : { cwd: query.cwd });
+  });
   app.get('/api/sessions/:id/goal', async request => service.getGoal({ sessionId: SessionParams.parse(request.params).id }));
   app.post('/api/sessions/:id/goal/control', async request => service.controlGoal({
     sessionId: SessionParams.parse(request.params).id, ...GoalControl.parse(request.body),

@@ -32,7 +32,7 @@ import { restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
 import {
-  ServiceFailure, type HarnessService, type ServiceNotification, type SessionView,
+  ServiceFailure, type HarnessService, type InstructionsView, type ServiceNotification, type SessionView,
 } from './service-contract.ts';
 
 interface RuntimeEntry {
@@ -45,6 +45,8 @@ interface RuntimeEntry {
 interface SessionResources {
   createTools(): ToolRegistry;
   readonly instructions: InstructionSource;
+  readonly agents: AgentsResolver;
+  readonly skills: SkillLibrary;
   close(): Promise<void>;
 }
 
@@ -104,23 +106,19 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     dataDir: options.dataDir,
     ...(options.hooks?.initialConfig === undefined ? {} : { initialConfig: options.hooks.initialConfig }),
   });
+  const serviceProtectedPaths = [
+    resolve(options.dataDir),
+    join(defaultWorkspace, '.env'),
+    join(defaultWorkspace, '.helmharness'),
+    ...(options.protectedPaths ?? []),
+  ];
   const files = new FileArtifactManager({
     dataDir: options.dataDir,
-    protectedPaths: [
-      resolve(options.dataDir),
-      join(defaultWorkspace, '.env'),
-      join(defaultWorkspace, '.helmharness'),
-      ...(options.protectedPaths ?? []),
-    ],
+    protectedPaths: serviceProtectedPaths,
   });
   const checkpoints = new CheckpointManager({
     dataDir: options.dataDir,
-    protectedPaths: [
-      resolve(options.dataDir),
-      join(defaultWorkspace, '.env'),
-      join(defaultWorkspace, '.helmharness'),
-      ...(options.protectedPaths ?? []),
-    ],
+    protectedPaths: serviceProtectedPaths,
   });
   const mcp = new McpManagement({
     store: new McpConfigStore({ dataDir: options.dataDir }),
@@ -252,6 +250,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const memoryTools = memory.toolsForSession({ sessionId: id, cwd: record.cwd });
       const fileTools = createFileTools({ manager: files, sessionId: id, cwd: record.cwd });
       extensions = {
+        agents,
+        skills,
         createTools() {
           // A new Runtime gets the current endpoint, while durable session
           // resources remain alive. Pending approvals keep their old registry.
@@ -365,6 +365,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
 
   const service: HarnessService = {
     browsers, desktops, memory, hooks, files, checkpoints,
+    protectedPaths: serviceProtectedPaths,
     mcp: {
       serversView: () => mcp.serversView(),
       sessionView: id => mcp.sessionView(id),
@@ -396,7 +397,110 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       void hooks.fireSessionStart({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
       return record;
     },
+    async renameSession({ sessionId, title }) {
+      ensureOpen();
+      const updated = await store.renameSession(sessionId, title);
+      if (updated === null) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+      notify({ kind: 'session-updated', session: updated });
+      return updated;
+    },
+    async deleteSession({ sessionId }) {
+      return admitted(() => locked(sessionId, async () => {
+        const record = await session(sessionId);
+        const snapshot = await store.loadSession(sessionId);
+        if (snapshot.activeRun !== null || entries.get(sessionId)?.compaction != null) {
+          throw new ServiceFailure('SESSION_BUSY', 'Stop the active run or compaction before deleting this session.', 409);
+        }
+        const entry = entries.get(sessionId);
+        if (entry !== undefined) {
+          entries.delete(sessionId);
+          try { await entry.runtime.close(); }
+          finally { entry.unsubscribe(); }
+        }
+        const ext = resources.get(sessionId);
+        if (ext !== undefined) {
+          resources.delete(sessionId);
+          await ext.close().catch(() => {});
+        }
+        await browsers.close(sessionId).catch(() => {});
+        const mcpState = await mcp.sessionView(sessionId).catch(() => null);
+        if (mcpState !== null) {
+          for (const srv of mcpState.servers) {
+            if (srv.status.state !== 'idle') {
+              await mcp.disconnect(sessionId, srv.config.id).catch(() => {});
+            }
+          }
+        }
+        void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
+        await store.deleteSession(sessionId);
+        notify({ kind: 'session-deleted', sessionId });
+      }));
+    },
     async listSessions() { ensureOpen(); return store.listSessions(); },
+    async getInstructions({ sessionId, cwd }): Promise<InstructionsView> {
+      ensureOpen();
+      let resolvedCwd: string;
+      let existingExt: SessionResources | undefined;
+      if (sessionId !== undefined) {
+        const record = await session(sessionId);
+        resolvedCwd = record.cwd;
+        existingExt = resources.get(sessionId);
+      } else {
+        resolvedCwd = cwd !== undefined ? workspacePath(cwd) : defaultWorkspace;
+      }
+      const root = projectRoot(resolvedCwd);
+      let agents: AgentsResolver;
+      let skills: SkillLibrary;
+      if (existingExt !== undefined) {
+        agents = existingExt.agents;
+        skills = existingExt.skills;
+      } else {
+        agents = new AgentsResolver({
+          workspaceRoot: root, cwd: resolvedCwd,
+          userInstructionFiles: options.instructions?.userInstructionFiles ?? [],
+        });
+        const projectDirectories = [root, ...(root === resolvedCwd ? [] : [resolvedCwd])];
+        skills = new SkillLibrary({
+          workspaceRoot: root,
+          directories: [
+            ...(options.instructions?.userSkillDirectories ?? []).map(path => ({ path, source: 'user' as const })),
+            ...projectDirectories.flatMap(path => [
+              { path: join(path, '.agent', 'skills'), source: 'project' as const },
+              { path: join(path, '.agents', 'skills'), source: 'project' as const },
+            ]),
+          ],
+        });
+        if (sessionId !== undefined) {
+          const snapshot = await store.loadSession(sessionId);
+          restoreSessionSkills(snapshot.messages, skills);
+        }
+      }
+      const effective = agents.resolve(resolvedCwd);
+      const discovery = skills.discover();
+      const activated = skills.activated();
+      return {
+        cwd: resolvedCwd,
+        projectRoot: root,
+        agents: effective.files.map(file => ({
+          path: file.path,
+          scope: file.scope,
+          bytes: Buffer.byteLength(file.content, 'utf8'),
+        })),
+        agentsDiagnostics: effective.diagnostics,
+        skills: discovery.records.map(skill => ({
+          name: skill.name,
+          description: skill.description,
+          source: skill.source,
+          path: skill.skillPath,
+        })),
+        skillDiagnostics: discovery.diagnostics,
+        skillConflicts: discovery.conflicts,
+        activatedSkills: activated.map(item => ({
+          name: item.name,
+          source: item.source,
+        })),
+      };
+    },
     async getSession({ sessionId }): Promise<SessionView> {
       ensureOpen();
       const record = await session(sessionId);

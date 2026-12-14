@@ -1,6 +1,34 @@
 # 工作状态
 
-更新：2026-12-14。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness`，分支 `codex/execution-workflows`（已快进合入 `helmharness_v030_development` 并建立本地 `v0.3.0` 标签）；`v0.1.0` / `v0.2.0` / `v0.3.0` 本地标签保留，无远端推送或公开发布。
+更新：2026-12-14。当前工作分支 `frontend_redesign_v040`（派生自 `v0.3.0` 基线 `fc2b4ad`）。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness` 的 `v0.1.0` / `v0.2.0` / `v0.3.0` 本地标签保留，无远端推送或公开发布。
+
+## v0.4.0 自研前端重构（Phase 1–6 已交付，平行目录 `apps/web-v2` 就绪）
+
+需求与分阶段路线见 [v0.4.0 规格](v0.4.0.md)。本轮按用户确认的方案完成 **Phase 1–6**（平行新建 `apps/web-v2`，纯 REST + SSE 单协议、零 `@deepseek-ai/dsh-*` 依赖、统一「扩展中心」与「设置中心」、暖灰石板 + 深海青亮/暗双主题及差异化组件与微动效），保留旧 `apps/web` 与 `apps/server/src/dsh/` 不动，待用户醒来实机体验确认后再执行 Phase 7（晋升为 `apps/web` 并彻底清理旧 DSH 兼容层）。
+
+### 已交付改动汇总
+
+- **Phase 1 后端最小配合接口（不改 `packages/runtime`）**：
+  - 工作区只读浏览：`apps/server/src/workspace/http.ts`（`GET /api/sessions/:id/workspace/{tree,file,search}`，复用 `PathGuard` 隔离与敏感路径/符号链接逃逸拦截）。
+  - 会话管理：`PATCH /api/sessions/:id`（重命名）与 `DELETE /api/sessions/:id`（运行中返回 409 `SESSION_BUSY`，空闲时清理资源与 `session_lineage` 外键后删除）。
+  - Skills 与项目规则观测：`GET /api/sessions/:id/instructions`、`GET /api/instructions`（只读返回生效的 `AGENTS.md`、已发现 Skills 与当前会话已激活 Skills）。
+  - 静态 SPA 托管与平行切换：`apps/server/src/static-web.ts` + `HELMHARNESS_WEB_APP=v2` 切换开关，新增根命令 `pnpm build:v2`、`pnpm start:v2`、`pnpm demo:v2`、`pnpm verify:v040`。
+- **Phase 2–5 全新自研前端 `apps/web-v2`**：
+  - 技术栈：React 18.3 + TypeScript 6 + Vite 6 + Tailwind CSS v4 + Radix UI Primitives + Lucide + Zustand + Shiki + KaTeX + ReactMarkdown（零 DSH/Cordis 包）。
+  - 三栏可折叠工作台：左栏工作区分组会话列表/搜索/唯一新建/重命名/删除；中栏极简顶栏 + 对话流（Markdown/Shiki/KaTeX、可折叠思考块、1.5px 竖轨工具时间线与 Code Mode 子调用分支、压缩分割线）+ 3px 琥珀条停靠式审批卡 + 统一 Composer 命令甲板（拖拽/粘贴/上传、`@` 工作区引用补全、`/` 指令与技能补全、运行中无缝 Steer 引导、停止、推理强度快切与上下文占比）；右栏 5 大上下文 Tab（工作区浏览预览 / 文件与成果内联多页预览导出 / 共享浏览器 / Checkpoints 恢复与 409 冲突展示 / Observability 运行观测与记忆三段审计）。
+  - 独立「扩展中心」（MCP 服务器 / Skills 与项目规则 / Hooks 生命周期 / 本地工具链健康状态）与「设置中心」（通用与亮暗外观 / 模型与凭据 / 长期记忆）。
+
+### 本地验证与证据（Node 26.14.0，零付费真实模型调用）
+
+- `pnpm build:v2`：`apps/web-v2` 严格 TypeScript 检查通过，生产构建通过（主包 `index.js` ~52 kB gzipped）。
+- `pnpm verify:v040`（`scripts/verification/v040-ui.ts`）：真实 Chrome Playwright 21/21 断言全通过，零控制台错误、零未捕获异常，390×844 窄屏 `scrollWidth === 390` 无横向溢出；证据与 11 张亮/暗/窄屏全流程截图保存于 `output/v0.4.0/ui-2026-12-14T09-15-37.111Z/`。
+- `node --test apps/server/tests/v040-apis.test.ts` 与全量 `pnpm check`：Runtime 79/79、Server 333/333（含新增 v0.4.0 后端单测）、三包 typecheck、164 源文件架构正负门禁与文档检查全通过。
+- **未验证范围**：使用受控 Provider 验证链路与界面，未发起真实付费模型请求；旧 `apps/web` 与 `apps/server/src/dsh/` 尚未删除（待用户实机体验后执行 Phase 7）。
+
+### 下一步（待用户确认）
+
+- 本地运行 `pnpm demo:v2`（受控无网示范）或 `pnpm start:v2`（连接已配置模型，需避开已有 4317 实例时可加 `HELMHARNESS_PORT=4319`）实机体验新前端。
+- 确认满意后，执行 [v0.4.0 规格](v0.4.0.md) Phase 7：将 `apps/web-v2` 晋升替换 `apps/web`，移除 `@deepseek-ai/dsh-*`、`apps/server/src/dsh/` 与 `vendor/dsh-web`，并更新 `ARCHITECTURE.md` 与 `docs/technology.md`。
 
 ## v0.3.0 全量交付与受控验收（M1–M6 + E1–E6 集成回归）
 

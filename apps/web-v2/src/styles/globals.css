@@ -1,0 +1,161 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+@import "./tokens.css";
+
+@layer base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+    border-color: var(--hh-border);
+  }
+
+  html, body, #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--hh-bg-canvas);
+    color: var(--hh-text-primary);
+    font-family: var(--hh-font-sans);
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  code, pre, kbd, samp {
+    font-family: var(--hh-font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--hh-border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--hh-text-tertiary);
+}
+
+/* Subtle mechanical detent animations */
+@keyframes hh-pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.84); }
+}
+
+@keyframes hh-fade-slide {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.hh-animate-in {
+  animation: hh-fade-slide var(--hh-dur-base) var(--hh-ease) both;
+}
+
+.hh-pulse-dot {
+  animation: hh-pulse-dot 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hh-animate-in,
+  .hh-pulse-dot {
+    animation: none !important;
+  }
+}
+
+/* Markdown prose rules */
+.hh-prose {
+  color: var(--hh-text-primary);
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.hh-prose > *:first-child { margin-top: 0; }
+.hh-prose > *:last-child { margin-bottom: 0; }
+.hh-prose p { margin: 0.55em 0; }
+.hh-prose h1, .hh-prose h2, .hh-prose h3, .hh-prose h4 {
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 1.1em 0 0.45em;
+  letter-spacing: -0.01em;
+}
+.hh-prose h1 { font-size: 1.35em; }
+.hh-prose h2 { font-size: 1.18em; }
+.hh-prose h3 { font-size: 1.05em; }
+.hh-prose ul, .hh-prose ol {
+  margin: 0.5em 0;
+  padding-left: 1.45em;
+}
+.hh-prose ul { list-style-type: disc; }
+.hh-prose ol { list-style-type: decimal; }
+.hh-prose li { margin: 0.22em 0; }
+.hh-prose blockquote {
+  margin: 0.7em 0;
+  padding: 0.35em 0.9em;
+  border-left: 2.5px solid var(--hh-accent-border);
+  background: var(--hh-bg-subtle);
+  border-radius: 0 6px 6px 0;
+  color: var(--hh-text-secondary);
+}
+.hh-prose a {
+  color: var(--hh-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.hh-prose hr {
+  border: 0;
+  border-top: 1px solid var(--hh-border);
+  margin: 1em 0;
+}
+.hh-prose :not(pre) > code {
+  font-size: 0.86em;
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
+  background: var(--hh-bg-subtle);
+  border: 1px solid var(--hh-border);
+  color: var(--hh-text-primary);
+}
+.hh-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  font-size: 13px;
+}
+.hh-prose th, .hh-prose td {
+  border: 1px solid var(--hh-border);
+  padding: 6px 10px;
+  text-align: left;
+}
+.hh-prose th {
+  background: var(--hh-bg-subtle);
+  font-weight: 600;
+}
+.hh-prose img {
+  max-width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--hh-border);
+}
+
+/* Shiki block overrides */
+.hh-shiki pre {
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  background: transparent !important;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.hh-shiki code {
+  font-family: var(--hh-font-mono);
+}

@@ -375,6 +375,47 @@ export class SqliteStore implements Store {
     return row === undefined ? null : sessionRecord(row);
   }
 
+  async renameSession(sessionId: string, title: string): Promise<SessionRecord | null> {
+    const id = parseInput(IdSchema, 'renameSession', sessionId);
+    const trimmed = title.trim();
+    if (trimmed.length === 0 || trimmed.length > 200) {
+      throw new RuntimeError('INVALID_INPUT', 'Session title must be between 1 and 200 characters.');
+    }
+    return this.#transaction(() => {
+      const existing = this.#db.prepare<[string], SessionRow>(
+        'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
+      ).get(id);
+      if (existing === undefined) return null;
+      const at = this.#now();
+      this.#db.prepare('UPDATE sessions SET title = ?, updated_at = ? WHERE session_id = ?').run(trimmed, at, id);
+      const updated = this.#db.prepare<[string], SessionRow>(
+        'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
+      ).get(id);
+      if (updated === undefined) throw new RuntimeError('STORE_FAILURE', 'Renamed session could not be read back.');
+      return sessionRecord(updated);
+    });
+  }
+
+  async deleteSession(sessionId: string): Promise<boolean> {
+    const id = parseInput(IdSchema, 'deleteSession', sessionId);
+    return this.#transaction(() => {
+      const existing = this.#db.prepare<[string], { session_id: string }>(
+        'SELECT session_id FROM sessions WHERE session_id = ?',
+      ).get(id);
+      if (existing === undefined) return false;
+      const active = this.#db.prepare<[string], { count: number }>(
+        "SELECT COUNT(*) AS count FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval')",
+      ).get(id);
+      if ((active?.count ?? 0) > 0) {
+        throw new RuntimeError('SESSION_BUSY', 'Stop the active run before deleting this session.');
+      }
+      // Remove child lineage pointers referencing this session as source so FK delete succeeds cleanly.
+      this.#db.prepare('DELETE FROM session_lineage WHERE source_session_id = ?').run(id);
+      const result = this.#db.prepare('DELETE FROM sessions WHERE session_id = ?').run(id);
+      return result.changes > 0;
+    });
+  }
+
   async getSessionLineage(sessionId: string): Promise<SessionLineage | null> {
     this.#assertOpen();
     const id = parseInput(IdSchema, 'getSessionLineage', sessionId);

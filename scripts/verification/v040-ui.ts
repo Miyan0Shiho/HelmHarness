@@ -1,0 +1,379 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import type { Provider } from '@helmharness/runtime';
+import { createApplication } from '../../apps/server/src/application.ts';
+import { createDshBackend } from '../../apps/server/src/dsh/index.ts';
+
+const projectRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const webV2Root = join(projectRoot, 'apps', 'web-v2');
+const stamp = new Date().toISOString().replaceAll(':', '-');
+const outDir = join(projectRoot, 'output', 'v0.4.0', `ui-${stamp}`);
+mkdirSync(outDir, { recursive: true });
+
+function makeControlledProvider(): {
+  provider: Provider;
+  releaseSlowRun: () => void;
+} {
+  let releaseSlow!: () => void;
+  let slowGate = new Promise<void>(r => { releaseSlow = r; });
+
+  const provider: Provider = {
+    id: 'v040-controlled',
+    async *stream(request, { signal }) {
+      const last = request.messages.at(-1);
+      const userTexts = request.messages.filter(m => m.role === 'user').map(m => typeof m.content === 'string' ? m.content : '');
+      const latestUser = userTexts.at(-1) ?? '';
+
+      // Tool result continuation
+      if (last?.role === 'tool') {
+        yield { type: 'reasoning', delta: '文件写入已确认完成，整理回复给用户。' };
+        yield { type: 'content', delta: '已成功将内容写入 `hello-v040.txt`，你可以在右侧工作台的「工作区」或「恢复点」查看变更与快照。' };
+        yield {
+          type: 'turn',
+          message: {
+            role: 'assistant',
+            content: '已成功将内容写入 `hello-v040.txt`，你可以在右侧工作台的「工作区」或「恢复点」查看变更与快照。',
+            reasoning: '文件写入已确认完成，整理回复给用户。',
+            toolCalls: [],
+            finishReason: 'stop',
+          },
+          usage: { promptTokens: 420, completionTokens: 64, totalTokens: 484, cachedPromptTokens: 210 },
+        };
+        return;
+      }
+
+      // Slow run for Steer + Stop test
+      if (latestUser.includes('SLOW_STEER_TEST')) {
+        yield { type: 'reasoning', delta: '正在执行长耗时分析步骤，等待可能的用户纠正…' };
+        yield { type: 'content', delta: '正在处理长任务，随时可以直接输入引导或点击停止…' };
+        await new Promise<void>((res, rej) => {
+          if (signal.aborted) { rej(signal.reason); return; }
+          const onAbort = () => rej(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+          void slowGate.then(() => { signal.removeEventListener('abort', onAbort); res(); });
+        });
+        yield {
+          type: 'turn',
+          message: {
+            role: 'assistant',
+            content: '正在处理长任务，随时可以直接输入引导或点击停止…',
+            reasoning: '正在执行长耗时分析步骤，等待可能的用户纠正…',
+            toolCalls: [],
+            finishReason: 'stop',
+          },
+          usage: { promptTokens: 300, completionTokens: 40, totalTokens: 340 },
+        };
+        return;
+      }
+
+      // Write file tool call requiring approval
+      if (latestUser.includes('WRITE_PROOF')) {
+        yield { type: 'reasoning', delta: '用户要求写入测试文件，先准备调用 write_file 工具并请求授权。' };
+        yield {
+          type: 'turn',
+          message: {
+            role: 'assistant',
+            content: '我将创建 `hello-v040.txt` 并写入验证内容，请确认授权。',
+            reasoning: '用户要求写入测试文件，先准备调用 write_file 工具并请求授权。',
+            toolCalls: [
+              {
+                id: 'call_write_v040',
+                name: 'write_file',
+                argumentsJson: JSON.stringify({ path: 'hello-v040.txt', content: 'Hello from HelmHarness v0.4.0!\n' }),
+              },
+            ],
+            finishReason: 'tool_calls',
+          },
+          usage: { promptTokens: 360, completionTokens: 52, totalTokens: 412, cachedPromptTokens: 120 },
+        };
+        return;
+      }
+
+      // Standard reply
+      yield { type: 'content', delta: '收到你的请求。这是来自 HelmHarness v0.4.0 受控服务的响应。' };
+      yield {
+        type: 'turn',
+        message: {
+          role: 'assistant',
+          content: '收到你的请求。这是来自 HelmHarness v0.4.0 受控服务的响应。',
+          reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+        usage: { promptTokens: 200, completionTokens: 30, totalTokens: 230 },
+      };
+    },
+  };
+
+  return {
+    provider,
+    releaseSlowRun: () => {
+      releaseSlow();
+      slowGate = new Promise<void>(r => { releaseSlow = r; });
+    },
+  };
+}
+
+async function main() {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'helm-v040-ui-'));
+  const dataDir = join(tempRoot, 'data');
+  const workspace = join(tempRoot, 'workspace');
+  mkdirSync(join(workspace, 'src'), { recursive: true });
+  mkdirSync(join(workspace, '.agents', 'skills', 'demo-skill'), { recursive: true });
+  mkdirSync(join(workspace, '.helmharness'), { recursive: true });
+
+  writeFileSync(join(workspace, 'README.md'), '# HelmHarness v0.4.0 Demo Workspace\n\nWelcome to the redesigned frontend.\n', 'utf8');
+  writeFileSync(join(workspace, 'src', 'index.ts'), 'export function greet(name: string): string {\n  return `Hello, ${name}!`;\n}\n', 'utf8');
+  writeFileSync(join(workspace, 'AGENTS.md'), '# Workspace Rules\nPrefer clean modular TypeScript.\n', 'utf8');
+  writeFileSync(
+    join(workspace, '.agents', 'skills', 'demo-skill', 'SKILL.md'),
+    '---\nname: demo-skill\ndescription: 示例技能，用于验证扩展中心与斜杠命令补全\n---\nSkill instructions.\n',
+    'utf8',
+  );
+  writeFileSync(
+    join(workspace, '.helmharness', 'hooks.json'),
+    JSON.stringify({
+      version: 1,
+      hooks: [
+        {
+          id: 'audit-log',
+          name: 'Audit PreToolUse',
+          event: 'PreToolUse',
+          command: 'echo ok',
+          mode: 'sync',
+          timeoutMs: 2000,
+          enabled: true,
+        },
+      ],
+    }, null, 2),
+    'utf8',
+  );
+
+  const controlled = makeControlledProvider();
+  const app = await createApplication({
+    dataDir,
+    workspace,
+    webRoot: webV2Root,
+    webMode: 'static',
+    demo: true,
+    providerFactory: () => controlled.provider,
+    backendFactory: service => createDshBackend(service),
+  });
+
+  const url = await app.listen(0);
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const checks: Record<string, boolean> = {};
+
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    page.on('console', msg => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await page.goto(url, { waitUntil: 'networkidle' });
+    // Force light theme first for clean baseline screenshot
+    await page.evaluate(() => {
+      localStorage.setItem('helmharness.v2.theme', 'light');
+      document.documentElement.dataset.theme = 'light';
+      document.documentElement.classList.remove('dark');
+    });
+    await page.reload({ waitUntil: 'networkidle' });
+
+    // 1. Create a new session via LeftSidebar modal
+    await page.locator('[data-new-session-btn]').click();
+    await page.locator('[data-new-session-title]').fill('前端重构验证会话');
+    await page.locator('[data-create-session-submit]').click();
+    await page.locator('[data-header-title]').waitFor({ state: 'visible' });
+    assert.equal((await page.locator('[data-header-title]').innerText()).trim(), '前端重构验证会话');
+    checks.createSession = true;
+    await page.screenshot({ path: join(outDir, '01-empty-light.png') });
+
+    // 2. Inline rename session via header title
+    await page.locator('[data-header-title]').click();
+    await page.locator('[data-header-title-input]').fill('v0.4.0 主工作台验收');
+    await page.locator('[data-header-title-input]').press('Enter');
+    await page.waitForFunction(() => document.querySelector('[data-header-title]')?.textContent?.trim() === 'v0.4.0 主工作台验收');
+    checks.renameSession = true;
+
+    // 3. Submit prompt triggering write_file + Docked ApprovalBar + reload persistence + approve
+    await page.locator('[data-composer-input]').fill('请执行 WRITE_PROOF 创建测试文件');
+    await page.locator('[data-composer-send]').click();
+    await page.locator('[data-approval-bar]').waitFor({ state: 'visible', timeout: 10_000 });
+    assert.ok(!existsSync(join(workspace, 'hello-v040.txt')), 'file must not exist before approval');
+    await page.screenshot({ path: join(outDir, '02-approval-docked-light.png') });
+
+    // Reload page and confirm pending approval persists!
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.locator('[data-approval-bar]').waitFor({ state: 'visible', timeout: 10_000 });
+    checks.approvalPersistsAcrossReload = true;
+
+    // Approve once -> tool executes & assistant completes
+    await page.locator('[data-approval-approve]').click();
+    await page.locator('[data-approval-bar]').waitFor({ state: 'hidden', timeout: 10_000 });
+    await page.waitForFunction(() => document.body.innerText.includes('已成功将内容写入'));
+    assert.equal(readFileSync(join(workspace, 'hello-v040.txt'), 'utf8'), 'Hello from HelmHarness v0.4.0!\n');
+    checks.toolApprovalAndWrite = true;
+
+    // Expand tool timeline row to inspect structured input/output
+    await page.locator('[data-tool-row="write_file"]').click();
+    await page.screenshot({ path: join(outDir, '03-chat-tool-timeline-light.png') });
+    checks.toolTimelineExpanded = true;
+
+    // 4. Right Workbench — All 5 Tabs
+    await page.locator('[data-workbench-toggle]').click();
+    await page.locator('[data-right-workbench]').waitFor({ state: 'visible' });
+
+    // 4a. Workspace tab -> open src -> preview src/index.ts -> click 引用
+    await page.locator('[data-workspace-entry="src"]').click();
+    await page.locator('[data-workspace-entry="src/index.ts"]').click();
+    await page.locator('[data-workspace-preview]').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelector('[data-workspace-preview]')?.textContent?.includes('greet'));
+    await page.screenshot({ path: join(outDir, '04-workbench-workspace-preview.png') });
+    checks.workspaceTabPreview = true;
+
+    // 4b. Files & Artifacts tab -> attach workspace ref
+    await page.locator('[data-workbench-tab="files"]').click();
+    await page.locator('[data-files-artifacts-tab]').waitFor({ state: 'visible' });
+    await page.locator('[data-files-artifacts-tab] input:not([type="file"])').fill('README.md');
+    await page.locator('[data-files-artifacts-tab] button:has-text("引用")').click();
+    await page.locator('[data-session-file]').first().waitFor({ state: 'visible' });
+    await page.locator('[data-composer-attachments]').waitFor({ state: 'visible' });
+    checks.filesArtifactsTab = true;
+
+    // 4c. Browser tab
+    await page.locator('[data-workbench-tab="browser"]').click();
+    await page.locator('[data-browser-tab]').waitFor({ state: 'visible' });
+    checks.browserTab = true;
+
+    // 4d. Checkpoints tab -> confirm checkpoint for hello-v040.txt exists
+    await page.locator('[data-workbench-tab="checkpoints"]').click();
+    await page.locator('[data-checkpoint-stage]').first().waitFor({ state: 'visible' });
+    await page.screenshot({ path: join(outDir, '05-workbench-checkpoints.png') });
+    checks.checkpointsTab = true;
+
+    // 4e. Observability tab -> verify provenance & budget breakdown
+    await page.locator('[data-workbench-tab="observability"]').click();
+    await page.locator('[data-observability-tab]').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelector('[data-observability-tab]')?.textContent?.includes('长期记忆三段审计'));
+    await page.screenshot({ path: join(outDir, '06-workbench-observability.png') });
+    checks.observabilityTab = true;
+
+    // 5. Slash `/` and `@` mention popovers in Composer
+    const input = page.locator('[data-composer-input]');
+    await input.fill('/');
+    await page.locator('[data-slash-popover]').waitFor({ state: 'visible' });
+    assert.ok((await page.locator('[data-slash-popover]').innerText()).includes('/demo-skill'));
+    checks.slashPaletteWithSkills = true;
+
+    await input.fill('@index');
+    await page.locator('[data-mention-popover]').waitFor({ state: 'visible' });
+    assert.ok((await page.locator('[data-mention-popover]').innerText()).includes('src/index.ts'));
+    await input.fill('');
+    checks.mentionAutocomplete = true;
+
+    // 6. Mid-run Steer + Stop
+    await input.fill('运行 SLOW_STEER_TEST');
+    await page.locator('[data-composer-send]').click();
+    await page.waitForFunction(() => document.querySelector('[data-composer]')?.getAttribute('data-composer-mode') === 'steer');
+    await input.fill('请聚焦核心文件并精简输出');
+    await page.locator('[data-composer-send]').click();
+    await page.locator('[data-steer-notice]').waitFor({ state: 'visible', timeout: 8000 });
+    await page.locator('[data-composer-stop]').click();
+    controlled.releaseSlowRun();
+    await page.waitForFunction(() => document.querySelector('[data-composer]')?.getAttribute('data-composer-mode') === 'prompt', { timeout: 8000 });
+    checks.inlineSteerAndStop = true;
+
+    // 7. Extensions Hub (MCP, Skills & Rules, Hooks, Toolchain)
+    await page.locator('[data-nav-extensions]').click();
+    await page.locator('[data-extensions-hub]').waitFor({ state: 'visible' });
+    await page.screenshot({ path: join(outDir, '07-extensions-mcp.png') });
+
+    await page.locator('[data-ext-tab="skills"]').click();
+    await page.locator('[data-skill-card="demo-skill"]').waitFor({ state: 'visible' });
+    await page.screenshot({ path: join(outDir, '08-extensions-skills.png') });
+    checks.extensionsSkills = true;
+
+    await page.locator('[data-ext-tab="hooks"]').click();
+    await page.locator('[data-extensions-hooks]').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelector('[data-extensions-hooks]')?.textContent?.includes('未信任'));
+    await page.locator('[data-extensions-hooks] button:has-text("信任当前 SHA-256 指纹")').click();
+    await page.waitForFunction(() => document.querySelector('[data-extensions-hooks]')?.textContent?.includes('已信任'));
+    checks.extensionsHooksTrust = true;
+
+    await page.locator('[data-ext-tab="toolchain"]').click();
+    await page.locator('[data-extensions-toolchain]').waitFor({ state: 'visible' });
+    checks.extensionsToolchain = true;
+
+    // 8. Settings Center (General Dark Mode Switch, Model, Memory)
+    await page.locator('[data-nav-settings]').click();
+    await page.locator('[data-settings-page]').waitFor({ state: 'visible' });
+
+    await page.locator('[data-settings-tab="general"]').click();
+    await page.locator('[data-theme-option="dark"]').click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+    checks.darkThemeSwitch = true;
+
+    await page.locator('[data-settings-tab="model"]').click();
+    await page.locator('[data-setting-apikey]').fill('sk-test-never-echo-123456');
+    await page.locator('[data-setting-save]').click();
+    await page.waitForFunction(() => document.querySelector('[data-settings-model]')?.textContent?.includes('设置已保存'));
+    assert.equal(await page.locator('[data-setting-apikey]').inputValue(), '');
+    assert.ok(!(await page.locator('body').innerText()).includes('sk-test-never-echo-123456'));
+    await page.screenshot({ path: join(outDir, '09-settings-model-dark.png') });
+    checks.settingsModelWriteOnly = true;
+
+    await page.locator('[data-settings-tab="memory"]').click();
+    await page.locator('[data-settings-memory]').waitFor({ state: 'visible' });
+    checks.settingsMemory = true;
+
+    // Return to chat in Dark Mode and capture full 3-column screenshot!
+    await page.locator('[data-back-to-chat]').click();
+    await page.locator('[data-message-list]').waitFor({ state: 'visible' });
+    await page.screenshot({ path: join(outDir, '10-chat-workbench-dark.png') });
+
+    // 9. Narrow 390x844 mobile viewport check (zero horizontal overflow)
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(200);
+    const overflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+    assert.ok(overflow.scrollWidth <= overflow.innerWidth, `Horizontal overflow at 390px: ${JSON.stringify(overflow)}`);
+    await page.screenshot({ path: join(outDir, '11-narrow-390-dark.png') });
+    checks.narrowViewportNoOverflow = true;
+
+    assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join('\n')}`);
+    assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join('\n')}`);
+    checks.zeroConsoleErrors = true;
+
+    const evidence = {
+      status: 'passed',
+      timestamp: new Date().toISOString(),
+      checks,
+      overflow390: overflow,
+      consoleErrors,
+      pageErrors,
+      outDir,
+    };
+    writeFileSync(join(outDir, 'evidence.json'), JSON.stringify(evidence, null, 2), 'utf8');
+    console.log('v0.4.0 UI verification PASSED:', JSON.stringify(evidence, null, 2));
+  } finally {
+    await browser.close();
+    controlled.releaseSlowRun();
+    await app.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
+main().catch(err => {
+  console.error('v0.4.0 UI verification FAILED:', err);
+  process.exitCode = 1;
+});

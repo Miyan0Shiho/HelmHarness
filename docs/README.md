@@ -7,6 +7,7 @@
 | 项目概览 | [README](../README.md) |
 | 失误复盘、有效要求与清理范围 | [重启前核对](work/restart-review.md) |
 | 当前状态和接续条件 | [当前工作](work/current.md) |
+| v0.4.0 自研前端重构规格与迁移计划 | [v0.4.0 前端重构](work/v0.4.0.md) |
 | 执行沙箱、PTY、steer、分叉、审查与 JavaScript 编排 | [执行与开发工作流](work/execution-workflows.md) |
 | v0.3.0 需求与长期记忆 M1 范围 | [v0.3.0 开发](work/v0.3.0.md) / [长期记忆调研](research/long-term-memory/README.md) |
 | v0.2.0 能力范围、依赖与验收 | [v0.2.0 开发](work/v0.2.0.md) |

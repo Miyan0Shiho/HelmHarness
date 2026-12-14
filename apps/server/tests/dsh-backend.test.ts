@@ -75,6 +75,10 @@ class FakeService implements HarnessService {
   get checkpoints(): never { throw new Error('DSH wire unexpectedly accessed checkpoints management.'); }
   get browsers(): never { throw new Error('DSH wire unexpectedly accessed the browser manager.'); }
   get desktops(): never { throw new Error('DSH wire unexpectedly accessed the desktop manager.'); }
+  readonly protectedPaths: readonly string[] = [];
+  async renameSession(): Promise<never> { throw new Error('No rename fixture.'); }
+  async deleteSession(): Promise<never> { throw new Error('No delete fixture.'); }
+  async getInstructions(): Promise<never> { throw new Error('No instructions fixture.'); }
   async steer(): Promise<never> { throw new Error('No active steer fixture.'); }
   async forkSession(): Promise<never> { throw new Error('No fork fixture.'); }
   async startReview(): Promise<never> { throw new Error('No review fixture.'); }

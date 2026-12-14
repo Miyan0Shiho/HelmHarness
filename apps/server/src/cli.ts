@@ -26,10 +26,13 @@ export async function runApplication(backendFactory: ApplicationOptions['backend
       ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_SKILL_DIRS));
     const userInstructionFiles = demo || process.env.HELMHARNESS_INSTRUCTION_FILES === undefined
       ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_INSTRUCTION_FILES));
+    const useWebV2 = process.env.HELMHARNESS_WEB_APP === 'v2';
     application = await createApplication({
       dataDir: resolve(projectRoot, process.env.HELMHARNESS_DATA_DIR ?? (demo ? '.helmharness-demo' : '.helmharness')),
       workspace: resolve(process.env.HELMHARNESS_WORKSPACE ?? projectRoot),
-      webRoot: join(projectRoot, 'apps/web'), demo, backendFactory,
+      webRoot: join(projectRoot, useWebV2 ? 'apps/web-v2' : 'apps/web'),
+      webMode: useWebV2 ? 'static' : 'dsh',
+      demo, backendFactory,
       instructions: { userSkillDirectories, userInstructionFiles },
     });
     const url = await application.listen(port);
