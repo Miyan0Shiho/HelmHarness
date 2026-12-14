@@ -646,7 +646,7 @@ export function Composer({
                 <button
                   type="button"
                   onClick={() => openWorkbenchTab(sessionId, 'observability')}
-                  className="hidden md:inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"
+                  className="hidden @[520px]:inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"
                   title="查看运行观测与上下文预算"
                 >
                   <Shield className="w-3 h-3" />

@@ -80,6 +80,14 @@
   .hh-pulse-dot {
     animation: none !important;
   }
+  .hh-track-transition {
+    transition: none !important;
+  }
+}
+
+.hh-track-transition {
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: width;
 }
 
 /* Editorial Markdown Prose — no boxed inline code clutter */

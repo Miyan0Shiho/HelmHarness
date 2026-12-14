@@ -268,7 +268,7 @@ function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
           )}
         >
           <Monitor className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">桌面</span>
+          <span className="hidden @[500px]:inline">桌面</span>
         </button>
       </Popover.Trigger>
       <Popover.Portal>
@@ -322,6 +322,8 @@ export function SessionHeader({
   setForkOpen,
   reviewOpen,
   setReviewOpen,
+  showLeftToggle,
+  onOpenLeft,
 }: {
   readonly session: SessionRecord | null;
   readonly activity: SessionActivity;
@@ -331,11 +333,10 @@ export function SessionHeader({
   readonly setForkOpen: (open: boolean) => void;
   readonly reviewOpen: boolean;
   readonly setReviewOpen: (open: boolean) => void;
+  readonly showLeftToggle: boolean;
+  readonly onOpenLeft: () => void;
 }) {
   const info = useSystemStore(s => s.info);
-  const leftOpen = useUiStore(s => s.leftSidebarOpen);
-  const toggleLeft = useUiStore(s => s.toggleLeftSidebar);
-  const setMobileLeftOpen = useUiStore(s => s.setMobileLeftOpen);
   const workbench = useUiStore(s => s.getWorkbench(session?.sessionId ?? null));
   const setWorkbenchOpen = useUiStore(s => s.setWorkbenchOpen);
 
@@ -398,24 +399,15 @@ export function SessionHeader({
       data-session-header
       className="h-11 px-3 sm:px-4 border-b border-[var(--hh-border)] bg-[var(--hh-bg-canvas)] flex items-center justify-between gap-2 shrink-0"
     >
-      {/* Pure Typographic Breadcrumb — zero boxed badges */}
+      {/* Pure Typographic Breadcrumb — adapts to center column width via @container */}
       <div className="flex items-center gap-2 min-w-0 flex-1">
-        <button
-          type="button"
-          onClick={() => setMobileLeftOpen(true)}
-          aria-label="打开会话导航"
-          className="lg:hidden p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
-        >
-          <PanelLeft className="w-4 h-4" />
-        </button>
-
-        {!leftOpen && (
+        {showLeftToggle && (
           <button
             type="button"
-            onClick={toggleLeft}
+            onClick={onOpenLeft}
             title="展开左侧栏 (⌘B)"
             aria-label="展开左侧栏"
-            className="hidden lg:inline-flex p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
+            className="inline-flex p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
           >
             <PanelLeft className="w-4 h-4" />
           </button>
@@ -451,10 +443,10 @@ export function SessionHeader({
               </button>
             )}
 
-            <span className="hidden md:inline text-[var(--hh-border-strong)] select-none">/</span>
+            <span className="hidden @[620px]:inline text-[var(--hh-border-strong)] select-none">/</span>
             <span
               title={session.cwd}
-              className="hidden md:inline font-mono text-[12px] text-[var(--hh-text-tertiary)] truncate max-w-[160px]"
+              className="hidden @[620px]:inline font-mono text-[12px] text-[var(--hh-text-tertiary)] truncate max-w-[160px]"
             >
               {pathBasename(session.cwd)}
             </span>
@@ -481,7 +473,7 @@ export function SessionHeader({
                 className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-xs text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"
               >
                 <GitFork className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">工作流</span>
+                <span className="hidden @[500px]:inline">工作流</span>
                 <ChevronDown className="w-3 h-3 opacity-60" />
               </button>
             </DropdownMenu.Trigger>
@@ -534,7 +526,7 @@ export function SessionHeader({
             )}
           >
             <PanelRight className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">工作台</span>
+            <span className="hidden @[540px]:inline">工作台</span>
           </button>
         </div>
       )}

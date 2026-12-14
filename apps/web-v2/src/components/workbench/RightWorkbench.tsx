@@ -1,7 +1,8 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useUiStore, type WorkbenchTab } from '../../stores/ui-store.ts';
+import { clampPx, RIGHTBAR_MIN } from '../../lib/layout.ts';
 import { WorkspaceTab } from './WorkspaceTab.tsx';
 import { FilesArtifactsTab } from './FilesArtifactsTab.tsx';
 import { BrowserTab } from './BrowserTab.tsx';
@@ -21,11 +22,17 @@ export function RightWorkbench({
   revision,
   onFilesMutated,
   onCloseMobile,
+  renderedWidth,
+  maxWidth,
+  onDraggingChange,
 }: {
   readonly sessionId: string;
   readonly revision: number;
   readonly onFilesMutated: () => Promise<void>;
   readonly onCloseMobile?: () => void;
+  readonly renderedWidth?: number;
+  readonly maxWidth?: number;
+  readonly onDraggingChange?: (dragging: boolean) => void;
 }) {
   const workbench = useUiStore(s => s.getWorkbench(sessionId));
   const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
@@ -33,20 +40,26 @@ export function RightWorkbench({
   const rightWidth = useUiStore(s => s.rightWidth);
   const setRightWidth = useUiStore(s => s.setRightWidth);
   const draggingRef = useRef(false);
+  const [dragging, setDragging] = useState(false);
 
   const startResize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     draggingRef.current = true;
+    setDragging(true);
+    onDraggingChange?.(true);
     const startX = e.clientX;
-    const startWidth = rightWidth;
+    const startWidth = renderedWidth ?? rightWidth;
+    const upperBound = maxWidth ?? 720;
 
     const onMove = (evt: MouseEvent) => {
       if (!draggingRef.current) return;
       const delta = startX - evt.clientX;
-      setRightWidth(startWidth + delta);
+      setRightWidth(clampPx(startWidth + delta, RIGHTBAR_MIN, upperBound));
     };
     const onUp = () => {
       draggingRef.current = false;
+      setDragging(false);
+      onDraggingChange?.(false);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
@@ -59,13 +72,23 @@ export function RightWorkbench({
       data-right-workbench
       className="relative h-full w-full flex flex-col bg-[var(--hh-bg-canvas)] border-l border-[var(--hh-border)]"
     >
-      {/* Desktop Resize Handle */}
+      {/* Docked Resize Handle along the left seam */}
       {!onCloseMobile && (
         <div
           onMouseDown={startResize}
           title="拖拽调整工作台宽度"
-          className="absolute left-0 top-0 bottom-0 w-1.5 -ml-[3px] cursor-col-resize hover:bg-[var(--hh-accent-border)] transition-colors z-10"
-        />
+          className="group absolute left-0 top-0 bottom-0 w-2 cursor-col-resize z-10 flex items-stretch"
+        >
+          <span
+            aria-hidden="true"
+            className={clsx(
+              'w-[2px] h-full transition-colors duration-[var(--hh-dur-fast)]',
+              dragging
+                ? 'bg-[var(--hh-accent)]'
+                : 'bg-transparent group-hover:bg-[var(--hh-accent-border)]',
+            )}
+          />
+        </div>
       )}
 
       {/* Flush Architectural Underline Tab Bar — zero scrollbars, inset 2px indicator */}

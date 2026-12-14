@@ -95,7 +95,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   leftSidebarOpen: true,
   mobileLeftOpen: false,
   mobileRightOpen: false,
-  rightWidth: Math.min(680, Math.max(280, readStorage<number>(RIGHT_WIDTH_KEY, 400))),
+  rightWidth: Math.min(720, Math.max(280, readStorage<number>(RIGHT_WIDTH_KEY, 380))),
   workbenchBySession: readStorage<Record<string, SessionWorkbenchPrefs>>(WORKBENCH_MAP_KEY, {}),
   workspacePreviewPath: null,
   compactionSummaryOpen: false,
@@ -142,7 +142,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   setRightWidth(width) {
-    const clamped = Math.min(680, Math.max(280, Math.round(width)));
+    const clamped = Math.min(720, Math.max(280, Math.round(width)));
     try { localStorage.setItem(RIGHT_WIDTH_KEY, JSON.stringify(clamped)); } catch { /* ignore */ }
     set({ rightWidth: clamped });
   },
