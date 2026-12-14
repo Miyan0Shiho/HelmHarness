@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Upload,
   FileText,
@@ -10,7 +10,9 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  Maximize2,
 } from 'lucide-react';
+import { clsx } from 'clsx';
 import {
   artifactDownloadUrl,
   artifactPreviewPageUrl,
@@ -23,8 +25,9 @@ import {
 } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
 import type { FileCapabilitiesView, SessionArtifactRecord, SessionFileRecord } from '../../api/types.ts';
+import { toast } from '../../stores/toast-store.ts';
 import { fileToBase64, formatBytes } from '../../lib/format.ts';
-import { Badge, Button, Input } from '../ui/primitives.tsx';
+import { Badge, Button, Input, ModalDialog } from '../ui/primitives.tsx';
 
 export function FilesArtifactsTab({
   sessionId,
@@ -40,10 +43,11 @@ export function FilesArtifactsTab({
   const [caps, setCaps] = useState<FileCapabilitiesView | null>(null);
   const [refPath, setRefPath] = useState('');
   const [selectedArtifact, setSelectedArtifact] = useState<SessionArtifactRecord | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
   const [previewPage, setPreviewPage] = useState(0);
+  const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -65,13 +69,30 @@ export function FilesArtifactsTab({
 
   useEffect(() => {
     const abort = new AbortController();
-    setSelectedArtifact(null); setPreviewPage(0); setNotice(null);
+    setSelectedArtifact(null);
+    setLightboxOpen(false);
+    setPreviewPage(0);
     void load(abort.signal);
     return () => abort.abort();
   }, [sessionId, revision, load]);
 
+  // Arrow keys step pages inside the artifact lightbox
+  useEffect(() => {
+    if (!lightboxOpen || !selectedArtifact || selectedArtifact.previewPages.length <= 1) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft') {
+        setPreviewPage(p => Math.max(0, p - 1));
+      } else if (e.key === 'ArrowRight') {
+        setPreviewPage(p => Math.min(selectedArtifact.previewPages.length - 1, p + 1));
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxOpen, selectedArtifact]);
+
   const handleUpload = async (fileList: FileList) => {
-    setBusy(true); setError(null); setNotice(null);
+    if (fileList.length === 0) return;
+    setBusy(true); setError(null);
     try {
       for (const file of Array.from(fileList)) {
         const dataBase64 = await fileToBase64(file);
@@ -82,39 +103,76 @@ export function FilesArtifactsTab({
           dataBase64,
         });
       }
-      setNotice(`已上传 ${fileList.length} 个文件`);
+      toast.success(`已上传 ${fileList.length} 个文件`);
       await load();
       await onFilesMutated();
-    } catch (err) { setError(describeError(err)); }
-    finally { setBusy(false); }
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (e.dataTransfer.files.length > 0) {
+      void handleUpload(e.dataTransfer.files);
+    }
   };
 
   const handleWorkspaceRef = async () => {
     const rel = refPath.trim();
     if (!rel) return;
-    setBusy(true); setError(null); setNotice(null);
+    setBusy(true); setError(null);
     try {
       await uploadSessionFile(sessionId, { kind: 'workspace_ref', path: rel });
       setRefPath('');
-      setNotice(`已引用 ${rel}`);
+      toast.success(`已引用 ${rel}`);
       await load();
       await onFilesMutated();
-    } catch (err) { setError(describeError(err)); }
-    finally { setBusy(false); }
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const handleDelete = async (fileId: string) => {
+  const handleDelete = async (file: SessionFileRecord) => {
     setBusy(true); setError(null);
     try {
-      await deleteSessionFile(sessionId, fileId);
+      await deleteSessionFile(sessionId, file.fileId);
+      toast.info(`已移除 ${file.originalName}`);
       await load();
       await onFilesMutated();
-    } catch (err) { setError(describeError(err)); }
-    finally { setBusy(false); }
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
-    <div className="h-full overflow-y-auto" data-files-artifacts-tab>
+    <div
+      className={clsx(
+        'h-full overflow-y-auto relative transition-colors',
+        dragging && 'bg-[var(--hh-bg-subtle)]',
+      )}
+      onDragOver={e => { e.preventDefault(); setDragging(true); }}
+      onDragLeave={e => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setDragging(false);
+      }}
+      onDrop={handleDrop}
+      data-files-artifacts-tab
+    >
+      {dragging && (
+        <div className="pointer-events-none absolute inset-3 z-20 rounded-[10px] border-2 border-dashed border-[var(--hh-border-focus)] bg-[var(--hh-bg-canvas)]/90 flex flex-col items-center justify-center gap-2 text-[13px] font-medium text-[var(--hh-text-primary)]">
+          <Upload className="w-5 h-5 text-[var(--hh-text-secondary)]" />
+          <span>松开即可上传到当前会话</span>
+        </div>
+      )}
+
       {/* Action Header */}
       <div className="px-4 py-3 border-b border-[var(--hh-border)] space-y-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -162,10 +220,9 @@ export function FilesArtifactsTab({
         </div>
 
         {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
-        {notice && <div role="status" className="text-[12px] text-[var(--hh-ok)]">{notice}</div>}
       </div>
 
-      {/* Inline Artifact Previewer */}
+      {/* Inline Artifact Previewer with Lightbox Trigger */}
       {selectedArtifact && (
         <div data-artifact-preview className="px-4 py-3 border-b border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] space-y-2.5">
           <div className="flex items-start justify-between gap-2">
@@ -175,13 +232,23 @@ export function FilesArtifactsTab({
                 {selectedArtifact.fileName} · {formatBytes(selectedArtifact.sizeBytes)}
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0">
+              {selectedArtifact.previewPages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setLightboxOpen(true)}
+                  title="大图预览"
+                  className="p-1 rounded-[5px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+              )}
               {selectedArtifact.previewPdfPath && (
                 <a
                   href={artifactPreviewPdfUrl(sessionId, selectedArtifact.artifactId)}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] text-[var(--hh-accent)] hover:underline"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]"
                 >
                   <ExternalLink className="w-3 h-3" /> PDF
                 </a>
@@ -189,7 +256,7 @@ export function FilesArtifactsTab({
               <button
                 type="button"
                 onClick={() => setSelectedArtifact(null)}
-                className="text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+                className="text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer px-1"
               >
                 收起
               </button>
@@ -198,14 +265,19 @@ export function FilesArtifactsTab({
 
           {selectedArtifact.previewPages.length > 0 ? (
             <div className="space-y-2">
-              <div className="rounded-[6px] bg-[var(--hh-bg-surface)] border border-[var(--hh-border)] p-2 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setLightboxOpen(true)}
+                title="点击放大查看"
+                className="w-full rounded-[6px] bg-[var(--hh-bg-surface)] border border-[var(--hh-border)] p-2 flex justify-center hover:border-[var(--hh-border-strong)] transition-colors cursor-zoom-in"
+              >
                 <img
                   data-artifact-preview-img
                   src={artifactPreviewPageUrl(sessionId, selectedArtifact.artifactId, previewPage)}
                   alt={`${selectedArtifact.title} 第 ${previewPage + 1} 页`}
-                  className="max-w-full max-h-[360px] object-contain"
+                  className="max-w-full max-h-[340px] object-contain"
                 />
-              </div>
+              </button>
               {selectedArtifact.previewPages.length > 1 && (
                 <div className="flex items-center justify-center gap-2 text-[12px]">
                   <Button size="xs" variant="ghost" disabled={previewPage <= 0} onClick={() => setPreviewPage(p => Math.max(0, p - 1))}>
@@ -232,8 +304,8 @@ export function FilesArtifactsTab({
           交付成果 · {artifacts.length}
         </div>
         {artifacts.length === 0 ? (
-          <div className="px-4 pb-4 text-[12px] text-[var(--hh-text-tertiary)]">
-            生成的文档或报告会显示在这里
+          <div className="px-4 pb-5 text-[12px] text-[var(--hh-text-tertiary)]">
+            生成的文档、图表或报告会汇集在这里
           </div>
         ) : (
           <div className="divide-y divide-[var(--hh-border)]">
@@ -280,8 +352,8 @@ export function FilesArtifactsTab({
           输入文件 · {files.length}
         </div>
         {files.length === 0 ? (
-          <div className="px-4 pb-4 text-[12px] text-[var(--hh-text-tertiary)]">
-            可在输入框粘贴、拖拽或上传文件
+          <div className="px-4 pb-5 text-[12px] text-[var(--hh-text-tertiary)]">
+            拖拽文件到此面板，或在输入框粘贴上传
           </div>
         ) : (
           <div className="divide-y divide-[var(--hh-border)]">
@@ -299,7 +371,7 @@ export function FilesArtifactsTab({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => { void handleDelete(file.fileId); }}
+                  onClick={() => { void handleDelete(file); }}
                   aria-label="移除文件"
                   className="p-1 rounded-[5px] hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] cursor-pointer shrink-0"
                 >
@@ -310,6 +382,69 @@ export function FilesArtifactsTab({
           </div>
         )}
       </section>
+
+      {/* Full-Size Artifact Lightbox Modal */}
+      <ModalDialog
+        open={lightboxOpen && selectedArtifact !== null}
+        onOpenChange={setLightboxOpen}
+        title={selectedArtifact?.title ?? '成果预览'}
+        description={
+          selectedArtifact
+            ? `${selectedArtifact.fileName} · ${formatBytes(selectedArtifact.sizeBytes)}`
+            : undefined
+        }
+        maxWidth="max-w-4xl"
+        footer={
+          selectedArtifact && (
+            <div className="w-full flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                {selectedArtifact.previewPages.length > 1 && (
+                  <>
+                    <Button size="xs" variant="outline" disabled={previewPage <= 0} onClick={() => setPreviewPage(p => Math.max(0, p - 1))}>
+                      <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                    </Button>
+                    <span className="text-[12px] tabular-nums text-[var(--hh-text-secondary)]">
+                      {previewPage + 1} / {selectedArtifact.previewPages.length}
+                    </span>
+                    <Button size="xs" variant="outline" disabled={previewPage >= selectedArtifact.previewPages.length - 1} onClick={() => setPreviewPage(p => Math.min(selectedArtifact.previewPages.length - 1, p + 1))}>
+                      下一页 <ChevronRight className="w-3.5 h-3.5" />
+                    </Button>
+                  </>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {selectedArtifact.previewPdfPath && (
+                  <a
+                    href={artifactPreviewPdfUrl(sessionId, selectedArtifact.artifactId)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--hh-border-strong)] text-[12px] text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" /> 打开 PDF
+                  </a>
+                )}
+                <a
+                  href={artifactDownloadUrl(sessionId, selectedArtifact.artifactId)}
+                  download={selectedArtifact.fileName}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] bg-[var(--hh-primary)] text-[var(--hh-primary-fg)] hover:bg-[var(--hh-primary-hover)] text-[12px] font-medium"
+                >
+                  <Download className="w-3.5 h-3.5" /> 导出原文件
+                </a>
+              </div>
+            </div>
+          )
+        }
+      >
+        {selectedArtifact && selectedArtifact.previewPages.length > 0 && (
+          <div className="flex items-center justify-center bg-[var(--hh-bg-subtle)] rounded-[8px] p-4 min-h-[320px]">
+            <img
+              src={artifactPreviewPageUrl(sessionId, selectedArtifact.artifactId, previewPage)}
+              alt={`${selectedArtifact.title} 第 ${previewPage + 1} 页`}
+              className="max-h-[68vh] max-w-full object-contain rounded shadow-[var(--hh-shadow-sm)]"
+            />
+          </div>
+        )}
+      </ModalDialog>
     </div>
   );
 }

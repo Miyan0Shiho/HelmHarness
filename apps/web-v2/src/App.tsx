@@ -16,6 +16,7 @@ import { ApprovalBar } from './components/chat/ApprovalBar.tsx';
 import { Composer } from './components/composer/Composer.tsx';
 import { RightWorkbench } from './components/workbench/RightWorkbench.tsx';
 import { ControlCenter } from './components/control/ControlCenter.tsx';
+import { Toaster } from './components/ui/Toaster.tsx';
 
 const TRACK_TRANSITION_MS = 230;
 
@@ -68,6 +69,8 @@ export function App() {
   const compactionBanner = useSessionsStore(s => s.compactionBanner);
   const steerNotice = useSessionsStore(s => s.steerNotice);
   const lastRunError = useSessionsStore(s => s.lastRunError);
+  const loadingSession = useSessionsStore(s => s.loadingSession);
+  const streamStatus = useSessionsStore(s => s.streamStatus);
   const workbenchRevision = useSessionsStore(s => s.workbenchRevision);
   const sendPrompt = useSessionsStore(s => s.sendPrompt);
   const sendSteer = useSessionsStore(s => s.sendSteer);
@@ -238,26 +241,36 @@ export function App() {
     setWorkbenchOpen(activeSessionId, true);
   }, [activeSessionId, rightVisible, layout.isNarrowDesktop, frameWidth, narrowLeftOpen, setWorkbenchOpen]);
 
-  // Global keyboard shortcuts (Cmd/Ctrl+B, Cmd/Ctrl+Shift+B, Cmd/Ctrl+,)
+  // Global keyboard shortcuts (Cmd/Ctrl+B, Cmd/Ctrl+Shift+B, Cmd/Ctrl+,, Cmd/Ctrl+K, Cmd/Ctrl+N)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
-      if (e.key.toLowerCase() === 'b' && !e.shiftKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'b' && !e.shiftKey) {
         if (mainView !== 'chat') return;
         e.preventDefault();
         handleToggleLeft();
-      } else if (e.key.toLowerCase() === 'b' && e.shiftKey) {
+      } else if (key === 'b' && e.shiftKey) {
         if (mainView !== 'chat') return;
         e.preventDefault();
         handleToggleRight();
       } else if (e.key === ',') {
         e.preventDefault();
         openView(mainView === 'settings' ? 'chat' : 'settings');
+      } else if (key === 'k') {
+        e.preventDefault();
+        if (mainView !== 'chat') openView('chat');
+        if (!layout.leftDockedOpen) handleToggleLeft();
+        window.dispatchEvent(new CustomEvent('hh:focus-search'));
+      } else if (key === 'n' && !e.shiftKey) {
+        e.preventDefault();
+        if (mainView !== 'chat') openView('chat');
+        window.dispatchEvent(new CustomEvent('hh:new-session'));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mainView, handleToggleLeft, handleToggleRight, openView]);
+  }, [mainView, layout.leftDockedOpen, handleToggleLeft, handleToggleRight, openView]);
 
   const isDiscreteToggle =
     prevViewportRef.current === frameWidth && prevToggleKeyRef.current !== toggleKey;
@@ -319,6 +332,7 @@ export function App() {
                   <SessionHeader
                     session={activeSession}
                     activity={activity}
+                    streamStatus={streamStatus}
                     workflow={workflow}
                     goal={goal}
                     forkOpen={forkOpen}
@@ -334,6 +348,7 @@ export function App() {
                   <MessageList
                     sessionId={activeSessionId}
                     workspacePath={activeSession?.cwd}
+                    loadingSession={loadingSession}
                     messages={messages}
                     checkpoint={checkpoint}
                     activity={activity}
@@ -346,6 +361,7 @@ export function App() {
                     onClearCompactionBanner={clearCompactionBanner}
                     onClearSteerNotice={clearSteerNotice}
                     onPromptSuggestion={prompt => draftRef.current?.(prompt)}
+                    onNewSession={() => window.dispatchEvent(new CustomEvent('hh:new-session'))}
                   />
 
                   <div className="px-4 sm:px-6 shrink-0">
@@ -425,6 +441,7 @@ export function App() {
             </main>
           </>
         )}
+        <Toaster />
       </div>
     </Tooltip.Provider>
   );

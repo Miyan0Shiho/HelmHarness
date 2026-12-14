@@ -8,6 +8,7 @@ import {
   Copy,
   Check,
   ArrowDown,
+  Plus,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import type { CompactionCheckpoint, HistoryMessage, SessionActivity } from '../../api/types.ts';
@@ -146,6 +147,7 @@ const QUICK_STARTERS = [
 export function MessageList({
   sessionId,
   workspacePath,
+  loadingSession = false,
   messages,
   checkpoint,
   activity,
@@ -158,9 +160,11 @@ export function MessageList({
   onClearCompactionBanner,
   onClearSteerNotice,
   onPromptSuggestion,
+  onNewSession,
 }: {
   readonly sessionId: string | null;
   readonly workspacePath?: string;
+  readonly loadingSession?: boolean;
   readonly messages: readonly HistoryMessage[];
   readonly checkpoint: CompactionCheckpoint | null;
   readonly activity: SessionActivity;
@@ -173,6 +177,7 @@ export function MessageList({
   readonly onClearCompactionBanner: () => void;
   readonly onClearSteerNotice: () => void;
   readonly onPromptSuggestion: (prompt: string) => void;
+  readonly onNewSession?: () => void;
 }) {
   const density = useUiStore(s => s.density);
   const summaryOpen = useUiStore(s => s.compactionSummaryOpen);
@@ -249,8 +254,43 @@ export function MessageList({
         className="flex-1 overflow-y-auto px-4 sm:px-6 py-5"
       >
         <div className={clsx('mx-auto w-full max-w-[800px]', density === 'compact' ? 'space-y-4' : 'space-y-6')}>
+          {/* Zero-Session Welcome State */}
+          {!sessionId && !loadingSession && (
+            <div className="pt-24 pb-8 flex flex-col items-center text-center hh-animate-in">
+              <HelmMark size={32} className="text-[var(--hh-text-primary)] mb-4" />
+              <h2 className="text-[18px] font-semibold text-[var(--hh-text-primary)] m-0 tracking-tight">
+                HelmHarness
+              </h2>
+              <p className="text-[13px] text-[var(--hh-text-tertiary)] mt-1.5 mb-0">
+                创建一个会话，在本地工作区中开始协作
+              </p>
+              {onNewSession && (
+                <div className="mt-5">
+                  <Button size="md" variant="primary" onClick={onNewSession}>
+                    <Plus className="w-4 h-4" /> 新建会话
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Session Loading Skeleton */}
+          {sessionId && loadingSession && messages.length === 0 && (
+            <div className="pt-6 space-y-6" aria-busy="true">
+              <div className="flex justify-end">
+                <div className="hh-skeleton h-9 w-52 rounded-[12px]" />
+              </div>
+              <div className="space-y-2.5 max-w-xl">
+                <div className="hh-skeleton h-3.5 w-24" />
+                <div className="hh-skeleton h-4 w-full" />
+                <div className="hh-skeleton h-4 w-5/6" />
+                <div className="hh-skeleton h-4 w-2/3" />
+              </div>
+            </div>
+          )}
+
           {/* Restrained Instrument Empty State — zero Sparkles, zero template walls of text */}
-          {messages.length === 0 && !isRunning && (
+          {sessionId && !loadingSession && messages.length === 0 && !isRunning && (
             <div className="pt-20 pb-8 flex flex-col items-center text-center hh-animate-in">
               <HelmMark size={28} className="text-[var(--hh-text-primary)] mb-3.5" />
               <h2 className="text-[18px] font-semibold text-[var(--hh-text-primary)] m-0 tracking-tight">
@@ -286,10 +326,11 @@ export function MessageList({
                   msg.origin?.kind === 'automation' ? (
                     <AutomationUserMessage content={msg.content} label={msg.origin.label} />
                   ) : (
-                    <div className="flex justify-end" data-message-role="user">
+                    <div className="group/msg flex flex-col items-end gap-1" data-message-role="user">
                       <div className="max-w-[82%] rounded-[12px] bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)] px-3.5 py-2 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
                         {msg.content}
                       </div>
+                      {msg.content && <CopyMessageButton content={msg.content} />}
                     </div>
                   )
                 )}
@@ -353,10 +394,13 @@ export function MessageList({
             <div
               role="status"
               data-steer-notice
-              className="flex items-center justify-between gap-2 px-3 py-2 rounded-[8px] border border-[var(--hh-accent-border)] bg-[var(--hh-accent-soft)] text-[12px] text-[var(--hh-accent)]"
+              className="flex items-center justify-between gap-2 pl-3 pr-2.5 py-2 rounded-[8px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-subtle)] text-[12px] text-[var(--hh-text-primary)]"
             >
-              <span>{steerNotice}</span>
-              <button type="button" onClick={onClearSteerNotice} className="cursor-pointer opacity-75 hover:opacity-100">
+              <span className="flex items-center gap-2">
+                <HelmMark size={13} calibrating className="text-[var(--hh-accent)] shrink-0" />
+                <span>{steerNotice}</span>
+              </span>
+              <button type="button" onClick={onClearSteerNotice} className="p-0.5 rounded text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer">
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -367,17 +411,20 @@ export function MessageList({
               role="status"
               data-compaction-banner={compactionBanner.tone}
               className={clsx(
-                'flex items-center justify-between gap-2 px-3.5 py-2 rounded-[8px] border text-[12px]',
-                compactionBanner.tone === 'completed' && 'bg-[var(--hh-ok-bg)] border-[var(--hh-ok-border)] text-[var(--hh-ok)]',
-                compactionBanner.tone === 'running' && 'bg-[var(--hh-accent-soft)] border-[var(--hh-accent-border)] text-[var(--hh-accent)]',
-                compactionBanner.tone === 'skipped' && 'bg-[var(--hh-warn-bg)] border-[var(--hh-warn-border)] text-[var(--hh-warn)]',
-                compactionBanner.tone === 'cancelled' && 'bg-[var(--hh-bg-subtle)] border-[var(--hh-border-strong)] text-[var(--hh-text-secondary)]',
-                compactionBanner.tone === 'failed' && 'bg-[var(--hh-err-bg)] border-[var(--hh-err-border)] text-[var(--hh-err)]',
+                'flex items-center justify-between gap-2 pl-3 pr-2.5 py-2 rounded-[8px] border bg-[var(--hh-bg-subtle)] text-[12px]',
+                compactionBanner.tone === 'failed'
+                  ? 'border-[var(--hh-err-border)] text-[var(--hh-err)]'
+                  : compactionBanner.tone === 'skipped'
+                    ? 'border-[var(--hh-warn-border)] text-[var(--hh-warn)]'
+                    : 'border-[var(--hh-border-strong)] text-[var(--hh-text-secondary)]',
               )}
             >
-              <span>{compactionBanner.text}</span>
+              <span className="flex items-center gap-2">
+                {compactionBanner.tone === 'running' && <HelmMark size={13} calibrating className="text-[var(--hh-accent)] shrink-0" />}
+                <span>{compactionBanner.text}</span>
+              </span>
               {compactionBanner.tone !== 'running' && (
-                <button type="button" onClick={onClearCompactionBanner} className="cursor-pointer opacity-75 hover:opacity-100">
+                <button type="button" onClick={onClearCompactionBanner} className="p-0.5 rounded text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer">
                   <X className="w-3.5 h-3.5" />
                 </button>
               )}
@@ -387,7 +434,7 @@ export function MessageList({
           {lastRunError && (
             <div
               role="alert"
-              className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-[8px] border border-[var(--hh-err-border)] bg-[var(--hh-err-bg)] text-[12px] text-[var(--hh-err)]"
+              className="flex items-start gap-2.5 pl-3 pr-3.5 py-2.5 rounded-[8px] border border-[var(--hh-err-border)] bg-[var(--hh-err-bg)] text-[12px] text-[var(--hh-err)]"
             >
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <div className="break-words">{lastRunError}</div>

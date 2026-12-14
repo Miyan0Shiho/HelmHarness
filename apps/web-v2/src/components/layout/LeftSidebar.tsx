@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Search,
@@ -19,6 +19,7 @@ import { describeError } from '../../api/client.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
+import { toast } from '../../stores/toast-store.ts';
 import { formatRelativeTime, pathBasename } from '../../lib/format.ts';
 import { Button, HelmMark, Input, ModalDialog } from '../ui/primitives.tsx';
 
@@ -56,7 +57,10 @@ export function LeftSidebar({
   const [renameTarget, setRenameTarget] = useState<SessionRecord | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renameBusy, setRenameBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<SessionRecord | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
   const unconfigured = info !== null && !info.demo && !info.configured;
 
@@ -84,6 +88,22 @@ export function LeftSidebar({
     setNewError(null);
     setNewOpen(true);
   };
+
+  useEffect(() => {
+    const onNew = () => openNewModal();
+    const onFocusSearch = () => {
+      window.setTimeout(() => {
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }, 40);
+    };
+    window.addEventListener('hh:new-session', onNew);
+    window.addEventListener('hh:focus-search', onFocusSearch);
+    return () => {
+      window.removeEventListener('hh:new-session', onNew);
+      window.removeEventListener('hh:focus-search', onFocusSearch);
+    };
+  });
 
   const quickCreateInDir = async (cwd: string) => {
     setActionError(null);
@@ -125,6 +145,7 @@ export function LeftSidebar({
     try {
       await renameSession(renameTarget.sessionId, renameValue.trim());
       setRenameTarget(null);
+      toast.success('已重命名会话');
     } catch (err) {
       setActionError(describeError(err));
     } finally {
@@ -132,12 +153,19 @@ export function LeftSidebar({
     }
   };
 
-  const handleDelete = async (session: SessionRecord) => {
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
     setActionError(null);
     try {
-      await deleteSession(session.sessionId);
+      await deleteSession(deleteTarget.sessionId);
+      setDeleteTarget(null);
+      toast.info('已删除会话');
     } catch (err) {
       setActionError(describeError(err));
+      setDeleteTarget(null);
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -184,13 +212,19 @@ export function LeftSidebar({
         <div className="relative">
           <Search className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
+            ref={searchRef}
             type="text"
             value={query}
             onChange={e => setQuery(e.target.value)}
             placeholder="筛选会话…"
             data-session-search
-            className="w-full h-8 pl-7 pr-2.5 rounded-[6px] text-[12px] bg-[var(--hh-bg-surface)] border border-[var(--hh-border)] text-[var(--hh-text-primary)] placeholder:text-[var(--hh-text-tertiary)] focus:outline-none focus:border-[var(--hh-border-strong)] transition-colors"
+            className="w-full h-8 pl-7 pr-9 rounded-[6px] text-[12px] bg-[var(--hh-bg-surface)] border border-[var(--hh-border)] text-[var(--hh-text-primary)] placeholder:text-[var(--hh-text-tertiary)] focus:outline-none focus:border-[var(--hh-border-strong)] transition-colors"
           />
+          {!query && (
+            <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 px-1 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[10px] font-mono text-[var(--hh-text-tertiary)]">
+              ⌘K
+            </kbd>
+          )}
         </div>
       </div>
 
@@ -313,7 +347,7 @@ export function LeftSidebar({
                                 </DropdownMenu.Item>
                                 <DropdownMenu.Item
                                   disabled={isRunningHere}
-                                  onSelect={() => { void handleDelete(item); }}
+                                  onSelect={() => setDeleteTarget(item)}
                                   className="flex items-center gap-2 px-2 py-1.5 rounded-[5px] text-[12px] text-[var(--hh-err)] hover:bg-[var(--hh-err-bg)] disabled:opacity-40 cursor-pointer outline-none"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -467,6 +501,25 @@ export function LeftSidebar({
           onKeyDown={e => { if (e.key === 'Enter') void handleRename(); }}
           autoFocus
         />
+      </ModalDialog>
+
+      {/* Delete Session Confirmation Dialog */}
+      <ModalDialog
+        open={deleteTarget !== null}
+        onOpenChange={open => { if (!open) setDeleteTarget(null); }}
+        title="删除会话？"
+        description={`将永久移除「${deleteTarget?.title?.trim() || '未命名会话'}」的对话记录，工作区中的本地文件不会被删除。`}
+        maxWidth="max-w-sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeleteTarget(null)}>取消</Button>
+            <Button variant="danger" data-delete-session-confirm disabled={deleteBusy} onClick={() => { void confirmDelete(); }}>
+              {deleteBusy ? '删除中…' : '确认删除'}
+            </Button>
+          </>
+        }
+      >
+        <p className="m-0 text-[12px] text-[var(--hh-text-tertiary)]">此操作无法撤销。</p>
       </ModalDialog>
     </aside>
   );

@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Sun,
-  Moon,
-  Laptop,
   RefreshCw,
   Trash2,
   Quote,
   Plus,
+  Check,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import {
@@ -36,8 +34,55 @@ import type {
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore, type ThemePreference } from '../../stores/ui-store.ts';
+import { toast } from '../../stores/toast-store.ts';
 import { formatMemoryKind, formatTokenWindowHint } from '../../lib/format.ts';
 import { Badge, Button, Input, ModalDialog, SelectField, Switch, Textarea } from '../ui/primitives.tsx';
+import { MarkdownView } from '../chat/MarkdownView.tsx';
+
+function ThemeThumbnail({ mode }: { readonly mode: ThemePreference }) {
+  if (mode === 'system') {
+    return (
+      <div className="w-full h-14 rounded-[6px] border border-[var(--hh-border-strong)] overflow-hidden flex">
+        <div className="w-1/2 h-full bg-[#ffffff] p-1.5 flex gap-1">
+          <div className="w-3.5 h-full rounded-[2px] bg-[#f4f4f6]" />
+          <div className="flex-1 space-y-1 pt-1">
+            <div className="h-1.5 w-3/4 rounded-full bg-[#18181b]/80" />
+            <div className="h-1 w-full rounded-full bg-[#18181b]/15" />
+            <div className="h-1 w-2/3 rounded-full bg-[#18181b]/15" />
+          </div>
+        </div>
+        <div className="w-1/2 h-full bg-[#111216] p-1.5 flex gap-1 border-l border-[var(--hh-border-strong)]">
+          <div className="flex-1 space-y-1 pt-1">
+            <div className="h-1.5 w-3/4 rounded-full bg-[#eceef2]/85" />
+            <div className="h-1 w-full rounded-full bg-[#eceef2]/20" />
+            <div className="h-1 w-2/3 rounded-full bg-[#eceef2]/20" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+  const dark = mode === 'dark';
+  return (
+    <div
+      className={clsx(
+        'w-full h-14 rounded-[6px] border border-[var(--hh-border-strong)] overflow-hidden p-1.5 flex gap-1.5',
+        dark ? 'bg-[#111216]' : 'bg-[#ffffff]',
+      )}
+    >
+      <div className={clsx('w-6 h-full rounded-[3px] p-1 space-y-1', dark ? 'bg-[#16181e]' : 'bg-[#f4f4f6]')}>
+        <div className={clsx('h-1 w-full rounded-full', dark ? 'bg-white/25' : 'bg-black/20')} />
+        <div className={clsx('h-1 w-3/4 rounded-full', dark ? 'bg-white/12' : 'bg-black/10')} />
+      </div>
+      <div className="flex-1 flex flex-col justify-between py-0.5">
+        <div className="space-y-1">
+          <div className={clsx('h-1.5 w-2/3 rounded-full', dark ? 'bg-white/80' : 'bg-black/80')} />
+          <div className={clsx('h-1 w-5/6 rounded-full', dark ? 'bg-white/20' : 'bg-black/15')} />
+        </div>
+        <div className={clsx('h-3 w-full rounded-[3px] border', dark ? 'bg-[#1b1e25] border-white/10' : 'bg-[#fafafa] border-black/10')} />
+      </div>
+    </div>
+  );
+}
 
 export function GeneralSection() {
   const theme = useUiStore(s => s.theme);
@@ -46,10 +91,10 @@ export function GeneralSection() {
   const setDensity = useUiStore(s => s.setDensity);
   const info = useSystemStore(s => s.info);
 
-  const themes: { id: ThemePreference; label: string; icon: React.ReactNode }[] = [
-    { id: 'light', label: '浅色', icon: <Sun className="w-3.5 h-3.5" /> },
-    { id: 'dark', label: '深色', icon: <Moon className="w-3.5 h-3.5" /> },
-    { id: 'system', label: '跟随系统', icon: <Laptop className="w-3.5 h-3.5" /> },
+  const themes: { id: ThemePreference; label: string }[] = [
+    { id: 'light', label: '浅色' },
+    { id: 'dark', label: '深色' },
+    { id: 'system', label: '跟随系统' },
   ];
 
   return (
@@ -57,34 +102,43 @@ export function GeneralSection() {
       <div>
         <h2 className="text-[18px] font-semibold m-0 tracking-tight">通用与外观</h2>
         <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
-          界面外观、阅读密度与常用快捷键。
+          界面主题、阅读密度与常用快捷键。
         </p>
       </div>
 
       <div className="divide-y divide-[var(--hh-border)] border-t border-[var(--hh-border)]">
-        <section className="py-4 flex items-center justify-between gap-4 flex-wrap">
+        {/* Visual Theme Preview Cards */}
+        <section className="py-5 space-y-3">
           <div>
-            <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">主题</div>
-            <div className="text-[12px] text-[var(--hh-text-tertiary)] mt-0.5">切换界面深浅配色</div>
+            <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">主题外观</div>
+            <div className="text-[12px] text-[var(--hh-text-tertiary)] mt-0.5">选择界面配色风格</div>
           </div>
-          <div className="inline-flex items-center p-0.5 rounded-[7px] bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)]">
-            {themes.map(item => (
-              <button
-                key={item.id}
-                type="button"
-                data-theme-option={item.id}
-                onClick={() => setTheme(item.id)}
-                className={clsx(
-                  'inline-flex items-center gap-1.5 py-1 px-2.5 rounded-[5px] text-[12px] font-medium cursor-pointer transition-colors',
-                  theme === item.id
-                    ? 'bg-[var(--hh-bg-surface)] text-[var(--hh-text-primary)] shadow-[var(--hh-shadow-sm)]'
-                    : 'text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)]',
-                )}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-              </button>
-            ))}
+          <div className="grid grid-cols-3 gap-3 max-w-[440px]">
+            {themes.map(item => {
+              const active = theme === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-theme-option={item.id}
+                  onClick={() => setTheme(item.id)}
+                  className={clsx(
+                    'group text-left p-2 rounded-[8px] border transition-colors cursor-pointer space-y-2',
+                    active
+                      ? 'border-[var(--hh-border-focus)] bg-[var(--hh-bg-subtle)]'
+                      : 'border-[var(--hh-border)] hover:border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)]',
+                  )}
+                >
+                  <ThemeThumbnail mode={item.id} />
+                  <div className="flex items-center justify-between px-0.5">
+                    <span className={clsx('text-[12px]', active ? 'font-medium text-[var(--hh-text-primary)]' : 'text-[var(--hh-text-secondary)]')}>
+                      {item.label}
+                    </span>
+                    {active && <Check className="w-3.5 h-3.5 text-[var(--hh-text-primary)]" />}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </section>
 
@@ -148,6 +202,8 @@ export function GeneralSection() {
         <section className="py-4 space-y-3 text-[12px]">
           <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">快捷键</div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-2 gap-x-8 text-[var(--hh-text-secondary)]">
+            <div className="flex items-center justify-between"><span>快速筛选会话</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘K</kbd></div>
+            <div className="flex items-center justify-between"><span>新建会话</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘N</kbd></div>
             <div className="flex items-center justify-between"><span>收起/展开左侧栏</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘B</kbd></div>
             <div className="flex items-center justify-between"><span>收起/展开工作台</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘⇧B</kbd></div>
             <div className="flex items-center justify-between"><span>打开设置</span><kbd className="px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-bg-muted)] text-[11px]">⌘,</kbd></div>
@@ -174,7 +230,7 @@ export function ModelSection() {
   const [form, setForm] = useState<ProviderSettings | null>(settings?.provider ?? null);
   const [keyInput, setKeyInput] = useState('');
   const [busy, setBusy] = useState<'save' | 'clear' | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [savedHint, setSavedHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -184,7 +240,7 @@ export function ModelSection() {
   const handleSave = async () => {
     if (!form || !settings) return;
     const prev = settings;
-    setBusy('save'); setError(null); setNotice(null);
+    setBusy('save'); setError(null); setSavedHint(null);
     try {
       const next = await saveSettings({
         provider: {
@@ -198,11 +254,11 @@ export function ModelSection() {
       });
       const originChanged = prev.provider.baseUrl !== next.provider.baseUrl;
       setKeyInput('');
-      setNotice(
-        prev.hasApiKey && !next.hasApiKey && originChanged
-          ? '服务地址已变更，请重新填写该地址对应的 API 密钥。'
-          : '设置已保存，将在下一次对话生效。',
-      );
+      const msg = prev.hasApiKey && !next.hasApiKey && originChanged
+        ? '服务地址已变更，请重新填写 API 密钥'
+        : '设置已保存';
+      setSavedHint(msg);
+      toast.success(msg);
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -211,11 +267,11 @@ export function ModelSection() {
   };
 
   const handleClear = async () => {
-    setBusy('clear'); setError(null); setNotice(null);
+    setBusy('clear'); setError(null); setSavedHint(null);
     try {
       await saveSettings({ apiKey: null });
       setKeyInput('');
-      setNotice('已清除本地保存的 API 密钥。');
+      toast.info('已清除本地保存的 API 密钥');
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -225,8 +281,11 @@ export function ModelSection() {
 
   if (!form || !settings) {
     return (
-      <div className="space-y-2 text-[12px] text-[var(--hh-text-secondary)]">
-        正在读取模型配置… <Button size="xs" onClick={() => { void refresh(); }}>重试</Button>
+      <div className="space-y-4">
+        <div className="hh-skeleton h-6 w-32" />
+        <div className="hh-skeleton h-9 w-full" />
+        <div className="hh-skeleton h-9 w-full" />
+        <Button size="xs" variant="ghost" onClick={() => { void refresh(); }}>重试加载</Button>
       </div>
     );
   }
@@ -355,9 +414,13 @@ export function ModelSection() {
           </div>
 
           {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
-          {notice && <div role="status" className="text-[12px] text-[var(--hh-ok)]">{notice}</div>}
 
-          <div className="flex justify-end pt-2">
+          <div className="flex items-center justify-end gap-3 pt-2">
+            {savedHint && (
+              <span role="status" className="text-[12px] text-[var(--hh-text-tertiary)]">
+                {savedHint}
+              </span>
+            )}
             <Button size="md" variant="primary" data-setting-save disabled={busy !== null} onClick={() => { void handleSave(); }}>
               {busy === 'save' ? '保存中…' : '保存更改'}
             </Button>
@@ -390,7 +453,6 @@ export function MemorySection() {
   const [confirmClear, setConfirmClear] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -417,11 +479,11 @@ export function MemorySection() {
   useEffect(() => { void load(); }, [load]);
 
   const toggleGlobal = async (patch: { enabled?: boolean; generate?: boolean; use?: boolean }) => {
-    setBusy(true); setError(null); setNotice(null);
+    setBusy(true); setError(null);
     try {
       const next = await updateMemoryConfig(patch);
       setStatus(next);
-      setNotice('已更新长期记忆设置');
+      toast.success('已更新长期记忆设置');
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -443,10 +505,10 @@ export function MemorySection() {
   };
 
   const runConsolidate = async () => {
-    setBusy(true); setError(null); setNotice(null);
+    setBusy(true); setError(null);
     try {
       await triggerMemoryConsolidation(true);
-      setNotice('已完成记忆整理');
+      toast.success('已完成记忆整理');
       await load();
     } catch (err) {
       setError(describeError(err));
@@ -467,7 +529,7 @@ export function MemorySection() {
         ...(selectedSessionId ? { sessionId: selectedSessionId } : {}),
       });
       setNoteText('');
-      setNotice('已添加笔记');
+      toast.success('已添加记忆笔记');
       await load();
     } catch (err) {
       setError(describeError(err));
@@ -501,7 +563,6 @@ export function MemorySection() {
       </div>
 
       {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
-      {notice && <div role="status" className="text-[12px] text-[var(--hh-ok)]">{notice}</div>}
 
       {status && (
         <section className="py-4 border-t border-[var(--hh-border)] space-y-3.5">
@@ -542,7 +603,7 @@ export function MemorySection() {
         </section>
       )}
 
-      {/* Project Memory Summary by Session */}
+      {/* Project Memory Summary rendered with MarkdownView */}
       {sessions.length > 0 && (
         <section className="py-4 border-t border-[var(--hh-border)] space-y-3">
           <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -569,9 +630,9 @@ export function MemorySection() {
                 </label>
               </div>
               {sessionMem.summary ? (
-                <pre className="m-0 p-3 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] text-[12px] leading-relaxed whitespace-pre-wrap max-h-56 overflow-y-auto">
-                  {sessionMem.summary.text}
-                </pre>
+                <div className="p-4 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] max-h-64 overflow-y-auto">
+                  <MarkdownView content={sessionMem.summary.text} />
+                </div>
               ) : (
                 <div className="text-[12px] text-[var(--hh-text-tertiary)]">该项目暂无合并摘要</div>
               )}
@@ -625,7 +686,9 @@ export function MemorySection() {
                       disabled={busy}
                       onClick={() => {
                         setBusy(true);
-                        void deleteMemoryOutput(out.sessionId).then(() => load()).finally(() => setBusy(false));
+                        void deleteMemoryOutput(out.sessionId)
+                          .then(() => { toast.info('已删除记忆条目'); return load(); })
+                          .finally(() => setBusy(false));
                       }}
                     >
                       <Trash2 className="w-3 h-3 text-[var(--hh-err)]" />
@@ -645,7 +708,7 @@ export function MemorySection() {
                         onClick={() => {
                           setBusy(true);
                           void editMemoryOutput(out.sessionId, editText)
-                            .then(() => { setEditingId(null); return load(); })
+                            .then(() => { setEditingId(null); toast.success('已保存修改'); return load(); })
                             .catch(err => setError(describeError(err)))
                             .finally(() => setBusy(false));
                         }}
@@ -710,7 +773,12 @@ export function MemorySection() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => { void deleteMemoryNote(n.noteId).then(() => load()); }}
+                    onClick={() => {
+                      void deleteMemoryNote(n.noteId).then(() => {
+                        toast.info('已删除笔记');
+                        return load();
+                      });
+                    }}
                     className="p-1 rounded-[5px] hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] cursor-pointer shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -745,7 +813,7 @@ export function MemorySection() {
               onClick={() => {
                 setBusy(true);
                 void deleteAllMemory()
-                  .then(() => { setConfirmClear(false); setNotice('已清空全部长期记忆'); return load(); })
+                  .then(() => { setConfirmClear(false); toast.info('已清空全部长期记忆'); return load(); })
                   .catch(err => setError(describeError(err)))
                   .finally(() => setBusy(false));
               }}

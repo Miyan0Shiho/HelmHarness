@@ -35,18 +35,20 @@ import type {
   McpSessionView,
 } from '../../api/types.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
+import { toast } from '../../stores/toast-store.ts';
 import {
   formatAgentsScope,
   formatBytes,
   formatDesktopMode,
   formatDuration,
+  formatHookEvent,
   formatHookOutcome,
   formatMcpState,
   formatSkillSource,
   pathBasename,
   relativeToRoot,
 } from '../../lib/format.ts';
-import { Badge, Button, Input, SelectField, Switch } from '../ui/primitives.tsx';
+import { Badge, Button, Input, ModalDialog, SelectField, Switch } from '../ui/primitives.tsx';
 
 const TRANSPORT_OPTIONS = [
   { value: 'stdio', label: '本地进程（stdio）' },
@@ -59,7 +61,8 @@ export function McpSection() {
   const [selectedSessionId, setSelectedSessionId] = useState<string>(activeSessionId ?? sessions[0]?.sessionId ?? '');
   const [servers, setServers] = useState<McpServerConfigView[]>([]);
   const [sessionMcp, setSessionMcp] = useState<McpSessionView | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<McpServerConfigView | null>(null);
   const [transportType, setTransportType] = useState<'stdio' | 'http'>('stdio');
   const [id, setId] = useState('');
   const [label, setLabel] = useState('');
@@ -68,7 +71,6 @@ export function McpSection() {
   const [url, setUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!selectedSessionId && (activeSessionId || sessions[0]?.sessionId)) {
@@ -97,7 +99,6 @@ export function McpSection() {
   const handleCreate = async () => {
     setBusy(true);
     setError(null);
-    setNotice(null);
     try {
       const payload = transportType === 'stdio'
         ? {
@@ -116,8 +117,8 @@ export function McpSection() {
         };
       await createMcpServer(payload);
       setId(''); setLabel(''); setCommand(''); setArgsText(''); setUrl('');
-      setCreating(false);
-      setNotice('已保存配置，审核信任后即可连接。');
+      setCreateOpen(false);
+      toast.success('已添加 MCP 服务，信任后即可连接');
       await load();
     } catch (err) {
       setError(describeError(err));
@@ -127,10 +128,10 @@ export function McpSection() {
   };
 
   const handleTrust = async (srv: McpServerConfigView, trusted: boolean) => {
-    setBusy(true); setError(null); setNotice(null);
+    setBusy(true); setError(null);
     try {
       await trustMcpServer(srv.id, trusted, srv.fingerprint);
-      setNotice(trusted ? `已信任 ${srv.label || srv.id}` : `已取消信任 ${srv.label || srv.id}`);
+      toast.success(trusted ? `已信任 ${srv.label || srv.id}` : `已取消信任 ${srv.label || srv.id}`);
       await load();
     } catch (err) {
       setError(describeError(err));
@@ -139,11 +140,12 @@ export function McpSection() {
     }
   };
 
-  const handleDelete = async (serverId: string) => {
-    setBusy(true); setError(null); setNotice(null);
+  const handleDelete = async (srv: McpServerConfigView) => {
+    setBusy(true); setError(null);
     try {
-      await deleteMcpServer(serverId);
-      setNotice(`已删除 ${serverId}`);
+      await deleteMcpServer(srv.id);
+      setDeleteTarget(null);
+      toast.info(`已删除 ${srv.label || srv.id}`);
       await load();
     } catch (err) {
       setError(describeError(err));
@@ -154,13 +156,13 @@ export function McpSection() {
 
   const handleConnect = async (serverId?: string) => {
     if (!selectedSessionId) return;
-    setBusy(true); setError(null); setNotice(null);
+    setBusy(true); setError(null);
     try {
       const next = serverId
         ? await connectSessionMcp(selectedSessionId, serverId)
         : await connectAllSessionMcp(selectedSessionId);
       setSessionMcp(next);
-      setNotice(serverId ? `已连接 ${serverId}` : '已连接全部受信任服务');
+      toast.success(serverId ? `已连接 ${serverId}` : '已连接全部受信任服务');
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -170,11 +172,11 @@ export function McpSection() {
 
   const handleDisconnect = async (serverId: string) => {
     if (!selectedSessionId) return;
-    setBusy(true); setError(null); setNotice(null);
+    setBusy(true); setError(null);
     try {
       const next = await disconnectSessionMcp(selectedSessionId, serverId);
       setSessionMcp(next);
-      setNotice(`已断开 ${serverId}`);
+      toast.info(`已断开 ${serverId}`);
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -198,7 +200,7 @@ export function McpSection() {
           </p>
         </div>
         <div className="flex items-center gap-1.5">
-          <Button size="sm" variant="primary" onClick={() => setCreating(v => !v)}>
+          <Button size="sm" variant="primary" onClick={() => { setError(null); setCreateOpen(true); }}>
             <Plus className="w-3.5 h-3.5" /> 添加服务
           </Button>
           <Button size="sm" variant="ghost" onClick={() => { void load(); }} title="刷新">
@@ -232,55 +234,7 @@ export function McpSection() {
         </div>
       )}
 
-      {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
-      {notice && <div role="status" className="text-[12px] text-[var(--hh-ok)]">{notice}</div>}
-
-      {creating && (
-        <div className="p-4 rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-subtle)] space-y-3.5 hh-animate-in">
-          <div className="text-[13px] font-semibold text-[var(--hh-text-primary)]">添加 MCP 服务</div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <label className="text-[12px] text-[var(--hh-text-secondary)]">服务标识</label>
-              <Input value={id} onChange={e => setId(e.target.value)} placeholder="如 filesystem / docs" />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-[12px] text-[var(--hh-text-secondary)]">显示名称（可选）</label>
-              <Input value={label} onChange={e => setLabel(e.target.value)} placeholder="便于辨认的名称" />
-            </div>
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-[12px] text-[var(--hh-text-secondary)]">连接方式</label>
-            <SelectField
-              value={transportType}
-              onValueChange={v => setTransportType(v)}
-              options={TRANSPORT_OPTIONS}
-            />
-          </div>
-          {transportType === 'stdio' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <label className="text-[12px] text-[var(--hh-text-secondary)]">启动命令</label>
-                <Input value={command} onChange={e => setCommand(e.target.value)} placeholder="npx 或可执行路径" />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-[12px] text-[var(--hh-text-secondary)]">参数（空格分隔）</label>
-                <Input value={argsText} onChange={e => setArgsText(e.target.value)} placeholder="-y @modelcontextprotocol/server-..." />
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              <label className="text-[12px] text-[var(--hh-text-secondary)]">服务地址</label>
-              <Input value={url} onChange={e => setUrl(e.target.value)} placeholder="http://127.0.0.1:8080/mcp" />
-            </div>
-          )}
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <Button size="sm" variant="ghost" onClick={() => setCreating(false)}>取消</Button>
-            <Button size="sm" variant="primary" disabled={busy || !id.trim()} onClick={() => { void handleCreate(); }}>
-              保存
-            </Button>
-          </div>
-        </div>
-      )}
+      {error && !createOpen && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
 
       {servers.length === 0 ? (
         <div className="py-12 text-center text-[12px] text-[var(--hh-text-tertiary)]">
@@ -335,7 +289,7 @@ export function McpSection() {
                         </Button>
                       )
                     )}
-                    <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void handleDelete(srv.id); }} title="删除">
+                    <Button size="xs" variant="ghost" disabled={busy} onClick={() => setDeleteTarget(srv)} title="删除">
                       <Trash2 className="w-3.5 h-3.5 text-[var(--hh-err)]" />
                     </Button>
                   </div>
@@ -350,6 +304,82 @@ export function McpSection() {
           })}
         </div>
       )}
+
+      {/* Add MCP Server ModalDialog */}
+      <ModalDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        title="添加 MCP 服务"
+        description="支持本地命令行进程（stdio）或 HTTP 端点。"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setCreateOpen(false)}>取消</Button>
+            <Button variant="primary" disabled={busy || !id.trim()} onClick={() => { void handleCreate(); }}>
+              {busy ? '保存中…' : '保存'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-[12px] font-medium text-[var(--hh-text-secondary)]">服务标识</label>
+              <Input value={id} onChange={e => setId(e.target.value)} placeholder="如 filesystem 或 docs" />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-[12px] font-medium text-[var(--hh-text-secondary)]">显示名称（可选）</label>
+              <Input value={label} onChange={e => setLabel(e.target.value)} placeholder="便于辨认的名称" />
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-[12px] font-medium text-[var(--hh-text-secondary)]">连接方式</label>
+            <SelectField
+              value={transportType}
+              onValueChange={v => setTransportType(v)}
+              options={TRANSPORT_OPTIONS}
+            />
+          </div>
+          {transportType === 'stdio' ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-medium text-[var(--hh-text-secondary)]">启动命令</label>
+                <Input value={command} onChange={e => setCommand(e.target.value)} placeholder="npx" />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-medium text-[var(--hh-text-secondary)]">参数（空格分隔）</label>
+                <Input value={argsText} onChange={e => setArgsText(e.target.value)} placeholder="-y @modelcontextprotocol/server-filesystem ." />
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <label className="text-[12px] font-medium text-[var(--hh-text-secondary)]">服务地址</label>
+              <Input value={url} onChange={e => setUrl(e.target.value)} placeholder="http://127.0.0.1:8080/mcp" />
+            </div>
+          )}
+          {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+        </div>
+      </ModalDialog>
+
+      {/* Delete MCP Confirmation Dialog */}
+      <ModalDialog
+        open={deleteTarget !== null}
+        onOpenChange={open => { if (!open) setDeleteTarget(null); }}
+        title="删除 MCP 服务？"
+        description={`确定删除「${deleteTarget?.label || deleteTarget?.id || ''}」吗？相关连接将一并断开。`}
+        maxWidth="max-w-sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeleteTarget(null)}>取消</Button>
+            <Button variant="danger" disabled={busy} onClick={() => { if (deleteTarget) void handleDelete(deleteTarget); }}>
+              确认删除
+            </Button>
+          </>
+        }
+      >
+        <p className="m-0 text-[12px] text-[var(--hh-text-secondary)]">
+          删除后可随时重新添加配置。
+        </p>
+      </ModalDialog>
     </div>
   );
 }
@@ -394,7 +424,13 @@ export function SkillsRulesSection() {
       </div>
 
       {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
-      {loading && !data && <div className="text-[12px] text-[var(--hh-text-tertiary)]">正在扫描工作区…</div>}
+      {loading && !data && (
+        <div className="space-y-3 pt-2">
+          <div className="hh-skeleton h-8 w-full" />
+          <div className="hh-skeleton h-12 w-full" />
+          <div className="hh-skeleton h-12 w-full" />
+        </div>
+      )}
 
       {data && (
         <>
@@ -489,7 +525,6 @@ export function HooksSection() {
   const [status, setStatus] = useState<HooksStatusView | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -504,11 +539,11 @@ export function HooksSection() {
   useEffect(() => { void load(); }, [load]);
 
   const toggleEnabled = async (enabled: boolean) => {
-    setBusy(true); setError(null); setNotice(null);
+    setBusy(true); setError(null);
     try {
       await updateHooksConfig({ enabled });
       await load();
-      setNotice(enabled ? '已启用钩子规则' : '已关闭钩子规则');
+      toast.success(enabled ? '已启用钩子规则' : '已关闭钩子规则');
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -518,7 +553,7 @@ export function HooksSection() {
 
   const toggleProjectTrust = async (trusted: boolean) => {
     if (!status?.project || !status.project.fingerprint) return;
-    setBusy(true); setError(null); setNotice(null);
+    setBusy(true); setError(null);
     try {
       await trustProjectHooks({
         projectRoot: status.project.projectRoot,
@@ -526,7 +561,7 @@ export function HooksSection() {
         trusted,
       });
       await load();
-      setNotice(trusted ? '已信任当前项目配置' : '已取消信任该项目配置');
+      toast.success(trusted ? '已信任当前项目配置' : '已取消信任该项目配置');
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -549,7 +584,6 @@ export function HooksSection() {
       </div>
 
       {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
-      {notice && <div role="status" className="text-[12px] text-[var(--hh-ok)]">{notice}</div>}
 
       {status && (
         <div className="divide-y divide-[var(--hh-border)] border-t border-[var(--hh-border)]">
@@ -615,7 +649,9 @@ export function HooksSection() {
                   <div key={rule.id} className="py-2.5 text-[12px] flex items-center justify-between gap-2 flex-wrap">
                     <div className="min-w-0 flex items-center gap-2">
                       <span className="font-medium text-[var(--hh-text-primary)]">{rule.name || rule.id}</span>
-                      <Badge tone="neutral">{rule.event}</Badge>
+                      <Badge tone="neutral">
+                        <span title={rule.event}>{formatHookEvent(rule.event)}</span>
+                      </Badge>
                       {rule.toolMatcher && <span className="font-mono text-[11px] text-[var(--hh-text-tertiary)]">{rule.toolMatcher}</span>}
                     </div>
                     <span className="font-mono text-[11px] text-[var(--hh-text-tertiary)] truncate max-w-xs">{rule.command}</span>
@@ -639,8 +675,8 @@ export function HooksSection() {
                     <div key={log.executionId} className="py-2.5 text-[12px] flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-2 min-w-0">
                         <Badge tone={outcome.tone}>{outcome.label}</Badge>
-                        <span className="font-mono text-[var(--hh-text-primary)]">{log.event}</span>
-                        <span className="text-[var(--hh-text-secondary)] truncate">{log.hookId}</span>
+                        <span className="text-[var(--hh-text-primary)]" title={log.event}>{formatHookEvent(log.event)}</span>
+                        <span className="text-[var(--hh-text-tertiary)] font-mono text-[11px] truncate">{log.hookId}</span>
                       </div>
                       <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">{formatDuration(log.durationMs)}</span>
                     </div>
@@ -680,6 +716,14 @@ export function ToolchainSection() {
         </p>
       </div>
       {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+
+      {!caps && !error && (
+        <div className="space-y-3 pt-2">
+          <div className="hh-skeleton h-8 w-full" />
+          <div className="hh-skeleton h-8 w-full" />
+          <div className="hh-skeleton h-8 w-3/4" />
+        </div>
+      )}
 
       {caps && (
         <div className="grid grid-cols-1 md:grid-cols-2 border-t border-[var(--hh-border)] md:divide-x divide-[var(--hh-border)]">

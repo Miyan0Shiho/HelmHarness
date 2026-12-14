@@ -13,6 +13,7 @@ import type { HistoryMessage, ToolCall, ToolContentBlock } from '../../api/types
 import type { LiveSubcall, LiveToolEntry } from '../../stores/sessions-store.ts';
 import { describeToolCall, formatDuration, prettyJson } from '../../lib/format.ts';
 import { HelmMark, ModalDialog } from '../ui/primitives.tsx';
+import { DiffView } from '../ui/DiffView.tsx';
 
 export interface ToolTimelineNode {
   readonly id: string;
@@ -205,9 +206,18 @@ function ToolRow({
                   <span>{showRawJson ? '收起原始参数' : '原始参数'}</span>
                 </button>
               </div>
-              <pre className="m-0 px-3 py-2.5 overflow-x-auto max-h-56 text-[12px] leading-relaxed font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
-                {info.previewKind === 'terminal' ? `$ ${info.contentPreview}` : info.contentPreview}
-              </pre>
+              {info.previewKind === 'patch' ? (
+                <DiffView diff={info.contentPreview!} maxHeight="max-h-56" />
+              ) : info.previewKind === 'terminal' ? (
+                <pre className="m-0 px-3 py-2.5 overflow-x-auto max-h-56 text-[12px] leading-relaxed font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
+                  <span className="text-[var(--hh-text-tertiary)] select-none">$ </span>
+                  {info.contentPreview}
+                </pre>
+              ) : (
+                <pre className="m-0 px-3 py-2.5 overflow-x-auto max-h-56 text-[12px] leading-relaxed font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
+                  {info.contentPreview}
+                </pre>
+              )}
             </div>
           )}
 

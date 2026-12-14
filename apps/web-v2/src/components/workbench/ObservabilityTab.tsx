@@ -122,7 +122,32 @@ export function ObservabilityTab({
       </div>
 
       {error && <div role="alert" className="px-4 py-2.5 text-[12px] text-[var(--hh-err)]">{error}</div>}
-      {loading && !data && <div className="px-4 py-8 text-center text-[12px] text-[var(--hh-text-tertiary)]">正在读取运行数据…</div>}
+      {loading && !data && (
+        <div className="p-4 space-y-5" aria-busy="true">
+          <div className="space-y-2.5">
+            <div className="flex justify-between">
+              <div className="hh-skeleton h-3.5 w-20" />
+              <div className="hh-skeleton h-4 w-24" />
+            </div>
+            <div className="hh-skeleton h-1.5 w-full rounded-full" />
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <div className="hh-skeleton h-3 w-full" />
+              <div className="hh-skeleton h-3 w-full" />
+              <div className="hh-skeleton h-3 w-full" />
+              <div className="hh-skeleton h-3 w-full" />
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-3 pt-3 border-t border-[var(--hh-border)]">
+            <div className="space-y-1.5"><div className="hh-skeleton h-3 w-12" /><div className="hh-skeleton h-5 w-14" /></div>
+            <div className="space-y-1.5"><div className="hh-skeleton h-3 w-12" /><div className="hh-skeleton h-5 w-14" /></div>
+            <div className="space-y-1.5"><div className="hh-skeleton h-3 w-12" /><div className="hh-skeleton h-5 w-14" /></div>
+          </div>
+          <div className="space-y-2 pt-3 border-t border-[var(--hh-border)]">
+            <div className="hh-skeleton h-8 w-full" />
+            <div className="hh-skeleton h-8 w-full" />
+          </div>
+        </div>
+      )}
 
       {data && (
         <>

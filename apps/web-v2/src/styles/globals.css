@@ -95,10 +95,22 @@
   animation: hh-pulse-dot 1.4s ease-in-out infinite;
 }
 
+@keyframes hh-skeleton-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.85; }
+}
+
+.hh-skeleton {
+  background: var(--hh-bg-muted);
+  border-radius: 5px;
+  animation: hh-skeleton-pulse 1.5s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .hh-animate-in,
   .hh-pulse-dot,
-  .hh-heading-sway {
+  .hh-heading-sway,
+  .hh-skeleton {
     animation: none !important;
   }
   .hh-track-transition,
@@ -190,8 +202,27 @@
   background: transparent !important;
   overflow-x: auto;
   font-size: 12px;
-  line-height: 1.55;
+  line-height: 1.6;
+}
+.hh-shiki-wrap pre {
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere !important;
 }
 .hh-shiki code {
   font-family: var(--hh-font-mono);
+}
+.hh-shiki-numbered code {
+  counter-reset: hh-line;
+}
+.hh-shiki-numbered .line::before {
+  counter-increment: hh-line;
+  content: counter(hh-line);
+  display: inline-block;
+  width: 2.4em;
+  margin-right: 1.1em;
+  text-align: right;
+  color: var(--hh-text-tertiary);
+  opacity: 0.55;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
 }

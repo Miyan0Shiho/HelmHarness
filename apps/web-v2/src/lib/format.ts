@@ -118,6 +118,24 @@ export function formatHookOutcome(outcome: string): { label: string; tone: 'ok' 
   }
 }
 
+const HOOK_EVENT_LABELS: Readonly<Record<string, string>> = {
+  SessionStart: '会话开始',
+  SessionEnd: '会话结束',
+  UserPromptSubmit: '提交消息前',
+  PreToolUse: '工具执行前',
+  PostToolUse: '工具执行后',
+  PostToolUseFailure: '工具失败后',
+  PreCompact: '压缩上下文前',
+  PostCompact: '压缩上下文后',
+  Stop: '回合结束',
+  SubagentStop: '子任务结束',
+  Notification: '系统通知',
+};
+
+export function formatHookEvent(event: string): string {
+  return HOOK_EVENT_LABELS[event] ?? event;
+}
+
 export function formatSkillSource(source: string): string {
   if (source === 'project') return '项目';
   if (source === 'user') return '用户';

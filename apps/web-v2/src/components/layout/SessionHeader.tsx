@@ -40,7 +40,7 @@ import type {
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { pathBasename } from '../../lib/format.ts';
-import { Badge, Button, Input, ModalDialog, SelectField } from '../ui/primitives.tsx';
+import { Badge, Button, HelmMark, Input, ModalDialog, SelectField } from '../ui/primitives.tsx';
 
 function GoalPopover({
   sessionId,
@@ -382,6 +382,7 @@ const REVIEW_OPTIONS = [
 export function SessionHeader({
   session,
   activity,
+  streamStatus = 'connected',
   workflow,
   goal,
   forkOpen,
@@ -395,6 +396,7 @@ export function SessionHeader({
 }: {
   readonly session: SessionRecord | null;
   readonly activity: SessionActivity;
+  readonly streamStatus?: 'idle' | 'connecting' | 'connected' | 'reconnecting';
   readonly workflow: WorkflowView | null;
   readonly goal: GoalView | null;
   readonly forkOpen: boolean;
@@ -534,6 +536,12 @@ export function SessionHeader({
             {reviewing && <Badge tone="accent">只读审查</Badge>}
             {workflow?.lineage && <Badge tone="neutral">分叉</Badge>}
             {info?.demo && <Badge tone="neutral">演示</Badge>}
+            {streamStatus === 'reconnecting' && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[var(--hh-warn-bg)] text-[11px] font-medium text-[var(--hh-warn)] shrink-0">
+                <HelmMark size={12} calibrating className="text-[var(--hh-warn)]" />
+                <span>重连中…</span>
+              </span>
+            )}
           </div>
         ) : (
           <span className="text-[13px] text-[var(--hh-text-tertiary)]">未选择会话</span>

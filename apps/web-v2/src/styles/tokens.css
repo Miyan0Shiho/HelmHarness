@@ -53,6 +53,13 @@
   --hh-code-bg: #f7f7f9;
   --hh-code-header: #f0f0f3;
 
+  /* Unified Diff Surfaces */
+  --hh-diff-add-bg: rgba(21, 128, 61, 0.085);
+  --hh-diff-add-text: #14532d;
+  --hh-diff-del-bg: rgba(190, 18, 60, 0.075);
+  --hh-diff-del-text: #881337;
+  --hh-diff-hunk-bg: rgba(44, 94, 116, 0.065);
+
   /* Restrained Elevation */
   --hh-shadow-sm: 0 1px 2px rgba(17, 17, 19, 0.045);
   --hh-shadow-md: 0 8px 24px -6px rgba(17, 17, 19, 0.09), 0 2px 6px -2px rgba(17, 17, 19, 0.04);
@@ -117,6 +124,13 @@
 
   --hh-code-bg: #15171d;
   --hh-code-header: #1a1d24;
+
+  /* Unified Diff Surfaces (Dark) */
+  --hh-diff-add-bg: rgba(74, 222, 128, 0.11);
+  --hh-diff-add-text: #86efac;
+  --hh-diff-del-bg: rgba(251, 113, 133, 0.12);
+  --hh-diff-del-text: #fda4af;
+  --hh-diff-hunk-bg: rgba(116, 174, 201, 0.1);
 
   --hh-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
   --hh-shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.5);

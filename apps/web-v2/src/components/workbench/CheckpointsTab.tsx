@@ -3,8 +3,17 @@ import { RotateCcw, AlertTriangle, RefreshCw, ChevronDown, ChevronRight } from '
 import { fetchCheckpoints, restoreCheckpoint } from '../../api/endpoints.ts';
 import { ApiError, describeError } from '../../api/client.ts';
 import type { StageCheckpointView } from '../../api/types.ts';
+import { toast } from '../../stores/toast-store.ts';
 import { formatDateTime } from '../../lib/format.ts';
-import { Badge, Button } from '../ui/primitives.tsx';
+import { Badge, Button, ModalDialog } from '../ui/primitives.tsx';
+import { DiffView } from '../ui/DiffView.tsx';
+
+interface PendingRestore {
+  readonly checkpointId: string;
+  readonly scope: 'stage' | 'file';
+  readonly path?: string;
+  readonly filePaths: readonly string[];
+}
 
 export function CheckpointsTab({
   sessionId,
@@ -15,10 +24,10 @@ export function CheckpointsTab({
 }) {
   const [stages, setStages] = useState<StageCheckpointView[]>([]);
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
+  const [confirmRestore, setConfirmRestore] = useState<PendingRestore | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [conflicts, setConflicts] = useState<readonly { readonly relPath: string; readonly reason: string }[] | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -33,22 +42,25 @@ export function CheckpointsTab({
 
   useEffect(() => {
     const abort = new AbortController();
-    setNotice(null); setConflicts(null);
+    setConflicts(null);
+    setConfirmRestore(null);
     void load(abort.signal);
     return () => abort.abort();
   }, [sessionId, revision, load]);
 
-  const doRestore = async (checkpointId: string, scope: 'stage' | 'file', path?: string) => {
-    setBusy(true); setError(null); setConflicts(null); setNotice(null);
+  const executeRestore = async (target: PendingRestore) => {
+    setBusy(true); setError(null); setConflicts(null);
     try {
       const res = await restoreCheckpoint(
         sessionId,
-        checkpointId,
-        scope === 'file' ? { scope: 'file', path: path! } : { scope: 'stage' },
+        target.checkpointId,
+        target.scope === 'file' ? { scope: 'file', path: target.path! } : { scope: 'stage' },
       );
-      setNotice(`已恢复 ${res.restored.length} 个文件`);
+      setConfirmRestore(null);
+      toast.success(`已恢复 ${res.restored.length} 个文件`);
       await load();
     } catch (err) {
+      setConfirmRestore(null);
       if (err instanceof ApiError && err.status === 409 && err.conflicts?.length) {
         setConflicts(err.conflicts);
       }
@@ -73,12 +85,6 @@ export function CheckpointsTab({
           <RefreshCw className="w-3.5 h-3.5" />
         </button>
       </div>
-
-      {notice && (
-        <div role="status" className="px-4 py-2.5 border-b border-[var(--hh-border)] bg-[var(--hh-ok-bg)] text-[12px] text-[var(--hh-ok)]">
-          {notice}
-        </div>
-      )}
 
       {error && (
         <div role="alert" className="px-4 py-2.5 border-b border-[var(--hh-border)] bg-[var(--hh-err-bg)] text-[12px] text-[var(--hh-err)] space-y-1">
@@ -111,7 +117,18 @@ export function CheckpointsTab({
                   </div>
                 </div>
                 {stage.files.length > 0 && (
-                  <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void doRestore(stage.checkpointId, 'stage'); }}>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() =>
+                      setConfirmRestore({
+                        checkpointId: stage.checkpointId,
+                        scope: 'stage',
+                        filePaths: stage.files.map(f => f.relPath),
+                      })
+                    }
+                  >
                     <RotateCcw className="w-3 h-3" /> 恢复整轮
                   </Button>
                 )}
@@ -122,7 +139,7 @@ export function CheckpointsTab({
                   {stage.files.map(file => {
                     const diffOpen = Boolean(expandedDiffs[file.entryId]);
                     return (
-                      <div key={file.entryId} className="space-y-1">
+                      <div key={file.entryId} className="space-y-1.5">
                         <div className="flex items-center justify-between gap-2 py-1">
                           <button
                             type="button"
@@ -137,7 +154,14 @@ export function CheckpointsTab({
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() => { void doRestore(stage.checkpointId, 'file', file.relPath); }}
+                              onClick={() =>
+                                setConfirmRestore({
+                                  checkpointId: stage.checkpointId,
+                                  scope: 'file',
+                                  path: file.relPath,
+                                  filePaths: [file.relPath],
+                                })
+                              }
                               className="text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] disabled:opacity-40 cursor-pointer"
                             >
                               恢复
@@ -145,9 +169,9 @@ export function CheckpointsTab({
                           </div>
                         </div>
                         {diffOpen && file.diffPreview && (
-                          <pre className="m-0 ml-4 p-2.5 rounded-[6px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] max-h-40 overflow-auto text-[11px] font-mono whitespace-pre-wrap break-all">
-                            {file.diffPreview}
-                          </pre>
+                          <div className="ml-4 rounded-[6px] border border-[var(--hh-border)] overflow-hidden">
+                            <DiffView diff={file.diffPreview} maxHeight="max-h-48" />
+                          </div>
                         )}
                       </div>
                     );
@@ -172,6 +196,35 @@ export function CheckpointsTab({
           ))}
         </div>
       )}
+
+      {/* Restore Confirmation Dialog */}
+      <ModalDialog
+        open={confirmRestore !== null}
+        onOpenChange={open => { if (!open) setConfirmRestore(null); }}
+        title={confirmRestore?.scope === 'stage' ? '恢复整轮文件快照？' : '恢复该文件快照？'}
+        description="将工作区中的以下文件还原为本次修改前的状态。"
+        maxWidth="max-w-md"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setConfirmRestore(null)}>取消</Button>
+            <Button
+              variant="primary"
+              disabled={busy}
+              onClick={() => { if (confirmRestore) void executeRestore(confirmRestore); }}
+            >
+              {busy ? '恢复中…' : '确认恢复'}
+            </Button>
+          </>
+        }
+      >
+        {confirmRestore && (
+          <ul className="m-0 pl-4 space-y-1 text-[12px] font-mono text-[var(--hh-text-primary)]">
+            {confirmRestore.filePaths.map(p => (
+              <li key={p}>{p}</li>
+            ))}
+          </ul>
+        )}
+      </ModalDialog>
     </div>
   );
 }

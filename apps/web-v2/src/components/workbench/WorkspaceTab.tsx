@@ -11,6 +11,10 @@ import {
   AtSign,
   Eye,
   EyeOff,
+  Copy,
+  Check,
+  ChevronRight,
+  ChevronDown,
 } from 'lucide-react';
 import { fetchWorkspaceFile, fetchWorkspaceTree, searchWorkspaceFiles } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
@@ -40,6 +44,7 @@ export function WorkspaceTab({
   const [selectedFile, setSelectedFile] = useState<string | null>(previewPath);
   const [preview, setPreview] = useState<WorkspaceFilePreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [copiedContent, setCopiedContent] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadDir = useCallback(async (dirPath: string, hidden: boolean) => {
@@ -122,11 +127,20 @@ export function WorkspaceTab({
     }
   };
 
+  const copyPreviewText = async () => {
+    if (!preview?.content) return;
+    try {
+      await navigator.clipboard.writeText(preview.content);
+      setCopiedContent(true);
+      setTimeout(() => setCopiedContent(false), 1600);
+    } catch { /* ignore */ }
+  };
+
   const renderTree = (dirPath: string, depth: number) => {
     const entries = childrenByDir[dirPath];
     if (!entries) return null;
     if (entries.length === 0 && depth === 0) {
-      return <div className="px-3 py-8 text-center text-[12px] text-[var(--hh-text-tertiary)]">当前工作区为空</div>;
+      return <div className="px-3 py-10 text-center text-[12px] text-[var(--hh-text-tertiary)]">当前工作区为空</div>;
     }
     return entries.map(entry => {
       const isDir = entry.kind === 'dir';
@@ -134,42 +148,70 @@ export function WorkspaceTab({
       const isSelected = selectedFile === entry.relPath;
       return (
         <div key={entry.relPath}>
-          <button
-            type="button"
-            data-workspace-entry={entry.relPath}
-            onClick={() => (isDir ? toggleDir(entry.relPath) : openWorkspaceFile(sessionId, entry.relPath))}
-            style={{ paddingLeft: `${10 + depth * 14}px` }}
-            className={`w-full flex items-center gap-1.5 pr-2 py-1 text-left text-[12px] rounded-[6px] cursor-pointer transition-colors ${
+          <div
+            className={`group flex items-center rounded-[6px] transition-colors ${
               isSelected
                 ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)] font-medium'
                 : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]'
             }`}
           >
-            {isDir ? (
-              isOpen ? (
-                <FolderOpen className="w-3.5 h-3.5 text-[var(--hh-text-secondary)] shrink-0" />
+            <button
+              type="button"
+              data-workspace-entry={entry.relPath}
+              onClick={() => (isDir ? toggleDir(entry.relPath) : openWorkspaceFile(sessionId, entry.relPath))}
+              style={{ paddingLeft: `${8 + depth * 14}px` }}
+              className="flex-1 min-w-0 flex items-center gap-1.5 pr-1.5 py-1.5 text-left text-[12px] cursor-pointer"
+            >
+              {isDir ? (
+                <>
+                  {isOpen ? (
+                    <ChevronDown className="w-3 h-3 text-[var(--hh-text-tertiary)] shrink-0" />
+                  ) : (
+                    <ChevronRight className="w-3 h-3 text-[var(--hh-text-tertiary)] shrink-0" />
+                  )}
+                  {isOpen ? (
+                    <FolderOpen className="w-3.5 h-3.5 text-[var(--hh-text-secondary)] shrink-0" />
+                  ) : (
+                    <Folder className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                  )}
+                </>
               ) : (
-                <Folder className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-              )
-            ) : entry.name.match(/\.(png|jpe?g|webp|gif|svg)$/i) ? (
-              <ImageIcon className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-            ) : entry.name.endsWith('.md') ? (
-              <FileText className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-            ) : (
-              <FileCode className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                <>
+                  <span className="w-3 shrink-0" />
+                  {entry.name.match(/\.(png|jpe?g|webp|gif|svg)$/i) ? (
+                    <ImageIcon className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                  ) : entry.name.endsWith('.md') ? (
+                    <FileText className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                  ) : (
+                    <FileCode className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                  )}
+                </>
+              )}
+              <span className="truncate flex-1 font-mono">{entry.name}</span>
+              {entry.sizeBytes !== undefined && (
+                <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0 group-hover:hidden">
+                  {formatBytes(entry.sizeBytes)}
+                </span>
+              )}
+            </button>
+            {!isDir && (
+              <button
+                type="button"
+                onClick={() => queueComposerInsert(`@${entry.relPath}`)}
+                title={`引用 @${entry.relPath} 到输入框`}
+                aria-label={`引用 ${entry.relPath}`}
+                className="hidden group-hover:inline-flex items-center justify-center p-1 mr-1 rounded-[4px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-muted)] cursor-pointer shrink-0"
+              >
+                <AtSign className="w-3 h-3" />
+              </button>
             )}
-            <span className="truncate flex-1 font-mono">{entry.name}</span>
-            {entry.sizeBytes !== undefined && (
-              <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0">
-                {formatBytes(entry.sizeBytes)}
-              </span>
-            )}
-          </button>
+          </div>
           {isDir && isOpen && (
             <div>
               {loadingDirs[entry.relPath] ? (
-                <div style={{ paddingLeft: `${26 + depth * 14}px` }} className="py-1 text-[11px] text-[var(--hh-text-tertiary)]">
-                  加载中…
+                <div style={{ paddingLeft: `${26 + depth * 14}px` }} className="py-1.5 space-y-1.5 pr-4">
+                  <div className="hh-skeleton h-3 w-2/3" />
+                  <div className="hh-skeleton h-3 w-1/2" />
                 </div>
               ) : (
                 renderTree(entry.relPath, depth + 1)
@@ -184,18 +226,36 @@ export function WorkspaceTab({
   if (selectedFile) {
     return (
       <div className="h-full flex flex-col" data-workspace-preview>
+        {/* Single Consolidated Preview Header — zero duplicate metadata bars */}
         <div className="px-3 py-2 border-b border-[var(--hh-border)] flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setSelectedFile(null)}
-            className="inline-flex items-center gap-1 text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1 text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] cursor-pointer shrink-0 transition-colors"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>目录</span>
           </button>
+          <span className="text-[var(--hh-border-strong)] select-none">/</span>
           <span className="font-mono text-[12px] text-[var(--hh-text-primary)] truncate flex-1" title={selectedFile}>
             {selectedFile}
           </span>
+          {preview && (
+            <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0 hidden sm:inline">
+              {formatBytes(preview.sizeBytes)}
+            </span>
+          )}
+          {preview?.truncated && <Badge tone="warn">截断</Badge>}
+          {preview?.kind === 'text' && preview.content !== undefined && (
+            <button
+              type="button"
+              onClick={() => { void copyPreviewText(); }}
+              title="复制文件内容"
+              className="p-1.5 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0 transition-colors"
+            >
+              {copiedContent ? <Check className="w-3.5 h-3.5 text-[var(--hh-ok)]" /> : <Copy className="w-3.5 h-3.5" />}
+            </button>
+          )}
           <Button
             size="xs"
             variant="secondary"
@@ -207,39 +267,45 @@ export function WorkspaceTab({
           </Button>
         </div>
 
-        <div className="flex-1 overflow-auto p-3.5">
-          {previewLoading && <div className="text-[12px] text-[var(--hh-text-tertiary)]">正在读取…</div>}
-          {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+        <div className="flex-1 overflow-auto">
+          {previewLoading && (
+            <div className="p-4 space-y-2.5">
+              <div className="hh-skeleton h-3.5 w-3/4" />
+              <div className="hh-skeleton h-3.5 w-full" />
+              <div className="hh-skeleton h-3.5 w-5/6" />
+              <div className="hh-skeleton h-3.5 w-2/3" />
+            </div>
+          )}
+          {error && <div role="alert" className="p-4 text-[12px] text-[var(--hh-err)]">{error}</div>}
           {!previewLoading && preview && (
-            <div className="space-y-2.5">
-              <div className="flex items-center gap-2 flex-wrap text-[11px] text-[var(--hh-text-tertiary)] font-mono">
-                <span>{formatBytes(preview.sizeBytes)}</span>
-                {preview.language && <><span>·</span><span>{preview.language}</span></>}
-                {preview.truncated && <Badge tone="warn">仅显示前部</Badge>}
-              </div>
-
+            <>
               {preview.kind === 'image' && preview.dataUrl && (
-                <div className="p-3 rounded-[8px] bg-[var(--hh-bg-subtle)] flex justify-center">
-                  <img src={preview.dataUrl} alt={preview.name} className="max-w-full max-h-[60vh] object-contain rounded" />
+                <div className="p-4 flex justify-center">
+                  <img src={preview.dataUrl} alt={preview.name} className="max-w-full max-h-[65vh] object-contain rounded-[6px] border border-[var(--hh-border)]" />
                 </div>
               )}
 
               {preview.kind === 'binary_unsupported' && (
-                <div className="py-4 text-[12px] text-[var(--hh-text-secondary)]">
-                  二进制文件暂不支持文本预览。
+                <div className="p-6 text-center text-[12px] text-[var(--hh-text-tertiary)]">
+                  二进制文件暂不支持文本预览
                 </div>
               )}
 
               {preview.kind === 'text' && preview.content !== undefined && (
                 preview.language === 'markdown' ? (
-                  <div className="py-1">
+                  <div className="p-4">
                     <MarkdownView content={preview.content} />
                   </div>
                 ) : (
-                  <CodeBlock code={preview.content} language={preview.language ?? 'text'} />
+                  <CodeBlock
+                    bare
+                    showLineNumbers
+                    code={preview.content}
+                    language={preview.language ?? 'text'}
+                  />
                 )
               )}
-            </div>
+            </>
           )}
         </div>
       </div>
@@ -286,19 +352,33 @@ export function WorkspaceTab({
             <div className="px-3 py-8 text-center text-[12px] text-[var(--hh-text-tertiary)]">未找到匹配文件</div>
           ) : (
             searchMatches.map(m => (
-              <button
+              <div
                 key={m.relPath}
-                type="button"
-                onClick={() => m.kind === 'file' && setSelectedFile(m.relPath)}
-                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[6px] text-left text-[12px] text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
+                className="group flex items-center rounded-[6px] hover:bg-[var(--hh-bg-hover)] transition-colors"
               >
-                {m.kind === 'dir' ? (
-                  <Folder className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-                ) : (
-                  <FileCode className="w-3.5 h-3.5 text-[var(--hh-text-secondary)] shrink-0" />
+                <button
+                  type="button"
+                  onClick={() => m.kind === 'file' && setSelectedFile(m.relPath)}
+                  className="flex-1 min-w-0 flex items-center gap-2 px-2.5 py-1.5 text-left text-[12px] text-[var(--hh-text-primary)] cursor-pointer"
+                >
+                  {m.kind === 'dir' ? (
+                    <Folder className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                  ) : (
+                    <FileCode className="w-3.5 h-3.5 text-[var(--hh-text-secondary)] shrink-0" />
+                  )}
+                  <span className="font-mono truncate">{m.relPath}</span>
+                </button>
+                {m.kind === 'file' && (
+                  <button
+                    type="button"
+                    onClick={() => queueComposerInsert(`@${m.relPath}`)}
+                    title={`引用 @${m.relPath}`}
+                    className="hidden group-hover:inline-flex p-1 mr-1 rounded-[4px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-muted)] cursor-pointer shrink-0"
+                  >
+                    <AtSign className="w-3 h-3" />
+                  </button>
                 )}
-                <span className="font-mono truncate">{m.relPath}</span>
-              </button>
+              </div>
             ))
           )
         ) : (

@@ -4,6 +4,7 @@ import type { ApprovalRequest } from '../../api/types.ts';
 import { describeToolCall, prettyJson } from '../../lib/format.ts';
 import { describeError } from '../../api/client.ts';
 import { Button } from '../ui/primitives.tsx';
+import { DiffView } from '../ui/DiffView.tsx';
 
 export function ApprovalBar({
   approvals,
@@ -72,14 +73,21 @@ export function ApprovalBar({
             )}
           </div>
 
-          {/* Readable Content / Command Preview (never dump escaped JSON unless requested) */}
+          {/* Readable Content / Diff / Command Preview */}
           {!showRaw && hasPreview ? (
-            <pre
-              data-approval-input
-              className="m-0 px-3 py-2.5 rounded-[6px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] max-h-44 overflow-auto text-[12px] leading-relaxed font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-words"
-            >
-              {info.previewKind === 'terminal' ? `$ ${info.contentPreview}` : info.contentPreview}
-            </pre>
+            info.previewKind === 'patch' ? (
+              <div data-approval-input className="rounded-[6px] border border-[var(--hh-border)] overflow-hidden">
+                <DiffView diff={info.contentPreview!} maxHeight="max-h-44" />
+              </div>
+            ) : (
+              <pre
+                data-approval-input
+                className="m-0 px-3 py-2.5 rounded-[6px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] max-h-44 overflow-auto text-[12px] leading-relaxed font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-words"
+              >
+                {info.previewKind === 'terminal' && <span className="text-[var(--hh-text-tertiary)] select-none">$ </span>}
+                {info.contentPreview}
+              </pre>
+            )
           ) : (
             <pre
               data-approval-input

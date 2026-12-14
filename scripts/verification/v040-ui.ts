@@ -309,6 +309,8 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('[data-extensions-hooks]')?.textContent?.includes('未信任'));
     await page.locator('[data-trust-project-hooks]').click();
     await page.waitForFunction(() => document.querySelector('[data-extensions-hooks]')?.textContent?.includes('已信任'));
+    await page.waitForFunction(() => document.querySelector('[data-extensions-hooks]')?.textContent?.includes('工具执行前'));
+    await page.screenshot({ path: join(outDir, '08a-extensions-hooks.png') });
     checks.extensionsHooksTrust = true;
 
     await page.locator('[data-ext-tab="toolchain"]').click();
@@ -319,6 +321,8 @@ async function main() {
     await page.locator('[data-settings-tab="general"]').click();
     await page.locator('[data-settings-page]').waitFor({ state: 'visible' });
     assert.equal(await page.locator('[data-left-sidebar]').count(), 0, 'Settings must remain standalone without session sidebar');
+    await page.waitForTimeout(160);
+    await page.screenshot({ path: join(outDir, '08b-settings-general-light.png') });
     await page.locator('[data-theme-option="dark"]').click();
     assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
     checks.darkThemeSwitch = true;
