@@ -7,7 +7,6 @@ import {
   Target,
   Monitor,
   ChevronDown,
-  Folder,
   Play,
   Pause,
   Square,
@@ -79,16 +78,12 @@ function GoalPopover({
             : '待恢复';
 
   const act = async (action: 'resume' | 'pause' | 'stop') => {
-    setBusy(true);
-    setError(null);
+    setBusy(true); setError(null);
     try {
       await controlGoal(sessionId, { action, goalId: goal.goalId });
       await onRefresh();
-    } catch (err) {
-      setError(describeError(err));
-    } finally {
-      setBusy(false);
-    }
+    } catch (err) { setError(describeError(err)); }
+    finally { setBusy(false); }
   };
 
   const updateBudget = async () => {
@@ -97,16 +92,12 @@ function GoalPopover({
       setError('轮次预算需为 1–1000 的整数。');
       return;
     }
-    setBusy(true);
-    setError(null);
+    setBusy(true); setError(null);
     try {
       await controlGoal(sessionId, { action: 'budget', goalId: goal.goalId, expectedRevision: goal.revision, maxRounds: num });
       await onRefresh();
-    } catch (err) {
-      setError(describeError(err));
-    } finally {
-      setBusy(false);
-    }
+    } catch (err) { setError(describeError(err)); }
+    finally { setBusy(false); }
   };
 
   return (
@@ -116,27 +107,27 @@ function GoalPopover({
           type="button"
           data-header-goal
           className={clsx(
-            'inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors',
-            tone === 'accent' && 'bg-[var(--hh-accent-soft)] border-[var(--hh-accent-border)] text-[var(--hh-accent)]',
-            tone === 'ok' && 'bg-[var(--hh-ok-bg)] border-[var(--hh-ok-border)] text-[var(--hh-ok)]',
-            tone === 'warn' && 'bg-[var(--hh-warn-bg)] border-[var(--hh-warn-border)] text-[var(--hh-warn)]',
-            tone === 'neutral' && 'bg-[var(--hh-bg-subtle)] border-[var(--hh-border)] text-[var(--hh-text-secondary)]',
+            'inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--hh-bg-hover)]',
+            tone === 'accent' && 'text-[var(--hh-accent)]',
+            tone === 'ok' && 'text-[var(--hh-ok)]',
+            tone === 'warn' && 'text-[var(--hh-warn)]',
+            tone === 'neutral' && 'text-[var(--hh-text-secondary)]',
           )}
         >
           <Target className="w-3.5 h-3.5" />
           <span>{label}</span>
-          <span className="tabular-nums opacity-80">{goal.roundsUsed}/{goal.maxRounds}</span>
+          <span className="tabular-nums opacity-75">{goal.roundsUsed}/{goal.maxRounds}</span>
         </button>
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content
           align="end"
           sideOffset={8}
-          className="z-50 w-[340px] max-w-[calc(100vw-24px)] rounded-xl border border-[var(--hh-border)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
+          className="z-50 w-[340px] max-w-[calc(100vw-24px)] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-[var(--hh-text-primary)]">{goal.objective}</div>
+              <div className="text-[13px] font-semibold text-[var(--hh-text-primary)]">{goal.objective}</div>
               <div className="text-[11px] text-[var(--hh-text-tertiary)] mt-0.5 tabular-nums">
                 轮次 {goal.roundsUsed} / {goal.maxRounds} · 驱动：{armed ? '已激活' : '未激活'}
               </div>
@@ -145,24 +136,22 @@ function GoalPopover({
           </div>
 
           {goal.completionSummary && (
-            <div className="p-2.5 rounded-lg bg-[var(--hh-ok-bg)] border border-[var(--hh-ok-border)] text-xs text-[var(--hh-ok)]">
+            <div className="text-xs text-[var(--hh-ok)] border-l-2 border-[var(--hh-ok)] pl-2.5 py-0.5">
               {goal.completionSummary}
             </div>
           )}
 
           {goal.blockedReason && (
-            <div className="p-2.5 rounded-lg bg-[var(--hh-warn-bg)] border border-[var(--hh-warn-border)] text-xs text-[var(--hh-warn)]">
+            <div className="text-xs text-[var(--hh-warn)] border-l-2 border-[var(--hh-warn)] pl-2.5 py-0.5">
               受阻原因：{goal.blockedReason}
             </div>
           )}
 
           {goal.evidence.length > 0 && (
-            <div className="space-y-1 max-h-32 overflow-y-auto">
+            <div className="space-y-1 max-h-32 overflow-y-auto pt-2 border-t border-[var(--hh-border)]">
               <div className="text-[11px] font-medium text-[var(--hh-text-tertiary)]">完成证据</div>
               {goal.evidence.slice(-3).map((ev, i) => (
-                <div key={i} className="text-xs text-[var(--hh-text-secondary)] bg-[var(--hh-bg-subtle)] px-2 py-1 rounded">
-                  {ev.summary}
-                </div>
+                <div key={i} className="text-xs text-[var(--hh-text-secondary)]">{ev.summary}</div>
               ))}
             </div>
           )}
@@ -170,7 +159,7 @@ function GoalPopover({
           {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
 
           {goal.status !== 'complete' && (
-            <div className="space-y-2 pt-1 border-t border-[var(--hh-border)]">
+            <div className="space-y-2.5 pt-2.5 border-t border-[var(--hh-border)]">
               <div className="flex items-center gap-1.5 flex-wrap">
                 {(!armed || goal.status === 'paused' || goal.status === 'blocked') && !exhausted && (
                   <Button size="xs" variant="primary" disabled={busy} onClick={() => { void act('resume'); }}>
@@ -193,9 +182,9 @@ function GoalPopover({
                   max={1000}
                   value={budgetInput}
                   onChange={e => setBudgetInput(e.target.value)}
-                  className="h-7 text-xs w-24 tabular-nums"
+                  className="h-7 text-xs w-20 tabular-nums"
                 />
-                <Button size="xs" variant="outline" disabled={busy} onClick={() => { void updateBudget(); }}>
+                <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void updateBudget(); }}>
                   更新轮次上限
                 </Button>
               </div>
@@ -228,16 +217,11 @@ function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
   };
 
   useEffect(() => {
-    setSessionState(null);
-    setControlUnknown(false);
-    setError(null);
-    setPerms(null);
-    setOpen(false);
+    setSessionState(null); setControlUnknown(false); setError(null); setPerms(null); setOpen(false);
   }, [sessionId]);
 
   const act = async (action: 'take' | 'release' | 'release_inputs') => {
-    setBusy(true);
-    setError(null);
+    setBusy(true); setError(null);
     try {
       const res = await controlDesktop(sessionId, { requestId: crypto.randomUUID(), action });
       if (!res.accepted && res.error) setError(res.error.message);
@@ -246,60 +230,41 @@ function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
     } catch (err) {
       setControlUnknown(true);
       setError(describeError(err));
-    } finally {
-      setBusy(false);
-    }
+    } finally { setBusy(false); }
   };
 
   const recover = async () => {
-    setBusy(true);
-    setError(null);
+    setBusy(true); setError(null);
     try {
       const res = await recoverDesktop(sessionId, crypto.randomUUID());
       setSessionState(res.state);
       setControlUnknown(false);
-    } catch (err) {
-      setError(describeError(err));
-    } finally {
-      setBusy(false);
-    }
+    } catch (err) { setError(describeError(err)); }
+    finally { setBusy(false); }
   };
 
   const probe = async () => {
-    setBusy(true);
-    setError(null);
+    setBusy(true); setError(null);
     try {
       const res = await probeDesktopPermissions(sessionId, crypto.randomUUID());
       setPerms(res.permissions ?? null);
       if (!res.accepted && res.error) setError(res.error.message);
-    } catch (err) {
-      setError(describeError(err));
-    } finally {
-      setBusy(false);
-    }
+    } catch (err) { setError(describeError(err)); }
+    finally { setBusy(false); }
   };
 
-  // Preserve verified v0.2.0 state-fix contract: closed popover shows neutral label; unknown control never claims ownership.
   const isHuman = open && !controlUnknown && sessionState?.control === 'human';
 
   return (
-    <Popover.Root
-      open={open}
-      onOpenChange={next => {
-        setOpen(next);
-        if (next) void load();
-      }}
-    >
+    <Popover.Root open={open} onOpenChange={next => { setOpen(next); if (next) void load(); }}>
       <Popover.Trigger asChild>
         <button
           type="button"
           data-header-desktop
           title="macOS 物理桌面控制与接管"
           className={clsx(
-            'inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-xs cursor-pointer transition-colors border',
-            isHuman
-              ? 'bg-[var(--hh-warn-bg)] border-[var(--hh-warn-border)] text-[var(--hh-warn)] font-medium'
-              : 'border-transparent text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]',
+            'inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-xs cursor-pointer transition-colors hover:bg-[var(--hh-bg-hover)]',
+            isHuman ? 'text-[var(--hh-warn)] font-medium' : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)]',
           )}
         >
           <Monitor className="w-3.5 h-3.5" />
@@ -310,59 +275,35 @@ function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
         <Popover.Content
           align="end"
           sideOffset={8}
-          className="z-50 w-[330px] max-w-[calc(100vw-24px)] rounded-xl border border-[var(--hh-border)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
+          className="z-50 w-[320px] max-w-[calc(100vw-24px)] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-semibold text-[var(--hh-text-primary)]">
-              {controlUnknown
-                ? '控制权待确认'
-                : sessionState?.control === 'human'
-                  ? '人类接管中'
-                  : sessionState?.control === 'agent'
-                    ? '允许 Agent 控制'
-                    : '桌面状态切换中'}
+              {controlUnknown ? '控制权待确认' : sessionState?.control === 'human' ? '人类接管中' : sessionState?.control === 'agent' ? '允许 Agent 控制' : '状态切换中'}
             </span>
-            <button
-              type="button"
-              onClick={() => { void load(); }}
-              className="p-1 rounded hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-tertiary)] cursor-pointer"
-              title="重新读取状态"
-            >
+            <button type="button" onClick={() => { void load(); }} className="p-1 rounded hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-tertiary)] cursor-pointer" title="重新读取">
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
           </div>
-
           <p className="text-[11.5px] text-[var(--hh-text-secondary)] m-0">
             物理桌面为全机共享资源。接管后会立即阻断所有会话的桌面输入并释放按住的按键。
           </p>
-
           {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
-
           <div className="flex items-center gap-1.5 flex-wrap">
-            <Button size="xs" variant="primary" disabled={busy} onClick={() => { void act('take'); }}>
-              立即接管桌面
-            </Button>
-            <Button size="xs" variant="outline" disabled={busy} onClick={() => { void act('release'); }}>
-              归还给 Agent
-            </Button>
-            <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void act('release_inputs'); }}>
-              释放按键
-            </Button>
+            <Button size="xs" variant="primary" disabled={busy} onClick={() => { void act('take'); }}>立即接管</Button>
+            <Button size="xs" variant="secondary" disabled={busy} onClick={() => { void act('release'); }}>归还 Agent</Button>
+            <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void act('release_inputs'); }}>释放按键</Button>
           </div>
-
           <div className="flex items-center gap-1.5 pt-2 border-t border-[var(--hh-border)] flex-wrap">
-            <Button size="xs" variant="secondary" disabled={busy} onClick={() => { void probe(); }}>
-              <ShieldCheck className="w-3 h-3" /> 检测 TCC 权限
+            <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void probe(); }}>
+              <ShieldCheck className="w-3.5 h-3.5" /> 检测 TCC 权限
             </Button>
             {sessionState?.status === 'quarantined' && (
-              <Button size="xs" variant="outline" disabled={busy} onClick={() => { void recover(); }}>
-                恢复隔离连接
-              </Button>
+              <Button size="xs" variant="outline" disabled={busy} onClick={() => { void recover(); }}>恢复连接</Button>
             )}
           </div>
-
           {perms && (
-            <pre className="m-0 p-2 rounded bg-[var(--hh-code-bg)] border border-[var(--hh-border)] text-[11px] font-mono overflow-x-auto">
+            <pre className="m-0 p-2 rounded-[6px] bg-[var(--hh-code-bg)] text-[11px] font-mono overflow-x-auto">
               {JSON.stringify(perms, null, 2)}
             </pre>
           )}
@@ -419,31 +360,24 @@ export function SessionHeader({
     if (!session) return;
     const trimmed = titleDraft.trim();
     if (!trimmed || trimmed === (session.title ?? '')) return;
-    try {
-      await renameSession(session.sessionId, trimmed);
-    } catch { /* ignore */ }
+    try { await renameSession(session.sessionId, trimmed); } catch { /* ignore */ }
   };
 
   const doFork = async () => {
     if (!session) return;
-    setWfBusy(true);
-    setWfError(null);
+    setWfBusy(true); setWfError(null);
     try {
       const next = await forkSession(session.sessionId, { worktree: isolateWorktree });
       await loadSessions(false);
       await selectSession(next.sessionId);
       setForkOpen(false);
-    } catch (err) {
-      setWfError(describeError(err));
-    } finally {
-      setWfBusy(false);
-    }
+    } catch (err) { setWfError(describeError(err)); }
+    finally { setWfBusy(false); }
   };
 
   const doReview = async () => {
     if (!session) return;
-    setWfBusy(true);
-    setWfError(null);
+    setWfBusy(true); setWfError(null);
     try {
       const target: ReviewTarget =
         reviewKind === 'uncommitted'
@@ -455,25 +389,22 @@ export function SessionHeader({
       await loadSessions(false);
       await selectSession(res.session.sessionId);
       setReviewOpen(false);
-    } catch (err) {
-      setWfError(describeError(err));
-    } finally {
-      setWfBusy(false);
-    }
+    } catch (err) { setWfError(describeError(err)); }
+    finally { setWfBusy(false); }
   };
 
   return (
     <header
       data-session-header
-      className="h-12 px-3 sm:px-4 border-b border-[var(--hh-border)] bg-[var(--hh-bg-canvas)]/95 flex items-center justify-between gap-2 shrink-0"
+      className="h-11 px-3 sm:px-4 border-b border-[var(--hh-border)] bg-[var(--hh-bg-canvas)] flex items-center justify-between gap-2 shrink-0"
     >
-      {/* Left: Sidebar Toggle + Editable Title + Workspace & Mode Badges */}
+      {/* Pure Typographic Breadcrumb — zero boxed badges */}
       <div className="flex items-center gap-2 min-w-0 flex-1">
         <button
           type="button"
           onClick={() => setMobileLeftOpen(true)}
           aria-label="打开会话导航"
-          className="lg:hidden p-1.5 rounded-lg text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
+          className="lg:hidden p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
         >
           <PanelLeft className="w-4 h-4" />
         </button>
@@ -484,14 +415,14 @@ export function SessionHeader({
             onClick={toggleLeft}
             title="展开左侧栏 (⌘B)"
             aria-label="展开左侧栏"
-            className="hidden lg:inline-flex p-1.5 rounded-lg text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
+            className="hidden lg:inline-flex p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
           >
             <PanelLeft className="w-4 h-4" />
           </button>
         )}
 
         {session ? (
-          <>
+          <div className="flex items-center gap-2 min-w-0">
             {editingTitle ? (
               <input
                 value={titleDraft}
@@ -503,7 +434,7 @@ export function SessionHeader({
                 }}
                 autoFocus
                 data-header-title-input
-                className="h-7 px-2 rounded-md border border-[var(--hh-border-focus)] bg-[var(--hh-bg-surface)] text-[14px] font-semibold text-[var(--hh-text-primary)] focus:outline-none max-w-[260px]"
+                className="h-7 px-1.5 rounded-[5px] border border-[var(--hh-border-focus)] bg-[var(--hh-bg-surface)] text-[13.5px] font-semibold text-[var(--hh-text-primary)] focus:outline-none max-w-[260px]"
               />
             ) : (
               <button
@@ -514,32 +445,32 @@ export function SessionHeader({
                   setEditingTitle(true);
                 }}
                 title="点击重命名会话"
-                className="text-[14px] font-semibold text-[var(--hh-text-primary)] truncate hover:bg-[var(--hh-bg-hover)] px-1.5 py-0.5 rounded-md cursor-pointer max-w-[240px] sm:max-w-[320px]"
+                className="text-[13.5px] font-semibold text-[var(--hh-text-primary)] truncate hover:text-[var(--hh-accent)] transition-colors cursor-pointer max-w-[220px] sm:max-w-[300px]"
               >
                 {session.title?.trim() || '未命名会话'}
               </button>
             )}
 
+            <span className="hidden md:inline text-[var(--hh-border-strong)] select-none">/</span>
             <span
               title={session.cwd}
-              className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)] text-[11.5px] font-mono text-[var(--hh-text-secondary)] truncate max-w-[180px]"
+              className="hidden md:inline font-mono text-[12px] text-[var(--hh-text-tertiary)] truncate max-w-[160px]"
             >
-              <Folder className="w-3 h-3 shrink-0 text-[var(--hh-text-tertiary)]" />
-              <span className="truncate">{pathBasename(session.cwd)}</span>
+              {pathBasename(session.cwd)}
             </span>
 
-            {reviewing && <Badge tone="accent">只读审查</Badge>}
-            {workflow?.lineage && <Badge tone="neutral">已分叉</Badge>}
-            {info?.demo && <Badge tone="warn">受控 Demo</Badge>}
-          </>
+            {reviewing && <Badge tone="accent" className="ml-1">只读审查</Badge>}
+            {workflow?.lineage && <Badge tone="neutral" className="ml-1">· 分叉</Badge>}
+            {info?.demo && <Badge tone="warn" className="ml-1">Demo</Badge>}
+          </div>
         ) : (
-          <span className="text-[14px] font-medium text-[var(--hh-text-tertiary)]">未选择会话</span>
+          <span className="text-[13.5px] text-[var(--hh-text-tertiary)]">未选择会话</span>
         )}
       </div>
 
-      {/* Right: Minimalist Action Bar (Workflow Menu, Goal Pill, Desktop, Workbench Toggle) */}
+      {/* Quiet Ghost Header Controls */}
       {session && (
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-0.5 shrink-0">
           {goal?.goal && <GoalPopover sessionId={session.sessionId} goalView={goal} onRefresh={refreshGoal} />}
 
           <DropdownMenu.Root>
@@ -547,23 +478,23 @@ export function SessionHeader({
               <button
                 type="button"
                 data-header-workflow
-                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-xs text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"
+                className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-xs text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"
               >
                 <GitFork className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">工作流</span>
-                <ChevronDown className="w-3 h-3 opacity-65" />
+                <ChevronDown className="w-3 h-3 opacity-60" />
               </button>
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
               <DropdownMenu.Content
                 align="end"
                 sideOffset={6}
-                className="z-50 min-w-[210px] rounded-xl border border-[var(--hh-border)] bg-[var(--hh-bg-surface)] p-1 shadow-[var(--hh-shadow-md)]"
+                className="z-50 min-w-[210px] rounded-[8px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] p-1 shadow-[var(--hh-shadow-md)]"
               >
                 <DropdownMenu.Item
                   disabled={isActive}
                   onSelect={() => { setWfError(null); setForkOpen(true); }}
-                  className="flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-45 cursor-pointer outline-none"
+                  className="flex items-center gap-2 px-2.5 py-2 rounded-[5px] text-xs text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-45 cursor-pointer outline-none"
                 >
                   <GitFork className="w-3.5 h-3.5 text-[var(--hh-accent)]" />
                   <div>
@@ -575,7 +506,7 @@ export function SessionHeader({
                   <DropdownMenu.Item
                     disabled={isActive}
                     onSelect={() => { setWfError(null); setReviewOpen(true); }}
-                    className="flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-45 cursor-pointer outline-none"
+                    className="flex items-center gap-2 px-2.5 py-2 rounded-[5px] text-xs text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-45 cursor-pointer outline-none"
                   >
                     <FileSearch className="w-3.5 h-3.5 text-[var(--hh-accent)]" />
                     <div>
@@ -596,10 +527,10 @@ export function SessionHeader({
             onClick={() => setWorkbenchOpen(session.sessionId, !workbench.open)}
             title={workbench.open ? '收起右侧工作台 (⌘⇧B)' : '展开右侧工作台 (⌘⇧B)'}
             className={clsx(
-              'inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-xs border cursor-pointer transition-colors',
+              'inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-xs cursor-pointer transition-colors',
               workbench.open
-                ? 'bg-[var(--hh-bg-active)] border-[var(--hh-accent-border)] text-[var(--hh-accent)] font-medium'
-                : 'border-[var(--hh-border)] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]',
+                ? 'bg-[var(--hh-bg-active)] text-[var(--hh-accent)] font-medium'
+                : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]',
             )}
           >
             <PanelRight className="w-3.5 h-3.5" />
@@ -642,7 +573,7 @@ export function SessionHeader({
         </div>
       </ModalDialog>
 
-      {/* Read-Only Code Review Modal */}
+      {/* Code Review Modal */}
       <ModalDialog
         open={reviewOpen}
         onOpenChange={setReviewOpen}

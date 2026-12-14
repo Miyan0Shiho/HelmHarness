@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { FolderTree, FileStack, Globe, History, Activity, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useUiStore, type WorkbenchTab } from '../../stores/ui-store.ts';
 import { WorkspaceTab } from './WorkspaceTab.tsx';
@@ -8,12 +8,12 @@ import { BrowserTab } from './BrowserTab.tsx';
 import { CheckpointsTab } from './CheckpointsTab.tsx';
 import { ObservabilityTab } from './ObservabilityTab.tsx';
 
-const TABS: readonly { readonly id: WorkbenchTab; readonly label: string; readonly icon: React.ReactNode }[] = [
-  { id: 'workspace', label: '工作区', icon: <FolderTree className="w-3.5 h-3.5" /> },
-  { id: 'files', label: '文件成果', icon: <FileStack className="w-3.5 h-3.5" /> },
-  { id: 'browser', label: '浏览器', icon: <Globe className="w-3.5 h-3.5" /> },
-  { id: 'checkpoints', label: '恢复点', icon: <History className="w-3.5 h-3.5" /> },
-  { id: 'observability', label: '观测', icon: <Activity className="w-3.5 h-3.5" /> },
+const TABS: readonly { readonly id: WorkbenchTab; readonly label: string }[] = [
+  { id: 'workspace', label: '工作区' },
+  { id: 'files', label: '文件成果' },
+  { id: 'browser', label: '浏览器' },
+  { id: 'checkpoints', label: '恢复点' },
+  { id: 'observability', label: '观测' },
 ];
 
 export function RightWorkbench({
@@ -57,7 +57,7 @@ export function RightWorkbench({
   return (
     <aside
       data-right-workbench
-      className="relative h-full w-full flex flex-col bg-[var(--hh-bg-surface)] border-l border-[var(--hh-border)]"
+      className="relative h-full w-full flex flex-col bg-[var(--hh-bg-canvas)] border-l border-[var(--hh-border)]"
     >
       {/* Desktop Resize Handle */}
       {!onCloseMobile && (
@@ -68,9 +68,9 @@ export function RightWorkbench({
         />
       )}
 
-      {/* Compact Segmented Tab Strip */}
-      <div className="h-12 px-2 border-b border-[var(--hh-border)] flex items-center justify-between gap-1 shrink-0 bg-[var(--hh-bg-subtle)]/50">
-        <div className="flex items-center gap-0.5 overflow-x-auto min-w-0 pr-1">
+      {/* Flush Architectural Underline Tab Bar (ZERO boxed tab buttons) */}
+      <div className="h-11 px-3 border-b border-[var(--hh-border)] flex items-stretch justify-between gap-2 shrink-0">
+        <div className="flex items-stretch gap-3.5 overflow-x-auto min-w-0">
           {TABS.map(tab => {
             const active = workbench.tab === tab.id;
             return (
@@ -80,14 +80,13 @@ export function RightWorkbench({
                 data-workbench-tab={tab.id}
                 onClick={() => openWorkbenchTab(sessionId, tab.id)}
                 className={clsx(
-                  'inline-flex items-center gap-1 px-1.5 py-1.5 rounded-lg text-[11.5px] whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-[var(--hh-dur-fast)]',
+                  'relative flex items-center text-[12.5px] whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-[var(--hh-dur-fast)] -mb-px border-b-2',
                   active
-                    ? 'bg-[var(--hh-bg-surface)] text-[var(--hh-accent)] font-medium shadow-[var(--hh-shadow-sm)] border border-[var(--hh-border)]'
-                    : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] border border-transparent',
+                    ? 'border-[var(--hh-accent)] text-[var(--hh-text-primary)] font-semibold'
+                    : 'border-transparent text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] font-medium',
                 )}
               >
-                {tab.icon}
-                <span>{tab.label}</span>
+                {tab.label}
               </button>
             );
           })}
@@ -96,9 +95,9 @@ export function RightWorkbench({
           type="button"
           onClick={onCloseMobile ?? (() => setWorkbenchOpen(sessionId, false))}
           aria-label="关闭右侧工作台"
-          className="p-1.5 rounded-lg text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
+          className="self-center p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
         >
-          <X className="w-4 h-4" />
+          <X className="w-3.5 h-3.5" />
         </button>
       </div>
 

@@ -34,25 +34,25 @@ function ReasoningBlock({
   if (!text.trim()) return null;
 
   return (
-    <div className="my-2 rounded-lg border border-[var(--hh-reason-border)] bg-[var(--hh-reason-bg)]/70 overflow-hidden">
+    <div className="my-1">
       <button
         type="button"
         onClick={() => setOpen(v => !v)}
-        className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--hh-reason)] font-medium hover:bg-[var(--hh-bg-hover)] cursor-pointer"
+        className="inline-flex items-center gap-1.5 py-0.5 text-xs text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-secondary)] transition-colors cursor-pointer"
       >
         <ChevronRight
           className={clsx(
-            'w-3.5 h-3.5 transition-transform duration-[var(--hh-dur-fast)]',
+            'w-3 h-3 transition-transform duration-[var(--hh-dur-fast)]',
             open && 'rotate-90',
           )}
         />
-        <Brain className="w-3.5 h-3.5" />
+        <Brain className="w-3.5 h-3.5 opacity-80" />
         <span>{streaming ? '正在思考…' : '思考过程'}</span>
-        {streaming && <span className="w-1.5 h-1.5 rounded-full bg-[var(--hh-reason)] hh-pulse-dot" />}
-        <span className="ml-auto text-[11px] opacity-75 tabular-nums">{text.length} 字</span>
+        {streaming && <span className="w-1.5 h-1.5 rounded-full bg-[var(--hh-accent)] hh-pulse-dot" />}
+        <span className="text-[11px] opacity-70 tabular-nums">· {text.length} 字</span>
       </button>
       {open && (
-        <div className="px-3.5 py-2.5 border-t border-[var(--hh-reason-border)] text-[12.5px] leading-relaxed text-[var(--hh-text-secondary)] whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+        <div className="mt-1 ml-1.5 pl-3 border-l-2 border-[var(--hh-border-strong)] text-[12.5px] leading-relaxed text-[var(--hh-text-secondary)] whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
           {text}
         </div>
       )}
@@ -99,11 +99,11 @@ function CompactionDivider({
       <button
         type="button"
         onClick={onInspect}
-        className="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-[var(--hh-accent-border)] bg-[var(--hh-bg-surface)] text-xs text-[var(--hh-text-secondary)] hover:text-[var(--hh-accent)] hover:border-[var(--hh-accent)] transition-colors cursor-pointer"
+        className="inline-flex items-center gap-2 px-2 py-0.5 text-xs text-[var(--hh-text-tertiary)] hover:text-[var(--hh-accent)] transition-colors cursor-pointer"
       >
         <Layers className="w-3.5 h-3.5 text-[var(--hh-accent)]" />
         <span className="font-medium">上下文已压缩</span>
-        <span className="tabular-nums text-[11px] text-[var(--hh-text-tertiary)]">
+        <span className="tabular-nums text-[11px]">
           {formatTokens(checkpoint.estimatedTokensBefore)} → {formatTokens(checkpoint.estimatedTokensAfter)} · 截断点 #{checkpoint.cutIndex}
         </span>
       </button>
@@ -203,17 +203,18 @@ export function MessageList({
     >
       <div className={clsx('mx-auto w-full max-w-[820px]', density === 'compact' ? 'space-y-3.5' : 'space-y-5')}>
         {messages.length === 0 && !isRunning && (
-          <div className="pt-12 pb-6 flex flex-col items-center text-center hh-animate-in">
-            <div className="w-11 h-11 rounded-2xl bg-[var(--hh-accent-soft)] border border-[var(--hh-accent-border)] text-[var(--hh-accent)] flex items-center justify-center mb-4">
-              <Sparkles className="w-5 h-5" />
+          <div className="pt-14 pb-6 max-w-lg mx-auto hh-animate-in">
+            <div className="flex items-center gap-2 text-xs font-medium text-[var(--hh-accent)] mb-2">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>HelmHarness</span>
             </div>
-            <h2 className="text-lg font-semibold text-[var(--hh-text-primary)] m-0 tracking-tight">
+            <h2 className="text-[19px] font-semibold text-[var(--hh-text-primary)] m-0 tracking-tight">
               开始一项新任务
             </h2>
-            <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1.5 max-w-lg">
-              输入需求、拖拽或粘贴文件；输入 <code className="px-1.5 py-0.5 rounded bg-[var(--hh-bg-subtle)] text-xs">@</code> 引用工作区文件，<code className="px-1.5 py-0.5 rounded bg-[var(--hh-bg-subtle)] text-xs">/</code> 调用指令与技能。
+            <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1.5">
+              输入需求、拖拽或粘贴文件；输入 <code className="px-1 py-0.5 rounded bg-[var(--hh-bg-subtle)] text-xs">@</code> 引用工作区文件，<code className="px-1 py-0.5 rounded bg-[var(--hh-bg-subtle)] text-xs">/</code> 调用指令与技能。
             </p>
-            <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full max-w-xl text-left">
+            <div className="mt-6 divide-y divide-[var(--hh-border)] border-t border-b border-[var(--hh-border)]">
               {[
                 { title: '阅读并梳理项目结构', prompt: '先帮我浏览当前工作区的目录结构，总结核心模块和入口文件。' },
                 { title: '审查当前未提交改动', prompt: '检查当前工作区的未提交代码变更，重点指出潜在边界问题与风险。' },
@@ -224,10 +225,13 @@ export function MessageList({
                   key={item.title}
                   type="button"
                   onClick={() => onPromptSuggestion(item.prompt)}
-                  className="p-3 rounded-xl border border-[var(--hh-border)] bg-[var(--hh-bg-surface)] hover:border-[var(--hh-accent-border)] hover:bg-[var(--hh-bg-subtle)]/50 transition-colors cursor-pointer"
+                  className="group w-full py-2.5 px-1 flex items-center justify-between gap-4 text-left hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
                 >
-                  <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">{item.title}</div>
-                  <div className="text-xs text-[var(--hh-text-tertiary)] mt-0.5 line-clamp-2">{item.prompt}</div>
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-[var(--hh-text-primary)] group-hover:text-[var(--hh-accent)] transition-colors">{item.title}</div>
+                    <div className="text-xs text-[var(--hh-text-tertiary)] truncate mt-0.5">{item.prompt}</div>
+                  </div>
+                  <ChevronRight className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] group-hover:text-[var(--hh-accent)] shrink-0" />
                 </button>
               ))}
             </div>
@@ -247,7 +251,7 @@ export function MessageList({
                   <AutomationUserMessage content={msg.content} label={msg.origin.label} />
                 ) : (
                   <div className="flex justify-end" data-message-role="user">
-                    <div className="max-w-[84%] rounded-2xl rounded-tr-sm bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)] px-4 py-2.5 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
+                    <div className="max-w-[82%] rounded-[12px] bg-[var(--hh-bg-subtle)] px-3.5 py-2 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
                       {msg.content}
                     </div>
                   </div>

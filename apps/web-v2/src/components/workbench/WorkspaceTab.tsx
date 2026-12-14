@@ -211,28 +211,28 @@ export function WorkspaceTab({
           {previewLoading && <div className="text-xs text-[var(--hh-text-tertiary)]">正在读取文件…</div>}
           {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
           {!previewLoading && preview && (
-            <div className="space-y-2">
-              <div className="flex items-center gap-2 flex-wrap text-[11px] text-[var(--hh-text-tertiary)]">
-                <Badge tone="neutral">{formatBytes(preview.sizeBytes)}</Badge>
-                {preview.language && <Badge tone="neutral">{preview.language}</Badge>}
-                {preview.truncated && <Badge tone="warn">仅显示前部内容（已截断）</Badge>}
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-2 flex-wrap text-[11.5px] text-[var(--hh-text-tertiary)] font-mono">
+                <span>{formatBytes(preview.sizeBytes)}</span>
+                {preview.language && <><span>·</span><span>{preview.language}</span></>}
+                {preview.truncated && <Badge tone="warn">仅显示前部内容</Badge>}
               </div>
 
               {preview.kind === 'image' && preview.dataUrl && (
-                <div className="p-3 rounded-lg border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] flex justify-center">
+                <div className="p-3 rounded-[8px] bg-[var(--hh-bg-subtle)] flex justify-center">
                   <img src={preview.dataUrl} alt={preview.name} className="max-w-full max-h-[60vh] object-contain rounded" />
                 </div>
               )}
 
               {preview.kind === 'binary_unsupported' && (
-                <div className="p-4 rounded-lg border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] text-xs text-[var(--hh-text-secondary)]">
+                <div className="py-4 text-xs text-[var(--hh-text-secondary)]">
                   该文件为二进制格式或超出图片预览大小上限，暂不支持纯文本预览。
                 </div>
               )}
 
               {preview.kind === 'text' && preview.content !== undefined && (
                 preview.language === 'markdown' ? (
-                  <div className="p-3 rounded-lg border border-[var(--hh-border)] bg-[var(--hh-bg-surface)]">
+                  <div className="py-1">
                     <MarkdownView content={preview.content} />
                   </div>
                 ) : (

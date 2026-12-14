@@ -34,8 +34,8 @@
 
 /* Precision thin scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -48,14 +48,14 @@
   background: var(--hh-text-tertiary);
 }
 
-/* Subtle mechanical detent animations */
+/* Mechanical detent motion */
 @keyframes hh-pulse-dot {
   0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.84); }
+  50% { opacity: 0.4; transform: scale(0.82); }
 }
 
 @keyframes hh-fade-slide {
-  from { opacity: 0; transform: translateY(4px); }
+  from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
@@ -74,38 +74,36 @@
   }
 }
 
-/* Markdown prose rules */
+/* Editorial Markdown Prose — no boxed inline code clutter */
 .hh-prose {
   color: var(--hh-text-primary);
   font-size: 14px;
-  line-height: 1.65;
+  line-height: 1.68;
   overflow-wrap: anywhere;
 }
 .hh-prose > *:first-child { margin-top: 0; }
 .hh-prose > *:last-child { margin-bottom: 0; }
-.hh-prose p { margin: 0.55em 0; }
+.hh-prose p { margin: 0.6em 0; }
 .hh-prose h1, .hh-prose h2, .hh-prose h3, .hh-prose h4 {
   font-weight: 600;
   line-height: 1.35;
-  margin: 1.1em 0 0.45em;
-  letter-spacing: -0.01em;
+  margin: 1.15em 0 0.45em;
+  letter-spacing: -0.015em;
 }
-.hh-prose h1 { font-size: 1.35em; }
-.hh-prose h2 { font-size: 1.18em; }
-.hh-prose h3 { font-size: 1.05em; }
+.hh-prose h1 { font-size: 1.3em; }
+.hh-prose h2 { font-size: 1.15em; }
+.hh-prose h3 { font-size: 1.04em; }
 .hh-prose ul, .hh-prose ol {
-  margin: 0.5em 0;
-  padding-left: 1.45em;
+  margin: 0.55em 0;
+  padding-left: 1.4em;
 }
 .hh-prose ul { list-style-type: disc; }
 .hh-prose ol { list-style-type: decimal; }
-.hh-prose li { margin: 0.22em 0; }
+.hh-prose li { margin: 0.25em 0; }
 .hh-prose blockquote {
-  margin: 0.7em 0;
-  padding: 0.35em 0.9em;
-  border-left: 2.5px solid var(--hh-accent-border);
-  background: var(--hh-bg-subtle);
-  border-radius: 0 6px 6px 0;
+  margin: 0.75em 0;
+  padding: 0.15em 0 0.15em 0.9em;
+  border-left: 2px solid var(--hh-border-strong);
   color: var(--hh-text-secondary);
 }
 .hh-prose a {
@@ -116,35 +114,35 @@
 .hh-prose hr {
   border: 0;
   border-top: 1px solid var(--hh-border);
-  margin: 1em 0;
+  margin: 1.1em 0;
 }
 .hh-prose :not(pre) > code {
-  font-size: 0.86em;
-  padding: 0.12em 0.38em;
-  border-radius: 5px;
+  font-size: 0.85em;
+  padding: 0.1em 0.36em;
+  border-radius: 4px;
   background: var(--hh-bg-subtle);
-  border: 1px solid var(--hh-border);
   color: var(--hh-text-primary);
 }
 .hh-prose table {
   width: 100%;
   border-collapse: collapse;
-  margin: 0.8em 0;
+  margin: 0.85em 0;
   font-size: 13px;
 }
 .hh-prose th, .hh-prose td {
-  border: 1px solid var(--hh-border);
-  padding: 6px 10px;
+  border-bottom: 1px solid var(--hh-border);
+  padding: 7px 10px 7px 0;
   text-align: left;
 }
 .hh-prose th {
-  background: var(--hh-bg-subtle);
+  font-size: 12px;
   font-weight: 600;
+  color: var(--hh-text-secondary);
+  border-bottom-color: var(--hh-border-strong);
 }
 .hh-prose img {
   max-width: 100%;
   border-radius: 8px;
-  border: 1px solid var(--hh-border);
 }
 
 /* Shiki block overrides */

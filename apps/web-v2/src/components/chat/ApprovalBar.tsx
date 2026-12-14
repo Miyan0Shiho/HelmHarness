@@ -36,40 +36,38 @@ export function ApprovalBar({
     <div
       data-approval-bar
       data-approval-id={current.approvalId}
-      className="mx-auto w-full max-w-[820px] mb-2.5 rounded-xl border border-[var(--hh-warn-border)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-md)] overflow-hidden hh-animate-in"
+      className="mx-auto w-full max-w-[820px] mb-2.5 rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-md)] overflow-hidden hh-animate-in"
     >
       <div className="flex">
         {/* Precision 3px Amber Accent Rail */}
         <div className="w-[3px] shrink-0 bg-[var(--hh-warn)]" />
-        <div className="flex-1 min-w-0 p-3.5 space-y-2.5">
-          <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div className="flex-1 min-w-0 px-3.5 py-3 space-y-2">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-2 min-w-0">
-              <ShieldAlert className="w-4 h-4 text-[var(--hh-warn)] shrink-0" />
+              <ShieldAlert className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />
               <span className="text-[13px] font-semibold text-[var(--hh-text-primary)]">
-                等待授权执行
+                等待授权
               </span>
-              <Badge tone="warn">
-                {friendlyToolName(current.toolName)}
-              </Badge>
+              <Badge tone="warn">{friendlyToolName(current.toolName)}</Badge>
               <span className="font-mono text-[11.5px] text-[var(--hh-text-tertiary)] truncate">
                 {current.toolName}
               </span>
               {approvals.length > 1 && (
-                <Badge tone="neutral">+{approvals.length - 1} 项待审</Badge>
+                <span className="text-[11px] text-[var(--hh-text-tertiary)]">+{approvals.length - 1} 待审</span>
               )}
             </div>
             <button
               type="button"
               onClick={() => setExpanded(v => !v)}
-              className="inline-flex items-center gap-1 text-xs text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
             >
               {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-              <span>{expanded ? '收起参数' : '查看完整参数'}</span>
+              <span>{expanded ? '收起参数' : '参数'}</span>
             </button>
           </div>
 
           {target && (
-            <div className="px-2.5 py-1.5 rounded-md bg-[var(--hh-warn-bg)] border border-[var(--hh-warn-border)] font-mono text-xs text-[var(--hh-text-primary)] break-all">
+            <div className="px-2.5 py-1.5 rounded-[6px] bg-[var(--hh-warn-bg)] font-mono text-xs text-[var(--hh-text-primary)] break-all">
               {target}
             </div>
           )}
@@ -77,7 +75,7 @@ export function ApprovalBar({
           {expanded && (
             <pre
               data-approval-input
-              className="m-0 p-2.5 rounded-lg bg-[var(--hh-code-bg)] border border-[var(--hh-border)] max-h-44 overflow-auto text-[11.5px] font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-all"
+              className="m-0 p-2.5 rounded-[6px] bg-[var(--hh-code-bg)] max-h-40 overflow-auto text-[11.5px] font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-all"
             >
               {prettyJson(current.input)}
             </pre>

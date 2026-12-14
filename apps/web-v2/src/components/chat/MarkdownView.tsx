@@ -48,13 +48,13 @@ export function CodeBlock({ code, language }: { readonly code: string; readonly 
   };
 
   return (
-    <div className="my-2.5 rounded-lg border border-[var(--hh-border)] bg-[var(--hh-code-bg)] overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-1.5 bg-[var(--hh-code-header)] border-b border-[var(--hh-border)] text-[11px] text-[var(--hh-text-secondary)]">
+    <div className="my-2.5 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] overflow-hidden">
+      <div className="flex items-center justify-between px-3 py-1 bg-[var(--hh-code-header)] border-b border-[var(--hh-border)] text-[11px] text-[var(--hh-text-tertiary)]">
         <span className="font-mono uppercase tracking-wider">{normalizedLang || 'code'}</span>
         <button
           type="button"
           onClick={() => { void copy(); }}
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
         >
           {copied ? <Check className="w-3 h-3 text-[var(--hh-ok)]" /> : <Copy className="w-3 h-3" />}
           <span>{copied ? '已复制' : '复制'}</span>

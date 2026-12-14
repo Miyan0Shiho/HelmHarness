@@ -1,112 +1,112 @@
-/* HelmHarness v0.4.0 Design Tokens — Warm Architectural Slate + Helm Teal */
+/* HelmHarness v0.4.0 — Precision Architectural Ledger Tokens */
 
 :root {
-  /* Surfaces */
-  --hh-bg-canvas: #fafaf9;
-  --hh-bg-surface: #ffffff;
-  --hh-bg-subtle: #f4f3f0;
-  --hh-bg-muted: #eceae5;
+  /* 3-Plane Surface System (no box-inside-box borders) */
+  --hh-bg-canvas: #fcfbf9;       /* Reading & main work plane */
+  --hh-bg-surface: #ffffff;      /* Elevated focal deck (Composer, Popover, Modal) */
+  --hh-bg-subtle: #f4f3ef;       /* Navigation chrome & subtle tonal plane */
+  --hh-bg-muted: #eae8e2;        /* Pressed / code inline tint */
   --hh-bg-hover: rgba(24, 24, 27, 0.045);
-  --hh-bg-active: rgba(15, 98, 117, 0.085);
+  --hh-bg-active: rgba(15, 98, 117, 0.08);
 
-  /* Borders */
-  --hh-border: #e7e5e4;
-  --hh-border-strong: #d6d3d1;
+  /* Hairlines */
+  --hh-border: rgba(24, 24, 27, 0.085);
+  --hh-border-strong: rgba(24, 24, 27, 0.15);
   --hh-border-focus: #0f6275;
 
-  /* Typography */
+  /* Ink Hierarchy */
   --hh-text-primary: #18181b;
   --hh-text-secondary: #52525b;
-  --hh-text-tertiary: #71717a;
+  --hh-text-tertiary: #8a8a93;
   --hh-text-inverse: #ffffff;
 
-  /* Brand Accent — Helm Teal */
+  /* Signature Accent — Restrained Helm Teal */
   --hh-accent: #0f6275;
   --hh-accent-hover: #0b4f5f;
-  --hh-accent-soft: rgba(15, 98, 117, 0.1);
-  --hh-accent-border: rgba(15, 98, 117, 0.28);
+  --hh-accent-soft: rgba(15, 98, 117, 0.085);
+  --hh-accent-border: rgba(15, 98, 117, 0.25);
 
-  /* Semantic Status */
+  /* Semantic Status (used as tiny dots & crisp text, not heavy pill boxes) */
   --hh-ok: #15803d;
-  --hh-ok-bg: #f0fdf4;
-  --hh-ok-border: #bbf7d0;
+  --hh-ok-bg: rgba(21, 128, 61, 0.07);
+  --hh-ok-border: rgba(21, 128, 61, 0.2);
 
   --hh-warn: #b45309;
-  --hh-warn-bg: #fffbeb;
-  --hh-warn-border: #fde68a;
+  --hh-warn-bg: rgba(180, 83, 9, 0.07);
+  --hh-warn-border: rgba(180, 83, 9, 0.24);
 
   --hh-err: #be123c;
-  --hh-err-bg: #fff1f2;
-  --hh-err-border: #fecdd3;
+  --hh-err-bg: rgba(190, 18, 60, 0.065);
+  --hh-err-border: rgba(190, 18, 60, 0.22);
 
-  --hh-reason: #5b4b8a;
-  --hh-reason-bg: #f5f3ff;
-  --hh-reason-border: #ddd6fe;
+  --hh-reason: #6d6a7c;
+  --hh-reason-bg: rgba(109, 106, 124, 0.06);
+  --hh-reason-border: rgba(109, 106, 124, 0.2);
 
-  /* Code */
-  --hh-code-bg: #f5f4f1;
-  --hh-code-header: #eceae4;
+  /* Code Surfaces */
+  --hh-code-bg: #f6f5f2;
+  --hh-code-header: #efede8;
 
-  /* Elevation */
-  --hh-shadow-sm: 0 1px 2px rgba(24, 24, 27, 0.05);
-  --hh-shadow-md: 0 6px 20px -4px rgba(24, 24, 27, 0.09), 0 2px 6px -2px rgba(24, 24, 27, 0.05);
-  --hh-shadow-lg: 0 16px 40px -8px rgba(24, 24, 27, 0.14), 0 4px 12px -4px rgba(24, 24, 27, 0.06);
+  /* Restrained Elevation */
+  --hh-shadow-sm: 0 1px 2px rgba(24, 24, 27, 0.04);
+  --hh-shadow-md: 0 8px 24px -6px rgba(24, 24, 27, 0.08), 0 2px 6px -2px rgba(24, 24, 27, 0.04);
+  --hh-shadow-lg: 0 20px 44px -10px rgba(24, 24, 27, 0.14), 0 4px 12px -4px rgba(24, 24, 27, 0.06);
 
-  /* Typography Families */
+  /* Typography */
   --hh-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
   --hh-font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* Mechanical Detent Motion */
   --hh-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --hh-dur-fast: 140ms;
-  --hh-dur-base: 180ms;
-  --hh-dur-slow: 220ms;
+  --hh-dur-fast: 130ms;
+  --hh-dur-base: 170ms;
+  --hh-dur-slow: 210ms;
 }
 
 :root[data-theme='dark'] {
-  --hh-bg-canvas: #0f1115;
-  --hh-bg-surface: #161920;
-  --hh-bg-subtle: #1c2029;
-  --hh-bg-muted: #232834;
-  --hh-bg-hover: rgba(241, 243, 245, 0.055);
-  --hh-bg-active: rgba(56, 163, 184, 0.14);
+  --hh-bg-canvas: #0d0f13;
+  --hh-bg-surface: #14171e;
+  --hh-bg-subtle: #11141a;
+  --hh-bg-muted: #1d212b;
+  --hh-bg-hover: rgba(241, 243, 245, 0.05);
+  --hh-bg-active: rgba(56, 163, 184, 0.13);
 
-  --hh-border: #262b36;
-  --hh-border-strong: #343b4a;
+  --hh-border: rgba(241, 243, 245, 0.08);
+  --hh-border-strong: rgba(241, 243, 245, 0.15);
   --hh-border-focus: #38a3b8;
 
-  --hh-text-primary: #f1f3f5;
-  --hh-text-secondary: #a1a7b5;
-  --hh-text-tertiary: #737a8a;
-  --hh-text-inverse: #091316;
+  --hh-text-primary: #eceef2;
+  --hh-text-secondary: #98a0b0;
+  --hh-text-tertiary: #656d7e;
+  --hh-text-inverse: #071215;
 
   --hh-accent: #38a3b8;
   --hh-accent-hover: #4bb6ca;
-  --hh-accent-soft: rgba(56, 163, 184, 0.15);
-  --hh-accent-border: rgba(56, 163, 184, 0.35);
+  --hh-accent-soft: rgba(56, 163, 184, 0.12);
+  --hh-accent-border: rgba(56, 163, 184, 0.28);
 
   --hh-ok: #34d399;
-  --hh-ok-bg: rgba(16, 185, 129, 0.12);
-  --hh-ok-border: rgba(52, 211, 153, 0.28);
+  --hh-ok-bg: rgba(52, 211, 153, 0.1);
+  --hh-ok-border: rgba(52, 211, 153, 0.24);
 
   --hh-warn: #f59e0b;
-  --hh-warn-bg: rgba(245, 158, 11, 0.12);
-  --hh-warn-border: rgba(245, 158, 11, 0.3);
+  --hh-warn-bg: rgba(245, 158, 11, 0.1);
+  --hh-warn-border: rgba(245, 158, 11, 0.26);
 
   --hh-err: #fb7185;
-  --hh-err-bg: rgba(244, 63, 94, 0.12);
-  --hh-err-border: rgba(251, 113, 133, 0.3);
+  --hh-err-bg: rgba(251, 113, 133, 0.1);
+  --hh-err-border: rgba(251, 113, 133, 0.25);
 
-  --hh-reason: #a78bfa;
-  --hh-reason-bg: rgba(139, 92, 246, 0.12);
-  --hh-reason-border: rgba(167, 139, 250, 0.28);
+  --hh-reason: #9894ab;
+  --hh-reason-bg: rgba(152, 148, 171, 0.08);
+  --hh-reason-border: rgba(152, 148, 171, 0.2);
 
-  --hh-code-bg: #12151c;
-  --hh-code-header: #1a1f29;
+  --hh-code-bg: #11141b;
+  --hh-code-header: #161a23;
 
-  --hh-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
-  --hh-shadow-md: 0 8px 24px -4px rgba(0, 0, 0, 0.45);
-  --hh-shadow-lg: 0 20px 48px -8px rgba(0, 0, 0, 0.65);
+  --hh-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --hh-shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.45);
+  --hh-shadow-lg: 0 24px 52px -12px rgba(0, 0, 0, 0.65);
 }
 
 @media (prefers-reduced-motion: reduce) {

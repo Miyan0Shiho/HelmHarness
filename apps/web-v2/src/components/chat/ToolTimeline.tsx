@@ -164,10 +164,10 @@ function ToolRow({ node, isNested = false }: { readonly node: ToolTimelineNode; 
       )}
 
       {open && (
-        <div className="mt-1 mb-2 ml-2 p-2.5 rounded-lg border border-[var(--hh-border)] bg-[var(--hh-bg-surface)] text-xs space-y-2 hh-animate-in">
+        <div className="mt-1 mb-2.5 ml-2 pl-3 border-l border-[var(--hh-border-strong)] text-xs space-y-2.5 hh-animate-in">
           <div>
             <div className="text-[11px] font-medium text-[var(--hh-text-tertiary)] mb-1">参数输入</div>
-            <pre className="m-0 p-2 rounded bg-[var(--hh-code-bg)] border border-[var(--hh-border)] overflow-x-auto max-h-48 text-[11.5px] font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-all">
+            <pre className="m-0 p-2.5 rounded-[6px] bg-[var(--hh-code-bg)] overflow-x-auto max-h-48 text-[11.5px] font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-all">
               {prettyJson(node.input)}
             </pre>
           </div>
@@ -183,10 +183,10 @@ function ToolRow({ node, isNested = false }: { readonly node: ToolTimelineNode; 
               </div>
               <pre
                 className={clsx(
-                  'm-0 p-2 rounded border overflow-x-auto max-h-60 text-[11.5px] font-mono whitespace-pre-wrap break-words',
+                  'm-0 p-2.5 rounded-[6px] overflow-x-auto max-h-60 text-[11.5px] font-mono whitespace-pre-wrap break-words',
                   node.result.isError
-                    ? 'bg-[var(--hh-err-bg)] border-[var(--hh-err-border)] text-[var(--hh-err)]'
-                    : 'bg-[var(--hh-code-bg)] border-[var(--hh-border)] text-[var(--hh-text-primary)]',
+                    ? 'bg-[var(--hh-err-bg)] text-[var(--hh-err)]'
+                    : 'bg-[var(--hh-code-bg)] text-[var(--hh-text-primary)]',
                 )}
               >
                 {node.result.content || '(空输出)'}
