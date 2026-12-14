@@ -728,7 +728,7 @@ export function SettingsPage() {
       </header>
 
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-        <nav className="md:w-48 p-2.5 border-b md:border-b-0 md:border-r border-[var(--hh-border)] flex md:flex-col gap-0.5 overflow-x-auto shrink-0">
+        <nav className="md:w-48 p-2.5 border-b md:border-b-0 md:border-r border-[var(--hh-border)] flex md:flex-col gap-0.5 overflow-x-auto no-scrollbar shrink-0">
           {SETTINGS_TABS.map(item => (
             <button
               key={item.id}

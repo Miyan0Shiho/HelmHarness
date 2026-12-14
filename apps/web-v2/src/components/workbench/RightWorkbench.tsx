@@ -68,9 +68,9 @@ export function RightWorkbench({
         />
       )}
 
-      {/* Flush Architectural Underline Tab Bar (ZERO boxed tab buttons) */}
+      {/* Flush Architectural Underline Tab Bar — zero scrollbars, inset 2px indicator */}
       <div className="h-11 px-3 border-b border-[var(--hh-border)] flex items-stretch justify-between gap-2 shrink-0">
-        <div className="flex items-stretch gap-3.5 overflow-x-auto min-w-0">
+        <div className="flex-1 flex items-stretch gap-3.5 overflow-x-auto overflow-y-hidden no-scrollbar min-w-0">
           {TABS.map(tab => {
             const active = workbench.tab === tab.id;
             return (
@@ -80,13 +80,19 @@ export function RightWorkbench({
                 data-workbench-tab={tab.id}
                 onClick={() => openWorkbenchTab(sessionId, tab.id)}
                 className={clsx(
-                  'relative flex items-center text-[12.5px] whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-[var(--hh-dur-fast)] -mb-px border-b-2',
+                  'relative flex items-center text-[12.5px] whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-[var(--hh-dur-fast)]',
                   active
-                    ? 'border-[var(--hh-accent)] text-[var(--hh-text-primary)] font-semibold'
-                    : 'border-transparent text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] font-medium',
+                    ? 'text-[var(--hh-text-primary)] font-semibold'
+                    : 'text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] font-medium',
                 )}
               >
-                {tab.label}
+                <span>{tab.label}</span>
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute bottom-0 left-0 right-0 h-[2px] bg-[var(--hh-accent)] rounded-t-full"
+                  />
+                )}
               </button>
             );
           })}
