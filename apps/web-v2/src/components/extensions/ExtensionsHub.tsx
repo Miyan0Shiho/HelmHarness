@@ -46,7 +46,7 @@ import { useUiStore, type ExtensionsTab } from '../../stores/ui-store.ts';
 import { formatBytes, formatDuration } from '../../lib/format.ts';
 import { Badge, Button, Input, Select, Switch } from '../ui/primitives.tsx';
 
-function McpSection() {
+export function McpSection() {
   const sessions = useSessionsStore(s => s.sessions);
   const activeSessionId = useSessionsStore(s => s.activeSessionId);
   const [selectedSessionId, setSelectedSessionId] = useState<string>(activeSessionId ?? sessions[0]?.sessionId ?? '');
@@ -351,7 +351,7 @@ function McpSection() {
   );
 }
 
-function SkillsRulesSection() {
+export function SkillsRulesSection() {
   const activeSessionId = useSessionsStore(s => s.activeSessionId);
   const [data, setData] = useState<InstructionsView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -474,7 +474,7 @@ function SkillsRulesSection() {
   );
 }
 
-function HooksSection() {
+export function HooksSection() {
   const activeSession = useSessionsStore(s => s.activeSession);
   const [status, setStatus] = useState<HooksStatusView | null>(null);
   const [busy, setBusy] = useState(false);
@@ -653,7 +653,7 @@ function HooksSection() {
   );
 }
 
-function ToolchainSection() {
+export function ToolchainSection() {
   const [caps, setCaps] = useState<FileCapabilitiesView | null>(null);
   const [desktop, setDesktop] = useState<DesktopManagerView | null>(null);
   const [error, setError] = useState<string | null>(null);

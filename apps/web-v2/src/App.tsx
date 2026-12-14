@@ -15,8 +15,7 @@ import { MessageList } from './components/chat/MessageList.tsx';
 import { ApprovalBar } from './components/chat/ApprovalBar.tsx';
 import { Composer } from './components/composer/Composer.tsx';
 import { RightWorkbench } from './components/workbench/RightWorkbench.tsx';
-import { ExtensionsHub } from './components/extensions/ExtensionsHub.tsx';
-import { SettingsPage } from './components/settings/SettingsPage.tsx';
+import { ControlCenter } from './components/control/ControlCenter.tsx';
 
 const TRACK_TRANSITION_MS = 230;
 
@@ -244,19 +243,21 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
       if (e.key.toLowerCase() === 'b' && !e.shiftKey) {
+        if (mainView !== 'chat') return;
         e.preventDefault();
         handleToggleLeft();
       } else if (e.key.toLowerCase() === 'b' && e.shiftKey) {
+        if (mainView !== 'chat') return;
         e.preventDefault();
         handleToggleRight();
       } else if (e.key === ',') {
         e.preventDefault();
-        openView('settings');
+        openView(mainView === 'settings' ? 'chat' : 'settings');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToggleLeft, handleToggleRight, openView]);
+  }, [mainView, handleToggleLeft, handleToggleRight, openView]);
 
   const isDiscreteToggle =
     prevViewportRef.current === frameWidth && prevToggleKeyRef.current !== toggleKey;
@@ -274,154 +275,154 @@ export function App() {
         ref={shellRef}
         className="h-full w-full flex overflow-hidden bg-[var(--hh-bg-canvas)] text-[var(--hh-text-primary)]"
       >
-        {/* Left Sidebar: Docked Sibling Column (>=640px, full & non-fullscreen) OR Mobile Drawer (<640px) */}
-        {layout.leftMode === 'dock' ? (
-          <div
-            style={{ width: `${layout.leftTrackWidth}px` }}
-            aria-hidden={!layout.leftDockedOpen}
-            className={clsx(
-              'shrink-0 h-full overflow-hidden',
-              easeTrack && 'hh-track-transition',
-            )}
-          >
-            {showLeft && (
-              <div style={{ width: `${layout.leftWidth}px` }} className="h-full">
-                <LeftSidebar onCollapse={handleToggleLeft} />
-              </div>
-            )}
-          </div>
+        {mainView !== 'chat' ? (
+          <ControlCenter />
         ) : (
-          mobileLeftOpen && (
-            <div className="fixed inset-0 z-40 flex">
-              <div className="w-[280px] max-w-[85vw] h-full bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)]">
-                <LeftSidebar onCloseMobile={() => setMobileLeftOpen(false)} />
+          <>
+            {/* Left Sidebar: Docked Sibling Column (>=532px, full & non-fullscreen) OR Mobile Drawer (<532px) */}
+            {layout.leftMode === 'dock' ? (
+              <div
+                style={{ width: `${layout.leftTrackWidth}px` }}
+                aria-hidden={!layout.leftDockedOpen}
+                className={clsx(
+                  'shrink-0 h-full overflow-hidden',
+                  easeTrack && 'hh-track-transition',
+                )}
+              >
+                {showLeft && (
+                  <div style={{ width: `${layout.leftWidth}px` }} className="h-full">
+                    <LeftSidebar onCollapse={handleToggleLeft} />
+                  </div>
+                )}
               </div>
-              <button
-                type="button"
-                aria-label="关闭侧栏"
-                onClick={() => setMobileLeftOpen(false)}
-                className="flex-1 bg-black/35 cursor-pointer"
-              />
-            </div>
-          )
-        )}
+            ) : (
+              mobileLeftOpen && (
+                <div className="fixed inset-0 z-40 flex">
+                  <div className="w-[280px] max-w-[85vw] h-full bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)]">
+                    <LeftSidebar onCloseMobile={() => setMobileLeftOpen(false)} />
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="关闭侧栏"
+                    onClick={() => setMobileLeftOpen(false)}
+                    className="flex-1 bg-black/35 cursor-pointer"
+                  />
+                </div>
+              )
+            )}
 
-        {/* Center Main Area */}
-        <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
-          {mainView === 'extensions' ? (
-            <ExtensionsHub />
-          ) : mainView === 'settings' ? (
-            <SettingsPage />
-          ) : (
-            <div className="flex-1 min-h-0 flex overflow-hidden">
-              {/* Primary Chat Column — @container adapts header/composer to its own column width */}
-              <div className="@container flex-1 min-w-0 h-full flex flex-col overflow-hidden">
-                <SessionHeader
-                  session={activeSession}
-                  activity={activity}
-                  workflow={workflow}
-                  goal={goal}
-                  forkOpen={forkOpen}
-                  setForkOpen={setForkOpen}
-                  reviewOpen={reviewOpen}
-                  setReviewOpen={setReviewOpen}
-                  showLeftToggle={!layout.leftDockedOpen}
-                  onOpenLeft={handleToggleLeft}
-                  rightVisible={rightVisible}
-                  onToggleRight={handleToggleRight}
-                />
+            {/* Center Main Area */}
+            <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+              <div className="flex-1 min-h-0 flex overflow-hidden">
+                {/* Primary Chat Column — @container adapts header/composer to its own column width */}
+                <div className="@container flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+                  <SessionHeader
+                    session={activeSession}
+                    activity={activity}
+                    workflow={workflow}
+                    goal={goal}
+                    forkOpen={forkOpen}
+                    setForkOpen={setForkOpen}
+                    reviewOpen={reviewOpen}
+                    setReviewOpen={setReviewOpen}
+                    showLeftToggle={!layout.leftDockedOpen}
+                    onOpenLeft={handleToggleLeft}
+                    rightVisible={rightVisible}
+                    onToggleRight={handleToggleRight}
+                  />
 
-                <MessageList
-                  messages={messages}
-                  checkpoint={checkpoint}
-                  activity={activity}
-                  streamingContent={streamingContent}
-                  streamingReasoning={streamingReasoning}
-                  liveTools={liveTools}
-                  compactionBanner={compactionBanner}
-                  steerNotice={steerNotice}
-                  lastRunError={lastRunError}
-                  onClearCompactionBanner={clearCompactionBanner}
-                  onClearSteerNotice={clearSteerNotice}
-                  onPromptSuggestion={prompt => draftRef.current?.(prompt)}
-                />
+                  <MessageList
+                    messages={messages}
+                    checkpoint={checkpoint}
+                    activity={activity}
+                    streamingContent={streamingContent}
+                    streamingReasoning={streamingReasoning}
+                    liveTools={liveTools}
+                    compactionBanner={compactionBanner}
+                    steerNotice={steerNotice}
+                    lastRunError={lastRunError}
+                    onClearCompactionBanner={clearCompactionBanner}
+                    onClearSteerNotice={clearSteerNotice}
+                    onPromptSuggestion={prompt => draftRef.current?.(prompt)}
+                  />
 
-                <div className="px-4 sm:px-6 shrink-0">
-                  <ApprovalBar approvals={approvals} onDecide={decideApproval} />
+                  <div className="px-4 sm:px-6 shrink-0">
+                    <ApprovalBar approvals={approvals} onDecide={decideApproval} />
+                  </div>
+
+                  <Composer
+                    sessionId={activeSessionId}
+                    activity={activity}
+                    workflow={workflow}
+                    sessionFiles={sessionFiles}
+                    lastBudget={lastBudget}
+                    onSend={sendPrompt}
+                    onSteer={sendSteer}
+                    onStop={stopActive}
+                    onCompact={triggerCompaction}
+                    onForkQuick={() => setForkOpen(true)}
+                    onReviewQuick={() => setReviewOpen(true)}
+                    onFilesChanged={refreshSessionFiles}
+                    draftRef={draftRef}
+                  />
                 </div>
 
-                <Composer
-                  sessionId={activeSessionId}
-                  activity={activity}
-                  workflow={workflow}
-                  sessionFiles={sessionFiles}
-                  lastBudget={lastBudget}
-                  onSend={sendPrompt}
-                  onSteer={sendSteer}
-                  onStop={stopActive}
-                  onCompact={triggerCompaction}
-                  onForkQuick={() => setForkOpen(true)}
-                  onReviewQuick={() => setReviewOpen(true)}
-                  onFilesChanged={refreshSessionFiles}
-                  draftRef={draftRef}
-                />
-              </div>
-
-              {/* Right Workbench: Docked Sibling Column (>=640px, full & non-fullscreen) OR Mobile Sheet (<640px) */}
-              {layout.rightMode === 'dock' ? (
-                <div
-                  style={{ width: `${layout.rightTrackWidth}px` }}
-                  aria-hidden={!layout.rightDockedOpen}
-                  className={clsx(
-                    'shrink-0 h-full overflow-hidden',
-                    easeTrack && 'hh-track-transition',
-                  )}
-                >
-                  {showRight && activeSessionId && (
-                    <div
-                      style={{ width: `${innerRightWidth}px` }}
-                      className="h-full"
-                    >
-                      <RightWorkbench
-                        sessionId={activeSessionId}
-                        revision={workbenchRevision}
-                        onFilesMutated={refreshSessionFiles}
-                        renderedWidth={layout.rightTrackWidth}
-                        maxWidth={layout.rightMaxWidth}
-                        onDraggingChange={setRightDragging}
-                      />
-                    </div>
-                  )}
-                </div>
-              ) : (
-                activeSessionId && workbench.open && mobileRightOpen && (
-                  <div className="fixed inset-0 z-40 flex justify-end">
-                    <button
-                      type="button"
-                      aria-label="关闭工作台"
-                      onClick={() => {
-                        setMobileRightOpen(false);
-                        setWorkbenchOpen(activeSessionId, false);
-                      }}
-                      className="flex-1 bg-black/35 cursor-pointer"
-                    />
-                    <div className="w-[360px] max-w-[92vw] h-full bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)]">
-                      <RightWorkbench
-                        sessionId={activeSessionId}
-                        revision={workbenchRevision}
-                        onFilesMutated={refreshSessionFiles}
-                        onCloseMobile={() => {
+                {/* Right Workbench: Docked Sibling Column (>=580px, full & non-fullscreen) OR Mobile Sheet (<580px) */}
+                {layout.rightMode === 'dock' ? (
+                  <div
+                    style={{ width: `${layout.rightTrackWidth}px` }}
+                    aria-hidden={!layout.rightDockedOpen}
+                    className={clsx(
+                      'shrink-0 h-full overflow-hidden',
+                      easeTrack && 'hh-track-transition',
+                    )}
+                  >
+                    {showRight && activeSessionId && (
+                      <div
+                        style={{ width: `${innerRightWidth}px` }}
+                        className="h-full"
+                      >
+                        <RightWorkbench
+                          sessionId={activeSessionId}
+                          revision={workbenchRevision}
+                          onFilesMutated={refreshSessionFiles}
+                          renderedWidth={layout.rightTrackWidth}
+                          maxWidth={layout.rightMaxWidth}
+                          onDraggingChange={setRightDragging}
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  activeSessionId && workbench.open && mobileRightOpen && (
+                    <div className="fixed inset-0 z-40 flex justify-end">
+                      <button
+                        type="button"
+                        aria-label="关闭工作台"
+                        onClick={() => {
                           setMobileRightOpen(false);
                           setWorkbenchOpen(activeSessionId, false);
                         }}
+                        className="flex-1 bg-black/35 cursor-pointer"
                       />
+                      <div className="w-[360px] max-w-[92vw] h-full bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)]">
+                        <RightWorkbench
+                          sessionId={activeSessionId}
+                          revision={workbenchRevision}
+                          onFilesMutated={refreshSessionFiles}
+                          onCloseMobile={() => {
+                            setMobileRightOpen(false);
+                            setWorkbenchOpen(activeSessionId, false);
+                          }}
+                        />
+                      </div>
                     </div>
-                  </div>
-                )
-              )}
-            </div>
-          )}
-        </main>
+                  )
+                )}
+              </div>
+            </main>
+          </>
+        )}
       </div>
     </Tooltip.Provider>
   );

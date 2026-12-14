@@ -291,9 +291,11 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('[data-composer]')?.getAttribute('data-composer-mode') === 'prompt', { timeout: 8000 });
     checks.inlineSteerAndStop = true;
 
-    // 7. Extensions Hub (MCP, Skills & Rules, Hooks, Toolchain)
+    // 7. Standalone Unified Control Center — Extensions (MCP, Skills & Rules, Hooks, Toolchain)
     await page.locator('[data-nav-extensions]').click();
+    await page.locator('[data-control-center]').waitFor({ state: 'visible' });
     await page.locator('[data-extensions-hub]').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('[data-left-sidebar]').count(), 0, 'Control Center must be standalone without session sidebar');
     await page.screenshot({ path: join(outDir, '07-extensions-mcp.png') });
 
     await page.locator('[data-ext-tab="skills"]').click();
@@ -312,11 +314,10 @@ async function main() {
     await page.locator('[data-extensions-toolchain]').waitFor({ state: 'visible' });
     checks.extensionsToolchain = true;
 
-    // 8. Settings Center (General Dark Mode Switch, Model, Memory)
-    await page.locator('[data-nav-settings]').click();
-    await page.locator('[data-settings-page]').waitFor({ state: 'visible' });
-
+    // 8. Switch directly to Settings inside the same standalone Control Center (General Dark Mode, Model, Memory)
     await page.locator('[data-settings-tab="general"]').click();
+    await page.locator('[data-settings-page]').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('[data-left-sidebar]').count(), 0, 'Settings must remain standalone without session sidebar');
     await page.locator('[data-theme-option="dark"]').click();
     assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
     checks.darkThemeSwitch = true;

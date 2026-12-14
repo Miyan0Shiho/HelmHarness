@@ -42,7 +42,7 @@ import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore, type SettingsTab, type ThemePreference } from '../../stores/ui-store.ts';
 import { Badge, Button, Input, ModalDialog, Select, Switch, Textarea } from '../ui/primitives.tsx';
 
-function GeneralSection() {
+export function GeneralSection() {
   const theme = useUiStore(s => s.theme);
   const setTheme = useUiStore(s => s.setTheme);
   const density = useUiStore(s => s.density);
@@ -140,7 +140,7 @@ function GeneralSection() {
   );
 }
 
-function ModelSection() {
+export function ModelSection() {
   const settings = useSystemStore(s => s.settings);
   const info = useSystemStore(s => s.info);
   const saveSettings = useSystemStore(s => s.saveSettings);
@@ -332,7 +332,7 @@ function ModelSection() {
   );
 }
 
-function MemorySection() {
+export function MemorySection() {
   const sessions = useSessionsStore(s => s.sessions);
   const activeSessionId = useSessionsStore(s => s.activeSessionId);
   const [selectedSessionId, setSelectedSessionId] = useState(activeSessionId ?? sessions[0]?.sessionId ?? '');
