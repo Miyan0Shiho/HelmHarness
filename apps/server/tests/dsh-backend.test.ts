@@ -72,6 +72,7 @@ class FakeService implements HarnessService {
   get memory(): never { throw new Error('DSH wire unexpectedly accessed memory management.'); }
   get hooks(): never { throw new Error('DSH wire unexpectedly accessed hooks management.'); }
   get files(): never { throw new Error('DSH wire unexpectedly accessed files management.'); }
+  get checkpoints(): never { throw new Error('DSH wire unexpectedly accessed checkpoints management.'); }
   get browsers(): never { throw new Error('DSH wire unexpectedly accessed the browser manager.'); }
   get desktops(): never { throw new Error('DSH wire unexpectedly accessed the desktop manager.'); }
   async steer(): Promise<never> { throw new Error('No active steer fixture.'); }

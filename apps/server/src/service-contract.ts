@@ -8,6 +8,7 @@ import type { McpManagementApi } from './mcp-management/http.ts';
 import type { MemoryManagementApi } from './memory/index.ts';
 import type { HookManagementApi } from './hooks/index.ts';
 import type { FileArtifactManagementApi } from './files/index.ts';
+import type { CheckpointManagementApi } from './checkpoints/index.ts';
 import type { SessionObservabilityView } from './observability/index.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
 import type { DesktopManager } from './desktop/index.ts';
@@ -63,6 +64,7 @@ export interface HarnessService {
   readonly memory: MemoryManagementApi;
   readonly hooks: HookManagementApi;
   readonly files: FileArtifactManagementApi;
+  readonly checkpoints: CheckpointManagementApi;
   readonly browsers: BrowserSessionManager;
   readonly desktops: DesktopManager;
   info(): ServiceInfo;

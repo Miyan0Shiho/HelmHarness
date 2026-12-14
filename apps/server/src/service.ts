@@ -23,6 +23,7 @@ import {
 import { buildSessionObservability } from './observability/index.ts';
 import { HookManager, type HooksConfig } from './hooks/index.ts';
 import { FileArtifactManager, createFileTools } from './files/index.ts';
+import { CheckpointManager, wrapToolsWithCheckpoints } from './checkpoints/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
@@ -104,6 +105,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     ...(options.hooks?.initialConfig === undefined ? {} : { initialConfig: options.hooks.initialConfig }),
   });
   const files = new FileArtifactManager({
+    dataDir: options.dataDir,
+    protectedPaths: [
+      resolve(options.dataDir),
+      join(defaultWorkspace, '.env'),
+      join(defaultWorkspace, '.helmharness'),
+      ...(options.protectedPaths ?? []),
+    ],
+  });
+  const checkpoints = new CheckpointManager({
     dataDir: options.dataDir,
     protectedPaths: [
       resolve(options.dataDir),
@@ -258,7 +268,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
             mcpTools, browsers.tools(id), desktop.tools, createCodeModeTools(), memoryTools, fileTools,
           ]);
-          const selected = profiles.get(id).kind === 'review' ? readonlyReviewTools(combined) : combined;
+          const selected = profiles.get(id).kind === 'review'
+            ? readonlyReviewTools(combined)
+            : wrapToolsWithCheckpoints(combined, checkpoints, { sessionId: id, cwd: record.cwd });
           return {
             // Runtime calls list once, after reserving a genuinely new run.
             // This publishes only a fully staged local snapshot: no discovery
@@ -352,7 +364,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   }
 
   const service: HarnessService = {
-    browsers, desktops, memory, hooks, files,
+    browsers, desktops, memory, hooks, files, checkpoints,
     mcp: {
       serversView: () => mcp.serversView(),
       sessionView: id => mcp.sessionView(id),
@@ -562,6 +574,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         .map(s => hooks.fireSessionEnd({ sessionId: s.sessionId, cwd: s.cwd })));
       const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close(), hooks.close()]);
       files.close();
+      checkpoints.close();
       entries.clear(); resources.clear(); listeners.clear();
       goals.close();
       if ([...closedRuntimes, ...closedResources, ...closedCapabilities].some(result => result.status === 'rejected')) {

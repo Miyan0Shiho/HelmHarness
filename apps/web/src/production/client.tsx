@@ -35,6 +35,7 @@ import { DesktopControl } from '../desktop/DesktopControl.tsx'
 import { ObservabilityControl } from '../observability/ObservabilityControl.tsx'
 import { HooksSettingsSection } from '../hooks/HooksSettingsSection.tsx'
 import { FilesArtifactsControl } from '../files/FilesArtifactsControl.tsx'
+import { CheckpointsControl } from '../checkpoints/CheckpointsControl.tsx'
 import { installImageToolViews, observeImageToolEvent, observeImageToolSnapshot } from '../tool-results/client.tsx'
 
 interface SlotsApi {
@@ -822,6 +823,9 @@ export function apply(context: HarnessContext): void {
   context.slots.inject('conversation.session.header.utilities', () => context.slots.register({
     name: 'conversation.session.header.utilities', id: 'helmharness-files', order: 34,
   }, (props: { sessionId: string }) => <FilesArtifactsControl sessionId={props.sessionId} />))
+  context.slots.inject('conversation.session.header.utilities', () => context.slots.register({
+    name: 'conversation.session.header.utilities', id: 'helmharness-checkpoints', order: 33,
+  }, (props: { sessionId: string }) => <CheckpointsControl sessionId={props.sessionId} />))
   context.slots.inject('conversation.header.leading', () => context.slots.register({
     name: 'conversation.header.leading',
   }, NewSessionAction))

@@ -11,6 +11,7 @@ import { registerMcpManagementRoutes } from './mcp-management/index.ts';
 import { registerMemoryRoutes } from './memory/index.ts';
 import { registerHooksRoutes } from './hooks/index.ts';
 import { FileProcessingError, registerFileRoutes } from './files/index.ts';
+import { CheckpointError, registerCheckpointRoutes } from './checkpoints/index.ts';
 import { registerObservabilityRoutes } from './observability/index.ts';
 import { DEEPSEEK_VISION_MODELS } from '@helmharness/runtime';
 import { registerBrowserRoutes } from './browser/index.ts';
@@ -73,6 +74,13 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     },
     supportsVision: () => DEEPSEEK_VISION_MODELS.includes(service.settings().provider.model),
   });
+  registerCheckpointRoutes(app, {
+    manager: service.checkpoints,
+    resolveSessionCwd: async id => {
+      try { return (await service.getSession({ sessionId: id })).session.cwd; }
+      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
+    },
+  });
   registerBrowserRoutes(app, { manager: service.browsers, closeOnServerClose: false,
     hasSession: async id => { await service.getSession({ sessionId: id }); return true; } });
   registerDesktopRoutes(app, service.desktops, { resolveSession: async id => {
@@ -99,6 +107,7 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     if (error instanceof ModelNotConfiguredError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
     if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
     if (error instanceof FileProcessingError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.detail ? { detail: error.detail } : {}) } });
+    if (error instanceof CheckpointError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.conflicts.length > 0 ? { conflicts: error.conflicts } : {}) } });
     if (error instanceof WorkflowError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
     if (error instanceof GoalStoreError) {
       const status = error.code === 'GOAL_NOT_FOUND' ? 404 : error.code === 'GOAL_INPUT_INVALID' ? 400
