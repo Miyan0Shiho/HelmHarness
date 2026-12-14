@@ -4,6 +4,7 @@ import {
   compactSession,
   createSession,
   deleteSession,
+  fetchCheckpoints,
   fetchGoal,
   fetchSession,
   fetchSessionArtifacts,
@@ -27,6 +28,7 @@ import type {
   SessionArtifactRecord,
   SessionFileRecord,
   SessionRecord,
+  StageCheckpointView,
   StoredRuntimeEvent,
   WorkflowView,
 } from '../api/types.ts';
@@ -84,6 +86,7 @@ interface SessionsState {
   goal: GoalView | null;
   sessionFiles: SessionFileRecord[];
   sessionArtifacts: SessionArtifactRecord[];
+  sessionCheckpoints: StageCheckpointView[];
   lastSeq: number;
   streamStatus: 'idle' | 'connecting' | 'connected' | 'reconnecting';
   loadingSession: boolean;
@@ -104,6 +107,7 @@ interface SessionsState {
   selectSession: (sessionId: string | null) => Promise<void>;
   refreshActiveSession: () => Promise<void>;
   refreshSessionFiles: () => Promise<void>;
+  refreshCheckpoints: () => Promise<void>;
   refreshGoal: () => Promise<void>;
   createNewSession: (input: { cwd?: string; title?: string }) => Promise<SessionRecord>;
   renameActiveOrTargetSession: (sessionId: string, title: string) => Promise<SessionRecord>;
@@ -386,6 +390,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     goal: null,
     sessionFiles: [],
     sessionArtifacts: [],
+    sessionCheckpoints: [],
     lastSeq: 0,
     streamStatus: 'idle',
     loadingSession: false,
@@ -439,6 +444,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           goal: null,
           sessionFiles: [],
           sessionArtifacts: [],
+          sessionCheckpoints: [],
           lastSeq: 0,
           streamStatus: 'idle',
           loadingSession: false,
@@ -470,12 +476,13 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       });
 
       try {
-        const [view, workflow, goal, filesRes, artifactsRes] = await Promise.all([
+        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes] = await Promise.all([
           fetchSession(sessionId, abort.signal),
           fetchWorkflow(sessionId, abort.signal).catch(() => null),
           fetchGoal(sessionId, abort.signal).catch(() => null),
           fetchSessionFiles(sessionId, abort.signal).catch(() => ({ files: [] })),
           fetchSessionArtifacts(sessionId, abort.signal).catch(() => ({ artifacts: [] })),
+          fetchCheckpoints(sessionId, abort.signal).catch(() => ({ checkpoints: [] })),
         ]);
         if (gen !== loadGeneration || abort.signal.aborted) return;
 
@@ -489,6 +496,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           goal,
           sessionFiles: filesRes.files,
           sessionArtifacts: artifactsRes.artifacts,
+          sessionCheckpoints: checkpointsRes.checkpoints,
           lastSeq: view.lastSeq,
           loadingSession: false,
           sessionError: null,
@@ -513,12 +521,13 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       if (!id) return;
       const gen = loadGeneration;
       try {
-        const [view, workflow, goal, filesRes, artifactsRes] = await Promise.all([
+        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes] = await Promise.all([
           fetchSession(id),
           fetchWorkflow(id).catch(() => null),
           fetchGoal(id).catch(() => null),
           fetchSessionFiles(id).catch(() => ({ files: [] })),
           fetchSessionArtifacts(id).catch(() => ({ artifacts: [] })),
+          fetchCheckpoints(id).catch(() => ({ checkpoints: [] })),
         ]);
         if (gen !== loadGeneration || get().activeSessionId !== id) return;
         set(prev => ({
@@ -531,6 +540,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           goal: goal ?? prev.goal,
           sessionFiles: filesRes.files,
           sessionArtifacts: artifactsRes.artifacts,
+          sessionCheckpoints: checkpointsRes.checkpoints,
           lastSeq: Math.max(prev.lastSeq, view.lastSeq),
         }));
       } catch {
@@ -545,6 +555,17 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         const res = await fetchSessionFiles(id);
         if (get().activeSessionId === id) {
           set(prev => ({ sessionFiles: res.files, workbenchRevision: prev.workbenchRevision + 1 }));
+        }
+      } catch { /* ignore */ }
+    },
+
+    async refreshCheckpoints() {
+      const id = get().activeSessionId;
+      if (!id) return;
+      try {
+        const res = await fetchCheckpoints(id);
+        if (get().activeSessionId === id) {
+          set(prev => ({ sessionCheckpoints: res.checkpoints, workbenchRevision: prev.workbenchRevision + 1 }));
         }
       } catch { /* ignore */ }
     },

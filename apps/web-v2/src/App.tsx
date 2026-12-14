@@ -63,6 +63,7 @@ export function App() {
   const goal = useSessionsStore(s => s.goal);
   const sessionFiles = useSessionsStore(s => s.sessionFiles);
   const sessionArtifacts = useSessionsStore(s => s.sessionArtifacts);
+  const sessionCheckpoints = useSessionsStore(s => s.sessionCheckpoints);
   const streamingContent = useSessionsStore(s => s.streamingContent);
   const streamingReasoning = useSessionsStore(s => s.streamingReasoning);
   const liveTools = useSessionsStore(s => s.liveTools);
@@ -79,6 +80,7 @@ export function App() {
   const triggerCompaction = useSessionsStore(s => s.triggerCompaction);
   const decideApproval = useSessionsStore(s => s.decideApproval);
   const refreshSessionFiles = useSessionsStore(s => s.refreshSessionFiles);
+  const refreshCheckpoints = useSessionsStore(s => s.refreshCheckpoints);
   const clearCompactionBanner = useSessionsStore(s => s.clearCompactionBanner);
   const clearSteerNotice = useSessionsStore(s => s.clearSteerNotice);
 
@@ -352,6 +354,8 @@ export function App() {
                     loadingSession={loadingSession}
                     messages={messages}
                     artifacts={sessionArtifacts}
+                    stageCheckpoints={sessionCheckpoints}
+                    hasPendingApproval={approvals.length > 0}
                     checkpoint={checkpoint}
                     activity={activity}
                     streamingContent={streamingContent}
@@ -364,6 +368,7 @@ export function App() {
                     onClearSteerNotice={clearSteerNotice}
                     onPromptSuggestion={prompt => draftRef.current?.(prompt)}
                     onNewSession={() => window.dispatchEvent(new CustomEvent('hh:new-session'))}
+                    onRewindCompleted={() => { void refreshCheckpoints(); }}
                   />
 
                   <div className="px-4 sm:px-6 shrink-0">

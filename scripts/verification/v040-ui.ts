@@ -222,10 +222,23 @@ async function main() {
     assert.equal(readFileSync(join(workspace, 'hello-v040.txt'), 'utf8'), 'Hello from HelmHarness v0.4.0!\n');
     checks.toolApprovalAndWrite = true;
 
-    // Expand tool timeline row to inspect structured input/output
+    // Verify intermediate work process collapses cleanly above the Final Report by default
+    await page.locator('[data-work-process-toggle]').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('[data-tool-row="write_file"]').count(), 0, 'Intermediate tool calls must be folded by default once final report completes');
+    await page.screenshot({ path: join(outDir, '02b-folded-work-process-light.png') });
+    checks.workProcessFoldedByDefault = true;
+
+    // Expand work process & tool timeline row to inspect structured input/output
+    await page.locator('[data-work-process-toggle]').click();
+    await page.locator('[data-tool-row="write_file"]').waitFor({ state: 'visible' });
     await page.locator('[data-tool-row="write_file"]').click();
     await page.screenshot({ path: join(outDir, '03-chat-tool-timeline-light.png') });
     checks.toolTimelineExpanded = true;
+
+    // Collapse work process back and confirm inline Rewind button is rendered right beside Copy
+    await page.locator('[data-work-process-toggle]').click();
+    await page.locator('[data-turn-rewind]').waitFor({ state: 'visible' });
+    checks.inlineRewindVisibleBesideCopy = true;
 
     // 4. Right Workbench — All 5 Tabs
     await page.locator('[data-workbench-toggle]').click();
@@ -258,6 +271,16 @@ async function main() {
     await page.locator('[data-checkpoint-stage]').first().waitFor({ state: 'visible' });
     await page.screenshot({ path: join(outDir, '05-workbench-checkpoints.png') });
     checks.checkpointsTab = true;
+
+    // 4d-2. Test inline Turn Rewind right beside Copy button -> opens modal & restores hello-v040.txt cleanly
+    await page.locator('[data-turn-rewind]').first().click();
+    await page.locator('[data-turn-rewind-modal]').waitFor({ state: 'visible' });
+    assert.ok((await page.locator('[data-turn-rewind-modal]').innerText()).includes('hello-v040.txt'));
+    await page.screenshot({ path: join(outDir, '05b-inline-rewind-modal.png') });
+    await page.locator('[data-confirm-rewind]').click();
+    await page.locator('[data-turn-rewind-modal]').waitFor({ state: 'hidden', timeout: 10_000 });
+    assert.ok(!existsSync(join(workspace, 'hello-v040.txt')), 'Inline turn rewind must restore pre-turn state (removing newly created file)');
+    checks.inlineTurnRewindRestore = true;
 
     // 4e. Observability secondary icon entry -> verify redesigned insights panel
     await page.locator('[data-workbench-tab="observability"]').click();

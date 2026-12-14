@@ -249,6 +249,160 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
+      // Long-horizon multi-round continuous work demo (6 sequential model rounds -> 14+ tool calls -> 1 Final Report)
+      const hasLongWorkPrompt = request.messages.some(
+        m => m.role === 'user' && typeof m.content === 'string' && (m.content.includes('__SEED_LONG_WORK__') || /长周期|长任务/i.test(m.content)),
+      );
+      if (hasLongWorkPrompt) {
+        const lastUserIdx = [...request.messages].map((m, i) => (m.role === 'user' ? i : -1)).filter(i => i >= 0).at(-1) ?? 0;
+        const sinceUser = request.messages.slice(lastUserIdx + 1);
+        const toolTurnsDone = sinceUser.filter(m => m.role === 'assistant' && m.toolCalls.length > 0).length;
+
+        if (toolTurnsDone === 0) {
+          const reasoning = '第 1 阶段：先扫描工作区目录结构，摸清模块分布与规范文件。';
+          const content = '开始全面巡检工作区，先扫描目录与核心规范。';
+          yield { type: 'reasoning', delta: reasoning };
+          yield { type: 'content', delta: content };
+          yield {
+            type: 'turn',
+            message: {
+              role: 'assistant',
+              content,
+              reasoning,
+              toolCalls: [
+                { id: `lw_dir_${randomUUID().slice(0, 6)}`, name: 'list_dir', argumentsJson: JSON.stringify({ path: '.' }) },
+                { id: `lw_agents_${randomUUID().slice(0, 6)}`, name: 'read_file', argumentsJson: JSON.stringify({ path: 'AGENTS.md' }) },
+                { id: `lw_readme_${randomUUID().slice(0, 6)}`, name: 'read_file', argumentsJson: JSON.stringify({ path: 'README.md' }) },
+              ],
+              finishReason: 'tool_calls',
+            },
+            usage: { promptTokens: 980, completionTokens: 78, totalTokens: 1058, cachedPromptTokens: 420 },
+          };
+          return;
+        }
+        if (toolTurnsDone === 1) {
+          const reasoning = '第 2 阶段：深入阅读引擎层源码 src/engine/budget.ts 与 router.ts，检查边界条件。';
+          const content = '继续核对引擎核心模块实现。';
+          yield { type: 'reasoning', delta: reasoning };
+          yield { type: 'content', delta: content };
+          yield {
+            type: 'turn',
+            message: {
+              role: 'assistant',
+              content,
+              reasoning,
+              toolCalls: [
+                { id: `lw_budget_${randomUUID().slice(0, 6)}`, name: 'read_file', argumentsJson: JSON.stringify({ path: 'src/engine/budget.ts' }) },
+                { id: `lw_router_${randomUUID().slice(0, 6)}`, name: 'read_file', argumentsJson: JSON.stringify({ path: 'src/engine/router.ts' }) },
+                { id: `lw_arch_${randomUUID().slice(0, 6)}`, name: 'read_file', argumentsJson: JSON.stringify({ path: 'docs/architecture-notes.md' }) },
+              ],
+              finishReason: 'tool_calls',
+            },
+            usage: { promptTokens: 1420, completionTokens: 82, totalTokens: 1502, cachedPromptTokens: 860 },
+          };
+          return;
+        }
+        if (toolTurnsDone === 2) {
+          const reasoning = '第 3 阶段：使用 grep_search 全局检索关键符号与导出接口，核对是否存在未收敛边界。';
+          const content = '检索引擎层关键导出符号与调用点。';
+          yield { type: 'reasoning', delta: reasoning };
+          yield { type: 'content', delta: content };
+          yield {
+            type: 'turn',
+            message: {
+              role: 'assistant',
+              content,
+              reasoning,
+              toolCalls: [
+                { id: `lw_grep1_${randomUUID().slice(0, 6)}`, name: 'grep_search', argumentsJson: JSON.stringify({ pattern: 'utilizationRatio' }) },
+                { id: `lw_grep2_${randomUUID().slice(0, 6)}`, name: 'grep_search', argumentsJson: JSON.stringify({ pattern: 'resolveToolWhitelist' }) },
+                { id: `lw_dir2_${randomUUID().slice(0, 6)}`, name: 'list_dir', argumentsJson: JSON.stringify({ path: '.agents/skills' }) },
+              ],
+              finishReason: 'tool_calls',
+            },
+            usage: { promptTokens: 1860, completionTokens: 76, totalTokens: 1936, cachedPromptTokens: 1210 },
+          };
+          return;
+        }
+        if (toolTurnsDone === 3) {
+          const reasoning = '第 4 阶段：通过 run_code 批量核算所有源文件行数与边界配置，减少反复调用往返。';
+          const content = '通过代码编排批量汇总指标。';
+          yield { type: 'reasoning', delta: reasoning };
+          yield { type: 'content', delta: content };
+          yield {
+            type: 'turn',
+            message: {
+              role: 'assistant',
+              content,
+              reasoning,
+              toolCalls: [
+                {
+                  id: `lw_code_${randomUUID().slice(0, 6)}`,
+                  name: 'run_code',
+                  argumentsJson: JSON.stringify({
+                    code: `const b = await tools.read_file({ path: 'src/engine/budget.ts' });\nconst r = await tools.read_file({ path: 'src/engine/router.ts' });\nreturn { budgetLines: b.split('\\n').length, routerLines: r.split('\\n').length, hasGuard: b.includes('Math.max(512') };`,
+                  }),
+                },
+                { id: `lw_skill_${randomUUID().slice(0, 6)}`, name: 'read_file', argumentsJson: JSON.stringify({ path: '.agents/skills/code-audit/SKILL.md' }) },
+              ],
+              finishReason: 'tool_calls',
+            },
+            usage: { promptTokens: 2180, completionTokens: 96, totalTokens: 2276, cachedPromptTokens: 1580 },
+          };
+          return;
+        }
+        if (toolTurnsDone === 4) {
+          const reasoning = '第 5 阶段：将完整巡检结论落盘到 docs/continuous-audit-report.md，自动生成可回退的文件快照。';
+          const content = '正在生成持久化审计报告 `docs/continuous-audit-report.md`。';
+          yield { type: 'reasoning', delta: reasoning };
+          yield { type: 'content', delta: content };
+          yield {
+            type: 'turn',
+            message: {
+              role: 'assistant',
+              content,
+              reasoning,
+              toolCalls: [
+                {
+                  id: `lw_write_${randomUUID().slice(0, 6)}`,
+                  name: 'write_file',
+                  argumentsJson: JSON.stringify({
+                    path: 'docs/continuous-audit-report.md',
+                    content: '# 工作区持续巡检报告\n\n- 模块覆盖：`src/engine/budget.ts`、`src/engine/router.ts`、`docs/architecture-notes.md`\n- 风险项：`utilizationRatio` 夹紧逻辑建议上移到展示层。\n- 结论：可安全发布。\n',
+                  }),
+                },
+              ],
+              finishReason: 'tool_calls',
+            },
+            usage: { promptTokens: 2490, completionTokens: 112, totalTokens: 2602, cachedPromptTokens: 1920 },
+          };
+          return;
+        }
+
+        // Final Executive Report (toolCalls: [])
+        const finalReasoning = '5 轮连续巡检与报告落盘已全部完成，收口输出面向用户的最终汇报。';
+        const finalReport = `### 工作区全量巡检 · 最终汇报
+
+已完成对 \`showcase-app\` 核心模块、规范文档与技能配置的连续巡检，并将完整记录落盘至 \`docs/continuous-audit-report.md\`。
+
+#### 核心结论
+1. **预算安全余量（\`src/engine/budget.ts\`）**：\`availableInputTokens\` 已强制下限 \`512\`，但 \`utilizationRatio\` 在计算层做了 \`Math.min(1, ...)\` 夹紧，建议保留原始比值供超限告警使用，仅在进度条层夹紧。
+2. **模式白名单（\`src/engine/router.ts\`）**：\`review\` 只读白名单与 \`compaction\` 空工具集边界清晰，无写权限泄漏。
+3. **项目规范与技能（\`AGENTS.md\` / \`.agents/skills/\`）**：已配置 3 项项目技能与 2 条 Hook 规则，结构完整。
+
+#### 产物与回退
+- 已生成报告：\`docs/continuous-audit-report.md\`（若不需要该修改，直接点击下方 **回退** 即可一键撤销本轮写入）
+- 若需复查中间 12 步工具调用与思考轨迹，点击上方摘要行随时展开。`;
+        yield { type: 'reasoning', delta: finalReasoning };
+        yield { type: 'content', delta: finalReport };
+        yield {
+          type: 'turn',
+          message: { role: 'assistant', content: finalReport, reasoning: finalReasoning, toolCalls: [], finishReason: 'stop' },
+          usage: { promptTokens: 2740, completionTokens: 245, totalTokens: 2985, cachedPromptTokens: 2150, reasoningTokens: 46 },
+        };
+        return;
+      }
+
       // Tool result follow-up
       if (last?.role === 'tool') {
         const isImg = last.contentBlocks?.some(b => b.type === 'image');
@@ -653,6 +807,26 @@ async function seedShowcase(address: string): Promise<void> {
       { kind: 'workspace_ref', path: 'sections/experiments.csv' },
     ],
   });
+
+  // 9. Session 7: Long-Horizon Continuous Work Compression + Inline Rewind Demo
+  const s7 = (await post('/api/sessions', { cwd: wsApp, title: '⑥ 长周期持续工作演示（多轮过程折叠 · 行内回退）' })) as { sessionId: string };
+  await post(`/api/sessions/${s7.sessionId}/messages`, {
+    requestId: randomUUID(),
+    text: '请对当前工作区执行全量持续巡检，梳理风险并生成持久化审计报告。 __SEED_LONG_WORK__',
+  });
+  // Approve the write_file step mid-run so the full 12-step continuous pipeline completes cleanly with a checkpoint!
+  for (let i = 0; i < 120; i += 1) {
+    const view = (await (await fetch(`${address}/api/sessions/${s7.sessionId}`, { headers: getHeaders })).json()) as {
+      activity: { kind: string };
+      approvals: { approvalId: string }[];
+    };
+    if (view.approvals.length > 0) {
+      await post(`/api/approvals/${view.approvals[0]!.approvalId}`, { decision: 'approve' });
+    }
+    if (view.activity.kind === 'idle') break;
+    await delay(50);
+  }
+  await waitIdle(address, getHeaders, s7.sessionId);
 }
 
 async function main() {

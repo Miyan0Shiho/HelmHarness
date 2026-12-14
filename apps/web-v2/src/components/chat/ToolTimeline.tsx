@@ -54,7 +54,7 @@ export function buildToolNodes(
   });
 }
 
-function ImageGallery({ blocks }: { readonly blocks: readonly ToolContentBlock[] }) {
+export function ImageGallery({ blocks }: { readonly blocks: readonly ToolContentBlock[] }) {
   const [zoomSrc, setZoomSrc] = useState<{ src: string; name: string } | null>(null);
   const images = blocks.filter((b): b is Extract<ToolContentBlock, { type: 'image' }> => b.type === 'image');
   if (images.length === 0) return null;
@@ -294,11 +294,14 @@ function ToolRow({
 export function ToolTimeline({
   nodes,
   onOpenFile,
+  disableAutoCollapse = false,
 }: {
   readonly nodes: readonly ToolTimelineNode[];
   readonly onOpenFile?: (relPath: string) => void;
+  readonly disableAutoCollapse?: boolean;
 }) {
   const canAutoCollapse =
+    !disableAutoCollapse &&
     nodes.length >= 4 &&
     nodes.every(n => n.status === 'done' && !(n.result?.contentBlocks?.some(b => b.type === 'image')));
   const [groupExpanded, setGroupExpanded] = useState(!canAutoCollapse);

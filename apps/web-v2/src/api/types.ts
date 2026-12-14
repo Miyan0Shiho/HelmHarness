@@ -320,6 +320,7 @@ export interface FileCapabilitiesView {
 // Checkpoints (M4)
 export interface FileCheckpointView {
   readonly entryId: string;
+  readonly toolCallId?: string;
   readonly relPath: string;
   readonly toolName: string;
   readonly beforeExists: boolean;
@@ -330,6 +331,7 @@ export interface FileCheckpointView {
 
 export interface NonRecoverableOp {
   readonly opId: string;
+  readonly toolCallId?: string;
   readonly toolName: string;
   readonly summary: string;
 }

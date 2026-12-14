@@ -3,6 +3,7 @@ import {
   ChevronRight,
   ChevronLeft,
   AlertTriangle,
+  AlertCircle,
   Target,
   FileText,
   X,
@@ -13,20 +14,36 @@ import {
   Eye,
   Download,
   ExternalLink,
+  RotateCcw,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import {
   artifactDownloadUrl,
   artifactPreviewPageUrl,
   artifactPreviewPdfUrl,
+  restoreCheckpoint,
 } from '../../api/endpoints.ts';
-import type { CompactionCheckpoint, HistoryMessage, SessionActivity, SessionArtifactRecord } from '../../api/types.ts';
+import { ApiError, describeError } from '../../api/client.ts';
+import type {
+  CompactionCheckpoint,
+  HistoryMessage,
+  SessionActivity,
+  SessionArtifactRecord,
+  StageCheckpointView,
+} from '../../api/types.ts';
 import type { CompactionBanner, LiveToolEntry } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
+import { toast } from '../../stores/toast-store.ts';
 import { formatBytes, formatTokens, pathBasename } from '../../lib/format.ts';
+import {
+  groupMessagesIntoTurns,
+  type ConversationTurn,
+  type ProcessStep,
+  type TurnRewindInfo,
+} from '../../lib/turns.ts';
 import { Badge, Button, HelmMark, ModalDialog } from '../ui/primitives.tsx';
 import { MarkdownView } from './MarkdownView.tsx';
-import { ToolTimeline, buildToolNodes } from './ToolTimeline.tsx';
+import { ImageGallery, ToolTimeline, buildToolNodes } from './ToolTimeline.tsx';
 
 function ReasoningBlock({
   text,
@@ -73,59 +90,87 @@ function ReasoningBlock({
   );
 }
 
-function AutomationUserMessage({ content, label }: { readonly content: string; readonly label?: string }) {
+function AutomationStepRow({ content, label }: { readonly content: string; readonly label?: string }) {
   const [expanded, setExpanded] = useState(false);
   return (
-    <div className="flex justify-end">
-      <div className="max-w-[82%] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-subtle)] px-3.5 py-2 text-[13px]">
-        <div className="flex items-center gap-2">
-          <Target className="w-3.5 h-3.5 text-[var(--hh-accent)] shrink-0" />
-          <span className="font-medium text-[var(--hh-text-primary)]">{label || '继续目标'}</span>
+    <div className="py-0.5">
+      <div className="inline-flex items-center gap-1.5 text-[12px] text-[var(--hh-text-secondary)]">
+        <Target className="w-3 h-3 text-[var(--hh-accent)] shrink-0" />
+        <span className="font-medium">{label || '继续推进目标'}</span>
+        {content.trim() && (
           <button
             type="button"
             onClick={() => setExpanded(v => !v)}
-            className="ml-2 text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+            className="text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
           >
-            {expanded ? '收起' : '查看指令'}
+            {expanded ? '收起指令' : '查看指令'}
           </button>
-        </div>
-        {expanded && (
-          <div className="mt-2 pt-2 border-t border-[var(--hh-border)] text-[12px] text-[var(--hh-text-secondary)] whitespace-pre-wrap break-words">
-            {content}
-          </div>
         )}
       </div>
+      {expanded && (
+        <div className="mt-1 pl-4 text-[12px] text-[var(--hh-text-tertiary)] whitespace-pre-wrap break-words">
+          {content}
+        </div>
+      )}
     </div>
   );
 }
 
 function CompactionDivider({
   checkpoint,
+  compactedTurnCount,
+  historyExpanded,
+  onToggleHistory,
   onInspect,
 }: {
   readonly checkpoint: CompactionCheckpoint;
+  readonly compactedTurnCount: number;
+  readonly historyExpanded: boolean;
+  readonly onToggleHistory: () => void;
   readonly onInspect: () => void;
 }) {
   return (
-    <div className="my-6 flex items-center gap-3" data-compaction-divider>
+    <div className="my-5 flex items-center gap-3" data-compaction-divider>
       <div className="flex-1 h-px bg-[var(--hh-border)]" />
-      <button
-        type="button"
-        onClick={onInspect}
-        className="inline-flex items-center gap-2 px-2 py-0.5 text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] transition-colors cursor-pointer"
-      >
+      <div className="inline-flex items-center gap-2 text-[12px] text-[var(--hh-text-tertiary)] shrink-0">
         <span aria-hidden="true" className="w-1.5 h-1.5 rotate-45 bg-[var(--hh-text-tertiary)] shrink-0" />
-        <span>已压缩上下文</span>
-        <span className="tabular-nums text-[11px] opacity-80">
+        <span>
+          {compactedTurnCount > 0 ? `已压缩更早的 ${compactedTurnCount} 轮对话` : '已压缩上下文'}
+        </span>
+        <span className="tabular-nums text-[11px] opacity-80 hidden sm:inline">
           {formatTokens(checkpoint.estimatedTokensBefore)} → {formatTokens(checkpoint.estimatedTokensAfter)}
         </span>
-      </button>
+        <button
+          type="button"
+          onClick={onInspect}
+          data-compaction-summary-btn
+          className="px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
+        >
+          查看摘要
+        </button>
+        {compactedTurnCount > 0 && (
+          <button
+            type="button"
+            onClick={onToggleHistory}
+            data-compacted-history-toggle
+            className="px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
+          >
+            {historyExpanded ? '收起历史' : '展开历史'}
+          </button>
+        )}
+      </div>
       <div className="flex-1 h-px bg-[var(--hh-border)]" />
     </div>
   );
 }
 
-function CopyMessageButton({ content }: { readonly content: string }) {
+function CopyMessageButton({
+  content,
+  alwaysVisible = false,
+}: {
+  readonly content: string;
+  readonly alwaysVisible?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -139,11 +184,329 @@ function CopyMessageButton({ content }: { readonly content: string }) {
       type="button"
       onClick={() => { void copy(); }}
       title="复制回复"
-      className="opacity-0 group-hover/msg:opacity-100 focus:opacity-100 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-opacity cursor-pointer"
+      data-copy-message
+      className={clsx(
+        'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-opacity cursor-pointer',
+        !alwaysVisible && 'opacity-0 group-hover/msg:opacity-100 focus:opacity-100',
+      )}
     >
       {copied ? <Check className="w-3 h-3 text-[var(--hh-ok)]" /> : <Copy className="w-3 h-3" />}
       <span>{copied ? '已复制' : '复制'}</span>
     </button>
+  );
+}
+
+const INITIAL_PROCESS_SLICE = 12;
+const PROCESS_SLICE_INCREMENT = 20;
+
+function ProcessStepView({
+  step,
+  toolResultMap,
+  liveTools,
+  onOpenFile,
+}: {
+  readonly step: ProcessStep;
+  readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
+  readonly liveTools: Record<string, LiveToolEntry>;
+  readonly onOpenFile?: (relPath: string) => void;
+}) {
+  if (step.kind === 'automation') {
+    return <AutomationStepRow content={step.content} label={step.label} />;
+  }
+  const msg = step.message;
+  return (
+    <div className="space-y-1">
+      {msg.reasoning && <ReasoningBlock text={msg.reasoning} />}
+      {msg.content.trim() && (
+        <div className="text-[13px] leading-relaxed text-[var(--hh-text-secondary)]">
+          <MarkdownView content={msg.content} />
+        </div>
+      )}
+      {msg.toolCalls.length > 0 && (
+        <ToolTimeline
+          nodes={buildToolNodes(msg.toolCalls, toolResultMap, liveTools)}
+          onOpenFile={onOpenFile}
+          disableAutoCollapse
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Collapses long-horizon intermediate work (thinking, narrations, tool calls, automation rounds)
+ * into a single quiet summary line right above the Final Report.
+ * On 24h runs with hundreds of steps, mounts 0 intermediate DOM nodes while collapsed,
+ * and paginates lazily when expanded.
+ */
+function WorkProcessSection({
+  turn,
+  isLiveTurn,
+  hasPendingApproval,
+  toolResultMap,
+  liveTools,
+  onOpenFile,
+}: {
+  readonly turn: ConversationTurn;
+  readonly isLiveTurn: boolean;
+  readonly hasPendingApproval: boolean;
+  readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
+  readonly liveTools: Record<string, LiveToolEntry>;
+  readonly onOpenFile?: (relPath: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_PROCESS_SLICE);
+
+  const steps = turn.processSteps;
+  if (steps.length === 0) return null;
+
+  // Live active turn without final report yet: keep latest 2 steps visible, fold earlier steps cleanly
+  const stayLiveVisible = (isLiveTurn || hasPendingApproval) && turn.finalReport === null;
+  if (stayLiveVisible) {
+    const earlierSteps = steps.length > 2 ? steps.slice(0, -2) : [];
+    const recentSteps = steps.length > 2 ? steps.slice(-2) : steps;
+
+    return (
+      <div className="space-y-2">
+        {earlierSteps.length > 0 && (
+          <div>
+            <button
+              type="button"
+              data-work-process-toggle
+              onClick={() => setExpanded(v => !v)}
+              className="inline-flex items-center gap-1.5 py-1 px-1.5 -ml-1.5 rounded-[6px] text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
+            >
+              <ChevronRight
+                className={clsx(
+                  'w-3 h-3 text-[var(--hh-text-tertiary)] transition-transform duration-[var(--hh-dur-fast)]',
+                  expanded && 'rotate-90',
+                )}
+              />
+              <HelmMark size={13} calibrating={isLiveTurn} className="text-[var(--hh-accent)] shrink-0" />
+              <span>已推进更早的 {earlierSteps.length} 个步骤</span>
+            </button>
+            {expanded && (
+              <div className="mt-1.5 ml-1.5 pl-3.5 border-l border-[var(--hh-border)] space-y-2.5 hh-animate-in">
+                {earlierSteps.length > visibleLimit && (
+                  <div className="flex items-center gap-2 text-[11px] text-[var(--hh-text-tertiary)]">
+                    <span>已省略更早 {earlierSteps.length - visibleLimit} 步</span>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLimit(n => n + PROCESS_SLICE_INCREMENT)}
+                      className="text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] underline underline-offset-2 cursor-pointer"
+                    >
+                      加载更多
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLimit(earlierSteps.length)}
+                      className="text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] underline underline-offset-2 cursor-pointer"
+                    >
+                      显示全部
+                    </button>
+                  </div>
+                )}
+                {earlierSteps.slice(-visibleLimit).map(step => (
+                  <ProcessStepView
+                    key={`${step.kind}-${step.messageIndex}`}
+                    step={step}
+                    toolResultMap={toolResultMap}
+                    liveTools={liveTools}
+                    onOpenFile={onOpenFile}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          {recentSteps.map(step => (
+            <ProcessStepView
+              key={`${step.kind}-${step.messageIndex}`}
+              step={step}
+              toolResultMap={toolResultMap}
+              liveTools={liveTools}
+              onOpenFile={onOpenFile}
+            />
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  // Completed turn: collapse entire intermediate trace into one quiet summary line above the Final Report
+  const hiddenCount = Math.max(0, steps.length - visibleLimit);
+  const shownSteps = hiddenCount > 0 ? steps.slice(-visibleLimit) : steps;
+
+  return (
+    <div className="space-y-1.5" data-work-process>
+      <button
+        type="button"
+        data-work-process-toggle
+        data-step-count={turn.stats.totalActions}
+        aria-expanded={expanded}
+        onClick={() => setExpanded(v => !v)}
+        className="group/proc inline-flex items-center gap-1.5 py-1 px-1.5 -ml-1.5 rounded-[6px] text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer max-w-full"
+      >
+        <ChevronRight
+          className={clsx(
+            'w-3 h-3 shrink-0 text-[var(--hh-text-tertiary)] transition-transform duration-[var(--hh-dur-fast)]',
+            expanded && 'rotate-90',
+          )}
+        />
+        {turn.stats.errorCount > 0 ? (
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 text-[var(--hh-err)]" />
+        ) : (
+          <Check className="w-3 h-3 shrink-0 text-[var(--hh-text-tertiary)]" strokeWidth={2.2} />
+        )}
+        <span className="truncate">
+          {turn.stats.summaryLabel}
+        </span>
+        {turn.stats.errorCount > 0 && (
+          <span className="text-[var(--hh-err)] shrink-0">· {turn.stats.errorCount} 项失败</span>
+        )}
+      </button>
+
+      {/* Surface visual outputs (e.g. read_image charts/screenshots) cleanly even when process is folded */}
+      {!expanded && turn.images.length > 0 && (
+        <div className="pb-1">
+          <ImageGallery blocks={turn.images} />
+        </div>
+      )}
+
+      {expanded && (
+        <div
+          data-work-process-body
+          className="mt-1 mb-2 ml-1.5 pl-3.5 border-l border-[var(--hh-border)] space-y-3 hh-animate-in"
+        >
+          {hiddenCount > 0 && (
+            <div className="flex items-center gap-2.5 text-[11px] text-[var(--hh-text-tertiary)] py-0.5">
+              <span>已收起更早的 {hiddenCount} 步过程</span>
+              <button
+                type="button"
+                onClick={() => setVisibleLimit(n => n + PROCESS_SLICE_INCREMENT)}
+                className="text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] underline underline-offset-2 cursor-pointer"
+              >
+                展开更早 {Math.min(PROCESS_SLICE_INCREMENT, hiddenCount)} 步
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibleLimit(steps.length)}
+                className="text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] underline underline-offset-2 cursor-pointer"
+              >
+                显示全部
+              </button>
+            </div>
+          )}
+
+          {shownSteps.map(step => (
+            <ProcessStepView
+              key={`${step.kind}-${step.messageIndex}`}
+              step={step}
+              toolResultMap={toolResultMap}
+              liveTools={liveTools}
+              onOpenFile={onOpenFile}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TurnView({
+  turn,
+  isLatestTurn,
+  isLiveTurn,
+  hasPendingApproval,
+  toolResultMap,
+  liveTools,
+  onOpenFile,
+  onRequestRewind,
+}: {
+  readonly turn: ConversationTurn;
+  readonly isLatestTurn: boolean;
+  readonly isLiveTurn: boolean;
+  readonly hasPendingApproval: boolean;
+  readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
+  readonly liveTools: Record<string, LiveToolEntry>;
+  readonly onOpenFile?: (relPath: string) => void;
+  readonly onRequestRewind: (rewind: TurnRewindInfo) => void;
+}) {
+  const finalMsg = turn.finalReport?.message ?? null;
+  const showFooter = !isLiveTurn && (finalMsg !== null || turn.rewind !== null);
+
+  return (
+    <div className="space-y-4" data-conversation-turn={turn.id}>
+      {/* Human User Prompt */}
+      {turn.userMessage && (
+        <div className="group/msg flex flex-col items-end gap-1" data-message-role="user">
+          <div className="max-w-[82%] rounded-[12px] bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)] px-3.5 py-2 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
+            {turn.userMessage.content}
+          </div>
+          {turn.userMessage.content && <CopyMessageButton content={turn.userMessage.content} />}
+        </div>
+      )}
+
+      {/* Agent Work Process + Final Report */}
+      {(turn.processSteps.length > 0 || finalMsg !== null) && (
+        <div className="group/turn space-y-2" data-message-role="assistant">
+          <WorkProcessSection
+            turn={turn}
+            isLiveTurn={isLiveTurn}
+            hasPendingApproval={hasPendingApproval}
+            toolResultMap={toolResultMap}
+            liveTools={liveTools}
+            onOpenFile={onOpenFile}
+          />
+
+          {finalMsg && (
+            <div className="space-y-1.5">
+              {/* Show standalone reasoning toggle only when there were no folded process steps (pure Q&A) */}
+              {turn.processSteps.length === 0 && finalMsg.reasoning && (
+                <ReasoningBlock text={finalMsg.reasoning} />
+              )}
+              {finalMsg.content && (
+                <div className="py-0.5" data-final-report>
+                  <MarkdownView content={finalMsg.content} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {showFooter && (
+            <div
+              className={clsx(
+                'flex items-center gap-1 pt-0.5 min-h-[22px] transition-opacity',
+                isLatestTurn
+                  ? 'opacity-100'
+                  : 'opacity-0 group-hover/turn:opacity-100 focus-within:opacity-100',
+              )}
+            >
+              {finalMsg?.finishReason === 'cancelled' && (
+                <Badge tone="neutral">已停止</Badge>
+              )}
+              {finalMsg?.content && (
+                <CopyMessageButton content={finalMsg.content} alwaysVisible />
+              )}
+              {turn.rewind && (
+                <button
+                  type="button"
+                  data-turn-rewind={turn.rewind.checkpoints[0]!.checkpointId}
+                  onClick={() => onRequestRewind(turn.rewind!)}
+                  title={`回退本轮修改的 ${turn.rewind.files.length} 个文件`}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>回退</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -303,6 +666,8 @@ export function MessageList({
   loadingSession = false,
   messages,
   artifacts = [],
+  stageCheckpoints = [],
+  hasPendingApproval = false,
   checkpoint,
   activity,
   streamingContent,
@@ -315,12 +680,15 @@ export function MessageList({
   onClearSteerNotice,
   onPromptSuggestion,
   onNewSession,
+  onRewindCompleted,
 }: {
   readonly sessionId: string | null;
   readonly workspacePath?: string;
   readonly loadingSession?: boolean;
   readonly messages: readonly HistoryMessage[];
   readonly artifacts?: readonly SessionArtifactRecord[];
+  readonly stageCheckpoints?: readonly StageCheckpointView[];
+  readonly hasPendingApproval?: boolean;
   readonly checkpoint: CompactionCheckpoint | null;
   readonly activity: SessionActivity;
   readonly streamingContent: string;
@@ -333,16 +701,32 @@ export function MessageList({
   readonly onClearSteerNotice: () => void;
   readonly onPromptSuggestion: (prompt: string) => void;
   readonly onNewSession?: () => void;
+  readonly onRewindCompleted?: () => void;
 }) {
   const density = useUiStore(s => s.density);
   const summaryOpen = useUiStore(s => s.compactionSummaryOpen);
   const setSummaryOpen = useUiStore(s => s.setCompactionSummaryOpen);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
+  const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
+  const [showCompactedHistory, setShowCompactedHistory] = useState(false);
+
+  // Inline Turn Rewind dialog state
+  const [pendingRewind, setPendingRewind] = useState<TurnRewindInfo | null>(null);
+  const [rewindBusy, setRewindBusy] = useState(false);
+  const [rewindError, setRewindError] = useState<string | null>(null);
+  const [rewindConflicts, setRewindConflicts] = useState<readonly { readonly relPath: string; readonly reason: string }[] | null>(null);
+
+  useEffect(() => {
+    setShowCompactedHistory(false);
+    setPendingRewind(null);
+    setRewindError(null);
+    setRewindConflicts(null);
+  }, [sessionId]);
 
   const toolResultMap = useMemo(() => {
     const map = new Map<string, Extract<HistoryMessage, { role: 'tool' }>>();
@@ -351,6 +735,20 @@ export function MessageList({
     }
     return map;
   }, [messages]);
+
+  const { compactedTurns, activeTurns } = useMemo(() => {
+    if (checkpoint !== null && checkpoint.cutIndex > 0) {
+      const cut = Math.min(checkpoint.cutIndex, messages.length);
+      return {
+        compactedTurns: groupMessagesIntoTurns(messages.slice(0, cut), 0, stageCheckpoints, toolResultMap, liveTools),
+        activeTurns: groupMessagesIntoTurns(messages.slice(cut), cut, stageCheckpoints, toolResultMap, liveTools),
+      };
+    }
+    return {
+      compactedTurns: [] as ConversationTurn[],
+      activeTurns: groupMessagesIntoTurns(messages, 0, stageCheckpoints, toolResultMap, liveTools),
+    };
+  }, [messages, checkpoint, stageCheckpoints, toolResultMap, liveTools]);
 
   useEffect(() => {
     if (stickBottomRef.current) {
@@ -395,6 +793,37 @@ export function MessageList({
         subcalls: entry.subcalls,
       }));
   }, [liveTools, attachedToolIds]);
+
+  const openRewindModal = (rewind: TurnRewindInfo) => {
+    setRewindError(null);
+    setRewindConflicts(null);
+    setPendingRewind(rewind);
+  };
+
+  const executeRewind = async (force: boolean) => {
+    if (!sessionId || !pendingRewind) return;
+    setRewindBusy(true);
+    setRewindError(null);
+    setRewindConflicts(null);
+    try {
+      const restoredFiles = new Set<string>();
+      for (const cp of pendingRewind.checkpoints) {
+        if (cp.files.length === 0) continue;
+        const res = await restoreCheckpoint(sessionId, cp.checkpointId, { scope: 'stage', force });
+        for (const p of res.restored) restoredFiles.add(p);
+      }
+      setPendingRewind(null);
+      toast.success(`已回退 ${restoredFiles.size} 个文件修改`);
+      onRewindCompleted?.();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.conflicts?.length) {
+        setRewindConflicts(err.conflicts);
+      }
+      setRewindError(describeError(err));
+    } finally {
+      setRewindBusy(false);
+    }
+  };
 
   const isRunning = activity.kind === 'run';
   const handleOpenFile = sessionId ? (relPath: string) => openWorkspaceFile(sessionId, relPath) : undefined;
@@ -444,7 +873,7 @@ export function MessageList({
             </div>
           )}
 
-          {/* Restrained Instrument Empty State — zero Sparkles, zero template walls of text */}
+          {/* Restrained Instrument Empty State */}
           {sessionId && !loadingSession && messages.length === 0 && !isRunning && (
             <div className="pt-20 pb-8 flex flex-col items-center text-center hh-animate-in">
               <HelmMark size={28} className="text-[var(--hh-text-primary)] mb-3.5" />
@@ -469,56 +898,54 @@ export function MessageList({
             </div>
           )}
 
-          {messages.map((msg, index) => {
-            const showCheckpointBefore = checkpoint !== null && checkpoint.cutIndex === index;
+          {/* Compacted Earlier History (Collapsed by default, lazily mounted on expand) */}
+          {showCompactedHistory && compactedTurns.length > 0 && (
+            <div className="space-y-6 opacity-85" data-compacted-history>
+              {compactedTurns.map(turn => (
+                <TurnView
+                  key={turn.id}
+                  turn={turn}
+                  isLatestTurn={false}
+                  isLiveTurn={false}
+                  hasPendingApproval={false}
+                  toolResultMap={toolResultMap}
+                  liveTools={liveTools}
+                  onOpenFile={handleOpenFile}
+                  onRequestRewind={openRewindModal}
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Compaction Milestone Divider */}
+          {checkpoint !== null && (
+            <CompactionDivider
+              checkpoint={checkpoint}
+              compactedTurnCount={compactedTurns.length}
+              historyExpanded={showCompactedHistory}
+              onToggleHistory={() => setShowCompactedHistory(v => !v)}
+              onInspect={() => setSummaryOpen(true)}
+            />
+          )}
+
+          {/* Active Conversation Turns */}
+          {activeTurns.map((turn, idx) => {
+            const isLast = idx === activeTurns.length - 1;
+            const isLive = isLast && (isRunning || Boolean(streamingContent) || Boolean(streamingReasoning) || orphanLiveNodes.length > 0);
             return (
-              <div key={`msg-${index}`}>
-                {showCheckpointBefore && (
-                  <CompactionDivider checkpoint={checkpoint} onInspect={() => setSummaryOpen(true)} />
-                )}
-
-                {msg.role === 'user' && (
-                  msg.origin?.kind === 'automation' ? (
-                    <AutomationUserMessage content={msg.content} label={msg.origin.label} />
-                  ) : (
-                    <div className="group/msg flex flex-col items-end gap-1" data-message-role="user">
-                      <div className="max-w-[82%] rounded-[12px] bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)] px-3.5 py-2 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
-                        {msg.content}
-                      </div>
-                      {msg.content && <CopyMessageButton content={msg.content} />}
-                    </div>
-                  )
-                )}
-
-                {msg.role === 'assistant' && (
-                  <div className="group/msg space-y-1.5" data-message-role="assistant">
-                    {msg.reasoning && <ReasoningBlock text={msg.reasoning} />}
-                    {msg.content && (
-                      <div className="py-0.5">
-                        <MarkdownView content={msg.content} />
-                      </div>
-                    )}
-                    {msg.toolCalls.length > 0 && (
-                      <ToolTimeline
-                        nodes={buildToolNodes(msg.toolCalls, toolResultMap, liveTools)}
-                        onOpenFile={handleOpenFile}
-                      />
-                    )}
-                    <div className="flex items-center gap-2 pt-0.5 min-h-[20px]">
-                      {msg.finishReason === 'cancelled' && (
-                        <Badge tone="neutral">已停止</Badge>
-                      )}
-                      {msg.content && <CopyMessageButton content={msg.content} />}
-                    </div>
-                  </div>
-                )}
-              </div>
+              <TurnView
+                key={turn.id}
+                turn={turn}
+                isLatestTurn={isLast}
+                isLiveTurn={isLive}
+                hasPendingApproval={isLast && hasPendingApproval}
+                toolResultMap={toolResultMap}
+                liveTools={liveTools}
+                onOpenFile={handleOpenFile}
+                onRequestRewind={openRewindModal}
+              />
             );
           })}
-
-          {checkpoint !== null && checkpoint.cutIndex >= messages.length && (
-            <CompactionDivider checkpoint={checkpoint} onInspect={() => setSummaryOpen(true)} />
-          )}
 
           {/* Active streaming output */}
           {(streamingReasoning || streamingContent || orphanLiveNodes.length > 0 || isRunning) && (
@@ -617,6 +1044,118 @@ export function MessageList({
           <ArrowDown className="w-4 h-4" />
         </button>
       )}
+
+      {/* Inline Turn Rewind Confirmation Modal */}
+      <ModalDialog
+        open={pendingRewind !== null}
+        onOpenChange={open => {
+          if (!open) {
+            setPendingRewind(null);
+            setRewindError(null);
+            setRewindConflicts(null);
+          }
+        }}
+        title="回退本轮文件修改？"
+        description={
+          pendingRewind
+            ? `以下 ${pendingRewind.files.length} 个工作区文件将还原为本轮执行前的状态，对话记录保持不变。`
+            : undefined
+        }
+        maxWidth="max-w-md"
+        footer={
+          pendingRewind && (
+            <div className="w-full flex items-center justify-between gap-2">
+              {sessionId ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingRewind(null);
+                    openWorkbenchTab(sessionId, 'checkpoints');
+                  }}
+                  className="text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+                >
+                  查看 Diff 详情
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <Button variant="ghost" onClick={() => setPendingRewind(null)}>
+                  取消
+                </Button>
+                {rewindConflicts && rewindConflicts.length > 0 ? (
+                  <Button
+                    variant="danger"
+                    disabled={rewindBusy}
+                    data-confirm-rewind-force
+                    onClick={() => { void executeRewind(true); }}
+                  >
+                    {rewindBusy ? '回退中…' : '强制覆盖回退'}
+                  </Button>
+                ) : (
+                  <Button
+                    variant="primary"
+                    disabled={rewindBusy}
+                    data-confirm-rewind
+                    onClick={() => { void executeRewind(false); }}
+                  >
+                    {rewindBusy ? '回退中…' : '确认回退'}
+                  </Button>
+                )}
+              </div>
+            </div>
+          )
+        }
+      >
+        {pendingRewind && (
+          <div className="space-y-3" data-turn-rewind-modal>
+            <div className="rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] divide-y divide-[var(--hh-border)]">
+              {pendingRewind.files.map(file => {
+                const actionLabel = !file.beforeExists && file.afterExists
+                  ? '新建 · 将删除'
+                  : file.beforeExists && !file.afterExists
+                    ? '已删 · 将恢复'
+                    : '已改 · 将还原';
+                return (
+                  <div key={file.relPath} className="px-3 py-2 flex items-center justify-between gap-2 text-[12px]">
+                    <span className="font-mono text-[var(--hh-text-primary)] truncate">{file.relPath}</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {file.externallyModified && <Badge tone="warn">外部已改</Badge>}
+                      <span className="text-[11px] text-[var(--hh-text-tertiary)]">{actionLabel}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {pendingRewind.nonRecoverableOps.length > 0 && (
+              <div className="pl-2.5 border-l-2 border-[var(--hh-warn)] text-[12px] text-[var(--hh-warn)] space-y-0.5">
+                <div className="font-medium">
+                  包含 {pendingRewind.nonRecoverableOps.length} 项不可回滚操作（仅还原工作区文件）
+                </div>
+                {pendingRewind.nonRecoverableOps.slice(0, 3).map(op => (
+                  <div key={op.opId} className="font-mono text-[11px] opacity-85 truncate">
+                    {op.summary}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {rewindError && (
+              <div role="alert" className="p-2.5 rounded-[8px] border border-[var(--hh-err-border)] bg-[var(--hh-err-bg)] text-[12px] text-[var(--hh-err)] space-y-1">
+                <div className="font-medium">{rewindError}</div>
+                {rewindConflicts && rewindConflicts.length > 0 && (
+                  <ul className="m-0 pl-4 space-y-0.5 font-mono text-[11px]">
+                    {rewindConflicts.map((c, i) => (
+                      <li key={i}>{c.relPath} — {c.reason}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </ModalDialog>
 
       {/* Compaction Summary Viewer Modal */}
       <ModalDialog
