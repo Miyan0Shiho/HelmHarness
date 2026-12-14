@@ -1,15 +1,28 @@
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
   if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function formatTokens(tokens: number | null | undefined): string {
   if (tokens === null || tokens === undefined || !Number.isFinite(tokens)) return '—';
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
-  if (tokens >= 10_000) return `${(tokens / 1000).toFixed(1)}k`;
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2).replace(/\.00$/, '')}M`;
+  if (tokens >= 10_000) return `${(tokens / 1000).toFixed(1).replace(/\.0$/, '')}k`;
   return tokens.toLocaleString('en-US');
+}
+
+export function formatTokenWindowHint(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '';
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_048_576;
+    if (Math.abs(m - Math.round(m)) < 0.05) return `约 ${Math.round(m)}M`;
+    return `约 ${(tokens / 1_000_000).toFixed(1)}M`;
+  }
+  if (tokens >= 1024) {
+    return `约 ${Math.round(tokens / 1024)}K`;
+  }
+  return `${tokens}`;
 }
 
 export function formatDuration(ms: number | null | undefined): string {
@@ -40,7 +53,6 @@ export function formatDateTime(timestamp: number): string {
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
-    second: '2-digit',
     hour12: false,
   });
 }
@@ -51,79 +63,275 @@ export function pathBasename(path: string): string {
   return parts.at(-1) || path;
 }
 
+export function relativeToRoot(fullPath: string, root?: string | null): string {
+  if (!root) return fullPath;
+  const normRoot = root.replace(/[/\\]+$/, '');
+  if (fullPath === normRoot) return '.';
+  if (fullPath.startsWith(normRoot + '/')) {
+    return './' + fullPath.slice(normRoot.length + 1);
+  }
+  return fullPath;
+}
+
+export function formatRunStatus(status: string): { label: string; tone: 'ok' | 'err' | 'warn' | 'neutral' } {
+  switch (status) {
+    case 'completed':
+      return { label: '已完成', tone: 'ok' };
+    case 'failed':
+      return { label: '执行失败', tone: 'err' };
+    case 'cancelled':
+      return { label: '已停止', tone: 'neutral' };
+    case 'awaiting_approval':
+      return { label: '等待确认', tone: 'warn' };
+    case 'running':
+      return { label: '运行中', tone: 'neutral' };
+    default:
+      return { label: status, tone: 'neutral' };
+  }
+}
+
+export function formatMemoryKind(kind: string): { label: string; tone: 'accent' | 'warn' | 'neutral' } {
+  if (kind === 'remember') return { label: '记住', tone: 'accent' };
+  if (kind === 'correct') return { label: '纠正', tone: 'neutral' };
+  if (kind === 'forget') return { label: '遗忘', tone: 'warn' };
+  return { label: kind, tone: 'neutral' };
+}
+
+export function formatHookOutcome(outcome: string): { label: string; tone: 'ok' | 'warn' | 'err' | 'neutral' } {
+  switch (outcome) {
+    case 'ok':
+    case 'passed':
+    case 'allowed':
+      return { label: '通过', tone: 'ok' };
+    case 'blocked':
+      return { label: '已拦截', tone: 'err' };
+    case 'error':
+      return { label: '错误', tone: 'err' };
+    case 'timeout':
+      return { label: '超时', tone: 'err' };
+    case 'untrusted_skipped':
+      return { label: '未信任已跳过', tone: 'warn' };
+    case 'skipped':
+      return { label: '已跳过', tone: 'neutral' };
+    default:
+      return { label: outcome, tone: 'neutral' };
+  }
+}
+
+export function formatSkillSource(source: string): string {
+  if (source === 'project') return '项目';
+  if (source === 'user') return '用户';
+  if (source === 'builtin') return '内置';
+  return source;
+}
+
+export function formatAgentsScope(scope: string): string {
+  if (!scope || scope === '.' || scope === 'workspace' || scope === 'project') return '工作区';
+  if (scope === 'root' || scope === 'repo') return '项目根';
+  if (scope === 'user' || scope === 'global') return '全局';
+  return scope;
+}
+
+export function formatMcpState(state: string, toolCount?: number): { label: string; tone: 'ok' | 'err' | 'neutral' } {
+  if (state === 'ready') {
+    return { label: toolCount !== undefined ? `已连接 · ${toolCount} 项工具` : '已连接', tone: 'ok' };
+  }
+  if (state === 'connecting') return { label: '连接中', tone: 'neutral' };
+  if (state === 'failed') return { label: '连接失败', tone: 'err' };
+  if (state === 'disconnected' || state === 'idle') return { label: '未连接', tone: 'neutral' };
+  return { label: state, tone: 'neutral' };
+}
+
+export function formatDesktopMode(mode: string): { label: string; tone: 'ok' | 'warn' | 'neutral' } {
+  if (mode === 'human') return { label: '人工接管', tone: 'warn' };
+  if (mode === 'agent') return { label: 'Agent 可控', tone: 'ok' };
+  return { label: '切换中', tone: 'neutral' };
+}
+
 const TOOL_LABELS: Readonly<Record<string, string>> = {
-  read_file: '读取文件',
-  write_file: '写入文件',
-  edit_file: '编辑文件',
+  read_file: '读取',
+  write_file: '写入',
+  edit_file: '编辑',
   apply_patch: '应用补丁',
-  list_dir: '列出目录',
-  search_files: '搜索文件',
-  grep_search: '文本检索',
-  run_shell: '执行命令',
-  shell: '执行命令',
+  list_dir: '浏览目录',
+  search_files: '查找文件',
+  grep_search: '检索文本',
+  run_shell: '运行命令',
+  shell: '运行命令',
   task_start: '启动后台任务',
-  task_read: '读取任务输出',
+  task_read: '查看任务输出',
   task_input: '发送任务输入',
-  task_wait: '等待后台任务',
+  task_wait: '等待任务完成',
   task_stop: '停止后台任务',
-  task_list: '列出后台任务',
-  run_code: '运行代码编排',
-  skill: '激活技能',
-  read_image: '读取图片',
-  web_search: '网络搜索',
-  web_fetch: '抓取网页',
+  task_list: '查看后台任务',
+  run_code: '执行代码编排',
+  skill: '启用技能',
+  read_image: '查看图片',
+  web_search: '搜索网页',
+  web_fetch: '读取网页',
   lsp_definition: '跳转定义',
   lsp_references: '查找引用',
   lsp_implementation: '查找实现',
-  lsp_hover: '类型悬停信息',
-  create_goal: '创建持续目标',
-  update_goal: '更新目标进度',
-  complete_goal: '完成持续目标',
-  memory_read: '读取长期记忆',
-  memory_search: '检索长期记忆',
-  memory_note: '记录长期记忆',
-  doc_inspect: '检查文档结构',
-  doc_read: '读取文档内容',
-  doc_generate: '生成文档成果',
-  doc_edit: '编辑文档修订',
+  lsp_hover: '查看类型',
+  create_goal: '创建目标',
+  update_goal: '更新目标',
+  complete_goal: '完成目标',
+  memory_read: '读取记忆',
+  memory_search: '检索记忆',
+  memory_note: '记录记忆',
+  doc_inspect: '检查文档',
+  doc_read: '读取文档',
+  doc_generate: '生成文档',
+  doc_edit: '修订文档',
   latex_compile: '编译 LaTeX',
-  artifact_publish: '发布交付成果',
+  artifact_publish: '发布成果',
 };
 
 export function friendlyToolName(name: string): string {
   if (TOOL_LABELS[name]) return TOOL_LABELS[name];
   if (name.startsWith('mcp__')) {
     const parts = name.slice(5).split('__');
-    if (parts.length >= 2) return `MCP · ${parts[0]}/${parts.slice(1).join('__')}`;
+    if (parts.length >= 2) return `${parts[0]} · ${parts.slice(1).join('_')}`;
   }
   if (name.startsWith('browser_')) return `浏览器 · ${name.slice(8)}`;
   if (name.startsWith('desktop_')) return `桌面 · ${name.slice(8)}`;
   return name;
 }
 
-export function summarizeToolInput(name: string, input: unknown): string {
+export interface SemanticToolDisplay {
+  readonly verb: string;
+  readonly target: string;
+  readonly filePath: string | null;
+  readonly command: string | null;
+  readonly contentPreview: string | null;
+  readonly previewKind: 'code' | 'terminal' | 'patch' | 'none';
+}
+
+function asRecord(input: unknown): Record<string, unknown> | null {
   if (typeof input === 'string') {
     try {
       const parsed: unknown = JSON.parse(input);
-      return summarizeToolInput(name, parsed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
     } catch {
-      return input.slice(0, 120);
+      return null;
     }
+    return null;
   }
   if (input && typeof input === 'object' && !Array.isArray(input)) {
-    const rec = input as Record<string, unknown>;
-    for (const key of ['path', 'filePath', 'relPath', 'command', 'cmd', 'url', 'query', 'pattern', 'name', 'title', 'objective']) {
-      const val = rec[key];
-      if (typeof val === 'string' && val.trim() !== '') {
-        return val.length > 90 ? val.slice(0, 90) + '…' : val;
-      }
-    }
-    if (typeof rec.code === 'string') {
-      const firstLine = rec.code.split('\n').find(l => l.trim() !== '') ?? '';
-      return firstLine.slice(0, 80) + (rec.code.includes('\n') ? ' …' : '');
-    }
+    return input as Record<string, unknown>;
   }
-  return '';
+  return null;
+}
+
+function firstString(rec: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.trim() !== '') return val;
+  }
+  return null;
+}
+
+export function describeToolCall(name: string, input: unknown): SemanticToolDisplay {
+  const verb = friendlyToolName(name);
+  const rec = asRecord(input);
+  if (!rec) {
+    const raw = typeof input === 'string' ? input.trim() : '';
+    return {
+      verb,
+      target: raw.slice(0, 90) + (raw.length > 90 ? '…' : ''),
+      filePath: null,
+      command: null,
+      contentPreview: null,
+      previewKind: 'none',
+    };
+  }
+
+  const filePath = firstString(rec, ['path', 'filePath', 'relPath']);
+  const command = firstString(rec, ['command', 'cmd']);
+
+  if (name === 'write_file') {
+    const content = typeof rec.content === 'string' ? rec.content : null;
+    return {
+      verb,
+      target: filePath ?? '',
+      filePath,
+      command: null,
+      contentPreview: content,
+      previewKind: content !== null ? 'code' : 'none',
+    };
+  }
+
+  if (name === 'edit_file') {
+    const oldStr = typeof rec.oldText === 'string' ? rec.oldText : typeof rec.old_text === 'string' ? rec.old_text : typeof rec.target === 'string' ? rec.target : null;
+    const newStr = typeof rec.newText === 'string' ? rec.newText : typeof rec.new_text === 'string' ? rec.new_text : typeof rec.replacement === 'string' ? rec.replacement : null;
+    const preview = oldStr !== null || newStr !== null
+      ? [
+          ...(oldStr ? oldStr.split('\n').map(l => `- ${l}`) : []),
+          ...(newStr ? newStr.split('\n').map(l => `+ ${l}`) : []),
+        ].join('\n')
+      : null;
+    return {
+      verb,
+      target: filePath ?? '',
+      filePath,
+      command: null,
+      contentPreview: preview,
+      previewKind: preview ? 'patch' : 'none',
+    };
+  }
+
+  if (name === 'apply_patch') {
+    const patch = firstString(rec, ['patch', 'diff', 'input']);
+    return {
+      verb,
+      target: filePath ?? '工作区文件',
+      filePath,
+      command: null,
+      contentPreview: patch,
+      previewKind: patch ? 'patch' : 'none',
+    };
+  }
+
+  if (name === 'run_shell' || name === 'shell' || name === 'task_start') {
+    const cmd = command ?? '';
+    return {
+      verb,
+      target: cmd.length > 90 ? cmd.slice(0, 90) + '…' : cmd,
+      filePath: null,
+      command: cmd || null,
+      contentPreview: cmd || null,
+      previewKind: cmd ? 'terminal' : 'none',
+    };
+  }
+
+  if (name === 'run_code') {
+    const code = typeof rec.code === 'string' ? rec.code : null;
+    const firstLine = code ? (code.split('\n').find(l => l.trim() !== '') ?? '') : '';
+    return {
+      verb,
+      target: firstLine.slice(0, 72) + (code && code.includes('\n') ? ' …' : ''),
+      filePath: null,
+      command: null,
+      contentPreview: code,
+      previewKind: code ? 'code' : 'none',
+    };
+  }
+
+  const target = firstString(rec, ['path', 'filePath', 'relPath', 'command', 'cmd', 'url', 'query', 'pattern', 'name', 'title', 'objective']) ?? '';
+  return {
+    verb,
+    target: target.length > 90 ? target.slice(0, 90) + '…' : target,
+    filePath: ['read_file', 'read_image', 'doc_inspect', 'doc_read'].includes(name) ? filePath : null,
+    command,
+    contentPreview: null,
+    previewKind: 'none',
+  };
+}
+
+export function summarizeToolInput(name: string, input: unknown): string {
+  return describeToolCall(name, input).target;
 }
 
 export function prettyJson(value: unknown): string {

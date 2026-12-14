@@ -56,7 +56,7 @@
   background: var(--hh-text-tertiary);
 }
 
-/* Mechanical detent motion */
+/* Mechanical Detent & Helm Heading Motion */
 @keyframes hh-pulse-dot {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.4; transform: scale(0.82); }
@@ -65,6 +65,26 @@
 @keyframes hh-fade-slide {
   from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+/* Signature Product Language Motion:
+   Precision compass needle gently calibrating heading while thinking/scheduling */
+@keyframes hh-heading-sway {
+  0%   { transform: rotate(-22deg); }
+  28%  { transform: rotate(24deg); }
+  54%  { transform: rotate(-12deg); }
+  78%  { transform: rotate(10deg); }
+  100% { transform: rotate(-22deg); }
+}
+
+.hh-heading-needle {
+  transform-origin: 12px 12px;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hh-heading-sway {
+  transform-origin: 12px 12px;
+  animation: hh-heading-sway 2.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
 }
 
 .hh-animate-in {
@@ -77,10 +97,12 @@
 
 @media (prefers-reduced-motion: reduce) {
   .hh-animate-in,
-  .hh-pulse-dot {
+  .hh-pulse-dot,
+  .hh-heading-sway {
     animation: none !important;
   }
-  .hh-track-transition {
+  .hh-track-transition,
+  .hh-heading-needle {
     transition: none !important;
   }
 }
@@ -90,7 +112,7 @@
   will-change: width;
 }
 
-/* Editorial Markdown Prose — no boxed inline code clutter */
+/* Editorial Markdown Prose */
 .hh-prose {
   color: var(--hh-text-primary);
   font-size: 14px;
@@ -106,9 +128,9 @@
   margin: 1.15em 0 0.45em;
   letter-spacing: -0.015em;
 }
-.hh-prose h1 { font-size: 1.3em; }
-.hh-prose h2 { font-size: 1.15em; }
-.hh-prose h3 { font-size: 1.04em; }
+.hh-prose h1 { font-size: 1.28em; }
+.hh-prose h2 { font-size: 1.14em; }
+.hh-prose h3 { font-size: 1.03em; }
 .hh-prose ul, .hh-prose ol {
   margin: 0.55em 0;
   padding-left: 1.4em;
@@ -133,10 +155,10 @@
   margin: 1.1em 0;
 }
 .hh-prose :not(pre) > code {
-  font-size: 0.85em;
-  padding: 0.1em 0.36em;
+  font-size: 0.86em;
+  padding: 0.12em 0.38em;
   border-radius: 4px;
-  background: var(--hh-bg-subtle);
+  background: var(--hh-bg-muted);
   color: var(--hh-text-primary);
 }
 .hh-prose table {
@@ -167,7 +189,7 @@
   padding: 12px 14px !important;
   background: transparent !important;
   overflow-x: auto;
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.55;
 }
 .hh-shiki code {

@@ -12,6 +12,8 @@ import {
   Square,
   RefreshCw,
   ShieldCheck,
+  CheckCircle2,
+  XCircle,
 } from 'lucide-react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import * as Popover from '@radix-ui/react-popover';
@@ -38,7 +40,7 @@ import type {
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { pathBasename } from '../../lib/format.ts';
-import { Badge, Button, Input, ModalDialog, Select } from '../ui/primitives.tsx';
+import { Badge, Button, Input, ModalDialog, SelectField } from '../ui/primitives.tsx';
 
 function GoalPopover({
   sessionId,
@@ -71,7 +73,7 @@ function GoalPopover({
       : goal.status === 'blocked'
         ? '目标受阻'
         : exhausted
-          ? '预算用尽'
+          ? '轮次已满'
           : armed
             ? '持续目标'
             : '待恢复';
@@ -88,7 +90,7 @@ function GoalPopover({
   const updateBudget = async () => {
     const num = Number(budgetInput);
     if (!Number.isInteger(num) || num < 1 || num > 1000) {
-      setError('轮次预算需为 1–1000 的整数。');
+      setError('轮次上限需为 1–1000 的整数。');
       return;
     }
     setBusy(true); setError(null);
@@ -106,7 +108,7 @@ function GoalPopover({
           type="button"
           data-header-goal
           className={clsx(
-            'inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--hh-bg-hover)]',
+            'inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-[12px] font-medium cursor-pointer transition-colors hover:bg-[var(--hh-bg-hover)]',
             tone === 'accent' && 'text-[var(--hh-accent)]',
             tone === 'ok' && 'text-[var(--hh-ok)]',
             tone === 'warn' && 'text-[var(--hh-warn)]',
@@ -122,26 +124,26 @@ function GoalPopover({
         <Popover.Content
           align="end"
           sideOffset={8}
-          className="z-50 w-[340px] max-w-[calc(100vw-24px)] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
+          className="z-50 w-[340px] max-w-[calc(100vw-24px)] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[13px] font-semibold text-[var(--hh-text-primary)]">{goal.objective}</div>
               <div className="text-[11px] text-[var(--hh-text-tertiary)] mt-0.5 tabular-nums">
-                轮次 {goal.roundsUsed} / {goal.maxRounds} · 驱动：{armed ? '已激活' : '未激活'}
+                进度 {goal.roundsUsed} / {goal.maxRounds} 轮 · {armed ? '自动续行中' : '未激活'}
               </div>
             </div>
             <Badge tone={tone}>{label}</Badge>
           </div>
 
           {goal.completionSummary && (
-            <div className="text-xs text-[var(--hh-ok)] border-l-2 border-[var(--hh-ok)] pl-2.5 py-0.5">
+            <div className="text-[12px] text-[var(--hh-ok)] border-l-2 border-[var(--hh-ok)] pl-2.5 py-0.5">
               {goal.completionSummary}
             </div>
           )}
 
           {goal.blockedReason && (
-            <div className="text-xs text-[var(--hh-warn)] border-l-2 border-[var(--hh-warn)] pl-2.5 py-0.5">
+            <div className="text-[12px] text-[var(--hh-warn)] border-l-2 border-[var(--hh-warn)] pl-2.5 py-0.5">
               受阻原因：{goal.blockedReason}
             </div>
           )}
@@ -150,19 +152,19 @@ function GoalPopover({
             <div className="space-y-1 max-h-32 overflow-y-auto pt-2 border-t border-[var(--hh-border)]">
               <div className="text-[11px] font-medium text-[var(--hh-text-tertiary)]">完成证据</div>
               {goal.evidence.slice(-3).map((ev, i) => (
-                <div key={i} className="text-xs text-[var(--hh-text-secondary)]">{ev.summary}</div>
+                <div key={i} className="text-[12px] text-[var(--hh-text-secondary)]">{ev.summary}</div>
               ))}
             </div>
           )}
 
-          {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
+          {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
 
           {goal.status !== 'complete' && (
             <div className="space-y-2.5 pt-2.5 border-t border-[var(--hh-border)]">
               <div className="flex items-center gap-1.5 flex-wrap">
                 {(!armed || goal.status === 'paused' || goal.status === 'blocked') && !exhausted && (
                   <Button size="xs" variant="primary" disabled={busy} onClick={() => { void act('resume'); }}>
-                    <Play className="w-3 h-3" /> 恢复续行
+                    <Play className="w-3 h-3" /> 继续执行
                   </Button>
                 )}
                 {armed && goal.status === 'active' && (
@@ -181,10 +183,10 @@ function GoalPopover({
                   max={1000}
                   value={budgetInput}
                   onChange={e => setBudgetInput(e.target.value)}
-                  className="h-7 text-xs w-20 tabular-nums"
+                  className="h-7 text-[12px] w-20 tabular-nums"
                 />
                 <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void updateBudget(); }}>
-                  更新轮次上限
+                  调整轮次上限
                 </Button>
               </div>
             </div>
@@ -195,8 +197,42 @@ function GoalPopover({
   );
 }
 
-function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
-  const [open, setOpen] = useState(false);
+const PERM_LABELS: Readonly<Record<string, string>> = {
+  accessibility: '辅助功能权限',
+  screenRecording: '屏幕录制权限',
+  screen_recording: '屏幕录制权限',
+  automation: '自动化控制',
+  inputMonitoring: '输入监控',
+};
+
+function formatPermissionEntries(perms: Record<string, unknown>): readonly { key: string; label: string; ok: boolean | null; detail?: string }[] {
+  return Object.entries(perms).map(([key, val]) => {
+    const label = PERM_LABELS[key] ?? key;
+    if (typeof val === 'boolean') return { key, label, ok: val };
+    if (val && typeof val === 'object' && 'granted' in val) {
+      const rec = val as { granted?: unknown; status?: unknown };
+      return {
+        key,
+        label,
+        ok: typeof rec.granted === 'boolean' ? rec.granted : null,
+        detail: typeof rec.status === 'string' ? rec.status : undefined,
+      };
+    }
+    return { key, label, ok: null, detail: String(val) };
+  });
+}
+
+function DesktopDialog({
+  sessionId,
+  open,
+  onOpenChange,
+  onStateChange,
+}: {
+  readonly sessionId: string;
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly onStateChange: (state: DesktopSessionView | null) => void;
+}) {
   const [sessionState, setSessionState] = useState<DesktopSessionView | null>(null);
   const [controlUnknown, setControlUnknown] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -207,7 +243,9 @@ function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
     setError(null);
     try {
       const [mgr, sess] = await Promise.all([fetchDesktopManager(), fetchSessionDesktop(sessionId)]);
-      setSessionState({ ...sess, control: mgr.mode });
+      const next = { ...sess, control: mgr.mode };
+      setSessionState(next);
+      onStateChange(next);
       setControlUnknown(false);
     } catch (err) {
       setControlUnknown(true);
@@ -216,8 +254,8 @@ function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
   };
 
   useEffect(() => {
-    setSessionState(null); setControlUnknown(false); setError(null); setPerms(null); setOpen(false);
-  }, [sessionId]);
+    if (open) void load();
+  }, [open, sessionId]);
 
   const act = async (action: 'take' | 'release' | 'release_inputs') => {
     setBusy(true); setError(null);
@@ -225,6 +263,7 @@ function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
       const res = await controlDesktop(sessionId, { requestId: crypto.randomUUID(), action });
       if (!res.accepted && res.error) setError(res.error.message);
       setSessionState(res.state);
+      onStateChange(res.state);
       setControlUnknown(false);
     } catch (err) {
       setControlUnknown(true);
@@ -237,6 +276,7 @@ function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
     try {
       const res = await recoverDesktop(sessionId, crypto.randomUUID());
       setSessionState(res.state);
+      onStateChange(res.state);
       setControlUnknown(false);
     } catch (err) { setError(describeError(err)); }
     finally { setBusy(false); }
@@ -252,65 +292,92 @@ function DesktopPopover({ sessionId }: { readonly sessionId: string }) {
     finally { setBusy(false); }
   };
 
-  const isHuman = open && !controlUnknown && sessionState?.control === 'human';
+  const permRows = perms ? formatPermissionEntries(perms) : [];
 
   return (
-    <Popover.Root open={open} onOpenChange={next => { setOpen(next); if (next) void load(); }}>
-      <Popover.Trigger asChild>
-        <button
-          type="button"
-          data-header-desktop
-          title="macOS 物理桌面控制与接管"
-          className={clsx(
-            'inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-xs cursor-pointer transition-colors hover:bg-[var(--hh-bg-hover)]',
-            isHuman ? 'text-[var(--hh-warn)] font-medium' : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)]',
-          )}
-        >
-          <Monitor className="w-3.5 h-3.5" />
-          <span className="hidden @[500px]:inline">桌面</span>
-        </button>
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Content
-          align="end"
-          sideOffset={8}
-          className="z-50 w-[320px] max-w-[calc(100vw-24px)] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-[var(--hh-text-primary)]">
-              {controlUnknown ? '控制权待确认' : sessionState?.control === 'human' ? '人类接管中' : sessionState?.control === 'agent' ? '允许 Agent 控制' : '状态切换中'}
-            </span>
-            <button type="button" onClick={() => { void load(); }} className="p-1 rounded hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-tertiary)] cursor-pointer" title="重新读取">
-              <RefreshCw className="w-3.5 h-3.5" />
-            </button>
+    <ModalDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="macOS 桌面控制"
+      description="接管后会立即暂停 Agent 的键鼠操作并释放所有按键。"
+      maxWidth="max-w-md"
+    >
+      <div className="space-y-4">
+        <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--hh-border)]">
+          <div className="space-y-0.5">
+            <div className="text-[12px] text-[var(--hh-text-tertiary)]">当前控制权</div>
+            <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">
+              {controlUnknown
+                ? '状态待确认'
+                : sessionState?.control === 'human'
+                  ? '人工接管中'
+                  : sessionState?.control === 'agent'
+                    ? '允许 Agent 操作'
+                    : '状态切换中'}
+            </div>
           </div>
-          <p className="text-[11.5px] text-[var(--hh-text-secondary)] m-0">
-            物理桌面为全机共享资源。接管后会立即阻断所有会话的桌面输入并释放按住的按键。
-          </p>
-          {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <Button size="xs" variant="primary" disabled={busy} onClick={() => { void act('take'); }}>立即接管</Button>
-            <Button size="xs" variant="secondary" disabled={busy} onClick={() => { void act('release'); }}>归还 Agent</Button>
-            <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void act('release_inputs'); }}>释放按键</Button>
-          </div>
-          <div className="flex items-center gap-1.5 pt-2 border-t border-[var(--hh-border)] flex-wrap">
-            <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void probe(); }}>
-              <ShieldCheck className="w-3.5 h-3.5" /> 检测 TCC 权限
+          <Button size="xs" variant="ghost" onClick={() => { void load(); }} title="刷新状态">
+            <RefreshCw className="w-3.5 h-3.5" />
+          </Button>
+        </div>
+
+        {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button size="sm" variant="primary" disabled={busy} onClick={() => { void act('take'); }}>
+            立即接管
+          </Button>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => { void act('release'); }}>
+            归还 Agent
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => { void act('release_inputs'); }}>
+            释放按键
+          </Button>
+          {sessionState?.status === 'quarantined' && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => { void recover(); }}>
+              恢复连接
             </Button>
-            {sessionState?.status === 'quarantined' && (
-              <Button size="xs" variant="outline" disabled={busy} onClick={() => { void recover(); }}>恢复连接</Button>
-            )}
-          </div>
-          {perms && (
-            <pre className="m-0 p-2 rounded-[6px] bg-[var(--hh-code-bg)] text-[11px] font-mono overflow-x-auto">
-              {JSON.stringify(perms, null, 2)}
-            </pre>
           )}
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
+        </div>
+
+        <div className="pt-3 border-t border-[var(--hh-border)] space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[12px] text-[var(--hh-text-secondary)]">系统权限检查</span>
+            <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void probe(); }}>
+              <ShieldCheck className="w-3.5 h-3.5" /> 检测权限
+            </Button>
+          </div>
+          {permRows.length > 0 && (
+            <div className="divide-y divide-[var(--hh-border)] rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] px-3">
+              {permRows.map(row => (
+                <div key={row.key} className="py-2 flex items-center justify-between text-[12px]">
+                  <span className="text-[var(--hh-text-primary)]">{row.label}</span>
+                  {row.ok === true ? (
+                    <span className="inline-flex items-center gap-1 text-[var(--hh-ok)]">
+                      <CheckCircle2 className="w-3.5 h-3.5" /> 已授权
+                    </span>
+                  ) : row.ok === false ? (
+                    <span className="inline-flex items-center gap-1 text-[var(--hh-warn)]">
+                      <XCircle className="w-3.5 h-3.5" /> 未授权
+                    </span>
+                  ) : (
+                    <span className="text-[var(--hh-text-tertiary)]">{row.detail ?? '未知'}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </ModalDialog>
   );
 }
+
+const REVIEW_OPTIONS = [
+  { value: 'uncommitted', label: '未提交的本地修改' },
+  { value: 'commit', label: '指定单次提交' },
+  { value: 'base', label: '与基准分支比较' },
+] as const;
 
 export function SessionHeader({
   session,
@@ -351,11 +418,19 @@ export function SessionHeader({
   const [isolateWorktree, setIsolateWorktree] = useState(true);
   const [reviewKind, setReviewKind] = useState<'uncommitted' | 'commit' | 'base'>('uncommitted');
   const [reviewRef, setReviewRef] = useState('');
+  const [desktopOpen, setDesktopOpen] = useState(false);
+  const [desktopState, setDesktopState] = useState<DesktopSessionView | null>(null);
   const [wfBusy, setWfBusy] = useState(false);
   const [wfError, setWfError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setDesktopState(null);
+    setDesktopOpen(false);
+  }, [session?.sessionId]);
+
   const isActive = activity.kind !== 'idle';
   const reviewing = workflow?.profile.kind === 'review';
+  const desktopNeedsAttention = desktopState?.control === 'human' || desktopState?.status === 'quarantined';
 
   const commitTitle = async () => {
     setEditingTitle(false);
@@ -395,12 +470,16 @@ export function SessionHeader({
     finally { setWfBusy(false); }
   };
 
+  const sandboxSummary = workflow?.execution
+    ? `${workflow.execution.mode === 'workspace-write' ? '工作区可写' : workflow.execution.mode === 'read-only' ? '只读沙箱' : '完全访问'} · ${workflow.execution.network === 'off' ? '离线' : '联网'}`
+    : null;
+
   return (
     <header
       data-session-header
       className="h-11 px-3 sm:px-4 border-b border-[var(--hh-border)] bg-[var(--hh-bg-canvas)] flex items-center justify-between gap-2 shrink-0"
     >
-      {/* Pure Typographic Breadcrumb — adapts to center column width via @container */}
+      {/* Clean Typographic Breadcrumb */}
       <div className="flex items-center gap-2 min-w-0 flex-1">
         {showLeftToggle && (
           <button
@@ -408,7 +487,7 @@ export function SessionHeader({
             onClick={onOpenLeft}
             title="展开左侧栏 (⌘B)"
             aria-label="展开左侧栏"
-            className="inline-flex p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
+            className="inline-flex p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0 transition-colors"
           >
             <PanelLeft className="w-4 h-4" />
           </button>
@@ -427,7 +506,7 @@ export function SessionHeader({
                 }}
                 autoFocus
                 data-header-title-input
-                className="h-7 px-1.5 rounded-[5px] border border-[var(--hh-border-focus)] bg-[var(--hh-bg-surface)] text-[13.5px] font-semibold text-[var(--hh-text-primary)] focus:outline-none max-w-[260px]"
+                className="h-7 px-2 rounded-[5px] border border-[var(--hh-border-focus)] bg-[var(--hh-bg-surface)] text-[13px] font-semibold text-[var(--hh-text-primary)] focus:outline-none max-w-[260px]"
               />
             ) : (
               <button
@@ -437,8 +516,8 @@ export function SessionHeader({
                   setTitleDraft(session.title ?? '');
                   setEditingTitle(true);
                 }}
-                title="点击重命名会话"
-                className="text-[13.5px] font-semibold text-[var(--hh-text-primary)] truncate hover:text-[var(--hh-accent)] transition-colors cursor-pointer max-w-[220px] sm:max-w-[300px]"
+                title="点击重命名"
+                className="text-[13px] font-semibold text-[var(--hh-text-primary)] truncate hover:text-[var(--hh-text-secondary)] transition-colors cursor-pointer max-w-[220px] sm:max-w-[300px]"
               >
                 {session.title?.trim() || '未命名会话'}
               </button>
@@ -452,29 +531,41 @@ export function SessionHeader({
               {pathBasename(session.cwd)}
             </span>
 
-            {reviewing && <Badge tone="accent" className="ml-1">只读审查</Badge>}
-            {workflow?.lineage && <Badge tone="neutral" className="ml-1">· 分叉</Badge>}
-            {info?.demo && <Badge tone="warn" className="ml-1">Demo</Badge>}
+            {reviewing && <Badge tone="accent">只读审查</Badge>}
+            {workflow?.lineage && <Badge tone="neutral">分叉</Badge>}
+            {info?.demo && <Badge tone="neutral">演示</Badge>}
           </div>
         ) : (
-          <span className="text-[13.5px] text-[var(--hh-text-tertiary)]">未选择会话</span>
+          <span className="text-[13px] text-[var(--hh-text-tertiary)]">未选择会话</span>
         )}
       </div>
 
-      {/* Quiet Ghost Header Controls */}
+      {/* Quiet Right Controls — Desktop folded into Workflow menu unless actively engaged */}
       {session && (
-        <div className="flex items-center gap-0.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           {goal?.goal && <GoalPopover sessionId={session.sessionId} goalView={goal} onRefresh={refreshGoal} />}
+
+          {desktopNeedsAttention && (
+            <button
+              type="button"
+              data-header-desktop
+              onClick={() => setDesktopOpen(true)}
+              className="inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-[12px] font-medium bg-[var(--hh-warn-bg)] text-[var(--hh-warn)] cursor-pointer"
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              <span>{desktopState?.control === 'human' ? '桌面已接管' : '桌面需恢复'}</span>
+            </button>
+          )}
 
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
               <button
                 type="button"
                 data-header-workflow
-                className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-xs text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"
+                className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
               >
                 <GitFork className="w-3.5 h-3.5" />
-                <span className="hidden @[500px]:inline">工作流</span>
+                <span className="hidden @[480px]:inline">工作流</span>
                 <ChevronDown className="w-3 h-3 opacity-60" />
               </button>
             </DropdownMenu.Trigger>
@@ -482,54 +573,85 @@ export function SessionHeader({
               <DropdownMenu.Content
                 align="end"
                 sideOffset={6}
-                className="z-50 min-w-[210px] rounded-[8px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] p-1 shadow-[var(--hh-shadow-md)]"
+                className="z-50 min-w-[216px] rounded-[8px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] p-1 shadow-[var(--hh-shadow-md)]"
               >
                 <DropdownMenu.Item
                   disabled={isActive}
                   onSelect={() => { setWfError(null); setForkOpen(true); }}
-                  className="flex items-center gap-2 px-2.5 py-2 rounded-[5px] text-xs text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-45 cursor-pointer outline-none"
+                  className="flex items-center gap-2.5 px-2.5 py-2 rounded-[5px] text-[12px] text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-45 cursor-pointer outline-none"
                 >
-                  <GitFork className="w-3.5 h-3.5 text-[var(--hh-accent)]" />
+                  <GitFork className="w-3.5 h-3.5 text-[var(--hh-text-secondary)] shrink-0" />
                   <div>
                     <div className="font-medium">从此处分叉会话</div>
-                    <div className="text-[11px] text-[var(--hh-text-tertiary)]">可创建独立 Git Worktree</div>
+                    <div className="text-[11px] text-[var(--hh-text-tertiary)]">可创建独立 Git 工作树</div>
                   </div>
                 </DropdownMenu.Item>
+
                 {!reviewing && (
                   <DropdownMenu.Item
                     disabled={isActive}
                     onSelect={() => { setWfError(null); setReviewOpen(true); }}
-                    className="flex items-center gap-2 px-2.5 py-2 rounded-[5px] text-xs text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-45 cursor-pointer outline-none"
+                    className="flex items-center gap-2.5 px-2.5 py-2 rounded-[5px] text-[12px] text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-45 cursor-pointer outline-none"
                   >
-                    <FileSearch className="w-3.5 h-3.5 text-[var(--hh-accent)]" />
+                    <FileSearch className="w-3.5 h-3.5 text-[var(--hh-text-secondary)] shrink-0" />
                     <div>
                       <div className="font-medium">开启只读代码审查</div>
-                      <div className="text-[11px] text-[var(--hh-text-tertiary)]">固定差异并仅开放只读工具</div>
+                      <div className="text-[11px] text-[var(--hh-text-tertiary)]">固定差异快照，仅开放只读工具</div>
                     </div>
                   </DropdownMenu.Item>
+                )}
+
+                <DropdownMenu.Separator className="h-px bg-[var(--hh-border)] my-1" />
+
+                <DropdownMenu.Item
+                  onSelect={() => setDesktopOpen(true)}
+                  className="flex items-center gap-2.5 px-2.5 py-2 rounded-[5px] text-[12px] text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer outline-none"
+                >
+                  <Monitor className="w-3.5 h-3.5 text-[var(--hh-text-secondary)] shrink-0" />
+                  <div>
+                    <div className="font-medium">桌面控制与接管</div>
+                    <div className="text-[11px] text-[var(--hh-text-tertiary)]">管理本机键鼠控制与系统权限</div>
+                  </div>
+                </DropdownMenu.Item>
+
+                {sandboxSummary && (
+                  <>
+                    <DropdownMenu.Separator className="h-px bg-[var(--hh-border)] my-1" />
+                    <div className="px-2.5 py-1.5 text-[11px] text-[var(--hh-text-tertiary)]">
+                      执行环境：{sandboxSummary}
+                    </div>
+                  </>
                 )}
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
 
-          <DesktopPopover sessionId={session.sessionId} />
-
           <button
             type="button"
             data-workbench-toggle
             onClick={onToggleRight}
-            title={rightVisible ? '收起右侧工作台 (⌘⇧B)' : '展开右侧工作台 (⌘⇧B)'}
+            title={rightVisible ? '收起工作台 (⌘⇧B)' : '展开工作台 (⌘⇧B)'}
             className={clsx(
-              'inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-xs cursor-pointer transition-colors',
+              'inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-[12px] cursor-pointer transition-colors',
               rightVisible
-                ? 'bg-[var(--hh-bg-active)] text-[var(--hh-accent)] font-medium'
+                ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)] font-medium'
                 : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]',
             )}
           >
             <PanelRight className="w-3.5 h-3.5" />
-            <span className="hidden @[540px]:inline">工作台</span>
+            <span className="hidden @[500px]:inline">工作台</span>
           </button>
         </div>
+      )}
+
+      {/* Desktop Control Dialog */}
+      {session && (
+        <DesktopDialog
+          sessionId={session.sessionId}
+          open={desktopOpen}
+          onOpenChange={setDesktopOpen}
+          onStateChange={setDesktopState}
+        />
       )}
 
       {/* Fork Modal */}
@@ -537,32 +659,32 @@ export function SessionHeader({
         open={forkOpen}
         onOpenChange={setForkOpen}
         title="从当前对话分叉"
-        description={reviewing ? '复制当前历史，新会话仍保持只读审查身份。' : '保留原会话不变，在新会话中独立继续探索。'}
+        description={reviewing ? '复制当前历史，新会话保持只读审查状态。' : '保留原会话不变，在新会话中独立继续。'}
         footer={
           <>
             <Button variant="ghost" onClick={() => setForkOpen(false)}>取消</Button>
             <Button variant="primary" data-fork-submit disabled={wfBusy || isActive} onClick={() => { void doFork(); }}>
-              {wfBusy ? '创建中…' : '分叉并打开'}
+              {wfBusy ? '创建中…' : '创建分叉'}
             </Button>
           </>
         }
       >
         <div className="space-y-3">
-          <label className="flex items-start gap-2.5 text-xs text-[var(--hh-text-primary)] cursor-pointer">
+          <label className="flex items-start gap-2.5 text-[13px] text-[var(--hh-text-primary)] cursor-pointer">
             <input
               type="checkbox"
               checked={isolateWorktree}
               onChange={e => setIsolateWorktree(e.target.checked)}
-              className="mt-0.5 accent-[var(--hh-accent)]"
+              className="mt-1 accent-[var(--hh-primary)]"
             />
             <div>
               <div className="font-medium">创建独立 Git worktree</div>
-              <div className="text-[var(--hh-text-tertiary)] mt-0.5">
-                基于当前 HEAD 创建隔离分支目录；源目录的未提交文件不会自动复制过去。
+              <div className="text-[12px] text-[var(--hh-text-tertiary)] mt-0.5">
+                基于当前 HEAD 新建隔离目录，不影响原目录的未提交文件。
               </div>
             </div>
           </label>
-          {wfError && <div role="alert" className="text-xs text-[var(--hh-err)]">{wfError}</div>}
+          {wfError && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{wfError}</div>}
         </div>
       </ModalDialog>
 
@@ -571,7 +693,7 @@ export function SessionHeader({
         open={reviewOpen}
         onOpenChange={setReviewOpen}
         title="开启只读代码审查"
-        description="新会话固定所选 Git 差异快照，工具白名单严格限制为只读检查与代码导航。"
+        description="固定所选 Git 差异范围，仅允许只读检查工具。"
         footer={
           <>
             <Button variant="ghost" onClick={() => setReviewOpen(false)}>取消</Button>
@@ -581,32 +703,26 @@ export function SessionHeader({
               disabled={wfBusy || isActive || (reviewKind !== 'uncommitted' && reviewRef.trim() === '')}
               onClick={() => { void doReview(); }}
             >
-              {wfBusy ? '准备中…' : '打开审查会话'}
+              {wfBusy ? '准备中…' : '开始审查'}
             </Button>
           </>
         }
       >
-        <div className="space-y-3">
+        <div className="space-y-4">
           <div className="space-y-1.5">
-            <label htmlFor="hh-review-kind" className="text-xs font-medium text-[var(--hh-text-secondary)]">比较范围</label>
-            <Select
+            <label htmlFor="hh-review-kind" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">比较范围</label>
+            <SelectField
               id="hh-review-kind"
-              data-review-target
+              dataAttr="data-review-target"
               value={reviewKind}
-              onChange={e => {
-                const v = e.target.value;
-                if (v === 'uncommitted' || v === 'commit' || v === 'base') setReviewKind(v);
-              }}
-            >
-              <option value="uncommitted">未提交的本地修改</option>
-              <option value="commit">指定单次提交</option>
-              <option value="base">与基准分支比较</option>
-            </Select>
+              onValueChange={v => setReviewKind(v)}
+              options={REVIEW_OPTIONS}
+            />
           </div>
           {reviewKind !== 'uncommitted' && (
             <div className="space-y-1.5">
-              <label htmlFor="hh-review-ref" className="text-xs font-medium text-[var(--hh-text-secondary)]">
-                {reviewKind === 'commit' ? '提交 SHA 或引用' : '基准分支名（如 main）'}
+              <label htmlFor="hh-review-ref" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">
+                {reviewKind === 'commit' ? '提交哈希或引用' : '基准分支名'}
               </label>
               <Input
                 id="hh-review-ref"
@@ -616,7 +732,7 @@ export function SessionHeader({
               />
             </div>
           )}
-          {wfError && <div role="alert" className="text-xs text-[var(--hh-err)]">{wfError}</div>}
+          {wfError && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{wfError}</div>}
         </div>
       </ModalDialog>
     </header>

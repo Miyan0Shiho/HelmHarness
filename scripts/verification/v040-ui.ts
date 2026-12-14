@@ -259,10 +259,11 @@ async function main() {
     await page.screenshot({ path: join(outDir, '05-workbench-checkpoints.png') });
     checks.checkpointsTab = true;
 
-    // 4e. Observability tab -> verify provenance & budget breakdown
+    // 4e. Observability secondary icon entry -> verify redesigned insights panel
     await page.locator('[data-workbench-tab="observability"]').click();
     await page.locator('[data-observability-tab]').waitFor({ state: 'visible' });
-    await page.waitForFunction(() => document.querySelector('[data-observability-tab]')?.textContent?.includes('长期记忆三段审计'));
+    await page.waitForFunction(() => document.querySelector('[data-observability-tab]')?.textContent?.includes('上下文占用'));
+    await page.waitForFunction(() => document.querySelector('[data-observability-tab]')?.textContent?.includes('第 1 轮'));
     await page.screenshot({ path: join(outDir, '06-workbench-observability.png') });
     checks.observabilityTab = true;
 
@@ -306,7 +307,7 @@ async function main() {
     await page.locator('[data-ext-tab="hooks"]').click();
     await page.locator('[data-extensions-hooks]').waitFor({ state: 'visible' });
     await page.waitForFunction(() => document.querySelector('[data-extensions-hooks]')?.textContent?.includes('未信任'));
-    await page.locator('[data-extensions-hooks] button:has-text("信任当前 SHA-256 指纹")').click();
+    await page.locator('[data-trust-project-hooks]').click();
     await page.waitForFunction(() => document.querySelector('[data-extensions-hooks]')?.textContent?.includes('已信任'));
     checks.extensionsHooksTrust = true;
 
@@ -323,6 +324,7 @@ async function main() {
     checks.darkThemeSwitch = true;
 
     await page.locator('[data-settings-tab="model"]').click();
+    assert.equal(await page.locator('select').count(), 0, 'Must use custom Radix SelectField with zero native <select>');
     await page.locator('[data-setting-apikey]').fill('sk-test-never-echo-123456');
     await page.locator('[data-setting-save]').click();
     await page.waitForFunction(() => document.querySelector('[data-settings-model]')?.textContent?.includes('设置已保存'));

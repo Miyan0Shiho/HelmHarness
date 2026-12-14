@@ -332,6 +332,8 @@ export function App() {
                   />
 
                   <MessageList
+                    sessionId={activeSessionId}
+                    workspacePath={activeSession?.cwd}
                     messages={messages}
                     checkpoint={checkpoint}
                     activity={activity}

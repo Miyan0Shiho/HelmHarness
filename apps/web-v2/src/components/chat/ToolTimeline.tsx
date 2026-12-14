@@ -1,10 +1,18 @@
 import { useState } from 'react';
-import { ChevronRight, CheckCircle2, AlertCircle, Loader2, GitBranch, Image as ImageIcon } from 'lucide-react';
+import {
+  ChevronRight,
+  Check,
+  AlertCircle,
+  GitBranch,
+  Image as ImageIcon,
+  ArrowUpRight,
+  Code2,
+} from 'lucide-react';
 import { clsx } from 'clsx';
 import type { HistoryMessage, ToolCall, ToolContentBlock } from '../../api/types.ts';
 import type { LiveSubcall, LiveToolEntry } from '../../stores/sessions-store.ts';
-import { formatDuration, friendlyToolName, prettyJson, summarizeToolInput } from '../../lib/format.ts';
-import { ModalDialog } from '../ui/primitives.tsx';
+import { describeToolCall, formatDuration, prettyJson } from '../../lib/format.ts';
+import { HelmMark, ModalDialog } from '../ui/primitives.tsx';
 
 export interface ToolTimelineNode {
   readonly id: string;
@@ -61,12 +69,12 @@ function ImageGallery({ blocks }: { readonly blocks: readonly ToolContentBlock[]
               key={`${label}-${i}`}
               type="button"
               onClick={() => setZoomSrc({ src, name: label })}
-              className="group relative rounded-lg border border-[var(--hh-border)] bg-[var(--hh-bg-surface)] p-1 hover:border-[var(--hh-accent)] transition-colors cursor-pointer"
+              className="group relative rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-surface)] p-1.5 hover:border-[var(--hh-border-strong)] transition-colors cursor-pointer"
             >
               <img
                 src={src}
                 alt={label}
-                className="max-h-36 max-w-[240px] rounded object-contain block"
+                className="max-h-36 max-w-[240px] rounded-[4px] object-contain block"
               />
               <span className="mt-1 flex items-center gap-1 text-[11px] text-[var(--hh-text-secondary)] truncate max-w-[230px]">
                 <ImageIcon className="w-3 h-3 shrink-0" />
@@ -83,7 +91,7 @@ function ImageGallery({ blocks }: { readonly blocks: readonly ToolContentBlock[]
         maxWidth="max-w-4xl"
       >
         {zoomSrc && (
-          <div className="flex items-center justify-center bg-[var(--hh-bg-subtle)] rounded-lg p-3">
+          <div className="flex items-center justify-center bg-[var(--hh-bg-subtle)] rounded-[8px] p-3">
             <img src={zoomSrc.src} alt={zoomSrc.name} className="max-h-[70vh] max-w-full object-contain rounded" />
           </div>
         )}
@@ -92,90 +100,134 @@ function ImageGallery({ blocks }: { readonly blocks: readonly ToolContentBlock[]
   );
 }
 
-function ToolRow({ node, isNested = false }: { readonly node: ToolTimelineNode; readonly isNested?: boolean }) {
+function ToolRow({
+  node,
+  onOpenFile,
+}: {
+  readonly node: ToolTimelineNode;
+  readonly onOpenFile?: (relPath: string) => void;
+}) {
   const [open, setOpen] = useState(false);
-  const summary = summarizeToolInput(node.name, node.input);
+  const [showRawJson, setShowRawJson] = useState(false);
+  const info = describeToolCall(node.name, node.input);
   const images = node.result?.contentBlocks?.filter(b => b.type === 'image') ?? [];
+  const hasSemanticPreview = info.previewKind !== 'none' && info.contentPreview;
 
   return (
-    <div className={clsx('relative', isNested ? 'pl-5' : 'pl-5')}>
-      {/* Status Node on the Vertical Rail */}
-      <span
-        className={clsx(
-          'absolute left-0 top-[9px] flex items-center justify-center w-3.5 h-3.5 rounded-full bg-[var(--hh-bg-canvas)]',
-        )}
-      >
+    <div className="relative pl-5">
+      {/* Status marker centered on vertical rail */}
+      <span className="absolute left-0 top-[7px] flex items-center justify-center w-3.5 h-3.5 rounded-full bg-[var(--hh-bg-canvas)]">
         {node.status === 'running' ? (
-          <Loader2 className="w-3.5 h-3.5 text-[var(--hh-accent)] animate-spin" />
+          <HelmMark size={13} calibrating className="text-[var(--hh-accent)]" />
         ) : node.status === 'error' ? (
           <AlertCircle className="w-3.5 h-3.5 text-[var(--hh-err)]" />
         ) : node.status === 'done' ? (
-          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--hh-ok)]" />
+          <Check className="w-3 h-3 text-[var(--hh-text-tertiary)]" strokeWidth={2.2} />
         ) : (
-          <span className="w-2 h-2 rounded-full bg-[var(--hh-border-strong)]" />
+          <span className="w-1.5 h-1.5 rounded-full bg-[var(--hh-border-strong)]" />
         )}
       </span>
 
-      <button
-        type="button"
-        onClick={() => setOpen(v => !v)}
-        data-tool-row={node.name}
-        className={clsx(
-          'w-full flex items-center gap-2 py-1 px-2 rounded-md text-left text-[12.5px] cursor-pointer',
-          'hover:bg-[var(--hh-bg-hover)] transition-colors duration-[var(--hh-dur-fast)]',
-        )}
-      >
-        <ChevronRight
+      <div className="flex items-center gap-1 min-w-0">
+        <button
+          type="button"
+          onClick={() => setOpen(v => !v)}
+          data-tool-row={node.name}
           className={clsx(
-            'w-3.5 h-3.5 shrink-0 text-[var(--hh-text-tertiary)] transition-transform duration-[var(--hh-dur-fast)] ease-[var(--hh-ease)]',
-            open && 'rotate-90',
+            'flex-1 min-w-0 flex items-center gap-1.5 py-1 px-1.5 rounded-[6px] text-left text-[13px] cursor-pointer',
+            'hover:bg-[var(--hh-bg-hover)] transition-colors duration-[var(--hh-dur-fast)]',
           )}
-        />
-        <span className="font-medium text-[var(--hh-text-primary)] shrink-0">
-          {friendlyToolName(node.name)}
-        </span>
-        <span className="font-mono text-[11px] text-[var(--hh-text-tertiary)] shrink-0">
-          {node.name}
-        </span>
-        {summary && (
-          <span className="font-mono text-[11.5px] text-[var(--hh-text-secondary)] truncate flex-1 min-w-0">
-            {summary}
+        >
+          <ChevronRight
+            className={clsx(
+              'w-3 h-3 shrink-0 text-[var(--hh-text-tertiary)] transition-transform duration-[var(--hh-dur-fast)]',
+              open && 'rotate-90',
+            )}
+          />
+          <span className="font-medium text-[var(--hh-text-primary)] shrink-0">
+            {info.verb}
           </span>
-        )}
-        {!summary && <span className="flex-1" />}
-        {images.length > 0 && (
-          <span className="inline-flex items-center gap-0.5 text-[11px] text-[var(--hh-accent)] shrink-0">
-            <ImageIcon className="w-3 h-3" />
-            {images.length}
-          </span>
-        )}
-        {node.durationMs !== null && (
-          <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0">
-            {formatDuration(node.durationMs)}
-          </span>
-        )}
-      </button>
+          {info.target && (
+            <span className="font-mono text-[12px] text-[var(--hh-text-secondary)] truncate flex-1 min-w-0">
+              {info.target}
+            </span>
+          )}
+          {!info.target && <span className="flex-1" />}
+          {images.length > 0 && (
+            <span className="inline-flex items-center gap-0.5 text-[11px] text-[var(--hh-text-tertiary)] shrink-0">
+              <ImageIcon className="w-3 h-3" />
+              {images.length}
+            </span>
+          )}
+          {node.durationMs !== null && (
+            <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0">
+              {formatDuration(node.durationMs)}
+            </span>
+          )}
+        </button>
 
-      {/* Inline image preview even before expanding if result has images */}
+        {info.filePath && onOpenFile && (
+          <button
+            type="button"
+            onClick={() => onOpenFile(info.filePath!)}
+            title={`在工作区打开 ${info.filePath}`}
+            className="p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
+          >
+            <ArrowUpRight className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
+      {/* Inline image preview even before expanding */}
       {!open && node.result?.contentBlocks && images.length > 0 && (
         <div className="pl-2 pb-1">
           <ImageGallery blocks={node.result.contentBlocks} />
         </div>
       )}
 
+      {/* Semantic Expanded Detail — zero duplicate border-l rail, human-readable first */}
       {open && (
-        <div className="mt-1 mb-2.5 ml-2 pl-3 border-l border-[var(--hh-border-strong)] text-xs space-y-2.5 hh-animate-in">
-          <div>
-            <div className="text-[11px] font-medium text-[var(--hh-text-tertiary)] mb-1">参数输入</div>
-            <pre className="m-0 p-2.5 rounded-[6px] bg-[var(--hh-code-bg)] overflow-x-auto max-h-48 text-[11.5px] font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-all">
-              {prettyJson(node.input)}
-            </pre>
-          </div>
+        <div className="mt-1 mb-2.5 ml-1.5 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] overflow-hidden text-[12px] hh-animate-in">
+          {hasSemanticPreview && (
+            <div className="border-b border-[var(--hh-border)]">
+              <div className="flex items-center justify-between px-3 py-1.5 bg-[var(--hh-code-header)] text-[11px] text-[var(--hh-text-tertiary)]">
+                <span className="font-mono truncate">
+                  {info.previewKind === 'terminal'
+                    ? '终端命令'
+                    : info.filePath || (info.previewKind === 'patch' ? '变更预览' : '执行脚本')}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowRawJson(v => !v)}
+                  className="inline-flex items-center gap-1 hover:text-[var(--hh-text-primary)] cursor-pointer shrink-0"
+                >
+                  <Code2 className="w-3 h-3" />
+                  <span>{showRawJson ? '收起原始参数' : '原始参数'}</span>
+                </button>
+              </div>
+              <pre className="m-0 px-3 py-2.5 overflow-x-auto max-h-56 text-[12px] leading-relaxed font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
+                {info.previewKind === 'terminal' ? `$ ${info.contentPreview}` : info.contentPreview}
+              </pre>
+            </div>
+          )}
+
+          {(!hasSemanticPreview || showRawJson) && (
+            <div className={clsx(node.result && 'border-b border-[var(--hh-border)]')}>
+              <div className="flex items-center justify-between px-3 py-1.5 bg-[var(--hh-code-header)] text-[11px] text-[var(--hh-text-tertiary)]">
+                <span>参数</span>
+                <span className="font-mono">{node.name}</span>
+              </div>
+              <pre className="m-0 px-3 py-2.5 overflow-x-auto max-h-48 text-[12px] leading-relaxed font-mono text-[var(--hh-text-secondary)] whitespace-pre-wrap break-all">
+                {prettyJson(node.input)}
+              </pre>
+            </div>
+          )}
+
           {node.result && (
             <div>
-              <div className="flex items-center justify-between text-[11px] font-medium mb-1">
-                <span className={node.result.isError ? 'text-[var(--hh-err)]' : 'text-[var(--hh-text-tertiary)]'}>
-                  {node.result.isError ? '执行错误' : '返回结果'}
+              <div className="flex items-center justify-between px-3 py-1.5 bg-[var(--hh-code-header)] text-[11px]">
+                <span className={node.result.isError ? 'text-[var(--hh-err)] font-medium' : 'text-[var(--hh-text-tertiary)]'}>
+                  {node.result.isError ? '错误输出' : '输出结果'}
                 </span>
                 <span className="text-[var(--hh-text-tertiary)] tabular-nums">
                   {node.result.content.length.toLocaleString()} 字符
@@ -183,31 +235,35 @@ function ToolRow({ node, isNested = false }: { readonly node: ToolTimelineNode; 
               </div>
               <pre
                 className={clsx(
-                  'm-0 p-2.5 rounded-[6px] overflow-x-auto max-h-60 text-[11.5px] font-mono whitespace-pre-wrap break-words',
+                  'm-0 px-3 py-2.5 overflow-x-auto max-h-60 text-[12px] leading-relaxed font-mono whitespace-pre-wrap break-words',
                   node.result.isError
                     ? 'bg-[var(--hh-err-bg)] text-[var(--hh-err)]'
-                    : 'bg-[var(--hh-code-bg)] text-[var(--hh-text-primary)]',
+                    : 'text-[var(--hh-text-primary)]',
                 )}
               >
-                {node.result.content || '(空输出)'}
+                {node.result.content || '(无输出)'}
               </pre>
-              {node.result.contentBlocks && <ImageGallery blocks={node.result.contentBlocks} />}
+              {node.result.contentBlocks && images.length > 0 && (
+                <div className="px-3 pb-2.5">
+                  <ImageGallery blocks={node.result.contentBlocks} />
+                </div>
+              )}
             </div>
           )}
         </div>
       )}
 
-      {/* Nested Code Mode Subcalls Branch */}
+      {/* Nested Code Mode Subcalls */}
       {node.subcalls.length > 0 && (
-        <div className="ml-3 mt-1 pl-3 border-l border-dashed border-[var(--hh-accent-border)] space-y-0.5">
-          <div className="flex items-center gap-1 text-[10.5px] text-[var(--hh-accent)] font-medium py-0.5">
+        <div className="ml-2 mt-1 pl-3 border-l border-[var(--hh-border-strong)] space-y-0.5">
+          <div className="flex items-center gap-1 text-[11px] text-[var(--hh-text-tertiary)] py-0.5">
             <GitBranch className="w-3 h-3" />
-            <span>子调用 ({node.subcalls.length})</span>
+            <span>子调用 · {node.subcalls.length}</span>
           </div>
           {node.subcalls.map(sub => (
             <ToolRow
               key={sub.toolCallId}
-              isNested
+              onOpenFile={onOpenFile}
               node={{
                 id: sub.toolCallId,
                 name: sub.toolName,
@@ -225,19 +281,61 @@ function ToolRow({ node, isNested = false }: { readonly node: ToolTimelineNode; 
   );
 }
 
-export function ToolTimeline({ nodes }: { readonly nodes: readonly ToolTimelineNode[] }) {
+export function ToolTimeline({
+  nodes,
+  onOpenFile,
+}: {
+  readonly nodes: readonly ToolTimelineNode[];
+  readonly onOpenFile?: (relPath: string) => void;
+}) {
+  const canAutoCollapse =
+    nodes.length >= 4 &&
+    nodes.every(n => n.status === 'done' && !(n.result?.contentBlocks?.some(b => b.type === 'image')));
+  const [groupExpanded, setGroupExpanded] = useState(!canAutoCollapse);
+
   if (nodes.length === 0) return null;
+
+  if (canAutoCollapse && !groupExpanded) {
+    return (
+      <div className="my-1.5" data-tool-timeline>
+        <button
+          type="button"
+          onClick={() => setGroupExpanded(true)}
+          className="inline-flex items-center gap-1.5 py-1 px-1.5 rounded-[6px] text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
+        >
+          <ChevronRight className="w-3 h-3 text-[var(--hh-text-tertiary)]" />
+          <Check className="w-3 h-3 text-[var(--hh-text-tertiary)]" strokeWidth={2.2} />
+          <span>已完成 {nodes.length} 项操作</span>
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="relative my-2 pl-0.5" data-tool-timeline>
-      {/* Signature 1.5px Vertical Trace Rail */}
-      <div
-        aria-hidden="true"
-        className="absolute left-[6.5px] top-3 bottom-3 w-[1.5px] bg-[var(--hh-border-strong)]"
-      />
-      <div className="space-y-0.5">
-        {nodes.map(node => (
-          <ToolRow key={node.id} node={node} />
-        ))}
+      {canAutoCollapse && (
+        <button
+          type="button"
+          onClick={() => setGroupExpanded(false)}
+          className="mb-1 inline-flex items-center gap-1.5 py-0.5 px-1.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-secondary)] cursor-pointer"
+        >
+          <ChevronRight className="w-3 h-3 rotate-90" />
+          <span>收起 {nodes.length} 项操作</span>
+        </button>
+      )}
+      <div className="relative">
+        {/* Only render connecting rail when 2+ nodes exist (eliminates dangling tail on single node!) */}
+        {nodes.length > 1 && (
+          <div
+            aria-hidden="true"
+            className="absolute left-[6.5px] top-3.5 bottom-3.5 w-px bg-[var(--hh-border-strong)]"
+          />
+        )}
+        <div className="space-y-0.5">
+          {nodes.map(node => (
+            <ToolRow key={node.id} node={node} onOpenFile={onOpenFile} />
+          ))}
+        </div>
       </div>
     </div>
   );

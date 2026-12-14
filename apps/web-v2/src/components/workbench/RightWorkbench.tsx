@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { Activity, X } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useUiStore, type WorkbenchTab } from '../../stores/ui-store.ts';
 import { clampPx, RIGHTBAR_MIN } from '../../lib/layout.ts';
@@ -9,12 +9,11 @@ import { BrowserTab } from './BrowserTab.tsx';
 import { CheckpointsTab } from './CheckpointsTab.tsx';
 import { ObservabilityTab } from './ObservabilityTab.tsx';
 
-const TABS: readonly { readonly id: WorkbenchTab; readonly label: string }[] = [
+const PRIMARY_TABS: readonly { readonly id: Exclude<WorkbenchTab, 'observability'>; readonly label: string }[] = [
   { id: 'workspace', label: '工作区' },
   { id: 'files', label: '文件成果' },
   { id: 'browser', label: '浏览器' },
   { id: 'checkpoints', label: '恢复点' },
-  { id: 'observability', label: '观测' },
 ];
 
 export function RightWorkbench({
@@ -39,8 +38,16 @@ export function RightWorkbench({
   const setWorkbenchOpen = useUiStore(s => s.setWorkbenchOpen);
   const rightWidth = useUiStore(s => s.rightWidth);
   const setRightWidth = useUiStore(s => s.setRightWidth);
+
   const draggingRef = useRef(false);
+  const lastPrimaryTabRef = useRef<Exclude<WorkbenchTab, 'observability'>>('workspace');
   const [dragging, setDragging] = useState(false);
+
+  if (workbench.tab !== 'observability') {
+    lastPrimaryTabRef.current = workbench.tab;
+  }
+
+  const isObservability = workbench.tab === 'observability';
 
   const startResize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -84,17 +91,17 @@ export function RightWorkbench({
             className={clsx(
               'w-[2px] h-full transition-colors duration-[var(--hh-dur-fast)]',
               dragging
-                ? 'bg-[var(--hh-accent)]'
-                : 'bg-transparent group-hover:bg-[var(--hh-accent-border)]',
+                ? 'bg-[var(--hh-text-primary)]'
+                : 'bg-transparent group-hover:bg-[var(--hh-border-strong)]',
             )}
           />
         </div>
       )}
 
-      {/* Flush Architectural Underline Tab Bar — zero scrollbars, inset 2px indicator */}
+      {/* 4 Primary Tabs + Secondary Observability Icon Entry + Close */}
       <div className="h-11 px-3 border-b border-[var(--hh-border)] flex items-stretch justify-between gap-2 shrink-0">
-        <div className="flex-1 flex items-stretch gap-3.5 overflow-x-auto overflow-y-hidden no-scrollbar min-w-0">
-          {TABS.map(tab => {
+        <div className="flex-1 flex items-stretch gap-4 overflow-x-auto overflow-y-hidden no-scrollbar min-w-0">
+          {PRIMARY_TABS.map(tab => {
             const active = workbench.tab === tab.id;
             return (
               <button
@@ -103,7 +110,7 @@ export function RightWorkbench({
                 data-workbench-tab={tab.id}
                 onClick={() => openWorkbenchTab(sessionId, tab.id)}
                 className={clsx(
-                  'relative flex items-center text-[12.5px] whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-[var(--hh-dur-fast)]',
+                  'relative flex items-center text-[13px] whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-[var(--hh-dur-fast)]',
                   active
                     ? 'text-[var(--hh-text-primary)] font-semibold'
                     : 'text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] font-medium',
@@ -113,24 +120,45 @@ export function RightWorkbench({
                 {active && (
                   <span
                     aria-hidden="true"
-                    className="absolute bottom-0 left-0 right-0 h-[2px] bg-[var(--hh-accent)] rounded-t-full"
+                    className="absolute bottom-0 left-0 right-0 h-[1.5px] bg-[var(--hh-text-primary)]"
                   />
                 )}
               </button>
             );
           })}
         </div>
-        <button
-          type="button"
-          onClick={onCloseMobile ?? (() => setWorkbenchOpen(sessionId, false))}
-          aria-label="关闭右侧工作台"
-          className="self-center p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
+
+        {/* Secondary Icon Controls: Observability & Close */}
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            data-workbench-tab="observability"
+            onClick={() => openWorkbenchTab(sessionId, isObservability ? lastPrimaryTabRef.current : 'observability')}
+            title="运行观测"
+            aria-label="运行观测"
+            aria-pressed={isObservability}
+            className={clsx(
+              'p-1.5 rounded-[6px] cursor-pointer transition-colors',
+              isObservability
+                ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)]'
+                : 'text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]',
+            )}
+          >
+            <Activity className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onCloseMobile ?? (() => setWorkbenchOpen(sessionId, false))}
+            aria-label="关闭右侧工作台"
+            title="关闭右侧工作台"
+            className="p-1.5 rounded-[6px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
-      {/* Active Tab Body */}
+      {/* Active Body */}
       <div className="flex-1 min-h-0 overflow-hidden">
         {workbench.tab === 'workspace' && <WorkspaceTab sessionId={sessionId} revision={revision} />}
         {workbench.tab === 'files' && (

@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { ShieldAlert, ChevronDown, ChevronRight, Check, X } from 'lucide-react';
+import { Check, X, Code2 } from 'lucide-react';
 import type { ApprovalRequest } from '../../api/types.ts';
-import { friendlyToolName, prettyJson, summarizeToolInput } from '../../lib/format.ts';
+import { describeToolCall, prettyJson } from '../../lib/format.ts';
 import { describeError } from '../../api/client.ts';
-import { Button, Badge } from '../ui/primitives.tsx';
+import { Button } from '../ui/primitives.tsx';
 
 export function ApprovalBar({
   approvals,
@@ -12,13 +12,14 @@ export function ApprovalBar({
   readonly approvals: readonly ApprovalRequest[];
   readonly onDecide: (approvalId: string, decision: 'approve' | 'deny') => Promise<void>;
 }) {
-  const [expanded, setExpanded] = useState(true);
+  const [showRaw, setShowRaw] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   if (approvals.length === 0) return null;
   const current = approvals[0]!;
-  const target = summarizeToolInput(current.toolName, current.input);
+  const info = describeToolCall(current.toolName, current.input);
+  const hasPreview = info.previewKind !== 'none' && Boolean(info.contentPreview);
 
   const act = async (decision: 'approve' | 'deny') => {
     setBusyId(current.approvalId);
@@ -36,83 +37,85 @@ export function ApprovalBar({
     <div
       data-approval-bar
       data-approval-id={current.approvalId}
-      className="mx-auto w-full max-w-[820px] mb-2.5 rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-md)] overflow-hidden hh-animate-in"
+      className="mx-auto w-full max-w-[800px] mb-2.5 rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-md)] overflow-hidden hh-animate-in"
     >
       <div className="flex">
-        {/* Precision 3px Amber Accent Rail */}
-        <div className="w-[3px] shrink-0 bg-[var(--hh-warn)]" />
-        <div className="flex-1 min-w-0 px-3.5 py-3 space-y-2">
-          <div className="flex items-center justify-between gap-3 flex-wrap">
+        {/* Quiet 2px Amber Detent Edge */}
+        <div className="w-[2px] shrink-0 bg-[var(--hh-warn)]" />
+        <div className="flex-1 min-w-0 px-4 py-3 space-y-2.5">
+          {/* Plain Human-Readable Decision Prompt */}
+          <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0">
-              <ShieldAlert className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />
-              <span className="text-[13px] font-semibold text-[var(--hh-text-primary)]">
-                等待授权
+              <span className="text-[13px] font-semibold text-[var(--hh-text-primary)] shrink-0">
+                允许{info.verb}
               </span>
-              <Badge tone="warn">{friendlyToolName(current.toolName)}</Badge>
-              <span className="font-mono text-[11.5px] text-[var(--hh-text-tertiary)] truncate">
-                {current.toolName}
-              </span>
+              {info.target && (
+                <span className="font-mono text-[12px] text-[var(--hh-text-secondary)] truncate">
+                  {info.target}
+                </span>
+              )}
               {approvals.length > 1 && (
-                <span className="text-[11px] text-[var(--hh-text-tertiary)]">+{approvals.length - 1} 待审</span>
+                <span className="text-[11px] text-[var(--hh-text-tertiary)] shrink-0">
+                  +{approvals.length - 1} 项待审
+                </span>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => setExpanded(v => !v)}
-              className="inline-flex items-center gap-1 text-xs text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
-            >
-              {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-              <span>{expanded ? '收起参数' : '参数'}</span>
-            </button>
+            {hasPreview && (
+              <button
+                type="button"
+                onClick={() => setShowRaw(v => !v)}
+                className="inline-flex items-center gap-1 text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer shrink-0"
+              >
+                <Code2 className="w-3 h-3" />
+                <span>{showRaw ? '可读预览' : '原始参数'}</span>
+              </button>
+            )}
           </div>
 
-          {target && (
-            <div className="px-2.5 py-1.5 rounded-[6px] bg-[var(--hh-warn-bg)] font-mono text-xs text-[var(--hh-text-primary)] break-all">
-              {target}
-            </div>
-          )}
-
-          {expanded && (
+          {/* Readable Content / Command Preview (never dump escaped JSON unless requested) */}
+          {!showRaw && hasPreview ? (
             <pre
               data-approval-input
-              className="m-0 p-2.5 rounded-[6px] bg-[var(--hh-code-bg)] max-h-40 overflow-auto text-[11.5px] font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-all"
+              className="m-0 px-3 py-2.5 rounded-[6px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] max-h-44 overflow-auto text-[12px] leading-relaxed font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-words"
+            >
+              {info.previewKind === 'terminal' ? `$ ${info.contentPreview}` : info.contentPreview}
+            </pre>
+          ) : (
+            <pre
+              data-approval-input
+              className="m-0 px-3 py-2.5 rounded-[6px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] max-h-40 overflow-auto text-[12px] leading-relaxed font-mono text-[var(--hh-text-secondary)] whitespace-pre-wrap break-all"
             >
               {prettyJson(current.input)}
             </pre>
           )}
 
           {error && (
-            <div role="alert" className="text-xs text-[var(--hh-err)]">
+            <div role="alert" className="text-[12px] text-[var(--hh-err)]">
               {error}
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
-            <span className="text-[11.5px] text-[var(--hh-text-tertiary)]">
-              审批仅针对本次调用；离开或刷新页面不会自动放行。
-            </span>
-            <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                data-approval-deny
-                disabled={busyId !== null}
-                onClick={() => { void act('deny'); }}
-              >
-                <X className="w-3.5 h-3.5" />
-                拒绝
-              </Button>
-              <Button
-                size="sm"
-                variant="primary"
-                data-approval-approve
-                disabled={busyId !== null}
-                onClick={() => { void act('approve'); }}
-              >
-                <Check className="w-3.5 h-3.5" />
-                {busyId === current.approvalId ? '提交中…' : '允许一次'}
-              </Button>
-            </div>
+          <div className="flex items-center justify-end gap-2 pt-0.5">
+            <Button
+              size="xs"
+              variant="outline"
+              data-approval-deny
+              disabled={busyId !== null}
+              onClick={() => { void act('deny'); }}
+            >
+              <X className="w-3.5 h-3.5" />
+              拒绝
+            </Button>
+            <Button
+              size="xs"
+              variant="primary"
+              data-approval-approve
+              disabled={busyId !== null}
+              onClick={() => { void act('approve'); }}
+            >
+              <Check className="w-3.5 h-3.5" />
+              {busyId === current.approvalId ? '提交中…' : '允许一次'}
+            </Button>
           </div>
         </div>
       </div>

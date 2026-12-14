@@ -96,7 +96,7 @@ export function FilesArtifactsTab({
     try {
       await uploadSessionFile(sessionId, { kind: 'workspace_ref', path: rel });
       setRefPath('');
-      setNotice(`已引用工作区文件：${rel}`);
+      setNotice(`已引用 ${rel}`);
       await load();
       await onFilesMutated();
     } catch (err) { setError(describeError(err)); }
@@ -118,7 +118,7 @@ export function FilesArtifactsTab({
       {/* Action Header */}
       <div className="px-4 py-3 border-b border-[var(--hh-border)] space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
             <input
               ref={fileInputRef}
               type="file"
@@ -133,8 +133,8 @@ export function FilesArtifactsTab({
               <Upload className="w-3.5 h-3.5" /> 上传文件
             </Button>
             {caps && (
-              <Badge tone={caps.modelSupportsVision ? 'ok' : 'neutral'}>
-                {caps.modelSupportsVision ? '视觉支持' : '纯文本模型'}
+              <Badge tone="neutral">
+                {caps.modelSupportsVision ? '支持图片' : '纯文本'}
               </Badge>
             )}
           </div>
@@ -142,7 +142,7 @@ export function FilesArtifactsTab({
             type="button"
             onClick={() => { void load(); }}
             title="刷新"
-            className="p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"
+            className="p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
@@ -152,8 +152,8 @@ export function FilesArtifactsTab({
           <Input
             value={refPath}
             onChange={e => setRefPath(e.target.value)}
-            placeholder="引用工作区相对路径，如 docs/paper.docx"
-            className="h-7 text-xs font-mono"
+            placeholder="引用工作区路径，如 docs/report.md"
+            className="h-7 text-[12px] font-mono"
             onKeyDown={e => { if (e.key === 'Enter') void handleWorkspaceRef(); }}
           />
           <Button size="xs" variant="secondary" disabled={busy || !refPath.trim()} onClick={() => { void handleWorkspaceRef(); }}>
@@ -161,16 +161,16 @@ export function FilesArtifactsTab({
           </Button>
         </div>
 
-        {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
-        {notice && <div role="status" className="text-xs text-[var(--hh-ok)]">{notice}</div>}
+        {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+        {notice && <div role="status" className="text-[12px] text-[var(--hh-ok)]">{notice}</div>}
       </div>
 
       {/* Inline Artifact Previewer */}
       {selectedArtifact && (
-        <div data-artifact-preview className="px-4 py-3 border-b border-[var(--hh-border)] bg-[var(--hh-bg-subtle)]/50 space-y-2.5">
+        <div data-artifact-preview className="px-4 py-3 border-b border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] space-y-2.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-[var(--hh-text-primary)] truncate">{selectedArtifact.title}</div>
+              <div className="text-[13px] font-medium text-[var(--hh-text-primary)] truncate">{selectedArtifact.title}</div>
               <div className="text-[11px] font-mono text-[var(--hh-text-tertiary)] truncate">
                 {selectedArtifact.fileName} · {formatBytes(selectedArtifact.sizeBytes)}
               </div>
@@ -189,7 +189,7 @@ export function FilesArtifactsTab({
               <button
                 type="button"
                 onClick={() => setSelectedArtifact(null)}
-                className="text-xs text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+                className="text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
               >
                 收起
               </button>
@@ -198,7 +198,7 @@ export function FilesArtifactsTab({
 
           {selectedArtifact.previewPages.length > 0 ? (
             <div className="space-y-2">
-              <div className="rounded-[6px] bg-[var(--hh-bg-surface)] p-2 flex justify-center">
+              <div className="rounded-[6px] bg-[var(--hh-bg-surface)] border border-[var(--hh-border)] p-2 flex justify-center">
                 <img
                   data-artifact-preview-img
                   src={artifactPreviewPageUrl(sessionId, selectedArtifact.artifactId, previewPage)}
@@ -207,7 +207,7 @@ export function FilesArtifactsTab({
                 />
               </div>
               {selectedArtifact.previewPages.length > 1 && (
-                <div className="flex items-center justify-center gap-2 text-xs">
+                <div className="flex items-center justify-center gap-2 text-[12px]">
                   <Button size="xs" variant="ghost" disabled={previewPage <= 0} onClick={() => setPreviewPage(p => Math.max(0, p - 1))}>
                     <ChevronLeft className="w-3.5 h-3.5" />
                   </Button>
@@ -221,19 +221,19 @@ export function FilesArtifactsTab({
               )}
             </div>
           ) : (
-            <div className="text-xs text-[var(--hh-text-tertiary)]">该成果暂无渲染预览页，请点击导出下载原文件。</div>
+            <div className="text-[12px] text-[var(--hh-text-tertiary)]">暂无预览页，可直接导出原文件。</div>
           )}
         </div>
       )}
 
-      {/* Deliverables Ledger */}
+      {/* Deliverables */}
       <section className="border-b border-[var(--hh-border)]">
-        <div className="px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--hh-text-tertiary)]">
-          交付成果 ({artifacts.length})
+        <div className="px-4 py-2.5 text-[12px] font-medium text-[var(--hh-text-secondary)]">
+          交付成果 · {artifacts.length}
         </div>
         {artifacts.length === 0 ? (
-          <div className="px-4 pb-4 text-xs text-[var(--hh-text-tertiary)]">
-            Agent 生成文档、图表或修订稿后将自动汇集于此。
+          <div className="px-4 pb-4 text-[12px] text-[var(--hh-text-tertiary)]">
+            生成的文档或报告会显示在这里
           </div>
         ) : (
           <div className="divide-y divide-[var(--hh-border)]">
@@ -241,23 +241,23 @@ export function FilesArtifactsTab({
               <div key={art.artifactId} data-artifact-item={art.artifactId} className="px-4 py-3 space-y-1.5">
                 <div className="flex items-baseline justify-between gap-2">
                   <span className="text-[13px] font-medium text-[var(--hh-text-primary)] truncate">{art.title}</span>
-                  <span className="font-mono text-[10.5px] uppercase text-[var(--hh-accent)] shrink-0">{art.format}</span>
+                  <Badge tone="neutral">{art.format.toUpperCase()}</Badge>
                 </div>
                 <div className="text-[11px] font-mono text-[var(--hh-text-tertiary)] truncate">
                   {art.fileName} · {formatBytes(art.sizeBytes)}
                 </div>
                 {art.changeSummary && (
-                  <p className="m-0 text-xs text-[var(--hh-text-secondary)] line-clamp-2">{art.changeSummary}</p>
+                  <p className="m-0 text-[12px] text-[var(--hh-text-secondary)] line-clamp-2">{art.changeSummary}</p>
                 )}
-                <div className="flex items-center gap-3 pt-1 text-xs">
+                <div className="flex items-center gap-3 pt-1 text-[12px]">
                   {art.previewPages.length > 0 && (
                     <button
                       type="button"
                       data-artifact-preview-btn={art.artifactId}
                       onClick={() => { setSelectedArtifact(art); setPreviewPage(0); }}
-                      className="inline-flex items-center gap-1 text-[var(--hh-accent)] hover:underline cursor-pointer"
+                      className="inline-flex items-center gap-1 text-[var(--hh-text-primary)] font-medium hover:underline cursor-pointer"
                     >
-                      <Eye className="w-3.5 h-3.5" /> 预览 ({art.previewPages.length} 页)
+                      <Eye className="w-3.5 h-3.5" /> 预览（{art.previewPages.length} 页）
                     </button>
                   )}
                   <a
@@ -274,14 +274,14 @@ export function FilesArtifactsTab({
         )}
       </section>
 
-      {/* Session Input Files Ledger */}
+      {/* Session Input Files */}
       <section>
-        <div className="px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--hh-text-tertiary)]">
-          会话输入文件 ({files.length})
+        <div className="px-4 py-2.5 text-[12px] font-medium text-[var(--hh-text-secondary)]">
+          输入文件 · {files.length}
         </div>
         {files.length === 0 ? (
-          <div className="px-4 pb-4 text-xs text-[var(--hh-text-tertiary)]">
-            暂无输入文件，可在输入框拖拽、粘贴或点击上方上传。
+          <div className="px-4 pb-4 text-[12px] text-[var(--hh-text-tertiary)]">
+            可在输入框粘贴、拖拽或上传文件
           </div>
         ) : (
           <div className="divide-y divide-[var(--hh-border)]">
@@ -290,7 +290,7 @@ export function FilesArtifactsTab({
                 <div className="flex items-center gap-2 min-w-0">
                   <FileText className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
                   <div className="min-w-0">
-                    <div className="text-xs font-medium text-[var(--hh-text-primary)] truncate">{file.originalName}</div>
+                    <div className="text-[12px] font-medium text-[var(--hh-text-primary)] truncate">{file.originalName}</div>
                     <div className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums truncate">
                       {file.source === 'workspace_ref' ? '工作区引用' : file.source === 'paste' ? '粘贴' : '上传'} · {formatBytes(file.sizeBytes)}
                     </div>
@@ -300,7 +300,7 @@ export function FilesArtifactsTab({
                   type="button"
                   disabled={busy}
                   onClick={() => { void handleDelete(file.fileId); }}
-                  aria-label="删除文件"
+                  aria-label="移除文件"
                   className="p-1 rounded-[5px] hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] cursor-pointer shrink-0"
                 >
                   <Trash2 className="w-3.5 h-3.5" />

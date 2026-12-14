@@ -1,20 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  ArrowLeft,
-  Plug,
-  Sparkles,
-  Webhook,
-  Wrench,
   Plus,
   Trash2,
   ShieldCheck,
-  ShieldAlert,
   RefreshCw,
   CheckCircle2,
   XCircle,
   FileCode2,
 } from 'lucide-react';
-import { clsx } from 'clsx';
 import {
   connectAllSessionMcp,
   connectSessionMcp,
@@ -42,9 +35,23 @@ import type {
   McpSessionView,
 } from '../../api/types.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
-import { useUiStore, type ExtensionsTab } from '../../stores/ui-store.ts';
-import { formatBytes, formatDuration } from '../../lib/format.ts';
-import { Badge, Button, Input, Select, Switch } from '../ui/primitives.tsx';
+import {
+  formatAgentsScope,
+  formatBytes,
+  formatDesktopMode,
+  formatDuration,
+  formatHookOutcome,
+  formatMcpState,
+  formatSkillSource,
+  pathBasename,
+  relativeToRoot,
+} from '../../lib/format.ts';
+import { Badge, Button, Input, SelectField, Switch } from '../ui/primitives.tsx';
+
+const TRANSPORT_OPTIONS = [
+  { value: 'stdio', label: '本地进程（stdio）' },
+  { value: 'http', label: 'HTTP 服务（Streamable HTTP）' },
+] as const;
 
 export function McpSection() {
   const sessions = useSessionsStore(s => s.sessions);
@@ -110,7 +117,7 @@ export function McpSection() {
       await createMcpServer(payload);
       setId(''); setLabel(''); setCommand(''); setArgsText(''); setUrl('');
       setCreating(false);
-      setNotice('已保存 MCP 服务器配置，需显式审核信任后方可连接。');
+      setNotice('已保存配置，审核信任后即可连接。');
       await load();
     } catch (err) {
       setError(describeError(err));
@@ -123,7 +130,7 @@ export function McpSection() {
     setBusy(true); setError(null); setNotice(null);
     try {
       await trustMcpServer(srv.id, trusted, srv.fingerprint);
-      setNotice(trusted ? `已信任 ${srv.id}` : `已撤销 ${srv.id} 信任`);
+      setNotice(trusted ? `已信任 ${srv.label || srv.id}` : `已取消信任 ${srv.label || srv.id}`);
       await load();
     } catch (err) {
       setError(describeError(err));
@@ -153,7 +160,7 @@ export function McpSection() {
         ? await connectSessionMcp(selectedSessionId, serverId)
         : await connectAllSessionMcp(selectedSessionId);
       setSessionMcp(next);
-      setNotice(serverId ? `已连接 ${serverId}` : '已尝试连接所有受信任服务器');
+      setNotice(serverId ? `已连接 ${serverId}` : '已连接全部受信任服务');
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -176,19 +183,23 @@ export function McpSection() {
   };
 
   const statusMap = new Map(sessionMcp?.servers.map(s => [s.config.id, s.status]) ?? []);
+  const sessionOptions = sessions.map(s => ({
+    value: s.sessionId,
+    label: s.title?.trim() || '未命名会话',
+  }));
 
   return (
-    <div className="space-y-5" data-extensions-mcp>
+    <div className="space-y-6" data-extensions-mcp>
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
-          <h2 className="text-base font-semibold m-0">MCP 服务器</h2>
-          <p className="text-xs text-[var(--hh-text-secondary)] mt-1 m-0">
-            管理 stdio 与 Streamable HTTP 工具服务。配置变更后需重新审核指纹信任，工具目录在回合边界发布。
+          <h2 className="text-[18px] font-semibold m-0 tracking-tight">MCP 服务</h2>
+          <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
+            接入外部工具与数据源，信任后即可供对话调用。
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <Button size="sm" variant="primary" onClick={() => setCreating(v => !v)}>
-            <Plus className="w-3.5 h-3.5" /> 新增服务器
+            <Plus className="w-3.5 h-3.5" /> 添加服务
           </Button>
           <Button size="sm" variant="ghost" onClick={() => { void load(); }} title="刷新">
             <RefreshCw className="w-3.5 h-3.5" />
@@ -196,91 +207,91 @@ export function McpSection() {
         </div>
       </div>
 
-      {/* Session connection context row */}
-      <div className="py-3 border-y border-[var(--hh-border)] flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-          <span className="text-xs font-medium text-[var(--hh-text-secondary)] shrink-0">会话连接作用域</span>
-          <Select
-            value={selectedSessionId}
-            onChange={e => setSelectedSessionId(e.target.value)}
-            className="max-w-xs h-7 text-xs"
+      {/* Target Session Row */}
+      {sessions.length > 0 && (
+        <div className="py-3.5 border-t border-b border-[var(--hh-border)] flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="text-[12px] text-[var(--hh-text-secondary)] shrink-0">连接至会话</span>
+            <SelectField
+              size="sm"
+              className="w-56"
+              value={selectedSessionId}
+              onValueChange={setSelectedSessionId}
+              options={sessionOptions}
+              placeholder="选择会话"
+            />
+          </div>
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={busy || !selectedSessionId || servers.every(s => s.trust !== 'trusted')}
+            onClick={() => { void handleConnect(); }}
           >
-            {sessions.length === 0 && <option value="">暂无会话</option>}
-            {sessions.map(s => (
-              <option key={s.sessionId} value={s.sessionId}>
-                {s.title?.trim() || s.sessionId.slice(0, 12)}
-              </option>
-            ))}
-          </Select>
+            全部连接
+          </Button>
         </div>
-        <Button
-          size="xs"
-          variant="secondary"
-          disabled={busy || !selectedSessionId || servers.every(s => s.trust !== 'trusted')}
-          onClick={() => { void handleConnect(); }}
-        >
-          连接全部已信任服务器
-        </Button>
-      </div>
+      )}
 
-      {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
-      {notice && <div role="status" className="text-xs text-[var(--hh-ok)]">{notice}</div>}
+      {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+      {notice && <div role="status" className="text-[12px] text-[var(--hh-ok)]">{notice}</div>}
 
       {creating && (
-        <div className="p-4 rounded-[8px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] space-y-3 hh-animate-in">
-          <div className="text-xs font-semibold">新增 MCP 服务器</div>
+        <div className="p-4 rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-subtle)] space-y-3.5 hh-animate-in">
+          <div className="text-[13px] font-semibold text-[var(--hh-text-primary)]">添加 MCP 服务</div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="text-xs text-[var(--hh-text-secondary)]">服务器 ID（英文标识）</label>
-              <Input value={id} onChange={e => setId(e.target.value)} placeholder="例如：filesystem 或 docs" />
+            <div className="space-y-1.5">
+              <label className="text-[12px] text-[var(--hh-text-secondary)]">服务标识</label>
+              <Input value={id} onChange={e => setId(e.target.value)} placeholder="如 filesystem / docs" />
             </div>
-            <div className="space-y-1">
-              <label className="text-xs text-[var(--hh-text-secondary)]">显示名称（可选）</label>
+            <div className="space-y-1.5">
+              <label className="text-[12px] text-[var(--hh-text-secondary)]">显示名称（可选）</label>
               <Input value={label} onChange={e => setLabel(e.target.value)} placeholder="便于辨认的名称" />
             </div>
           </div>
-          <div className="space-y-1">
-            <label className="text-xs text-[var(--hh-text-secondary)]">传输协议</label>
-            <Select value={transportType} onChange={e => setTransportType(e.target.value as 'stdio' | 'http')}>
-              <option value="stdio">stdio（本地子进程）</option>
-              <option value="http">Streamable HTTP（远端/本地端点）</option>
-            </Select>
+          <div className="space-y-1.5">
+            <label className="text-[12px] text-[var(--hh-text-secondary)]">连接方式</label>
+            <SelectField
+              value={transportType}
+              onValueChange={v => setTransportType(v)}
+              options={TRANSPORT_OPTIONS}
+            />
           </div>
           {transportType === 'stdio' ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs text-[var(--hh-text-secondary)]">可执行命令</label>
-                <Input value={command} onChange={e => setCommand(e.target.value)} placeholder="npx 或 /usr/local/bin/server" />
+              <div className="space-y-1.5">
+                <label className="text-[12px] text-[var(--hh-text-secondary)]">启动命令</label>
+                <Input value={command} onChange={e => setCommand(e.target.value)} placeholder="npx 或可执行路径" />
               </div>
-              <div className="space-y-1">
-                <label className="text-xs text-[var(--hh-text-secondary)]">参数（空格分隔）</label>
+              <div className="space-y-1.5">
+                <label className="text-[12px] text-[var(--hh-text-secondary)]">参数（空格分隔）</label>
                 <Input value={argsText} onChange={e => setArgsText(e.target.value)} placeholder="-y @modelcontextprotocol/server-..." />
               </div>
             </div>
           ) : (
-            <div className="space-y-1">
-              <label className="text-xs text-[var(--hh-text-secondary)]">HTTP 端点 URL</label>
+            <div className="space-y-1.5">
+              <label className="text-[12px] text-[var(--hh-text-secondary)]">服务地址</label>
               <Input value={url} onChange={e => setUrl(e.target.value)} placeholder="http://127.0.0.1:8080/mcp" />
             </div>
           )}
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex items-center justify-end gap-2 pt-1">
             <Button size="sm" variant="ghost" onClick={() => setCreating(false)}>取消</Button>
             <Button size="sm" variant="primary" disabled={busy || !id.trim()} onClick={() => { void handleCreate(); }}>
-              保存配置
+              保存
             </Button>
           </div>
         </div>
       )}
 
       {servers.length === 0 ? (
-        <div className="py-10 text-center text-xs text-[var(--hh-text-tertiary)]">
-          尚未配置任何 MCP 服务器。点击右上角「新增服务器」接入外部工具与资源。
+        <div className="py-12 text-center text-[12px] text-[var(--hh-text-tertiary)]">
+          尚未添加任何 MCP 服务，点击右上角「添加服务」接入外部工具。
         </div>
       ) : (
-        <div className="divide-y divide-[var(--hh-border)] border-b border-[var(--hh-border)]">
+        <div className="divide-y divide-[var(--hh-border)]">
           {servers.map(srv => {
             const st = statusMap.get(srv.id);
             const isConnected = st?.state === 'ready';
+            const stView = st ? formatMcpState(st.state, st.toolCount) : null;
             return (
               <div
                 key={srv.id}
@@ -289,36 +300,28 @@ export function McpSection() {
               >
                 <div className="flex items-start justify-between gap-3 flex-wrap">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2.5 flex-wrap">
-                      <span className="text-[13.5px] font-semibold">{srv.label || srv.id}</span>
-                      <span className="font-mono text-xs text-[var(--hh-text-tertiary)]">{srv.id} · {srv.transport.type}</span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[13px] font-semibold text-[var(--hh-text-primary)]">{srv.label || srv.id}</span>
                       <Badge tone={srv.trust === 'trusted' ? 'ok' : srv.trust === 'stale' ? 'warn' : 'neutral'}>
-                        {srv.trust === 'trusted' ? '已信任' : srv.trust === 'stale' ? '配置已变·待重审' : '未信任'}
+                        {srv.trust === 'trusted' ? '已信任' : srv.trust === 'stale' ? '待重审' : '未信任'}
                       </Badge>
-                      {st && (
-                        <Badge tone={st.state === 'ready' ? 'accent' : st.state === 'failed' ? 'err' : 'neutral'}>
-                          {st.state === 'ready' ? `已连接 · ${st.toolCount} 工具` : st.state}
-                        </Badge>
-                      )}
+                      {stView && <Badge tone={stView.tone}>{stView.label}</Badge>}
                     </div>
-                    <div className="mt-1 font-mono text-xs text-[var(--hh-text-secondary)] break-all">
+                    <div className="mt-1 font-mono text-[12px] text-[var(--hh-text-secondary)] break-all">
                       {srv.transport.type === 'stdio'
                         ? `${srv.transport.command} ${srv.transport.args.join(' ')}`
                         : srv.transport.url}
-                    </div>
-                    <div className="mt-0.5 font-mono text-[11px] text-[var(--hh-text-tertiary)]">
-                      指纹 {srv.fingerprint.slice(0, 16)}…
                     </div>
                   </div>
 
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {srv.trust !== 'trusted' ? (
                       <Button size="xs" variant="primary" disabled={busy} onClick={() => { void handleTrust(srv, true); }}>
-                        <ShieldCheck className="w-3.5 h-3.5" /> 信任此指纹
+                        <ShieldCheck className="w-3.5 h-3.5" /> 信任
                       </Button>
                     ) : (
                       <Button size="xs" variant="outline" disabled={busy} onClick={() => { void handleTrust(srv, false); }}>
-                        撤销信任
+                        取消信任
                       </Button>
                     )}
                     {selectedSessionId && srv.trust === 'trusted' && (
@@ -328,7 +331,7 @@ export function McpSection() {
                         </Button>
                       ) : (
                         <Button size="xs" variant="secondary" disabled={busy} onClick={() => { void handleConnect(srv.id); }}>
-                          连接会话
+                          连接
                         </Button>
                       )
                     )}
@@ -338,7 +341,7 @@ export function McpSection() {
                   </div>
                 </div>
                 {st?.error && (
-                  <div className="text-xs text-[var(--hh-err)] bg-[var(--hh-err-bg)] px-2.5 py-1.5 rounded-lg">
+                  <div className="text-[12px] text-[var(--hh-err)] bg-[var(--hh-err-bg)] px-3 py-1.5 rounded-[6px]">
                     {st.error.message}
                   </div>
                 )}
@@ -377,47 +380,51 @@ export function SkillsRulesSection() {
   const activatedSet = new Set(data?.activatedSkills.map(s => `${s.source}:${s.name}`) ?? []);
 
   return (
-    <div className="space-y-5" data-extensions-skills>
+    <div className="space-y-6" data-extensions-skills>
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold m-0">Skills 与项目规则（AGENTS.md）</h2>
-          <p className="text-xs text-[var(--hh-text-secondary)] mt-1 m-0">
-            只读观测当前工作区发现的指令文件层级、可用技能目录，以及当前会话已激活的技能。
+          <h2 className="text-[18px] font-semibold m-0 tracking-tight">技能与规则</h2>
+          <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
+            查看当前工作区已加载的规则文件与可用技能。
           </p>
         </div>
-        <Button size="sm" variant="ghost" onClick={() => { void load(); }}>
+        <Button size="sm" variant="ghost" onClick={() => { void load(); }} title="刷新">
           <RefreshCw className="w-3.5 h-3.5" />
         </Button>
       </div>
 
-      {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
-      {loading && !data && <div className="text-xs text-[var(--hh-text-tertiary)]">正在扫描规则与技能…</div>}
+      {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+      {loading && !data && <div className="text-[12px] text-[var(--hh-text-tertiary)]">正在扫描工作区…</div>}
 
       {data && (
         <>
-          <div className="py-2.5 border-y border-[var(--hh-border)] text-xs font-mono text-[var(--hh-text-secondary)] space-y-0.5">
-            <div><span className="text-[var(--hh-text-tertiary)]">工作目录 </span>{data.cwd}</div>
-            <div><span className="text-[var(--hh-text-tertiary)]">项目根   </span>{data.projectRoot}</div>
+          <div className="py-3 border-t border-b border-[var(--hh-border)] flex items-center justify-between gap-4 text-[12px]">
+            <span className="text-[var(--hh-text-tertiary)] shrink-0">当前项目</span>
+            <span className="font-mono text-[var(--hh-text-primary)] truncate" title={data.cwd}>
+              {pathBasename(data.cwd)}
+            </span>
           </div>
 
-          <section className="space-y-2">
-            <h3 className="text-[11px] font-semibold text-[var(--hh-text-tertiary)] uppercase tracking-wider m-0">
-              生效的项目规则 AGENTS.md ({data.agents.length})
+          <section className="space-y-2.5">
+            <h3 className="text-[13px] font-medium text-[var(--hh-text-primary)] m-0">
+              项目规则 · {data.agents.length}
             </h3>
             {data.agents.length === 0 ? (
-              <div className="py-4 text-xs text-[var(--hh-text-tertiary)]">
-                当前工作区未发现 AGENTS.md 规则文件。
+              <div className="py-3 text-[12px] text-[var(--hh-text-tertiary)]">
+                当前工作区未发现 AGENTS.md 规则文件
               </div>
             ) : (
-              <div className="divide-y divide-[var(--hh-border)] border-y border-[var(--hh-border)]">
+              <div className="divide-y divide-[var(--hh-border)] border-t border-[var(--hh-border)]">
                 {data.agents.map(file => (
-                  <div key={file.path} className="py-2.5 flex items-center justify-between gap-3">
+                  <div key={file.path} className="py-3 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2 min-w-0">
-                      <FileCode2 className="w-3.5 h-3.5 text-[var(--hh-accent)] shrink-0" />
-                      <span className="font-mono text-xs truncate">{file.path}</span>
+                      <FileCode2 className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                      <span className="font-mono text-[12px] text-[var(--hh-text-primary)] truncate" title={file.path}>
+                        {relativeToRoot(file.path, data.projectRoot)}
+                      </span>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0 text-[11px] text-[var(--hh-text-tertiary)] font-mono tabular-nums">
-                      <span>{file.scope}</span>
+                    <div className="flex items-center gap-2 shrink-0 text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
+                      <span>{formatAgentsScope(file.scope)}</span>
                       <span>·</span>
                       <span>{formatBytes(file.bytes)}</span>
                     </div>
@@ -427,16 +434,21 @@ export function SkillsRulesSection() {
             )}
           </section>
 
-          <section className="space-y-2">
-            <h3 className="text-[11px] font-semibold text-[var(--hh-text-tertiary)] uppercase tracking-wider m-0">
-              已发现 Skills ({data.skills.length}) · 当前已激活 ({data.activatedSkills.length})
+          <section className="space-y-2.5">
+            <h3 className="text-[13px] font-medium text-[var(--hh-text-primary)] m-0">
+              可用技能 · {data.skills.length}
+              {data.activatedSkills.length > 0 && (
+                <span className="ml-2 text-[12px] font-normal text-[var(--hh-text-tertiary)]">
+                  已启用 {data.activatedSkills.length}
+                </span>
+              )}
             </h3>
             {data.skills.length === 0 ? (
-              <div className="py-4 text-xs text-[var(--hh-text-tertiary)]">
-                未在 `.agents/skills`、`.agent/skills` 或用户配置目录中发现技能。
+              <div className="py-3 text-[12px] text-[var(--hh-text-tertiary)]">
+                未发现可用技能，可在工作区 .agents/skills 目录中添加
               </div>
             ) : (
-              <div className="divide-y divide-[var(--hh-border)] border-y border-[var(--hh-border)]">
+              <div className="divide-y divide-[var(--hh-border)] border-t border-[var(--hh-border)]">
                 {data.skills.map(skill => {
                   const isActivated = activatedSet.has(`${skill.source}:${skill.name}`);
                   return (
@@ -445,23 +457,21 @@ export function SkillsRulesSection() {
                       data-skill-card={skill.name}
                       className="py-3 flex items-start justify-between gap-4"
                     >
-                      <div className="min-w-0 space-y-0.5">
+                      <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-2">
                           <span className="font-mono text-[13px] font-semibold text-[var(--hh-text-primary)]">
                             /{skill.name}
                           </span>
-                          {isActivated && <Badge tone="accent">已激活</Badge>}
+                          {isActivated && <Badge tone="accent">已启用</Badge>}
                         </div>
-                        <p className="m-0 text-xs text-[var(--hh-text-secondary)]">
+                        <p className="m-0 text-[12px] text-[var(--hh-text-secondary)]">
                           {skill.description || '无描述'}
                         </p>
                         <div className="font-mono text-[11px] text-[var(--hh-text-tertiary)] truncate" title={skill.path}>
-                          {skill.path}
+                          {relativeToRoot(skill.path, data.projectRoot)}
                         </div>
                       </div>
-                      <span className="font-mono text-[11px] text-[var(--hh-text-tertiary)] shrink-0">
-                        {skill.source}
-                      </span>
+                      <Badge tone="neutral">{formatSkillSource(skill.source)}</Badge>
                     </div>
                   );
                 })}
@@ -498,7 +508,7 @@ export function HooksSection() {
     try {
       await updateHooksConfig({ enabled });
       await load();
-      setNotice(enabled ? '已启用 Hooks 生命周期执行' : '已关闭 Hooks（审批与沙箱约束仍继续生效）');
+      setNotice(enabled ? '已启用钩子规则' : '已关闭钩子规则');
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -516,7 +526,7 @@ export function HooksSection() {
         trusted,
       });
       await load();
-      setNotice(trusted ? '已信任当前项目 .helmharness/hooks.json 指纹' : '已撤销该项目 Hooks 信任');
+      setNotice(trusted ? '已信任当前项目配置' : '已取消信任该项目配置');
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -525,58 +535,57 @@ export function HooksSection() {
   };
 
   return (
-    <div className="space-y-5" data-extensions-hooks>
+    <div className="space-y-6" data-extensions-hooks>
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold m-0">Hooks 生命周期</h2>
-          <p className="text-xs text-[var(--hh-text-secondary)] mt-1 m-0">
-            覆盖 10 个运行生命周期事件，普通工具与 Code Mode 子调用共用拦截门禁。项目级配置须显式信任 SHA-256 指纹后方可执行。
+          <h2 className="text-[18px] font-semibold m-0 tracking-tight">钩子规则</h2>
+          <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
+            在工具执行前后自动运行自定义检查或脚本。
           </p>
         </div>
-        <Button size="sm" variant="ghost" onClick={() => { void load(); }}>
+        <Button size="sm" variant="ghost" onClick={() => { void load(); }} title="刷新">
           <RefreshCw className="w-3.5 h-3.5" />
         </Button>
       </div>
 
-      {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
-      {notice && <div role="status" className="text-xs text-[var(--hh-ok)]">{notice}</div>}
+      {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+      {notice && <div role="status" className="text-[12px] text-[var(--hh-ok)]">{notice}</div>}
 
       {status && (
-        <div className="divide-y divide-[var(--hh-border)] border-y border-[var(--hh-border)]">
+        <div className="divide-y divide-[var(--hh-border)] border-t border-[var(--hh-border)]">
           <div className="py-4 flex items-center justify-between gap-4">
             <div>
-              <div className="text-[13.5px] font-medium">启用 Hooks 生命周期引擎</div>
-              <div className="text-xs text-[var(--hh-text-secondary)] mt-0.5">
-                关闭后不会触发任何用户/项目 Hook 命令，Runtime 审批、沙箱和取消语义保持不变。
+              <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">启用钩子执行</div>
+              <div className="text-[12px] text-[var(--hh-text-tertiary)] mt-0.5">
+                关闭后不运行自定义脚本，原有审批与沙箱保护不变
               </div>
             </div>
             <Switch
-              aria-label="启用 Hooks 生命周期"
+              aria-label="启用钩子执行"
               checked={status.config.enabled}
               disabled={busy}
               onCheckedChange={checked => { void toggleEnabled(checked); }}
             />
           </div>
 
-          {/* Project Hooks Trust Section */}
           <section className="py-4 space-y-3">
             <div className="flex items-start justify-between gap-3 flex-wrap">
               <div>
-                <div className="text-[13.5px] font-medium flex items-center gap-2.5">
-                  <span>项目级配置（.helmharness/hooks.json）</span>
+                <div className="text-[13px] font-medium flex items-center gap-2">
+                  <span>项目配置</span>
                   {status.project?.exists ? (
                     status.project.trusted ? (
-                      <Badge tone="ok"><ShieldCheck className="w-3 h-3" /> 已信任</Badge>
+                      <Badge tone="ok">已信任</Badge>
                     ) : (
-                      <Badge tone="warn"><ShieldAlert className="w-3 h-3" /> 未信任·已拦截</Badge>
+                      <Badge tone="warn">未信任</Badge>
                     )
                   ) : (
-                    <Badge tone="neutral">未发现</Badge>
+                    <Badge tone="neutral">未配置</Badge>
                   )}
                 </div>
                 {status.project && (
-                  <div className="font-mono text-[11px] text-[var(--hh-text-tertiary)] mt-1 break-all">
-                    {status.project.configPath}
+                  <div className="font-mono text-[11px] text-[var(--hh-text-tertiary)] mt-1 truncate" title={status.project.configPath}>
+                    {relativeToRoot(status.project.configPath, status.project.projectRoot)}
                   </div>
                 )}
               </div>
@@ -584,35 +593,29 @@ export function HooksSection() {
               {status.project?.exists && status.project.valid && (
                 <div className="flex items-center gap-2">
                   {status.project.trusted ? (
-                    <Button size="xs" variant="outline" disabled={busy} onClick={() => { void toggleProjectTrust(false); }}>
-                      撤销信任
+                    <Button size="xs" variant="outline" data-trust-project-hooks disabled={busy} onClick={() => { void toggleProjectTrust(false); }}>
+                      取消信任
                     </Button>
                   ) : (
-                    <Button size="xs" variant="primary" disabled={busy} onClick={() => { void toggleProjectTrust(true); }}>
-                      信任当前 SHA-256 指纹
+                    <Button size="xs" variant="primary" data-trust-project-hooks disabled={busy} onClick={() => { void toggleProjectTrust(true); }}>
+                      信任项目配置
                     </Button>
                   )}
                 </div>
               )}
             </div>
 
-            {status.project?.fingerprint && (
-              <div className="font-mono text-[11px] text-[var(--hh-text-tertiary)] break-all">
-                SHA-256 · {status.project.fingerprint}
-              </div>
-            )}
-
             {status.project?.parseError && (
-              <div className="text-xs text-[var(--hh-err)]">配置解析失败：{status.project.parseError}</div>
+              <div className="text-[12px] text-[var(--hh-err)]">配置解析失败：{status.project.parseError}</div>
             )}
 
             {status.project && status.project.rules.length > 0 && (
               <div className="divide-y divide-[var(--hh-border)] border-t border-[var(--hh-border)] pt-1">
                 {status.project.rules.map(rule => (
-                  <div key={rule.id} className="py-2 text-xs flex items-center justify-between gap-2 flex-wrap">
+                  <div key={rule.id} className="py-2.5 text-[12px] flex items-center justify-between gap-2 flex-wrap">
                     <div className="min-w-0 flex items-center gap-2">
-                      <span className="font-medium">{rule.name || rule.id}</span>
-                      <Badge tone="accent">{rule.event}</Badge>
+                      <span className="font-medium text-[var(--hh-text-primary)]">{rule.name || rule.id}</span>
+                      <Badge tone="neutral">{rule.event}</Badge>
                       {rule.toolMatcher && <span className="font-mono text-[11px] text-[var(--hh-text-tertiary)]">{rule.toolMatcher}</span>}
                     </div>
                     <span className="font-mono text-[11px] text-[var(--hh-text-tertiary)] truncate max-w-xs">{rule.command}</span>
@@ -622,28 +625,27 @@ export function HooksSection() {
             )}
           </section>
 
-          {/* Recent Execution Audit Logs */}
-          <section className="py-4 space-y-2">
-            <h3 className="text-[11px] font-semibold text-[var(--hh-text-tertiary)] uppercase tracking-wider m-0">
-              最近执行日志 ({status.recentLogs.length})
+          <section className="py-4 space-y-2.5">
+            <h3 className="text-[13px] font-medium text-[var(--hh-text-primary)] m-0">
+              最近记录 · {status.recentLogs.length}
             </h3>
             {status.recentLogs.length === 0 ? (
-              <div className="py-3 text-xs text-[var(--hh-text-tertiary)]">暂无 Hook 执行记录。</div>
+              <div className="py-2 text-[12px] text-[var(--hh-text-tertiary)]">暂无执行记录</div>
             ) : (
               <div className="divide-y divide-[var(--hh-border)]">
-                {status.recentLogs.slice(0, 20).map(log => (
-                  <div key={log.executionId} className="py-2 text-xs flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Badge tone={log.blocked || log.outcome === 'error' || log.outcome === 'timeout' ? 'err' : log.outcome === 'untrusted_skipped' ? 'warn' : 'ok'}>
-                        {log.outcome}
-                      </Badge>
-                      <span className="font-mono font-medium">{log.event}</span>
-                      <span className="text-[var(--hh-text-secondary)] truncate">{log.hookId}</span>
-                      {log.toolName && <span className="font-mono text-[11px] text-[var(--hh-text-tertiary)]">({log.toolName})</span>}
+                {status.recentLogs.slice(0, 20).map(log => {
+                  const outcome = formatHookOutcome(log.blocked ? 'blocked' : log.outcome);
+                  return (
+                    <div key={log.executionId} className="py-2.5 text-[12px] flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Badge tone={outcome.tone}>{outcome.label}</Badge>
+                        <span className="font-mono text-[var(--hh-text-primary)]">{log.event}</span>
+                        <span className="text-[var(--hh-text-secondary)] truncate">{log.hookId}</span>
+                      </div>
+                      <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">{formatDuration(log.durationMs)}</span>
                     </div>
-                    <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">{formatDuration(log.durationMs)}</span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -667,24 +669,26 @@ export function ToolchainSection() {
       .catch(err => setError(describeError(err)));
   }, []);
 
+  const desktopMode = desktop ? formatDesktopMode(desktop.mode) : null;
+
   return (
-    <div className="space-y-5" data-extensions-toolchain>
+    <div className="space-y-6" data-extensions-toolchain>
       <div>
-        <h2 className="text-base font-semibold m-0">本地工具链与依赖健康状态</h2>
-        <p className="text-xs text-[var(--hh-text-secondary)] mt-1 m-0">
-          只读诊断文档处理 Worker（PDF / DOCX / XLSX / PPTX / LaTeX / OCR）及桌面辅助器就绪情况。
+        <h2 className="text-[18px] font-semibold m-0 tracking-tight">本地环境</h2>
+        <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
+          检测文档处理工具链与桌面辅助组件是否就绪。
         </p>
       </div>
-      {error && <div role="alert" className="text-xs text-[var(--hh-err)]">{error}</div>}
+      {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
 
       {caps && (
-        <div className="grid grid-cols-1 md:grid-cols-2 border-y border-[var(--hh-border)] md:divide-x divide-[var(--hh-border)]">
+        <div className="grid grid-cols-1 md:grid-cols-2 border-t border-[var(--hh-border)] md:divide-x divide-[var(--hh-border)]">
           <div className="py-4 md:pr-6 space-y-2.5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--hh-text-tertiary)]">命令行依赖</div>
+            <div className="text-[12px] font-medium text-[var(--hh-text-secondary)]">命令行工具</div>
             <div className="divide-y divide-[var(--hh-border)]">
               {Object.entries(caps.dependencies.commands).map(([name, ok]) => (
-                <div key={name} className="py-1.5 flex items-center justify-between text-xs">
-                  <span className="font-mono">{name}</span>
+                <div key={name} className="py-2 flex items-center justify-between text-[12px]">
+                  <span className="font-mono text-[var(--hh-text-primary)]">{name}</span>
                   {ok ? (
                     <span className="inline-flex items-center gap-1 text-[var(--hh-ok)]"><CheckCircle2 className="w-3.5 h-3.5" /> 可用</span>
                   ) : (
@@ -696,15 +700,15 @@ export function ToolchainSection() {
           </div>
 
           <div className="py-4 md:pl-6 border-t md:border-t-0 border-[var(--hh-border)] space-y-2.5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--hh-text-tertiary)]">Python 文档处理库</div>
+            <div className="text-[12px] font-medium text-[var(--hh-text-secondary)]">文档处理依赖</div>
             <div className="divide-y divide-[var(--hh-border)]">
               {Object.entries(caps.dependencies.pythonPackages).map(([name, ok]) => (
-                <div key={name} className="py-1.5 flex items-center justify-between text-xs">
-                  <span className="font-mono">{name}</span>
+                <div key={name} className="py-2 flex items-center justify-between text-[12px]">
+                  <span className="font-mono text-[var(--hh-text-primary)]">{name}</span>
                   {ok ? (
                     <span className="inline-flex items-center gap-1 text-[var(--hh-ok)]"><CheckCircle2 className="w-3.5 h-3.5" /> 可用</span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 text-[var(--hh-text-tertiary)]"><XCircle className="w-3.5 h-3.5" /> 缺失</span>
+                    <span className="inline-flex items-center gap-1 text-[var(--hh-text-tertiary)]"><XCircle className="w-3.5 h-3.5" /> 未安装</span>
                   )}
                 </div>
               ))}
@@ -713,75 +717,17 @@ export function ToolchainSection() {
         </div>
       )}
 
-      {desktop && (
-        <div className="py-4 border-b border-[var(--hh-border)] flex items-center justify-between gap-3">
+      {desktop && desktopMode && (
+        <div className="py-4 border-t border-[var(--hh-border)] flex items-center justify-between gap-3">
           <div>
-            <div className="text-[13.5px] font-medium">macOS 物理桌面控制器</div>
-            <div className="text-xs text-[var(--hh-text-secondary)] mt-0.5">
-              当前全局控制模式：<span className="font-mono">{desktop.mode}</span> · 活跃连接会话：{desktop.sessions.length}
+            <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">macOS 桌面控制</div>
+            <div className="text-[12px] text-[var(--hh-text-tertiary)] mt-0.5">
+              已连接 {desktop.sessions.length} 个会话
             </div>
           </div>
-          <Badge tone={desktop.mode === 'human' ? 'warn' : 'ok'}>{desktop.mode}</Badge>
+          <Badge tone={desktopMode.tone}>{desktopMode.label}</Badge>
         </div>
       )}
-    </div>
-  );
-}
-
-const EXT_TABS: readonly { readonly id: ExtensionsTab; readonly label: string; readonly icon: React.ReactNode }[] = [
-  { id: 'mcp', label: 'MCP 服务器', icon: <Plug className="w-4 h-4" /> },
-  { id: 'skills', label: 'Skills 与规则', icon: <Sparkles className="w-4 h-4" /> },
-  { id: 'hooks', label: 'Hooks 生命周期', icon: <Webhook className="w-4 h-4" /> },
-  { id: 'toolchain', label: '本地工具链', icon: <Wrench className="w-4 h-4" /> },
-];
-
-export function ExtensionsHub() {
-  const tab = useUiStore(s => s.extensionsTab);
-  const openView = useUiStore(s => s.openView);
-
-  return (
-    <div className="h-full flex flex-col bg-[var(--hh-bg-canvas)]" data-extensions-hub>
-      <header className="h-11 px-4 border-b border-[var(--hh-border)] flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3">
-          <Button size="xs" variant="ghost" data-back-to-chat onClick={() => openView('chat')}>
-            <ArrowLeft className="w-3.5 h-3.5" />
-            返回对话
-          </Button>
-          <span className="w-px h-3.5 bg-[var(--hh-border-strong)]" />
-          <h1 className="text-[13.5px] font-semibold m-0">扩展中心</h1>
-        </div>
-      </header>
-
-      <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-        <nav className="md:w-48 p-2.5 border-b md:border-b-0 md:border-r border-[var(--hh-border)] flex md:flex-col gap-0.5 overflow-x-auto no-scrollbar shrink-0">
-          {EXT_TABS.map(item => (
-            <button
-              key={item.id}
-              type="button"
-              data-ext-tab={item.id}
-              onClick={() => openView('extensions', item.id)}
-              className={clsx(
-                'flex items-center gap-2 px-2.5 py-1.5 rounded-[6px] text-[12.5px] whitespace-nowrap cursor-pointer',
-                tab === item.id
-                  ? 'bg-[var(--hh-bg-active)] text-[var(--hh-accent)] font-medium'
-                  : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]',
-              )}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
-          ))}
-        </nav>
-
-        <div className="flex-1 overflow-y-auto p-5 sm:p-7">
-          <div className="max-w-3xl">
-            {tab === 'mcp' && <McpSection />}
-            {tab === 'skills' && <SkillsRulesSection />}
-            {tab === 'hooks' && <HooksSection />}
-            {tab === 'toolchain' && <ToolchainSection />}
-          </div>
-        </div>
-      </div>
     </div>
   );
 }

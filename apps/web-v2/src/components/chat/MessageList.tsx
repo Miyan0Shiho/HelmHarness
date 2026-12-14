@@ -1,20 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Brain,
   ChevronRight,
-  Layers,
   AlertTriangle,
-  Sparkles,
   Target,
   FileText,
   X,
+  Copy,
+  Check,
+  ArrowDown,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import type { CompactionCheckpoint, HistoryMessage, SessionActivity } from '../../api/types.ts';
 import type { CompactionBanner, LiveToolEntry } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
-import { formatTokens } from '../../lib/format.ts';
-import { Badge, Button, ModalDialog } from '../ui/primitives.tsx';
+import { formatTokens, pathBasename } from '../../lib/format.ts';
+import { Badge, Button, HelmMark, ModalDialog } from '../ui/primitives.tsx';
 import { MarkdownView } from './MarkdownView.tsx';
 import { ToolTimeline, buildToolNodes } from './ToolTimeline.tsx';
 
@@ -38,21 +38,24 @@ function ReasoningBlock({
       <button
         type="button"
         onClick={() => setOpen(v => !v)}
-        className="inline-flex items-center gap-1.5 py-0.5 text-xs text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-secondary)] transition-colors cursor-pointer"
+        className="inline-flex items-center gap-1.5 py-0.5 text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-secondary)] transition-colors cursor-pointer"
       >
+        <HelmMark
+          size={13}
+          calibrating={streaming}
+          headingAngle={0}
+          className={streaming ? 'text-[var(--hh-accent)]' : 'text-[var(--hh-text-tertiary)]'}
+        />
+        <span>{streaming ? '正在思考…' : '思考过程'}</span>
         <ChevronRight
           className={clsx(
             'w-3 h-3 transition-transform duration-[var(--hh-dur-fast)]',
             open && 'rotate-90',
           )}
         />
-        <Brain className="w-3.5 h-3.5 opacity-80" />
-        <span>{streaming ? '正在思考…' : '思考过程'}</span>
-        {streaming && <span className="w-1.5 h-1.5 rounded-full bg-[var(--hh-accent)] hh-pulse-dot" />}
-        <span className="text-[11px] opacity-70 tabular-nums">· {text.length} 字</span>
       </button>
       {open && (
-        <div className="mt-1 ml-1.5 pl-3 border-l-2 border-[var(--hh-border-strong)] text-[12.5px] leading-relaxed text-[var(--hh-text-secondary)] whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
+        <div className="mt-1.5 ml-1.5 pl-3 border-l border-[var(--hh-border-strong)] text-[13px] leading-relaxed text-[var(--hh-text-secondary)] whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
           {text}
         </div>
       )}
@@ -64,20 +67,20 @@ function AutomationUserMessage({ content, label }: { readonly content: string; r
   const [expanded, setExpanded] = useState(false);
   return (
     <div className="flex justify-end">
-      <div className="max-w-[82%] rounded-2xl rounded-tr-sm border border-[var(--hh-accent-border)] bg-[var(--hh-accent-soft)] px-3.5 py-2 text-[13px]">
+      <div className="max-w-[82%] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-subtle)] px-3.5 py-2 text-[13px]">
         <div className="flex items-center gap-2">
           <Target className="w-3.5 h-3.5 text-[var(--hh-accent)] shrink-0" />
-          <span className="font-medium text-[var(--hh-accent)]">{label || '继续目标'}</span>
+          <span className="font-medium text-[var(--hh-text-primary)]">{label || '继续目标'}</span>
           <button
             type="button"
             onClick={() => setExpanded(v => !v)}
-            className="ml-2 text-[11.5px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] underline cursor-pointer"
+            className="ml-2 text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
           >
-            {expanded ? '收起指令' : '查看指令'}
+            {expanded ? '收起' : '查看指令'}
           </button>
         </div>
         {expanded && (
-          <div className="mt-2 pt-2 border-t border-[var(--hh-accent-border)] text-xs text-[var(--hh-text-secondary)] whitespace-pre-wrap break-words">
+          <div className="mt-2 pt-2 border-t border-[var(--hh-border)] text-[12px] text-[var(--hh-text-secondary)] whitespace-pre-wrap break-words">
             {content}
           </div>
         )}
@@ -94,17 +97,17 @@ function CompactionDivider({
   readonly onInspect: () => void;
 }) {
   return (
-    <div className="my-5 flex items-center gap-3" data-compaction-divider>
+    <div className="my-6 flex items-center gap-3" data-compaction-divider>
       <div className="flex-1 h-px bg-[var(--hh-border)]" />
       <button
         type="button"
         onClick={onInspect}
-        className="inline-flex items-center gap-2 px-2 py-0.5 text-xs text-[var(--hh-text-tertiary)] hover:text-[var(--hh-accent)] transition-colors cursor-pointer"
+        className="inline-flex items-center gap-2 px-2 py-0.5 text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] transition-colors cursor-pointer"
       >
-        <Layers className="w-3.5 h-3.5 text-[var(--hh-accent)]" />
-        <span className="font-medium">上下文已压缩</span>
-        <span className="tabular-nums text-[11px]">
-          {formatTokens(checkpoint.estimatedTokensBefore)} → {formatTokens(checkpoint.estimatedTokensAfter)} · 截断点 #{checkpoint.cutIndex}
+        <span aria-hidden="true" className="w-1.5 h-1.5 rotate-45 bg-[var(--hh-text-tertiary)] shrink-0" />
+        <span>已压缩上下文</span>
+        <span className="tabular-nums text-[11px] opacity-80">
+          {formatTokens(checkpoint.estimatedTokensBefore)} → {formatTokens(checkpoint.estimatedTokensAfter)}
         </span>
       </button>
       <div className="flex-1 h-px bg-[var(--hh-border)]" />
@@ -112,7 +115,37 @@ function CompactionDivider({
   );
 }
 
+function CopyMessageButton({ content }: { readonly content: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch { /* ignore */ }
+  };
+  return (
+    <button
+      type="button"
+      onClick={() => { void copy(); }}
+      title="复制回复"
+      className="opacity-0 group-hover/msg:opacity-100 focus:opacity-100 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-opacity cursor-pointer"
+    >
+      {copied ? <Check className="w-3 h-3 text-[var(--hh-ok)]" /> : <Copy className="w-3 h-3" />}
+      <span>{copied ? '已复制' : '复制'}</span>
+    </button>
+  );
+}
+
+const QUICK_STARTERS = [
+  { label: '梳理项目结构', prompt: '先浏览当前工作区的目录结构，总结核心模块和入口文件。' },
+  { label: '审查未提交改动', prompt: '检查当前工作区的未提交代码变更，指出潜在风险与边界问题。' },
+  { label: '规划修改方案', prompt: '先阅读相关代码，提出最小可行修改方案，待我确认后再修改。' },
+] as const;
+
 export function MessageList({
+  sessionId,
+  workspacePath,
   messages,
   checkpoint,
   activity,
@@ -126,6 +159,8 @@ export function MessageList({
   onClearSteerNotice,
   onPromptSuggestion,
 }: {
+  readonly sessionId: string | null;
+  readonly workspacePath?: string;
   readonly messages: readonly HistoryMessage[];
   readonly checkpoint: CompactionCheckpoint | null;
   readonly activity: SessionActivity;
@@ -142,9 +177,12 @@ export function MessageList({
   const density = useUiStore(s => s.density);
   const summaryOpen = useUiStore(s => s.compactionSummaryOpen);
   const setSummaryOpen = useUiStore(s => s.setCompactionSummaryOpen);
+  const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
+
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
+  const [showScrollBtn, setShowScrollBtn] = useState(false);
 
   const toolResultMap = useMemo(() => {
     const map = new Map<string, Extract<HistoryMessage, { role: 'tool' }>>();
@@ -165,9 +203,15 @@ export function MessageList({
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     stickBottomRef.current = distance < 96;
+    setShowScrollBtn(distance > 180);
   };
 
-  // Orphan live tools not yet attached to a persisted assistant message
+  const scrollToBottom = () => {
+    stickBottomRef.current = true;
+    setShowScrollBtn(false);
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  };
+
   const attachedToolIds = useMemo(() => {
     const set = new Set<string>();
     for (const m of messages) {
@@ -193,174 +237,179 @@ export function MessageList({
   }, [liveTools, attachedToolIds]);
 
   const isRunning = activity.kind === 'run';
+  const handleOpenFile = sessionId ? (relPath: string) => openWorkspaceFile(sessionId, relPath) : undefined;
+  const workspaceLabel = workspacePath ? pathBasename(workspacePath) : 'HelmHarness';
 
   return (
-    <div
-      ref={containerRef}
-      onScroll={handleScroll}
-      data-message-list
-      className="flex-1 overflow-y-auto px-4 sm:px-6 py-5"
-    >
-      <div className={clsx('mx-auto w-full max-w-[820px]', density === 'compact' ? 'space-y-3.5' : 'space-y-5')}>
-        {messages.length === 0 && !isRunning && (
-          <div className="pt-14 pb-6 max-w-lg mx-auto hh-animate-in">
-            <div className="flex items-center gap-2 text-xs font-medium text-[var(--hh-accent)] mb-2">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>HelmHarness</span>
+    <div className="relative flex-1 min-h-0 flex flex-col">
+      <div
+        ref={containerRef}
+        onScroll={handleScroll}
+        data-message-list
+        className="flex-1 overflow-y-auto px-4 sm:px-6 py-5"
+      >
+        <div className={clsx('mx-auto w-full max-w-[800px]', density === 'compact' ? 'space-y-4' : 'space-y-6')}>
+          {/* Restrained Instrument Empty State — zero Sparkles, zero template walls of text */}
+          {messages.length === 0 && !isRunning && (
+            <div className="pt-20 pb-8 flex flex-col items-center text-center hh-animate-in">
+              <HelmMark size={28} className="text-[var(--hh-text-primary)] mb-3.5" />
+              <h2 className="text-[18px] font-semibold text-[var(--hh-text-primary)] m-0 tracking-tight">
+                {workspaceLabel}
+              </h2>
+              <p className="text-[13px] text-[var(--hh-text-tertiary)] mt-1.5 mb-0">
+                准备就绪，输入任务即可开始
+              </p>
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+                {QUICK_STARTERS.map(item => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    onClick={() => onPromptSuggestion(item.prompt)}
+                    className="h-8 px-3 rounded-[6px] border border-[var(--hh-border)] bg-[var(--hh-bg-surface)] text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:border-[var(--hh-border-strong)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
             </div>
-            <h2 className="text-[19px] font-semibold text-[var(--hh-text-primary)] m-0 tracking-tight">
-              开始一项新任务
-            </h2>
-            <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1.5">
-              输入需求、拖拽或粘贴文件；输入 <code className="px-1 py-0.5 rounded bg-[var(--hh-bg-subtle)] text-xs">@</code> 引用工作区文件，<code className="px-1 py-0.5 rounded bg-[var(--hh-bg-subtle)] text-xs">/</code> 调用指令与技能。
-            </p>
-            <div className="mt-6 divide-y divide-[var(--hh-border)] border-t border-b border-[var(--hh-border)]">
-              {[
-                { title: '阅读并梳理项目结构', prompt: '先帮我浏览当前工作区的目录结构，总结核心模块和入口文件。' },
-                { title: '审查当前未提交改动', prompt: '检查当前工作区的未提交代码变更，重点指出潜在边界问题与风险。' },
-                { title: '处理文档并生成成果', prompt: '查看我上传的文件或工作区文档，提取关键信息并生成结构化报告。' },
-                { title: '规划并分步实现功能', prompt: '先阅读相关代码，提出最小可行修改方案，待我确认后再动手改。' },
-              ].map(item => (
-                <button
-                  key={item.title}
-                  type="button"
-                  onClick={() => onPromptSuggestion(item.prompt)}
-                  className="group w-full py-2.5 px-1 flex items-center justify-between gap-4 text-left hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
-                >
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-[var(--hh-text-primary)] group-hover:text-[var(--hh-accent)] transition-colors">{item.title}</div>
-                    <div className="text-xs text-[var(--hh-text-tertiary)] truncate mt-0.5">{item.prompt}</div>
-                  </div>
-                  <ChevronRight className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] group-hover:text-[var(--hh-accent)] shrink-0" />
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+          )}
 
-        {messages.map((msg, index) => {
-          const showCheckpointBefore = checkpoint !== null && checkpoint.cutIndex === index;
-          return (
-            <div key={`msg-${index}`}>
-              {showCheckpointBefore && (
-                <CompactionDivider checkpoint={checkpoint} onInspect={() => setSummaryOpen(true)} />
-              )}
+          {messages.map((msg, index) => {
+            const showCheckpointBefore = checkpoint !== null && checkpoint.cutIndex === index;
+            return (
+              <div key={`msg-${index}`}>
+                {showCheckpointBefore && (
+                  <CompactionDivider checkpoint={checkpoint} onInspect={() => setSummaryOpen(true)} />
+                )}
 
-              {msg.role === 'user' && (
-                msg.origin?.kind === 'automation' ? (
-                  <AutomationUserMessage content={msg.content} label={msg.origin.label} />
-                ) : (
-                  <div className="flex justify-end" data-message-role="user">
-                    <div className="max-w-[82%] rounded-[12px] bg-[var(--hh-bg-subtle)] px-3.5 py-2 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
-                      {msg.content}
+                {msg.role === 'user' && (
+                  msg.origin?.kind === 'automation' ? (
+                    <AutomationUserMessage content={msg.content} label={msg.origin.label} />
+                  ) : (
+                    <div className="flex justify-end" data-message-role="user">
+                      <div className="max-w-[82%] rounded-[12px] bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)] px-3.5 py-2 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
+                        {msg.content}
+                      </div>
+                    </div>
+                  )
+                )}
+
+                {msg.role === 'assistant' && (
+                  <div className="group/msg space-y-1.5" data-message-role="assistant">
+                    {msg.reasoning && <ReasoningBlock text={msg.reasoning} />}
+                    {msg.content && (
+                      <div className="py-0.5">
+                        <MarkdownView content={msg.content} />
+                      </div>
+                    )}
+                    {msg.toolCalls.length > 0 && (
+                      <ToolTimeline
+                        nodes={buildToolNodes(msg.toolCalls, toolResultMap, liveTools)}
+                        onOpenFile={handleOpenFile}
+                      />
+                    )}
+                    <div className="flex items-center gap-2 pt-0.5 min-h-[20px]">
+                      {msg.finishReason === 'cancelled' && (
+                        <Badge tone="neutral">已停止</Badge>
+                      )}
+                      {msg.content && <CopyMessageButton content={msg.content} />}
                     </div>
                   </div>
-                )
-              )}
+                )}
+              </div>
+            );
+          })}
 
-              {msg.role === 'assistant' && (
-                <div className="space-y-1.5" data-message-role="assistant">
-                  {msg.reasoning && <ReasoningBlock text={msg.reasoning} />}
-                  {msg.content && (
-                    <div className="py-0.5">
-                      <MarkdownView content={msg.content} />
-                    </div>
-                  )}
-                  {msg.toolCalls.length > 0 && (
-                    <ToolTimeline nodes={buildToolNodes(msg.toolCalls, toolResultMap, liveTools)} />
-                  )}
-                  {msg.finishReason === 'cancelled' && (
-                    <div className="pt-1">
-                      <Badge tone="neutral">已停止 · 保留部分输出</Badge>
-                    </div>
-                  )}
+          {checkpoint !== null && checkpoint.cutIndex >= messages.length && (
+            <CompactionDivider checkpoint={checkpoint} onInspect={() => setSummaryOpen(true)} />
+          )}
+
+          {/* Active streaming output */}
+          {(streamingReasoning || streamingContent || orphanLiveNodes.length > 0 || isRunning) && (
+            <div className="space-y-1.5" data-streaming-turn>
+              {streamingReasoning && <ReasoningBlock text={streamingReasoning} streaming />}
+              {streamingContent && (
+                <div className="py-0.5">
+                  <MarkdownView content={streamingContent} />
+                </div>
+              )}
+              {orphanLiveNodes.length > 0 && (
+                <ToolTimeline nodes={orphanLiveNodes} onOpenFile={handleOpenFile} />
+              )}
+              {isRunning && !streamingContent && !streamingReasoning && orphanLiveNodes.length === 0 && (
+                <div className="flex items-center gap-2 py-2 text-[12px] text-[var(--hh-text-secondary)]">
+                  <HelmMark size={15} calibrating className="text-[var(--hh-accent)]" />
+                  <span>
+                    {activity.kind === 'run' && activity.run.status === 'awaiting_approval'
+                      ? '等待确认操作…'
+                      : '思考中…'}
+                  </span>
                 </div>
               )}
             </div>
-          );
-        })}
+          )}
 
-        {/* Checkpoint at end of current messages */}
-        {checkpoint !== null && checkpoint.cutIndex >= messages.length && (
-          <CompactionDivider checkpoint={checkpoint} onInspect={() => setSummaryOpen(true)} />
-        )}
-
-        {/* Active streaming output */}
-        {(streamingReasoning || streamingContent || orphanLiveNodes.length > 0 || isRunning) && (
-          <div className="space-y-1.5" data-streaming-turn>
-            {streamingReasoning && <ReasoningBlock text={streamingReasoning} streaming />}
-            {streamingContent && (
-              <div className="py-0.5">
-                <MarkdownView content={streamingContent} />
-              </div>
-            )}
-            {orphanLiveNodes.length > 0 && <ToolTimeline nodes={orphanLiveNodes} />}
-            {isRunning && !streamingContent && !streamingReasoning && orphanLiveNodes.length === 0 && (
-              <div className="flex items-center gap-2 py-2 text-xs text-[var(--hh-text-secondary)]">
-                <span className="w-2 h-2 rounded-full bg-[var(--hh-accent)] hh-pulse-dot" />
-                <span>
-                  {activity.kind === 'run' && activity.run.status === 'awaiting_approval'
-                    ? '等待你在下方确认工具授权…'
-                    : '模型思考与调度中…'}
-                </span>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Steer notice */}
-        {steerNotice && (
-          <div
-            role="status"
-            data-steer-notice
-            className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-[var(--hh-accent-border)] bg-[var(--hh-accent-soft)] text-xs text-[var(--hh-accent)]"
-          >
-            <span>{steerNotice}</span>
-            <button type="button" onClick={onClearSteerNotice} className="cursor-pointer opacity-75 hover:opacity-100">
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Compaction status banner (color-coded by outcome!) */}
-        {compactionBanner && (
-          <div
-            role="status"
-            data-compaction-banner={compactionBanner.tone}
-            className={clsx(
-              'flex items-center justify-between gap-2 px-3.5 py-2 rounded-lg border text-xs',
-              compactionBanner.tone === 'completed' && 'bg-[var(--hh-ok-bg)] border-[var(--hh-ok-border)] text-[var(--hh-ok)]',
-              compactionBanner.tone === 'running' && 'bg-[var(--hh-accent-soft)] border-[var(--hh-accent-border)] text-[var(--hh-accent)]',
-              compactionBanner.tone === 'skipped' && 'bg-[var(--hh-warn-bg)] border-[var(--hh-warn-border)] text-[var(--hh-warn)]',
-              compactionBanner.tone === 'cancelled' && 'bg-[var(--hh-bg-subtle)] border-[var(--hh-border-strong)] text-[var(--hh-text-secondary)]',
-              compactionBanner.tone === 'failed' && 'bg-[var(--hh-err-bg)] border-[var(--hh-err-border)] text-[var(--hh-err)]',
-            )}
-          >
-            <span className="flex items-center gap-2">
-              <Layers className="w-3.5 h-3.5 shrink-0" />
-              <span>{compactionBanner.text}</span>
-            </span>
-            {compactionBanner.tone !== 'running' && (
-              <button type="button" onClick={onClearCompactionBanner} className="cursor-pointer opacity-75 hover:opacity-100">
+          {steerNotice && (
+            <div
+              role="status"
+              data-steer-notice
+              className="flex items-center justify-between gap-2 px-3 py-2 rounded-[8px] border border-[var(--hh-accent-border)] bg-[var(--hh-accent-soft)] text-[12px] text-[var(--hh-accent)]"
+            >
+              <span>{steerNotice}</span>
+              <button type="button" onClick={onClearSteerNotice} className="cursor-pointer opacity-75 hover:opacity-100">
                 <X className="w-3.5 h-3.5" />
               </button>
-            )}
-          </div>
-        )}
+            </div>
+          )}
 
-        {/* Run error alert */}
-        {lastRunError && (
-          <div
-            role="alert"
-            className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border border-[var(--hh-err-border)] bg-[var(--hh-err-bg)] text-xs text-[var(--hh-err)]"
-          >
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-            <div className="break-words">{lastRunError}</div>
-          </div>
-        )}
+          {compactionBanner && (
+            <div
+              role="status"
+              data-compaction-banner={compactionBanner.tone}
+              className={clsx(
+                'flex items-center justify-between gap-2 px-3.5 py-2 rounded-[8px] border text-[12px]',
+                compactionBanner.tone === 'completed' && 'bg-[var(--hh-ok-bg)] border-[var(--hh-ok-border)] text-[var(--hh-ok)]',
+                compactionBanner.tone === 'running' && 'bg-[var(--hh-accent-soft)] border-[var(--hh-accent-border)] text-[var(--hh-accent)]',
+                compactionBanner.tone === 'skipped' && 'bg-[var(--hh-warn-bg)] border-[var(--hh-warn-border)] text-[var(--hh-warn)]',
+                compactionBanner.tone === 'cancelled' && 'bg-[var(--hh-bg-subtle)] border-[var(--hh-border-strong)] text-[var(--hh-text-secondary)]',
+                compactionBanner.tone === 'failed' && 'bg-[var(--hh-err-bg)] border-[var(--hh-err-border)] text-[var(--hh-err)]',
+              )}
+            >
+              <span>{compactionBanner.text}</span>
+              {compactionBanner.tone !== 'running' && (
+                <button type="button" onClick={onClearCompactionBanner} className="cursor-pointer opacity-75 hover:opacity-100">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
 
-        <div ref={bottomRef} className="h-2" />
+          {lastRunError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-[8px] border border-[var(--hh-err-border)] bg-[var(--hh-err-bg)] text-[12px] text-[var(--hh-err)]"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="break-words">{lastRunError}</div>
+            </div>
+          )}
+
+          <div ref={bottomRef} className="h-2" />
+        </div>
       </div>
+
+      {/* Floating Scroll-to-Bottom Button */}
+      {showScrollBtn && (
+        <button
+          type="button"
+          onClick={scrollToBottom}
+          aria-label="回到底部"
+          title="回到底部"
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center justify-center w-8 h-8 rounded-full border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] shadow-[var(--hh-shadow-md)] cursor-pointer transition-colors hh-animate-in"
+        >
+          <ArrowDown className="w-4 h-4" />
+        </button>
+      )}
 
       {/* Compaction Summary Viewer Modal */}
       <ModalDialog
@@ -369,19 +418,19 @@ export function MessageList({
         title="上下文压缩摘要"
         description={
           checkpoint
-            ? `覆盖前 ${checkpoint.coveredMessages} 条消息 · 估算 ${formatTokens(checkpoint.estimatedTokensBefore)} → ${formatTokens(checkpoint.estimatedTokensAfter)} tokens`
+            ? `整理前 ${checkpoint.coveredMessages} 条消息 · ${formatTokens(checkpoint.estimatedTokensBefore)} → ${formatTokens(checkpoint.estimatedTokensAfter)} tokens`
             : undefined
         }
         maxWidth="max-w-2xl"
         footer={<Button onClick={() => setSummaryOpen(false)}>关闭</Button>}
       >
         {checkpoint && (
-          <div className="space-y-2">
-            <div className="flex items-center gap-1.5 text-xs text-[var(--hh-text-tertiary)]">
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-1.5 text-[12px] text-[var(--hh-text-tertiary)]">
               <FileText className="w-3.5 h-3.5" />
-              <span>检查点 ID：{checkpoint.checkpointId}</span>
+              <span>摘要内容</span>
             </div>
-            <div className="p-3.5 rounded-lg border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)]/50">
+            <div className="p-3.5 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)]">
               <MarkdownView content={checkpoint.summary} />
             </div>
           </div>

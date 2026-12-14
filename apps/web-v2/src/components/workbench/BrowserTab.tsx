@@ -136,16 +136,15 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
 
   return (
     <div className="h-full flex flex-col" data-browser-tab>
-      {/* Toolbar */}
-      <div className="p-2.5 border-b border-[var(--hh-border)] space-y-2 shrink-0">
+      <div className="px-3 py-2.5 border-b border-[var(--hh-border)] space-y-2 shrink-0">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5">
             <Badge tone={status === 'ready' ? 'ok' : status === 'failed' ? 'err' : 'neutral'}>
               {status === 'ready' ? '已启动' : status === 'starting' ? '启动中' : status === 'failed' ? '异常' : '未启动'}
             </Badge>
             {status === 'ready' && (
-              <Badge tone={isHuman ? 'warn' : 'accent'}>
-                {isHuman ? '人类接管中' : 'Agent 控制'}
+              <Badge tone={isHuman ? 'warn' : 'neutral'}>
+                {isHuman ? '人工接管' : 'Agent 控制'}
               </Badge>
             )}
           </div>
@@ -179,7 +178,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
               type="button"
               disabled={!isHuman || busy}
               onClick={() => { void act({ kind: 'back' }); }}
-              className="p-1.5 rounded-md hover:bg-[var(--hh-bg-hover)] disabled:opacity-40 cursor-pointer"
+              className="p-1.5 rounded-[6px] hover:bg-[var(--hh-bg-hover)] disabled:opacity-40 cursor-pointer"
               title="后退"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -188,7 +187,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
               type="button"
               disabled={!isHuman || busy}
               onClick={() => { void act({ kind: 'forward' }); }}
-              className="p-1.5 rounded-md hover:bg-[var(--hh-bg-hover)] disabled:opacity-40 cursor-pointer"
+              className="p-1.5 rounded-[6px] hover:bg-[var(--hh-bg-hover)] disabled:opacity-40 cursor-pointer"
               title="前进"
             >
               <ArrowRight className="w-3.5 h-3.5" />
@@ -197,7 +196,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
               type="button"
               disabled={!isHuman || busy}
               onClick={() => { void act({ kind: 'reload' }); }}
-              className="p-1.5 rounded-md hover:bg-[var(--hh-bg-hover)] disabled:opacity-40 cursor-pointer"
+              className="p-1.5 rounded-[6px] hover:bg-[var(--hh-bg-hover)] disabled:opacity-40 cursor-pointer"
               title="刷新"
             >
               <RotateCw className="w-3.5 h-3.5" />
@@ -213,13 +212,13 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
                 }
               }}
               placeholder="输入网址并按 Enter…"
-              className="h-7 text-xs font-mono flex-1"
+              className="h-7 text-[12px] font-mono flex-1"
             />
             <button
               type="button"
               onClick={() => setFitMode(m => (m === 'fit' ? 'actual' : 'fit'))}
-              title={fitMode === 'fit' ? '切换 100% 原始尺寸' : '自适应画布'}
-              className="p-1.5 rounded-md hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-secondary)] cursor-pointer"
+              title={fitMode === 'fit' ? '原始尺寸' : '适应窗口'}
+              className="p-1.5 rounded-[6px] hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-secondary)] cursor-pointer"
             >
               {fitMode === 'fit' ? <Maximize2 className="w-3.5 h-3.5" /> : <Minimize2 className="w-3.5 h-3.5" />}
             </button>
@@ -227,9 +226,8 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         )}
       </div>
 
-      {error && <div role="alert" className="px-3 py-1.5 text-xs text-[var(--hh-err)] border-b border-[var(--hh-border)]">{error}</div>}
+      {error && <div role="alert" className="px-3 py-1.5 text-[12px] text-[var(--hh-err)] border-b border-[var(--hh-border)]">{error}</div>}
 
-      {/* Viewport Canvas */}
       <div
         tabIndex={0}
         onKeyDown={handleKeyDown}
@@ -239,20 +237,20 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
           <img
             ref={imgRef}
             src={frameUrl}
-            alt={view?.title || '受控浏览器画面'}
+            alt={view?.title || '浏览器画面'}
             onClick={handleCanvasClick}
-            className={`rounded border border-[var(--hh-border)] shadow-sm ${
+            className={`rounded-[6px] border border-[var(--hh-border)] shadow-[var(--hh-shadow-sm)] ${
               isHuman ? 'cursor-crosshair' : 'cursor-default'
             } ${fitMode === 'fit' ? 'max-w-full max-h-full object-contain' : 'max-w-none'}`}
           />
         ) : (
-          <div className="text-center space-y-2 max-w-xs px-4">
-            <Globe className="w-8 h-8 text-[var(--hh-text-tertiary)] mx-auto opacity-60" />
-            <div className="text-xs font-medium text-[var(--hh-text-secondary)]">
-              {status === 'ready' ? '等待画面帧…' : '本会话共享浏览器未启动'}
+          <div className="text-center space-y-2 max-w-[240px] px-4">
+            <Globe className="w-7 h-7 text-[var(--hh-text-tertiary)] mx-auto opacity-55" />
+            <div className="text-[12px] font-medium text-[var(--hh-text-secondary)]">
+              {status === 'ready' ? '等待画面…' : '共享浏览器未启动'}
             </div>
-            <p className="text-[11.5px] text-[var(--hh-text-tertiary)] m-0">
-              启动后与 Agent 共享同一受控 Chrome 实例、标签页与 Cookie。点击「接管操作」可直接点击或输入登录信息。
+            <p className="text-[12px] text-[var(--hh-text-tertiary)] m-0">
+              启动后可与 Agent 共用同一页面，随时接管登录或操作。
             </p>
           </div>
         )}

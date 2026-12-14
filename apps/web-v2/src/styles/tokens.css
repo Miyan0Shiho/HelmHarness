@@ -1,56 +1,62 @@
-/* HelmHarness v0.4.0 — Precision Architectural Ledger Tokens */
+/* HelmHarness v0.4.0 — Monochrome Precision Instrument Tokens (Option A) */
 
 :root {
-  /* 3-Plane Surface System (no box-inside-box borders) */
-  --hh-bg-canvas: #fcfbf9;       /* Reading & main work plane */
-  --hh-bg-surface: #ffffff;      /* Elevated focal deck (Composer, Popover, Modal) */
-  --hh-bg-subtle: #f4f3ef;       /* Navigation chrome & subtle tonal plane */
-  --hh-bg-muted: #eae8e2;        /* Pressed / code inline tint */
-  --hh-bg-hover: rgba(24, 24, 27, 0.045);
-  --hh-bg-active: rgba(15, 98, 117, 0.08);
+  /* Surface Hierarchy — Clean Neutral Paper & Architectural Slate */
+  --hh-bg-canvas: #ffffff;
+  --hh-bg-surface: #ffffff;
+  --hh-bg-elevated: #ffffff;
+  --hh-bg-subtle: #f7f7f8;
+  --hh-bg-muted: #ededf0;
+  --hh-bg-hover: rgba(17, 17, 19, 0.045);
+  --hh-bg-active: rgba(17, 17, 19, 0.075);
 
   /* Hairlines */
-  --hh-border: rgba(24, 24, 27, 0.085);
-  --hh-border-strong: rgba(24, 24, 27, 0.15);
-  --hh-border-focus: #0f6275;
+  --hh-border: rgba(17, 17, 19, 0.08);
+  --hh-border-strong: rgba(17, 17, 19, 0.145);
+  --hh-border-focus: #18181b;
 
   /* Ink Hierarchy */
-  --hh-text-primary: #18181b;
+  --hh-text-primary: #111113;
   --hh-text-secondary: #52525b;
-  --hh-text-tertiary: #8a8a93;
+  --hh-text-tertiary: #8e8e98;
   --hh-text-inverse: #ffffff;
 
-  /* Signature Accent — Restrained Helm Teal */
-  --hh-accent: #0f6275;
-  --hh-accent-hover: #0b4f5f;
-  --hh-accent-soft: rgba(15, 98, 117, 0.085);
-  --hh-accent-border: rgba(15, 98, 117, 0.25);
+  /* Primary Monochrome Action — Crisp Charcoal */
+  --hh-primary: #18181b;
+  --hh-primary-hover: #2c2c31;
+  --hh-primary-fg: #ffffff;
 
-  /* Semantic Status (used as tiny dots & crisp text, not heavy pill boxes) */
+  /* Restrained Maritime Instrument Accent (links, active heading needle, micro-ticks only) */
+  --hh-accent: #2c5e74;
+  --hh-accent-hover: #214a5c;
+  --hh-accent-soft: rgba(44, 94, 116, 0.08);
+  --hh-accent-border: rgba(44, 94, 116, 0.24);
+
+  /* Semantic Status — Used sparingly for true state feedback */
   --hh-ok: #15803d;
-  --hh-ok-bg: rgba(21, 128, 61, 0.07);
-  --hh-ok-border: rgba(21, 128, 61, 0.2);
+  --hh-ok-bg: rgba(21, 128, 61, 0.08);
+  --hh-ok-border: rgba(21, 128, 61, 0.22);
 
-  --hh-warn: #b45309;
-  --hh-warn-bg: rgba(180, 83, 9, 0.07);
-  --hh-warn-border: rgba(180, 83, 9, 0.24);
+  --hh-warn: #a16207;
+  --hh-warn-bg: rgba(161, 98, 7, 0.085);
+  --hh-warn-border: rgba(161, 98, 7, 0.24);
 
   --hh-err: #be123c;
-  --hh-err-bg: rgba(190, 18, 60, 0.065);
+  --hh-err-bg: rgba(190, 18, 60, 0.075);
   --hh-err-border: rgba(190, 18, 60, 0.22);
 
-  --hh-reason: #6d6a7c;
-  --hh-reason-bg: rgba(109, 106, 124, 0.06);
-  --hh-reason-border: rgba(109, 106, 124, 0.2);
+  --hh-reason: #686876;
+  --hh-reason-bg: rgba(104, 104, 118, 0.06);
+  --hh-reason-border: rgba(104, 104, 118, 0.2);
 
   /* Code Surfaces */
-  --hh-code-bg: #f6f5f2;
-  --hh-code-header: #efede8;
+  --hh-code-bg: #f7f7f9;
+  --hh-code-header: #f0f0f3;
 
   /* Restrained Elevation */
-  --hh-shadow-sm: 0 1px 2px rgba(24, 24, 27, 0.04);
-  --hh-shadow-md: 0 8px 24px -6px rgba(24, 24, 27, 0.08), 0 2px 6px -2px rgba(24, 24, 27, 0.04);
-  --hh-shadow-lg: 0 20px 44px -10px rgba(24, 24, 27, 0.14), 0 4px 12px -4px rgba(24, 24, 27, 0.06);
+  --hh-shadow-sm: 0 1px 2px rgba(17, 17, 19, 0.045);
+  --hh-shadow-md: 0 8px 24px -6px rgba(17, 17, 19, 0.09), 0 2px 6px -2px rgba(17, 17, 19, 0.04);
+  --hh-shadow-lg: 0 20px 44px -10px rgba(17, 17, 19, 0.14), 0 4px 12px -4px rgba(17, 17, 19, 0.06);
 
   /* Typography */
   --hh-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
@@ -64,49 +70,57 @@
 }
 
 :root[data-theme='dark'] {
-  --hh-bg-canvas: #0d0f13;
-  --hh-bg-surface: #14171e;
-  --hh-bg-subtle: #11141a;
-  --hh-bg-muted: #1d212b;
-  --hh-bg-hover: rgba(241, 243, 245, 0.05);
-  --hh-bg-active: rgba(56, 163, 184, 0.13);
+  /* True 4-Tier Breathable Dark Slate (no pitch-black collapse) */
+  --hh-bg-canvas: #111216;
+  --hh-bg-subtle: #16181e;
+  --hh-bg-surface: #1b1e25;
+  --hh-bg-elevated: #22252e;
+  --hh-bg-muted: #272b35;
+  --hh-bg-hover: rgba(255, 255, 255, 0.055);
+  --hh-bg-active: rgba(255, 255, 255, 0.095);
 
-  --hh-border: rgba(241, 243, 245, 0.08);
-  --hh-border-strong: rgba(241, 243, 245, 0.15);
-  --hh-border-focus: #38a3b8;
+  --hh-border: rgba(255, 255, 255, 0.08);
+  --hh-border-strong: rgba(255, 255, 255, 0.15);
+  --hh-border-focus: #e4e4e7;
 
-  --hh-text-primary: #eceef2;
-  --hh-text-secondary: #98a0b0;
-  --hh-text-tertiary: #656d7e;
-  --hh-text-inverse: #071215;
+  --hh-text-primary: #f1f2f5;
+  --hh-text-secondary: #9da3b0;
+  --hh-text-tertiary: #6d7484;
+  --hh-text-inverse: #111216;
 
-  --hh-accent: #38a3b8;
-  --hh-accent-hover: #4bb6ca;
-  --hh-accent-soft: rgba(56, 163, 184, 0.12);
-  --hh-accent-border: rgba(56, 163, 184, 0.28);
+  /* Primary Monochrome Action — Soft White */
+  --hh-primary: #eceef2;
+  --hh-primary-hover: #ffffff;
+  --hh-primary-fg: #111216;
 
-  --hh-ok: #34d399;
-  --hh-ok-bg: rgba(52, 211, 153, 0.1);
-  --hh-ok-border: rgba(52, 211, 153, 0.24);
+  /* Restrained Maritime Instrument Accent (Dark) */
+  --hh-accent: #74aec9;
+  --hh-accent-hover: #8bc1da;
+  --hh-accent-soft: rgba(116, 174, 201, 0.12);
+  --hh-accent-border: rgba(116, 174, 201, 0.28);
+
+  --hh-ok: #4ade80;
+  --hh-ok-bg: rgba(74, 222, 128, 0.11);
+  --hh-ok-border: rgba(74, 222, 128, 0.24);
 
   --hh-warn: #f59e0b;
-  --hh-warn-bg: rgba(245, 158, 11, 0.1);
+  --hh-warn-bg: rgba(245, 158, 11, 0.12);
   --hh-warn-border: rgba(245, 158, 11, 0.26);
 
   --hh-err: #fb7185;
-  --hh-err-bg: rgba(251, 113, 133, 0.1);
-  --hh-err-border: rgba(251, 113, 133, 0.25);
+  --hh-err-bg: rgba(251, 113, 133, 0.12);
+  --hh-err-border: rgba(251, 113, 133, 0.26);
 
-  --hh-reason: #9894ab;
-  --hh-reason-bg: rgba(152, 148, 171, 0.08);
-  --hh-reason-border: rgba(152, 148, 171, 0.2);
+  --hh-reason: #969ba9;
+  --hh-reason-bg: rgba(150, 155, 169, 0.09);
+  --hh-reason-border: rgba(150, 155, 169, 0.22);
 
-  --hh-code-bg: #11141b;
-  --hh-code-header: #161a23;
+  --hh-code-bg: #15171d;
+  --hh-code-header: #1a1d24;
 
-  --hh-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --hh-shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.45);
-  --hh-shadow-lg: 0 24px 52px -12px rgba(0, 0, 0, 0.65);
+  --hh-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --hh-shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.5);
+  --hh-shadow-lg: 0 24px 52px -12px rgba(0, 0, 0, 0.68);
 }
 
 @media (prefers-reduced-motion: reduce) {
