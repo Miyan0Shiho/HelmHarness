@@ -22,7 +22,13 @@ import { useUiStore } from '../../stores/ui-store.ts';
 import { formatRelativeTime, pathBasename } from '../../lib/format.ts';
 import { Button, HelmLogo, Input, ModalDialog } from '../ui/primitives.tsx';
 
-export function LeftSidebar({ onCloseMobile }: { readonly onCloseMobile?: () => void }) {
+export function LeftSidebar({
+  onCloseMobile,
+  onCollapse,
+}: {
+  readonly onCloseMobile?: () => void;
+  readonly onCollapse?: () => void;
+}) {
   const sessions = useSessionsStore(s => s.sessions);
   const activeSessionId = useSessionsStore(s => s.activeSessionId);
   const activeActivity = useSessionsStore(s => s.activity);
@@ -151,7 +157,7 @@ export function LeftSidebar({ onCloseMobile }: { readonly onCloseMobile?: () => 
           </button>
           <button
             type="button"
-            onClick={onCloseMobile ?? toggleLeftSidebar}
+            onClick={onCollapse ?? onCloseMobile ?? toggleLeftSidebar}
             title="收起侧栏 (⌘B)"
             aria-label="收起侧栏"
             className="p-1.5 rounded-[6px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"

@@ -339,6 +339,39 @@ async function main() {
     await page.locator('[data-message-list]').waitFor({ state: 'visible' });
     await page.screenshot({ path: join(outDir, '10-chat-workbench-dark.png') });
 
+    // 8b. Non-fullscreen desktop viewports (960px & 786px): both left & right dock strictly side-by-side (zero overlay backdrops)
+    await page.setViewportSize({ width: 960, height: 772 });
+    await page.waitForTimeout(260);
+    await page.locator('[aria-label="展开左侧栏"]').click();
+    await page.waitForTimeout(280);
+    const box960Left = await page.locator('[data-left-sidebar]').boundingBox();
+    const box960Header = await page.locator('[data-session-header]').boundingBox();
+    const box960Right = await page.locator('[data-right-workbench]').boundingBox();
+    assert.ok(box960Left && box960Header && box960Right, 'All 3 columns must be visible side-by-side at 960px');
+    assert.ok(box960Left.x + box960Left.width <= box960Header.x + 1, `Left overlapped center at 960px: ${JSON.stringify({ box960Left, box960Header })}`);
+    assert.ok(box960Header.x + box960Header.width <= box960Right.x + 1, `Center overlapped right at 960px: ${JSON.stringify({ box960Header, box960Right })}`);
+    assert.equal(await page.locator('[aria-label="关闭侧栏"]').count(), 0, 'Left sidebar must not use overlay backdrop at 960px');
+    assert.equal(await page.locator('[aria-label="关闭工作台"]').count(), 0, 'Right workbench must not use overlay backdrop at 960px');
+
+    await page.setViewportSize({ width: 786, height: 772 });
+    await page.waitForTimeout(280);
+    const box786Left = await page.locator('[data-left-sidebar]').boundingBox();
+    const box786Header = await page.locator('[data-session-header]').boundingBox();
+    assert.ok(box786Left && box786Header, 'Left + Center must dock side-by-side at 786px');
+    assert.ok(box786Left.x + box786Left.width <= box786Header.x + 1, `Left overlapped center at 786px: ${JSON.stringify({ box786Left, box786Header })}`);
+    assert.equal(await page.locator('[aria-label="关闭侧栏"]').count(), 0, 'Left sidebar must not use overlay backdrop at 786px');
+    assert.equal(await page.locator('[data-right-workbench]').count(), 0, 'Right workbench must yield cleanly when left is open at 786px');
+
+    await page.locator('[data-workbench-toggle]').click();
+    await page.waitForTimeout(280);
+    const box786Header2 = await page.locator('[data-session-header]').boundingBox();
+    const box786Right = await page.locator('[data-right-workbench]').boundingBox();
+    assert.ok(box786Header2 && box786Right, 'Center + Right must dock side-by-side at 786px');
+    assert.ok(box786Header2.x + box786Header2.width <= box786Right.x + 1, `Center overlapped right at 786px: ${JSON.stringify({ box786Header2, box786Right })}`);
+    assert.equal(await page.locator('[aria-label="关闭工作台"]').count(), 0, 'Right workbench must not use overlay backdrop at 786px');
+    assert.equal(await page.locator('[data-left-sidebar]').count(), 0, 'Left sidebar must yield cleanly when right opens at 786px');
+    checks.nonFullscreenSiblingDocking = true;
+
     // 9. Narrow 390x844 mobile viewport check (zero horizontal overflow)
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(200);

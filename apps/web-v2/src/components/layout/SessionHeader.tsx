@@ -37,7 +37,6 @@ import type {
 } from '../../api/types.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
-import { useUiStore } from '../../stores/ui-store.ts';
 import { pathBasename } from '../../lib/format.ts';
 import { Badge, Button, Input, ModalDialog, Select } from '../ui/primitives.tsx';
 
@@ -324,6 +323,8 @@ export function SessionHeader({
   setReviewOpen,
   showLeftToggle,
   onOpenLeft,
+  rightVisible,
+  onToggleRight,
 }: {
   readonly session: SessionRecord | null;
   readonly activity: SessionActivity;
@@ -335,10 +336,10 @@ export function SessionHeader({
   readonly setReviewOpen: (open: boolean) => void;
   readonly showLeftToggle: boolean;
   readonly onOpenLeft: () => void;
+  readonly rightVisible: boolean;
+  readonly onToggleRight: () => void;
 }) {
   const info = useSystemStore(s => s.info);
-  const workbench = useUiStore(s => s.getWorkbench(session?.sessionId ?? null));
-  const setWorkbenchOpen = useUiStore(s => s.setWorkbenchOpen);
 
   const renameSession = useSessionsStore(s => s.renameActiveOrTargetSession);
   const selectSession = useSessionsStore(s => s.selectSession);
@@ -516,11 +517,11 @@ export function SessionHeader({
           <button
             type="button"
             data-workbench-toggle
-            onClick={() => setWorkbenchOpen(session.sessionId, !workbench.open)}
-            title={workbench.open ? '收起右侧工作台 (⌘⇧B)' : '展开右侧工作台 (⌘⇧B)'}
+            onClick={onToggleRight}
+            title={rightVisible ? '收起右侧工作台 (⌘⇧B)' : '展开右侧工作台 (⌘⇧B)'}
             className={clsx(
               'inline-flex items-center gap-1.5 h-7 px-2 rounded-[6px] text-xs cursor-pointer transition-colors',
-              workbench.open
+              rightVisible
                 ? 'bg-[var(--hh-bg-active)] text-[var(--hh-accent)] font-medium'
                 : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]',
             )}

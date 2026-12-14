@@ -5,8 +5,8 @@ import { useSessionsStore } from './stores/sessions-store.ts';
 import { useSystemStore } from './stores/system-store.ts';
 import { useUiStore } from './stores/ui-store.ts';
 import {
-  LEFT_SIDEBAR_WIDTH,
   RIGHTBAR_DEFAULT,
+  THREE_COL_MIN_VIEWPORT,
   solveShellLayout,
 } from './lib/layout.ts';
 import { LeftSidebar } from './components/layout/LeftSidebar.tsx';
@@ -88,10 +88,14 @@ export function App() {
   const setMobileRightOpen = useUiStore(s => s.setMobileRightOpen);
   const rightWidth = useUiStore(s => s.rightWidth);
   const workbench = useUiStore(s => s.getWorkbench(activeSessionId));
+  const workspacePreviewPath = useUiStore(s => s.workspacePreviewPath);
   const setWorkbenchOpen = useUiStore(s => s.setWorkbenchOpen);
   const openView = useUiStore(s => s.openView);
   const syncSystemTheme = useUiStore(s => s.syncSystemTheme);
 
+  // Manual expansion state for the left sidebar when viewport is 640..1023px
+  // (auto-collapsed on narrow non-fullscreen desktop, expands as a sibling column).
+  const [narrowLeftOpen, setNarrowLeftOpen] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [rightDragging, setRightDragging] = useState(false);
@@ -101,15 +105,33 @@ export function App() {
   const layout = solveShellLayout({
     viewport: frameWidth,
     leftOpen,
+    narrowLeftOpen,
     rightOpen: rightWanted,
     rightWidth,
   });
 
+  // Reset narrow-desktop manual expansion when leaving the narrow band.
+  useEffect(() => {
+    if (!layout.isNarrowDesktop) setNarrowLeftOpen(false);
+  }, [layout.isNarrowDesktop]);
+
+  // If the user triggers opening a workbench tab/file while narrowLeftOpen is occupying
+  // a 640..903px window (too tight for all 3 tracks), yield left sidebar so right can show.
+  const prevWorkbenchSigRef = useRef(`${workbench.open}:${workbench.tab}:${workspacePreviewPath ?? ''}`);
+  useEffect(() => {
+    const sig = `${workbench.open}:${workbench.tab}:${workspacePreviewPath ?? ''}`;
+    if (prevWorkbenchSigRef.current === sig) return;
+    prevWorkbenchSigRef.current = sig;
+    if (workbench.open && layout.isNarrowDesktop && frameWidth < THREE_COL_MIN_VIEWPORT) {
+      setNarrowLeftOpen(false);
+    }
+  }, [workbench.open, workbench.tab, workspacePreviewPath, layout.isNarrowDesktop, frameWidth]);
+
   // Track discrete open/close transitions ONLY (never ease during live window resize or drag)
   const [animatingTracks, setAnimatingTracks] = useState(false);
   const prevViewportRef = useRef(frameWidth);
-  const prevToggleKeyRef = useRef(`${layout.leftDockedOpen}:${layout.rightDockedOpen}`);
   const toggleKey = `${layout.leftDockedOpen}:${layout.rightDockedOpen}`;
+  const prevToggleKeyRef = useRef(toggleKey);
 
   useLayoutEffect(() => {
     const viewportChanged = prevViewportRef.current !== frameWidth;
@@ -159,7 +181,7 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [layout.leftMode, layout.leftDockedOpen]);
 
-  // Auto-close overlay drawers when viewport mode changes to drawer (e.g. resizing down to mobile)
+  // Auto-close overlay drawers when viewport switches into mobile drawer mode (<640px)
   useEffect(() => {
     if (layout.leftMode === 'drawer') setMobileLeftOpen(false);
   }, [layout.leftMode, setMobileLeftOpen]);
@@ -188,13 +210,34 @@ export function App() {
     return () => mq.removeEventListener('change', onChange);
   }, [syncSystemTheme]);
 
-  const handleOpenLeft = useCallback(() => {
-    if (layout.leftMode === 'dock') {
-      toggleLeft();
-    } else {
-      setMobileLeftOpen(true);
+  const handleToggleLeft = useCallback(() => {
+    if (layout.leftMode === 'drawer') {
+      setMobileLeftOpen(!mobileLeftOpen);
+      return;
     }
-  }, [layout.leftMode, toggleLeft, setMobileLeftOpen]);
+    if (layout.isNarrowDesktop) {
+      setNarrowLeftOpen(prev => !prev);
+    } else {
+      toggleLeft();
+    }
+  }, [layout.leftMode, layout.isNarrowDesktop, mobileLeftOpen, setMobileLeftOpen, toggleLeft]);
+
+  const rightVisible = layout.rightMode === 'dock'
+    ? layout.rightDockedOpen
+    : Boolean(activeSessionId && workbench.open && mobileRightOpen);
+
+  const handleToggleRight = useCallback(() => {
+    if (!activeSessionId) return;
+    if (rightVisible) {
+      setWorkbenchOpen(activeSessionId, false);
+      return;
+    }
+    // Opening right workbench on 640..903px yields the left sidebar so center+right dock cleanly
+    if (layout.isNarrowDesktop && frameWidth < THREE_COL_MIN_VIEWPORT && narrowLeftOpen) {
+      setNarrowLeftOpen(false);
+    }
+    setWorkbenchOpen(activeSessionId, true);
+  }, [activeSessionId, rightVisible, layout.isNarrowDesktop, frameWidth, narrowLeftOpen, setWorkbenchOpen]);
 
   // Global keyboard shortcuts (Cmd/Ctrl+B, Cmd/Ctrl+Shift+B, Cmd/Ctrl+,)
   useEffect(() => {
@@ -202,14 +245,10 @@ export function App() {
       if (!(e.metaKey || e.ctrlKey)) return;
       if (e.key.toLowerCase() === 'b' && !e.shiftKey) {
         e.preventDefault();
-        if (layout.leftMode === 'dock') {
-          toggleLeft();
-        } else {
-          setMobileLeftOpen(!mobileLeftOpen);
-        }
+        handleToggleLeft();
       } else if (e.key.toLowerCase() === 'b' && e.shiftKey) {
         e.preventDefault();
-        if (activeSessionId) setWorkbenchOpen(activeSessionId, !workbench.open);
+        handleToggleRight();
       } else if (e.key === ',') {
         e.preventDefault();
         openView('settings');
@@ -217,7 +256,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [layout.leftMode, toggleLeft, mobileLeftOpen, setMobileLeftOpen, setWorkbenchOpen, activeSessionId, workbench.open, openView]);
+  }, [handleToggleLeft, handleToggleRight, openView]);
 
   const isDiscreteToggle =
     prevViewportRef.current === frameWidth && prevToggleKeyRef.current !== toggleKey;
@@ -235,7 +274,7 @@ export function App() {
         ref={shellRef}
         className="h-full w-full flex overflow-hidden bg-[var(--hh-bg-canvas)] text-[var(--hh-text-primary)]"
       >
-        {/* Left Sidebar: Docked Sibling Track (>=1024px) OR Quick Nav Drawer (<1024px) */}
+        {/* Left Sidebar: Docked Sibling Column (>=640px, full & non-fullscreen) OR Mobile Drawer (<640px) */}
         {layout.leftMode === 'dock' ? (
           <div
             style={{ width: `${layout.leftTrackWidth}px` }}
@@ -246,8 +285,8 @@ export function App() {
             )}
           >
             {showLeft && (
-              <div style={{ width: `${LEFT_SIDEBAR_WIDTH}px` }} className="h-full">
-                <LeftSidebar />
+              <div style={{ width: `${layout.leftWidth}px` }} className="h-full">
+                <LeftSidebar onCollapse={handleToggleLeft} />
               </div>
             )}
           </div>
@@ -287,7 +326,9 @@ export function App() {
                   reviewOpen={reviewOpen}
                   setReviewOpen={setReviewOpen}
                   showLeftToggle={!layout.leftDockedOpen}
-                  onOpenLeft={handleOpenLeft}
+                  onOpenLeft={handleToggleLeft}
+                  rightVisible={rightVisible}
+                  onToggleRight={handleToggleRight}
                 />
 
                 <MessageList
@@ -326,7 +367,7 @@ export function App() {
                 />
               </div>
 
-              {/* Right Workbench: Docked Sibling Column (>=660px, full & non-fullscreen) OR Mobile Sheet (<660px) */}
+              {/* Right Workbench: Docked Sibling Column (>=640px, full & non-fullscreen) OR Mobile Sheet (<640px) */}
               {layout.rightMode === 'dock' ? (
                 <div
                   style={{ width: `${layout.rightTrackWidth}px` }}
