@@ -1,0 +1,549 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, extname, join, resolve } from 'node:path';
+import { PathGuard } from '../tools/path-guard.ts';
+import { FilesStore } from './store.ts';
+import { runDocWorker, type WorkerCallOptions } from './worker.ts';
+import {
+  FileProcessingError,
+  type DependencyProbe,
+  type DocumentFormat,
+  type FileInputSource,
+  type SessionArtifactRecord,
+  type SessionFileRecord,
+} from './types.ts';
+
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+export function inferFormatFromName(name: string): DocumentFormat {
+  const ext = extname(name).toLowerCase().replace(/^\./u, '');
+  switch (ext) {
+    case 'pdf': return 'pdf';
+    case 'docx': return 'docx';
+    case 'xlsx': return 'xlsx';
+    case 'pptx': return 'pptx';
+    case 'png': case 'jpg': case 'jpeg': case 'webp': case 'gif': return 'image';
+    case 'md': case 'markdown': return 'markdown';
+    case 'csv': case 'tsv': return 'csv';
+    case 'json': return 'json';
+    case 'tex': case 'latex': return 'latex';
+    case 'txt': return 'text';
+    default: return 'unknown';
+  }
+}
+
+export function inferMimeType(name: string, provided?: string): string {
+  if (provided && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(provided)) return provided;
+  const ext = extname(name).toLowerCase();
+  const map: Record<string, string> = {
+    '.pdf': 'application/pdf',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.md': 'text/markdown',
+    '.csv': 'text/csv',
+    '.tsv': 'text/tab-separated-values',
+    '.json': 'application/json',
+    '.tex': 'application/x-tex',
+    '.txt': 'text/plain',
+    '.html': 'text/html',
+  };
+  return map[ext] ?? 'application/octet-stream';
+}
+
+function sanitizeFileName(raw: string): string {
+  const base = basename(raw.replaceAll('\\', '/')).replace(/[^\w.\-\u4e00-\u9fff ]+/gu, '_').trim();
+  return base === '' || base === '.' || base === '..' ? 'file.bin' : base.slice(0, 180);
+}
+
+/** Magic-byte sanity check so malformed binary uploads are caught immediately. */
+function validateMagicBytes(format: DocumentFormat, data: Buffer): void {
+  if (data.byteLength === 0) {
+    throw new FileProcessingError('FILE_CORRUPTED', 'Uploaded file is empty (0 bytes).', 422);
+  }
+  if (format === 'pdf' && !data.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+    throw new FileProcessingError('FILE_CORRUPTED', 'File does not have a valid %PDF- header.', 422);
+  }
+  if ((format === 'docx' || format === 'xlsx' || format === 'pptx') && !(data[0] === 0x50 && data[1] === 0x4b)) {
+    throw new FileProcessingError('FILE_CORRUPTED', `File is not a valid ZIP/OOXML ${format.toUpperCase()} archive.`, 422);
+  }
+  if (format === 'json') {
+    try { JSON.parse(data.toString('utf8')); }
+    catch { throw new FileProcessingError('FILE_CORRUPTED', 'File contains invalid JSON.', 422); }
+  }
+}
+
+export interface FileArtifactManagementApi {
+  probeDependencies(options?: WorkerCallOptions): Promise<DependencyProbe>;
+  listFiles(sessionId: string): SessionFileRecord[];
+  getFile(sessionId: string, fileId: string): SessionFileRecord | null;
+  uploadFiles(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly items: readonly (
+      | { readonly kind: 'upload' | 'paste'; readonly name: string; readonly mimeType?: string; readonly dataBase64: string }
+      | { readonly kind: 'workspace_ref'; readonly path: string }
+    )[];
+  }): Promise<SessionFileRecord[]>;
+  deleteFile(sessionId: string, fileId: string): boolean;
+  listArtifacts(sessionId: string): SessionArtifactRecord[];
+  getArtifact(sessionId: string, artifactId: string): SessionArtifactRecord | null;
+  registerArtifact(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly runId?: string | null;
+    readonly toolCallId?: string | null;
+    readonly path: string;
+    readonly title?: string;
+    readonly changeSummary?: string;
+    readonly renderPreview?: boolean;
+    readonly workerOptions?: WorkerCallOptions;
+  }): Promise<SessionArtifactRecord>;
+}
+
+export class FileArtifactManager implements FileArtifactManagementApi {
+  readonly #dataDir: string;
+  readonly #uploadsRoot: string;
+  readonly #artifactsRoot: string;
+  readonly #store: FilesStore;
+  readonly #protectedPaths: readonly string[];
+  readonly #workerOptions: WorkerCallOptions;
+
+  constructor(options: {
+    readonly dataDir: string;
+    readonly protectedPaths?: readonly string[];
+    readonly workerOptions?: WorkerCallOptions;
+  }) {
+    this.#dataDir = resolve(options.dataDir);
+    this.#uploadsRoot = join(this.#dataDir, 'uploads');
+    this.#artifactsRoot = join(this.#dataDir, 'artifacts', 'files');
+    mkdirSync(this.#uploadsRoot, { recursive: true });
+    mkdirSync(this.#artifactsRoot, { recursive: true });
+    this.#store = new FilesStore(this.#dataDir);
+    this.#protectedPaths = [this.#dataDir, ...(options.protectedPaths ?? [])];
+    this.#workerOptions = options.workerOptions ?? {};
+  }
+
+  #guard(cwd: string): PathGuard {
+    return new PathGuard(cwd, this.#protectedPaths);
+  }
+
+  #mergeWorkerOptions(extra?: WorkerCallOptions): WorkerCallOptions {
+    return { ...this.#workerOptions, ...extra };
+  }
+
+  async probeDependencies(options?: WorkerCallOptions): Promise<DependencyProbe> {
+    return runDocWorker<DependencyProbe>({ op: 'probe' }, this.#mergeWorkerOptions(options));
+  }
+
+  listFiles(sessionId: string): SessionFileRecord[] {
+    return this.#store.listFiles(sessionId);
+  }
+
+  getFile(sessionId: string, fileId: string): SessionFileRecord | null {
+    return this.#store.getFile(sessionId, fileId);
+  }
+
+  deleteFile(sessionId: string, fileId: string): boolean {
+    const existing = this.#store.getFile(sessionId, fileId);
+    if (existing === null) return false;
+    const deleted = this.#store.deleteFile(sessionId, fileId);
+    if (deleted && existing.source !== 'workspace_ref' && existsSync(existing.storedPath)) {
+      try { unlinkSync(existing.storedPath); } catch { /* ignore */ }
+    }
+    return deleted;
+  }
+
+  async uploadFiles(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly items: readonly (
+      | { readonly kind: 'upload' | 'paste'; readonly name: string; readonly mimeType?: string; readonly dataBase64: string }
+      | { readonly kind: 'workspace_ref'; readonly path: string }
+    )[];
+  }): Promise<SessionFileRecord[]> {
+    const guard = this.#guard(input.cwd);
+    const created: SessionFileRecord[] = [];
+
+    for (const item of input.items) {
+      const fileId = randomUUID();
+      if (item.kind === 'workspace_ref') {
+        let canonical: string;
+        try {
+          canonical = guard.resolve(item.path);
+        } catch (err) {
+          throw new FileProcessingError('PATH_FORBIDDEN', err instanceof Error ? err.message : 'Workspace path is not allowed.', 403);
+        }
+        if (!existsSync(canonical) || !statSync(canonical).isFile()) {
+          throw new FileProcessingError('FILE_NOT_FOUND', `Referenced workspace file does not exist: ${item.path}`, 404);
+        }
+        const stat = statSync(canonical);
+        if (stat.size > MAX_UPLOAD_BYTES) {
+          throw new FileProcessingError('FILE_TOO_LARGE', `File exceeds ${String(MAX_UPLOAD_BYTES)} byte limit.`, 413);
+        }
+        const data = readFileSync(canonical);
+        const name = basename(canonical);
+        const format = inferFormatFromName(name);
+        validateMagicBytes(format, data);
+        const record: SessionFileRecord = {
+          fileId,
+          sessionId: input.sessionId,
+          source: 'workspace_ref',
+          originalName: name,
+          storedPath: canonical,
+          workspaceRelPath: guard.relativePath(canonical),
+          mimeType: inferMimeType(name),
+          format,
+          sizeBytes: data.byteLength,
+          sha256: createHash('sha256').update(data).digest('hex'),
+          createdAt: Date.now(),
+        };
+        this.#store.insertFile(record);
+        created.push(record);
+        continue;
+      }
+
+      const rawBase64 = item.dataBase64.replace(/^data:[^;]+;base64,/u, '').trim();
+      const data = Buffer.from(rawBase64, 'base64');
+      if (data.byteLength > MAX_UPLOAD_BYTES) {
+        throw new FileProcessingError('FILE_TOO_LARGE', `Uploaded file exceeds ${String(MAX_UPLOAD_BYTES)} byte limit.`, 413);
+      }
+      const safeName = sanitizeFileName(item.name);
+      const format = inferFormatFromName(safeName);
+      validateMagicBytes(format, data);
+
+      const sessionDir = join(this.#uploadsRoot, input.sessionId);
+      mkdirSync(sessionDir, { recursive: true });
+      const storedPath = join(sessionDir, `${fileId}-${safeName}`);
+      writeFileSync(storedPath, data, { mode: 0o600 });
+
+      const record: SessionFileRecord = {
+        fileId,
+        sessionId: input.sessionId,
+        source: item.kind as FileInputSource,
+        originalName: safeName,
+        storedPath,
+        workspaceRelPath: null,
+        mimeType: inferMimeType(safeName, item.mimeType),
+        format,
+        sizeBytes: data.byteLength,
+        sha256: createHash('sha256').update(data).digest('hex'),
+        createdAt: Date.now(),
+      };
+      this.#store.insertFile(record);
+      created.push(record);
+    }
+
+    return created;
+  }
+
+  /** Resolve a target that may be either an uploaded `fileId` or a workspace-relative `path`. */
+  resolveReadableTarget(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly fileId?: string;
+    readonly path?: string;
+  }): { readonly absolutePath: string; readonly format: DocumentFormat; readonly displayName: string } {
+    if (input.fileId) {
+      const rec = this.#store.getFile(input.sessionId, input.fileId);
+      if (rec === null) {
+        throw new FileProcessingError('FILE_NOT_FOUND', `Uploaded file "${input.fileId}" was not found in this session.`, 404);
+      }
+      if (!existsSync(rec.storedPath)) {
+        throw new FileProcessingError('FILE_NOT_FOUND', `Stored file "${rec.originalName}" no longer exists on disk.`, 404);
+      }
+      return { absolutePath: rec.storedPath, format: rec.format, displayName: rec.originalName };
+    }
+    if (!input.path) {
+      throw new FileProcessingError('INVALID_INPUT', 'Either fileId or path must be provided.', 400);
+    }
+    const guard = this.#guard(input.cwd);
+    const canonical = guard.resolve(input.path);
+    if (!existsSync(canonical) || !statSync(canonical).isFile()) {
+      throw new FileProcessingError('FILE_NOT_FOUND', `Workspace file does not exist: ${input.path}`, 404);
+    }
+    return {
+      absolutePath: canonical,
+      format: inferFormatFromName(canonical),
+      displayName: guard.relativePath(canonical),
+    };
+  }
+
+  resolveWritableTarget(cwd: string, relPath: string): { readonly absolutePath: string; readonly workspaceRelPath: string } {
+    const guard = this.#guard(cwd);
+    const canonical = guard.resolve(relPath);
+    return { absolutePath: canonical, workspaceRelPath: guard.relativePath(canonical) };
+  }
+
+  async inspectDocument(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly fileId?: string;
+    readonly path?: string;
+    readonly workerOptions?: WorkerCallOptions;
+  }): Promise<Record<string, unknown>> {
+    const target = this.resolveReadableTarget(input);
+    const data = await runDocWorker<Record<string, unknown>>(
+      { op: 'inspect', path: target.absolutePath, format: target.format },
+      this.#mergeWorkerOptions(input.workerOptions),
+    );
+    return { target: target.displayName, ...data };
+  }
+
+  async readDocument(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly fileId?: string;
+    readonly path?: string;
+    readonly pageStart?: number;
+    readonly pageEnd?: number;
+    readonly offset?: number;
+    readonly limit?: number;
+    readonly sheet?: string;
+    readonly ocr?: boolean;
+    readonly extractTables?: boolean;
+    readonly workerOptions?: WorkerCallOptions;
+  }): Promise<Record<string, unknown>> {
+    const target = this.resolveReadableTarget(input);
+    const data = await runDocWorker<Record<string, unknown>>(
+      {
+        op: 'read',
+        path: target.absolutePath,
+        format: target.format,
+        ...(input.pageStart === undefined ? {} : { pageStart: input.pageStart }),
+        ...(input.pageEnd === undefined ? {} : { pageEnd: input.pageEnd }),
+        ...(input.offset === undefined ? {} : { offset: input.offset }),
+        ...(input.limit === undefined ? {} : { limit: input.limit }),
+        ...(input.sheet === undefined ? {} : { sheet: input.sheet }),
+        ...(input.ocr === undefined ? {} : { ocr: input.ocr }),
+        ...(input.extractTables === undefined ? {} : { extractTables: input.extractTables }),
+      },
+      this.#mergeWorkerOptions(input.workerOptions),
+    );
+    return { target: target.displayName, ...data };
+  }
+
+  async generateDocument(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly runId?: string | null;
+    readonly toolCallId?: string | null;
+    readonly format: 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'markdown_convert' | 'image_process';
+    readonly outputPath: string;
+    readonly sourceFileId?: string;
+    readonly sourcePath?: string;
+    readonly spec?: Record<string, unknown>;
+    readonly title?: string;
+    readonly changeSummary?: string;
+    readonly renderPreview?: boolean;
+    readonly workerOptions?: WorkerCallOptions;
+  }): Promise<{ readonly result: Record<string, unknown>; readonly artifact: SessionArtifactRecord }> {
+    const out = this.resolveWritableTarget(input.cwd, input.outputPath);
+    let sourceAbsolute: string | undefined;
+    if (input.sourceFileId || input.sourcePath) {
+      sourceAbsolute = this.resolveReadableTarget({
+        sessionId: input.sessionId,
+        cwd: input.cwd,
+        ...(input.sourceFileId === undefined ? {} : { fileId: input.sourceFileId }),
+        ...(input.sourcePath === undefined ? {} : { path: input.sourcePath }),
+      }).absolutePath;
+    }
+
+    const result = await runDocWorker<Record<string, unknown>>(
+      {
+        op: 'generate',
+        format: input.format,
+        outputPath: out.absolutePath,
+        ...(sourceAbsolute === undefined ? {} : { sourcePath: sourceAbsolute }),
+        spec: input.spec ?? {},
+      },
+      this.#mergeWorkerOptions(input.workerOptions),
+    );
+
+    const artifact = await this.registerArtifact({
+      sessionId: input.sessionId,
+      cwd: input.cwd,
+      runId: input.runId ?? null,
+      toolCallId: input.toolCallId ?? null,
+      path: out.workspaceRelPath,
+      title: input.title ?? basename(out.workspaceRelPath),
+      changeSummary: input.changeSummary ?? `Generated ${input.format} document at ${out.workspaceRelPath}`,
+      renderPreview: input.renderPreview ?? true,
+      ...(input.workerOptions === undefined ? {} : { workerOptions: input.workerOptions }),
+    });
+
+    return { result, artifact };
+  }
+
+  async editDocument(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly runId?: string | null;
+    readonly toolCallId?: string | null;
+    readonly format: 'docx' | 'pptx';
+    readonly sourceFileId?: string;
+    readonly sourcePath?: string;
+    readonly outputPath: string;
+    readonly spec: Record<string, unknown>;
+    readonly title?: string;
+    readonly changeSummary?: string;
+    readonly renderPreview?: boolean;
+    readonly workerOptions?: WorkerCallOptions;
+  }): Promise<{ readonly result: Record<string, unknown>; readonly artifact: SessionArtifactRecord }> {
+    const src = this.resolveReadableTarget({
+      sessionId: input.sessionId,
+      cwd: input.cwd,
+      ...(input.sourceFileId === undefined ? {} : { fileId: input.sourceFileId }),
+      ...(input.sourcePath === undefined ? {} : { path: input.sourcePath }),
+    });
+    const out = this.resolveWritableTarget(input.cwd, input.outputPath);
+
+    const result = await runDocWorker<Record<string, unknown>>(
+      {
+        op: 'edit',
+        format: input.format,
+        sourcePath: src.absolutePath,
+        outputPath: out.absolutePath,
+        spec: input.spec,
+      },
+      this.#mergeWorkerOptions(input.workerOptions),
+    );
+
+    const artifact = await this.registerArtifact({
+      sessionId: input.sessionId,
+      cwd: input.cwd,
+      runId: input.runId ?? null,
+      toolCallId: input.toolCallId ?? null,
+      path: out.workspaceRelPath,
+      title: input.title ?? basename(out.workspaceRelPath),
+      changeSummary: input.changeSummary ?? `Edited ${input.format} from ${src.displayName} -> ${out.workspaceRelPath}`,
+      renderPreview: input.renderPreview ?? true,
+      ...(input.workerOptions === undefined ? {} : { workerOptions: input.workerOptions }),
+    });
+
+    return { result, artifact };
+  }
+
+  async compileLatex(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly runId?: string | null;
+    readonly toolCallId?: string | null;
+    readonly texPath: string;
+    readonly outputPdfPath?: string;
+    readonly engine?: 'pdflatex' | 'xelatex';
+    readonly title?: string;
+    readonly workerOptions?: WorkerCallOptions;
+  }): Promise<{ readonly result: Record<string, unknown>; readonly artifact: SessionArtifactRecord }> {
+    const src = this.resolveReadableTarget({ sessionId: input.sessionId, cwd: input.cwd, path: input.texPath });
+    const outRel = input.outputPdfPath ?? input.texPath.replace(/\.tex$/i, '.pdf');
+    const out = this.resolveWritableTarget(input.cwd, outRel);
+    const compileDir = join(this.#artifactsRoot, 'latex-build-' + randomUUID());
+    mkdirSync(compileDir, { recursive: true });
+
+    const result = await runDocWorker<Record<string, unknown>>(
+      { op: 'compile_latex', texPath: src.absolutePath, outDir: compileDir, engine: input.engine ?? 'pdflatex' },
+      this.#mergeWorkerOptions(input.workerOptions),
+    );
+    const producedPdf = String(result['pdfPath']);
+    mkdirSync(resolve(out.absolutePath, '..'), { recursive: true });
+    writeFileSync(out.absolutePath, readFileSync(producedPdf));
+
+    const artifact = await this.registerArtifact({
+      sessionId: input.sessionId,
+      cwd: input.cwd,
+      runId: input.runId ?? null,
+      toolCallId: input.toolCallId ?? null,
+      path: out.workspaceRelPath,
+      title: input.title ?? basename(out.workspaceRelPath),
+      changeSummary: `Compiled LaTeX ${src.displayName} with ${input.engine ?? 'pdflatex'}`,
+      renderPreview: true,
+      ...(input.workerOptions === undefined ? {} : { workerOptions: input.workerOptions }),
+    });
+
+    return { result, artifact };
+  }
+
+  listArtifacts(sessionId: string): SessionArtifactRecord[] {
+    return this.#store.listArtifacts(sessionId);
+  }
+
+  getArtifact(sessionId: string, artifactId: string): SessionArtifactRecord | null {
+    return this.#store.getArtifact(sessionId, artifactId);
+  }
+
+  async registerArtifact(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly runId?: string | null;
+    readonly toolCallId?: string | null;
+    readonly path: string;
+    readonly title?: string;
+    readonly changeSummary?: string;
+    readonly renderPreview?: boolean;
+    readonly workerOptions?: WorkerCallOptions;
+  }): Promise<SessionArtifactRecord> {
+    const guard = this.#guard(input.cwd);
+    let canonical: string;
+    try {
+      canonical = guard.resolve(input.path);
+    } catch (err) {
+      throw new FileProcessingError('PATH_FORBIDDEN', err instanceof Error ? err.message : 'Artifact path is outside workspace.', 403);
+    }
+    if (!existsSync(canonical) || !statSync(canonical).isFile()) {
+      throw new FileProcessingError('FILE_NOT_FOUND', `Artifact file does not exist: ${input.path}`, 404);
+    }
+
+    const data = readFileSync(canonical);
+    const fileName = basename(canonical);
+    const format = inferFormatFromName(fileName);
+    const artifactId = randomUUID();
+    const previewDir = join(this.#artifactsRoot, artifactId);
+    let previewPages: string[] = [];
+    let previewPdfPath: string | null = format === 'pdf' ? canonical : null;
+
+    if ((input.renderPreview ?? true) && (format === 'pdf' || format === 'docx' || format === 'xlsx' || format === 'pptx' || format === 'image')) {
+      try {
+        const rendered = await runDocWorker<{ previewPages?: string[]; pdfPath?: string | null }>(
+          { op: 'render_preview', path: canonical, outDir: previewDir, maxPages: 5 },
+          this.#mergeWorkerOptions(input.workerOptions),
+        );
+        previewPages = rendered.previewPages ?? [];
+        previewPdfPath = rendered.pdfPath ?? previewPdfPath;
+      } catch {
+        // Preview rendering failure does not discard the generated file itself;
+        // missing preview is recorded honestly as empty previewPages.
+      }
+    }
+
+    const record: SessionArtifactRecord = {
+      artifactId,
+      sessionId: input.sessionId,
+      runId: input.runId ?? null,
+      toolCallId: input.toolCallId ?? null,
+      title: input.title?.trim() || fileName,
+      fileName,
+      format,
+      mimeType: inferMimeType(fileName),
+      filePath: canonical,
+      workspaceRelPath: guard.relativePath(canonical),
+      sizeBytes: data.byteLength,
+      sha256: createHash('sha256').update(data).digest('hex'),
+      changeSummary: input.changeSummary?.trim() || `Published ${fileName}`,
+      previewPages,
+      previewPdfPath,
+      createdAt: Date.now(),
+    };
+    this.#store.insertArtifact(record);
+    return record;
+  }
+
+  close(): void {
+    this.#store.close();
+  }
+}

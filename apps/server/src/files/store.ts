@@ -1,0 +1,171 @@
+import { chmodSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import type { DocumentFormat, FileInputSource, SessionArtifactRecord, SessionFileRecord } from './types.ts';
+
+const DB_FILE = 'files.sqlite';
+
+export class FilesStore {
+  readonly #db: Database.Database;
+
+  constructor(dataDir: string) {
+    mkdirSync(dataDir, { recursive: true });
+    const dbPath = join(dataDir, DB_FILE);
+    this.#db = new Database(dbPath);
+    try { chmodSync(dbPath, 0o600); } catch { /* ignore */ }
+    this.#db.pragma('journal_mode = WAL');
+    this.#db.pragma('synchronous = FULL');
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS session_files (
+        file_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        original_name TEXT NOT NULL,
+        stored_path TEXT NOT NULL,
+        workspace_rel_path TEXT,
+        mime_type TEXT NOT NULL,
+        format TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_files_session ON session_files(session_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS session_artifacts (
+        artifact_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        run_id TEXT,
+        tool_call_id TEXT,
+        title TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        format TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        workspace_rel_path TEXT,
+        size_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        change_summary TEXT NOT NULL,
+        preview_pages_json TEXT NOT NULL,
+        preview_pdf_path TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_artifacts_session ON session_artifacts(session_id, created_at DESC);
+    `);
+  }
+
+  insertFile(record: SessionFileRecord): void {
+    this.#db.prepare(`
+      INSERT INTO session_files (
+        file_id, session_id, source, original_name, stored_path, workspace_rel_path,
+        mime_type, format, size_bytes, sha256, created_at
+      ) VALUES (
+        @fileId, @sessionId, @source, @originalName, @storedPath, @workspaceRelPath,
+        @mimeType, @format, @sizeBytes, @sha256, @createdAt
+      )
+    `).run(record);
+  }
+
+  listFiles(sessionId: string): SessionFileRecord[] {
+    const rows = this.#db.prepare(
+      'SELECT * FROM session_files WHERE session_id = ? ORDER BY created_at DESC',
+    ).all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map(mapFileRow);
+  }
+
+  getFile(sessionId: string, fileId: string): SessionFileRecord | null {
+    const row = this.#db.prepare(
+      'SELECT * FROM session_files WHERE session_id = ? AND file_id = ?',
+    ).get(sessionId, fileId) as Record<string, unknown> | undefined;
+    return row === undefined ? null : mapFileRow(row);
+  }
+
+  deleteFile(sessionId: string, fileId: string): boolean {
+    const res = this.#db.prepare(
+      'DELETE FROM session_files WHERE session_id = ? AND file_id = ?',
+    ).run(sessionId, fileId);
+    return res.changes > 0;
+  }
+
+  insertArtifact(record: SessionArtifactRecord): void {
+    this.#db.prepare(`
+      INSERT INTO session_artifacts (
+        artifact_id, session_id, run_id, tool_call_id, title, file_name, format, mime_type,
+        file_path, workspace_rel_path, size_bytes, sha256, change_summary,
+        preview_pages_json, preview_pdf_path, created_at
+      ) VALUES (
+        @artifactId, @sessionId, @runId, @toolCallId, @title, @fileName, @format, @mimeType,
+        @filePath, @workspaceRelPath, @sizeBytes, @sha256, @changeSummary,
+        @previewPagesJson, @previewPdfPath, @createdAt
+      )
+    `).run({
+      ...record,
+      previewPagesJson: JSON.stringify(record.previewPages),
+    });
+  }
+
+  updateArtifactPreviews(artifactId: string, previewPages: readonly string[], previewPdfPath: string | null): void {
+    this.#db.prepare(
+      'UPDATE session_artifacts SET preview_pages_json = ?, preview_pdf_path = ? WHERE artifact_id = ?',
+    ).run(JSON.stringify(previewPages), previewPdfPath, artifactId);
+  }
+
+  listArtifacts(sessionId: string): SessionArtifactRecord[] {
+    const rows = this.#db.prepare(
+      'SELECT * FROM session_artifacts WHERE session_id = ? ORDER BY created_at DESC',
+    ).all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map(mapArtifactRow);
+  }
+
+  getArtifact(sessionId: string, artifactId: string): SessionArtifactRecord | null {
+    const row = this.#db.prepare(
+      'SELECT * FROM session_artifacts WHERE session_id = ? AND artifact_id = ?',
+    ).get(sessionId, artifactId) as Record<string, unknown> | undefined;
+    return row === undefined ? null : mapArtifactRow(row);
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+}
+
+function mapFileRow(row: Record<string, unknown>): SessionFileRecord {
+  return {
+    fileId: String(row['file_id']),
+    sessionId: String(row['session_id']),
+    source: String(row['source']) as FileInputSource,
+    originalName: String(row['original_name']),
+    storedPath: String(row['stored_path']),
+    workspaceRelPath: row['workspace_rel_path'] === null ? null : String(row['workspace_rel_path']),
+    mimeType: String(row['mime_type']),
+    format: String(row['format']) as DocumentFormat,
+    sizeBytes: Number(row['size_bytes']),
+    sha256: String(row['sha256']),
+    createdAt: Number(row['created_at']),
+  };
+}
+
+function mapArtifactRow(row: Record<string, unknown>): SessionArtifactRecord {
+  let pages: string[] = [];
+  try {
+    const parsed = JSON.parse(String(row['preview_pages_json']));
+    if (Array.isArray(parsed)) pages = parsed.filter((v): v is string => typeof v === 'string');
+  } catch { /* ignore */ }
+  return {
+    artifactId: String(row['artifact_id']),
+    sessionId: String(row['session_id']),
+    runId: row['run_id'] === null ? null : String(row['run_id']),
+    toolCallId: row['tool_call_id'] === null ? null : String(row['tool_call_id']),
+    title: String(row['title']),
+    fileName: String(row['file_name']),
+    format: String(row['format']) as DocumentFormat,
+    mimeType: String(row['mime_type']),
+    filePath: String(row['file_path']),
+    workspaceRelPath: row['workspace_rel_path'] === null ? null : String(row['workspace_rel_path']),
+    sizeBytes: Number(row['size_bytes']),
+    sha256: String(row['sha256']),
+    changeSummary: String(row['change_summary']),
+    previewPages: pages,
+    previewPdfPath: row['preview_pdf_path'] === null ? null : String(row['preview_pdf_path']),
+    createdAt: Number(row['created_at']),
+  };
+}

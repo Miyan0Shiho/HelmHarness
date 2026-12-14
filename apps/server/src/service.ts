@@ -22,6 +22,7 @@ import {
 } from './memory/index.ts';
 import { buildSessionObservability } from './observability/index.ts';
 import { HookManager, type HooksConfig } from './hooks/index.ts';
+import { FileArtifactManager, createFileTools } from './files/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
@@ -101,6 +102,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const hooks = new HookManager({
     dataDir: options.dataDir,
     ...(options.hooks?.initialConfig === undefined ? {} : { initialConfig: options.hooks.initialConfig }),
+  });
+  const files = new FileArtifactManager({
+    dataDir: options.dataDir,
+    protectedPaths: [
+      resolve(options.dataDir),
+      join(defaultWorkspace, '.env'),
+      join(defaultWorkspace, '.helmharness'),
+      ...(options.protectedPaths ?? []),
+    ],
   });
   const mcp = new McpManagement({
     store: new McpConfigStore({ dataDir: options.dataDir }),
@@ -230,6 +240,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const desktop = desktops.session(record);
       const mcpTools = mcp.toolsForSession(id);
       const memoryTools = memory.toolsForSession({ sessionId: id, cwd: record.cwd });
+      const fileTools = createFileTools({ manager: files, sessionId: id, cwd: record.cwd });
       extensions = {
         createTools() {
           // A new Runtime gets the current endpoint, while durable session
@@ -245,7 +256,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           const combined = createCompositeTools([
             local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
             createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
-            mcpTools, browsers.tools(id), desktop.tools, createCodeModeTools(), memoryTools,
+            mcpTools, browsers.tools(id), desktop.tools, createCodeModeTools(), memoryTools, fileTools,
           ]);
           const selected = profiles.get(id).kind === 'review' ? readonlyReviewTools(combined) : combined;
           return {
@@ -341,7 +352,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   }
 
   const service: HarnessService = {
-    browsers, desktops, memory, hooks,
+    browsers, desktops, memory, hooks, files,
     mcp: {
       serversView: () => mcp.serversView(),
       sessionView: id => mcp.sessionView(id),
@@ -550,6 +561,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         .filter(s => entries.has(s.sessionId) || resources.has(s.sessionId))
         .map(s => hooks.fireSessionEnd({ sessionId: s.sessionId, cwd: s.cwd })));
       const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close(), hooks.close()]);
+      files.close();
       entries.clear(); resources.clear(); listeners.clear();
       goals.close();
       if ([...closedRuntimes, ...closedResources, ...closedCapabilities].some(result => result.status === 'rejected')) {

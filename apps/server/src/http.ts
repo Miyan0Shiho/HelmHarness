@@ -10,7 +10,9 @@ import { GoalStoreError } from './goals/index.ts';
 import { registerMcpManagementRoutes } from './mcp-management/index.ts';
 import { registerMemoryRoutes } from './memory/index.ts';
 import { registerHooksRoutes } from './hooks/index.ts';
+import { FileProcessingError, registerFileRoutes } from './files/index.ts';
 import { registerObservabilityRoutes } from './observability/index.ts';
+import { DEEPSEEK_VISION_MODELS } from '@helmharness/runtime';
 import { registerBrowserRoutes } from './browser/index.ts';
 import { registerDesktopRoutes } from './desktop/index.ts';
 import { ReviewTargetSchema, WorkflowError } from './workflows/index.ts';
@@ -36,11 +38,11 @@ const GoalControl = z.discriminatedUnion('action', [
   z.object({ action: z.literal('budget'), goalId: Id,
     expectedRevision: z.number().int().positive(), maxRounds: z.number().int().min(1).max(1000) }).strict(),
 ]);
-const restPath = /^\/api\/(?:(?:sessions|approvals|mcp|memory|hooks)(?:\/|\?|$)|(?:info|settings|health|desktop)(?:\?|$))/;
+const restPath = /^\/api\/(?:(?:sessions|approvals|mcp|memory|hooks|files)(?:\/|\?|$)|(?:info|settings|health|desktop)(?:\?|$))/;
 
 /** REST and DSH share one service and one loopback admission rule. */
 export function createHttpServer({ service, frontend }: { service: HarnessService; frontend?: FrontendTransport }) {
-  const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
+  const app = Fastify({ logger: false, bodyLimit: 36 * 1024 * 1024 });
   const permitted = createLocalRequestPolicy();
   const streams = new EventStreams<StoredRuntimeEvent>();
   const unsubscribe = service.subscribe(notification => {
@@ -62,6 +64,14 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
   registerHooksRoutes(app, {
     manager: service.hooks,
     defaultWorkspace: service.info().defaultWorkspace,
+  });
+  registerFileRoutes(app, {
+    manager: service.files,
+    resolveSessionCwd: async id => {
+      try { return (await service.getSession({ sessionId: id })).session.cwd; }
+      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
+    },
+    supportsVision: () => DEEPSEEK_VISION_MODELS.includes(service.settings().provider.model),
   });
   registerBrowserRoutes(app, { manager: service.browsers, closeOnServerClose: false,
     hasSession: async id => { await service.getSession({ sessionId: id }); return true; } });
@@ -88,6 +98,7 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     if (error instanceof z.ZodError) return reply.code(400).send({ error: { code: 'INVALID_INPUT', message: 'Request fields are invalid.' } });
     if (error instanceof ModelNotConfiguredError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
     if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
+    if (error instanceof FileProcessingError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.detail ? { detail: error.detail } : {}) } });
     if (error instanceof WorkflowError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
     if (error instanceof GoalStoreError) {
       const status = error.code === 'GOAL_NOT_FOUND' ? 404 : error.code === 'GOAL_INPUT_INVALID' ? 400
