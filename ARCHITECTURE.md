@@ -1,5 +1,12 @@
 # 架构
 
+## v0.3.0 扩展架构（M2–M6）
+
+- **M2 Hooks 生命周期（`packages/runtime/src/ports/hooks.ts` + `apps/server/src/hooks/`）**：Runtime 仅定义纯端口 `LifecycleHookPort`（零进程/存储依赖）；`PreToolUse`/`PostToolUse`/`PostToolUseFailure` 在普通工具与 Code Mode 子调用共用门禁，返回后立即复查停止与纠正状态。项目级 `.helmharness/hooks.json` 须匹配已显式信任的 SHA-256 指纹才可执行；超时/取消按进程组终止；关闭 Hooks 后审批、沙箱与取消语义不变。
+- **M3 文件处理与成果交付（`apps/server/src/files/`）**：`FileArtifactManager` 持有 `<dataDir>/files.sqlite`、上传目录与预览缓存，通过 `PathGuard` 约束工作区路径并做魔数/大小校验；通过无 shell 注入的 `python3 doc_worker.py` 复用本地成熟库与 CLI（PyMuPDF/ReportLab/python-docx/python-pptx/Pillow/lxml/Poppler/LibreOffice/Tesseract/Pandoc/TeX Live）。成果关联 `sessionId`/`runId`/`toolCallId` 并持久化预览与导出。
+- **M4 Checkpoint 与恢复（`apps/server/src/checkpoints/`）**：`wrapToolsWithCheckpoints` 透明包装非审查会话的 `ToolRegistry`，写前将磁盘真实字节写入内容寻址 blob 库（保护已有未提交修改），并显式记录 Shell/浏览器/桌面/MCP 等不可恢复副作用；恢复前全量比对磁盘 SHA-256 与最新追踪哈希，发现外部并发修改返回 409 `CHECKPOINT_CONFLICT`，拒绝静默覆盖。
+- **M5 运行观测与 M6 评估（`apps/server/src/observability/` + `scripts/eval/`）**：Runtime 在 `message.assistant` 与 `compaction.started` 附带向后兼容的可选耗时、上下文预算分解与触发来源，并在 DeepSeek 适配器解析缓存命中与推理 Token；观测聚合器区分 `provider`/`estimated`/`missing` 来源与记忆“检索命中/实际注入/可观察引用”。`scripts/eval/` 提供可复跑受控评估与 A/B 对照实验。
+
 ## 长期记忆（v0.3.0 M1）
 
 - [长期记忆模块](apps/server/src/memory/README.md)独立于 `packages/runtime`，由 `apps/server` 的 `MemoryManager` 拥有，使用 `<dataDir>/memories.sqlite`（WAL + FULL + FTS5，权限 0600）与 `<dataDir>/memory-config.json`（原子写入 0600），共用主实例锁，不改写对话主库。

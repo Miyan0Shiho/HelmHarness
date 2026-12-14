@@ -1,5 +1,12 @@
 # 开发与验证
 
+## v0.3.0 扩展能力与验证入口（M2–M6）
+
+- **M2 Hooks 生命周期**：用户级规则存放在 `<dataDir>/hooks-config.json`（0600 原子写），项目级配置位于 `<projectRoot>/.helmharness/hooks.json`（须在“设置 → Hooks 生命周期”或 `POST /api/hooks/trust` 显式信任当前 SHA-256 指纹后才执行），执行日志持久化在 `<dataDir>/hooks.sqlite` 并通过 `GET /api/hooks/logs` 与 M5 观测面板查看。
+- **M3 文件处理与成果交付**：会话顶部“文件与成果”支持拖拽、多文件上传、剪贴板粘贴图片与工作区路径引用（单文件上限 25 MiB），REST 入口为 `/api/sessions/:id/files`、`/api/sessions/:id/artifacts` 与 `/api/files/capabilities`；Agent 通过 `doc_inspect`/`doc_read`/`doc_generate`/`doc_edit`/`latex_compile`/`artifact_publish` 处理 PDF/DOCX/XLSX/PPTX/图片/Markdown/CSV/JSON/LaTeX 并自动渲染持久化预览。缺少外部依赖（如 `soffice`/`tesseract`/`pdflatex`）时返回结构化 `MISSING_DEPENDENCY`。
+- **M4 Checkpoint 与恢复**：会话顶部“恢复点”通过 `GET /api/sessions/:id/checkpoints` 与 `POST /api/sessions/:id/checkpoints/:checkpointId/restore` 提供差异预览、单文件及阶段恢复；快照保存在 `<dataDir>/checkpoints.sqlite` 与 `checkpoints/blobs/`。检测到外部并发修改时返回 `409 CHECKPOINT_CONFLICT`，不静默覆盖用户工作。
+- **M5 观测与 M6 评估**：会话顶部“观测”读取 `GET /api/sessions/:id/observability`；运行可复跑评估与对照实验使用 `pnpm eval:baseline`（写基线 `scripts/eval/baseline-v0.3.0.json`）与 `pnpm eval:run`（写终版报告 `scripts/eval/report-v0.3.0.json` 与 `output/eval/`）。真浏览器全界面验收运行 `pnpm verify:v030`（产物写入 `output/v0.3.0/ui-*/`）。上述命令均使用本地受控 Provider，零付费真实模型请求。
+
 ## 长期记忆（v0.3.0 M1）
 
 长期记忆默认关闭（与 Codex 本地记忆一致）。可通过“设置 → 长期记忆”打开主开关，或启动时设置 `HELMHARNESS_MEMORY_ENABLED=1`，亦可经 `PUT /api/memory/config` 配置。数据存于数据目录 `memories.sqlite` 与 `memory-config.json`，沿用主实例锁与本地 loopback Origin/Host 准入。

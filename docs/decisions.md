@@ -1,5 +1,12 @@
 # 决定记录
 
+## 2026-12-14 · v0.3.0 M2–M6 核心实现取舍（Hooks、文件处理、恢复点与观测评估）
+
+- **M2 Hooks 生命周期与项目级信任边界**：在 `packages/runtime` 仅新增纯接口 `LifecycleHookPort`（零 OS/存储依赖），使同一规则在 `executeToolGroup` 与 `executeSubcall`（Code Mode）两端同步生效，且在钩子返回后统一复查取消与纠正状态，消除超时/停止后的迟到执行。项目级 `.helmharness/hooks.json` 采用内容 SHA-256 指纹显式信任，未信任绝不执行且文件变更自动撤销信任；超时与取消按进程组（`-pid`）强杀，防止子进程残留。
+- **M3 文件处理优先复用成熟本地库与 CLI**：不自研 Office 编辑器或 PDF 渲染器，通过单入口 Python worker（`apps/server/src/files/doc_worker.py`）以无 shell 注入方式组合 PyMuPDF/ReportLab/python-docx/python-pptx/Pillow/lxml/Poppler/LibreOffice/Tesseract/Pandoc/TeX Live；DOCX 修订使用标准 OOXML `<w:del>`/`<w:ins>` 保留格式与表格，XLSX 通过标准 OOXML 写出真实公式与嵌入式图表，由 LibreOffice + Poppler 生成可重启复用的 PNG 预览页；路径经 `PathGuard` 隔离并做文件头魔数校验。
+- **M4 Checkpoint 采用内容寻址快照与外部并发修改阻断**：不在 Git 层直接 `checkout`/`reset`，而是通过工具包装器在写前对目标文件真实磁盘字节落盘（内容寻址 blob），从而天然保护用户已有的未提交修改。恢复前全量比对磁盘 SHA-256 与最新追踪哈希，发现外部并发编辑立即返回 `409 CHECKPOINT_CONFLICT` 拒绝静默覆盖；Shell/浏览器/桌面/MCP 等外部工具副作用显式登记在阶段记录中，不承诺撤销。
+- **M5 观测与 M6 评估诚实区分证据来源与负向结果**：Runtime 仅追加向后兼容的可选遥测字段（耗时、上下文预算分解、压缩触发源、缓存命中/推理 Token），聚合器严格区分 `provider` 实测、`estimated` 估算与 `missing` 缺失，并分离记忆的检索命中、实际注入与可观察引用（绝不凭注入推断模型采纳）。M6 评估框架在开发前保留基线（`scripts/eval/baseline-v0.3.0.json`），并对 Code Mode 单文件小任务保留负向/开销结论，防止以偏概全。
+
 ## 2026-12-14 · v0.3.0 范围与长期记忆归属
 
 用户确认[v0.3.0 开发需求](work/v0.3.0.md)。单个 Agent 跨会话积累经验应当在独立使用时就能成立，因此长期记忆归 HelmHarness，模块负责记忆生命周期、来源和作用域约束。TimeHelm 后续负责多 Agent 之间的协调及共享策略。本版保持单 Agent，无需常驻服务或独立部署记忆系统。

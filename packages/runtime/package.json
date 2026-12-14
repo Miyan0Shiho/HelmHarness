@@ -1,6 +1,6 @@
 {
   "name": "@helmharness/runtime",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "HelmHarness independent agent runtime: domain types, ports, loop, provider adapter and compaction.",

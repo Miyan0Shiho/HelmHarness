@@ -1,8 +1,38 @@
 # 工作状态
 
-更新：2026-12-14。当前工作树 `/Users/liuminxuan/.gemini/antigravity/worktrees/HelmHarness/helmharness_v030_development`，分支 `helmharness_v030_development`（基线 `e993394`，已整合 M1 长期记忆与 v0.3.0 需求文档）；主仓库 `v0.1.0` / `v0.2.0` 标签保留，无远端、未推送或发布。
+更新：2026-12-14。当前工作树 `/Users/liuminxuan/.gemini/antigravity/worktrees/HelmHarness/helmharness_v030_development`，分支 `helmharness_v030_development`（基线 `e993394`，已整合 M1 并完成 M2–M6 与全量集成回归）；主仓库 `v0.1.0` / `v0.2.0` 标签保留，无远端、未推送或发布。
 
-## v0.3.0 M1 长期记忆系统
+## v0.3.0 全量交付与受控验收（M1–M6 + E1–E6 集成回归）
+
+需求见[v0.3.0 范围](v0.3.0.md)，关键取舍见[决定记录](../decisions.md)，机制与面试追问见[机制说明](../mechanisms.md)。本轮在干净基线 `0c71105` 上连续完成 M5 观测、M6 评估基线、M2 Hooks、M3 文件处理与成果交付、M4 Checkpoint 恢复、M6 全量评估与真实 Chrome UI 验收，以及统一候选版本 `2000d2a` 上的全量回归（零付费真实模型 API 调用，未改写 4317 常驻实例）。
+
+### 已交付模块汇总
+
+| 模块 | 关键实现 | 验收证据 |
+| --- | --- | --- |
+| M1 长期记忆（P0） | `apps/server/src/memory/`、`memories.sqlite`、两阶段提取/巩固、作用域与 worktree 归并、`@helmharness/memory` 原生设置页 | `memory-{store,pipeline,http}.test.ts`、`pnpm eval:run` 记忆对照、`pnpm verify:v030` 真实 Chrome 设置页 |
+| M2 Hooks 生命周期（P0） | `packages/runtime/src/ports/hooks.ts` + `apps/server/src/hooks/`、`hooks.sqlite`、10 事件、SHA-256 项目信任、进程组超时/取消、原生“Hooks 生命周期”设置页 | `apps/server/tests/hooks.test.ts`（普通工具与 Code Mode 共用拦截、未信任不执行、篡改失信、超时取消、关闭 Hooks 保留审批）、`pnpm verify:v030` |
+| M3 文件处理与成果交付（P0） | `apps/server/src/files/` + `doc_worker.py`、`files.sqlite`、多文件上传/拖拽/粘贴/工作区引用、PDF/DOCX(OOXML修订)/XLSX(公式+图表)/PPTX/图片/MD/CSV/JSON/LaTeX、渲染预览与导出、`FilesArtifactsControl.tsx` | `apps/server/tests/files.test.ts`（论文+审稿意见→修订 DOCX+PDF 预览+重启恢复；全格式真实样本；缺失依赖/越权/损坏负例）、`pnpm verify:v030` PDF PNG 解码 |
+| M4 Checkpoint 与恢复（P1） | `apps/server/src/checkpoints/`、`checkpoints.sqlite` + blob 快照、透明工具包装、单文件/阶段恢复、外部并发编辑 409 阻断、不可恢复副作用明示、`CheckpointsControl.tsx` | `apps/server/tests/checkpoints.test.ts`（保留未提交修改、两轮编辑、单文件与阶段恢复、外部编辑 409 冲突）、`pnpm verify:v030` |
+| M5 上下文、Token 与观测（P1） | `packages/runtime` 缓存/推理 Token 与预算快照 + `apps/server/src/observability/`、`/api/sessions/:id/observability`、`ObservabilityControl.tsx` | `apps/server/tests/observability.test.ts`（实测/估算/缺失区分、缓存命中、工具失败重试、记忆检索/注入/引用分离）、`pnpm verify:v030` |
+| M6 Agent 行为评估（P0） | `scripts/eval/{types,run-eval}.ts`、`pnpm eval:baseline` / `pnpm eval:run`、基线 [baseline-v0.3.0.json](../../scripts/eval/baseline-v0.3.0.json) 与终版 [report-v0.3.0.json](../../scripts/eval/report-v0.3.0.json) | 8/8 场景全通过，4 组对照实验（记忆开关、压缩前后、Code Mode 8 文件过滤节省 83,871 估算 token / -7 步，及单文件小任务开销对照） |
+
+### 统一候选版本集成与回归证据（Node 26.14.0，基线代码 `2000d2a`）
+
+- `pnpm check`：Runtime 79/79、Server 332/332、三包 `typecheck`、161 源文件架构边界正负门禁、仓库文档检查全部通过。
+- `pnpm check:compat`：4 个本地插件构建、`tsc`、静态隔离门禁、真实 Chrome `e2e.ts` 与 `control-plane.ts`（19/19 断言）全部通过。
+- `pnpm verify:v030`：真实 Chrome 6/6 全通过（M1/M2/M3/M4/M5 界面与零异常控制台错误），证据见 `output/v0.3.0/ui-2026-12-14T06-41-59.074Z/evidence.json`。
+- `pnpm verify:workflows`：E1–E6 真实 Chrome 回归 7/7 通过，证据见 `output/execution-workflows/ui-2026-12-14T06-45-13.263Z/`。
+- `pnpm verify:release`：v0.1.0 真实 Chrome 回归 15/15 通过，证据见 `output/v0.1.0/verification-DC5G4L/evidence.json`。
+- `node apps/web/tests/goal-real-backend.ts`：v0.2 持续目标重启与证据完成回归 11/11 通过，证据见 `apps/web/test-results/goal-real-backend/2026-12-14T06-45-46-518Z/real-evidence.json`。
+
+### 未验证范围与边界
+
+- 本轮全部验收与 M6 评估使用受控 Provider，**零付费真实模型/Search/Fetch/余额 API 调用**；受控证据证明内核、协议、工具、权限、持久化、渲染与界面链路，不代替真实模型自主规划或自然语言交付质量评测。
+- 未在本次无头会话中重跑依赖物理 TCC 桌面的 `desktop-real-backend.ts` 与 `scripts/desktop/verify-native.mjs --act`（保留 v0.2.0 实机证据）；未验证 Safari/Firefox、触屏、读屏或非 macOS 操作系统。
+- 后续工作按 [v0.3.0 范围](v0.3.0.md) 原则上冻结新增功能，待用户决定是否授权一轮有预算上限的真实模型自然任务评估或合并至主分支。
+
+## v0.3.0 M1 长期记忆系统（原始整合明细）
 
 需求见[v0.3.0 范围](v0.3.0.md)，调研与选型依据见[选型调研](../research/long-term-memory/02-adopt-existing-solution.md)与[决定记录](../decisions.md)。已按用户选定的路线 B，参考 OpenAI Codex 开源实现（`codex-rs/memories/`，commit `8b7448bd`，Apache-2.0）完成独立长期记忆模块、服务集成、REST 接口、原生 DSH 设置页及 M1 受控验收测试。
 

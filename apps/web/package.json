@@ -1,7 +1,7 @@
 {
   "name": "helmharness-frontend-web",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "HelmHarness local Web frontend based on pinned DeepSeek Harness client packages",
   "engines": {

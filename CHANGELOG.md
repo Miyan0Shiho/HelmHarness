@@ -1,5 +1,18 @@
 # 版本记录
 
+## v0.3.0 — 2026-12-14
+
+面向长期日常使用、科研与开发工作流，在独立单 Agent Runtime 与原生 DSH 前端基础上交付六项核心/配套模块（M1–M6），并完成六项执行工作流扩展（E1–E6）的统一集成回归。
+
+- **M1 长期记忆系统**：独立模块与 `memories.sqlite`（WAL + FTS5 + 子串混合检索）、两阶段提取/巩固流水线（租约/退避/哈希 diff）、`(userId, agentId, projectScope)` 确定性隔离与 worktree 归并、原话追溯、删除防回流及原生“设置 → 长期记忆”管理页。
+- **M2 Hooks 生命周期扩展**：`packages/runtime` 零外部依赖 `LifecycleHookPort` 覆盖全部 10 个事件（`SessionStart`/`SessionEnd`/`UserPromptSubmit`/`PreToolUse`/`PostToolUse`/`PostToolUseFailure`/`PreCompact`/`PostCompact`/`Stop`/`Notification`），统一拦截普通工具与 Code Mode 子调用；支持用户级与项目级 `.helmharness/hooks.json` SHA-256 信任管理、同步/异步执行、进程组超时/取消清理、持久化日志及原生“设置 → Hooks 生命周期”页。
+- **M3 文件处理与成果交付**：支持多文件上传、拖拽、粘贴图片、工作区引用与重启恢复；通过本地 Python/CLI worker 复用 PyMuPDF/ReportLab/python-docx/python-pptx/Pillow/lxml/Poppler/LibreOffice/Tesseract/Pandoc/TeX Live，覆盖 PDF（文本/表格/OCR/生成）、DOCX（含真实 OOXML `w:del`/`w:ins` 修订与格式保留）、XLSX（公式/嵌入式图表/统计）、PPTX（读写/渲染）、图片、Markdown、CSV/JSON 与 LaTeX 编译；成果持久化至 `files.sqlite`，支持图片/PDF/Office 渲染预览与导出。
+- **M4 Checkpoint 与操作恢复**：透明包装可追踪文件变更工具，在修改前保存内容寻址快照，保护用户原有未提交修改；支持差异查看、单文件与阶段恢复、外部并发编辑 409 冲突阻断，并显式记录 Shell/浏览器/桌面/MCP 等不可恢复副作用。
+- **M5 上下文、Token 与运行观测**：Runtime 扩展缓存命中/推理 Token、每步耗时与上下文预算分解；服务端提供 `/api/sessions/:id/observability`，严格区分提供方实测/本地估算/缺失用量，串联工具失败重试、压缩触发与记忆“检索命中 vs 实际注入 vs 可观察引用”（不凭注入推断采纳）及 Hook 耗时；前端挂载会话顶部“观测”面板。
+- **M6 Agent 行为评估**：建立可复跑受控评估框架（`pnpm eval:baseline` / `pnpm eval:run`），保存开发前基线与终版报告（8/8 场景全通过），完成记忆开关、压缩前后、Code Mode 批量过滤与单文件小任务开销的 4 组对照实验（保留负向/开销发现）。
+
+全量验证：`pnpm check`（Runtime 79/79、Server 332/332、类型、161 源文件架构门禁、文档）、`pnpm check:compat`、`pnpm verify:v030`（6/6）、`pnpm verify:workflows`（7/7）、`pnpm verify:release`（15/15）、`goal-real-backend.ts`（11/11）全部通过。本轮全部使用受控 Provider，零付费真实模型 API 调用，未引入 Subagent、常驻 Agent 或多 Agent 组织管理。
+
 ## v0.2.0 — 2026-12-11
 
 扩展单 Agent 的实际工作能力，保留独立 Runtime 与固定 DSH 前端。
