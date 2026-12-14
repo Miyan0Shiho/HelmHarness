@@ -9,6 +9,7 @@ import { ServiceFailure, type HarnessService } from './service-contract.ts';
 import { GoalStoreError } from './goals/index.ts';
 import { registerMcpManagementRoutes } from './mcp-management/index.ts';
 import { registerMemoryRoutes } from './memory/index.ts';
+import { registerHooksRoutes } from './hooks/index.ts';
 import { registerObservabilityRoutes } from './observability/index.ts';
 import { registerBrowserRoutes } from './browser/index.ts';
 import { registerDesktopRoutes } from './desktop/index.ts';
@@ -35,7 +36,7 @@ const GoalControl = z.discriminatedUnion('action', [
   z.object({ action: z.literal('budget'), goalId: Id,
     expectedRevision: z.number().int().positive(), maxRounds: z.number().int().min(1).max(1000) }).strict(),
 ]);
-const restPath = /^\/api\/(?:(?:sessions|approvals|mcp|memory)(?:\/|\?|$)|(?:info|settings|health|desktop)(?:\?|$))/;
+const restPath = /^\/api\/(?:(?:sessions|approvals|mcp|memory|hooks)(?:\/|\?|$)|(?:info|settings|health|desktop)(?:\?|$))/;
 
 /** REST and DSH share one service and one loopback admission rule. */
 export function createHttpServer({ service, frontend }: { service: HarnessService; frontend?: FrontendTransport }) {
@@ -57,6 +58,10 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
   });
   registerObservabilityRoutes(app, {
     getSessionObservability: sessionId => service.getObservability({ sessionId }),
+  });
+  registerHooksRoutes(app, {
+    manager: service.hooks,
+    defaultWorkspace: service.info().defaultWorkspace,
   });
   registerBrowserRoutes(app, { manager: service.browsers, closeOnServerClose: false,
     hasSession: async id => { await service.getSession({ sessionId: id }); return true; } });

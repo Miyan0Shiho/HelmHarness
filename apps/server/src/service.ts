@@ -21,6 +21,7 @@ import {
   type MemoryModel,
 } from './memory/index.ts';
 import { buildSessionObservability } from './observability/index.ts';
+import { HookManager, type HooksConfig } from './hooks/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
@@ -69,6 +70,9 @@ export interface CreateServiceOptions {
     readonly modelFactory?: () => MemoryModel | null;
     readonly now?: () => number;
   };
+  readonly hooks?: {
+    readonly initialConfig?: Partial<HooksConfig>;
+  };
   readonly providerFactory?: (configuration: {
     readonly provider: ProviderSettings; readonly apiKey: string | undefined;
   }) => Provider;
@@ -94,6 +98,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   let changingCapabilities = false;
   const browsers = new BrowserSessionManager({ ...options.browser, artifactsRoot: join(options.dataDir, 'artifacts', 'browser') });
   const desktops = new DesktopManager({ ...options.desktop, artifactsRoot: join(options.dataDir, 'artifacts', 'desktop'), defaultWorkspace });
+  const hooks = new HookManager({
+    dataDir: options.dataDir,
+    ...(options.hooks?.initialConfig === undefined ? {} : { initialConfig: options.hooks.initialConfig }),
+  });
   const mcp = new McpManagement({
     store: new McpConfigStore({ dataDir: options.dataDir }),
     sessionExists: async id => (await store.getSession(id)) !== null,
@@ -301,6 +309,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const extensions = await resourcesFor(record);
     const runtime = createRuntime({
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
+      hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }),
       config: {
         ...options.runtimeConfig, model: view.provider.model,
         contextWindowTokens: view.provider.contextWindow,
@@ -332,7 +341,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   }
 
   const service: HarnessService = {
-    browsers, desktops, memory,
+    browsers, desktops, memory, hooks,
     mcp: {
       serversView: () => mcp.serversView(),
       sessionView: id => mcp.sessionView(id),
@@ -361,6 +370,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         ...input, cwd: workspacePath(input.cwd ?? defaultWorkspace),
       });
       notify({ kind: 'session-created', session: record });
+      void hooks.fireSessionStart({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
       return record;
     },
     async listSessions() { ensureOpen(); return store.listSessions(); },
@@ -435,7 +445,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         events: allEvents,
         memoryAudit: memView.audit,
         lastPipelineReport: memory.status().lastReport,
-        hooks: [],
+        hooks: hooks.observationsForSession(sessionId),
       });
     },
     async forkSession(input) {
@@ -535,7 +545,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         finally { entry.unsubscribe(); }
       }));
       const closedResources = await Promise.allSettled([...resources.values()].map(extension => extension.close()));
-      const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close()]);
+      const activeSessions = await store.listSessions({ limit: 50 }).catch(() => []);
+      await Promise.allSettled(activeSessions
+        .filter(s => entries.has(s.sessionId) || resources.has(s.sessionId))
+        .map(s => hooks.fireSessionEnd({ sessionId: s.sessionId, cwd: s.cwd })));
+      const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close(), hooks.close()]);
       entries.clear(); resources.clear(); listeners.clear();
       goals.close();
       if ([...closedRuntimes, ...closedResources, ...closedCapabilities].some(result => result.status === 'rejected')) {

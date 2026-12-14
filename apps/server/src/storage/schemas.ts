@@ -54,6 +54,7 @@ export const CompactionSkipReasonSchema: z.ZodType<CompactionSkipReason> = z.enu
   'history_incomplete',
   'empty_summary',
   'no_shrink',
+  'hook_blocked',
 ]);
 export const ApprovalDecisionSchema: z.ZodType<ApprovalDecision> = z.enum(['approved', 'denied', 'cancelled']);
 

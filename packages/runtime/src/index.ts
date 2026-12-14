@@ -84,6 +84,11 @@ export type {
 } from './ports/tools.js';
 export type { InstructionSource } from './ports/instructions.js';
 export type {
+  HookGateDecision,
+  PostToolHookDecision,
+  LifecycleHookPort,
+} from './ports/hooks.js';
+export type {
   ProviderRequest,
   ProviderEvent,
   Provider,

@@ -25,7 +25,8 @@ export type CompactionSkipReason =
   | 'no_closed_boundary'
   | 'history_incomplete'
   | 'empty_summary'
-  | 'no_shrink';
+  | 'no_shrink'
+  | 'hook_blocked';
 
 export type CompactionOutcome =
   | {

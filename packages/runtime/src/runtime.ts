@@ -27,6 +27,7 @@ import type { Provider, ProviderRequest } from './ports/provider.js';
 import { providerImageTokensPerImage } from './ports/provider.js';
 import type { ToolDefinition, ToolRegistry, PreparedToolCall, ToolResult } from './ports/tools.js';
 import type { InstructionSource } from './ports/instructions.js';
+import type { LifecycleHookPort, PostToolHookDecision } from './ports/hooks.js';
 import type { Clock, IdFactory } from './ports/clock.js';
 import { systemClock, systemIds } from './ports/clock.js';
 import {
@@ -137,6 +138,7 @@ export interface RuntimeDeps {
   readonly provider: Provider;
   readonly tools: ToolRegistry;
   readonly instructions?: InstructionSource;
+  readonly hooks?: LifecycleHookPort;
   readonly clock?: Clock;
   readonly ids?: IdFactory;
   readonly config?: RuntimeConfigOverrides;
@@ -185,6 +187,7 @@ interface ActiveRun {
   readonly pendingApprovals: Map<string, PendingApproval>;
   readonly steering: Array<{ readonly requestId: string; readonly message: UserMessage; readonly persisted: Promise<void> }>;
   readonly steeringIds: Map<string, string>;
+  readonly hookContexts: string[];
 }
 
 interface CompactionEventState {
@@ -213,6 +216,7 @@ export class AgentRuntime {
   private readonly provider: Provider;
   private readonly tools: ToolRegistry;
   private readonly instructions: InstructionSource | undefined;
+  private readonly hooks: LifecycleHookPort | undefined;
   private readonly clock: Clock;
   private readonly ids: IdFactory;
   private readonly config: RuntimeConfig;
@@ -233,6 +237,7 @@ export class AgentRuntime {
     this.provider = deps.provider;
     this.tools = deps.tools;
     this.instructions = deps.instructions;
+    this.hooks = deps.hooks;
     this.clock = deps.clock ?? systemClock;
     this.ids = deps.ids ?? systemIds;
     const overrides = deps.config ?? {};
@@ -604,7 +609,16 @@ export class AgentRuntime {
       pendingApprovals: new Map(),
       steering: [],
       steeringIds: new Map(),
+      hookContexts: [],
     };
+  }
+
+  private addHookContext(run: ActiveRun, text: string | null | undefined): void {
+    if (typeof text !== 'string') return;
+    const trimmed = text.trim();
+    if (trimmed === '' || run.hookContexts.length >= 16) return;
+    const bounded = trimmed.length > 2048 ? trimmed.slice(0, 2048) + '…' : trimmed;
+    run.hookContexts.push(bounded);
   }
 
   private handleFor(run: ActiveRun, duplicate: boolean): RunHandle {
@@ -631,6 +645,31 @@ export class AgentRuntime {
         requestId: run.requestId,
         message: userMessage,
       });
+      if (this.hooks?.beforeUserPrompt !== undefined) {
+        const decision = await this.hooks.beforeUserPrompt({
+          sessionId: run.sessionId,
+          runId: run.runId,
+          requestId: run.requestId,
+          text: userMessage.content,
+          signal: run.abort.signal,
+        });
+        if (run.stopRequested || run.abort.signal.aborted) {
+          await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
+          return;
+        }
+        this.addHookContext(run, decision.additionalContext);
+        if (decision.decision === 'block') {
+          const reason = decision.reason?.trim() || 'Blocked by UserPromptSubmit hook.';
+          await this.finish(
+            run,
+            'failed',
+            serializeError(new RuntimeError('INVALID_INPUT', reason, { hookBlocked: true })),
+            null,
+            'hook_blocked',
+          );
+          return;
+        }
+      }
       // The snapshot was loaded under the same session lock as the atomic
       // reservation, so appending the user message locally matches the store.
       const runSnapshot: SessionSnapshot = {
@@ -672,7 +711,13 @@ export class AgentRuntime {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
         return;
       }
-      const instructions = additional ? `${this.config.systemPrompt}\n\n${additional}` : this.config.systemPrompt;
+      const hookBlock = run.hookContexts.length > 0
+        ? `[Hook context]\n${run.hookContexts.join('\n')}`
+        : '';
+      const extraParts = [additional, hookBlock].filter((p): p is string => Boolean(p && p.trim() !== ''));
+      const instructions = extraParts.length > 0
+        ? `${this.config.systemPrompt}\n\n${extraParts.join('\n\n')}`
+        : this.config.systemPrompt;
       checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools, instructions);
       const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
       const messages = buildModelMessages(history, checkpoint);
@@ -819,6 +864,43 @@ export class AgentRuntime {
       });
     }
 
+    if (this.hooks?.beforeCompact !== undefined) {
+      const gate = await this.hooks.beforeCompact({
+        sessionId: run.sessionId,
+        runId: run.runId,
+        compactionId,
+        trigger: 'auto_budget',
+        durableMessages: history.length,
+        estimatedTokens: plan.estimatedTokensBefore,
+        signal: run.abort.signal,
+      });
+      if (run.stopRequested) {
+        throw new RuntimeError('INTERNAL', 'Run cancelled during PreCompact hook');
+      }
+      if (gate.decision === 'block') {
+        await this.emitCompactionEvent(state, {
+          ...this.compactionEventBase(state),
+          type: 'compaction.skipped',
+          compactionId,
+          reason: 'hook_blocked',
+        });
+        await this.hooks.afterCompact?.({
+          sessionId: run.sessionId,
+          runId: run.runId,
+          compactionId,
+          trigger: 'auto_budget',
+          status: 'skipped',
+          skipReason: 'hook_blocked',
+          reason: gate.reason ?? null,
+          signal: run.abort.signal,
+        }).catch(() => {});
+        throw this.budgetError('hook_blocked', budget, {
+          compactionId,
+          reason: gate.reason ?? 'Blocked by PreCompact hook',
+        });
+      }
+    }
+
     await this.emitCompactionEvent(state, {
       ...this.compactionEventBase(state),
       type: 'compaction.started',
@@ -905,6 +987,21 @@ export class AgentRuntime {
       compactionId,
       checkpoint: nextCheckpoint,
     });
+    await this.hooks?.afterCompact?.({
+      sessionId: run.sessionId,
+      runId: run.runId,
+      compactionId,
+      trigger: 'auto_budget',
+      status: 'completed',
+      checkpoint: nextCheckpoint,
+      signal: run.abort.signal,
+    }).catch(() => {});
+    await this.hooks?.onNotification?.({
+      sessionId: run.sessionId,
+      runId: run.runId,
+      kind: 'compaction.completed',
+      message: `Compacted ${nextCheckpoint.estimatedTokensBefore} -> ${nextCheckpoint.estimatedTokensAfter} tokens.`,
+    }).catch(() => {});
     return nextCheckpoint;
   }
 
@@ -1092,6 +1189,34 @@ export class AgentRuntime {
           continue;
         }
 
+        if (this.hooks?.beforeToolUse !== undefined) {
+          const gate = await this.hooks.beforeToolUse({
+            sessionId: run.sessionId,
+            runId: run.runId,
+            toolCallId: item.call.id,
+            parentToolCallId: null,
+            toolName: item.call.name,
+            input: item.input,
+            signal: run.abort.signal,
+          });
+          if (run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
+            await close(item.call, {
+              content: 'Tool execution cancelled or superseded during PreToolUse hook.',
+              isError: true,
+            });
+            continue;
+          }
+          this.addHookContext(run, gate.additionalContext);
+          if (gate.decision === 'block') {
+            const reason = gate.reason?.trim() || 'Blocked by PreToolUse hook.';
+            await close(item.call, {
+              content: `Tool execution blocked by hook: ${reason}`,
+              isError: true,
+            });
+            continue;
+          }
+        }
+
         let prepared: PreparedToolCall;
         try {
           prepared = await this.tools.prepare(item.call, item.input);
@@ -1215,6 +1340,24 @@ export class AgentRuntime {
               'Tool execution was cancelled; any partial external effect is unknown and is not rolled back.',
             isError: true,
           };
+        } else if (this.hooks?.afterToolUse !== undefined && !run.terminal) {
+          const post = await this.hooks.afterToolUse({
+            sessionId: run.sessionId,
+            runId: run.runId,
+            toolCallId: item.call.id,
+            parentToolCallId: null,
+            toolName: item.call.name,
+            input: item.input,
+            result,
+            signal: run.abort.signal,
+          }).catch((): PostToolHookDecision => ({}));
+          this.addHookContext(run, post.additionalContext);
+          if (typeof post.feedback === 'string' && post.feedback.trim() !== '') {
+            result = {
+              ...result,
+              content: `${result.content}\n\n[Hook feedback] ${post.feedback.trim().slice(0, 2048)}`,
+            };
+          }
         }
 
         await close(item.call, result);
@@ -1264,6 +1407,25 @@ export class AgentRuntime {
     const item = checked.valid[0];
     if (item === undefined) return finish({ content: checked.invalid.get(call.id) ?? 'Invalid programmatic tool call.', isError: true });
     if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) return finish({ content: 'Programmatic tool call cancelled or superseded before preparation.', isError: true });
+    if (this.hooks?.beforeToolUse !== undefined) {
+      const gate = await this.hooks.beforeToolUse({
+        sessionId: run.sessionId,
+        runId: run.runId,
+        toolCallId: call.id,
+        parentToolCallId,
+        toolName: name,
+        input: item.input,
+        signal,
+      });
+      if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
+        return finish({ content: 'Programmatic tool call cancelled or superseded during PreToolUse hook.', isError: true });
+      }
+      this.addHookContext(run, gate.additionalContext);
+      if (gate.decision === 'block') {
+        const reason = gate.reason?.trim() || 'Blocked by PreToolUse hook.';
+        return finish({ content: `Tool execution blocked by hook: ${reason}`, isError: true });
+      }
+    }
     let prepared: PreparedToolCall;
     try {
       prepared = await this.tools.prepare(call, item.input);
@@ -1290,6 +1452,25 @@ export class AgentRuntime {
       result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
     }
     if (signal.aborted || run.stopRequested) result = { content: 'Tool cancelled; partial external effects are unknown and are not rolled back.', isError: true };
+    else if (this.hooks?.afterToolUse !== undefined && !run.terminal) {
+      const post = await this.hooks.afterToolUse({
+        sessionId: run.sessionId,
+        runId: run.runId,
+        toolCallId: call.id,
+        parentToolCallId,
+        toolName: name,
+        input: item.input,
+        result,
+        signal,
+      }).catch((): PostToolHookDecision => ({}));
+      this.addHookContext(run, post.additionalContext);
+      if (typeof post.feedback === 'string' && post.feedback.trim() !== '') {
+        result = {
+          ...result,
+          content: `${result.content}\n\n[Hook feedback] ${post.feedback.trim().slice(0, 2048)}`,
+        };
+      }
+    }
     return finish(result);
   }
 
@@ -1333,6 +1514,13 @@ export class AgentRuntime {
       toolName: call.name,
       input,
     });
+    void this.hooks?.onNotification?.({
+      sessionId: run.sessionId,
+      runId: run.runId,
+      kind: 'approval.requested',
+      message: `Approval requested for tool ${call.name}`,
+      detail: { approvalId, toolCallId: call.id, toolName: call.name },
+    }).catch(() => {});
 
     const abortApproval = () => {
       if (pending.decided) return;
@@ -1391,6 +1579,36 @@ export class AgentRuntime {
         return;
       }
 
+      if (this.hooks?.beforeCompact !== undefined) {
+        const gate = await this.hooks.beforeCompact({
+          sessionId: state.sessionId,
+          runId: null,
+          compactionId: state.compactionId,
+          trigger: 'manual',
+          durableMessages: snapshot.messages.length,
+          estimatedTokens: plan.estimatedTokensBefore,
+          signal: state.abort.signal,
+        });
+        if (state.abort.signal.aborted) {
+          await this.finishCompactionCancelled(state);
+          return;
+        }
+        if (gate.decision === 'block') {
+          await this.skipCompaction(state, 'hook_blocked');
+          await this.hooks.afterCompact?.({
+            sessionId: state.sessionId,
+            runId: null,
+            compactionId: state.compactionId,
+            trigger: 'manual',
+            status: 'skipped',
+            skipReason: 'hook_blocked',
+            reason: gate.reason ?? null,
+            signal: state.abort.signal,
+          }).catch(() => {});
+          return;
+        }
+      }
+
       await this.emitCompactionEvent(state, {
         ...this.compactionEventBase(state),
         type: 'compaction.started',
@@ -1440,6 +1658,21 @@ export class AgentRuntime {
         compactionId: state.compactionId,
         checkpoint,
       });
+      await this.hooks?.afterCompact?.({
+        sessionId: state.sessionId,
+        runId: null,
+        compactionId: state.compactionId,
+        trigger: 'manual',
+        status: 'completed',
+        checkpoint,
+        signal: state.abort.signal,
+      }).catch(() => {});
+      await this.hooks?.onNotification?.({
+        sessionId: state.sessionId,
+        runId: null,
+        kind: 'compaction.completed',
+        message: `Manual compaction completed (${checkpoint.estimatedTokensBefore} -> ${checkpoint.estimatedTokensAfter} tokens).`,
+      }).catch(() => {});
       this.completeCompaction(state, {
         status: 'compacted',
         compactionId: state.compactionId,
@@ -1744,13 +1977,32 @@ export class AgentRuntime {
       run.finishReason = null;
     }
 
+    const finalStatus = persistenceFailure === null ? status : 'failed';
+    const finalFinishReason = persistenceFailure === null ? finishReason : null;
     run.resolveCompletion({
       runId: run.runId,
       sessionId: run.sessionId,
-      status: persistenceFailure === null ? status : 'failed',
+      status: finalStatus,
       error: persistenceFailure ?? error,
-      finishReason: persistenceFailure === null ? finishReason : null,
+      finishReason: finalFinishReason,
     });
+    if (this.hooks?.onStop !== undefined) {
+      void this.hooks.onStop({
+        sessionId: run.sessionId,
+        runId: run.runId,
+        status: finalStatus,
+        reason,
+        finishReason: finalFinishReason,
+      }).catch(() => {});
+    }
+    if (this.hooks?.onNotification !== undefined && (finalStatus === 'failed' || finalStatus === 'cancelled')) {
+      void this.hooks.onNotification({
+        sessionId: run.sessionId,
+        runId: run.runId,
+        kind: `run.${finalStatus}`,
+        message: `Run ${finalStatus}: ${reason}`,
+      }).catch(() => {});
+    }
     return true;
   }
 

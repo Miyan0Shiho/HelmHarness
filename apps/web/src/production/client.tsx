@@ -33,6 +33,7 @@ import { WorkflowsControl } from '../workflows/WorkflowsControl.tsx'
 import { GoalControl } from '../goals/GoalControl.tsx'
 import { DesktopControl } from '../desktop/DesktopControl.tsx'
 import { ObservabilityControl } from '../observability/ObservabilityControl.tsx'
+import { HooksSettingsSection } from '../hooks/HooksSettingsSection.tsx'
 import { installImageToolViews, observeImageToolEvent, observeImageToolSnapshot } from '../tool-results/client.tsx'
 
 interface SlotsApi {
@@ -559,6 +560,7 @@ function compactionNotice(value: unknown): CompactionNotice | undefined {
       if (parsed.data.reason === 'history_incomplete' || parsed.data.reason === 'no_closed_boundary') {
         return { compactionId, message: '工具调用尚未闭合，稍后再压缩' }
       }
+      if (parsed.data.reason === 'hook_blocked') return { compactionId, message: '压缩已被 Hook 阻止，原历史已保留' }
       return { compactionId, message: '当前历史暂不需要压缩' }
     default: return
   }
@@ -777,6 +779,12 @@ export function apply(context: HarnessContext): void {
     order: 20,
     label: () => 'HelmHarness 模型',
   }, () => <HelmHarnessSettingsSection />))
+  context.slots.inject('settings.section', () => context.slots.register({
+    name: 'settings.section',
+    id: 'helmharness-hooks',
+    order: 24,
+    label: () => 'Hooks 生命周期',
+  }, () => <HooksSettingsSection />))
   context.slots.inject('settings.notice', () => context.slots.register({
     name: 'settings.notice',
     id: 'helmharness-no-key',
