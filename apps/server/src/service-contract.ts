@@ -1,4 +1,9 @@
 import type {
+  ApprovalResolutionAction,
+  PermissionMode,
+  SessionPermissionPolicy,
+} from '@helmharness/contracts';
+import type {
   ApprovalRequest, CompactionCheckpoint, HistoryMessage, RunRecord, StoredRuntimeEvent, SubmitInput,
 } from '@helmharness/runtime';
 import type { SessionRecord } from './storage/index.ts';
@@ -75,8 +80,16 @@ export type GoalControlInput = {
   readonly goalId: string;
 } & (
   | { readonly action: 'resume' | 'pause' | 'stop' }
+  | { readonly action: 'cancel'; readonly reason?: string }
   | { readonly action: 'budget'; readonly expectedRevision: number; readonly maxRounds: number }
 );
+
+export interface CreateGoalRequestInput {
+  readonly sessionId: string;
+  readonly objective: string;
+  readonly maxRounds?: number;
+  readonly arm?: boolean;
+}
 
 export type ServiceNotification =
   | { readonly kind: 'event'; readonly record: StoredRuntimeEvent }
@@ -138,7 +151,21 @@ export interface HarnessService {
   deactivateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;
   events(input: { readonly sessionId: string; readonly afterSeq?: number; readonly limit?: number }): Promise<readonly StoredRuntimeEvent[]>;
   getGoal(input: { readonly sessionId: string }): Promise<GoalView>;
+  createGoal(input: CreateGoalRequestInput): Promise<GoalView>;
   controlGoal(input: GoalControlInput): Promise<GoalView>;
+  getPermissions(input: { readonly sessionId: string }): Promise<SessionPermissionPolicy>;
+  updatePermissions(input: {
+    readonly sessionId: string;
+    readonly mode?: PermissionMode;
+    readonly addRule?: {
+      readonly effect: 'allow' | 'deny';
+      readonly tool: string;
+      readonly pattern?: string;
+      readonly scope: 'session' | 'persistent';
+      readonly note?: string;
+    };
+    readonly removeRuleId?: string;
+  }): Promise<SessionPermissionPolicy>;
   submit(input: SubmitInput & { readonly attachments?: readonly string[] }): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
   steer(input: { readonly sessionId: string; readonly runId: string; readonly requestId: string; readonly text: string }): Promise<{ readonly runId: string; readonly duplicate: boolean }>;
   forkSession(input: { readonly sessionId: string; readonly title?: string; readonly messageCount?: number; readonly worktree?: boolean }): Promise<SessionRecord>;
@@ -147,7 +174,12 @@ export interface HarnessService {
   getObservability(input: { readonly sessionId: string }): Promise<SessionObservabilityView>;
   /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
   cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;
-  approve(input: { readonly approvalId: string; readonly decision: 'approve' | 'deny'; readonly reason?: string }): Promise<void>;
+  approve(input: {
+    readonly approvalId: string;
+    readonly decision: ApprovalResolutionAction;
+    readonly reason?: string;
+    readonly rulePattern?: string;
+  }): Promise<void>;
   compact(input: { readonly sessionId: string; readonly requestId: string }): Promise<{ readonly compactionId: string }>;
   subscribe(listener: (notification: ServiceNotification) => void): () => void;
   close(): Promise<void>;

@@ -277,12 +277,14 @@ const DEFINITIONS: readonly ToolDefinition[] = [
     description: 'List files and directories inside the session workspace. Paths are relative to the workspace root.',
     inputSchema: LIST_SCHEMA,
     requiresApproval: false,
+    concurrency: 'read_only_parallel',
   },
   {
     name: 'read_file',
     description: 'Read a UTF-8 text file inside the session workspace. offset is a 0-based line number.',
     inputSchema: READ_SCHEMA,
     requiresApproval: false,
+    concurrency: 'read_only_parallel',
   },
   {
     name: 'write_file',
@@ -298,15 +300,17 @@ const DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'glob',
-    description: 'Find files and directories by glob pattern inside the session workspace. Skips .git, node_modules and protected paths.',
+    description: 'Find files and directories by glob pattern inside the session workspace. Skips .git, node_modules and build artifacts.',
     inputSchema: GLOB_SCHEMA,
     requiresApproval: false,
+    concurrency: 'read_only_parallel',
   },
   {
     name: 'grep',
     description: 'Search file contents with a regular expression or fixed string inside the session workspace. Returns path, line number and text.',
     inputSchema: GREP_SCHEMA,
     requiresApproval: false,
+    concurrency: 'read_only_parallel',
   },
   {
     name: 'edit',
@@ -861,7 +865,7 @@ export class LocalToolRegistry implements ToolRegistry {
         case 'write_file':
           return this.#write(this.#recheckSource(state), state.content);
         case 'shell':
-          return await this.#shell(state, this.#recheckCwd(state), context.signal);
+          return await this.#shell(state, this.#recheckCwd(state), context.signal, context.onProgress);
         case 'glob':
           return this.#glob(state, this.#recheckSource(state));
         case 'grep':
@@ -1428,11 +1432,13 @@ export class LocalToolRegistry implements ToolRegistry {
     if (canonicalDirectory !== directory) {
       return errorResult('Path changed between preparation and execution.');
     }
+    let targetMode = 0o600;
     try {
       const existing = lstatSync(canonical);
       if (existing.isDirectory()) {
         return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': target is a directory.');
       }
+      targetMode = existing.mode & 0o777;
     } catch (error) {
       if (errnoCode(error) !== 'ENOENT') {
         return errorResult('Cannot inspect ' + this.#guard.relativePath(canonical) + ': ' + errorMessage(error));
@@ -1441,7 +1447,7 @@ export class LocalToolRegistry implements ToolRegistry {
     const temporary = join(directory, '.' + basename(canonical) + '.' + randomUUID().slice(0, 8) + '.tmp');
     let descriptor: number | null = null;
     try {
-      descriptor = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+      descriptor = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, targetMode);
       writeSync(descriptor, content);
       fsyncSync(descriptor);
       closeSync(descriptor);
@@ -1472,6 +1478,7 @@ export class LocalToolRegistry implements ToolRegistry {
     state: Extract<PreparedState, { tool: 'shell' }>,
     cwd: string,
     signal: AbortSignal,
+    onProgress?: ToolExecutionContext['onProgress'],
   ): Promise<ToolResult> {
     if (signal.aborted) return errorResult('Command was cancelled before it started.');
     let execution;
@@ -1530,6 +1537,7 @@ export class LocalToolRegistry implements ToolRegistry {
         totalBytes += Buffer.byteLength(chunk);
         if (channel === 'stdout') stdout += chunk;
         else stderr += chunk;
+        onProgress?.({ stream: channel, text: chunk });
         if (totalBytes > maxBytes) terminate('output_limit');
       };
       child.stdout?.on('data', (chunk: string) => collect(chunk, 'stdout'));

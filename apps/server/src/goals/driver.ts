@@ -368,6 +368,47 @@ export class GoalDriver {
     return this.#stopInternal(ref, 'stopped');
   }
 
+  /** Permanently cancel/abandon the goal so a new goal can be created in the same session. */
+  async cancel(ref: GoalRef, reason?: string): Promise<GoalDriverReport> {
+    this.#ensureOpen();
+    const state = this.#stateFor(ref);
+    state.epoch += 1;
+    state.armed = false;
+    state.controller?.abort();
+    state.controller = null;
+    const pending = state.pendingRunId;
+    state.pendingRunId = null;
+    state.lastAction = 'stopped';
+    state.lastEventAt = this.#clock();
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const goal = this.#requireGoal(ref);
+      if (goal.status === 'complete' || goal.status === 'cancelled') break;
+      try {
+        this.#store.update({
+          sessionId: ref.sessionId,
+          goalId: ref.goalId,
+          expectedRevision: goal.revision,
+          action: { kind: 'cancel', ...(reason ? { reason } : {}) },
+        });
+        break;
+      } catch (error) {
+        if (error instanceof GoalStoreError && error.code === 'GOAL_REVISION_CONFLICT' && attempt < 2) {
+          continue;
+        }
+        state.lastError = messageOf(error);
+        break;
+      }
+    }
+    this.#emit({ type: 'stopped', goalId: ref.goalId, sessionId: ref.sessionId, at: this.#clock() });
+    if (pending !== null) {
+      try {
+        await this.#host.cancel({ sessionId: ref.sessionId, runId: pending });
+      } catch { /* ignore */ }
+    }
+    return this.report(ref);
+  }
+
   /** Adjust the visible continuation budget without changing the objective. */
   async setBudget(input: GoalRef & { readonly expectedRevision: number; readonly maxRounds: number }): Promise<GoalDriverReport> {
     this.#ensureOpen();

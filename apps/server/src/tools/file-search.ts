@@ -4,8 +4,30 @@ import { ToolInputError } from '@helmharness/runtime';
 import type { PathGuard } from './path-guard.ts';
 
 const { O_RDONLY, O_NOFOLLOW } = constants;
-const DEFAULT_EXCLUDES = ['**/node_modules/**', '**/.git/**', '**/.helmharness/**'];
-const EXCLUDED_SEGMENTS = new Set(['node_modules', '.git', '.helmharness']);
+const DEFAULT_EXCLUDES = [
+  '**/node_modules/**',
+  '**/.git/**',
+  '**/.helmharness/**',
+  '**/dist/**',
+  '**/build/**',
+  '**/.next/**',
+  '**/target/**',
+  '**/.venv/**',
+  '**/__pycache__/**',
+  '**/coverage/**',
+];
+const EXCLUDED_SEGMENTS = new Set([
+  'node_modules',
+  '.git',
+  '.helmharness',
+  'dist',
+  'build',
+  '.next',
+  'target',
+  '.venv',
+  '__pycache__',
+  'coverage',
+]);
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_GREP_LINE_CHARS = 500;
 

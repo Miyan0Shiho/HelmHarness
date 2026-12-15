@@ -1,9 +1,9 @@
 import type { JsonValue } from '@helmharness/runtime';
 
-/** The four durable lifecycle states of one persistent goal. */
-export type GoalStatus = 'active' | 'paused' | 'blocked' | 'complete';
+/** The durable lifecycle states of one persistent goal. */
+export type GoalStatus = 'active' | 'paused' | 'blocked' | 'complete' | 'cancelled';
 
-export const GOAL_STATUSES: readonly GoalStatus[] = ['active', 'paused', 'blocked', 'complete'];
+export const GOAL_STATUSES: readonly GoalStatus[] = ['active', 'paused', 'blocked', 'complete', 'cancelled'];
 
 export interface GoalProgressEntry {
   readonly at: number;
@@ -68,6 +68,7 @@ export type GoalUpdateAction =
   | { readonly kind: 'blocked'; readonly reason: string }
   | { readonly kind: 'pause' }
   | { readonly kind: 'resume' }
+  | { readonly kind: 'cancel'; readonly reason?: string | undefined }
   | {
     readonly kind: 'complete';
     readonly summary: string;

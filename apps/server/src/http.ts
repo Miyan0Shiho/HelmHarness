@@ -2,7 +2,11 @@ import { createReadStream, statSync } from 'node:fs';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import Fastify from 'fastify';
 import { z } from 'zod';
-import { isDeepSeekVisionModel } from '@helmharness/contracts';
+import {
+  ApprovalResolutionBodySchema,
+  UpdateSessionPermissionBodySchema,
+  isDeepSeekVisionModel,
+} from '@helmharness/contracts';
 import { RuntimeError, type StoredRuntimeEvent } from '@helmharness/runtime';
 import { EventStreams, GlobalEventBus } from './event-stream.ts';
 import { createLocalRequestPolicy, verifyRequestAuthToken } from './request-policy.ts';
@@ -47,9 +51,11 @@ const TestSettingsBody = z.object({
   apiKey: z.string().trim().min(1).max(4096).optional(),
 }).strict();
 const Compact = z.object({ requestId: Id }).strict();
-const Approval = z.object({
-  decision: z.enum(['approve', 'deny']),
-  reason: z.string().trim().min(1).max(1000).optional(),
+const Approval = ApprovalResolutionBodySchema;
+const CreateGoalBody = z.object({
+  objective: z.string().trim().min(1).max(4000),
+  maxRounds: z.number().int().min(1).max(1000).optional(),
+  arm: z.boolean().optional(),
 }).strict();
 const EventCursor = z.coerce.number().int().nonnegative();
 const Cursor = z.object({ after: EventCursor.optional() });
@@ -58,6 +64,7 @@ const Steer = Submit.extend({ runId: Id }).strict();
 const Fork = z.object({ title: z.string().max(200).optional(), messageCount: z.number().int().nonnegative().optional(), worktree: z.boolean().optional() }).strict();
 const GoalControl = z.discriminatedUnion('action', [
   z.object({ action: z.enum(['resume', 'pause', 'stop']), goalId: Id }).strict(),
+  z.object({ action: z.literal('cancel'), goalId: Id, reason: z.string().trim().max(1000).optional() }).strict(),
   z.object({ action: z.literal('budget'), goalId: Id,
     expectedRevision: z.number().int().positive(), maxRounds: z.number().int().min(1).max(1000) }).strict(),
 ]);
@@ -126,6 +133,17 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       bus.publish({ type: 'settings.changed', at });
     }
   });
+
+  const unsubQuestions = 'subscribe' in service.questions && typeof service.questions.subscribe === 'function'
+    ? (service.questions as { subscribe(fn: (ev: { kind: 'asked' | 'resolved'; prompt: { sessionId: string; questionId: string } }) => void): () => void }).subscribe(ev => {
+        bus.publish({
+          type: ev.kind === 'asked' ? 'question.asked' : 'question.resolved',
+          sessionId: ev.prompt.sessionId,
+          questionId: ev.prompt.questionId,
+          at: Date.now(),
+        });
+      })
+    : () => {};
 
   const detach = frontend?.attach(app.server);
   const activeStreams = new Set<AbortController>();
@@ -312,11 +330,52 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     return service.getInstructions(query.cwd === undefined ? {} : { cwd: query.cwd });
   });
   app.get('/api/sessions/:id/goal', async request => service.getGoal({ sessionId: SessionParams.parse(request.params).id }));
-  app.post('/api/sessions/:id/goal/control', async request => {
+  app.post('/api/sessions/:id/goal', async request => {
     const sessionId = SessionParams.parse(request.params).id;
-    const res = await service.controlGoal({ sessionId, ...GoalControl.parse(request.body) });
+    const body = CreateGoalBody.parse(request.body);
+    const res = await service.createGoal({
+      sessionId,
+      objective: body.objective,
+      ...(body.maxRounds === undefined ? {} : { maxRounds: body.maxRounds }),
+      ...(body.arm === undefined ? {} : { arm: body.arm }),
+    });
     bus.publish({ type: 'goal.changed', sessionId, goalId: res.goal?.goalId ?? null, at: Date.now() });
     return res;
+  });
+  app.post('/api/sessions/:id/goal/control', async request => {
+    const sessionId = SessionParams.parse(request.params).id;
+    const body = GoalControl.parse(request.body);
+    const res = await service.controlGoal({
+      sessionId,
+      ...(body.action === 'cancel'
+        ? { action: 'cancel' as const, goalId: body.goalId, ...(body.reason === undefined ? {} : { reason: body.reason }) }
+        : body),
+    });
+    bus.publish({ type: 'goal.changed', sessionId, goalId: res.goal?.goalId ?? null, at: Date.now() });
+    return res;
+  });
+  app.get('/api/sessions/:id/permissions', async request => service.getPermissions({
+    sessionId: SessionParams.parse(request.params).id,
+  }));
+  app.put('/api/sessions/:id/permissions', async request => {
+    const sessionId = SessionParams.parse(request.params).id;
+    const body = UpdateSessionPermissionBodySchema.parse(request.body ?? {});
+    const next = await service.updatePermissions({
+      sessionId,
+      ...(body.mode === undefined ? {} : { mode: body.mode }),
+      ...(body.addRule === undefined ? {} : {
+        addRule: {
+          effect: body.addRule.effect,
+          tool: body.addRule.tool,
+          scope: body.addRule.scope,
+          ...(body.addRule.pattern === undefined ? {} : { pattern: body.addRule.pattern }),
+          ...(body.addRule.note === undefined ? {} : { note: body.addRule.note }),
+        },
+      }),
+      ...(body.removeRuleId === undefined ? {} : { removeRuleId: body.removeRuleId }),
+    });
+    bus.publish({ type: 'permissions.changed', sessionId, at: Date.now() });
+    return next;
   });
   app.post('/api/sessions/:id/messages', async request => {
     const sessionId = SessionParams.parse(request.params).id;
@@ -374,6 +433,7 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       approvalId: SessionParams.parse(request.params).id,
       decision: body.decision,
       ...(body.reason === undefined ? {} : { reason: body.reason }),
+      ...(body.rulePattern === undefined ? {} : { rulePattern: body.rulePattern }),
     });
     return { ok: true };
   });
@@ -473,6 +533,6 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     for (const abort of activeStreams) abort.abort();
     await frontend?.close(); detach?.();
   });
-  app.addHook('onClose', async () => { unsubscribe(); });
+  app.addHook('onClose', async () => { unsubscribe(); unsubQuestions(); });
   return app;
 }

@@ -1,7 +1,8 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, realpathSync } from 'node:fs';
-import { relative, isAbsolute } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { accessSync, constants, mkdirSync, realpathSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join, relative, isAbsolute } from 'node:path';
 import * as nodePty from 'node-pty';
 // Pinned package API: the per-invocation builder avoids SandboxManager's global
 // mutable configuration and proxy state crossing session/approval boundaries.
@@ -69,7 +70,7 @@ export function sandboxAvailable(): boolean {
   try { accessSync('/usr/bin/sandbox-exec', constants.X_OK); return true; } catch { return false; }
 }
 
-function executionCommand(request: ExecutionRequest): { file: string; args: string[] } {
+function executionCommand(request: ExecutionRequest): { file: string; args: string[]; scratchTmp?: string | undefined } {
   const policy = request.policy;
   assertExecutionPolicyPaths(policy);
   const path = relative(policy.workspace, request.cwd);
@@ -81,26 +82,50 @@ function executionCommand(request: ExecutionRequest): { file: string; args: stri
   if (!sandboxAvailable()) {
     throw new Error('OS sandbox unavailable: this execution policy requires macOS sandbox-exec. Execution refused.');
   }
+  // Isolated per-workspace TMPDIR so dev tools (pytest, cargo, gcc, npm, git commit)
+  // can write temp files in workspace-write mode without exposing sibling /tmp directories.
+  const scratchTmp = join(
+    realpathSync(tmpdir()),
+    'helmharness-sandbox-tmp',
+    createHash('sha256').update(policy.workspace).digest('hex').slice(0, 16),
+  );
+  if (policy.mode === 'workspace-write') {
+    mkdirSync(scratchTmp, { recursive: true, mode: 0o700 });
+  }
+  // Anchor .git/hooks and .git/config denies explicitly to policy.workspace (fixes upstream
+  // macGetMandatoryDenyEntries anchoring to the server's process.cwd()).
+  const workspaceGitDeny = [
+    join(policy.workspace, '.git', 'hooks'),
+    join(policy.workspace, '.git', 'config'),
+  ];
   // Literal host paths remain literal even when names contain glob syntax. The
   // global credential patterns also cover dotenv files created after approval.
   const credentialPatterns = ['/**/.env', '/**/.env.*', '/**/.helmharness'];
-  const writeRoots = policy.mode === 'full-access' ? ['/'] : policy.mode === 'workspace-write' ? [policy.workspace] : [];
+  const writeRoots = policy.mode === 'full-access'
+    ? ['/']
+    : policy.mode === 'workspace-write'
+      ? [policy.workspace, scratchTmp]
+      : [];
   const wrapped = wrapCommandWithSandboxMacOS({
     command: request.command,
     commandId: randomUUID(),
     needsNetworkRestriction: policy.network === 'off',
     readConfig: { denyOnly: credentialPatterns, literalDenyOnly: [...policy.protectedPaths] },
     writeConfig: {
-      allowOnly: [], literalAllowOnly: writeRoots,
-      denyWithinAllow: credentialPatterns, literalDenyWithinAllow: [...policy.protectedPaths],
+      allowOnly: [],
+      literalAllowOnly: writeRoots,
+      denyWithinAllow: credentialPatterns,
+      literalDenyWithinAllow: [...policy.protectedPaths, ...workspaceGitDeny],
     },
     allowPty: request.pty === true,
-    allowUnixSockets: [], allowAllUnixSockets: false, allowLocalBinding: false,
+    allowUnixSockets: [],
+    allowAllUnixSockets: false,
+    allowLocalBinding: policy.network === 'on',
     allowGitConfig: false,
     binShell: request.shellPath,
   });
   // exec preserves the process group/session leader created by spawn/forkpty.
-  return { file: '/bin/sh', args: ['-c', 'exec ' + wrapped] };
+  return { file: '/bin/sh', args: ['-c', 'exec ' + wrapped], scratchTmp: policy.mode === 'workspace-write' ? scratchTmp : undefined };
 }
 
 /** The sole process startup path for foreground shell and background tasks.
@@ -109,6 +134,11 @@ export function launchExecution(request: ExecutionRequest): ExecutionHandle {
   request = { ...request, cwd: realpathSync(request.cwd) };
   const executable = executionCommand(request);
   const environment = executionEnvironment(request.environment, true);
+  if (executable.scratchTmp !== undefined) {
+    environment.TMPDIR = executable.scratchTmp;
+    environment.TMP = executable.scratchTmp;
+    environment.TEMP = executable.scratchTmp;
+  }
   if (request.pty === true) {
     const cols = request.cols ?? 80;
     const rows = request.rows ?? 24;

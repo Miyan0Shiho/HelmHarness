@@ -1,4 +1,4 @@
-import { setImmediate as yieldEventLoop, setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as yieldEventLoop } from 'node:timers/promises';
 import { getQuickJS, type QuickJSDeferredPromise } from 'quickjs-emscripten';
 import type { JsonValue, ToolExecutionContext, ToolResult } from '@helmharness/runtime';
 import { JsonValueSchema } from '../storage/schemas.ts';
@@ -7,7 +7,7 @@ const MAX_OUTPUT_BYTES = 65_536;
 const MAX_TRANSPORT_BYTES = 4 * 1024 * 1024;
 const MAX_INPUT_BYTES = 1024 * 1024;
 const MAX_CALLS = 64;
-const MAX_CPU_SLICE_MS = 250;
+const MAX_CPU_SLICE_MS = 2_000;
 
 const bootstrap = `
 (() => {
@@ -17,6 +17,30 @@ const bootstrap = `
       throw new TypeError('Only lossless JSON values may cross the tool boundary');
     return item;
   });
+  const formatForLog = value => {
+    if (typeof value === 'string') return value;
+    if (value === undefined) return 'undefined';
+    if (value === null) return 'null';
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint' || typeof value === 'symbol') return String(value);
+    if (typeof value === 'function') return '[Function' + (value.name ? ': ' + value.name : '') + ']';
+    if (value instanceof Error) return value.stack || (value.name + ': ' + value.message);
+    const seen = new WeakSet();
+    try {
+      return JSON.stringify(value, (_k, v) => {
+        if (typeof v === 'bigint') return v.toString() + 'n';
+        if (typeof v === 'function') return '[Function]';
+        if (typeof v === 'symbol') return String(v);
+        if (typeof v === 'number' && !Number.isFinite(v)) return String(v);
+        if (typeof v === 'object' && v !== null) {
+          if (seen.has(v)) return '[Circular]';
+          seen.add(v);
+        }
+        return v;
+      });
+    } catch {
+      return String(value);
+    }
+  };
   const call = async (name, args = {}) => {
     const envelope = JSON.parse(await __dispatch(String(name), serialize(args)));
     if (!envelope.ok) {
@@ -31,7 +55,7 @@ const bootstrap = `
     get: (_target, name) => name === 'call' ? call : typeof name === 'string' && name !== 'then'
       ? args => call(name, args) : undefined
   });
-  const log = (...values) => __output(values.map(value => typeof value === 'string' ? value : serialize(value)).join(' '));
+  const log = (...values) => __output(values.map(formatForLog).join(' '));
   globalThis.console = Object.freeze({ log, info: log, warn: log, error: log });
   globalThis.inspect = log;
   globalThis.__serializeCompletion = serialize;
@@ -46,8 +70,8 @@ export async function runJavaScript({ code, timeoutMs, context }: {
 }): Promise<ToolResult> {
   const engine = await getQuickJS();
   const runtime = engine.newRuntime();
-  runtime.setMemoryLimit(32 * 1024 * 1024);
-  runtime.setMaxStackSize(512 * 1024);
+  runtime.setMemoryLimit(96 * 1024 * 1024);
+  runtime.setMaxStackSize(1024 * 1024);
   const vm = runtime.newContext();
   const abort = new AbortController();
   const signal = AbortSignal.any([context.signal, abort.signal]);
@@ -69,7 +93,21 @@ export async function runJavaScript({ code, timeoutMs, context }: {
   let disposed = false;
   const pending = new Set<Promise<void>>();
   const promises = new Set<QuickJSDeferredPromise>();
-  const timeout = setTimeout(() => { failure ??= 'JavaScript elapsed timeout exceeded.'; abort.abort(); }, timeoutMs);
+  let wakeResolver: (() => void) | null = null;
+  const notifyWake = () => {
+    const fn = wakeResolver;
+    wakeResolver = null;
+    fn?.();
+  };
+  const timeout = setTimeout(() => {
+    failure ??= 'JavaScript elapsed timeout exceeded.';
+    abort.abort();
+    notifyWake();
+  }, timeoutMs);
+  timeout.unref?.();
+  const onAbortWake = () => notifyWake();
+  signal.addEventListener('abort', onAbortWake, { once: true });
+
   const recordOutput = (text: string): void => {
     outputBytes += Buffer.byteLength(text, 'utf8');
     if (outputBytes > MAX_OUTPUT_BYTES) throw new Error('JavaScript output exceeds 64 KiB; filter or summarize results.');
@@ -125,20 +163,21 @@ export async function runJavaScript({ code, timeoutMs, context }: {
           deferred.reject(handle);
           handle.dispose();
         }
+        notifyWake();
       })();
       pending.add(work);
-      void work.then(() => pending.delete(work), () => pending.delete(work));
+      void work.then(() => { pending.delete(work); notifyWake(); }, () => { pending.delete(work); notifyWake(); });
       return deferred.handle;
     });
     vm.setProp(vm.global, '__dispatch', dispatch);
     dispatch.dispose();
     const emit = vm.newFunction('__output', handle => { recordOutput(vm.getString(handle)); });
     vm.setProp(vm.global, '__output', emit); emit.dispose();
-    const complete = vm.newFunction('__complete', () => { completed = true; accepting = false; });
+    const complete = vm.newFunction('__complete', () => { completed = true; accepting = false; notifyWake(); });
     vm.setProp(vm.global, '__complete', complete); complete.dispose();
     const fail = vm.newFunction('__fail', handle => {
       failure = vm.getString(handle).slice(0, 4096);
-      completed = true; accepting = false;
+      completed = true; accepting = false; notifyWake();
     });
     vm.setProp(vm.global, '__fail', fail); fail.dispose();
     sliceDeadline = Math.min(deadline, Date.now() + MAX_CPU_SLICE_MS);
@@ -157,21 +196,33 @@ export async function runJavaScript({ code, timeoutMs, context }: {
         }
         executeJobs();
         if (completed && pending.size === 0 && !runtime.hasPendingJob()) break;
-        // Yield even for a forever-rescheduling microtask chain.
-        if (runtime.hasPendingJob()) await yieldEventLoop();
-        else await delay(2);
+        if (runtime.hasPendingJob()) {
+          await yieldEventLoop();
+        } else {
+          // Event-driven wakeup (zero 500Hz busy-polling!)
+          const remaining = Math.max(10, Math.min(250, deadline - Date.now()));
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(() => {
+              if (wakeResolver === done) wakeResolver = null;
+              resolve();
+            }, remaining);
+            timer.unref?.();
+            const done = () => { clearTimeout(timer); resolve(); };
+            wakeResolver = done;
+          });
+        }
       }
     } finally { program.dispose(); }
   } catch (error) {
     failure = context.signal.aborted ? 'JavaScript execution cancelled.'
       : signal.aborted || Date.now() >= deadline ? 'JavaScript elapsed timeout exceeded.'
-        : cpuInterrupted ? 'JavaScript CPU slice budget exceeded (250 ms).'
+        : cpuInterrupted ? `JavaScript CPU slice budget exceeded (${MAX_CPU_SLICE_MS} ms).`
           : 'JavaScript failed: ' + errorMessage(error).slice(0, 4096);
   } finally {
     accepting = false;
     abort.abort();
     clearTimeout(timeout);
-    // Admitted effects must settle before the parent tool closes. Runtime also fences them.
+    signal.removeEventListener('abort', onAbortWake);
     await Promise.allSettled([...pending]);
     disposed = true;
     for (const deferred of promises) deferred.dispose();

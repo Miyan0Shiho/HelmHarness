@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { QuestionManagementApi } from './types.ts';
+import { QuestionError, type QuestionManagementApi } from './types.ts';
 
 const IdParam = z.object({ id: z.string().min(1).max(256) });
 
@@ -30,7 +30,10 @@ export function registerQuestionRoutes(
 ): void {
   app.get('/api/sessions/:id/questions', async request => {
     const sessionId = IdParam.parse(request.params).id;
-    await deps.hasSession(sessionId);
+    const exists = await deps.hasSession(sessionId);
+    if (!exists) {
+      throw new QuestionError('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+    }
     return { questions: deps.manager.listPending(sessionId) };
   });
 

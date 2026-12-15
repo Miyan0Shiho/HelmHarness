@@ -21,7 +21,7 @@ import {
 } from './types.ts';
 
 export const GOALS_DATABASE_FILE = 'goals.sqlite';
-export const GOAL_SCHEMA_VERSION = 1;
+export const GOAL_SCHEMA_VERSION = 2;
 const MAX_PROGRESS_ENTRIES = 100;
 const MAX_BLOCKERS = 50;
 const MAX_EVIDENCE_ENTRIES = 100;
@@ -32,7 +32,7 @@ CREATE TABLE goals (
   session_id TEXT NOT NULL,
   objective TEXT NOT NULL,
   source_request TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'blocked', 'complete')),
+  status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'blocked', 'complete', 'cancelled')),
   revision INTEGER NOT NULL CHECK (revision >= 1),
   rounds_used INTEGER NOT NULL CHECK (rounds_used >= 0),
   max_rounds INTEGER NOT NULL CHECK (max_rounds >= 1),
@@ -47,7 +47,7 @@ CREATE TABLE goals (
 
 CREATE UNIQUE INDEX goals_one_open_per_session
   ON goals (session_id)
-  WHERE status <> 'complete';
+  WHERE status NOT IN ('complete', 'cancelled');
 
 CREATE INDEX goals_session_created ON goals (session_id, created_at);
 `;
@@ -104,6 +104,7 @@ const ActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('blocked'), reason: z.string().trim().min(1).max(2000) }).strict(),
   z.object({ kind: z.literal('pause') }).strict(),
   z.object({ kind: z.literal('resume') }).strict(),
+  z.object({ kind: z.literal('cancel'), reason: z.string().trim().max(1000).optional() }).strict(),
   z.object({
     kind: z.literal('complete'),
     summary: z.string().trim().min(1).max(4000),
@@ -234,6 +235,30 @@ function migrate(db: DatabaseHandle): void {
     throw new GoalStoreError('GOAL_STORE_FAILURE', 'Could not read the goal SQLite schema version.');
   }
   if (version === GOAL_SCHEMA_VERSION) return;
+  if (version === 1) {
+    // Migrate v1 -> v2: allow 'cancelled' terminal status and exclude it from the single-open unique index.
+    db.transaction(() => {
+      db.exec('ALTER TABLE goals RENAME TO goals_v1_backup;');
+      db.exec('DROP INDEX IF EXISTS goals_one_open_per_session;');
+      db.exec('DROP INDEX IF EXISTS goals_session_created;');
+      db.exec(SCHEMA_SQL);
+      db.exec(`
+        INSERT INTO goals (
+          goal_id, session_id, objective, source_request, status, revision,
+          rounds_used, max_rounds, created_at, updated_at, progress_json,
+          blockers_json, evidence_json, completion_summary, blocked_reason
+        )
+        SELECT
+          goal_id, session_id, objective, source_request, status, revision,
+          rounds_used, max_rounds, created_at, updated_at, progress_json,
+          blockers_json, evidence_json, completion_summary, blocked_reason
+        FROM goals_v1_backup;
+      `);
+      db.exec('DROP TABLE goals_v1_backup;');
+      db.pragma('user_version = ' + String(GOAL_SCHEMA_VERSION));
+    })();
+    return;
+  }
   if (version !== 0 || tableCount(db) > 0) {
     throw new GoalStoreError('GOAL_STORE_FAILURE', 'Existing goals database has an unknown schema; refusing to overwrite it.');
   }
@@ -294,7 +319,7 @@ export class GoalStore {
     const maxRounds = parsed.maxRounds ?? DEFAULT_GOAL_MAX_ROUNDS;
     const record = this.#db.transaction((): GoalRecord => {
       const open = this.#db
-        .prepare("SELECT goal_id FROM goals WHERE session_id = ? AND status <> 'complete' LIMIT 1")
+        .prepare("SELECT goal_id FROM goals WHERE session_id = ? AND status NOT IN ('complete', 'cancelled') LIMIT 1")
         .get(parsed.sessionId) as { goal_id?: unknown } | undefined;
       if (open !== undefined) {
         const existingGoalId = typeof open.goal_id === 'string' ? open.goal_id : null;
@@ -336,7 +361,7 @@ export class GoalStore {
   getOpen(sessionId: string): GoalRecord | null {
     this.#ensureOpen();
     const row = this.#db
-      .prepare("SELECT * FROM goals WHERE session_id = ? AND status <> 'complete' ORDER BY updated_at DESC, created_at DESC LIMIT 1")
+      .prepare("SELECT * FROM goals WHERE session_id = ? AND status NOT IN ('complete', 'cancelled') ORDER BY updated_at DESC, created_at DESC LIMIT 1")
       .get(sessionId) as GoalRow | undefined;
     return row === undefined ? null : goalRecord(row);
   }
@@ -349,6 +374,12 @@ export class GoalStore {
     return rows.map(goalRecord);
   }
 
+  deleteForSession(sessionId: string): number {
+    this.#ensureOpen();
+    const info = this.#db.prepare('DELETE FROM goals WHERE session_id = ?').run(sessionId);
+    return info.changes;
+  }
+
   update(input: UpdateGoalInput): GoalRecord {
     this.#ensureOpen();
     const parsed = parse(UpdateInputSchema, 'update_goal input', input);
@@ -356,8 +387,8 @@ export class GoalStore {
     const record = this.#db.transaction((): GoalRecord => {
       const row = this.#readRow(parsed.sessionId, parsed.goalId);
       this.#assertRevision(row, parsed.expectedRevision);
-      if (row.status === 'complete') {
-        throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'A completed goal cannot be changed.', {
+      if (row.status === 'complete' || row.status === 'cancelled') {
+        throw new GoalStoreError('GOAL_TRANSITION_INVALID', `A ${row.status} goal cannot be changed.`, {
           goalId: row.goal_id, status: row.status,
         });
       }
@@ -387,6 +418,10 @@ export class GoalStore {
         case 'resume':
           status = 'active';
           blockedReason = null;
+          break;
+        case 'cancel':
+          status = 'cancelled';
+          blockedReason = action.reason ?? null;
           break;
         case 'complete':
           if (action.evidence.length === 0) {

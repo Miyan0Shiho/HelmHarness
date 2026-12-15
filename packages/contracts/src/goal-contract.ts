@@ -8,7 +8,7 @@
  * resume, pause, stop or change the continuation budget.
  */
 
-export type GoalStatus = 'active' | 'paused' | 'blocked' | 'complete'
+export type GoalStatus = 'active' | 'paused' | 'blocked' | 'complete' | 'cancelled'
 
 export interface GoalProgressEntry {
   readonly at: number

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { ToolDefinition, ToolRegistry } from '@helmharness/runtime';
+import { ToolInputError, type ToolDefinition, type ToolRegistry } from '@helmharness/runtime';
 import type { QuestionManager } from './manager.ts';
 import type { QuestionItem } from './types.ts';
 
@@ -15,7 +15,8 @@ const QuestionItemSchema = z.object({
   question: z.string().trim().min(1).max(600),
   multiSelect: z.boolean().optional(),
   allowCustom: z.boolean().optional(),
-  options: z.array(OptionSchema).min(2).max(8),
+  /** 0 options = pure open-ended free-text question; 2..8 = structured choice question. */
+  options: z.array(OptionSchema).max(8).default([]),
 });
 
 const AskUserInputSchema = z.object({
@@ -26,7 +27,7 @@ const AskUserInputSchema = z.object({
 const ASK_USER_DEFINITION: ToolDefinition = {
   name: 'ask_user',
   description:
-    'Ask the user one or more structured clarifying questions simultaneously (supports single-select, multi-select, recommended options, and custom free-text input). Use when design choices, scope, or preferences need explicit user decisions before proceeding.',
+    'Ask the user one or more clarifying questions simultaneously (supports single-select, multi-select, recommended options, and pure free-text questions when options is omitted or empty). Use when design choices, scope, or preferences need explicit user decisions before proceeding.',
   requiresApproval: false,
   inputSchema: {
     type: 'object',
@@ -40,15 +41,15 @@ const ASK_USER_DEFINITION: ToolDefinition = {
         items: {
           type: 'object',
           properties: {
-            id: { type: 'string', description: 'Short stable identifier (e.g. q1, storage).' },
+            id: { type: 'string', description: 'Short stable unique identifier (e.g. q1, storage).' },
             header: { type: 'string', description: 'Short tab label (2-8 chars) shown when asking multiple questions.' },
             question: { type: 'string', description: 'Clear question text.' },
             multiSelect: { type: 'boolean', description: 'Allow selecting multiple options (default false).' },
             allowCustom: { type: 'boolean', description: 'Allow custom free-text input in addition to options (default true).' },
             options: {
               type: 'array',
-              minItems: 2,
               maxItems: 8,
+              description: 'Optional list of choices. Omit or leave empty for an open-ended free-text question.',
               items: {
                 type: 'object',
                 properties: {
@@ -60,7 +61,7 @@ const ASK_USER_DEFINITION: ToolDefinition = {
               },
             },
           },
-          required: ['question', 'options'],
+          required: ['question'],
         },
       },
     },
@@ -78,9 +79,21 @@ export function createQuestionTools(
     },
     async prepare(call, input) {
       if (call.name !== 'ask_user') {
-        throw new Error(`Unknown tool: ${call.name}`);
+        throw new ToolInputError(`Unknown tool: ${call.name}`, ['name']);
       }
-      AskUserInputSchema.parse(input);
+      const parsed = AskUserInputSchema.safeParse(input);
+      if (!parsed.success) {
+        throw new ToolInputError(parsed.error.issues[0]?.message ?? 'Invalid ask_user arguments.', ['input']);
+      }
+      const ids = new Set<string>();
+      for (let i = 0; i < parsed.data.questions.length; i += 1) {
+        const q = parsed.data.questions[i]!;
+        const id = q.id || `q${i + 1}`;
+        if (ids.has(id)) {
+          throw new ToolInputError(`Duplicate question id "${id}".`, ['questions']);
+        }
+        ids.add(id);
+      }
       return { call, input };
     },
     async execute(prepared, execContext) {
@@ -93,7 +106,7 @@ export function createQuestionTools(
         ...(q.header === undefined ? {} : { header: q.header }),
         question: q.question,
         multiSelect: q.multiSelect ?? false,
-        allowCustom: q.allowCustom ?? true,
+        allowCustom: q.options.length === 0 ? true : (q.allowCustom ?? true),
         options: q.options.map(opt => ({
           label: opt.label,
           ...(opt.description === undefined ? {} : { description: opt.description }),

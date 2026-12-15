@@ -27,6 +27,7 @@ import { HookManager, type HooksConfig } from './hooks/index.ts';
 import { FileArtifactManager, createFileTools } from './files/index.ts';
 import { CheckpointManager, wrapToolsWithCheckpoints } from './checkpoints/index.ts';
 import { QuestionManager, createQuestionTools } from './questions/index.ts';
+import { PermissionManager, suggestRulePattern } from './permissions/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
@@ -124,6 +125,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     protectedPaths: serviceProtectedPaths,
   });
   const questions = new QuestionManager();
+  const permissions = new PermissionManager(options.dataDir);
   const mcp = new McpManagement({
     store: new McpConfigStore({ dataDir: options.dataDir }),
     sessionExists: async id => (await store.getSession(id)) !== null,
@@ -349,6 +351,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const runtime = createRuntime({
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
       hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }),
+      permissions: permissions.createRuntimeGate(id),
       config: {
         systemPrompt: [
           'You are HelmHarness, a local general-purpose autonomous agent powered by DeepSeek.',
@@ -452,7 +455,13 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           await ext.close().catch(() => {});
         }
         await browsers.close(sessionId).catch(() => {});
+        await desktops.closeSession(sessionId).catch(() => {});
         questions.cancelSession(sessionId);
+        permissions.deleteSession(sessionId);
+        goals.deleteForSession(sessionId);
+        for (const f of files.listFiles(sessionId)) {
+          files.deleteFile(sessionId, f.fileId);
+        }
         const mcpState = await mcp.sessionView(sessionId).catch(() => null);
         if (mcpState !== null) {
           for (const srv of mcpState.servers) {
@@ -461,6 +470,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             }
           }
         }
+        await mcp.closeSession(sessionId).catch(() => {});
         void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
         await store.deleteSession(sessionId);
         notify({ kind: 'session-deleted', sessionId });
@@ -656,15 +666,40 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const goal = goals.getOpen(sessionId) ?? goals.list(sessionId)[0] ?? null;
       return { goal, driver: goal === null ? null : await goalDriver.report({ sessionId, goalId: goal.goalId }) };
     },
+    async createGoal({ sessionId, objective, maxRounds, arm = false }) {
+      ensureOpen(); await session(sessionId);
+      const created = goals.create({
+        sessionId,
+        objective,
+        sourceRequest: objective,
+        ...(maxRounds === undefined ? {} : { maxRounds }),
+      });
+      if (arm) {
+        await goalDriver.arm({ sessionId, goalId: created.goalId });
+      }
+      return service.getGoal({ sessionId });
+    },
     async controlGoal(input) {
       ensureOpen(); await session(input.sessionId);
       switch (input.action) {
         case 'resume': await goalDriver.resume(input); break;
         case 'pause': await goalDriver.pause(input); break;
         case 'stop': await goalDriver.stop(input); break;
+        case 'cancel': await goalDriver.cancel(input, input.reason); break;
         case 'budget': await goalDriver.setBudget(input); break;
       }
       return service.getGoal({ sessionId: input.sessionId });
+    },
+    async getPermissions({ sessionId }) {
+      ensureOpen(); await session(sessionId);
+      return permissions.getPolicy(sessionId);
+    },
+    async updatePermissions({ sessionId, mode, addRule, removeRuleId }) {
+      ensureOpen(); await session(sessionId);
+      if (mode !== undefined) permissions.setMode(sessionId, mode);
+      if (addRule !== undefined) permissions.addRule(sessionId, addRule);
+      if (removeRuleId !== undefined) permissions.removeRule(sessionId, removeRuleId);
+      return permissions.getPolicy(sessionId);
     },
     async submit(input) {
       return admitted(() => locked(input.sessionId, async () => {
@@ -825,7 +860,20 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       if (approval === undefined) throw new ServiceFailure('APPROVAL_NOT_FOUND', 'Approval is no longer pending.', 409);
       const entry = entries.get(approval.sessionId);
       if (entry === undefined) throw new ServiceFailure('APPROVAL_NOT_OWNED', 'Approval expired after restart.', 409);
-      await entry.runtime.resolveApproval(input);
+      if (input.decision === 'approve_session' || input.decision === 'approve_rule') {
+        const pattern = input.rulePattern ?? suggestRulePattern(approval.toolName, approval.input);
+        permissions.addRule(approval.sessionId, {
+          effect: 'allow',
+          tool: approval.toolName,
+          ...(pattern ? { pattern } : {}),
+          scope: input.decision === 'approve_rule' ? 'persistent' : 'session',
+        });
+      }
+      await entry.runtime.resolveApproval({
+        approvalId: input.approvalId,
+        decision: input.decision === 'deny' ? 'deny' : 'approve',
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+      });
     },
     async compact(input) {
       return admitted(() => locked(input.sessionId, async () => {
@@ -854,7 +902,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         finally { entry.unsubscribe(); }
       }));
       const closedResources = await Promise.allSettled([...resources.values()].map(extension => extension.close()));
-      const activeSessions = await store.listSessions({ limit: 50 }).catch(() => []);
+      const activeSessions = await store.listSessions({ limit: 1000 }).catch(() => []);
       await Promise.allSettled(activeSessions
         .filter(s => entries.has(s.sessionId) || resources.has(s.sessionId))
         .map(s => hooks.fireSessionEnd({ sessionId: s.sessionId, cwd: s.cwd })));

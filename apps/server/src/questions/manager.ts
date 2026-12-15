@@ -13,8 +13,24 @@ interface PendingEntry {
   readonly reject: (reason?: unknown) => void;
 }
 
+export type QuestionEvent =
+  | { readonly kind: 'asked'; readonly prompt: PendingQuestionPrompt }
+  | { readonly kind: 'resolved'; readonly prompt: PendingQuestionPrompt };
+
 export class QuestionManager implements QuestionManagementApi {
   readonly #pending = new Map<string, PendingEntry>();
+  readonly #listeners = new Set<(event: QuestionEvent) => void>();
+
+  subscribe(listener: (event: QuestionEvent) => void): () => void {
+    this.#listeners.add(listener);
+    return () => { this.#listeners.delete(listener); };
+  }
+
+  #emit(event: QuestionEvent): void {
+    for (const listener of this.#listeners) {
+      try { listener(event); } catch { /* isolate subscriber errors */ }
+    }
+  }
 
   listPending(sessionId: string): PendingQuestionPrompt[] {
     const list: PendingQuestionPrompt[] = [];
@@ -49,9 +65,13 @@ export class QuestionManager implements QuestionManagementApi {
     };
 
     return new Promise<QuestionResolution>((resolve, reject) => {
+      let settled = false;
       const cleanup = () => {
+        if (settled) return;
+        settled = true;
         this.#pending.delete(questionId);
         input.signal.removeEventListener('abort', onAbort);
+        this.#emit({ kind: 'resolved', prompt });
       };
 
       const onAbort = () => {
@@ -72,6 +92,8 @@ export class QuestionManager implements QuestionManagementApi {
       });
 
       input.signal.addEventListener('abort', onAbort, { once: true });
+      // Emit AFTER inserting into #pending so any immediate SSE-triggered GET sees it with zero race.
+      this.#emit({ kind: 'asked', prompt });
     });
   }
 
@@ -89,6 +111,7 @@ export class QuestionManager implements QuestionManagementApi {
       if (entry.prompt.sessionId === sessionId) {
         this.#pending.delete(id);
         entry.reject(new Error('Session closed.'));
+        this.#emit({ kind: 'resolved', prompt: entry.prompt });
       }
     }
   }
@@ -98,5 +121,6 @@ export class QuestionManager implements QuestionManagementApi {
       this.#pending.delete(id);
       entry.reject(new Error('Service closed.'));
     }
+    this.#listeners.clear();
   }
 }
