@@ -366,24 +366,26 @@ async function main() {
     const slashText = await page.locator('[data-slash-popover]').innerText();
     assert.ok(slashText.includes('/skill:') && slashText.includes('demo-skill'), `Unexpected slash popover: ${slashText}`);
 
-    // Dedicated `/skill:` namespace with acronym fuzzy matching (`ds` -> `demo-skill`)
-    await input.fill('/skill:ds');
+    // Dedicated `/skill:` namespace with acronym fuzzy matching (`ds` -> `demo-skill`), inserted inline inside sentence
+    await input.fill('请用 /skill:ds');
     await page.locator('[data-slash-popover][data-slash-mode="skill_only"]').waitFor({ state: 'visible' });
     await page.locator('[data-skill-filter-tabs]').waitFor({ state: 'visible' });
     await page.locator('[data-slash-skill="demo-skill"]').click();
-    // Selecting skill mounts crisp blue chip & keeps textarea completely clean (zero "请先激活技能" text)
-    await page.locator('[data-selected-skill="demo-skill"]').waitFor({ state: 'visible' });
-    assert.equal(await input.inputValue(), '', 'Selecting a skill must mount a chip without injecting boilerplate prose into textarea');
+    // Selecting skill mounts crisp inline blue pill INSIDE the composer sentence (not floating above!)
+    await page.locator('[data-composer-input] [data-selected-skill="demo-skill"]').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('[data-composer-attachments] [data-selected-skill="demo-skill"]').count(), 0, 'Skill pill must live inline inside sentence, not floating above');
     await page.screenshot({ path: join(outDir, '06a-composer-skill-chip.png') });
-    // Remove mounted skill chip via Backspace on empty textarea
+    // Remove inline skill pill via single Backspace
     await input.press('Backspace');
-    assert.equal(await page.locator('[data-selected-skill="demo-skill"]').count(), 0, 'Backspace on empty input must remove mounted skill chip');
+    assert.equal(await page.locator('[data-selected-skill="demo-skill"]').count(), 0, 'Backspace after inline skill pill must remove it atomically');
     checks.slashPaletteWithSkills = true;
 
-    await input.fill('@index');
+    await input.fill('分析 @index');
     await page.locator('[data-mention-popover]').waitFor({ state: 'visible' });
     const mentionText = await page.locator('[data-mention-popover]').innerText();
     assert.ok(mentionText.includes('index.ts') && mentionText.includes('src'), `Unexpected mention text: ${mentionText}`);
+    await page.locator('[data-mention-popover] button').first().click();
+    await page.locator('[data-composer-input] [data-selected-file="src/index.ts"]').waitFor({ state: 'visible' });
     await input.fill('');
     checks.mentionAutocomplete = true;
 

@@ -78,7 +78,7 @@ function UserPromptContent({
   readonly onOpenSkill?: (skillName: string) => void;
 }) {
   const tokens: React.ReactNode[] = [];
-  const pattern = /(https?:\/\/[^\s<>()]+)|(@[A-Za-z0-9._/\-:#]+)|((?:^|\s)\/skill:([a-zA-Z0-9_-]+)(?=\s|$))|((?:^|\s)\/([a-zA-Z0-9_-]+)(?=\s|$))/g;
+  const pattern = /(https?:\/\/[^\s<>()]+)|(@[A-Za-z0-9._/\-:#]+)|((?<![a-zA-Z0-9_/:])\/skill:([a-zA-Z0-9_-]+))|((?:^|[\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef([{「『“‘])\/([a-zA-Z0-9_-]+)(?=[\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef)\]}」』”’,.!?;:]|$))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let keyIdx = 0;
@@ -113,8 +113,6 @@ function UserPromptContent({
         tokens.push(full);
       }
     } else if (explicitSkillFull && explicitSkillName) {
-      const leadingSpace = explicitSkillFull.startsWith(' ') ? ' ' : '';
-      if (leadingSpace) tokens.push(leadingSpace);
       tokens.push(
         <SkillRefChip
           key={`es-${keyIdx++}`}
@@ -123,8 +121,8 @@ function UserPromptContent({
         />,
       );
     } else if (slashFull && slashSkill && knownSkills?.has(slashSkill)) {
-      const leadingSpace = slashFull.startsWith(' ') ? ' ' : '';
-      if (leadingSpace) tokens.push(leadingSpace);
+      const prefix = slashFull.slice(0, slashFull.indexOf('/'));
+      if (prefix) tokens.push(prefix);
       tokens.push(
         <SkillRefChip
           key={`sk-${keyIdx++}`}

@@ -24,7 +24,8 @@ export type SlashTriggerState =
  */
 export function parseSlashTrigger(value: string, caret: number): SlashTriggerState | null {
   const before = value.slice(0, caret);
-  const match = /(?:^|\s)(\/[^\s/]*)$/.exec(before);
+  // Allow `/` after start, whitespace, CJK characters, or opening Chinese/ASCII brackets (no forced space in Chinese prose!)
+  const match = /(?:^|[\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef([{「『“‘])(\/[^\s/]*)$/.exec(before);
   if (!match) return null;
   const token = match[1]!;
   const end = caret;

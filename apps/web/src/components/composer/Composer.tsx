@@ -56,6 +56,15 @@ import {
 } from '../../lib/fuzzy-skills.ts';
 import { Button, HelmMark } from '../ui/primitives.tsx';
 import { FileTypeIcon } from '../ui/InlineRefChip.tsx';
+import {
+  getActiveCaretText,
+  hydrateEditorFromText,
+  insertInlineTokenAtSelection,
+  moveCaretToEnd,
+  replaceRangeInTextNode,
+  serializeEditor,
+  tryDeleteTokenBeforeCaret,
+} from './inline-tokens.ts';
 
 type PaletteEntry =
   | {
@@ -165,7 +174,8 @@ export function Composer({
   const createSessionGoal = useSessionsStore(s => s.createSessionGoal);
 
   const [text, setText] = useState('');
-  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+  const [inlineSkills, setInlineSkills] = useState<string[]>([]);
+  const [isEditorEmpty, setIsEditorEmpty] = useState(true);
   const [pendingAttachments, setPendingAttachments] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -180,9 +190,12 @@ export function Composer({
   const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null);
   const [paletteIndex, setPaletteIndex] = useState(0);
 
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeOptionRef = useRef<HTMLButtonElement | null>(null);
+  const isComposingRef = useRef(false);
+  const slashNodeRef = useRef<{ node: Text; start: number; end: number } | null>(null);
+  const mentionNodeRef = useRef<{ node: Text; start: number; end: number } | null>(null);
 
   const isRunning = activity.kind === 'run';
   const isCompacting = activity.kind === 'compaction';
@@ -206,13 +219,79 @@ export function Composer({
       .catch(() => {});
   }, []);
 
+  const syncFromEditorDom = useCallback(() => {
+    const el = editorRef.current;
+    if (!el) return;
+    const serialized = serializeEditor(el);
+    setText(serialized.text);
+    setInlineSkills([...serialized.skills]);
+    setIsEditorEmpty(serialized.isEmpty);
+    if (sessionId) setStoredDraft(sessionId, serialized.text);
+  }, [sessionId, setStoredDraft]);
+
+  const syncTriggersFromCaret = useCallback(() => {
+    const el = editorRef.current;
+    if (!el || isComposingRef.current) return;
+    const active = getActiveCaretText(el);
+    if (!active) {
+      slashNodeRef.current = null;
+      mentionNodeRef.current = null;
+      setSlashTrigger(null);
+      setMentionQuery(null);
+      return;
+    }
+    const slash = parseSlashTrigger(active.textBefore, active.offset);
+    if (slash) {
+      slashNodeRef.current = { node: active.node, start: slash.start, end: slash.end };
+      mentionNodeRef.current = null;
+      setSlashTrigger(slash);
+      setMentionQuery(null);
+      setPaletteIndex(0);
+      return;
+    }
+    const atMatch = /(?:^|[\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef([{「『“‘])(@([^\s@]*))$/.exec(active.textBefore);
+    if (atMatch && sessionId) {
+      const token = atMatch[1]!;
+      mentionNodeRef.current = { node: active.node, start: active.offset - token.length, end: active.offset };
+      slashNodeRef.current = null;
+      setMentionQuery(atMatch[2] ?? '');
+      setSlashTrigger(null);
+      setPaletteIndex(0);
+      return;
+    }
+    slashNodeRef.current = null;
+    mentionNodeRef.current = null;
+    setSlashTrigger(null);
+    setMentionQuery(null);
+  }, [sessionId]);
+
   useEffect(() => {
-    setSelectedSkills([]);
+    setInlineSkills([]);
     setPendingAttachments([]);
     setSlashTrigger(null);
+    setMentionQuery(null);
     setSkillFilter('all');
-    if (!sessionId) { setSkills([]); setText(''); return; }
-    setText(draftBySession[sessionId] ?? '');
+    slashNodeRef.current = null;
+    mentionNodeRef.current = null;
+    const el = editorRef.current;
+    if (!sessionId) {
+      setSkills([]);
+      setText('');
+      setIsEditorEmpty(true);
+      if (el) el.innerHTML = '';
+      return;
+    }
+    const draft = draftBySession[sessionId] ?? '';
+    if (el) {
+      hydrateEditorFromText(el, draft, syncFromEditorDom);
+      const serialized = serializeEditor(el);
+      setText(serialized.text);
+      setInlineSkills([...serialized.skills]);
+      setIsEditorEmpty(serialized.isEmpty);
+    } else {
+      setText(draft);
+      setIsEditorEmpty(draft.trim() === '');
+    }
     const abort = new AbortController();
     refreshSkills(sessionId, abort.signal);
     return () => abort.abort();
@@ -222,50 +301,42 @@ export function Composer({
   useEffect(() => {
     if (draftRef) {
       draftRef.current = (value: string) => {
-        setText(value);
-        textareaRef.current?.focus();
+        const el = editorRef.current;
+        if (el) {
+          hydrateEditorFromText(el, value, syncFromEditorDom);
+          el.focus();
+          moveCaretToEnd(el);
+          syncFromEditorDom();
+        } else {
+          setText(value);
+          setIsEditorEmpty(value.trim() === '');
+        }
       };
     }
-  }, [draftRef]);
+  }, [draftRef, syncFromEditorDom]);
 
   useEffect(() => {
     if (!pendingInsert) return;
-    setText(prev => (prev.trim() === '' ? `${pendingInsert} ` : `${prev.trimEnd()} ${pendingInsert} `));
+    const el = editorRef.current;
+    if (el) {
+      el.focus();
+      if (pendingInsert.startsWith('@')) {
+        insertInlineTokenAtSelection(el, { kind: 'file', value: pendingInsert.slice(1) }, syncFromEditorDom);
+      } else if (pendingInsert.startsWith('/skill:')) {
+        insertInlineTokenAtSelection(el, { kind: 'skill', value: pendingInsert.slice(7) }, syncFromEditorDom);
+      } else {
+        el.append(document.createTextNode(`${pendingInsert} `));
+        moveCaretToEnd(el);
+      }
+      syncFromEditorDom();
+    }
     queueComposerInsert(null);
-    textareaRef.current?.focus();
-  }, [pendingInsert, queueComposerInsert]);
-
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(200, Math.max(40, el.scrollHeight))}px`;
-  }, [text]);
+  }, [pendingInsert, queueComposerInsert, syncFromEditorDom]);
 
   // Keep active keyboard-selected palette item scrolled into view (crucial for 100+ skills)
   useEffect(() => {
     activeOptionRef.current?.scrollIntoView({ block: 'nearest' });
   }, [paletteIndex, slashTrigger, mentionQuery]);
-
-  const syncTriggers = useCallback((value: string, caret: number) => {
-    const slash = parseSlashTrigger(value, caret);
-    if (slash) {
-      setSlashTrigger(slash);
-      setMentionQuery(null);
-      setPaletteIndex(0);
-      return;
-    }
-    const before = value.slice(0, caret);
-    const atMatch = /(?:^|\s)@([^\s@]*)$/.exec(before);
-    if (atMatch && sessionId) {
-      setMentionQuery(atMatch[1] ?? '');
-      setSlashTrigger(null);
-      setPaletteIndex(0);
-      return;
-    }
-    setSlashTrigger(null);
-    setMentionQuery(null);
-  }, [sessionId]);
 
   useEffect(() => {
     if (mentionQuery === null || !sessionId) {
@@ -407,95 +478,98 @@ export function Composer({
     }
   };
 
-  const replaceSlashRange = (replacement: string) => {
-    if (!slashTrigger) return;
-    const { start, end } = slashTrigger;
-    const nextText = text.slice(0, start) + replacement + text.slice(end);
-    const nextCaret = start + replacement.length;
-    setText(nextText);
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
-      }
-    });
-    return { nextText, nextCaret };
+  const replaceSlashTrigger = (
+    replacement: string | { readonly kind: 'skill' | 'file'; readonly value: string },
+  ) => {
+    const el = editorRef.current;
+    const range = slashNodeRef.current;
+    if (!el || !range) return null;
+    const res = replaceRangeInTextNode(el, range.node, range.start, range.end, replacement, syncFromEditorDom);
+    syncFromEditorDom();
+    el.focus();
+    return res;
   };
 
   const handleSelectSlash = (item: PaletteEntry) => {
     if (item.kind === 'builtin') {
       if (item.id === 'skill_mode') {
-        const updated = replaceSlashRange('/skill:');
-        if (updated) {
-          setSlashTrigger(parseSlashTrigger(updated.nextText, updated.nextCaret));
-          setPaletteIndex(0);
+        const res = replaceSlashTrigger('/skill:');
+        if (res) {
+          const textBefore = (res.node.textContent ?? '').slice(0, res.offset);
+          const nextSlash = parseSlashTrigger(textBefore, res.offset);
+          if (nextSlash) {
+            slashNodeRef.current = { node: res.node, start: nextSlash.start, end: nextSlash.end };
+            setSlashTrigger(nextSlash);
+            setPaletteIndex(0);
+          }
         }
         return;
       }
+      slashNodeRef.current = null;
       setSlashTrigger(null);
       if (item.id === 'compact') {
-        replaceSlashRange('');
+        replaceSlashTrigger('');
         void onCompact().catch(err => setError(describeError(err)));
         return;
       }
       if (item.id === 'fork') {
-        replaceSlashRange('');
+        replaceSlashTrigger('');
         onForkQuick();
         return;
       }
       if (item.id === 'review') {
-        replaceSlashRange('');
+        replaceSlashTrigger('');
         onReviewQuick();
         return;
       }
       if (item.id === 'goal') {
-        replaceSlashRange('/goal ');
+        replaceSlashTrigger('/goal ');
         return;
       }
       return;
     }
 
-    // Mount skill as a crisp structured blue chip (ZERO natural-language text pollution!)
+    // Insert skill as an inline atomic pill right at the cursor inside the sentence!
     const skillName = item.skill.name;
-    setSelectedSkills(prev => (prev.includes(skillName) ? prev : [...prev, skillName]));
+    replaceSlashTrigger({ kind: 'skill', value: skillName });
+    slashNodeRef.current = null;
     setSlashTrigger(null);
     setSkillFilter('all');
-    replaceSlashRange('');
   };
 
   const handleSelectMention = async (relPath: string) => {
+    const el = editorRef.current;
+    const range = mentionNodeRef.current;
+    mentionNodeRef.current = null;
     setMentionQuery(null);
-    const el = textareaRef.current;
-    const caret = el?.selectionStart ?? text.length;
-    const before = text.slice(0, caret);
-    const after = text.slice(caret);
-    const replacedBefore = before.replace(/(?:^|\s)@[^\s@]*$/, match => `${match.startsWith(' ') ? ' ' : ''}@${relPath} `);
-    const nextText = replacedBefore + after;
-    setText(nextText);
-    if (sessionId) setStoredDraft(sessionId, nextText);
+    if (el && range) {
+      replaceRangeInTextNode(el, range.node, range.start, range.end, { kind: 'file', value: relPath }, syncFromEditorDom);
+      syncFromEditorDom();
+      el.focus();
+    } else if (el) {
+      insertInlineTokenAtSelection(el, { kind: 'file', value: relPath }, syncFromEditorDom);
+      syncFromEditorDom();
+      el.focus();
+    }
     if (sessionId) {
       try {
-        const res = await uploadSessionFile(sessionId, { kind: 'workspace_ref', path: relPath });
-        const ids = res.files.map(f => f.fileId);
-        if (ids.length > 0) setPendingAttachments(prev => Array.from(new Set([...prev, ...ids])));
+        await uploadSessionFile(sessionId, { kind: 'workspace_ref', path: relPath });
         await onFilesChanged();
       } catch {
-        // Text mention still works even if file ref already exists.
+        // Inline file mention still works even if workspace_ref already exists.
       }
     }
-    requestAnimationFrame(() => {
-      if (el) {
-        el.focus();
-        el.setSelectionRange(replacedBefore.length, replacedBefore.length);
-      }
-    });
   };
 
   const handleSubmit = async () => {
     if (!sessionId || busy || isCompacting) return;
-    const trimmed = text.trim();
-    if (!trimmed && selectedSkills.length === 0 && pendingAttachments.length === 0) return;
+    const el = editorRef.current;
+    const serialized = el ? serializeEditor(el) : { text, skills: inlineSkills, files: [], isEmpty: text.trim() === '' };
+    const trimmed = serialized.text.trim();
+    const effectiveAttachments = pendingAttachments.filter(id =>
+      sessionFiles.some(f => f.fileId === id && f.source !== 'workspace_ref'),
+    );
+    if (!trimmed && serialized.skills.length === 0 && effectiveAttachments.length === 0) return;
 
     // Handle explicit `/goal <objective>` command directly
     const goalMatch = /^\/goal\s+([\s\S]+)$/i.exec(trimmed);
@@ -506,7 +580,10 @@ export function Composer({
         setError(null);
         try {
           await createSessionGoal(objective, 8);
+          if (el) el.innerHTML = '';
           setText('');
+          setInlineSkills([]);
+          setIsEditorEmpty(true);
           setStoredDraft(sessionId, '');
         } catch (err) {
           setError(describeError(err));
@@ -517,16 +594,11 @@ export function Composer({
       }
     }
 
-    const inlineSkills = Array.from(trimmed.matchAll(/(?:^|\s)\/skill:([a-zA-Z0-9_-]+)(?=\s|$)/g))
+    const typedSkills = Array.from(trimmed.matchAll(/(?<![a-zA-Z0-9_/:])\/skill:([a-zA-Z0-9_-]+)/g))
       .map(m => m[1]!)
       .filter(name => skills.some(s => s.name === name));
-    const allSkills = Array.from(new Set([...selectedSkills, ...inlineSkills]));
-
-    const missingChipTokens = selectedSkills
-      .filter(name => !new RegExp(`(?:^|\\s)/skill:${name}(?:\\s|$)`).test(trimmed))
-      .map(name => `/skill:${name}`);
-    const outgoingText = [...missingChipTokens, trimmed].filter(Boolean).join(' ').trim();
-    const effectiveAttachments = pendingAttachments.filter(id => sessionFiles.some(f => f.fileId === id));
+    const allSkills = Array.from(new Set([...serialized.skills, ...typedSkills]));
+    const outgoingText = trimmed;
     if (!outgoingText && effectiveAttachments.length === 0) return;
 
     setBusy(true);
@@ -540,10 +612,14 @@ export function Composer({
           ...(effectiveAttachments.length > 0 ? { attachments: effectiveAttachments } : {}),
         });
       }
+      if (el) el.innerHTML = '';
       setText('');
+      setInlineSkills([]);
+      setIsEditorEmpty(true);
       setStoredDraft(sessionId, '');
-      setSelectedSkills([]);
       setPendingAttachments([]);
+      slashNodeRef.current = null;
+      mentionNodeRef.current = null;
       setSlashTrigger(null);
       setMentionQuery(null);
       if (allSkills.length > 0) refreshSkills(sessionId);
@@ -554,13 +630,8 @@ export function Composer({
     }
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // Backspace on empty input removes last mounted skill chip (native token UX)
-    if (e.key === 'Backspace' && text === '' && selectedSkills.length > 0) {
-      e.preventDefault();
-      setSelectedSkills(prev => prev.slice(0, -1));
-      return;
-    }
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isComposingRef.current || isImeComposing(e)) return;
 
     if (slashTrigger !== null && paletteData.flat.length > 0) {
       if (e.key === 'ArrowDown') {
@@ -581,11 +652,13 @@ export function Composer({
       }
       if (e.key === 'Escape') {
         e.preventDefault();
+        slashNodeRef.current = null;
         setSlashTrigger(null);
         return;
       }
     } else if (slashTrigger !== null && e.key === 'Escape') {
       e.preventDefault();
+      slashNodeRef.current = null;
       setSlashTrigger(null);
       return;
     }
@@ -609,18 +682,28 @@ export function Composer({
       }
       if (e.key === 'Escape') {
         e.preventDefault();
+        mentionNodeRef.current = null;
         setMentionQuery(null);
         return;
       }
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !isImeComposing(e)) {
+    if (e.key === 'Backspace' && editorRef.current) {
+      if (tryDeleteTokenBeforeCaret(editorRef.current)) {
+        e.preventDefault();
+        syncFromEditorDom();
+        syncTriggersFromCaret();
+        return;
+      }
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void handleSubmit();
     }
   };
 
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+  const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
     const files: File[] = [];
     for (const item of Array.from(e.clipboardData.items)) {
       if (item.kind === 'file') {
@@ -631,6 +714,25 @@ export function Composer({
     if (files.length > 0) {
       e.preventDefault();
       void uploadFiles(files, 'paste');
+      return;
+    }
+    // Strip rich HTML formatting on text paste so only clean plain text enters the editor
+    const plain = e.clipboardData.getData('text/plain');
+    if (plain) {
+      e.preventDefault();
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && editorRef.current?.contains(sel.getRangeAt(0).startContainer)) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        const node = document.createTextNode(plain);
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        syncFromEditorDom();
+        syncTriggersFromCaret();
+      }
     }
   };
 
@@ -655,12 +757,16 @@ export function Composer({
     ? Math.min(100, Math.round((lastBudget.inputTokens / lastBudget.availableInputTokens) * 100))
     : null;
 
+  const uploadedAttachments = useMemo(
+    () => sessionFiles.filter(f => f.source !== 'workspace_ref' && pendingAttachments.includes(f.fileId)),
+    [sessionFiles, pendingAttachments],
+  );
+
   const canSubmit = Boolean(
-    sessionId && !busy && !isCompacting && (text.trim() !== '' || selectedSkills.length > 0 || pendingAttachments.length > 0),
+    sessionId && !busy && !isCompacting && (!isEditorEmpty || uploadedAttachments.length > 0),
   );
   const currentPermMode: PermissionMode = sessionPermissions?.mode ?? 'ask';
   const currentPermMeta = PERMISSION_MODES.find(m => m.id === currentPermMode) ?? PERMISSION_MODES[1]!;
-  const hasContextChips = selectedSkills.length > 0 || sessionFiles.length > 0;
   const showSlashPopover = slashTrigger !== null && (paletteData.flat.length > 0 || slashTrigger.mode === 'skill_only');
 
   return (
@@ -762,7 +868,7 @@ export function Composer({
                   )}
                   {paletteData.skills.map((item, sIdx) => {
                     const flatIdx = paletteData.builtins.length + sIdx;
-                    const alreadyMounted = selectedSkills.includes(item.skill.name);
+                    const alreadyMounted = inlineSkills.includes(item.skill.name);
                     return (
                       <button
                         key={item.id}
@@ -906,50 +1012,18 @@ export function Composer({
             </div>
           )}
 
-          {/* Unified Compact Context Strip: Mounted Skill Chips + Attached File Chips */}
-          {hasContextChips && (
+          {/* Binary Uploaded/Pasted Attachments Strip (Skills & @files stay inline inside the sentence!) */}
+          {uploadedAttachments.length > 0 && (
             <div
               className="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar px-3 pt-2.5 pb-0.5"
               data-composer-attachments
             >
-              {selectedSkills.map(skillName => (
-                <span
-                  key={`skill-${skillName}`}
-                  data-selected-skill={skillName}
-                  className="inline-flex items-center gap-1.5 shrink-0 max-w-[200px] pl-2 pr-1 py-0.5 rounded-[6px] border border-[var(--hh-link-border)] bg-[var(--hh-link-bg)] hover:bg-[var(--hh-link-bg-hover)] text-[12px] text-[var(--hh-link)] transition-colors"
-                >
-                  <Compass className="w-3 h-3 text-[var(--hh-link)] shrink-0 opacity-90" />
-                  <button
-                    type="button"
-                    onClick={() => openView('extensions', 'skills')}
-                    className="font-mono text-[12px] font-medium truncate hover:underline cursor-pointer"
-                    title={`发送时自动激活技能 ${skillName} · 点击查看扩展中心`}
-                  >
-                    {skillName}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`移除技能 ${skillName}`}
-                    onClick={() => setSelectedSkills(prev => prev.filter(s => s !== skillName))}
-                    className="p-0.5 rounded hover:bg-[var(--hh-link-bg-hover)] text-[var(--hh-link)] opacity-65 hover:opacity-100 cursor-pointer shrink-0 transition-opacity"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </span>
-              ))}
-
-              {sessionFiles.map(file => {
+              {uploadedAttachments.map(file => {
                 const isImage = file.format === 'image' && sessionId !== null;
-                const isAttachedForNext = pendingAttachments.includes(file.fileId);
                 return (
                 <span
                   key={file.fileId}
-                  className={clsx(
-                    'inline-flex items-center gap-1.5 shrink-0 max-w-[220px] pl-1.5 pr-1 py-0.5 rounded-[6px] border text-[12px] transition-colors',
-                    isAttachedForNext
-                      ? 'border-[var(--hh-accent-border)] bg-[var(--hh-accent-soft)] text-[var(--hh-accent)]'
-                      : 'border-[var(--hh-link-border)] bg-[var(--hh-link-bg)] hover:bg-[var(--hh-link-bg-hover)] text-[var(--hh-link)]',
-                  )}
+                  className="inline-flex items-center gap-1.5 shrink-0 max-w-[220px] pl-1.5 pr-1 py-0.5 rounded-[6px] border border-[var(--hh-accent-border)] bg-[var(--hh-accent-soft)] text-[12px] text-[var(--hh-accent)] transition-colors"
                 >
                   {isImage ? (
                     <img
@@ -966,11 +1040,10 @@ export function Composer({
                   <button
                     type="button"
                     onClick={() => {
-                      if (file.workspaceRelPath) openWorkspaceFile(sessionId, file.workspaceRelPath);
-                      else openWorkbenchTab(sessionId, 'sources');
+                      if (sessionId) openWorkbenchTab(sessionId, 'sources');
                     }}
                     className="font-mono text-[12px] font-medium truncate hover:underline cursor-pointer"
-                    title={`${file.workspaceRelPath ?? file.originalName} · ${formatBytes(file.sizeBytes)}${isAttachedForNext ? ' · 随本条消息发送' : ''}`}
+                    title={`${file.originalName} · ${formatBytes(file.sizeBytes)} · 随本条消息发送`}
                   >
                     {file.originalName}
                   </button>
@@ -992,31 +1065,50 @@ export function Composer({
             </div>
           )}
 
-          {/* Main Input Area */}
-          <div className="px-3.5 pt-3 pb-1.5">
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              data-composer-input
-              disabled={!sessionId || isCompacting}
-              value={text}
-              onChange={e => {
-                setText(e.target.value);
-                if (sessionId) setStoredDraft(sessionId, e.target.value);
-                syncTriggers(e.target.value, e.target.selectionStart ?? e.target.value.length);
-              }}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-              placeholder={
-                !sessionId
+          {/* Main Inline-Tokenized Input Area */}
+          <div className="px-3.5 pt-3 pb-1.5 relative">
+            {isEditorEmpty && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none select-none absolute left-3.5 right-3.5 top-3 text-[14px] leading-6 text-[var(--hh-text-tertiary)] truncate"
+              >
+                {!sessionId
                   ? '请先创建或选择会话…'
                   : isRunning
                     ? '输入内容以调整方向…'
-                    : selectedSkills.length > 0
-                      ? '输入任务内容（已挂载技能将自动激活）…'
-                      : '输入任务，/skill: 检索技能，@ 引用文件'
-              }
-              className="w-full bg-transparent text-[14px] text-[var(--hh-text-primary)] placeholder:text-[var(--hh-text-tertiary)] resize-none focus:outline-none leading-6 max-h-[200px]"
+                    : '输入任务，用 / 插入技能、@ 插入文件…'}
+              </div>
+            )}
+            <div
+              ref={editorRef}
+              role="textbox"
+              aria-multiline="true"
+              aria-label="消息输入框"
+              data-composer-input
+              contentEditable={Boolean(sessionId && !isCompacting)}
+              suppressContentEditableWarning
+              onInput={() => {
+                syncFromEditorDom();
+                syncTriggersFromCaret();
+              }}
+              onClick={syncTriggersFromCaret}
+              onKeyUp={e => {
+                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+                  syncTriggersFromCaret();
+                }
+              }}
+              onCompositionStart={() => { isComposingRef.current = true; }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+                syncFromEditorDom();
+                syncTriggersFromCaret();
+              }}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              className={clsx(
+                'w-full min-h-[28px] max-h-[200px] overflow-y-auto bg-transparent text-[14px] text-[var(--hh-text-primary)] leading-6 whitespace-pre-wrap break-words focus:outline-none',
+                (!sessionId || isCompacting) && 'opacity-50 cursor-not-allowed',
+              )}
             />
           </div>
 
