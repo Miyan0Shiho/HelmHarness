@@ -362,11 +362,25 @@ async function main() {
     await page.screenshot({ path: join(outDir, '06-workbench-observability.png') });
     checks.observabilityTab = true;
 
-    // 5. Slash `/` and `@` mention popovers in Composer
+    // 5. Slash `/`, `/skill:` dedicated fuzzy picker, structured skill chip mounting (zero text boilerplate), and `@` mention
     const input = page.locator('[data-composer-input]');
     await input.fill('/');
     await page.locator('[data-slash-popover]').waitFor({ state: 'visible' });
-    assert.ok((await page.locator('[data-slash-popover]').innerText()).includes('/demo-skill'));
+    const slashText = await page.locator('[data-slash-popover]').innerText();
+    assert.ok(slashText.includes('/skill:') && slashText.includes('demo-skill'), `Unexpected slash popover: ${slashText}`);
+
+    // Dedicated `/skill:` namespace with acronym fuzzy matching (`ds` -> `demo-skill`)
+    await input.fill('/skill:ds');
+    await page.locator('[data-slash-popover][data-slash-mode="skill_only"]').waitFor({ state: 'visible' });
+    await page.locator('[data-skill-filter-tabs]').waitFor({ state: 'visible' });
+    await page.locator('[data-slash-skill="demo-skill"]').click();
+    // Selecting skill mounts crisp blue chip & keeps textarea completely clean (zero "请先激活技能" text)
+    await page.locator('[data-selected-skill="demo-skill"]').waitFor({ state: 'visible' });
+    assert.equal(await input.inputValue(), '', 'Selecting a skill must mount a chip without injecting boilerplate prose into textarea');
+    await page.screenshot({ path: join(outDir, '06a-composer-skill-chip.png') });
+    // Remove mounted skill chip via Backspace on empty textarea
+    await input.press('Backspace');
+    assert.equal(await page.locator('[data-selected-skill="demo-skill"]').count(), 0, 'Backspace on empty input must remove mounted skill chip');
     checks.slashPaletteWithSkills = true;
 
     await input.fill('@index');

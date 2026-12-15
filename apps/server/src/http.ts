@@ -28,7 +28,11 @@ export interface FrontendTransport {
 const Id = z.string().min(1).max(256);
 const SessionParams = z.object({ id: Id });
 const CreateSession = z.object({ cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional() }).strict();
-const Submit = z.object({ requestId: Id, text: z.string().trim().min(1).max(1_000_000) }).strict();
+const Submit = z.object({
+  requestId: Id,
+  text: z.string().trim().min(1).max(1_000_000),
+  skills: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+}).strict();
 const Compact = z.object({ requestId: Id }).strict();
 const Approval = z.object({
   decision: z.enum(['approve', 'deny']),
@@ -166,6 +170,14 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
   app.get('/api/sessions/:id/instructions', async request => service.getInstructions({
     sessionId: SessionParams.parse(request.params).id,
   }));
+  app.post('/api/sessions/:id/skills/:name/activate', async request => {
+    const params = z.object({ id: Id, name: z.string().trim().min(1).max(128) }).parse(request.params);
+    return service.activateSkill({ sessionId: params.id, name: params.name });
+  });
+  app.delete('/api/sessions/:id/skills/:name', async request => {
+    const params = z.object({ id: Id, name: z.string().trim().min(1).max(128) }).parse(request.params);
+    return service.deactivateSkill({ sessionId: params.id, name: params.name });
+  });
   app.get('/api/instructions', async request => {
     const query = InstructionsQuery.parse(request.query);
     return service.getInstructions(query.cwd === undefined ? {} : { cwd: query.cwd });
@@ -174,7 +186,16 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
   app.post('/api/sessions/:id/goal/control', async request => service.controlGoal({
     sessionId: SessionParams.parse(request.params).id, ...GoalControl.parse(request.body),
   }));
-  app.post('/api/sessions/:id/messages', async request => service.submit({ sessionId: SessionParams.parse(request.params).id, ...Submit.parse(request.body) }));
+  app.post('/api/sessions/:id/messages', async request => {
+    const sessionId = SessionParams.parse(request.params).id;
+    const body = Submit.parse(request.body);
+    if (body.skills && body.skills.length > 0) {
+      for (const skillName of body.skills) {
+        await service.activateSkill({ sessionId, name: skillName });
+      }
+    }
+    return service.submit({ sessionId, requestId: body.requestId, text: body.text });
+  });
   app.post('/api/sessions/:id/steer', async request => service.steer({ sessionId: SessionParams.parse(request.params).id, ...Steer.parse(request.body) }));
   app.get('/api/sessions/:id/workflow', async request => service.getWorkflow({ sessionId: SessionParams.parse(request.params).id }));
   app.post('/api/sessions/:id/fork', async request => {

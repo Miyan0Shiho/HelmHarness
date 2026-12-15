@@ -53,10 +53,10 @@ export const fetchSession = (sessionId: string, signal?: AbortSignal) =>
   apiRequest<SessionView>(`/api/sessions/${enc(sessionId)}`, { signal });
 
 // Execution, Steer, Approvals, Compaction
-export const submitMessage = (sessionId: string, requestId: string, text: string) =>
+export const submitMessage = (sessionId: string, requestId: string, text: string, skills?: readonly string[]) =>
   apiRequest<{ run: RunRecord; duplicate: boolean }>(`/api/sessions/${enc(sessionId)}/messages`, {
     method: 'POST',
-    body: { requestId, text },
+    body: skills && skills.length > 0 ? { requestId, text, skills } : { requestId, text },
   });
 export const steerSession = (sessionId: string, runId: string, requestId: string, text: string) =>
   apiRequest<{ runId: string; duplicate: boolean }>(`/api/sessions/${enc(sessionId)}/steer`, {

@@ -13,6 +13,7 @@ import {
   ChevronDown,
   Check,
   SlidersHorizontal,
+  Search,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import * as Popover from '@radix-ui/react-popover';
@@ -32,23 +33,80 @@ import type {
 } from '../../api/types.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
-import { fileToBase64, formatBytes, formatTokens, formatTokenWindowHint, pathBasename } from '../../lib/format.ts';
+import {
+  fileToBase64,
+  formatBytes,
+  formatSkillSource,
+  formatTokens,
+  formatTokenWindowHint,
+  pathBasename,
+} from '../../lib/format.ts';
+import {
+  parseSlashTrigger,
+  rankSkills,
+  type SkillCandidate,
+  type SkillSourceFilter,
+  type SlashTriggerState,
+} from '../../lib/fuzzy-skills.ts';
 import { Button, HelmMark } from '../ui/primitives.tsx';
 import { FileTypeIcon } from '../ui/InlineRefChip.tsx';
 
-interface SlashItem {
-  readonly id: string;
-  readonly label: string;
-  readonly description: string;
-  readonly kind: 'builtin' | 'skill';
-  readonly icon: React.ReactNode;
-}
+type PaletteEntry =
+  | {
+    readonly id: string;
+    readonly kind: 'builtin';
+    readonly label: string;
+    readonly description: string;
+    readonly icon: React.ReactNode;
+  }
+  | {
+    readonly id: string;
+    readonly kind: 'skill';
+    readonly skill: SkillCandidate;
+    readonly matchedIndices: readonly number[];
+  };
 
 const EFFORT_ITEMS: readonly { readonly id: ReasoningEffort; readonly label: string; readonly hint: string }[] = [
   { id: 'low', label: '低', hint: '响应快' },
   { id: 'high', label: '高', hint: '深入推理' },
   { id: 'max', label: '最大', hint: '深度规划' },
 ];
+
+const SOURCE_FILTERS: readonly { readonly id: SkillSourceFilter; readonly label: string }[] = [
+  { id: 'all', label: '全部' },
+  { id: 'project', label: '项目' },
+  { id: 'user', label: '用户' },
+  { id: 'activated', label: '已激活' },
+];
+
+const MAX_RENDERED_SKILLS = 30;
+const OVERVIEW_SKILL_CAP = 6;
+
+function HighlightedSkillName({
+  name,
+  matchedIndices,
+}: {
+  readonly name: string;
+  readonly matchedIndices: readonly number[];
+}) {
+  if (matchedIndices.length === 0) {
+    return <span className="font-mono text-[12px] font-medium">{name}</span>;
+  }
+  const set = new Set(matchedIndices);
+  return (
+    <span className="font-mono text-[12px] font-medium">
+      {Array.from(name).map((ch, i) =>
+        set.has(i) ? (
+          <span key={i} className="text-[var(--hh-link)] font-semibold">
+            {ch}
+          </span>
+        ) : (
+          <React.Fragment key={i}>{ch}</React.Fragment>
+        ),
+      )}
+    </span>
+  );
+}
 
 export function Composer({
   sessionId,
@@ -69,7 +127,7 @@ export function Composer({
   readonly workflow?: WorkflowView | null;
   readonly sessionFiles: readonly SessionFileRecord[];
   readonly lastBudget: ContextBudgetSnapshot | null;
-  readonly onSend: (text: string) => Promise<void>;
+  readonly onSend: (text: string, skills?: readonly string[]) => Promise<void>;
   readonly onSteer: (text: string) => Promise<void>;
   readonly onStop: () => Promise<void>;
   readonly onCompact: () => Promise<void>;
@@ -88,24 +146,54 @@ export function Composer({
   const queueComposerInsert = useUiStore(s => s.queueComposerInsert);
 
   const [text, setText] = useState('');
+  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
-  const [skills, setSkills] = useState<{ name: string; description: string }[]>([]);
+  const [skills, setSkills] = useState<SkillCandidate[]>([]);
+  const [skillFilter, setSkillFilter] = useState<SkillSourceFilter>('all');
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionResults, setMentionResults] = useState<{ relPath: string; name: string; kind: 'dir' | 'file' }[]>([]);
-  const [slashQuery, setSlashQuery] = useState<string | null>(null);
+  const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null);
   const [paletteIndex, setPaletteIndex] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeOptionRef = useRef<HTMLButtonElement | null>(null);
 
   const isRunning = activity.kind === 'run';
   const isCompacting = activity.kind === 'compaction';
   const isActive = isRunning || isCompacting;
   const unconfigured = info !== null && !info.demo && !info.configured;
+
+  const refreshSkills = useCallback((sid: string, signal?: AbortSignal) => {
+    void fetchSessionInstructions(sid, signal)
+      .then(view => {
+        if (signal?.aborted) return;
+        const activeNames = new Set(view.activatedSkills.map(a => a.name));
+        setSkills(
+          view.skills.map(s => ({
+            name: s.name,
+            description: s.description,
+            source: s.source,
+            activated: activeNames.has(s.name),
+          })),
+        );
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    setSelectedSkills([]);
+    setSlashTrigger(null);
+    setSkillFilter('all');
+    if (!sessionId) { setSkills([]); return; }
+    const abort = new AbortController();
+    refreshSkills(sessionId, abort.signal);
+    return () => abort.abort();
+  }, [sessionId, refreshSkills]);
 
   useEffect(() => {
     if (draftRef) {
@@ -130,36 +218,28 @@ export function Composer({
     el.style.height = `${Math.min(200, Math.max(40, el.scrollHeight))}px`;
   }, [text]);
 
+  // Keep active keyboard-selected palette item scrolled into view (crucial for 100+ skills)
   useEffect(() => {
-    if (!sessionId) { setSkills([]); return; }
-    const abort = new AbortController();
-    void fetchSessionInstructions(sessionId, abort.signal)
-      .then(view => {
-        if (!abort.signal.aborted) {
-          setSkills(view.skills.map(s => ({ name: s.name, description: s.description })));
-        }
-      })
-      .catch(() => {});
-    return () => abort.abort();
-  }, [sessionId]);
+    activeOptionRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [paletteIndex, slashTrigger, mentionQuery]);
 
   const syncTriggers = useCallback((value: string, caret: number) => {
-    const before = value.slice(0, caret);
-    const slashMatch = /(?:^|\s)\/([a-zA-Z0-9_-]*)$/.exec(before);
-    if (slashMatch) {
-      setSlashQuery(slashMatch[1] ?? '');
+    const slash = parseSlashTrigger(value, caret);
+    if (slash) {
+      setSlashTrigger(slash);
       setMentionQuery(null);
       setPaletteIndex(0);
       return;
     }
+    const before = value.slice(0, caret);
     const atMatch = /(?:^|\s)@([^\s@]*)$/.exec(before);
     if (atMatch && sessionId) {
       setMentionQuery(atMatch[1] ?? '');
-      setSlashQuery(null);
+      setSlashTrigger(null);
       setPaletteIndex(0);
       return;
     }
-    setSlashQuery(null);
+    setSlashTrigger(null);
     setMentionQuery(null);
   }, [sessionId]);
 
@@ -170,7 +250,7 @@ export function Composer({
     }
     const abort = new AbortController();
     const timer = setTimeout(() => {
-      void searchWorkspaceFiles(sessionId, mentionQuery, 12, abort.signal)
+      void searchWorkspaceFiles(sessionId, mentionQuery, 16, abort.signal)
         .then(res => {
           if (!abort.signal.aborted) setMentionResults([...res.matches]);
         })
@@ -182,25 +262,90 @@ export function Composer({
     };
   }, [mentionQuery, sessionId]);
 
-  const slashItems = useMemo<SlashItem[]>(() => {
-    if (slashQuery === null) return [];
-    const needle = slashQuery.toLowerCase();
-    const builtins: SlashItem[] = [
-      { id: 'compact', label: '/compact', description: '压缩当前会话上下文', kind: 'builtin', icon: <Layers className="w-3.5 h-3.5" /> },
-      { id: 'fork', label: '/fork', description: '从当前位置分叉新会话', kind: 'builtin', icon: <GitFork className="w-3.5 h-3.5" /> },
-      { id: 'review', label: '/review', description: '开启只读代码审查', kind: 'builtin', icon: <FileSearch className="w-3.5 h-3.5" /> },
+  const paletteData = useMemo(() => {
+    if (!slashTrigger) {
+      return {
+        builtins: [] as Extract<PaletteEntry, { kind: 'builtin' }>[],
+        skills: [] as Extract<PaletteEntry, { kind: 'skill' }>[],
+        flat: [] as PaletteEntry[],
+        totalSkillsInScope: skills.length,
+        totalSkillMatches: 0,
+        truncatedSkills: 0,
+      };
+    }
+
+    const q = slashTrigger.query;
+    const isSkillOnly = slashTrigger.mode === 'skill_only';
+
+    const allBuiltins: Extract<PaletteEntry, { kind: 'builtin' }>[] = [
+      {
+        id: 'skill_mode',
+        kind: 'builtin',
+        label: '/skill:',
+        description: skills.length > 0 ? `按名称、缩写或描述筛选全部 ${skills.length} 个技能` : '按名称或描述筛选技能',
+        icon: <Search className="w-3.5 h-3.5 text-[var(--hh-link)]" />,
+      },
+      {
+        id: 'compact',
+        kind: 'builtin',
+        label: '/compact',
+        description: '压缩当前会话上下文',
+        icon: <Layers className="w-3.5 h-3.5" />,
+      },
+      {
+        id: 'fork',
+        kind: 'builtin',
+        label: '/fork',
+        description: '从当前位置分叉新会话',
+        icon: <GitFork className="w-3.5 h-3.5" />,
+      },
+      {
+        id: 'review',
+        kind: 'builtin',
+        label: '/review',
+        description: '开启只读代码审查',
+        icon: <FileSearch className="w-3.5 h-3.5" />,
+      },
     ];
-    const skillEntries: SlashItem[] = skills.map(skill => ({
-      id: `skill:${skill.name}`,
-      label: `/${skill.name}`,
-      description: skill.description || '可用技能',
-      kind: 'skill',
-      icon: <Compass className="w-3.5 h-3.5 text-[var(--hh-link)]" />,
-    }));
-    return [...builtins, ...skillEntries].filter(
-      item => needle === '' || item.label.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle),
-    );
-  }, [slashQuery, skills]);
+
+    const needle = q.trim().toLowerCase();
+    const builtins = isSkillOnly
+      ? []
+      : allBuiltins.filter(
+          item => needle === '' || item.label.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle),
+        );
+
+    const effectiveFilter = isSkillOnly ? skillFilter : 'all';
+    const ranked = rankSkills(skills, q, effectiveFilter);
+    const cap = !isSkillOnly && needle === '' && skills.length > OVERVIEW_SKILL_CAP + 2
+      ? OVERVIEW_SKILL_CAP
+      : MAX_RENDERED_SKILLS;
+
+    const skillEntries: Extract<PaletteEntry, { kind: 'skill' }>[] = ranked.matches
+      .slice(0, cap)
+      .map(r => ({
+        id: `skill:${r.skill.name}`,
+        kind: 'skill',
+        skill: r.skill,
+        matchedIndices: r.matchedIndices,
+      }));
+
+    return {
+      builtins,
+      skills: skillEntries,
+      flat: [...builtins, ...skillEntries] as PaletteEntry[],
+      totalSkillsInScope: ranked.totalInScope,
+      totalSkillMatches: ranked.matches.length,
+      truncatedSkills: Math.max(0, ranked.matches.length - skillEntries.length),
+    };
+  }, [slashTrigger, skills, skillFilter]);
+
+  // Keep paletteIndex within bounds when filtering narrows results
+  useEffect(() => {
+    if (slashTrigger && paletteIndex >= paletteData.flat.length) {
+      setPaletteIndex(0);
+    }
+  }, [slashTrigger, paletteData.flat.length, paletteIndex]);
 
   const uploadFiles = async (fileList: FileList | File[], source: 'upload' | 'paste') => {
     if (!sessionId) return;
@@ -226,26 +371,57 @@ export function Composer({
     }
   };
 
-  const handleSelectSlash = (item: SlashItem) => {
-    setSlashQuery(null);
-    if (item.id === 'compact') {
-      setText('');
-      void onCompact().catch(err => setError(describeError(err)));
+  const replaceSlashRange = (replacement: string) => {
+    if (!slashTrigger) return;
+    const { start, end } = slashTrigger;
+    const nextText = text.slice(0, start) + replacement + text.slice(end);
+    const nextCaret = start + replacement.length;
+    setText(nextText);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+    return { nextText, nextCaret };
+  };
+
+  const handleSelectSlash = (item: PaletteEntry) => {
+    if (item.kind === 'builtin') {
+      if (item.id === 'skill_mode') {
+        const updated = replaceSlashRange('/skill:');
+        if (updated) {
+          setSlashTrigger(parseSlashTrigger(updated.nextText, updated.nextCaret));
+          setPaletteIndex(0);
+        }
+        return;
+      }
+      setSlashTrigger(null);
+      if (item.id === 'compact') {
+        replaceSlashRange('');
+        void onCompact().catch(err => setError(describeError(err)));
+        return;
+      }
+      if (item.id === 'fork') {
+        replaceSlashRange('');
+        onForkQuick();
+        return;
+      }
+      if (item.id === 'review') {
+        replaceSlashRange('');
+        onReviewQuick();
+        return;
+      }
       return;
     }
-    if (item.id === 'fork') {
-      setText('');
-      onForkQuick();
-      return;
-    }
-    if (item.id === 'review') {
-      setText('');
-      onReviewQuick();
-      return;
-    }
-    const skillName = item.id.replace(/^skill:/, '');
-    setText(prev => prev.replace(/(?:^|\s)\/[a-zA-Z0-9_-]*$/, match => `${match.startsWith(' ') ? ' ' : ''}请先激活技能 ${skillName}，然后`));
-    textareaRef.current?.focus();
+
+    // Mount skill as a crisp structured blue chip (ZERO natural-language text pollution!)
+    const skillName = item.skill.name;
+    setSelectedSkills(prev => (prev.includes(skillName) ? prev : [...prev, skillName]));
+    setSlashTrigger(null);
+    setSkillFilter('all');
+    replaceSlashRange('');
   };
 
   const handleSelectMention = async (relPath: string) => {
@@ -265,18 +441,35 @@ export function Composer({
   const handleSubmit = async () => {
     if (!sessionId || busy || isCompacting) return;
     const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!trimmed && selectedSkills.length === 0) return;
+
+    // Also harvest any inline `/skill:<name>` typed manually without picking from palette
+    const inlineSkills = Array.from(trimmed.matchAll(/(?:^|\s)\/skill:([a-zA-Z0-9_-]+)(?=\s|$)/g))
+      .map(m => m[1]!)
+      .filter(name => skills.some(s => s.name === name));
+    const allSkills = Array.from(new Set([...selectedSkills, ...inlineSkills]));
+
+    // Prefix structured `/skill:<name>` chips cleanly when skills are mounted via chips
+    // (renders as crisp blue SkillRefChip in chat bubble; backend deterministically activates SKILL.md!)
+    const missingChipTokens = selectedSkills
+      .filter(name => !new RegExp(`(?:^|\\s)/skill:${name}(?:\\s|$)`).test(trimmed))
+      .map(name => `/skill:${name}`);
+    const outgoingText = [...missingChipTokens, trimmed].filter(Boolean).join(' ').trim();
+    if (!outgoingText) return;
+
     setBusy(true);
     setError(null);
     try {
       if (isRunning) {
-        await onSteer(trimmed);
+        await onSteer(outgoingText);
       } else {
-        await onSend(trimmed);
+        await onSend(outgoingText, allSkills.length > 0 ? allSkills : undefined);
       }
       setText('');
-      setSlashQuery(null);
+      setSelectedSkills([]);
+      setSlashTrigger(null);
       setMentionQuery(null);
+      if (allSkills.length > 0) refreshSkills(sessionId);
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -285,28 +478,39 @@ export function Composer({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (slashQuery !== null && slashItems.length > 0) {
+    // Backspace on empty input removes last mounted skill chip (native token UX)
+    if (e.key === 'Backspace' && text === '' && selectedSkills.length > 0) {
+      e.preventDefault();
+      setSelectedSkills(prev => prev.slice(0, -1));
+      return;
+    }
+
+    if (slashTrigger !== null && paletteData.flat.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setPaletteIndex(i => (i + 1) % slashItems.length);
+        setPaletteIndex(i => (i + 1) % paletteData.flat.length);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setPaletteIndex(i => (i - 1 + slashItems.length) % slashItems.length);
+        setPaletteIndex(i => (i - 1 + paletteData.flat.length) % paletteData.flat.length);
         return;
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
-        const item = slashItems[paletteIndex];
+        const item = paletteData.flat[paletteIndex];
         if (item) handleSelectSlash(item);
         return;
       }
       if (e.key === 'Escape') {
         e.preventDefault();
-        setSlashQuery(null);
+        setSlashTrigger(null);
         return;
       }
+    } else if (slashTrigger !== null && e.key === 'Escape') {
+      e.preventDefault();
+      setSlashTrigger(null);
+      return;
     }
 
     if (mentionQuery !== null && mentionResults.length > 0) {
@@ -374,7 +578,9 @@ export function Composer({
     ? Math.min(100, Math.round((lastBudget.inputTokens / lastBudget.availableInputTokens) * 100))
     : null;
 
-  const canSubmit = Boolean(sessionId && !busy && !isCompacting && text.trim() !== '');
+  const canSubmit = Boolean(sessionId && !busy && !isCompacting && (text.trim() !== '' || selectedSkills.length > 0));
+  const hasContextChips = selectedSkills.length > 0 || sessionFiles.length > 0;
+  const showSlashPopover = slashTrigger !== null && (paletteData.flat.length > 0 || slashTrigger.mode === 'skill_only');
 
   return (
     <div className="px-4 sm:px-6 pb-4 pt-1 shrink-0">
@@ -394,30 +600,159 @@ export function Composer({
           </div>
         )}
 
-        {/* Slash command popover */}
-        {slashQuery !== null && slashItems.length > 0 && (
+        {/* 100-Skill-Scale Command & `/skill:` Fuzzy Picker Popover */}
+        {showSlashPopover && slashTrigger && (
           <div
             data-slash-popover
-            className="absolute left-0 right-0 bottom-full mb-2 z-30 rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] shadow-[var(--hh-shadow-lg)] p-1.5 max-h-64 overflow-y-auto hh-animate-in"
+            data-slash-mode={slashTrigger.mode}
+            className="absolute left-0 right-0 bottom-full mb-2 z-30 rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] shadow-[var(--hh-shadow-lg)] overflow-hidden hh-animate-in"
           >
-            <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--hh-text-tertiary)]">
-              指令与技能
+            {/* Dedicated `/skill:` Header with Count + Source Filter Tabs */}
+            {slashTrigger.mode === 'skill_only' && (
+              <div className="px-3 py-2 border-b border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--hh-text-secondary)]">
+                  <Compass className="w-3.5 h-3.5 text-[var(--hh-link)]" />
+                  <span>技能检索</span>
+                  <span className="tabular-nums text-[var(--hh-text-tertiary)]">
+                    {paletteData.totalSkillMatches} / {paletteData.totalSkillsInScope}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1" data-skill-filter-tabs>
+                  {SOURCE_FILTERS.map(f => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => {
+                        setSkillFilter(f.id);
+                        setPaletteIndex(0);
+                      }}
+                      className={clsx(
+                        'px-2 py-0.5 rounded-[5px] text-[11px] cursor-pointer transition-colors',
+                        skillFilter === f.id
+                          ? 'bg-[var(--hh-link-bg)] text-[var(--hh-link)] font-medium'
+                          : 'text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]',
+                      )}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="p-1.5 max-h-72 overflow-y-auto">
+              {/* Built-in Commands Group */}
+              {paletteData.builtins.length > 0 && (
+                <div>
+                  <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--hh-text-tertiary)]">
+                    快捷指令
+                  </div>
+                  {paletteData.builtins.map((item, idx) => (
+                    <button
+                      key={item.id}
+                      ref={idx === paletteIndex ? activeOptionRef : null}
+                      type="button"
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => handleSelectSlash(item)}
+                      className={clsx(
+                        'w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-[6px] text-left text-[13px] cursor-pointer',
+                        idx === paletteIndex
+                          ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)]'
+                          : 'hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-primary)]',
+                      )}
+                    >
+                      <span className="text-[var(--hh-text-secondary)] shrink-0">{item.icon}</span>
+                      <span className="font-mono text-[12px] font-medium shrink-0">{item.label}</span>
+                      <span className="text-[12px] text-[var(--hh-text-tertiary)] truncate">{item.description}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Skills Group */}
+              {paletteData.skills.length > 0 && (
+                <div className={clsx(paletteData.builtins.length > 0 && 'mt-1.5 pt-1.5 border-t border-[var(--hh-border)]')}>
+                  {slashTrigger.mode !== 'skill_only' && (
+                    <div className="px-2.5 py-1 flex items-center justify-between text-[11px] font-medium text-[var(--hh-text-tertiary)]">
+                      <span>技能</span>
+                      <span className="tabular-nums">共 {skills.length} 项</span>
+                    </div>
+                  )}
+                  {paletteData.skills.map((item, sIdx) => {
+                    const flatIdx = paletteData.builtins.length + sIdx;
+                    const alreadyMounted = selectedSkills.includes(item.skill.name);
+                    return (
+                      <button
+                        key={item.id}
+                        ref={flatIdx === paletteIndex ? activeOptionRef : null}
+                        type="button"
+                        data-slash-skill={item.skill.name}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => handleSelectSlash(item)}
+                        className={clsx(
+                          'w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[6px] text-left cursor-pointer',
+                          flatIdx === paletteIndex
+                            ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)]'
+                            : 'hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-primary)]',
+                        )}
+                      >
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          <Compass className="w-3.5 h-3.5 text-[var(--hh-link)] shrink-0 opacity-85" />
+                          <span className="shrink-0">
+                            <HighlightedSkillName name={item.skill.name} matchedIndices={item.matchedIndices} />
+                          </span>
+                          <span className="text-[12px] text-[var(--hh-text-tertiary)] truncate">
+                            {item.skill.description || '可用技能'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0 text-[11px]">
+                          {item.skill.activated && (
+                            <span className="px-1.5 py-[1px] rounded-[4px] bg-[var(--hh-ok-bg)] text-[var(--hh-ok)]">
+                              已激活
+                            </span>
+                          )}
+                          {alreadyMounted && (
+                            <span className="inline-flex items-center gap-0.5 text-[var(--hh-link)] font-medium">
+                              <Check className="w-3 h-3" /> 已选
+                            </span>
+                          )}
+                          <span className="text-[var(--hh-text-tertiary)]">
+                            {formatSkillSource(item.skill.source)}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+
+                  {paletteData.truncatedSkills > 0 && (
+                    <div className="px-2.5 py-1.5 text-[11px] text-[var(--hh-text-tertiary)] flex items-center justify-between">
+                      <span>还有 {paletteData.truncatedSkills} 个技能未展开</span>
+                      <span className="font-mono">输入 /skill: 名称或缩写继续筛选</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Empty Match State in `/skill:` Mode */}
+              {slashTrigger.mode === 'skill_only' && paletteData.skills.length === 0 && (
+                <div className="px-3 py-5 text-center text-[12px] text-[var(--hh-text-tertiary)] space-y-1.5">
+                  <div>
+                    未找到匹配{slashTrigger.query ? `「${slashTrigger.query}」` : ''}的技能
+                  </div>
+                  {skillFilter !== 'all' && (
+                    <button
+                      type="button"
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => setSkillFilter('all')}
+                      className="text-[var(--hh-link)] hover:underline cursor-pointer"
+                    >
+                      切换到「全部」范围
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
-            {slashItems.map((item, idx) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleSelectSlash(item)}
-                className={clsx(
-                  'w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-[6px] text-left text-[13px] cursor-pointer',
-                  idx === paletteIndex ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)]' : 'hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-primary)]',
-                )}
-              >
-                <span className="text-[var(--hh-text-secondary)] shrink-0">{item.icon}</span>
-                <span className="font-mono text-[12px] font-medium shrink-0">{item.label}</span>
-                <span className="text-[12px] text-[var(--hh-text-tertiary)] truncate">{item.description}</span>
-              </button>
-            ))}
           </div>
         )}
 
@@ -436,7 +771,9 @@ export function Composer({
               return (
                 <button
                   key={item.relPath}
+                  ref={idx === paletteIndex ? activeOptionRef : null}
                   type="button"
+                  onMouseDown={e => e.preventDefault()}
                   onClick={() => { void handleSelectMention(item.relPath); }}
                   className={clsx(
                     'w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[6px] text-left text-[12px] cursor-pointer',
@@ -488,9 +825,38 @@ export function Composer({
             </div>
           )}
 
-          {/* Attached Files Strip — Compact single-line precision blue clickable chips */}
-          {sessionFiles.length > 0 && (
-            <div className="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar px-3 pt-2.5 pb-0.5" data-composer-attachments>
+          {/* Unified Compact Context Strip: Mounted Skill Chips + Attached File Chips */}
+          {hasContextChips && (
+            <div
+              className="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar px-3 pt-2.5 pb-0.5"
+              data-composer-attachments
+            >
+              {selectedSkills.map(skillName => (
+                <span
+                  key={`skill-${skillName}`}
+                  data-selected-skill={skillName}
+                  className="inline-flex items-center gap-1.5 shrink-0 max-w-[200px] pl-2 pr-1 py-0.5 rounded-[6px] border border-[var(--hh-link-border)] bg-[var(--hh-link-bg)] hover:bg-[var(--hh-link-bg-hover)] text-[12px] text-[var(--hh-link)] transition-colors"
+                >
+                  <Compass className="w-3 h-3 text-[var(--hh-link)] shrink-0 opacity-90" />
+                  <button
+                    type="button"
+                    onClick={() => openView('extensions', 'skills')}
+                    className="font-mono text-[12px] font-medium truncate hover:underline cursor-pointer"
+                    title={`发送时自动激活技能 ${skillName} · 点击查看扩展中心`}
+                  >
+                    {skillName}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`移除技能 ${skillName}`}
+                    onClick={() => setSelectedSkills(prev => prev.filter(s => s !== skillName))}
+                    className="p-0.5 rounded hover:bg-[var(--hh-link-bg-hover)] text-[var(--hh-link)] opacity-65 hover:opacity-100 cursor-pointer shrink-0 transition-opacity"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+
               {sessionFiles.map(file => (
                 <span
                   key={file.fileId}
@@ -546,7 +912,9 @@ export function Composer({
                   ? '请先创建或选择会话…'
                   : isRunning
                     ? '输入内容以调整方向…'
-                    : '输入任务，/ 技能，@ 文件'
+                    : selectedSkills.length > 0
+                      ? '输入任务内容（已挂载技能将自动激活）…'
+                      : '输入任务，/skill: 检索技能，@ 引用文件'
               }
               className="w-full bg-transparent text-[14px] text-[var(--hh-text-primary)] placeholder:text-[var(--hh-text-tertiary)] resize-none focus:outline-none leading-6 max-h-[200px]"
             />

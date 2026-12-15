@@ -105,6 +105,8 @@ export interface HarnessService {
   listSessions(): Promise<readonly SessionRecord[]>;
   getSession(input: { readonly sessionId: string }): Promise<SessionView>;
   getInstructions(input: { readonly sessionId?: string; readonly cwd?: string }): Promise<InstructionsView>;
+  activateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;
+  deactivateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;
   events(input: { readonly sessionId: string; readonly afterSeq?: number; readonly limit?: number }): Promise<readonly StoredRuntimeEvent[]>;
   getGoal(input: { readonly sessionId: string }): Promise<GoalView>;
   controlGoal(input: GoalControlInput): Promise<GoalView>;

@@ -164,6 +164,22 @@ description: 发布前核对单元测试、类型检查、架构门禁、真实�
 核对所有门禁并明确未验证范围。
 `, 'utf8');
 
+  const extraSkills: readonly [string, string][] = [
+    ['api-contract-check', '核对 HTTP / SSE 协议字段、Zod 校验与前后端类型契约一致性'],
+    ['perf-profiler', '定位前端渲染卡顿、长列表重排与后端热点延迟'],
+    ['sql-migration', '检查 SQLite Schema 变更的向前兼容性与事务回滚安全性'],
+    ['security-threat-model', '梳理信任边界、越权路径、路径穿越与注入面缓解方案'],
+    ['ui-polish-review', '按极简工程美学审查信息层级、间距节奏、亮暗对比与微交互'],
+    ['doc-sync-audit', '核对 README、架构文档与实际代码及运行命令之间的漂移'],
+    ['test-flake-triage', '排查异步竞态、端口占用与 Playwright 选择器偶发失败'],
+    ['git-worktree-flow', '管理多分支 worktree 隔离开发、变基与干净合并'],
+    ['prompt-eval-bench', '构建受控对照数据集评估 Agent 工具调用稳定性与 Token 成本'],
+  ];
+  for (const [name, desc] of extraSkills) {
+    mkdirSync(join(wsApp, '.agents', 'skills', name), { recursive: true });
+    writeFileSync(join(wsApp, '.agents', 'skills', name, 'SKILL.md'), `---\nname: ${name}\ndescription: ${desc}\n---\n# ${name}\n${desc}\n`, 'utf8');
+  }
+
   writeFileSync(join(wsApp, '.helmharness', 'hooks.json'), JSON.stringify({
     version: 1,
     hooks: [

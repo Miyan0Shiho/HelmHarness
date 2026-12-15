@@ -74,7 +74,7 @@ function UserPromptContent({
   readonly onOpenSkill?: (skillName: string) => void;
 }) {
   const tokens: React.ReactNode[] = [];
-  const pattern = /(https?:\/\/[^\s<>()]+)|(@[A-Za-z0-9._/\-:#]+)|(请先激活技能\s+([a-zA-Z0-9_-]+))|((?:^|\s)\/([a-zA-Z0-9_-]+)(?=\s|$))/g;
+  const pattern = /(https?:\/\/[^\s<>()]+)|(@[A-Za-z0-9._/\-:#]+)|((?:^|\s)\/skill:([a-zA-Z0-9_-]+)(?=\s|$))|((?:^|\s)\/([a-zA-Z0-9_-]+)(?=\s|$))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let keyIdx = 0;
@@ -83,7 +83,7 @@ function UserPromptContent({
     if (match.index > lastIndex) {
       tokens.push(content.slice(lastIndex, match.index));
     }
-    const [full, urlMatch, atMatch, activatePhrase, activateSkill, slashFull, slashSkill] = match;
+    const [full, urlMatch, atMatch, explicitSkillFull, explicitSkillName, slashFull, slashSkill] = match;
     if (urlMatch) {
       tokens.push(<UrlRefChip key={`u-${keyIdx++}`} href={urlMatch}>{urlMatch}</UrlRefChip>);
     } else if (atMatch) {
@@ -108,12 +108,14 @@ function UserPromptContent({
       } else {
         tokens.push(full);
       }
-    } else if (activatePhrase && activateSkill) {
+    } else if (explicitSkillFull && explicitSkillName) {
+      const leadingSpace = explicitSkillFull.startsWith(' ') ? ' ' : '';
+      if (leadingSpace) tokens.push(leadingSpace);
       tokens.push(
         <SkillRefChip
-          key={`as-${keyIdx++}`}
-          skillName={activateSkill}
-          onClick={onOpenSkill ? () => onOpenSkill(activateSkill) : undefined}
+          key={`es-${keyIdx++}`}
+          skillName={explicitSkillName}
+          onClick={onOpenSkill ? () => onOpenSkill(explicitSkillName) : undefined}
         />,
       );
     } else if (slashFull && slashSkill && knownSkills?.has(slashSkill)) {

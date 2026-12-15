@@ -80,6 +80,8 @@ class FakeService implements HarnessService {
   async renameSession(): Promise<never> { throw new Error('No rename fixture.'); }
   async deleteSession(): Promise<never> { throw new Error('No delete fixture.'); }
   async getInstructions(): Promise<never> { throw new Error('No instructions fixture.'); }
+  async activateSkill(): Promise<never> { throw new Error('No activateSkill fixture.'); }
+  async deactivateSkill(): Promise<never> { throw new Error('No deactivateSkill fixture.'); }
   async steer(): Promise<never> { throw new Error('No active steer fixture.'); }
   async forkSession(): Promise<never> { throw new Error('No fork fixture.'); }
   async startReview(): Promise<never> { throw new Error('No review fixture.'); }

@@ -505,6 +505,26 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         })),
       };
     },
+    async activateSkill({ sessionId, name }): Promise<InstructionsView> {
+      return admitted(() => locked(sessionId, async () => {
+        const record = await session(sessionId);
+        const ext = await resourcesFor(record);
+        try {
+          ext.skills.load(name);
+        } catch (err) {
+          throw new ServiceFailure('SKILL_ACTIVATE_FAILED', err instanceof Error ? err.message : 'Unable to activate skill.', 400);
+        }
+        return service.getInstructions({ sessionId });
+      }));
+    },
+    async deactivateSkill({ sessionId, name }): Promise<InstructionsView> {
+      return admitted(() => locked(sessionId, async () => {
+        const record = await session(sessionId);
+        const ext = await resourcesFor(record);
+        ext.skills.deactivate(name);
+        return service.getInstructions({ sessionId });
+      }));
+    },
     async getSession({ sessionId }): Promise<SessionView> {
       ensureOpen();
       const record = await session(sessionId);

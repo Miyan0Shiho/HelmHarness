@@ -123,7 +123,7 @@ interface SessionsState {
   createNewSession: (input: { cwd?: string; title?: string }) => Promise<SessionRecord>;
   renameActiveOrTargetSession: (sessionId: string, title: string) => Promise<SessionRecord>;
   deleteTargetSession: (sessionId: string) => Promise<void>;
-  sendPrompt: (text: string) => Promise<void>;
+  sendPrompt: (text: string, skills?: readonly string[]) => Promise<void>;
   sendSteer: (text: string) => Promise<void>;
   stopActive: () => Promise<void>;
   triggerCompaction: () => Promise<void>;
@@ -658,13 +658,13 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       }
     },
 
-    async sendPrompt(text) {
+    async sendPrompt(text, skills) {
       const id = get().activeSessionId;
       if (!id) throw new Error('请先选择或创建一个会话。');
       const trimmed = text.trim();
       if (!trimmed) return;
       set({ lastRunError: null, steerNotice: null });
-      const res = await submitMessage(id, crypto.randomUUID(), trimmed);
+      const res = await submitMessage(id, crypto.randomUUID(), trimmed, skills);
       set(state => ({
         activity: { kind: 'run', run: res.run },
         sessions: state.sessions.map(s => (s.sessionId === id ? { ...s, updatedAt: Date.now() } : s)),

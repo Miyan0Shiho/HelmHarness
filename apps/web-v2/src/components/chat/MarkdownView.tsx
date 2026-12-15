@@ -52,7 +52,11 @@ export function parseInlineRef(
   if (/[\s()[\]{}=><|;&*$`"'?!]/.test(trimmed)) return null;
   if (/^https?:\/\//i.test(trimmed)) return null;
 
-  // 1. Explicit skill path: `.agents/skills/<name>/SKILL.md` or `.agents/skills/<name>`
+  // 1. Explicit skill path or `/skill:<name>` token
+  const explicitSkillToken = /^\/skill:([a-zA-Z0-9_-]+)$/i.exec(trimmed);
+  if (explicitSkillToken) {
+    return { kind: 'skill', skillName: explicitSkillToken[1]! };
+  }
   const skillPathMatch = /^\.?\/?\.agents?\/skills\/([a-zA-Z0-9_-]+)(?:\/SKILL\.md)?\/?$/i.exec(trimmed);
   if (skillPathMatch) {
     return { kind: 'skill', skillName: skillPathMatch[1]! };
