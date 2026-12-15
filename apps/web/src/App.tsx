@@ -3,7 +3,7 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { clsx } from 'clsx';
 import { useSessionsStore } from './stores/sessions-store.ts';
 import { useSystemStore } from './stores/system-store.ts';
-import { useUiStore } from './stores/ui-store.ts';
+import { DEFAULT_WORKBENCH, useUiStore } from './stores/ui-store.ts';
 import {
   RIGHTBAR_DEFAULT,
   THREE_COL_MIN_VIEWPORT,
@@ -18,6 +18,7 @@ import { Composer } from './components/composer/Composer.tsx';
 import { RightWorkbench } from './components/workbench/RightWorkbench.tsx';
 import { ControlCenter } from './components/control/ControlCenter.tsx';
 import { Toaster } from './components/ui/Toaster.tsx';
+import { ErrorBoundary } from './components/ui/ErrorBoundary.tsx';
 
 const TRACK_TRANSITION_MS = 230;
 
@@ -68,9 +69,6 @@ export function App() {
   const sessionArtifacts = useSessionsStore(s => s.sessionArtifacts);
   const sessionCheckpoints = useSessionsStore(s => s.sessionCheckpoints);
   const sessionObservability = useSessionsStore(s => s.sessionObservability);
-  const streamingContent = useSessionsStore(s => s.streamingContent);
-  const streamingReasoning = useSessionsStore(s => s.streamingReasoning);
-  const liveTools = useSessionsStore(s => s.liveTools);
   const lastBudget = useSessionsStore(s => s.lastBudget);
   const compactionBanner = useSessionsStore(s => s.compactionBanner);
   const steerNotice = useSessionsStore(s => s.steerNotice);
@@ -78,6 +76,9 @@ export function App() {
   const loadingSession = useSessionsStore(s => s.loadingSession);
   const streamStatus = useSessionsStore(s => s.streamStatus);
   const workbenchRevision = useSessionsStore(s => s.workbenchRevision);
+  const attentionBadge = useSessionsStore(s => s.attentionBadge);
+  const startGlobalSync = useSessionsStore(s => s.startGlobalSync);
+  const clearAttentionBadge = useSessionsStore(s => s.clearAttentionBadge);
   const sendPrompt = useSessionsStore(s => s.sendPrompt);
   const sendSteer = useSessionsStore(s => s.sendSteer);
   const stopActive = useSessionsStore(s => s.stopActive);
@@ -97,7 +98,7 @@ export function App() {
   const mobileRightOpen = useUiStore(s => s.mobileRightOpen);
   const setMobileRightOpen = useUiStore(s => s.setMobileRightOpen);
   const rightWidth = useUiStore(s => s.rightWidth);
-  const workbench = useUiStore(s => s.getWorkbench(activeSessionId));
+  const workbench = useUiStore(s => (activeSessionId ? (s.workbenchBySession[activeSessionId] ?? DEFAULT_WORKBENCH) : DEFAULT_WORKBENCH));
   const workspacePreviewPath = useUiStore(s => s.workspacePreviewPath);
   const setWorkbenchOpen = useUiStore(s => s.setWorkbenchOpen);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
@@ -201,17 +202,27 @@ export function App() {
     if (layout.rightMode === 'drawer') setMobileRightOpen(false);
   }, [layout.rightMode, setMobileRightOpen]);
 
-  // Initial boot: load system info/settings and sessions
+  // Initial boot: load system info/settings, sessions, and subscribe to global domain event bus
   useEffect(() => {
     void refreshSystem();
     void loadSessions(true);
-  }, [refreshSystem, loadSessions]);
+    const stopGlobal = startGlobalSync();
+    const onVisible = () => {
+      if (!document.hidden) clearAttentionBadge();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      stopGlobal();
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [refreshSystem, loadSessions, startGlobalSync, clearAttentionBadge]);
 
-  // Document title sync
+  // Document title sync with background attention badge
   useEffect(() => {
     const title = activeSession?.title?.trim();
-    document.title = title ? `${title} — HelmHarness` : 'HelmHarness';
-  }, [activeSession?.title]);
+    const prefix = attentionBadge > 0 ? `(${attentionBadge}) ` : '';
+    document.title = title ? `${prefix}${title} — HelmHarness` : `${prefix}HelmHarness`;
+  }, [activeSession?.title, attentionBadge]);
 
   // System theme watcher
   useEffect(() => {
@@ -298,7 +309,9 @@ export function App() {
         className="h-full w-full flex overflow-hidden bg-[var(--hh-bg-canvas)] text-[var(--hh-text-primary)]"
       >
         {mainView !== 'chat' ? (
-          <ControlCenter />
+          <ErrorBoundary label="控制中心">
+            <ControlCenter />
+          </ErrorBoundary>
         ) : (
           <>
             {/* Left Sidebar: Docked Sibling Column (>=532px, full & non-fullscreen) OR Mobile Drawer (<532px) */}
@@ -354,31 +367,33 @@ export function App() {
                     onToggleRight={handleToggleRight}
                   />
 
-                  <MessageList
-                    sessionId={activeSessionId}
-                    workspacePath={activeSession?.cwd}
-                    loadingSession={loadingSession}
-                    messages={messages}
-                    artifacts={sessionArtifacts}
-                    stageCheckpoints={sessionCheckpoints}
-                    observability={sessionObservability}
-                    sessionSkills={sessionSkills}
-                    hasPendingApproval={approvals.length > 0}
-                    hasPendingQuestion={pendingQuestions.length > 0}
-                    checkpoint={checkpoint}
-                    activity={activity}
-                    streamingContent={streamingContent}
-                    streamingReasoning={streamingReasoning}
-                    liveTools={liveTools}
-                    compactionBanner={compactionBanner}
-                    steerNotice={steerNotice}
-                    lastRunError={lastRunError}
-                    onClearCompactionBanner={clearCompactionBanner}
-                    onClearSteerNotice={clearSteerNotice}
-                    onPromptSuggestion={prompt => draftRef.current?.(prompt)}
-                    onNewSession={() => window.dispatchEvent(new CustomEvent('hh:new-session'))}
-                    onRewindCompleted={() => { void refreshCheckpoints(); }}
-                  />
+                  <ErrorBoundary label="对话视图">
+                    <MessageList
+                      sessionId={activeSessionId}
+                      workspacePath={activeSession?.cwd}
+                      loadingSession={loadingSession}
+                      messages={messages}
+                      artifacts={sessionArtifacts}
+                      stageCheckpoints={sessionCheckpoints}
+                      observability={sessionObservability}
+                      sessionSkills={sessionSkills}
+                      hasPendingApproval={approvals.length > 0}
+                      hasPendingQuestion={pendingQuestions.length > 0}
+                      checkpoint={checkpoint}
+                      activity={activity}
+                      compactionBanner={compactionBanner}
+                      steerNotice={steerNotice}
+                      lastRunError={lastRunError}
+                      onClearCompactionBanner={clearCompactionBanner}
+                      onClearSteerNotice={clearSteerNotice}
+                      onPromptSuggestion={prompt => draftRef.current?.(prompt)}
+                      onNewSession={() => {
+                        if (!layout.leftDockedOpen) handleToggleLeft();
+                        setTimeout(() => window.dispatchEvent(new CustomEvent('hh:new-session')), 60);
+                      }}
+                      onRewindCompleted={() => { void refreshCheckpoints(); }}
+                    />
+                  </ErrorBoundary>
 
                   <div className="px-4 sm:px-6 shrink-0">
                     <QuestionBar prompts={pendingQuestions} onSubmit={answerQuestion} />
@@ -421,14 +436,16 @@ export function App() {
                         style={{ width: `${innerRightWidth}px` }}
                         className="h-full"
                       >
-                        <RightWorkbench
-                          sessionId={activeSessionId}
-                          revision={workbenchRevision}
-                          onFilesMutated={refreshSessionFiles}
-                          renderedWidth={layout.rightTrackWidth}
-                          maxWidth={layout.rightMaxWidth}
-                          onDraggingChange={setRightDragging}
-                        />
+                        <ErrorBoundary label="右侧工作台">
+                          <RightWorkbench
+                            sessionId={activeSessionId}
+                            revision={workbenchRevision}
+                            onFilesMutated={refreshSessionFiles}
+                            renderedWidth={layout.rightTrackWidth}
+                            maxWidth={layout.rightMaxWidth}
+                            onDraggingChange={setRightDragging}
+                          />
+                        </ErrorBoundary>
                       </div>
                     )}
                   </div>

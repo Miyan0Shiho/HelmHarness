@@ -2,14 +2,17 @@ import { create } from 'zustand';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export type MainView = 'chat' | 'extensions' | 'settings';
-export type WorkbenchTab = 'workspace' | 'sources' | 'browser' | 'checkpoints' | 'observability';
+export type WorkbenchTab = 'workspace' | 'sources' | 'browser' | 'checkpoints' | 'observability' | 'tasks';
 export type ExtensionsTab = 'mcp' | 'skills' | 'hooks' | 'toolchain';
 export type SettingsTab = 'general' | 'model' | 'memory';
 
-interface SessionWorkbenchPrefs {
+export interface SessionWorkbenchPrefs {
   readonly open: boolean;
   readonly tab: WorkbenchTab;
 }
+
+export const DEFAULT_WORKBENCH: SessionWorkbenchPrefs = Object.freeze({ open: false, tab: 'workspace' });
+const DRAFTS_KEY = 'helmharness.v2.drafts';
 
 const THEME_KEY = 'helmharness.v2.theme';
 const RIGHT_WIDTH_KEY = 'helmharness.v2.rightWidth';
@@ -67,6 +70,12 @@ interface UiState {
   recentCwds: string[];
   /** Pending mention/file reference queued from right workbench to composer */
   pendingComposerInsert: string | null;
+  /** Per-session persisted composer drafts */
+  draftBySession: Record<string, string>;
+  /** Global command palette open state */
+  commandPaletteOpen: boolean;
+  /** Global new-session modal open state */
+  newSessionModalOpen: boolean;
 
   setTheme: (theme: ThemePreference) => void;
   syncSystemTheme: () => void;
@@ -84,6 +93,9 @@ interface UiState {
   setCompactionSummaryOpen: (open: boolean) => void;
   rememberCwd: (cwd: string) => void;
   queueComposerInsert: (snippet: string | null) => void;
+  setDraft: (sessionId: string, text: string) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  setNewSessionModalOpen: (open: boolean) => void;
 }
 
 const initialTheme = readTheme();
@@ -105,6 +117,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   compactionSummaryOpen: false,
   recentCwds: readStorage<string[]>(RECENT_CWDS_KEY, []),
   pendingComposerInsert: null,
+  draftBySession: readStorage<Record<string, string>>(DRAFTS_KEY, {}),
+  commandPaletteOpen: false,
+  newSessionModalOpen: false,
 
   setTheme(theme) {
     try { localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }
@@ -152,12 +167,10 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   getWorkbench(sessionId) {
-    if (!sessionId) return { open: false, tab: 'workspace' };
+    if (!sessionId) return DEFAULT_WORKBENCH;
     const stored = get().workbenchBySession[sessionId];
-    if (!stored) return { open: false, tab: 'workspace' };
-    // Migrate legacy persisted 'files' tab key cleanly to 'sources'
-    const tab = (stored.tab as string) === 'files' ? 'sources' : stored.tab;
-    return { open: stored.open, tab };
+    if (!stored) return DEFAULT_WORKBENCH;
+    return stored;
   },
 
   setWorkbenchOpen(sessionId, open) {
@@ -214,5 +227,24 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   queueComposerInsert(snippet) {
     set({ pendingComposerInsert: snippet });
+  },
+
+  setDraft(sessionId, text) {
+    set(state => {
+      if ((state.draftBySession[sessionId] ?? '') === text) return state;
+      const next = { ...state.draftBySession };
+      if (text === '') delete next[sessionId];
+      else next[sessionId] = text;
+      try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return { draftBySession: next };
+    });
+  },
+
+  setCommandPaletteOpen(open) {
+    set({ commandPaletteOpen: open });
+  },
+
+  setNewSessionModalOpen(open) {
+    set({ newSessionModalOpen: open });
   },
 }));

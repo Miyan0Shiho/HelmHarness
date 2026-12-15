@@ -39,7 +39,7 @@ import type {
 } from '../../api/types.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
-import { formatElapsed, pathBasename } from '../../lib/format.ts';
+import { formatElapsed, isImeComposing, pathBasename } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { Badge, Button, HelmMark, Input, ModalDialog, SelectField } from '../ui/primitives.tsx';
 
@@ -79,10 +79,14 @@ function GoalPopover({
             ? '持续目标'
             : '待恢复';
 
-  const act = async (action: 'resume' | 'pause' | 'stop') => {
+  const act = async (action: 'resume' | 'pause' | 'stop' | 'cancel') => {
     setBusy(true); setError(null);
     try {
-      await controlGoal(sessionId, { action, goalId: goal.goalId });
+      if (action === 'cancel') {
+        await controlGoal(sessionId, { action: 'cancel', goalId: goal.goalId, reason: '用户手动取消目标' });
+      } else {
+        await controlGoal(sessionId, { action, goalId: goal.goalId });
+      }
       await onRefresh();
     } catch (err) { setError(describeError(err)); }
     finally { setBusy(false); }
@@ -176,6 +180,9 @@ function GoalPopover({
                 <Button size="xs" variant="danger" disabled={busy} onClick={() => { void act('stop'); }}>
                   <Square className="w-3 h-3" /> 停止
                 </Button>
+                <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void act('cancel'); }}>
+                  取消目标
+                </Button>
               </div>
               <div className="flex items-center gap-1.5">
                 <Input
@@ -262,9 +269,14 @@ function DesktopDialog({
     setBusy(true); setError(null);
     try {
       const res = await controlDesktop(sessionId, { requestId: crypto.randomUUID(), action });
-      if (!res.accepted && res.error) setError(res.error.message);
-      setSessionState(res.state);
-      onStateChange(res.state);
+      if (!res.ok && res.error) setError(res.error.message);
+      const nextSession = res.session ?? (sessionState ? { ...sessionState, control: res.view.mode, revision: res.view.revision } : null);
+      if (nextSession) {
+        setSessionState(nextSession);
+        onStateChange(nextSession);
+      } else {
+        await load();
+      }
       setControlUnknown(false);
     } catch (err) {
       setControlUnknown(true);
@@ -276,8 +288,13 @@ function DesktopDialog({
     setBusy(true); setError(null);
     try {
       const res = await recoverDesktop(sessionId, crypto.randomUUID());
-      setSessionState(res.state);
-      onStateChange(res.state);
+      const nextSession = res.session ?? (sessionState ? { ...sessionState, control: res.view.mode, revision: res.view.revision } : null);
+      if (nextSession) {
+        setSessionState(nextSession);
+        onStateChange(nextSession);
+      } else {
+        await load();
+      }
       setControlUnknown(false);
     } catch (err) { setError(describeError(err)); }
     finally { setBusy(false); }
@@ -288,7 +305,7 @@ function DesktopDialog({
     try {
       const res = await probeDesktopPermissions(sessionId, crypto.randomUUID());
       setPerms(res.permissions ?? null);
-      if (!res.accepted && res.error) setError(res.error.message);
+      if (!res.ok && res.error) setError(res.error.message);
     } catch (err) { setError(describeError(err)); }
     finally { setBusy(false); }
   };
@@ -477,6 +494,10 @@ export function SessionHeader({
     finally { setWfBusy(false); }
   };
 
+  const sessionBranches = useSessionsStore(s => s.sessionBranches);
+  const activeBranchIdx = sessionBranches.findIndex(b => b.isCurrent);
+  const branchCount = sessionBranches.length;
+
   const sandboxSummary = workflow?.execution
     ? `${workflow.execution.mode === 'workspace-write' ? '工作区可写' : workflow.execution.mode === 'read-only' ? '只读沙箱' : '完全访问'} · ${workflow.execution.network === 'off' ? '离线' : '联网'}`
     : null;
@@ -508,7 +529,7 @@ export function SessionHeader({
                 onChange={e => setTitleDraft(e.target.value)}
                 onBlur={() => { void commitTitle(); }}
                 onKeyDown={e => {
-                  if (e.key === 'Enter') void commitTitle();
+                  if (e.key === 'Enter' && !isImeComposing(e)) void commitTitle();
                   if (e.key === 'Escape') setEditingTitle(false);
                 }}
                 autoFocus
@@ -539,7 +560,56 @@ export function SessionHeader({
             </span>
 
             {reviewing && <Badge tone="accent">只读审查</Badge>}
-            {workflow?.lineage && <Badge tone="neutral">分叉</Badge>}
+            {branchCount > 1 ? (
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    data-branch-switcher
+                    title="切换对话分支"
+                    className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[5px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] text-[11px] font-medium text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer tabular-nums shrink-0"
+                  >
+                    <GitFork className="w-3 h-3" />
+                    <span>{activeBranchIdx >= 0 ? activeBranchIdx + 1 : 1}/{branchCount}</span>
+                    <ChevronDown className="w-2.5 h-2.5 opacity-60" />
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    align="start"
+                    sideOffset={6}
+                    className="z-50 min-w-[230px] max-w-[320px] rounded-[8px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] p-1 shadow-[var(--hh-shadow-md)]"
+                  >
+                    <div className="px-2 py-1 text-[11px] font-medium text-[var(--hh-text-tertiary)]">
+                      对话分支树（{branchCount} 个分支）
+                    </div>
+                    {sessionBranches.map((branch, idx) => (
+                      <DropdownMenu.Item
+                        key={branch.sessionId}
+                        onSelect={() => {
+                          if (!branch.isCurrent) void selectSession(branch.sessionId);
+                        }}
+                        className={clsx(
+                          'flex items-center justify-between gap-2 px-2 py-1.5 rounded-[5px] text-[12px] cursor-pointer outline-none',
+                          branch.isCurrent
+                            ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)] font-medium'
+                            : 'text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] hover:text-[var(--hh-text-primary)]',
+                        )}
+                      >
+                        <span className="truncate">
+                          #{idx + 1} {branch.title?.trim() || '未命名分支'}
+                        </span>
+                        <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0">
+                          {branch.messageCount} 条
+                        </span>
+                      </DropdownMenu.Item>
+                    ))}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+            ) : workflow?.lineage ? (
+              <Badge tone="neutral">分叉</Badge>
+            ) : null}
             {info?.demo && <Badge tone="neutral">演示</Badge>}
             {activity.kind === 'run' && runElapsedMs !== null && (
               <span

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   ChevronLeft,
@@ -15,6 +15,9 @@ import {
   Download,
   ExternalLink,
   RotateCcw,
+  Pencil,
+  RefreshCw,
+  GitFork,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import {
@@ -32,7 +35,7 @@ import type {
   SessionObservabilityView,
   StageCheckpointView,
 } from '../../api/types.ts';
-import type { CompactionBanner, LiveToolEntry } from '../../stores/sessions-store.ts';
+import { useSessionsStore, type CompactionBanner, type LiveToolEntry } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { toast } from '../../stores/toast-store.ts';
 import {
@@ -43,6 +46,7 @@ import {
   formatElapsed,
   formatTokens,
   friendlyToolName,
+  isImeComposing,
   pathBasename,
 } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
@@ -541,6 +545,7 @@ function TurnView({
   turn,
   isLatestTurn,
   isLiveTurn,
+  isBusy,
   hasPendingApproval,
   toolResultMap,
   liveTools,
@@ -549,10 +554,14 @@ function TurnView({
   onOpenFile,
   onOpenSkill,
   onRequestRewind,
+  onEditResend,
+  onRegenerate,
+  onForkHere,
 }: {
   readonly turn: ConversationTurn;
   readonly isLatestTurn: boolean;
   readonly isLiveTurn: boolean;
+  readonly isBusy: boolean;
   readonly hasPendingApproval: boolean;
   readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
   readonly liveTools: Record<string, LiveToolEntry>;
@@ -560,25 +569,103 @@ function TurnView({
   readonly knownSkills: ReadonlySet<string>;
   readonly onOpenFile?: (relPath: string, line?: number | null) => void;
   readonly onOpenSkill?: (skillName: string) => void;
-  readonly onRequestRewind: (rewind: TurnRewindInfo) => void;
+  readonly onRequestRewind: (rewind: TurnRewindInfo, startIndex: number) => void;
+  readonly onEditResend?: (startIndex: number, nextPrompt: string) => Promise<void>;
+  readonly onRegenerate?: (startIndex: number, originalPrompt: string) => Promise<void>;
+  readonly onForkHere?: (messageCount: number) => Promise<void>;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState('');
+  const [dagBusy, setDagBusy] = useState(false);
   const finalMsg = turn.finalReport?.message ?? null;
   const showFooter = !isLiveTurn && (finalMsg !== null || turn.rewind !== null);
+  const userImages = (turn.userMessage?.contentBlocks ?? []).filter(
+    (b): b is Extract<NonNullable<typeof turn.userMessage>['contentBlocks'] extends readonly (infer U)[] | undefined ? U : never, { type: 'image' }> => b.type === 'image',
+  );
+  const turnEndCount = Math.max(
+    turn.startIndex + (turn.userMessage ? 1 : 0),
+    turn.finalReport ? turn.finalReport.messageIndex + 1 : 0,
+    ...turn.processSteps.map(s => s.messageIndex + 1),
+  );
+
+  const submitEdit = async () => {
+    const trimmed = editDraft.trim();
+    if (!trimmed || !onEditResend || dagBusy) return;
+    setDagBusy(true);
+    try {
+      await onEditResend(turn.startIndex, trimmed);
+      setEditing(false);
+    } finally {
+      setDagBusy(false);
+    }
+  };
 
   return (
     <div className="space-y-4" data-conversation-turn={turn.id}>
       {/* Human User Prompt */}
       {turn.userMessage && (
         <div className="group/msg flex flex-col items-end gap-1" data-message-role="user">
-          <div className="max-w-[82%] rounded-[12px] bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)] px-3.5 py-2 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
-            <UserPromptContent
-              content={turn.userMessage.content}
-              knownSkills={knownSkills}
-              onOpenFile={onOpenFile}
-              onOpenSkill={onOpenSkill}
-            />
-          </div>
-          {turn.userMessage.content && <CopyMessageButton content={turn.userMessage.content} />}
+          {editing ? (
+            <div className="w-full max-w-[85%] rounded-[12px] border border-[var(--hh-border-focus)] bg-[var(--hh-bg-surface)] p-2.5 space-y-2">
+              <textarea
+                autoFocus
+                rows={3}
+                data-edit-resend-input
+                value={editDraft}
+                onChange={e => setEditDraft(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !isImeComposing(e)) {
+                    e.preventDefault();
+                    void submitEdit();
+                  } else if (e.key === 'Escape') {
+                    setEditing(false);
+                  }
+                }}
+                className="w-full bg-transparent text-[13.5px] text-[var(--hh-text-primary)] resize-y focus:outline-none leading-relaxed"
+              />
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--hh-text-tertiary)]">
+                <span>将从此轮创建新分支并重新发送（原分支保留）</span>
+                <div className="flex items-center gap-1.5">
+                  <Button size="xs" variant="ghost" onClick={() => setEditing(false)}>取消</Button>
+                  <Button size="xs" variant="primary" disabled={dagBusy || !editDraft.trim()} onClick={() => { void submitEdit(); }}>
+                    {dagBusy ? '发送中…' : '保存并重发'}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="max-w-[82%] rounded-[12px] bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)] px-3.5 py-2 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words space-y-2">
+              {userImages.length > 0 && <ImageGallery blocks={userImages} />}
+              <div>
+                <UserPromptContent
+                  content={turn.userMessage.content}
+                  knownSkills={knownSkills}
+                  onOpenFile={onOpenFile}
+                  onOpenSkill={onOpenSkill}
+                />
+              </div>
+            </div>
+          )}
+          {!editing && (
+            <div className="flex items-center gap-0.5">
+              {turn.userMessage.content && <CopyMessageButton content={turn.userMessage.content} />}
+              {onEditResend && !isBusy && (
+                <button
+                  type="button"
+                  data-turn-edit
+                  onClick={() => {
+                    setEditDraft(turn.userMessage!.content);
+                    setEditing(true);
+                  }}
+                  title="编辑此消息并从新分支重新发送"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] opacity-0 group-hover/msg:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3" />
+                  <span>编辑重发</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -599,8 +686,7 @@ function TurnView({
 
           {finalMsg && (
             <div className="space-y-1.5">
-              {/* Show standalone reasoning toggle only when there were no folded process steps (pure Q&A) */}
-              {turn.processSteps.length === 0 && finalMsg.reasoning && (
+              {finalMsg.reasoning && (
                 <ReasoningBlock text={finalMsg.reasoning} />
               )}
               {finalMsg.content && (
@@ -619,7 +705,7 @@ function TurnView({
           {showFooter && (
             <div
               className={clsx(
-                'flex items-center gap-1 pt-0.5 min-h-[22px] transition-opacity',
+                'flex items-center gap-1 pt-0.5 min-h-[22px] transition-opacity flex-wrap',
                 isLatestTurn
                   ? 'opacity-100'
                   : 'opacity-0 group-hover/turn:opacity-100 focus-within:opacity-100',
@@ -631,11 +717,43 @@ function TurnView({
               {finalMsg?.content && (
                 <CopyMessageButton content={finalMsg.content} alwaysVisible />
               )}
+              {onRegenerate && turn.userMessage && !isBusy && (
+                <button
+                  type="button"
+                  data-turn-regenerate
+                  disabled={dagBusy}
+                  onClick={() => {
+                    setDagBusy(true);
+                    void onRegenerate(turn.startIndex, turn.userMessage!.content).finally(() => setDagBusy(false));
+                  }}
+                  title="从此轮创建分支重新生成回答"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer disabled:opacity-40"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>重新生成</span>
+                </button>
+              )}
+              {onForkHere && !isBusy && (
+                <button
+                  type="button"
+                  data-turn-fork
+                  disabled={dagBusy}
+                  onClick={() => {
+                    setDagBusy(true);
+                    void onForkHere(turnEndCount).finally(() => setDagBusy(false));
+                  }}
+                  title="从此轮之后分叉出新会话分支"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer disabled:opacity-40"
+                >
+                  <GitFork className="w-3 h-3" />
+                  <span>分叉</span>
+                </button>
+              )}
               {turn.rewind && (
                 <button
                   type="button"
                   data-turn-rewind={turn.rewind.checkpoints[0]!.checkpointId}
-                  onClick={() => onRequestRewind(turn.rewind!)}
+                  onClick={() => onRequestRewind(turn.rewind!, turn.startIndex)}
                   title={`回退本轮修改的 ${turn.rewind.files.length} 个文件`}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
                 >
@@ -865,6 +983,82 @@ const QUICK_STARTERS = [
   { label: '规划修改方案', prompt: '先阅读相关代码，提出最小可行修改方案，待我确认后再修改。' },
 ] as const;
 
+function StreamingTurnLeaf({
+  activity,
+  hasPendingQuestion,
+  attachedToolIds,
+  knownSkills,
+  onOpenFile,
+  onOpenSkill,
+  stickBottomRef,
+  bottomRef,
+}: {
+  readonly activity: SessionActivity;
+  readonly hasPendingQuestion: boolean;
+  readonly attachedToolIds: ReadonlySet<string>;
+  readonly knownSkills: ReadonlySet<string>;
+  readonly onOpenFile?: (relPath: string, line?: number | null) => void;
+  readonly onOpenSkill?: (skillName: string) => void;
+  readonly stickBottomRef: React.MutableRefObject<boolean>;
+  readonly bottomRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  const streamingContent = useSessionsStore(s => s.streamingContent);
+  const streamingReasoning = useSessionsStore(s => s.streamingReasoning);
+  const liveTools = useSessionsStore(s => s.liveTools);
+  const isRunning = activity.kind === 'run';
+
+  const orphanLiveNodes = useMemo(() => {
+    return Object.values(liveTools)
+      .filter(entry => !attachedToolIds.has(entry.toolCallId))
+      .map(entry => ({
+        id: entry.toolCallId,
+        name: entry.toolName,
+        input: entry.input,
+        status: entry.status,
+        startedAt: entry.startedAt,
+        durationMs: entry.finishedAt !== null ? entry.finishedAt - entry.startedAt : null,
+        result: entry.message,
+        subcalls: entry.subcalls,
+      }));
+  }, [liveTools, attachedToolIds]);
+
+  useEffect(() => {
+    if (stickBottomRef.current && (streamingContent || streamingReasoning || orphanLiveNodes.length > 0)) {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    }
+  }, [streamingContent, streamingReasoning, orphanLiveNodes.length, stickBottomRef, bottomRef]);
+
+  if (!streamingReasoning && !streamingContent && orphanLiveNodes.length === 0 && !isRunning) {
+    return null;
+  }
+
+  return (
+    <div className="space-y-1.5" data-streaming-turn>
+      {streamingReasoning && <ReasoningBlock text={streamingReasoning} streaming />}
+      {streamingContent && (
+        <div className="py-0.5">
+          <MarkdownView
+            content={streamingContent}
+            onOpenFile={onOpenFile}
+            onOpenSkill={onOpenSkill}
+            knownSkills={knownSkills}
+          />
+        </div>
+      )}
+      {orphanLiveNodes.length > 0 && (
+        <ToolTimeline nodes={orphanLiveNodes} onOpenFile={onOpenFile} />
+      )}
+      <LiveWaitingStatus
+        activity={activity}
+        hasPendingQuestion={hasPendingQuestion}
+        streamingContent={streamingContent}
+        streamingReasoning={streamingReasoning}
+        liveTools={liveTools}
+      />
+    </div>
+  );
+}
+
 export function MessageList({
   sessionId,
   workspacePath,
@@ -878,9 +1072,6 @@ export function MessageList({
   hasPendingQuestion = false,
   checkpoint,
   activity,
-  streamingContent,
-  streamingReasoning,
-  liveTools,
   compactionBanner,
   steerNotice,
   lastRunError,
@@ -902,9 +1093,6 @@ export function MessageList({
   readonly hasPendingQuestion?: boolean;
   readonly checkpoint: CompactionCheckpoint | null;
   readonly activity: SessionActivity;
-  readonly streamingContent: string;
-  readonly streamingReasoning: string;
-  readonly liveTools: Record<string, LiveToolEntry>;
   readonly compactionBanner: CompactionBanner | null;
   readonly steerNotice: string | null;
   readonly lastRunError: string | null;
@@ -920,6 +1108,10 @@ export function MessageList({
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
   const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
   const openView = useUiStore(s => s.openView);
+  const liveTools = useSessionsStore(s => s.liveTools);
+  const rewindToTurn = useSessionsStore(s => s.rewindToTurn);
+  const selectSession = useSessionsStore(s => s.selectSession);
+  const loadSessions = useSessionsStore(s => s.loadSessions);
   const knownSkills = useMemo(() => new Set(sessionSkills), [sessionSkills]);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -928,8 +1120,8 @@ export function MessageList({
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [showCompactedHistory, setShowCompactedHistory] = useState(false);
 
-  // Inline Turn Rewind dialog state
-  const [pendingRewind, setPendingRewind] = useState<TurnRewindInfo | null>(null);
+  const [pendingRewind, setPendingRewind] = useState<{ readonly info: TurnRewindInfo; readonly startIndex: number } | null>(null);
+  const [rewindAlsoConversation, setRewindAlsoConversation] = useState(false);
   const [rewindBusy, setRewindBusy] = useState(false);
   const [rewindError, setRewindError] = useState<string | null>(null);
   const [rewindConflicts, setRewindConflicts] = useState<readonly { readonly relPath: string; readonly reason: string }[] | null>(null);
@@ -937,6 +1129,7 @@ export function MessageList({
   useEffect(() => {
     setShowCompactedHistory(false);
     setPendingRewind(null);
+    setRewindAlsoConversation(false);
     setRewindError(null);
     setRewindConflicts(null);
   }, [sessionId]);
@@ -969,7 +1162,7 @@ export function MessageList({
     if (stickBottomRef.current) {
       bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
     }
-  }, [messages.length, streamingContent, streamingReasoning, Object.keys(liveTools).length]);
+  }, [messages.length]);
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -995,26 +1188,12 @@ export function MessageList({
     return set;
   }, [messages]);
 
-  const orphanLiveNodes = useMemo(() => {
-    return Object.values(liveTools)
-      .filter(entry => !attachedToolIds.has(entry.toolCallId))
-      .map(entry => ({
-        id: entry.toolCallId,
-        name: entry.toolName,
-        input: entry.input,
-        status: entry.status,
-        startedAt: entry.startedAt,
-        durationMs: entry.finishedAt !== null ? entry.finishedAt - entry.startedAt : null,
-        result: entry.message,
-        subcalls: entry.subcalls,
-      }));
-  }, [liveTools, attachedToolIds]);
-
-  const openRewindModal = (rewind: TurnRewindInfo) => {
+  const openRewindModal = useCallback((info: TurnRewindInfo, startIndex: number) => {
     setRewindError(null);
     setRewindConflicts(null);
-    setPendingRewind(rewind);
-  };
+    setRewindAlsoConversation(false);
+    setPendingRewind({ info, startIndex });
+  }, []);
 
   const executeRewind = async (force: boolean) => {
     if (!sessionId || !pendingRewind) return;
@@ -1022,15 +1201,26 @@ export function MessageList({
     setRewindError(null);
     setRewindConflicts(null);
     try {
-      const restoredFiles = new Set<string>();
-      for (const cp of pendingRewind.checkpoints) {
-        if (cp.files.length === 0) continue;
-        const res = await restoreCheckpoint(sessionId, cp.checkpointId, { scope: 'stage', force });
-        for (const p of res.restored) restoredFiles.add(p);
+      const cps = pendingRewind.info.checkpoints.filter(cp => cp.files.length > 0);
+      const earliest = cps[cps.length - 1];
+      if (!earliest) {
+        setPendingRewind(null);
+        return;
       }
+      const res = await restoreCheckpoint(sessionId, earliest.checkpointId, {
+        scope: 'stage',
+        force,
+        ...(rewindAlsoConversation ? { rewindConversation: true, messageCount: pendingRewind.startIndex } : {}),
+      });
       setPendingRewind(null);
-      toast.success(`已回退 ${restoredFiles.size} 个文件修改`);
-      onRewindCompleted?.();
+      if (res.rewoundSession) {
+        toast.success(`已同步回退 ${res.restored.length} 个文件并切换至回退分支`);
+        await loadSessions(false);
+        await selectSession(res.rewoundSession.sessionId);
+      } else {
+        toast.success(`已回退 ${res.restored.length} 个文件修改`);
+        onRewindCompleted?.();
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.conflicts?.length) {
         setRewindConflicts(err.conflicts);
@@ -1041,11 +1231,39 @@ export function MessageList({
     }
   };
 
+  const handleEditResend = useCallback(async (startIndex: number, nextPrompt: string) => {
+    try {
+      await rewindToTurn({ messageCount: startIndex, newPrompt: nextPrompt });
+      toast.success('已创建新分支并重新发送');
+    } catch (err) {
+      toast.error(describeError(err));
+    }
+  }, [rewindToTurn]);
+
+  const handleRegenerate = useCallback(async (startIndex: number, originalPrompt: string) => {
+    try {
+      await rewindToTurn({ messageCount: startIndex, newPrompt: originalPrompt });
+      toast.success('已创建新分支重新生成');
+    } catch (err) {
+      toast.error(describeError(err));
+    }
+  }, [rewindToTurn]);
+
+  const handleForkHere = useCallback(async (messageCount: number) => {
+    try {
+      await rewindToTurn({ messageCount });
+      toast.success('已从此位置分叉出新分支');
+    } catch (err) {
+      toast.error(describeError(err));
+    }
+  }, [rewindToTurn]);
+
   const isRunning = activity.kind === 'run';
-  const handleOpenFile = sessionId
-    ? (relPath: string, line?: number | null) => openWorkspaceFile(sessionId, relPath, line)
-    : undefined;
-  const handleOpenSkill = () => openView('extensions', 'skills');
+  const isBusy = activity.kind !== 'idle';
+  const handleOpenFile = useCallback((relPath: string, line?: number | null) => {
+    if (sessionId) openWorkspaceFile(sessionId, relPath, line);
+  }, [sessionId, openWorkspaceFile]);
+  const handleOpenSkill = useCallback(() => openView('extensions', 'skills'), [openView]);
   const workspaceLabel = workspacePath ? pathBasename(workspacePath) : 'HelmHarness';
 
   return (
@@ -1126,14 +1344,16 @@ export function MessageList({
                   turn={turn}
                   isLatestTurn={false}
                   isLiveTurn={false}
+                  isBusy={isBusy}
                   hasPendingApproval={false}
                   toolResultMap={toolResultMap}
                   liveTools={liveTools}
                   persistedDurations={persistedDurations}
                   knownSkills={knownSkills}
-                  onOpenFile={handleOpenFile}
+                  onOpenFile={sessionId ? handleOpenFile : undefined}
                   onOpenSkill={handleOpenSkill}
                   onRequestRewind={openRewindModal}
+                  onForkHere={handleForkHere}
                 />
               ))}
             </div>
@@ -1153,54 +1373,43 @@ export function MessageList({
           {/* Active Conversation Turns */}
           {activeTurns.map((turn, idx) => {
             const isLast = idx === activeTurns.length - 1;
-            const isLive = isLast && (isRunning || Boolean(streamingContent) || Boolean(streamingReasoning) || orphanLiveNodes.length > 0);
+            const isLive = isLast && isRunning;
             return (
               <TurnView
                 key={turn.id}
                 turn={turn}
                 isLatestTurn={isLast}
                 isLiveTurn={isLive}
+                isBusy={isBusy}
                 hasPendingApproval={isLast && hasPendingApproval}
                 toolResultMap={toolResultMap}
                 liveTools={liveTools}
                 persistedDurations={persistedDurations}
                 knownSkills={knownSkills}
-                onOpenFile={handleOpenFile}
+                onOpenFile={sessionId ? handleOpenFile : undefined}
                 onOpenSkill={handleOpenSkill}
                 onRequestRewind={openRewindModal}
+                onEditResend={handleEditResend}
+                onRegenerate={handleRegenerate}
+                onForkHere={handleForkHere}
               />
             );
           })}
 
-          {/* Active streaming output */}
-          {(streamingReasoning || streamingContent || orphanLiveNodes.length > 0 || isRunning) && (
-            <div className="space-y-1.5" data-streaming-turn>
-              {streamingReasoning && <ReasoningBlock text={streamingReasoning} streaming />}
-              {streamingContent && (
-                <div className="py-0.5">
-                  <MarkdownView
-                    content={streamingContent}
-                    onOpenFile={handleOpenFile}
-                    onOpenSkill={handleOpenSkill}
-                    knownSkills={knownSkills}
-                  />
-                </div>
-              )}
-              {orphanLiveNodes.length > 0 && (
-                <ToolTimeline nodes={orphanLiveNodes} onOpenFile={handleOpenFile} />
-              )}
-              <LiveWaitingStatus
-                activity={activity}
-                hasPendingQuestion={hasPendingQuestion}
-                streamingContent={streamingContent}
-                streamingReasoning={streamingReasoning}
-                liveTools={liveTools}
-              />
-            </div>
-          )}
+          {/* Isolated leaf streaming component */}
+          <StreamingTurnLeaf
+            activity={activity}
+            hasPendingQuestion={hasPendingQuestion}
+            attachedToolIds={attachedToolIds}
+            knownSkills={knownSkills}
+            onOpenFile={sessionId ? handleOpenFile : undefined}
+            onOpenSkill={handleOpenSkill}
+            stickBottomRef={stickBottomRef}
+            bottomRef={bottomRef}
+          />
 
-          {/* Inline Session Deliverables — shown naturally after conversation output */}
-          {sessionId && artifacts.length > 0 && !isRunning && (
+          {/* Inline Session Deliverables */}
+          {sessionId && artifacts.length > 0 && (
             <InlineDeliverablesStrip sessionId={sessionId} artifacts={artifacts} />
           )}
 
@@ -1285,7 +1494,7 @@ export function MessageList({
         title="回退本轮文件修改？"
         description={
           pendingRewind
-            ? `以下 ${pendingRewind.files.length} 个工作区文件将还原为本轮执行前的状态，对话记录保持不变。`
+            ? `以下 ${pendingRewind.info.files.length} 个工作区文件将还原为本轮执行前的状态。`
             : undefined
         }
         maxWidth="max-w-md"
@@ -1337,7 +1546,7 @@ export function MessageList({
         {pendingRewind && (
           <div className="space-y-3" data-turn-rewind-modal>
             <div className="rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] divide-y divide-[var(--hh-border)]">
-              {pendingRewind.files.map(file => {
+              {pendingRewind.info.files.map(file => {
                 const actionLabel = !file.beforeExists && file.afterExists
                   ? '新建 · 将删除'
                   : file.beforeExists && !file.afterExists
@@ -1347,7 +1556,7 @@ export function MessageList({
                   <div key={file.relPath} className="px-3 py-2 flex items-center justify-between gap-2 text-[12px]">
                     <FileRefChip
                       relPath={file.relPath}
-                      onClick={handleOpenFile ? () => {
+                      onClick={sessionId ? () => {
                         setPendingRewind(null);
                         handleOpenFile(file.relPath);
                       } : undefined}
@@ -1361,12 +1570,27 @@ export function MessageList({
               })}
             </div>
 
-            {pendingRewind.nonRecoverableOps.length > 0 && (
+            <label className="flex items-start gap-2 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] px-3 py-2 text-[12px] text-[var(--hh-text-secondary)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={rewindAlsoConversation}
+                onChange={e => setRewindAlsoConversation(e.target.checked)}
+                className="mt-0.5 accent-[var(--hh-primary)]"
+              />
+              <span>
+                <span className="font-medium text-[var(--hh-text-primary)]">同步回退对话上下文</span>
+                <span className="block text-[11px] text-[var(--hh-text-tertiary)]">
+                  勾选后将同时从此轮前分叉出新会话，原分支记录保留不丢失
+                </span>
+              </span>
+            </label>
+
+            {pendingRewind.info.nonRecoverableOps.length > 0 && (
               <div className="pl-2.5 border-l-2 border-[var(--hh-warn)] text-[12px] text-[var(--hh-warn)] space-y-0.5">
                 <div className="font-medium">
-                  包含 {pendingRewind.nonRecoverableOps.length} 项不可回滚操作（仅还原工作区文件）
+                  包含 {pendingRewind.info.nonRecoverableOps.length} 项不可回滚操作（仅还原工作区文件）
                 </div>
-                {pendingRewind.nonRecoverableOps.slice(0, 3).map(op => (
+                {pendingRewind.info.nonRecoverableOps.slice(0, 3).map(op => (
                   <div key={op.opId} className="font-mono text-[11px] opacity-85 truncate">
                     {op.summary}
                   </div>

@@ -9,15 +9,17 @@ import {
   ArrowUpRight,
   Copy,
   Check,
+  Download,
+  Eye,
 } from 'lucide-react';
-import { deleteSessionFile } from '../../api/endpoints.ts';
+import { deleteSessionFile, sessionFileContentUrl } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
 import type { HistoryMessage, SessionFileRecord } from '../../api/types.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { toast } from '../../stores/toast-store.ts';
 import { formatBytes } from '../../lib/format.ts';
-import { Badge } from '../ui/primitives.tsx';
+import { Badge, ModalDialog } from '../ui/primitives.tsx';
 
 interface WebSource {
   readonly url: string;
@@ -31,8 +33,14 @@ interface WorkspaceSource {
   readonly actions: Set<'read' | 'write' | 'ref'>;
 }
 
-const FILE_READ_TOOLS = new Set(['read_file', 'read_image', 'doc_inspect', 'doc_read', 'lsp_definition', 'lsp_references', 'lsp_implementation', 'lsp_hover']);
-const FILE_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch', 'doc_edit', 'doc_generate']);
+const FILE_READ_TOOLS = new Set([
+  'read_file', 'read_image', 'doc_inspect', 'doc_read',
+  'lsp_definition', 'lsp_references', 'lsp_implementation', 'lsp_hover',
+]);
+const FILE_WRITE_TOOLS = new Set([
+  'write_file', 'edit', 'edit_file', 'apply_patch', 'delete_file', 'move_file',
+  'doc_edit', 'doc_generate',
+]);
 const WEB_TOOLS = new Set(['web_search', 'web_fetch', 'browser_navigate', 'browser_open_tab']);
 
 function safeParse(raw: string): Record<string, unknown> | null {
@@ -162,6 +170,7 @@ export function SourcesTab({
 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [previewFile, setPreviewFile] = useState<SessionFileRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const { webSources, workspaceSources, attachments } = useMemo(
@@ -308,7 +317,7 @@ export function SourcesTab({
             </section>
           )}
 
-          {/* 3. Session Attachments (read-only ledger + remove, zero upload form) */}
+          {/* 3. Session Attachments (preview + download + remove) */}
           {attachments.length > 0 && (
             <section>
               <div className="px-4 py-2.5 flex items-center justify-between text-[12px]">
@@ -316,37 +325,103 @@ export function SourcesTab({
                 <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">{attachments.length}</span>
               </div>
               <div className="divide-y divide-[var(--hh-border)]">
-                {attachments.map(file => (
-                  <div
-                    key={file.fileId}
-                    data-session-file={file.fileId}
-                    className="px-4 py-2.5 flex items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Paperclip className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-                      <div className="min-w-0">
-                        <div className="text-[12px] font-medium text-[var(--hh-text-primary)] truncate">{file.originalName}</div>
-                        <div className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
-                          {file.source === 'paste' ? '粘贴' : '上传'} · {formatBytes(file.sizeBytes)}
+                {attachments.map(file => {
+                  const isImage = file.mimeType.startsWith('image/');
+                  const contentUrl = sessionFileContentUrl(sessionId, file.fileId);
+                  return (
+                    <div
+                      key={file.fileId}
+                      data-session-file={file.fileId}
+                      className="px-4 py-2.5 flex items-center justify-between gap-2 hover:bg-[var(--hh-bg-hover)] transition-colors"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        {isImage ? (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewFile(file)}
+                            title="查看大图"
+                            className="w-8 h-8 rounded-[5px] overflow-hidden border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] shrink-0 cursor-pointer"
+                          >
+                            <img src={contentUrl} alt={file.originalName} className="w-full h-full object-cover" />
+                          </button>
+                        ) : (
+                          <Paperclip className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-[12px] font-medium text-[var(--hh-text-primary)] truncate" title={file.originalName}>
+                            {file.originalName}
+                          </div>
+                          <div className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
+                            {file.source === 'paste' ? '粘贴' : '上传'} · {formatBytes(file.sizeBytes)}
+                          </div>
                         </div>
                       </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        {isImage && (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewFile(file)}
+                            title="预览图片"
+                            className="p-1 rounded-[5px] hover:bg-[var(--hh-bg-muted)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <a
+                          href={contentUrl}
+                          download={file.originalName}
+                          title="下载附件"
+                          className="p-1 rounded-[5px] hover:bg-[var(--hh-bg-muted)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)]"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                        <button
+                          type="button"
+                          disabled={busyId === file.fileId}
+                          onClick={() => { void handleRemoveAttachment(file); }}
+                          aria-label={`移除 ${file.originalName}`}
+                          className="p-1 rounded-[5px] hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={busyId === file.fileId}
-                      onClick={() => { void handleRemoveAttachment(file); }}
-                      aria-label={`移除 ${file.originalName}`}
-                      className="p-1 rounded-[5px] hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           )}
         </div>
       )}
+
+      <ModalDialog
+        open={previewFile !== null}
+        onOpenChange={open => { if (!open) setPreviewFile(null); }}
+        title={previewFile?.originalName ?? '附件预览'}
+        maxWidth="max-w-3xl"
+      >
+        {previewFile && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-center bg-[var(--hh-bg-subtle)] rounded-[8px] border border-[var(--hh-border)] p-2 max-h-[70vh] overflow-auto">
+              <img
+                src={sessionFileContentUrl(sessionId, previewFile.fileId)}
+                alt={previewFile.originalName}
+                className="max-w-full max-h-[65vh] object-contain rounded-[4px]"
+              />
+            </div>
+            <div className="flex items-center justify-between text-[12px] text-[var(--hh-text-tertiary)]">
+              <span>{previewFile.mimeType} · {formatBytes(previewFile.sizeBytes)}</span>
+              <a
+                href={sessionFileContentUrl(sessionId, previewFile.fileId)}
+                download={previewFile.originalName}
+                className="inline-flex items-center gap-1 text-[var(--hh-text-primary)] hover:underline"
+              >
+                <Download className="w-3.5 h-3.5" /> 下载原文件
+              </a>
+            </div>
+          </div>
+        )}
+      </ModalDialog>
     </div>
   );
 }

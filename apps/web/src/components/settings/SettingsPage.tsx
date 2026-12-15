@@ -10,6 +10,9 @@ import {
   EyeOff,
   ChevronRight,
   RotateCcw,
+  PlugZap,
+  Search,
+  Sparkles,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import {
@@ -18,19 +21,26 @@ import {
   deleteMemoryNote,
   deleteMemoryOutput,
   editMemoryOutput,
+  fetchAvailableModels,
   fetchMemoryNotes,
   fetchMemoryOutputDetail,
   fetchMemoryOutputs,
+  fetchMemoryScopes,
   fetchMemoryStatus,
   fetchSessionMemory,
+  searchMemory,
+  testModelConnection,
   triggerMemoryConsolidation,
   updateMemoryConfig,
   updateSessionMemory,
 } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
 import type {
+  AvailableModelsView,
   MemoryNote,
+  MemoryScope,
   MemoryStatusView,
+  ModelTestResult,
   ProviderSettings,
   ReasoningEffort,
   SessionMemoryView,
@@ -40,7 +50,7 @@ import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore, type ThemePreference } from '../../stores/ui-store.ts';
 import { toast } from '../../stores/toast-store.ts';
-import { formatMemoryKind, formatTokenWindowHint } from '../../lib/format.ts';
+import { formatMemoryKind, formatTokenWindowHint, isImeComposing } from '../../lib/format.ts';
 import { Badge, Button, Input, ModalDialog, SelectField, Switch, Textarea } from '../ui/primitives.tsx';
 import { MarkdownView } from '../chat/MarkdownView.tsx';
 
@@ -239,64 +249,43 @@ export function GeneralSection() {
   );
 }
 
-interface ProviderPreset {
-  readonly id: 'deepseek' | 'openai' | 'openrouter' | 'ollama' | 'custom';
+const DEEPSEEK_DEFAULT_BASE_URL = 'https://api.deepseek.com';
+
+interface DeepSeekModelOption {
+  readonly id: string;
   readonly label: string;
-  readonly baseUrl: string;
-  readonly defaultModel: string;
-  readonly models: readonly string[];
+  readonly tag: string;
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
+  readonly vision: boolean;
 }
 
-const PROVIDER_PRESETS: readonly ProviderPreset[] = [
+const DEEPSEEK_MODELS: readonly DeepSeekModelOption[] = [
   {
-    id: 'deepseek',
-    label: 'DeepSeek',
-    baseUrl: 'https://api.deepseek.com',
-    defaultModel: 'deepseek-chat',
-    models: ['deepseek-flash', 'deepseek-chat', 'deepseek-reasoner'],
+    id: 'deepseek-flash',
+    label: 'DeepSeek Flash',
+    tag: '视觉多模态 · 1M',
     contextWindow: 1_048_576,
     maxOutputTokens: 8192,
+    vision: true,
   },
   {
-    id: 'openai',
-    label: 'OpenAI',
-    baseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-5.4',
-    models: ['gpt-5.4', 'gpt-5-mini', 'o3'],
-    contextWindow: 400_000,
-    maxOutputTokens: 16384,
-  },
-  {
-    id: 'openrouter',
-    label: 'OpenRouter',
-    baseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'anthropic/claude-sonnet-4',
-    models: ['anthropic/claude-sonnet-4', 'openai/gpt-5.4', 'deepseek/deepseek-r1'],
-    contextWindow: 200_000,
-    maxOutputTokens: 8192,
-  },
-  {
-    id: 'ollama',
-    label: '本地 Ollama',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    defaultModel: 'qwen3:32b',
-    models: ['qwen3:32b', 'deepseek-r1:32b', 'llama3.3'],
+    id: 'deepseek-chat',
+    label: 'DeepSeek Chat',
+    tag: '通用主力 · 128K',
     contextWindow: 131_072,
     maxOutputTokens: 8192,
+    vision: false,
+  },
+  {
+    id: 'deepseek-reasoner',
+    label: 'DeepSeek Reasoner',
+    tag: '深度推理 · 128K',
+    contextWindow: 131_072,
+    maxOutputTokens: 65_536,
+    vision: false,
   },
 ];
-
-function detectPresetId(baseUrl: string): ProviderPreset['id'] {
-  const norm = baseUrl.trim().replace(/\/+$/, '').toLowerCase();
-  for (const p of PROVIDER_PRESETS) {
-    if (norm === p.baseUrl.toLowerCase() || (p.id === 'deepseek' && norm.includes('api.deepseek.com'))) {
-      return p.id;
-    }
-  }
-  return 'custom';
-}
 
 function hostFromUrl(url: string): string {
   try {
@@ -307,7 +296,8 @@ function hostFromUrl(url: string): string {
 }
 
 const EFFORT_SEGMENTS: readonly { readonly value: ReasoningEffort; readonly label: string; readonly hint: string }[] = [
-  { value: 'low', label: '低', hint: '响应快' },
+  { value: 'low', label: '低', hint: '快速响应' },
+  { value: 'medium', label: '中', hint: '均衡推理' },
   { value: 'high', label: '高', hint: '深入推理' },
   { value: 'max', label: '最大', hint: '深度规划' },
 ];
@@ -322,13 +312,23 @@ export function ModelSection() {
   const [keyInput, setKeyInput] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [busy, setBusy] = useState<'save' | 'clear' | null>(null);
+  const [busy, setBusy] = useState<'save' | 'clear' | 'test' | null>(null);
   const [savedHint, setSavedHint] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<ModelTestResult | null>(null);
+  const [discoveredModels, setDiscoveredModels] = useState<AvailableModelsView | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (settings) setForm({ ...settings.provider });
   }, [settings]);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    void fetchAvailableModels(abort.signal)
+      .then(res => { if (!abort.signal.aborted) setDiscoveredModels(res); })
+      .catch(() => {});
+    return () => abort.abort();
+  }, [settings?.provider.baseUrl, settings?.hasApiKey]);
 
   const isDirty = Boolean(
     form &&
@@ -336,21 +336,21 @@ export function ModelSection() {
     (keyInput.trim() !== '' ||
       form.baseUrl.trim() !== settings.provider.baseUrl ||
       form.model.trim() !== settings.provider.model ||
+      (form.fastModel ?? '').trim() !== (settings.provider.fastModel ?? '').trim() ||
       form.reasoningEffort !== settings.provider.reasoningEffort ||
       Number(form.contextWindow) !== settings.provider.contextWindow ||
       Number(form.maxOutputTokens) !== settings.provider.maxOutputTokens),
   );
 
-  const applyPreset = (preset: ProviderPreset) => {
+  const selectDeepSeekModel = (model: DeepSeekModelOption) => {
     if (!form) return;
     setSavedHint(null);
     setError(null);
     setForm({
       ...form,
-      baseUrl: preset.baseUrl,
-      model: preset.models.includes(form.model) ? form.model : preset.defaultModel,
-      contextWindow: preset.contextWindow,
-      maxOutputTokens: preset.maxOutputTokens,
+      model: model.id,
+      contextWindow: model.contextWindow,
+      maxOutputTokens: model.maxOutputTokens,
     });
   };
 
@@ -360,6 +360,30 @@ export function ModelSection() {
     setKeyInput('');
     setError(null);
     setSavedHint(null);
+    setTestResult(null);
+  };
+
+  const handleTest = async () => {
+    if (!form) return;
+    setBusy('test');
+    setError(null);
+    setTestResult(null);
+    try {
+      const res = await testModelConnection({
+        baseUrl: form.baseUrl.trim(),
+        ...(keyInput.trim() ? { apiKey: keyInput.trim() } : {}),
+      });
+      setTestResult(res);
+      if (res.ok) {
+        toast.success(`连接成功 · 延迟 ${res.latencyMs}ms`);
+      } else {
+        toast.error(res.error ?? '连接测试失败');
+      }
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(null);
+    }
   };
 
   const handleSave = async () => {
@@ -367,10 +391,12 @@ export function ModelSection() {
     const prev = settings;
     setBusy('save'); setError(null); setSavedHint(null);
     try {
+      const fastModelTrimmed = (form.fastModel ?? '').trim();
       const next = await saveSettings({
         provider: {
           baseUrl: form.baseUrl.trim(),
           model: form.model.trim(),
+          ...(fastModelTrimmed ? { fastModel: fastModelTrimmed } : { fastModel: undefined }),
           reasoningEffort: form.reasoningEffort,
           contextWindow: Number(form.contextWindow),
           maxOutputTokens: Number(form.maxOutputTokens),
@@ -381,7 +407,7 @@ export function ModelSection() {
       setKeyInput('');
       setShowKey(false);
       const msg = prev.hasApiKey && !next.hasApiKey && originChanged
-        ? '服务地址已变更，请重新填写 API 密钥'
+        ? '服务地址已变更，请重新填写 DeepSeek API 密钥'
         : '设置已保存';
       setSavedHint(msg);
       toast.success(msg);
@@ -393,7 +419,7 @@ export function ModelSection() {
   };
 
   const handleClear = async () => {
-    setBusy('clear'); setError(null); setSavedHint(null);
+    setBusy('clear'); setError(null); setSavedHint(null); setTestResult(null);
     try {
       await saveSettings({ apiKey: null });
       setKeyInput('');
@@ -401,7 +427,7 @@ export function ModelSection() {
     } catch (err) {
       setError(describeError(err));
     } finally {
-      setBusy(false ? null : null);
+      setBusy(null);
     }
   };
 
@@ -416,21 +442,23 @@ export function ModelSection() {
     );
   }
 
-  const activePresetId = detectPresetId(form.baseUrl);
-  const activePreset = PROVIDER_PRESETS.find(p => p.id === activePresetId) ?? null;
-
   const credLabel = !settings.hasApiKey
     ? '未配置'
     : settings.credentialSource === 'saved'
-      ? '本机已保存'
+      ? '钥匙串 / 本地加密保存'
       : '环境变量';
+
+  const isOfficialEndpoint = form.baseUrl.trim().replace(/\/+$/, '').toLowerCase() === DEEPSEEK_DEFAULT_BASE_URL;
+  const extraModels = (discoveredModels?.models ?? [])
+    .map(m => m.id)
+    .filter(id => !DEEPSEEK_MODELS.some(dm => dm.id === id));
 
   return (
     <div className="space-y-6" data-settings-model>
       <div>
-        <h2 className="text-[18px] font-semibold m-0 tracking-tight">模型与密钥</h2>
+        <h2 className="text-[18px] font-semibold m-0 tracking-tight">DeepSeek 模型与密钥</h2>
         <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
-          选择模型服务商、配置访问密钥与默认推理深度。
+          深度优化 DeepSeek 原生能力：视觉多模态、思维链推理、KV 缓存计费与快速副模型。
         </p>
       </div>
 
@@ -441,6 +469,9 @@ export function ModelSection() {
             <span className="font-mono text-[13px] font-semibold text-[var(--hh-text-primary)]">
               {settings.provider.model}
             </span>
+            {settings.provider.fastModel && (
+              <Badge tone="neutral">副模型 {settings.provider.fastModel}</Badge>
+            )}
             <span className="text-[var(--hh-border-strong)]">·</span>
             <span className="font-mono text-[12px] text-[var(--hh-text-secondary)] truncate">
               {hostFromUrl(settings.provider.baseUrl)}
@@ -456,61 +487,43 @@ export function ModelSection() {
         </div>
       </div>
 
-      {/* Group 1: Provider Connection & API Key */}
+      {/* Group 1: DeepSeek Endpoint & Keychain API Key */}
       <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-4">
-        <div className="space-y-2">
-          <div className="text-[12px] font-medium text-[var(--hh-text-secondary)]">服务商预设</div>
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {PROVIDER_PRESETS.map(preset => {
-              const selected = activePresetId === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => applyPreset(preset)}
-                  className={clsx(
-                    'h-7 px-2.5 rounded-[6px] text-[12px] transition-colors cursor-pointer border',
-                    selected
-                      ? 'bg-[var(--hh-primary)] text-[var(--hh-primary-fg)] border-transparent font-medium'
-                      : 'bg-[var(--hh-bg-surface)] text-[var(--hh-text-secondary)] border-[var(--hh-border)] hover:border-[var(--hh-border-strong)] hover:text-[var(--hh-text-primary)]',
-                  )}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-            <span
-              className={clsx(
-                'h-7 px-2.5 inline-flex items-center rounded-[6px] text-[12px] border',
-                activePresetId === 'custom'
-                  ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)] border-[var(--hh-border-strong)] font-medium'
-                  : 'border-transparent text-[var(--hh-text-tertiary)]',
-              )}
-            >
-              {activePresetId === 'custom' ? '自定义兼容接口' : '或自定义地址'}
-            </span>
-          </div>
-        </div>
-
         <div className="space-y-1.5">
-          <label htmlFor="hh-origin" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">服务地址</label>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="hh-origin" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">
+              DeepSeek 服务地址
+            </label>
+            {!isOfficialEndpoint && (
+              <button
+                type="button"
+                onClick={() => setForm({ ...form, baseUrl: DEEPSEEK_DEFAULT_BASE_URL })}
+                className="text-[11px] text-[var(--hh-link)] hover:underline cursor-pointer"
+              >
+                恢复官方地址
+              </button>
+            )}
+          </div>
           <Input
             id="hh-origin"
             data-setting-origin
             value={form.baseUrl}
             onChange={e => setForm({ ...form, baseUrl: e.target.value })}
-            placeholder="https://api.deepseek.com"
+            placeholder={DEEPSEEK_DEFAULT_BASE_URL}
             className="font-mono"
           />
+          <div className="text-[11px] text-[var(--hh-text-tertiary)]">
+            默认直连官方 api.deepseek.com，也支持填写内部 DeepSeek 代理网关。
+          </div>
         </div>
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <label htmlFor="hh-apikey" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">API 密钥</label>
-            <span className="text-[11px] text-[var(--hh-text-tertiary)]">仅保存本机，切换地址需重绑</span>
+            <span className="text-[11px] text-[var(--hh-text-tertiary)]">macOS 优先写入系统钥匙串，切换地址需重绑</span>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="relative flex-1">
+          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+            <div className="relative flex-1 min-w-[200px]">
               <Input
                 id="hh-apikey"
                 data-setting-apikey
@@ -518,7 +531,7 @@ export function ModelSection() {
                 autoComplete="new-password"
                 value={keyInput}
                 onChange={e => setKeyInput(e.target.value)}
-                placeholder={settings.hasApiKey ? '已保存，输入新密钥可替换' : 'sk-...'}
+                placeholder={settings.hasApiKey ? '已安全保存，输入新密钥可替换' : 'sk-...'}
                 className="pr-9 font-mono"
               />
               {keyInput && (
@@ -534,6 +547,16 @@ export function ModelSection() {
             </div>
             <Button
               size="md"
+              variant="secondary"
+              data-setting-test-connection
+              disabled={busy !== null || (!settings.hasApiKey && !keyInput.trim())}
+              onClick={() => { void handleTest(); }}
+            >
+              <PlugZap className="w-3.5 h-3.5" />
+              {busy === 'test' ? '测试中…' : '测试连接'}
+            </Button>
+            <Button
+              size="md"
               variant="outline"
               data-setting-clear-key
               disabled={busy !== null || !settings.hasApiKey}
@@ -542,23 +565,77 @@ export function ModelSection() {
               {busy === 'clear' ? '清除中…' : '清除密钥'}
             </Button>
           </div>
+          {testResult && (
+            <div
+              role="status"
+              data-setting-test-result
+              className={clsx(
+                'px-3 py-2 rounded-[7px] text-[12px] border flex items-center justify-between gap-2 flex-wrap',
+                testResult.ok
+                  ? 'bg-[var(--hh-ok-bg)] border-[var(--hh-ok-border)] text-[var(--hh-ok)]'
+                  : 'bg-[var(--hh-err-bg)] border-[var(--hh-err-border)] text-[var(--hh-err)]',
+              )}
+            >
+              <span>
+                {testResult.ok
+                  ? `连接正常 · 响应延迟 ${testResult.latencyMs}ms${testResult.models?.length ? ` · 发现 ${testResult.models.length} 个可用模型` : ''}`
+                  : `连接失败：${testResult.error ?? '请检查网络与 API 密钥'}`}
+              </span>
+              {testResult.models && testResult.models.length > 0 && (
+                <span className="font-mono text-[11px] opacity-85 truncate max-w-[260px]">
+                  {testResult.models.slice(0, 4).join(', ')}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </section>
 
-      {/* Group 2: Model Selection & Reasoning Effort */}
+      {/* Group 2: DeepSeek Models, Fast Model & 4-Way Reasoning Effort */}
       <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-4">
-        <div className="space-y-1.5">
-          <label htmlFor="hh-model" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">模型名称</label>
+        <div className="space-y-2">
+          <div className="text-[12px] font-medium text-[var(--hh-text-secondary)]">主模型选择</div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {DEEPSEEK_MODELS.map(m => {
+              const selected = form.model === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-deepseek-model-card={m.id}
+                  onClick={() => selectDeepSeekModel(m)}
+                  className={clsx(
+                    'px-3 py-2.5 rounded-[8px] border text-left transition-colors cursor-pointer space-y-1',
+                    selected
+                      ? 'border-[var(--hh-border-focus)] bg-[var(--hh-bg-subtle)] text-[var(--hh-text-primary)]'
+                      : 'border-[var(--hh-border)] bg-[var(--hh-bg-surface)] text-[var(--hh-text-secondary)] hover:border-[var(--hh-border-strong)]',
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono text-[12px] font-semibold text-[var(--hh-text-primary)] truncate">
+                      {m.id}
+                    </span>
+                    {m.vision && (
+                      <Badge tone="accent">视觉</Badge>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-[var(--hh-text-tertiary)]">{m.tag}</div>
+                </button>
+              );
+            })}
+          </div>
           <Input
             id="hh-model"
             data-setting-model
             value={form.model}
             onChange={e => setForm({ ...form, model: e.target.value })}
+            placeholder="自定义 DeepSeek 模型 ID"
             className="font-mono"
           />
-          {activePreset && (
-            <div className="flex items-center gap-1.5 flex-wrap pt-1">
-              {activePreset.models.map(m => (
+          {extraModels.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+              <span className="text-[11px] text-[var(--hh-text-tertiary)]">服务端发现：</span>
+              {extraModels.slice(0, 6).map(m => (
                 <button
                   key={m}
                   type="button"
@@ -577,12 +654,38 @@ export function ModelSection() {
           )}
         </div>
 
-        {/* 3-Way Segmented Reasoning Effort Control */}
-        <div className="space-y-1.5">
+        {/* Fast / Auxiliary Model for Compaction & Memory */}
+        <div className="space-y-1.5 pt-2 border-t border-[var(--hh-border)]">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="hh-fast-model" className="text-[12px] font-medium text-[var(--hh-text-secondary)] inline-flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)]" />
+              <span>轻量副模型（可选）</span>
+            </label>
+            <span className="text-[11px] text-[var(--hh-text-tertiary)]">用于上下文压缩与长期记忆提取，留空则跟随主模型</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Input
+              id="hh-fast-model"
+              data-setting-fast-model
+              value={form.fastModel ?? ''}
+              onChange={e => setForm({ ...form, fastModel: e.target.value })}
+              placeholder="例如 deepseek-chat（留空跟随主模型）"
+              className="font-mono flex-1"
+            />
+            {form.fastModel && (
+              <Button size="sm" variant="ghost" onClick={() => setForm({ ...form, fastModel: '' })}>
+                清空
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {/* 4-Way Segmented Reasoning Effort Control */}
+        <div className="space-y-1.5 pt-2 border-t border-[var(--hh-border)]">
           <div className="text-[12px] font-medium text-[var(--hh-text-secondary)]">默认推理强度</div>
           <div
             data-setting-effort
-            className="grid grid-cols-3 gap-2"
+            className="grid grid-cols-2 sm:grid-cols-4 gap-2"
           >
             {EFFORT_SEGMENTS.map(seg => {
               const active = form.reasoningEffort === seg.value;
@@ -590,6 +693,7 @@ export function ModelSection() {
                 <button
                   key={seg.value}
                   type="button"
+                  data-effort-option={seg.value}
                   onClick={() => setForm({ ...form, reasoningEffort: seg.value })}
                   className={clsx(
                     'px-3 py-2 rounded-[8px] border text-left transition-colors cursor-pointer',
@@ -697,29 +801,39 @@ export function MemorySection() {
   const sessions = useSessionsStore(s => s.sessions);
   const activeSessionId = useSessionsStore(s => s.activeSessionId);
   const [selectedSessionId, setSelectedSessionId] = useState(activeSessionId ?? sessions[0]?.sessionId ?? '');
+  const [scopeFilter, setScopeFilter] = useState<string>('__all__');
+  const [scopes, setScopes] = useState<MemoryScope[]>([]);
   const [status, setStatus] = useState<MemoryStatusView | null>(null);
   const [sessionMem, setSessionMem] = useState<SessionMemoryView | null>(null);
   const [outputs, setOutputs] = useState<Stage1Output[]>([]);
   const [notes, setNotes] = useState<MemoryNote[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchHits, setSearchHits] = useState<Array<{ sessionId: string; fileName: string; snippet: string; score: number }> | null>(null);
+  const [searching, setSearching] = useState(false);
   const [quoteDetail, setQuoteDetail] = useState<{ sessionId: string; quotes: { messageIndex: number; text: string }[] } | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
+  const [noteScope, setNoteScope] = useState<'global' | 'project'>('global');
   const [noteKind, setNoteKind] = useState<'remember' | 'forget' | 'correct'>('remember');
   const [noteText, setNoteText] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const activeScopeParam = scopeFilter === '__all__' ? undefined : scopeFilter;
+
   const load = useCallback(async () => {
     try {
-      const [st, outRes, noteRes] = await Promise.all([
+      const [st, outRes, noteRes, scopesRes] = await Promise.all([
         fetchMemoryStatus(),
-        fetchMemoryOutputs(),
-        fetchMemoryNotes(),
+        fetchMemoryOutputs(activeScopeParam),
+        fetchMemoryNotes(activeScopeParam),
+        fetchMemoryScopes().catch(() => ({ scopes: [] as MemoryScope[], summaries: [] })),
       ]);
       setStatus(st);
       setOutputs(outRes.outputs);
       setNotes(noteRes.notes);
+      setScopes(scopesRes.scopes);
       if (selectedSessionId) {
         const sm = await fetchSessionMemory(selectedSessionId).catch(() => null);
         setSessionMem(sm);
@@ -730,7 +844,7 @@ export function MemorySection() {
     } catch (err) {
       setError(describeError(err));
     }
-  }, [selectedSessionId]);
+  }, [selectedSessionId, activeScopeParam]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -763,8 +877,12 @@ export function MemorySection() {
   const runConsolidate = async () => {
     setBusy(true); setError(null);
     try {
-      await triggerMemoryConsolidation(true);
-      toast.success('已完成记忆整理');
+      const report = await triggerMemoryConsolidation(true);
+      if (report.skipped) {
+        toast.info(`跳过整理：${report.skipped}`);
+      } else {
+        toast.success(`整理完成：提取 ${report.withOutput} 条，更新 ${report.scopesUpdated} 个作用域`);
+      }
       await load();
     } catch (err) {
       setError(describeError(err));
@@ -773,19 +891,46 @@ export function MemorySection() {
     }
   };
 
+  const runSearch = async () => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchHits(null);
+      return;
+    }
+    setSearching(true);
+    setError(null);
+    try {
+      const res = await searchMemory({
+        q,
+        ...(activeScopeParam ? { projectScope: activeScopeParam } : {}),
+        ...(selectedSessionId ? { sessionId: selectedSessionId } : {}),
+        limit: 12,
+      });
+      setSearchHits(res.hits);
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setSearching(false);
+    }
+  };
+
   const addNote = async () => {
     if (!noteText.trim()) return;
-    const projectScope = sessionMem?.scope.projectScope ?? outputs[0]?.projectScope ?? 'global';
+    const targetProjectScope =
+      noteScope === 'global'
+        ? 'global'
+        : sessionMem?.scope.projectScope ?? (activeScopeParam && activeScopeParam !== 'global' ? activeScopeParam : outputs[0]?.projectScope ?? 'global');
     setBusy(true); setError(null);
     try {
       await createMemoryNote({
-        projectScope,
+        scope: noteScope,
+        projectScope: targetProjectScope,
         kind: noteKind,
         text: noteText.trim(),
-        ...(selectedSessionId ? { sessionId: selectedSessionId } : {}),
+        ...(selectedSessionId && noteScope === 'project' ? { sessionId: selectedSessionId } : {}),
       });
       setNoteText('');
-      toast.success('已添加记忆笔记');
+      toast.success(noteScope === 'global' ? '已添加全局记忆笔记（下次对话即生效）' : '已添加项目记忆笔记');
       await load();
     } catch (err) {
       setError(describeError(err));
@@ -798,6 +943,15 @@ export function MemorySection() {
     value: s.sessionId,
     label: s.title?.trim() || '未命名会话',
   }));
+
+  const uniqueProjectScopes = Array.from(new Set(['global', ...scopes.map(sc => sc.projectScope)]));
+  const scopeOptions = [
+    { value: '__all__', label: '全部作用域' },
+    ...uniqueProjectScopes.map(sc => ({
+      value: sc,
+      label: sc === 'global' ? '全局 (global)' : sc,
+    })),
+  ];
 
   return (
     <div className="space-y-6" data-settings-memory>
@@ -896,6 +1050,61 @@ export function MemorySection() {
         </section>
       )}
 
+      {/* Scope Filter & Memory Search Bar */}
+      <section className="rounded-[10px] border border-[var(--hh-border)] p-3.5 space-y-3">
+        <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+          <SelectField
+            size="sm"
+            className="w-44 shrink-0"
+            value={scopeFilter}
+            onValueChange={v => { setScopeFilter(v); setSearchHits(null); }}
+            options={scopeOptions}
+            placeholder="作用域筛选"
+          />
+          <div className="relative flex-1 min-w-[180px]">
+            <Search className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              value={searchQuery}
+              onChange={e => {
+                setSearchQuery(e.target.value);
+                if (!e.target.value.trim()) setSearchHits(null);
+              }}
+              onKeyDown={e => { if (e.key === 'Enter' && !isImeComposing(e)) void runSearch(); }}
+              placeholder="搜索长期记忆片段…"
+              className="pl-8"
+            />
+          </div>
+          <Button size="sm" variant="secondary" disabled={searching || !searchQuery.trim()} onClick={() => { void runSearch(); }}>
+            {searching ? '检索中…' : '检索'}
+          </Button>
+        </div>
+        {searchHits !== null && (
+          <div className="space-y-1.5 pt-2 border-t border-[var(--hh-border)]">
+            <div className="flex items-center justify-between text-[11px] text-[var(--hh-text-tertiary)]">
+              <span>检索命中 {searchHits.length} 条</span>
+              <button type="button" onClick={() => { setSearchQuery(''); setSearchHits(null); }} className="hover:text-[var(--hh-text-primary)] cursor-pointer">
+                清除结果
+              </button>
+            </div>
+            {searchHits.length === 0 ? (
+              <div className="text-[12px] text-[var(--hh-text-tertiary)] py-1">未找到匹配的记忆片段</div>
+            ) : (
+              <div className="divide-y divide-[var(--hh-border)] rounded-[7px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)]">
+                {searchHits.map((hit, idx) => (
+                  <div key={`${hit.sessionId}:${hit.fileName}:${idx}`} className="px-3 py-2 space-y-0.5 text-[12px]">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--hh-text-tertiary)] font-mono">
+                      <span className="truncate">{hit.fileName}</span>
+                      <span>score {hit.score.toFixed(2)}</span>
+                    </div>
+                    <div className="text-[var(--hh-text-secondary)] whitespace-pre-wrap">{hit.snippet}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       <section className="space-y-2.5">
         <h3 className="text-[13px] font-medium text-[var(--hh-text-primary)] m-0">
           记忆条目 · {outputs.length}
@@ -942,6 +1151,7 @@ export function MemorySection() {
                         setBusy(true);
                         void deleteMemoryOutput(out.sessionId)
                           .then(() => { toast.info('已删除记忆条目'); return load(); })
+                          .catch(err => setError(describeError(err)))
                           .finally(() => setBusy(false));
                       }}
                     >
@@ -994,8 +1204,21 @@ export function MemorySection() {
       </section>
 
       <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-3">
-        <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">手工笔记 · {notes.length}</div>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">手工笔记 · {notes.length}</div>
+          <span className="text-[11px] text-[var(--hh-text-tertiary)]">添加后下次对话立即注入上下文</span>
+        </div>
         <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+          <SelectField
+            size="md"
+            className="w-24 shrink-0"
+            value={noteScope}
+            onValueChange={v => setNoteScope(v as 'global' | 'project')}
+            options={[
+              { value: 'global', label: '全局' },
+              { value: 'project', label: '当前项目' },
+            ]}
+          />
           <SelectField
             size="md"
             className="w-24 shrink-0"
@@ -1004,13 +1227,14 @@ export function MemorySection() {
             options={NOTE_KIND_OPTIONS}
           />
           <Input
+            data-memory-note-input
             value={noteText}
             onChange={e => setNoteText(e.target.value)}
             placeholder="写下希望跨会话记住的规则或偏好…"
-            className="flex-1"
-            onKeyDown={e => { if (e.key === 'Enter') void addNote(); }}
+            className="flex-1 min-w-[180px]"
+            onKeyDown={e => { if (e.key === 'Enter' && !isImeComposing(e)) void addNote(); }}
           />
-          <Button size="md" variant="primary" disabled={busy || !noteText.trim()} onClick={() => { void addNote(); }}>
+          <Button size="md" variant="primary" data-memory-note-add disabled={busy || !noteText.trim()} onClick={() => { void addNote(); }}>
             <Plus className="w-3.5 h-3.5" /> 添加
           </Button>
         </div>
@@ -1022,15 +1246,18 @@ export function MemorySection() {
                 <div key={n.noteId} className="py-2.5 flex items-center justify-between gap-2 text-[12px]">
                   <div className="flex items-center gap-2 min-w-0">
                     <Badge tone={kind.tone}>{kind.label}</Badge>
+                    <Badge tone="neutral">{n.projectScope === 'global' ? '全局' : '项目'}</Badge>
                     <span className="text-[var(--hh-text-primary)] truncate">{n.text}</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => {
-                      void deleteMemoryNote(n.noteId).then(() => {
-                        toast.info('已删除笔记');
-                        return load();
-                      });
+                      void deleteMemoryNote(n.noteId)
+                        .then(() => {
+                          toast.info('已删除笔记');
+                          return load();
+                        })
+                        .catch(err => setError(describeError(err)));
                     }}
                     className="p-1 rounded-[5px] hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] cursor-pointer shrink-0"
                   >

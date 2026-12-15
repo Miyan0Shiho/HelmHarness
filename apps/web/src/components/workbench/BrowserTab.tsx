@@ -20,6 +20,7 @@ import { clsx } from 'clsx';
 import { browserStreamUrl, fetchBrowser, sendBrowserAction } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
 import type { BrowserFrame, BrowserView } from '../../api/types.ts';
+import { isImeComposing } from '../../lib/format.ts';
 import { Button, HelmMark, ModalDialog } from '../ui/primitives.tsx';
 
 type ViewportMode = 'auto' | 'desktop' | 'mobile';
@@ -57,8 +58,14 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const modalStageRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const modalImgRef = useRef<HTMLImageElement | null>(null);
+  const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const modalImeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const blobUrlRef = useRef<string | null>(null);
   const viewRef = useRef<BrowserView | null>(null);
+  const actionQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const isComposingRef = useRef(false);
   const lastResizedRef = useRef<{ width: number; height: number } | null>(null);
   const wheelBufferRef = useRef<{ x: number; y: number; dx: number; dy: number; timer: number | null }>({
     x: 0, y: 0, dx: 0, dy: 0, timer: null,
@@ -136,34 +143,43 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     return { width, height };
   }, [modalOpen]);
 
-  const sendAction = useCallback(async (
+  // Serialize browser actions in a FIFO queue so rapid typing/clicks always read the latest revision.
+  const sendAction = useCallback((
     kind: string,
     extra: Record<string, unknown> = {},
     opts: { needsRevision?: boolean; needsPage?: boolean; silent?: boolean } = {},
-  ) => {
-    const cur = viewRef.current;
-    if (!opts.silent) {
-      setBusy(true);
-      setError(null);
-    }
-    try {
-      const body: Record<string, unknown> = {
-        requestId: crypto.randomUUID(),
-        kind,
-        ...(opts.needsRevision && cur ? { revision: cur.revision } : {}),
-        ...(opts.needsPage && cur?.pageId ? { pageId: cur.pageId } : {}),
-        ...extra,
-      };
-      const res = await sendBrowserAction(sessionId, body);
-      if (res.view) setView(res.view);
-      if (!res.accepted && res.error && !opts.silent) {
-        setError(res.error.message);
+  ): Promise<void> => {
+    const task = async () => {
+      const cur = viewRef.current;
+      if (!opts.silent) {
+        setBusy(true);
+        setError(null);
       }
-    } catch (err) {
-      if (!opts.silent) setError(describeError(err));
-    } finally {
-      if (!opts.silent) setBusy(false);
-    }
+      try {
+        const body: Record<string, unknown> = {
+          requestId: crypto.randomUUID(),
+          kind,
+          ...(opts.needsRevision && cur ? { revision: cur.revision } : {}),
+          ...(opts.needsPage && cur?.pageId ? { pageId: cur.pageId } : {}),
+          ...extra,
+        };
+        const res = await sendBrowserAction(sessionId, body);
+        if (res.view) {
+          viewRef.current = res.view;
+          setView(res.view);
+        }
+        if (!res.accepted && res.error && !opts.silent) {
+          setError(res.error.message);
+        }
+      } catch (err) {
+        if (!opts.silent) setError(describeError(err));
+      } finally {
+        if (!opts.silent) setBusy(false);
+      }
+    };
+    const next = actionQueueRef.current.then(task, task);
+    actionQueueRef.current = next;
+    return next;
   }, [sessionId]);
 
   const syncViewport = useCallback((width: number, height: number) => {
@@ -184,24 +200,28 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
       syncViewport(preset.width, preset.height);
       return;
     }
-    const el = modalOpen ? modalStageRef.current : stageRef.current;
-    if (!el) return;
-
+    let ro: ResizeObserver | null = null;
     let timer: number | null = null;
-    const schedule = () => {
-      if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        timer = null;
-        const size = measureStage();
-        syncViewport(size.width, size.height);
-      }, 220);
-    };
-    schedule();
+    const raf = window.requestAnimationFrame(() => {
+      const el = modalOpen ? modalStageRef.current : stageRef.current;
+      if (!el) return;
 
-    const ro = new ResizeObserver(schedule);
-    ro.observe(el);
+      const schedule = () => {
+        if (timer !== null) window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          timer = null;
+          const size = measureStage();
+          syncViewport(size.width, size.height);
+        }, 220);
+      };
+      schedule();
+
+      ro = new ResizeObserver(schedule);
+      ro.observe(el);
+    });
     return () => {
-      ro.disconnect();
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
       if (timer !== null) window.clearTimeout(timer);
     };
   }, [view?.status, viewportMode, modalOpen, measureStage, syncViewport]);
@@ -214,15 +234,64 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     void sendAction('start', { viewport: initialViewport });
   };
 
-  const mapPointerCoords = (e: React.MouseEvent<HTMLImageElement>) => {
+  // Exact coordinate mapping accounting for `object-contain` letterboxing
+  const mapPointerCoords = useCallback((clientX: number, clientY: number, img: HTMLImageElement | null) => {
     const cur = viewRef.current;
-    if (!cur) return null;
-    const rect = e.currentTarget.getBoundingClientRect();
+    if (!cur || !img) return null;
+    const rect = img.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const x = Math.max(0, Math.min(cur.viewport.width, Math.round(((e.clientX - rect.left) / rect.width) * cur.viewport.width)));
-    const y = Math.max(0, Math.min(cur.viewport.height, Math.round(((e.clientY - rect.top) / rect.height) * cur.viewport.height)));
+    const natW = img.naturalWidth || cur.viewport.width;
+    const natH = img.naturalHeight || cur.viewport.height;
+    if (natW <= 0 || natH <= 0) return null;
+    const scale = Math.min(rect.width / natW, rect.height / natH);
+    const drawW = natW * scale;
+    const drawH = natH * scale;
+    const offsetX = (rect.width - drawW) / 2;
+    const offsetY = (rect.height - drawH) / 2;
+    const relX = (clientX - rect.left - offsetX) / drawW;
+    const relY = (clientY - rect.top - offsetY) / drawH;
+    if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return null;
+    const x = Math.max(0, Math.min(cur.viewport.width, Math.round(relX * cur.viewport.width)));
+    const y = Math.max(0, Math.min(cur.viewport.height, Math.round(relY * cur.viewport.height)));
     return { x, y };
-  };
+  }, []);
+
+  const focusImeSink = useCallback((inModal: boolean) => {
+    const sink = inModal ? modalImeInputRef.current : imeInputRef.current;
+    sink?.focus({ preventScroll: true });
+  }, []);
+
+  // Attach non-passive wheel listener so preventDefault() blocks outer page scroll cleanly
+  useEffect(() => {
+    const stageEl = modalOpen ? modalStageRef.current : stageRef.current;
+    if (!stageEl) return;
+    const onWheel = (e: WheelEvent) => {
+      const cur = viewRef.current;
+      if (!cur || cur.status !== 'ready' || cur.control !== 'human') return;
+      const img = modalOpen ? modalImgRef.current : imgRef.current;
+      const pt = mapPointerCoords(e.clientX, e.clientY, img);
+      if (!pt) return;
+      e.preventDefault();
+      const buf = wheelBufferRef.current;
+      buf.x = pt.x;
+      buf.y = pt.y;
+      buf.dx += e.deltaX;
+      buf.dy += e.deltaY;
+      if (buf.timer === null) {
+        buf.timer = window.setTimeout(() => {
+          const { x, y, dx, dy } = wheelBufferRef.current;
+          wheelBufferRef.current = { x: 0, y: 0, dx: 0, dy: 0, timer: null };
+          void sendAction(
+            'scroll',
+            { x, y, deltaX: Math.round(dx), deltaY: Math.round(dy) },
+            { needsRevision: true, needsPage: true, silent: true },
+          );
+        }, 65);
+      }
+    };
+    stageEl.addEventListener('wheel', onWheel, { passive: false });
+    return () => stageEl.removeEventListener('wheel', onWheel);
+  }, [modalOpen, view?.status, view?.control, mapPointerCoords, sendAction]);
 
   const collectModifiers = (e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => {
     const mods: string[] = [];
@@ -233,10 +302,11 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     return mods;
   };
 
-  const handleCanvasClick = (e: React.MouseEvent<HTMLImageElement>) => {
+  const handleCanvasClick = (e: React.MouseEvent<HTMLImageElement>, inModal: boolean) => {
     const cur = viewRef.current;
     if (!cur || cur.status !== 'ready' || cur.control !== 'human') return;
-    const pt = mapPointerCoords(e);
+    focusImeSink(inModal);
+    const pt = mapPointerCoords(e.clientX, e.clientY, e.currentTarget);
     if (!pt) return;
     const modifiers = collectModifiers(e);
     const clickCount = Math.min(3, Math.max(1, e.detail || 1));
@@ -253,41 +323,12 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     );
   };
 
-  const handleCanvasWheel = (e: React.WheelEvent<HTMLImageElement>) => {
+  const handleImeKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const cur = viewRef.current;
     if (!cur || cur.status !== 'ready' || cur.control !== 'human') return;
-    e.preventDefault();
-    const pt = mapPointerCoords(e);
-    if (!pt) return;
-    const buf = wheelBufferRef.current;
-    buf.x = pt.x;
-    buf.y = pt.y;
-    buf.dx += e.deltaX;
-    buf.dy += e.deltaY;
-    if (buf.timer === null) {
-      buf.timer = window.setTimeout(() => {
-        const { x, y, dx, dy } = wheelBufferRef.current;
-        wheelBufferRef.current = { x: 0, y: 0, dx: 0, dy: 0, timer: null };
-        void sendAction(
-          'scroll',
-          { x, y, deltaX: Math.round(dx), deltaY: Math.round(dy) },
-          { needsRevision: true, needsPage: true, silent: true },
-        );
-      }, 65);
-    }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const cur = viewRef.current;
-    if (!cur || cur.status !== 'ready' || cur.control !== 'human') return;
-    if (e.nativeEvent.isComposing) return;
+    if (isComposingRef.current || isImeComposing(e)) return;
     // Allow native Cmd/Ctrl+V paste event to fire
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') return;
-    if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      void sendAction('type', { text: e.key }, { needsRevision: true, needsPage: true, silent: true });
-      return;
-    }
     const special = ['Enter', 'Backspace', 'Delete', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'];
     if (special.includes(e.key) || e.metaKey || e.ctrlKey) {
       e.preventDefault();
@@ -300,7 +341,17 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     }
   };
 
-  const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+  const handleImeInput = (e: React.FormEvent<HTMLTextAreaElement>) => {
+    if (isComposingRef.current) return;
+    const text = e.currentTarget.value;
+    e.currentTarget.value = '';
+    if (!text) return;
+    const cur = viewRef.current;
+    if (!cur || cur.status !== 'ready' || cur.control !== 'human') return;
+    void sendAction('type', { text }, { needsRevision: true, needsPage: true, silent: true });
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const cur = viewRef.current;
     if (!cur || cur.status !== 'ready' || cur.control !== 'human') return;
     const text = e.clipboardData.getData('text/plain');
@@ -309,11 +360,18 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     void sendAction('type', { text }, { needsRevision: true, needsPage: true, silent: true });
   };
 
-  const handleCompositionEnd = (e: React.CompositionEvent<HTMLDivElement>) => {
+  const handleCompositionStart = () => {
+    isComposingRef.current = true;
+  };
+
+  const handleCompositionEnd = (e: React.CompositionEvent<HTMLTextAreaElement>) => {
+    isComposingRef.current = false;
+    const text = e.currentTarget.value || e.data;
+    e.currentTarget.value = '';
     const cur = viewRef.current;
     if (!cur || cur.status !== 'ready' || cur.control !== 'human') return;
-    if (e.data) {
-      void sendAction('type', { text: e.data }, { needsRevision: true, needsPage: true, silent: true });
+    if (text) {
+      void sendAction('type', { text }, { needsRevision: true, needsPage: true, silent: true });
     }
   };
 
@@ -419,6 +477,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
               readOnly={!isHuman}
               onChange={e => setUrlInput(e.target.value)}
               onKeyDown={e => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Enter' && isHuman && urlInput.trim()) {
                   const target = normalizeUrlInput(urlInput);
                   setUrlInput(target);
@@ -516,31 +575,45 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     </div>
   );
 
-  const renderViewport = (refObj: React.MutableRefObject<HTMLDivElement | null>, inModal: boolean) => (
+  const renderViewport = (
+    refObj: React.MutableRefObject<HTMLDivElement | null>,
+    imageRefObj: React.MutableRefObject<HTMLImageElement | null>,
+    imeRefObj: React.MutableRefObject<HTMLTextAreaElement | null>,
+    inModal: boolean,
+  ) => (
     <div
       ref={refObj}
-      tabIndex={0}
-      onKeyDown={handleKeyDown}
-      onPaste={handlePaste}
-      onCompositionEnd={handleCompositionEnd}
+      onClick={() => { if (status === 'ready' && isHuman) focusImeSink(inModal); }}
       className={clsx(
         'flex-1 min-h-0 overflow-hidden bg-[var(--hh-bg-canvas)] flex items-center justify-center relative focus:outline-none',
         status === 'ready' && isHuman && 'ring-2 ring-inset ring-[var(--hh-warn-border)]',
         inModal && 'h-[72vh] rounded-[8px] border border-[var(--hh-border)]',
       )}
     >
+      {/* Hidden textarea sink for full CJK IME + keyboard + paste support */}
+      <textarea
+        ref={imeRefObj}
+        aria-label="浏览器键盘输入桥接"
+        tabIndex={status === 'ready' && isHuman ? 0 : -1}
+        onKeyDown={handleImeKeyDown}
+        onInput={handleImeInput}
+        onPaste={handlePaste}
+        onCompositionStart={handleCompositionStart}
+        onCompositionEnd={handleCompositionEnd}
+        className="sr-only fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none"
+      />
       {status === 'ready' && frameUrl ? (
         <img
+          ref={imageRefObj}
           src={frameUrl}
           alt={view?.title || '浏览器画面'}
-          onClick={handleCanvasClick}
+          onClick={e => handleCanvasClick(e, inModal)}
           onContextMenu={e => {
             if (isHuman) {
               e.preventDefault();
-              handleCanvasClick(e);
+              handleCanvasClick(e, inModal);
             }
           }}
-          onWheel={handleCanvasWheel}
           draggable={false}
           className={clsx(
             'select-none block',
@@ -580,7 +653,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         </div>
       )}
 
-      {renderViewport(stageRef, false)}
+      {renderViewport(stageRef, imgRef, imeInputRef, false)}
 
       {status === 'ready' && (
         <div className="px-3 py-1 border-t border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] text-[11px] text-[var(--hh-text-tertiary)] flex items-center justify-between gap-2 shrink-0">
@@ -604,7 +677,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
       >
         <div className="flex flex-col overflow-hidden rounded-[8px] border border-[var(--hh-border)]">
           {renderChrome(true)}
-          {renderViewport(modalStageRef, true)}
+          {renderViewport(modalStageRef, modalImgRef, modalImeInputRef, true)}
         </div>
       </ModalDialog>
     </div>

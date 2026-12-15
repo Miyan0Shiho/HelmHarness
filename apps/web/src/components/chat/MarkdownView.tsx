@@ -8,11 +8,92 @@ import { clsx } from 'clsx';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { FileRefChip, SkillRefChip, UrlRefChip } from '../ui/InlineRefChip.tsx';
 
-type ShikiModule = typeof import('shiki');
-let shikiPromise: Promise<ShikiModule> | null = null;
-function loadShiki(): Promise<ShikiModule> {
-  shikiPromise ??= import('shiki');
-  return shikiPromise;
+import type { HighlighterCore } from 'shiki/core';
+
+const LANG_ALIASES: Readonly<Record<string, string>> = {
+  ts: 'typescript',
+  mts: 'typescript',
+  cts: 'typescript',
+  js: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  py: 'python',
+  sh: 'bash',
+  zsh: 'bash',
+  shell: 'bash',
+  yml: 'yaml',
+  md: 'markdown',
+  mdx: 'markdown',
+  rs: 'rust',
+  'c++': 'cpp',
+  cc: 'cpp',
+  hpp: 'cpp',
+  tex: 'latex',
+  htm: 'html',
+  svg: 'xml',
+  jsonc: 'json',
+};
+
+const LANG_LOADERS: Readonly<Record<string, () => Promise<unknown>>> = {
+  typescript: () => import('shiki/langs/typescript.mjs'),
+  tsx: () => import('shiki/langs/tsx.mjs'),
+  javascript: () => import('shiki/langs/javascript.mjs'),
+  jsx: () => import('shiki/langs/jsx.mjs'),
+  python: () => import('shiki/langs/python.mjs'),
+  bash: () => import('shiki/langs/bash.mjs'),
+  json: () => import('shiki/langs/json.mjs'),
+  markdown: () => import('shiki/langs/markdown.mjs'),
+  html: () => import('shiki/langs/html.mjs'),
+  css: () => import('shiki/langs/css.mjs'),
+  scss: () => import('shiki/langs/scss.mjs'),
+  yaml: () => import('shiki/langs/yaml.mjs'),
+  toml: () => import('shiki/langs/toml.mjs'),
+  sql: () => import('shiki/langs/sql.mjs'),
+  rust: () => import('shiki/langs/rust.mjs'),
+  go: () => import('shiki/langs/go.mjs'),
+  java: () => import('shiki/langs/java.mjs'),
+  c: () => import('shiki/langs/c.mjs'),
+  cpp: () => import('shiki/langs/cpp.mjs'),
+  swift: () => import('shiki/langs/swift.mjs'),
+  diff: () => import('shiki/langs/diff.mjs'),
+  xml: () => import('shiki/langs/xml.mjs'),
+  latex: () => import('shiki/langs/latex.mjs'),
+  dockerfile: () => import('shiki/langs/dockerfile.mjs'),
+};
+
+let highlighterPromise: Promise<HighlighterCore> | null = null;
+const loadedLangs = new Set<string>();
+
+function getHighlighter(): Promise<HighlighterCore> {
+  highlighterPromise ??= Promise.all([
+    import('shiki/core'),
+    import('shiki/engine/javascript'),
+    import('shiki/themes/github-light-default.mjs'),
+    import('shiki/themes/github-dark-default.mjs'),
+  ]).then(([{ createHighlighterCore }, { createJavaScriptRegexEngine }, light, dark]) =>
+    createHighlighterCore({
+      themes: [light.default, dark.default],
+      langs: [],
+      engine: createJavaScriptRegexEngine({ forgiving: true }),
+    }),
+  );
+  return highlighterPromise;
+}
+
+async function highlightCode(code: string, rawLang: string, theme: 'light' | 'dark'): Promise<string | null> {
+  const canonical = LANG_ALIASES[rawLang] ?? rawLang;
+  const loader = LANG_LOADERS[canonical];
+  if (!loader) return null;
+  const hl = await getHighlighter();
+  if (!loadedLangs.has(canonical)) {
+    const mod = await loader() as { default: Parameters<HighlighterCore['loadLanguage']>[0] };
+    await hl.loadLanguage(mod.default);
+    loadedLangs.add(canonical);
+  }
+  return hl.codeToHtml(code, {
+    lang: canonical,
+    theme: theme === 'dark' ? 'github-dark-default' : 'github-light-default',
+  });
 }
 
 const RECOGNIZED_FILE_EXTS = new Set([
@@ -129,18 +210,17 @@ export function CodeBlock({
 
   useEffect(() => {
     let cancelled = false;
-    setHtml(null);
-    if (!code || normalizedLang === 'text' || normalizedLang === 'plaintext') return;
-    void loadShiki()
-      .then(async shiki => {
-        const result = await shiki.codeToHtml(code, {
-          lang: normalizedLang,
-          theme: theme === 'dark' ? 'github-dark-default' : 'github-light-default',
-        });
+    if (!code || normalizedLang === 'text' || normalizedLang === 'plaintext') {
+      setHtml(null);
+      return;
+    }
+    // Keep previous HTML visible while updating to avoid visual flash during streaming/theme switch
+    void highlightCode(code, normalizedLang, theme)
+      .then(result => {
         if (!cancelled) setHtml(result);
       })
       .catch(() => {
-        // Unsupported language gracefully falls back to clean monospace <pre>.
+        if (!cancelled) setHtml(null);
       });
     return () => {
       cancelled = true;

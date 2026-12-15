@@ -3,6 +3,7 @@ import { RotateCcw, AlertTriangle, RefreshCw, ChevronDown, ChevronRight } from '
 import { fetchCheckpoints, restoreCheckpoint } from '../../api/endpoints.ts';
 import { ApiError, describeError } from '../../api/client.ts';
 import type { StageCheckpointView } from '../../api/types.ts';
+import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { toast } from '../../stores/toast-store.ts';
 import { formatDateTime } from '../../lib/format.ts';
 import { Badge, Button, ModalDialog } from '../ui/primitives.tsx';
@@ -22,9 +23,11 @@ export function CheckpointsTab({
   readonly sessionId: string;
   readonly revision: number;
 }) {
+  const refreshStoreCheckpoints = useSessionsStore(s => s.refreshCheckpoints);
   const [stages, setStages] = useState<StageCheckpointView[]>([]);
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
   const [confirmRestore, setConfirmRestore] = useState<PendingRestore | null>(null);
+  const [conflictTarget, setConflictTarget] = useState<PendingRestore | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [conflicts, setConflicts] = useState<readonly { readonly relPath: string; readonly reason: string }[] | null>(null);
@@ -48,21 +51,22 @@ export function CheckpointsTab({
     return () => abort.abort();
   }, [sessionId, revision, load]);
 
-  const executeRestore = async (target: PendingRestore) => {
-    setBusy(true); setError(null); setConflicts(null);
+  const executeRestore = async (target: PendingRestore, force = false) => {
+    setBusy(true); setError(null); setConflicts(null); setConflictTarget(null);
     try {
       const res = await restoreCheckpoint(
         sessionId,
         target.checkpointId,
-        target.scope === 'file' ? { scope: 'file', path: target.path! } : { scope: 'stage' },
+        target.scope === 'file' ? { scope: 'file', path: target.path!, force } : { scope: 'stage', force },
       );
       setConfirmRestore(null);
       toast.success(`已恢复 ${res.restored.length} 个文件`);
-      await load();
+      await Promise.all([load(), refreshStoreCheckpoints()]);
     } catch (err) {
       setConfirmRestore(null);
       if (err instanceof ApiError && err.status === 409 && err.conflicts?.length) {
         setConflicts(err.conflicts);
+        setConflictTarget(target);
       }
       setError(describeError(err));
     } finally {
@@ -90,11 +94,24 @@ export function CheckpointsTab({
         <div role="alert" className="px-4 py-2.5 border-b border-[var(--hh-border)] bg-[var(--hh-err-bg)] text-[12px] text-[var(--hh-err)] space-y-1">
           <div className="font-medium">{error}</div>
           {conflicts && conflicts.length > 0 && (
-            <ul className="m-0 pl-4 space-y-0.5 font-mono text-[11px]">
-              {conflicts.map((c, i) => (
-                <li key={i}>{c.relPath} — {c.reason}</li>
-              ))}
-            </ul>
+            <div className="space-y-2 pt-1">
+              <ul className="m-0 pl-4 space-y-0.5 font-mono text-[11px]">
+                {conflicts.map((c, i) => (
+                  <li key={i}>{c.relPath} — {c.reason}</li>
+                ))}
+              </ul>
+              {conflictTarget && (
+                <Button
+                  size="xs"
+                  variant="danger"
+                  disabled={busy}
+                  data-checkpoint-force-restore
+                  onClick={() => { void executeRestore(conflictTarget, true); }}
+                >
+                  {busy ? '恢复中…' : '强制覆盖恢复'}
+                </Button>
+              )}
+            </div>
           )}
         </div>
       )}

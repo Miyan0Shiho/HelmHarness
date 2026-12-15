@@ -51,6 +51,24 @@ export function ControlCenter() {
   const openView = useUiStore(s => s.openView);
 
   useEffect(() => {
+    const targetHash =
+      mainView === 'settings'
+        ? `#settings/${settingsTab}`
+        : mainView === 'extensions'
+          ? `#extensions/${extensionsTab}`
+          : '';
+    if (targetHash && window.location.hash !== targetHash) {
+      window.history.replaceState(null, '', targetHash);
+    }
+    return () => {
+      // Clear hash when returning to chat view
+      if (useUiStore.getState().mainView === 'chat' && window.location.hash) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    };
+  }, [mainView, settingsTab, extensionsTab]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (document.querySelector('[role="dialog"]')) return;
@@ -150,7 +168,7 @@ export function ControlCenter() {
 
       {/* Independent Full-Height Content Canvas */}
       <main className="flex-1 min-w-0 min-h-0 overflow-y-auto bg-[var(--hh-bg-canvas)]">
-        <div className="mx-auto w-full max-w-[660px] px-5 sm:px-10 py-7 sm:py-10">
+        <div className="mx-auto w-full max-w-[760px] px-5 sm:px-10 py-7 sm:py-10">
           {isSettings && settingsTab === 'general' && <GeneralSection />}
           {isSettings && settingsTab === 'model' && <ModelSection />}
           {isSettings && settingsTab === 'memory' && <MemorySection />}

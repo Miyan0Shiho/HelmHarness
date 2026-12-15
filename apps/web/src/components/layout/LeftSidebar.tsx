@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Search,
@@ -20,7 +20,7 @@ import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { toast } from '../../stores/toast-store.ts';
-import { formatRelativeTime, pathBasename } from '../../lib/format.ts';
+import { formatRelativeTime, isImeComposing, pathBasename } from '../../lib/format.ts';
 import { Button, HelmMark, Input, ModalDialog } from '../ui/primitives.tsx';
 
 export function LeftSidebar({
@@ -82,12 +82,12 @@ export function LeftSidebar({
     return [...map.entries()];
   }, [sessions, query]);
 
-  const openNewModal = () => {
+  const openNewModal = useCallback(() => {
     setNewCwd(prev => prev || info?.defaultWorkspace || '');
     setNewTitle('');
     setNewError(null);
     setNewOpen(true);
-  };
+  }, [info?.defaultWorkspace]);
 
   useEffect(() => {
     const onNew = () => openNewModal();
@@ -103,7 +103,7 @@ export function LeftSidebar({
       window.removeEventListener('hh:new-session', onNew);
       window.removeEventListener('hh:focus-search', onFocusSearch);
     };
-  });
+  }, [openNewModal]);
 
   const quickCreateInDir = async (cwd: string) => {
     setActionError(null);
@@ -472,7 +472,7 @@ export function LeftSidebar({
               value={newTitle}
               onChange={e => setNewTitle(e.target.value)}
               placeholder="留空将自动命名"
-              onKeyDown={e => { if (e.key === 'Enter') void handleCreate(); }}
+              onKeyDown={e => { if (e.key === 'Enter' && !isImeComposing(e)) void handleCreate(); }}
             />
           </div>
           {newError && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{newError}</div>}
@@ -498,7 +498,7 @@ export function LeftSidebar({
           value={renameValue}
           onChange={e => setRenameValue(e.target.value)}
           placeholder="输入会话名称"
-          onKeyDown={e => { if (e.key === 'Enter') void handleRename(); }}
+          onKeyDown={e => { if (e.key === 'Enter' && !isImeComposing(e)) void handleRename(); }}
           autoFocus
         />
       </ModalDialog>

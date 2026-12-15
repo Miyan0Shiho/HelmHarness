@@ -14,6 +14,8 @@ import {
   Check,
   SlidersHorizontal,
   Search,
+  Shield,
+  Target,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import * as Popover from '@radix-ui/react-popover';
@@ -21,16 +23,19 @@ import {
   deleteSessionFile,
   fetchSessionInstructions,
   searchWorkspaceFiles,
+  sessionFileContentUrl,
   uploadSessionFile,
 } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
 import type {
   ContextBudgetSnapshot,
+  PermissionMode,
   ReasoningEffort,
   SessionActivity,
   SessionFileRecord,
   WorkflowView,
 } from '../../api/types.ts';
+import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import {
@@ -39,6 +44,7 @@ import {
   formatSkillSource,
   formatTokens,
   formatTokenWindowHint,
+  isImeComposing,
   pathBasename,
 } from '../../lib/format.ts';
 import {
@@ -68,8 +74,16 @@ type PaletteEntry =
 
 const EFFORT_ITEMS: readonly { readonly id: ReasoningEffort; readonly label: string; readonly hint: string }[] = [
   { id: 'low', label: '低', hint: '响应快' },
+  { id: 'medium', label: '中', hint: '均衡' },
   { id: 'high', label: '高', hint: '深入推理' },
   { id: 'max', label: '最大', hint: '深度规划' },
+];
+
+const PERMISSION_MODES: readonly { readonly id: PermissionMode; readonly label: string; readonly shortLabel: string; readonly desc: string }[] = [
+  { id: 'plan', label: '只读规划', shortLabel: '规划', desc: '仅允许读取与检索，禁止修改文件或运行危险命令' },
+  { id: 'ask', label: '逐项确认', shortLabel: '确认', desc: '只读操作自动放行，修改和命令需您审批' },
+  { id: 'auto-edit', label: '自动编辑', shortLabel: '自动改', desc: '文件读写自动放行，Shell 与外部操作仍需确认' },
+  { id: 'sandbox-auto', label: '沙箱全自动', shortLabel: '全自动', desc: '沙箱内自动放行常规操作，高危命令仍强制拦截' },
 ];
 
 const SOURCE_FILTERS: readonly { readonly id: SkillSourceFilter; readonly label: string }[] = [
@@ -127,8 +141,8 @@ export function Composer({
   readonly workflow?: WorkflowView | null;
   readonly sessionFiles: readonly SessionFileRecord[];
   readonly lastBudget: ContextBudgetSnapshot | null;
-  readonly onSend: (text: string, skills?: readonly string[]) => Promise<void>;
-  readonly onSteer: (text: string) => Promise<void>;
+  readonly onSend: (text: string, options?: { skills?: readonly string[]; attachments?: readonly string[] }) => Promise<void>;
+  readonly onSteer: (text: string, skills?: readonly string[]) => Promise<void>;
   readonly onStop: () => Promise<void>;
   readonly onCompact: () => Promise<void>;
   readonly onForkQuick: () => void;
@@ -144,14 +158,21 @@ export function Composer({
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
   const pendingInsert = useUiStore(s => s.pendingComposerInsert);
   const queueComposerInsert = useUiStore(s => s.queueComposerInsert);
+  const draftBySession = useUiStore(s => s.draftBySession);
+  const setStoredDraft = useUiStore(s => s.setDraft);
+  const sessionPermissions = useSessionsStore(s => s.sessionPermissions);
+  const setPermissionMode = useSessionsStore(s => s.setPermissionMode);
+  const createSessionGoal = useSessionsStore(s => s.createSessionGoal);
 
   const [text, setText] = useState('');
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+  const [pendingAttachments, setPendingAttachments] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [skills, setSkills] = useState<SkillCandidate[]>([]);
   const [skillFilter, setSkillFilter] = useState<SkillSourceFilter>('all');
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -187,12 +208,15 @@ export function Composer({
 
   useEffect(() => {
     setSelectedSkills([]);
+    setPendingAttachments([]);
     setSlashTrigger(null);
     setSkillFilter('all');
-    if (!sessionId) { setSkills([]); return; }
+    if (!sessionId) { setSkills([]); setText(''); return; }
+    setText(draftBySession[sessionId] ?? '');
     const abort = new AbortController();
     refreshSkills(sessionId, abort.signal);
     return () => abort.abort();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, refreshSkills]);
 
   useEffect(() => {
@@ -306,6 +330,13 @@ export function Composer({
         description: '开启只读代码审查',
         icon: <FileSearch className="w-3.5 h-3.5" />,
       },
+      {
+        id: 'goal',
+        kind: 'builtin',
+        label: '/goal',
+        description: '创建持续自治目标（例：/goal 修复全部测试）',
+        icon: <Target className="w-3.5 h-3.5 text-[var(--hh-accent)]" />,
+      },
     ];
 
     const needle = q.trim().toLowerCase();
@@ -354,14 +385,19 @@ export function Composer({
     setUploading(true);
     setError(null);
     try {
+      const addedIds: string[] = [];
       for (const file of files) {
         const dataBase64 = await fileToBase64(file);
-        await uploadSessionFile(sessionId, {
+        const res = await uploadSessionFile(sessionId, {
           kind: source,
           name: file.name || `pasted-${Date.now()}.png`,
           ...(file.type ? { mimeType: file.type } : {}),
           dataBase64,
         });
+        for (const f of res.files) addedIds.push(f.fileId);
+      }
+      if (addedIds.length > 0) {
+        setPendingAttachments(prev => Array.from(new Set([...prev, ...addedIds])));
       }
       await onFilesChanged();
     } catch (err) {
@@ -413,6 +449,10 @@ export function Composer({
         onReviewQuick();
         return;
       }
+      if (item.id === 'goal') {
+        replaceSlashRange('/goal ');
+        return;
+      }
       return;
     }
 
@@ -426,47 +466,84 @@ export function Composer({
 
   const handleSelectMention = async (relPath: string) => {
     setMentionQuery(null);
-    setText(prev => prev.replace(/(?:^|\s)@[^\s@]*$/, match => `${match.startsWith(' ') ? ' ' : ''}@${relPath} `));
+    const el = textareaRef.current;
+    const caret = el?.selectionStart ?? text.length;
+    const before = text.slice(0, caret);
+    const after = text.slice(caret);
+    const replacedBefore = before.replace(/(?:^|\s)@[^\s@]*$/, match => `${match.startsWith(' ') ? ' ' : ''}@${relPath} `);
+    const nextText = replacedBefore + after;
+    setText(nextText);
+    if (sessionId) setStoredDraft(sessionId, nextText);
     if (sessionId) {
       try {
-        await uploadSessionFile(sessionId, { kind: 'workspace_ref', path: relPath });
+        const res = await uploadSessionFile(sessionId, { kind: 'workspace_ref', path: relPath });
+        const ids = res.files.map(f => f.fileId);
+        if (ids.length > 0) setPendingAttachments(prev => Array.from(new Set([...prev, ...ids])));
         await onFilesChanged();
       } catch {
         // Text mention still works even if file ref already exists.
       }
     }
-    textareaRef.current?.focus();
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(replacedBefore.length, replacedBefore.length);
+      }
+    });
   };
 
   const handleSubmit = async () => {
     if (!sessionId || busy || isCompacting) return;
     const trimmed = text.trim();
-    if (!trimmed && selectedSkills.length === 0) return;
+    if (!trimmed && selectedSkills.length === 0 && pendingAttachments.length === 0) return;
 
-    // Also harvest any inline `/skill:<name>` typed manually without picking from palette
+    // Handle explicit `/goal <objective>` command directly
+    const goalMatch = /^\/goal\s+([\s\S]+)$/i.exec(trimmed);
+    if (goalMatch && !isRunning) {
+      const objective = goalMatch[1]!.trim();
+      if (objective) {
+        setBusy(true);
+        setError(null);
+        try {
+          await createSessionGoal(objective, 8);
+          setText('');
+          setStoredDraft(sessionId, '');
+        } catch (err) {
+          setError(describeError(err));
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
+    }
+
     const inlineSkills = Array.from(trimmed.matchAll(/(?:^|\s)\/skill:([a-zA-Z0-9_-]+)(?=\s|$)/g))
       .map(m => m[1]!)
       .filter(name => skills.some(s => s.name === name));
     const allSkills = Array.from(new Set([...selectedSkills, ...inlineSkills]));
 
-    // Prefix structured `/skill:<name>` chips cleanly when skills are mounted via chips
-    // (renders as crisp blue SkillRefChip in chat bubble; backend deterministically activates SKILL.md!)
     const missingChipTokens = selectedSkills
       .filter(name => !new RegExp(`(?:^|\\s)/skill:${name}(?:\\s|$)`).test(trimmed))
       .map(name => `/skill:${name}`);
     const outgoingText = [...missingChipTokens, trimmed].filter(Boolean).join(' ').trim();
-    if (!outgoingText) return;
+    const effectiveAttachments = pendingAttachments.filter(id => sessionFiles.some(f => f.fileId === id));
+    if (!outgoingText && effectiveAttachments.length === 0) return;
 
     setBusy(true);
     setError(null);
     try {
       if (isRunning) {
-        await onSteer(outgoingText);
+        await onSteer(outgoingText || '请查看刚附加的文件。', allSkills.length > 0 ? allSkills : undefined);
       } else {
-        await onSend(outgoingText, allSkills.length > 0 ? allSkills : undefined);
+        await onSend(outgoingText, {
+          ...(allSkills.length > 0 ? { skills: allSkills } : {}),
+          ...(effectiveAttachments.length > 0 ? { attachments: effectiveAttachments } : {}),
+        });
       }
       setText('');
+      setStoredDraft(sessionId, '');
       setSelectedSkills([]);
+      setPendingAttachments([]);
       setSlashTrigger(null);
       setMentionQuery(null);
       if (allSkills.length > 0) refreshSkills(sessionId);
@@ -537,7 +614,7 @@ export function Composer({
       }
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !isImeComposing(e)) {
       e.preventDefault();
       void handleSubmit();
     }
@@ -578,7 +655,11 @@ export function Composer({
     ? Math.min(100, Math.round((lastBudget.inputTokens / lastBudget.availableInputTokens) * 100))
     : null;
 
-  const canSubmit = Boolean(sessionId && !busy && !isCompacting && (text.trim() !== '' || selectedSkills.length > 0));
+  const canSubmit = Boolean(
+    sessionId && !busy && !isCompacting && (text.trim() !== '' || selectedSkills.length > 0 || pendingAttachments.length > 0),
+  );
+  const currentPermMode: PermissionMode = sessionPermissions?.mode ?? 'ask';
+  const currentPermMeta = PERMISSION_MODES.find(m => m.id === currentPermMode) ?? PERMISSION_MODES[1]!;
   const hasContextChips = selectedSkills.length > 0 || sessionFiles.length > 0;
   const showSlashPopover = slashTrigger !== null && (paletteData.flat.length > 0 || slashTrigger.mode === 'skill_only');
 
@@ -857,15 +938,31 @@ export function Composer({
                 </span>
               ))}
 
-              {sessionFiles.map(file => (
+              {sessionFiles.map(file => {
+                const isImage = file.format === 'image' && sessionId !== null;
+                const isAttachedForNext = pendingAttachments.includes(file.fileId);
+                return (
                 <span
                   key={file.fileId}
-                  className="inline-flex items-center gap-1.5 shrink-0 max-w-[210px] pl-2 pr-1 py-0.5 rounded-[6px] border border-[var(--hh-link-border)] bg-[var(--hh-link-bg)] hover:bg-[var(--hh-link-bg-hover)] text-[12px] text-[var(--hh-link)] transition-colors"
+                  className={clsx(
+                    'inline-flex items-center gap-1.5 shrink-0 max-w-[220px] pl-1.5 pr-1 py-0.5 rounded-[6px] border text-[12px] transition-colors',
+                    isAttachedForNext
+                      ? 'border-[var(--hh-accent-border)] bg-[var(--hh-accent-soft)] text-[var(--hh-accent)]'
+                      : 'border-[var(--hh-link-border)] bg-[var(--hh-link-bg)] hover:bg-[var(--hh-link-bg-hover)] text-[var(--hh-link)]',
+                  )}
                 >
-                  <FileTypeIcon
-                    path={file.workspaceRelPath ?? file.originalName}
-                    className="w-3 h-3 text-[var(--hh-link)] shrink-0 opacity-90"
-                  />
+                  {isImage ? (
+                    <img
+                      src={sessionFileContentUrl(sessionId, file.fileId)}
+                      alt={file.originalName}
+                      className="w-4 h-4 rounded-[3px] object-cover shrink-0 border border-[var(--hh-border)]"
+                    />
+                  ) : (
+                    <FileTypeIcon
+                      path={file.workspaceRelPath ?? file.originalName}
+                      className="w-3 h-3 shrink-0 opacity-90"
+                    />
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -873,7 +970,7 @@ export function Composer({
                       else openWorkbenchTab(sessionId, 'sources');
                     }}
                     className="font-mono text-[12px] font-medium truncate hover:underline cursor-pointer"
-                    title={`${file.workspaceRelPath ?? file.originalName} · ${formatBytes(file.sizeBytes)} · 点击在工作区预览`}
+                    title={`${file.workspaceRelPath ?? file.originalName} · ${formatBytes(file.sizeBytes)}${isAttachedForNext ? ' · 随本条消息发送' : ''}`}
                   >
                     {file.originalName}
                   </button>
@@ -882,14 +979,16 @@ export function Composer({
                     aria-label={`移除 ${file.originalName}`}
                     onClick={() => {
                       if (!sessionId) return;
+                      setPendingAttachments(prev => prev.filter(id => id !== file.fileId));
                       void deleteSessionFile(sessionId, file.fileId).then(() => onFilesChanged()).catch(() => {});
                     }}
-                    className="p-0.5 rounded hover:bg-[var(--hh-link-bg-hover)] text-[var(--hh-link)] opacity-65 hover:opacity-100 cursor-pointer shrink-0 transition-opacity"
+                    className="p-0.5 rounded hover:bg-[var(--hh-link-bg-hover)] opacity-65 hover:opacity-100 cursor-pointer shrink-0 transition-opacity"
                   >
                     <X className="w-3 h-3" />
                   </button>
                 </span>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -903,6 +1002,7 @@ export function Composer({
               value={text}
               onChange={e => {
                 setText(e.target.value);
+                if (sessionId) setStoredDraft(sessionId, e.target.value);
                 syncTriggers(e.target.value, e.target.selectionStart ?? e.target.value.length);
               }}
               onKeyDown={handleKeyDown}
@@ -962,7 +1062,7 @@ export function Composer({
                     >
                       <span className="font-mono truncate max-w-[128px]">{settings.provider.model}</span>
                       <span className="text-[var(--hh-text-tertiary)] hidden @[420px]:inline shrink-0">
-                        · {settings.provider.reasoningEffort === 'low' ? '低' : settings.provider.reasoningEffort === 'high' ? '高' : '最大'}
+                        · {settings.provider.reasoningEffort === 'low' ? '低' : settings.provider.reasoningEffort === 'medium' ? '中' : settings.provider.reasoningEffort === 'high' ? '高' : '最大'}
                       </span>
                       <ChevronDown className="w-3 h-3 text-[var(--hh-text-tertiary)] shrink-0" />
                     </button>
@@ -1024,6 +1124,68 @@ export function Composer({
                           <span>配置模型与密钥</span>
                         </button>
                       </div>
+                    </Popover.Content>
+                  </Popover.Portal>
+                </Popover.Root>
+              )}
+
+              {/* 4-Tier Permission Mode Switcher */}
+              {sessionId && (
+                <Popover.Root open={permPopoverOpen} onOpenChange={setPermPopoverOpen}>
+                  <Popover.Trigger asChild>
+                    <button
+                      type="button"
+                      data-permission-mode-switcher
+                      data-permission-mode={currentPermMode}
+                      title={`当前权限模式：${currentPermMeta.label} — ${currentPermMeta.desc}`}
+                      className={clsx(
+                        'inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] cursor-pointer shrink-0 transition-colors hover:bg-[var(--hh-bg-hover)]',
+                        currentPermMode === 'plan'
+                          ? 'text-[var(--hh-link)]'
+                          : currentPermMode === 'sandbox-auto'
+                            ? 'text-[var(--hh-warn)]'
+                            : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)]',
+                      )}
+                    >
+                      <Shield className="w-3.5 h-3.5 shrink-0" />
+                      <span className="hidden @[440px]:inline">{currentPermMeta.shortLabel}</span>
+                    </button>
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Content
+                      align="start"
+                      sideOffset={8}
+                      className="z-50 w-[264px] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] p-2 shadow-[var(--hh-shadow-md)] space-y-1"
+                    >
+                      <div className="px-2 py-1 text-[11px] font-medium text-[var(--hh-text-tertiary)]">
+                        会话权限模式（4 档）
+                      </div>
+                      {PERMISSION_MODES.map(m => {
+                        const active = currentPermMode === m.id;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            data-permission-option={m.id}
+                            onClick={() => {
+                              setPermPopoverOpen(false);
+                              void setPermissionMode(m.id).catch(err => setError(describeError(err)));
+                            }}
+                            className={clsx(
+                              'w-full text-left px-2 py-1.5 rounded-[6px] cursor-pointer transition-colors flex items-start justify-between gap-2',
+                              active
+                                ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)]'
+                                : 'text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] hover:text-[var(--hh-text-primary)]',
+                            )}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[12px] font-medium">{m.label}</div>
+                              <div className="text-[11px] text-[var(--hh-text-tertiary)] leading-snug">{m.desc}</div>
+                            </div>
+                            {active && <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--hh-accent)]" />}
+                          </button>
+                        );
+                      })}
                     </Popover.Content>
                   </Popover.Portal>
                 </Popover.Root>

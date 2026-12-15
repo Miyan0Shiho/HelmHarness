@@ -1,6 +1,7 @@
 /* HelmHarness v0.4.0 — Monochrome Precision Instrument Tokens (Option A) */
 
 :root {
+  color-scheme: light;
   /* Surface Hierarchy — Clean Neutral Paper & Architectural Slate */
   --hh-bg-canvas: #ffffff;
   --hh-bg-surface: #ffffff;
@@ -84,6 +85,7 @@
 }
 
 :root[data-theme='dark'] {
+  color-scheme: dark;
   /* True 4-Tier Breathable Dark Slate (no pitch-black collapse) */
   --hh-bg-canvas: #111216;
   --hh-bg-subtle: #16181e;

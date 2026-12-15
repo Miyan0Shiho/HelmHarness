@@ -1,18 +1,20 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Activity, X } from 'lucide-react';
 import { clsx } from 'clsx';
-import { useUiStore, type WorkbenchTab } from '../../stores/ui-store.ts';
+import { DEFAULT_WORKBENCH, useUiStore, type WorkbenchTab } from '../../stores/ui-store.ts';
 import { clampPx, RIGHTBAR_MIN } from '../../lib/layout.ts';
 import { WorkspaceTab } from './WorkspaceTab.tsx';
 import { SourcesTab } from './SourcesTab.tsx';
 import { BrowserTab } from './BrowserTab.tsx';
 import { CheckpointsTab } from './CheckpointsTab.tsx';
 import { ObservabilityTab } from './ObservabilityTab.tsx';
+import { TasksTab } from './TasksTab.tsx';
 
 const PRIMARY_TABS: readonly { readonly id: Exclude<WorkbenchTab, 'observability'>; readonly label: string }[] = [
   { id: 'workspace', label: '工作区' },
   { id: 'sources', label: '来源' },
   { id: 'browser', label: '浏览器' },
+  { id: 'tasks', label: '终端' },
   { id: 'checkpoints', label: '恢复点' },
 ];
 
@@ -33,15 +35,38 @@ export function RightWorkbench({
   readonly maxWidth?: number;
   readonly onDraggingChange?: (dragging: boolean) => void;
 }) {
-  const workbench = useUiStore(s => s.getWorkbench(sessionId));
+  const workbench = useUiStore(s => s.workbenchBySession[sessionId] ?? DEFAULT_WORKBENCH);
   const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
   const setWorkbenchOpen = useUiStore(s => s.setWorkbenchOpen);
   const rightWidth = useUiStore(s => s.rightWidth);
   const setRightWidth = useUiStore(s => s.setRightWidth);
 
   const draggingRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const lastPrimaryTabRef = useRef<Exclude<WorkbenchTab, 'observability'>>('workspace');
   const [dragging, setDragging] = useState(false);
+
+  // Lazily mount tabs on first visit, then keep them mounted with CSS `hidden`
+  // so BrowserTab SSE/screencast & WorkspaceTab expanded tree never lose state on tab switch!
+  const [mountedTabs, setMountedTabs] = useState<Record<string, boolean>>(() => ({
+    [workbench.tab]: true,
+  }));
+
+  useEffect(() => {
+    setMountedTabs(prev => (prev[workbench.tab] ? prev : { ...prev, [workbench.tab]: true }));
+  }, [workbench.tab]);
+
+  useEffect(() => {
+    setMountedTabs({ [workbench.tab]: true });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   if (workbench.tab !== 'observability') {
     lastPrimaryTabRef.current = workbench.tab;
@@ -51,6 +76,7 @@ export function RightWorkbench({
 
   const startResize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
+    dragCleanupRef.current?.();
     draggingRef.current = true;
     setDragging(true);
     onDraggingChange?.(true);
@@ -63,15 +89,17 @@ export function RightWorkbench({
       const delta = startX - evt.clientX;
       setRightWidth(clampPx(startWidth + delta, RIGHTBAR_MIN, upperBound));
     };
-    const onUp = () => {
+    const cleanup = () => {
       draggingRef.current = false;
       setDragging(false);
       onDraggingChange?.(false);
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
   };
 
   return (
@@ -79,7 +107,6 @@ export function RightWorkbench({
       data-right-workbench
       className="relative h-full w-full flex flex-col bg-[var(--hh-bg-canvas)] border-l border-[var(--hh-border)]"
     >
-      {/* Docked Resize Handle along the left seam */}
       {!onCloseMobile && (
         <div
           onMouseDown={startResize}
@@ -98,9 +125,9 @@ export function RightWorkbench({
         </div>
       )}
 
-      {/* 4 Primary Tabs + Secondary Observability Icon Entry + Close */}
+      {/* Primary Tabs + Observability + Close */}
       <div className="h-11 px-3 border-b border-[var(--hh-border)] flex items-stretch justify-between gap-2 shrink-0">
-        <div className="flex-1 flex items-stretch gap-4 overflow-x-auto overflow-y-hidden no-scrollbar min-w-0">
+        <div className="flex-1 flex items-stretch gap-3.5 overflow-x-auto overflow-y-hidden no-scrollbar min-w-0">
           {PRIMARY_TABS.map(tab => {
             const active = workbench.tab === tab.id;
             return (
@@ -128,7 +155,6 @@ export function RightWorkbench({
           })}
         </div>
 
-        {/* Secondary Icon Controls: Observability & Close */}
         <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
@@ -158,15 +184,38 @@ export function RightWorkbench({
         </div>
       </div>
 
-      {/* Active Body */}
-      <div className="flex-1 min-h-0 overflow-hidden">
-        {workbench.tab === 'workspace' && <WorkspaceTab sessionId={sessionId} revision={revision} />}
-        {workbench.tab === 'sources' && (
-          <SourcesTab sessionId={sessionId} onFilesMutated={onFilesMutated} />
+      {/* Persistent Tab Bodies (hidden via CSS to preserve live SSE & tree state) */}
+      <div className="flex-1 min-h-0 overflow-hidden relative">
+        {mountedTabs.workspace && (
+          <div className={clsx('h-full w-full', workbench.tab !== 'workspace' && 'hidden')}>
+            <WorkspaceTab sessionId={sessionId} revision={revision} />
+          </div>
         )}
-        {workbench.tab === 'browser' && <BrowserTab sessionId={sessionId} />}
-        {workbench.tab === 'checkpoints' && <CheckpointsTab sessionId={sessionId} revision={revision} />}
-        {workbench.tab === 'observability' && <ObservabilityTab sessionId={sessionId} revision={revision} />}
+        {mountedTabs.sources && (
+          <div className={clsx('h-full w-full', workbench.tab !== 'sources' && 'hidden')}>
+            <SourcesTab sessionId={sessionId} onFilesMutated={onFilesMutated} />
+          </div>
+        )}
+        {mountedTabs.browser && (
+          <div className={clsx('h-full w-full', workbench.tab !== 'browser' && 'hidden')}>
+            <BrowserTab sessionId={sessionId} />
+          </div>
+        )}
+        {mountedTabs.tasks && (
+          <div className={clsx('h-full w-full', workbench.tab !== 'tasks' && 'hidden')}>
+            <TasksTab sessionId={sessionId} revision={revision} />
+          </div>
+        )}
+        {mountedTabs.checkpoints && (
+          <div className={clsx('h-full w-full', workbench.tab !== 'checkpoints' && 'hidden')}>
+            <CheckpointsTab sessionId={sessionId} revision={revision} />
+          </div>
+        )}
+        {mountedTabs.observability && (
+          <div className={clsx('h-full w-full', workbench.tab !== 'observability' && 'hidden')}>
+            <ObservabilityTab sessionId={sessionId} revision={revision} />
+          </div>
+        )}
       </div>
     </aside>
   );

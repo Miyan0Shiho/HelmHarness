@@ -4,7 +4,8 @@ import { clsx } from 'clsx';
 import { fetchObservability } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
 import type { ContextBreakdownTrace, SessionObservabilityView } from '../../api/types.ts';
-import { formatDuration, formatRunStatus, formatTokens } from '../../lib/format.ts';
+import { formatCny, formatDuration, formatRunStatus, formatTokens, formatUsd } from '../../lib/format.ts';
+import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { Badge } from '../ui/primitives.tsx';
 
 function ContextCapacitySection({ breakdown }: { readonly breakdown: ContextBreakdownTrace }) {
@@ -64,10 +65,18 @@ export function ObservabilityTab({
   readonly sessionId: string;
   readonly revision: number;
 }) {
-  const [data, setData] = useState<SessionObservabilityView | null>(null);
-  const [loading, setLoading] = useState(true);
+  const storeObs = useSessionsStore(s => (s.activeSessionId === sessionId ? s.sessionObservability : null));
+  const [data, setData] = useState<SessionObservabilityView | null>(storeObs);
+  const [loading, setLoading] = useState(storeObs === null);
   const [error, setError] = useState<string | null>(null);
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (storeObs) {
+      setData(storeObs);
+      setLoading(false);
+    }
+  }, [storeObs]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -154,23 +163,26 @@ export function ObservabilityTab({
           {/* 1. Hero Context Capacity Visualization */}
           {latestBreakdown && <ContextCapacitySection breakdown={latestBreakdown} />}
 
-          {/* 2. Breathable 3-Column Session KPI Strip */}
-          <section className="px-4 py-4 border-b border-[var(--hh-border)] grid grid-cols-3 gap-3">
+          {/* 2. Breathable KPI Strip: Usage, Cache, DeepSeek Cost & Tools (2×2 Grid) */}
+          <section className="px-4 py-4 border-b border-[var(--hh-border)] grid grid-cols-2 gap-x-4 gap-y-3.5">
             <div>
               <div className="text-[11px] text-[var(--hh-text-tertiary)]">累计用量</div>
-              <div className="mt-1 text-[16px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
+              <div className="mt-1 text-[15px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
                 {data.totals.providerReportedCalls > 0
                   ? formatTokens(data.totals.providerTotalTokens)
                   : formatTokens(data.totals.estimatedInputTokens + data.totals.estimatedOutputTokens)}
               </div>
               <div className="mt-0.5 text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
-                {data.totals.modelCalls} 次 · {data.totals.providerReportedCalls > 0 ? '实测' : '估算'}
+                {data.totals.modelCalls} 次
+                {data.totals.providerReasoningTokens
+                  ? ` · 思考 ${formatTokens(data.totals.providerReasoningTokens)}`
+                  : ` · ${data.totals.providerReportedCalls > 0 ? '实测' : '估算'}`}
               </div>
             </div>
 
             <div>
               <div className="text-[11px] text-[var(--hh-text-tertiary)]">缓存命中</div>
-              <div className="mt-1 text-[16px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
+              <div className="mt-1 text-[15px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
                 {data.totals.cacheHitRate !== null ? `${(data.totals.cacheHitRate * 100).toFixed(0)}%` : '—'}
               </div>
               <div className="mt-0.5 text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
@@ -179,8 +191,20 @@ export function ObservabilityTab({
             </div>
 
             <div>
+              <div className="text-[11px] text-[var(--hh-text-tertiary)]">估算费用</div>
+              <div className="mt-1 text-[15px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
+                {formatCny(data.totals.estimatedCostCny)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--hh-ok)] tabular-nums" title={data.totals.estimatedCostUsd ? `约 ${formatUsd(data.totals.estimatedCostUsd)}` : undefined}>
+                {data.totals.cacheSavingsUsd && data.totals.cacheSavingsUsd > 0
+                  ? `省 ${formatUsd(data.totals.cacheSavingsUsd)}`
+                  : formatUsd(data.totals.estimatedCostUsd)}
+              </div>
+            </div>
+
+            <div>
               <div className="text-[11px] text-[var(--hh-text-tertiary)]">工具 / 压缩</div>
-              <div className="mt-1 text-[16px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
+              <div className="mt-1 text-[15px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
                 {data.totals.toolCalls}
                 <span className="text-[12px] font-normal text-[var(--hh-text-tertiary)] mx-0.5">/</span>
                 {data.totals.compactionCount}

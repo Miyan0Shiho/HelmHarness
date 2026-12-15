@@ -1,0 +1,216 @@
+import { useCallback, useEffect, useState } from 'react';
+import { RefreshCw, Send, Square, Terminal } from 'lucide-react';
+import {
+  fetchSessionTaskOutput,
+  fetchSessionTasks,
+  sendSessionTaskInput,
+  stopSessionTask,
+} from '../../api/endpoints.ts';
+import { describeError } from '../../api/client.ts';
+import type { ProcessTaskView } from '../../api/types.ts';
+import { formatBytes, formatDateTime, isImeComposing } from '../../lib/format.ts';
+import { toast } from '../../stores/toast-store.ts';
+import { Badge, Button } from '../ui/primitives.tsx';
+
+export function TasksTab({
+  sessionId,
+  revision,
+}: {
+  readonly sessionId: string;
+  readonly revision: number;
+}) {
+  const [tasks, setTasks] = useState<ProcessTaskView[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [output, setOutput] = useState('');
+  const [stdinText, setStdinText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadTasks = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await fetchSessionTasks(sessionId, signal);
+      setTasks(res.tasks);
+      setSelectedId(prev => {
+        if (prev && res.tasks.some(t => t.id === prev)) return prev;
+        return res.tasks[0]?.id ?? null;
+      });
+      setError(null);
+    } catch (err) {
+      if (!signal?.aborted) setError(describeError(err));
+    }
+  }, [sessionId]);
+
+  const loadOutput = useCallback(async (taskId: string, signal?: AbortSignal) => {
+    try {
+      const res = await fetchSessionTaskOutput(sessionId, taskId, {
+        mode: 'tail',
+        limit: 65_536,
+        stripAnsi: true,
+        signal,
+      });
+      if (!signal?.aborted) {
+        setOutput(res.text);
+        setTasks(prev => prev.map(t => (t.id === taskId ? res.task : t)));
+      }
+    } catch (err) {
+      if (!signal?.aborted) setError(describeError(err));
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    void loadTasks(abort.signal);
+    return () => abort.abort();
+  }, [sessionId, revision, loadTasks]);
+
+  // Poll live tail while a task is running
+  const activeTask = tasks.find(t => t.id === selectedId) ?? null;
+  useEffect(() => {
+    if (!selectedId) {
+      setOutput('');
+      return;
+    }
+    const abort = new AbortController();
+    void loadOutput(selectedId, abort.signal);
+    if (activeTask?.status !== 'running') return () => abort.abort();
+    const timer = setInterval(() => {
+      void loadOutput(selectedId, abort.signal);
+    }, 1200);
+    return () => {
+      clearInterval(timer);
+      abort.abort();
+    };
+  }, [selectedId, activeTask?.status, loadOutput]);
+
+  const handleSendInput = async () => {
+    if (!selectedId || !stdinText) return;
+    setBusy(true);
+    try {
+      await sendSessionTaskInput(sessionId, selectedId, stdinText + '\n', false);
+      setStdinText('');
+      await loadOutput(selectedId);
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStop = async (taskId: string) => {
+    setBusy(true);
+    try {
+      await stopSessionTask(sessionId, taskId, 'SIGTERM');
+      toast.success('已终止后台任务');
+      await loadTasks();
+      await loadOutput(taskId);
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="h-full flex flex-col" data-tasks-tab>
+      <div className="px-4 py-2.5 border-b border-[var(--hh-border)] flex items-center justify-between shrink-0">
+        <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--hh-text-secondary)]">
+          <Terminal className="w-3.5 h-3.5" />
+          <span>后台进程 · {tasks.length}</span>
+        </span>
+        <button
+          type="button"
+          onClick={() => { void loadTasks(); if (selectedId) void loadOutput(selectedId); }}
+          title="刷新任务列表"
+          className="p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {error && <div role="alert" className="px-4 py-2 text-[12px] text-[var(--hh-err)]">{error}</div>}
+
+      {tasks.length === 0 ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-[12px] text-[var(--hh-text-tertiary)]">
+          <Terminal className="w-6 h-6 mb-2 opacity-40" />
+          <p className="m-0">当前会话暂无后台进程</p>
+          <p className="mt-1 text-[11px] opacity-75">Agent 启动开发服务器、监听构建或长跑测试时会显示在此处</p>
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col">
+          {/* Task list */}
+          <div className="max-h-40 overflow-y-auto border-b border-[var(--hh-border)] divide-y divide-[var(--hh-border)] shrink-0">
+            {tasks.map(task => {
+              const selected = task.id === selectedId;
+              const tone = task.status === 'running'
+                ? 'accent'
+                : task.status === 'completed'
+                  ? 'ok'
+                  : task.status === 'failed' || task.status === 'timed-out'
+                    ? 'err'
+                    : 'neutral';
+              return (
+                <div
+                  key={task.id}
+                  onClick={() => setSelectedId(task.id)}
+                  className={`px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                    selected ? 'bg-[var(--hh-bg-active)]' : 'hover:bg-[var(--hh-bg-hover)]'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-mono text-[12px] text-[var(--hh-text-primary)] truncate">{task.name}</div>
+                    <div className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
+                      {formatDateTime(task.startedAt)} · {formatBytes(task.totalOutputBytes)}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Badge tone={tone}>{task.status}</Badge>
+                    {task.status === 'running' && (
+                      <Button
+                        size="xs"
+                        variant="danger"
+                        disabled={busy}
+                        onClick={e => {
+                          e.stopPropagation();
+                          void handleStop(task.id);
+                        }}
+                      >
+                        <Square className="w-2.5 h-2.5 fill-current" />
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Live Tail Output */}
+          <div className="flex-1 min-h-0 overflow-auto bg-[var(--hh-code-bg)] p-3 font-mono text-[11.5px] leading-relaxed text-[var(--hh-text-primary)] whitespace-pre-wrap break-all">
+            {output || <span className="text-[var(--hh-text-tertiary)]">（暂无输出）</span>}
+          </div>
+
+          {/* Interactive Stdin */}
+          {activeTask?.status === 'running' && !activeTask.stdinClosed && (
+            <div className="p-2 border-t border-[var(--hh-border)] bg-[var(--hh-bg-surface)] flex items-center gap-1.5 shrink-0">
+              <input
+                type="text"
+                value={stdinText}
+                onChange={e => setStdinText(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !isImeComposing(e)) {
+                    e.preventDefault();
+                    void handleSendInput();
+                  }
+                }}
+                placeholder="发送标准输入 (Enter)…"
+                className="flex-1 h-7 px-2.5 rounded-[6px] border border-[var(--hh-border)] bg-[var(--hh-bg-canvas)] text-[12px] font-mono text-[var(--hh-text-primary)] focus:outline-none focus:border-[var(--hh-border-focus)]"
+              />
+              <Button size="xs" variant="primary" disabled={busy || !stdinText} onClick={() => { void handleSendInput(); }}>
+                <Send className="w-3 h-3" />
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

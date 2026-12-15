@@ -1,11 +1,112 @@
-export type ReasoningEffort = 'low' | 'high' | 'max';
+import type {
+  ApprovalResolutionAction,
+  GlobalDomainEvent,
+  PermissionMode,
+  PermissionRule,
+  SessionPermissionPolicy,
+} from '@helmharness/contracts';
+
+export type {
+  ApprovalResolutionAction,
+  GlobalDomainEvent,
+  PermissionMode,
+  PermissionRule,
+  SessionPermissionPolicy,
+};
+
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'max';
 
 export interface ProviderSettings {
   readonly baseUrl: string;
   readonly model: string;
+  readonly fastModel?: string;
   readonly reasoningEffort: ReasoningEffort;
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
+}
+
+export interface ModelTestResult {
+  readonly ok: boolean;
+  readonly latencyMs: number;
+  readonly models: readonly string[];
+  readonly error?: string;
+}
+
+export interface DeepSeekModelSpecView {
+  readonly id: string;
+  readonly label: string;
+  readonly description: string;
+  readonly contextWindow: number;
+  readonly maxOutputTokens: number;
+  readonly supportsVision: boolean;
+  readonly supportsThinking: boolean;
+  readonly supportsReasoningEffort: boolean;
+  readonly pricingUsdPerMillion?: {
+    readonly inputMiss: number;
+    readonly inputCacheHit: number;
+    readonly output: number;
+  };
+}
+
+export interface AvailableModelsView {
+  readonly source: 'live' | 'catalog';
+  readonly models: readonly DeepSeekModelSpecView[];
+  readonly error?: string;
+}
+
+export interface SessionBranchNode {
+  readonly sessionId: string;
+  readonly title: string | null;
+  readonly cwd: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly parentSessionId: string | null;
+  readonly forkMessageCount: number | null;
+  readonly messageCount: number;
+  readonly isCurrent: boolean;
+}
+
+export interface ProcessTaskView {
+  readonly id: string;
+  readonly name: string;
+  readonly command: string;
+  readonly cwd: string;
+  readonly pid: number | null;
+  readonly status: 'running' | 'completed' | 'failed' | 'stopped' | 'timed-out';
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly startedAt: number;
+  readonly endedAt: number | null;
+  readonly stdinClosed: boolean;
+  readonly totalOutputBytes: number;
+  readonly storedOutputBytes: number;
+  readonly discardedOutputBytes: number;
+  readonly error: string | null;
+  readonly pty: boolean;
+  readonly cols: number | null;
+  readonly rows: number | null;
+}
+
+export interface WorkspaceGitFile {
+  readonly path: string;
+  readonly indexStatus: string;
+  readonly worktreeStatus: string;
+  readonly status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflicted';
+}
+
+export interface WorkspaceGitView {
+  readonly isGitRepo: boolean;
+  readonly branch: string | null;
+  readonly files: readonly WorkspaceGitFile[];
+  readonly diff?: string;
+  readonly diffTruncated?: boolean;
+}
+
+export interface WorkspaceGrepResult {
+  readonly query: string;
+  readonly matches: readonly { readonly path: string; readonly line: number; readonly text: string }[];
+  readonly truncated: boolean;
+  readonly skippedBinaryFiles: number;
 }
 
 export interface SettingsView {
@@ -67,7 +168,12 @@ export interface UserMessageOrigin {
 }
 
 export type HistoryMessage =
-  | { readonly role: 'user'; readonly content: string; readonly origin?: UserMessageOrigin }
+  | {
+    readonly role: 'user';
+    readonly content: string;
+    readonly contentBlocks?: readonly ToolContentBlock[];
+    readonly origin?: UserMessageOrigin;
+  }
   | {
     readonly role: 'assistant';
     readonly content: string;
@@ -385,8 +491,12 @@ export interface RunObservabilityTotals {
   readonly providerPromptTokens: number;
   readonly providerCompletionTokens: number;
   readonly providerTotalTokens: number;
+  readonly providerReasoningTokens?: number | null;
   readonly providerCachedPromptTokens: number | null;
   readonly cacheHitRate: number | null;
+  readonly estimatedCostUsd?: number | null;
+  readonly estimatedCostCny?: number | null;
+  readonly cacheSavingsUsd?: number | null;
   readonly estimatedInputTokens: number;
   readonly estimatedOutputTokens: number;
   readonly totalLatencyMs: number;
@@ -432,6 +542,10 @@ export interface ModelCallTrace {
   readonly cachedPromptTokens: number | null;
   readonly cacheMissPromptTokens: number | null;
   readonly cacheHitRate: number | null;
+  readonly reasoningTokens?: number | null;
+  readonly estimatedCostUsd?: number | null;
+  readonly estimatedCostCny?: number | null;
+  readonly cacheSavingsUsd?: number | null;
   readonly contextBreakdown: ContextBreakdownTrace | null;
 }
 

@@ -209,10 +209,16 @@ export function formatDesktopMode(mode: string): { label: string; tone: 'ok' | '
 const TOOL_LABELS: Readonly<Record<string, string>> = {
   read_file: '读取',
   write_file: '写入',
+  edit: '编辑',
   edit_file: '编辑',
+  delete_file: '删除文件',
+  move_file: '移动文件',
   apply_patch: '应用补丁',
+  list: '浏览目录',
   list_dir: '浏览目录',
+  glob: '查找文件',
   search_files: '查找文件',
+  grep: '检索文本',
   grep_search: '检索文本',
   run_shell: '运行命令',
   shell: '运行命令',
@@ -222,15 +228,20 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   task_wait: '等待任务完成',
   task_stop: '停止后台任务',
   task_list: '查看后台任务',
+  task_resize: '调整终端尺寸',
   run_code: '执行代码编排',
   skill: '启用技能',
   read_image: '查看图片',
+  list_session_files: '查看会话附件',
   web_search: '搜索网页',
   web_fetch: '读取网页',
   lsp_definition: '跳转定义',
   lsp_references: '查找引用',
   lsp_implementation: '查找实现',
   lsp_hover: '查看类型',
+  lsp_diagnostics: '代码诊断',
+  lsp_document_symbols: '文档符号',
+  lsp_workspace_symbols: '工作区符号',
   create_goal: '创建目标',
   update_goal: '更新目标',
   complete_goal: '完成目标',
@@ -245,6 +256,27 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   artifact_publish: '发布成果',
   ask_user: '向你询问',
 };
+
+/** Reliable IME guard across macOS Safari/Chrome/WebKit (handles keyCode === 229). */
+export function isImeComposing(event: { nativeEvent?: KeyboardEvent; isComposing?: boolean; keyCode?: number }): boolean {
+  const native = event.nativeEvent ?? event;
+  return Boolean(native.isComposing || (native as KeyboardEvent).keyCode === 229);
+}
+
+export function formatUsd(usd: number | null | undefined): string {
+  if (usd == null || !Number.isFinite(usd)) return '—';
+  if (usd === 0) return '$0.00';
+  if (usd < 0.001) return `$${usd.toFixed(5)}`;
+  if (usd < 0.1) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(3)}`;
+}
+
+export function formatCny(cny: number | null | undefined): string {
+  if (cny == null || !Number.isFinite(cny)) return '—';
+  if (cny === 0) return '¥0.00';
+  if (cny < 0.01) return `¥${cny.toFixed(4)}`;
+  return `¥${cny.toFixed(3)}`;
+}
 
 export function friendlyToolName(name: string): string {
   if (TOOL_LABELS[name]) return TOOL_LABELS[name];
@@ -322,7 +354,7 @@ export function describeToolCall(name: string, input: unknown): SemanticToolDisp
     };
   }
 
-  if (name === 'edit_file') {
+  if (name === 'edit' || name === 'edit_file') {
     const oldStr = typeof rec.oldText === 'string' ? rec.oldText : typeof rec.old_text === 'string' ? rec.old_text : typeof rec.target === 'string' ? rec.target : null;
     const newStr = typeof rec.newText === 'string' ? rec.newText : typeof rec.new_text === 'string' ? rec.new_text : typeof rec.replacement === 'string' ? rec.replacement : null;
     const preview = oldStr !== null || newStr !== null

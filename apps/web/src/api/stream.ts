@@ -1,4 +1,4 @@
-import type { StoredRuntimeEvent } from './types.ts';
+import type { GlobalDomainEvent, StoredRuntimeEvent } from './types.ts';
 
 export interface SessionStreamHandle {
   close(): void;
@@ -13,12 +13,14 @@ export function openSessionStream(options: {
   readonly afterSeq: number;
   readonly onRecord: (record: StoredRuntimeEvent) => void;
   readonly onStatus?: (status: 'connecting' | 'connected' | 'reconnecting') => void;
+  readonly onReconnected?: () => void;
 }): SessionStreamHandle {
   let closed = false;
   let cursor = options.afterSeq;
   let source: EventSource | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
+  let everConnected = false;
 
   const connect = () => {
     if (closed) return;
@@ -29,8 +31,11 @@ export function openSessionStream(options: {
 
     es.onopen = () => {
       if (closed || source !== es) return;
+      const wasReconnect = everConnected && attempt > 0;
+      everConnected = true;
       attempt = 0;
       options.onStatus?.('connected');
+      if (wasReconnect) options.onReconnected?.();
     };
 
     es.addEventListener('record', evt => {
@@ -53,6 +58,65 @@ export function openSessionStream(options: {
       attempt += 1;
       const delay = Math.min(4000, 350 * Math.pow(1.6, Math.min(attempt, 5)));
       options.onStatus?.('reconnecting');
+      timer = setTimeout(connect, delay);
+    };
+  };
+
+  connect();
+
+  return {
+    close() {
+      closed = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (source !== null) {
+        source.close();
+        source = null;
+      }
+    },
+  };
+}
+
+/**
+ * Subscribes to the global domain event channel `/api/stream` so multi-tab
+ * session lists, questions, goals, files, checkpoints, and permissions sync in real time.
+ */
+export function openGlobalStream(options: {
+  readonly onEvent: (event: GlobalDomainEvent) => void;
+}): SessionStreamHandle {
+  let closed = false;
+  let source: EventSource | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let attempt = 0;
+
+  const connect = () => {
+    if (closed) return;
+    const es = new EventSource('/api/stream');
+    source = es;
+
+    es.onopen = () => {
+      if (closed || source !== es) return;
+      attempt = 0;
+    };
+
+    es.addEventListener('domain', evt => {
+      if (closed || source !== es) return;
+      try {
+        const parsed = JSON.parse((evt as MessageEvent<string>).data) as GlobalDomainEvent;
+        options.onEvent(parsed);
+      } catch {
+        // Ignore malformed frame.
+      }
+    });
+
+    es.onerror = () => {
+      if (closed || source !== es) return;
+      es.close();
+      source = null;
+      attempt += 1;
+      const delay = Math.min(5000, 500 * Math.pow(1.6, Math.min(attempt, 5)));
       timer = setTimeout(connect, delay);
     };
   };

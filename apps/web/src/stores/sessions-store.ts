@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import {
   cancelSession,
   compactSession,
+  controlGoal,
+  createGoal,
   createSession,
   deleteSession,
   fetchCheckpoints,
@@ -10,30 +12,39 @@ import {
   fetchPendingQuestions,
   fetchSession,
   fetchSessionArtifacts,
+  fetchSessionBranches,
   fetchSessionFiles,
   fetchSessionInstructions,
+  fetchSessionPermissions,
   fetchSessions,
   fetchWorkflow,
   renameSession,
   resolveApproval,
   resolveQuestionPrompt,
+  rewindSession,
   steerSession,
   submitMessage,
+  updateSessionPermissions,
 } from '../api/endpoints.ts';
 import { describeError } from '../api/client.ts';
-import { openSessionStream, type SessionStreamHandle } from '../api/stream.ts';
+import { openGlobalStream, openSessionStream, type SessionStreamHandle } from '../api/stream.ts';
 import type {
   ApprovalRequest,
+  ApprovalResolutionAction,
   CompactionCheckpoint,
   ContextBudgetSnapshot,
+  GlobalDomainEvent,
   GoalView,
   HistoryMessage,
   PendingQuestionPrompt,
+  PermissionMode,
   QuestionAnswerItem,
   SessionActivity,
   SessionArtifactRecord,
+  SessionBranchNode,
   SessionFileRecord,
   SessionObservabilityView,
+  SessionPermissionPolicy,
   SessionRecord,
   StageCheckpointView,
   StoredRuntimeEvent,
@@ -57,6 +68,7 @@ export interface LiveToolEntry {
   readonly status: 'running' | 'done' | 'error';
   readonly startedAt: number;
   readonly finishedAt: number | null;
+  readonly progress?: string;
   readonly message?: Extract<HistoryMessage, { role: 'tool' }>;
   readonly subcalls: readonly LiveSubcall[];
 }
@@ -80,6 +92,40 @@ function writeStoredSessionId(id: string | null): void {
   } catch { /* ignore */ }
 }
 
+function maybeNotifyBackground(title: string, body: string): void {
+  if (typeof document === 'undefined' || !document.hidden) return;
+  try {
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      new Notification(title, { body });
+    }
+  } catch { /* ignore */ }
+}
+
+function hydrateBudgetFromObservability(obs: SessionObservabilityView | null): ContextBudgetSnapshot | null {
+  if (!obs) return null;
+  for (let r = obs.runs.length - 1; r >= 0; r -= 1) {
+    const run = obs.runs[r]!;
+    for (let c = run.modelCalls.length - 1; c >= 0; c -= 1) {
+      const cb = run.modelCalls[c]?.contextBreakdown;
+      if (cb) {
+        return {
+          projectionTokens: cb.historyTokens,
+          instructionTokens: cb.instructionTokens + cb.memoryTokens,
+          baseSystemTokens: cb.baseSystemTokens,
+          additionalInstructionTokens: cb.memoryTokens,
+          toolTokens: cb.toolTokens,
+          inputTokens: cb.totalInputTokens,
+          availableInputTokens: cb.availableInputTokens,
+          contextWindowTokens: cb.contextWindowTokens,
+          reservedOutputTokens: cb.reservedOutputTokens,
+          safetyMarginTokens: cb.safetyMarginTokens,
+        };
+      }
+    }
+  }
+  return null;
+}
+
 interface SessionsState {
   sessions: SessionRecord[];
   sessionsLoading: boolean;
@@ -91,8 +137,11 @@ interface SessionsState {
   pendingQuestions: PendingQuestionPrompt[];
   sessionSkills: string[];
   activity: SessionActivity;
+  activeCompactionId: string | null;
   workflow: WorkflowView | null;
   goal: GoalView | null;
+  sessionPermissions: SessionPermissionPolicy | null;
+  sessionBranches: SessionBranchNode[];
   sessionFiles: SessionFileRecord[];
   sessionArtifacts: SessionArtifactRecord[];
   sessionCheckpoints: StageCheckpointView[];
@@ -102,7 +151,7 @@ interface SessionsState {
   loadingSession: boolean;
   sessionError: string | null;
 
-  // Live streaming state for the currently active turn
+  // Live streaming state (consumed by leaf StreamingTurn component — NEVER by <App>)
   streamingContent: string;
   streamingReasoning: string;
   liveTools: Record<string, LiveToolEntry>;
@@ -110,40 +159,80 @@ interface SessionsState {
   compactionBanner: CompactionBanner | null;
   steerNotice: string | null;
   lastRunError: string | null;
-  /** Bumped on terminal events / file mutations so right workbench panels can refresh cleanly */
   workbenchRevision: number;
+  attentionBadge: number;
 
+  startGlobalSync: () => () => void;
+  clearAttentionBadge: () => void;
   loadSessions: (autoSelect?: boolean) => Promise<void>;
   selectSession: (sessionId: string | null) => Promise<void>;
   refreshActiveSession: () => Promise<void>;
   refreshSessionFiles: () => Promise<void>;
+  refreshSessionArtifacts: () => Promise<void>;
   refreshCheckpoints: () => Promise<void>;
   refreshPendingQuestions: () => Promise<void>;
   refreshGoal: () => Promise<void>;
+  refreshPermissions: () => Promise<void>;
+  refreshBranches: () => Promise<void>;
   createNewSession: (input: { cwd?: string; title?: string }) => Promise<SessionRecord>;
   renameActiveOrTargetSession: (sessionId: string, title: string) => Promise<SessionRecord>;
   deleteTargetSession: (sessionId: string) => Promise<void>;
-  sendPrompt: (text: string, skills?: readonly string[]) => Promise<void>;
-  sendSteer: (text: string) => Promise<void>;
+  sendPrompt: (text: string, options?: { skills?: readonly string[]; attachments?: readonly string[] }) => Promise<void>;
+  sendSteer: (text: string, skills?: readonly string[]) => Promise<void>;
   stopActive: () => Promise<void>;
   triggerCompaction: () => Promise<void>;
-  decideApproval: (approvalId: string, decision: 'approve' | 'deny', reason?: string) => Promise<void>;
+  setPermissionMode: (mode: PermissionMode) => Promise<void>;
+  removePermissionRule: (ruleId: string) => Promise<void>;
+  decideApproval: (
+    approvalId: string,
+    decision: ApprovalResolutionAction,
+    options?: { reason?: string; rulePattern?: string },
+  ) => Promise<void>;
   answerQuestion: (
     questionId: string,
     body:
       | { readonly action: 'answer'; readonly answers: readonly QuestionAnswerItem[] }
       | { readonly action: 'dismiss'; readonly note?: string },
   ) => Promise<void>;
+  createSessionGoal: (objective: string, maxRounds?: number) => Promise<void>;
+  cancelSessionGoal: (goalId: string, reason?: string) => Promise<void>;
+  rewindToTurn: (input: {
+    messageCount: number;
+    newPrompt?: string;
+    attachments?: readonly string[];
+    skills?: readonly string[];
+    title?: string;
+  }) => Promise<SessionRecord>;
   clearCompactionBanner: () => void;
   clearSteerNotice: () => void;
 }
 
 let activeStream: SessionStreamHandle | null = null;
+let globalStream: SessionStreamHandle | null = null;
 let loadAbort: AbortController | null = null;
 let loadGeneration = 0;
 let expectedCompactionId: string | null = null;
 
+// rAF batching buffer for high-frequency token deltas (caps UI updates to 60fps)
+let pendingContentDelta = '';
+let pendingReasoningDelta = '';
+let pendingDeltaSessionId: string | null = null;
+let pendingDeltaSeq = 0;
+let deltaRaf: number | null = null;
+
+function clearDeltaBuffer(): void {
+  pendingContentDelta = '';
+  pendingReasoningDelta = '';
+  pendingDeltaSessionId = null;
+  pendingDeltaSeq = 0;
+  if (deltaRaf !== null) {
+    cancelAnimationFrame(deltaRaf);
+    deltaRaf = null;
+  }
+}
+
 function closeStream(): void {
+  clearDeltaBuffer();
   if (activeStream !== null) {
     activeStream.close();
     activeStream = null;
@@ -151,11 +240,54 @@ function closeStream(): void {
 }
 
 export const useSessionsStore = create<SessionsState>((set, get) => {
+  const flushDeltas = () => {
+    deltaRaf = null;
+    const sessionId = pendingDeltaSessionId;
+    const content = pendingContentDelta;
+    const reasoning = pendingReasoningDelta;
+    const seq = pendingDeltaSeq;
+    pendingContentDelta = '';
+    pendingReasoningDelta = '';
+    pendingDeltaSessionId = null;
+    pendingDeltaSeq = 0;
+    if (!sessionId || (!content && !reasoning)) return;
+    set(prev => {
+      if (prev.activeSessionId !== sessionId) return prev;
+      return {
+        lastSeq: Math.max(prev.lastSeq, seq),
+        ...(content ? { streamingContent: prev.streamingContent + content } : {}),
+        ...(reasoning ? { streamingReasoning: prev.streamingReasoning + reasoning } : {}),
+      };
+    });
+  };
+
   const applyStreamRecord = (sessionId: string, record: StoredRuntimeEvent) => {
     const state = get();
     if (state.activeSessionId !== sessionId) return;
-    if (record.seq <= state.lastSeq) return;
+    const effectiveSeq = Math.max(state.lastSeq, pendingDeltaSessionId === sessionId ? pendingDeltaSeq : 0);
+    if (record.seq <= effectiveSeq) return;
     const event = record.event;
+
+    // Fast path: batch assistant.delta tokens into animation frames
+    if (event.type === 'assistant.delta') {
+      if (pendingDeltaSessionId !== null && pendingDeltaSessionId !== sessionId) {
+        clearDeltaBuffer();
+      }
+      pendingDeltaSessionId = sessionId;
+      pendingDeltaSeq = record.seq;
+      if (event.channel === 'content') pendingContentDelta += event.text;
+      else pendingReasoningDelta += event.text;
+      if (deltaRaf === null) {
+        deltaRaf = requestAnimationFrame(flushDeltas);
+      }
+      return;
+    }
+
+    // Flush any buffered deltas before applying structural events so ordering stays exact
+    if (deltaRaf !== null) {
+      cancelAnimationFrame(deltaRaf);
+      flushDeltas();
+    }
 
     set(prev => {
       if (prev.activeSessionId !== sessionId || record.seq <= prev.lastSeq) return prev;
@@ -166,18 +298,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           next.messages = [...prev.messages, event.message];
           next.steerNotice = null;
           next.lastRunError = null;
+          next.liveTools = {};
           break;
         }
         case 'steering.queued': {
           next.steerNotice = '已接收纠正要求，当前步骤完成后立即应用。';
-          break;
-        }
-        case 'assistant.delta': {
-          if (event.channel === 'content') {
-            next.streamingContent = prev.streamingContent + event.text;
-          } else {
-            next.streamingReasoning = prev.streamingReasoning + event.text;
-          }
           break;
         }
         case 'message.assistant': {
@@ -283,6 +408,10 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           if (prev.activity.kind === 'run') {
             next.activity = { kind: 'run', run: { ...prev.activity.run, status: 'awaiting_approval' } };
           }
+          if (typeof document !== 'undefined' && document.hidden) {
+            next.attentionBadge = prev.attentionBadge + 1;
+            maybeNotifyBackground('HelmHarness 需要审批', `工具 ${event.toolName} 等待您的确认`);
+          }
           break;
         }
         case 'approval.resolved': {
@@ -306,6 +435,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
             };
           } else {
             next.activity = { kind: 'idle' };
+            next.activeCompactionId = null;
             next.streamingContent = '';
             next.streamingReasoning = '';
             next.steerNotice = null;
@@ -317,12 +447,20 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
             } else if (event.status === 'cancelled') {
               next.lastRunError = null;
             }
+            if (typeof document !== 'undefined' && document.hidden && event.status === 'completed') {
+              next.attentionBadge = prev.attentionBadge + 1;
+              maybeNotifyBackground('HelmHarness 任务完成', prev.activeSession?.title ?? '当前会话已完成回复');
+            }
           }
           break;
         }
         case 'compaction.started': {
           expectedCompactionId = event.compactionId;
-          next.activity = { kind: 'compaction', compactionId: event.compactionId };
+          next.activeCompactionId = event.compactionId;
+          // Preserve active run state if this is an auto_budget compaction mid-run!
+          if (prev.activity.kind !== 'run') {
+            next.activity = { kind: 'compaction', compactionId: event.compactionId };
+          }
           next.compactionBanner = {
             compactionId: event.compactionId,
             tone: 'running',
@@ -332,6 +470,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         }
         case 'compaction.completed': {
           next.checkpoint = event.checkpoint;
+          next.activeCompactionId = null;
           if (prev.activity.kind === 'compaction') next.activity = { kind: 'idle' };
           if (expectedCompactionId === null || expectedCompactionId === event.compactionId) {
             next.compactionBanner = {
@@ -345,6 +484,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           break;
         }
         case 'compaction.skipped': {
+          next.activeCompactionId = null;
           if (prev.activity.kind === 'compaction') next.activity = { kind: 'idle' };
           if (expectedCompactionId === null || expectedCompactionId === event.compactionId) {
             next.compactionBanner = {
@@ -357,6 +497,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           break;
         }
         case 'compaction.failed': {
+          next.activeCompactionId = null;
           if (prev.activity.kind === 'compaction') next.activity = { kind: 'idle' };
           if (expectedCompactionId === null || expectedCompactionId === event.compactionId) {
             next.compactionBanner = {
@@ -369,6 +510,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           break;
         }
         case 'compaction.cancelled': {
+          next.activeCompactionId = null;
           if (prev.activity.kind === 'compaction') next.activity = { kind: 'idle' };
           if (expectedCompactionId === null || expectedCompactionId === event.compactionId) {
             next.compactionBanner = {
@@ -381,10 +523,22 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           break;
         }
       }
+      // Handle live shell progress events transparently (typed loosely for forward compat)
+      const rawType = (event as { type: string }).type;
+      if (rawType === 'tool.progress') {
+        const pEvt = event as unknown as { toolCallId: string; text: string };
+        const existing = prev.liveTools[pEvt.toolCallId];
+        if (existing) {
+          const combined = ((existing.progress ?? '') + pEvt.text).slice(-4000);
+          next.liveTools = {
+            ...prev.liveTools,
+            [pEvt.toolCallId]: { ...existing, progress: combined },
+          };
+        }
+      }
       return next;
     });
 
-    // Authoritative resync after terminal run status so partial interrupted messages / updated timestamps sync cleanly
     if (event.type === 'tool.started' && event.toolName === 'ask_user') {
       void get().refreshPendingQuestions();
     }
@@ -403,6 +557,75 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     }
   };
 
+  const handleGlobalEvent = (ev: GlobalDomainEvent) => {
+    const activeId = get().activeSessionId;
+    switch (ev.type) {
+      case 'session.created':
+      case 'session.updated':
+        void get().loadSessions(false);
+        if (activeId) void get().refreshBranches();
+        break;
+      case 'session.deleted':
+        set(state => ({
+          sessions: state.sessions.filter(s => s.sessionId !== ev.sessionId),
+        }));
+        if (activeId === ev.sessionId) {
+          const nextId = get().sessions[0]?.sessionId ?? null;
+          void get().selectSession(nextId);
+        }
+        break;
+      case 'question.asked':
+        if (ev.sessionId === activeId) {
+          void get().refreshPendingQuestions();
+          if (typeof document !== 'undefined' && document.hidden) {
+            set(prev => ({ attentionBadge: prev.attentionBadge + 1 }));
+            maybeNotifyBackground('HelmHarness 等待回答', '助手提出了一个需要确认的问题');
+          }
+        }
+        break;
+      case 'question.resolved':
+        if (ev.sessionId === activeId) {
+          set(prev => ({
+            pendingQuestions: prev.pendingQuestions.filter(q => q.questionId !== ev.questionId),
+          }));
+        }
+        break;
+      case 'goal.changed':
+        if (ev.sessionId === activeId) void get().refreshGoal();
+        break;
+      case 'files.changed':
+        if (ev.sessionId === activeId) void get().refreshSessionFiles();
+        break;
+      case 'artifacts.changed':
+        if (ev.sessionId === activeId) void get().refreshSessionArtifacts();
+        break;
+      case 'checkpoints.changed':
+        if (ev.sessionId === activeId) void get().refreshCheckpoints();
+        break;
+      case 'permissions.changed':
+        if (ev.sessionId === activeId) void get().refreshPermissions();
+        break;
+      case 'workspace.changed':
+        if (ev.sessionId === activeId) {
+          set(prev => ({ workbenchRevision: prev.workbenchRevision + 1 }));
+        }
+        break;
+      case 'skills.changed':
+        if (ev.sessionId === activeId) {
+          void fetchSessionInstructions(ev.sessionId)
+            .then(instr => {
+              if (get().activeSessionId === ev.sessionId) {
+                set({ sessionSkills: instr.skills.map(s => s.name) });
+              }
+            })
+            .catch(() => {});
+        }
+        break;
+      default:
+        break;
+    }
+  };
+
   return {
     sessions: [],
     sessionsLoading: true,
@@ -414,8 +637,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     pendingQuestions: [],
     sessionSkills: [],
     activity: { kind: 'idle' },
+    activeCompactionId: null,
     workflow: null,
     goal: null,
+    sessionPermissions: null,
+    sessionBranches: [],
     sessionFiles: [],
     sessionArtifacts: [],
     sessionCheckpoints: [],
@@ -432,6 +658,23 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     steerNotice: null,
     lastRunError: null,
     workbenchRevision: 0,
+    attentionBadge: 0,
+
+    startGlobalSync() {
+      if (globalStream === null) {
+        globalStream = openGlobalStream({ onEvent: handleGlobalEvent });
+      }
+      return () => {
+        if (globalStream !== null) {
+          globalStream.close();
+          globalStream = null;
+        }
+      };
+    },
+
+    clearAttentionBadge() {
+      if (get().attentionBadge > 0) set({ attentionBadge: 0 });
+    },
 
     async loadSessions(autoSelect = true) {
       try {
@@ -471,8 +714,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           pendingQuestions: [],
           sessionSkills: [],
           activity: { kind: 'idle' },
+          activeCompactionId: null,
           workflow: null,
           goal: null,
+          sessionPermissions: null,
+          sessionBranches: [],
           sessionFiles: [],
           sessionArtifacts: [],
           sessionCheckpoints: [],
@@ -494,8 +740,25 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
 
       const abort = new AbortController();
       loadAbort = abort;
+      // Clear previous session data immediately to eliminate cross-session ghosting
       set({
         activeSessionId: sessionId,
+        activeSession: null,
+        messages: [],
+        checkpoint: null,
+        approvals: [],
+        pendingQuestions: [],
+        activity: { kind: 'idle' },
+        activeCompactionId: null,
+        workflow: null,
+        goal: null,
+        sessionPermissions: null,
+        sessionBranches: [],
+        sessionFiles: [],
+        sessionArtifacts: [],
+        sessionCheckpoints: [],
+        sessionObservability: null,
+        lastSeq: 0,
         loadingSession: true,
         sessionError: null,
         streamingContent: '',
@@ -508,7 +771,19 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       });
 
       try {
-        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes, obsView, questionsRes, instrView] = await Promise.all([
+        const [
+          view,
+          workflow,
+          goal,
+          filesRes,
+          artifactsRes,
+          checkpointsRes,
+          obsView,
+          questionsRes,
+          instrView,
+          permissionsView,
+          branchesRes,
+        ] = await Promise.all([
           fetchSession(sessionId, abort.signal),
           fetchWorkflow(sessionId, abort.signal).catch(() => null),
           fetchGoal(sessionId, abort.signal).catch(() => null),
@@ -518,6 +793,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           fetchObservability(sessionId, abort.signal).catch(() => null),
           fetchPendingQuestions(sessionId, abort.signal).catch(() => ({ questions: [] })),
           fetchSessionInstructions(sessionId, abort.signal).catch(() => null),
+          fetchSessionPermissions(sessionId, abort.signal).catch(() => null),
+          fetchSessionBranches(sessionId, abort.signal).catch(() => ({ branches: [] })),
         ]);
         if (gen !== loadGeneration || abort.signal.aborted) return;
 
@@ -529,12 +806,16 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           pendingQuestions: questionsRes.questions,
           sessionSkills: instrView ? instrView.skills.map(s => s.name) : [],
           activity: view.activity,
+          activeCompactionId: view.activity.kind === 'compaction' ? view.activity.compactionId : null,
           workflow,
           goal,
+          sessionPermissions: permissionsView,
+          sessionBranches: branchesRes.branches,
           sessionFiles: filesRes.files,
           sessionArtifacts: artifactsRes.artifacts,
           sessionCheckpoints: checkpointsRes.checkpoints,
           sessionObservability: obsView,
+          lastBudget: hydrateBudgetFromObservability(obsView),
           lastSeq: view.lastSeq,
           loadingSession: false,
           sessionError: null,
@@ -546,6 +827,9 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           onRecord: record => applyStreamRecord(sessionId, record),
           onStatus: status => {
             if (get().activeSessionId === sessionId) set({ streamStatus: status });
+          },
+          onReconnected: () => {
+            if (get().activeSessionId === sessionId) void get().refreshActiveSession();
           },
         });
       } catch (err) {
@@ -559,7 +843,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       if (!id) return;
       const gen = loadGeneration;
       try {
-        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes, obsView, questionsRes] = await Promise.all([
+        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes, obsView, questionsRes, permissionsView, branchesRes] = await Promise.all([
           fetchSession(id),
           fetchWorkflow(id).catch(() => null),
           fetchGoal(id).catch(() => null),
@@ -568,23 +852,37 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           fetchCheckpoints(id).catch(() => ({ checkpoints: [] })),
           fetchObservability(id).catch(() => null),
           fetchPendingQuestions(id).catch(() => ({ questions: [] })),
+          fetchSessionPermissions(id).catch(() => null),
+          fetchSessionBranches(id).catch(() => ({ branches: [] })),
         ]);
         if (gen !== loadGeneration || get().activeSessionId !== id) return;
-        set(prev => ({
-          activeSession: view.session,
-          messages: [...view.messages],
-          checkpoint: view.checkpoint,
-          approvals: [...view.approvals],
-          pendingQuestions: questionsRes.questions,
-          activity: view.activity,
-          workflow: workflow ?? prev.workflow,
-          goal: goal ?? prev.goal,
-          sessionFiles: filesRes.files,
-          sessionArtifacts: artifactsRes.artifacts,
-          sessionCheckpoints: checkpointsRes.checkpoints,
-          sessionObservability: obsView ?? prev.sessionObservability,
-          lastSeq: Math.max(prev.lastSeq, view.lastSeq),
-        }));
+        set(prev => {
+          // Gate message/activity overwrite on lastSeq so stale HTTP responses never clobber newer SSE frames!
+          const isFreshSnapshot = view.lastSeq >= prev.lastSeq;
+          const hydratedBudget = hydrateBudgetFromObservability(obsView);
+          return {
+            activeSession: view.session,
+            ...(isFreshSnapshot
+              ? {
+                messages: [...view.messages],
+                checkpoint: view.checkpoint,
+                approvals: [...view.approvals],
+                activity: view.activity,
+                lastSeq: view.lastSeq,
+              }
+              : {}),
+            pendingQuestions: questionsRes.questions,
+            workflow: workflow ?? prev.workflow,
+            goal: goal ?? prev.goal,
+            sessionPermissions: permissionsView ?? prev.sessionPermissions,
+            sessionBranches: branchesRes.branches.length > 0 ? branchesRes.branches : prev.sessionBranches,
+            sessionFiles: filesRes.files,
+            sessionArtifacts: artifactsRes.artifacts,
+            sessionCheckpoints: checkpointsRes.checkpoints,
+            sessionObservability: obsView ?? prev.sessionObservability,
+            lastBudget: prev.lastBudget ?? hydratedBudget,
+          };
+        });
       } catch {
         // Keep current view on transient refresh failure.
       }
@@ -597,6 +895,17 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         const res = await fetchSessionFiles(id);
         if (get().activeSessionId === id) {
           set(prev => ({ sessionFiles: res.files, workbenchRevision: prev.workbenchRevision + 1 }));
+        }
+      } catch { /* ignore */ }
+    },
+
+    async refreshSessionArtifacts() {
+      const id = get().activeSessionId;
+      if (!id) return;
+      try {
+        const res = await fetchSessionArtifacts(id);
+        if (get().activeSessionId === id) {
+          set(prev => ({ sessionArtifacts: res.artifacts, workbenchRevision: prev.workbenchRevision + 1 }));
         }
       } catch { /* ignore */ }
     },
@@ -632,6 +941,24 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       } catch { /* ignore */ }
     },
 
+    async refreshPermissions() {
+      const id = get().activeSessionId;
+      if (!id) return;
+      try {
+        const policy = await fetchSessionPermissions(id);
+        if (get().activeSessionId === id) set({ sessionPermissions: policy });
+      } catch { /* ignore */ }
+    },
+
+    async refreshBranches() {
+      const id = get().activeSessionId;
+      if (!id) return;
+      try {
+        const res = await fetchSessionBranches(id);
+        if (get().activeSessionId === id) set({ sessionBranches: res.branches });
+      } catch { /* ignore */ }
+    },
+
     async createNewSession(input) {
       const record = await createSession(input);
       await get().loadSessions(false);
@@ -658,20 +985,22 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       }
     },
 
-    async sendPrompt(text, skills) {
+    async sendPrompt(text, options) {
       const id = get().activeSessionId;
       if (!id) throw new Error('请先选择或创建一个会话。');
       const trimmed = text.trim();
-      if (!trimmed) return;
+      const hasAttachments = Boolean(options?.attachments && options.attachments.length > 0);
+      if (!trimmed && !hasAttachments) return;
+      const effectiveText = trimmed || '请查看并分析我附加的文件/图片。';
       set({ lastRunError: null, steerNotice: null });
-      const res = await submitMessage(id, crypto.randomUUID(), trimmed, skills);
+      const res = await submitMessage(id, crypto.randomUUID(), effectiveText, options);
       set(state => ({
         activity: { kind: 'run', run: res.run },
         sessions: state.sessions.map(s => (s.sessionId === id ? { ...s, updatedAt: Date.now() } : s)),
       }));
     },
 
-    async sendSteer(text) {
+    async sendSteer(text, skills) {
       const state = get();
       const id = state.activeSessionId;
       if (!id || state.activity.kind !== 'run') {
@@ -679,7 +1008,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       }
       const trimmed = text.trim();
       if (!trimmed) return;
-      await steerSession(id, state.activity.run.runId, crypto.randomUUID(), trimmed);
+      await steerSession(id, state.activity.run.runId, crypto.randomUUID(), trimmed, skills);
       set({ steerNotice: '已接收纠正要求，当前步骤完成后立即应用。' });
     },
 
@@ -697,6 +1026,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       expectedCompactionId = res.compactionId;
       set({
         activity: { kind: 'compaction', compactionId: res.compactionId },
+        activeCompactionId: res.compactionId,
         compactionBanner: {
           compactionId: res.compactionId,
           tone: 'running',
@@ -705,19 +1035,57 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       });
     },
 
-    async decideApproval(approvalId, decision, reason) {
-      await resolveApproval(approvalId, decision, reason);
+    async setPermissionMode(mode) {
+      const id = get().activeSessionId;
+      if (!id) return;
+      const next = await updateSessionPermissions(id, { mode });
+      if (get().activeSessionId === id) set({ sessionPermissions: next });
+    },
+
+    async removePermissionRule(ruleId) {
+      const id = get().activeSessionId;
+      if (!id) return;
+      const next = await updateSessionPermissions(id, { removeRuleId: ruleId });
+      if (get().activeSessionId === id) set({ sessionPermissions: next });
+    },
+
+    async decideApproval(approvalId, decision, options) {
+      await resolveApproval(approvalId, decision, options);
       set(state => ({
         approvals: state.approvals.filter(a => a.approvalId !== approvalId),
       }));
+      await get().refreshPermissions();
       await get().refreshActiveSession();
     },
 
     async answerQuestion(questionId, body) {
       await resolveQuestionPrompt(questionId, body);
       set(state => ({
-        pendingQuestions: state.pendingQuestions.filter(q => q.questionId !== questionId),
+        pendingQuestions: prevFilter(state.pendingQuestions, questionId),
       }));
+    },
+
+    async createSessionGoal(objective, maxRounds = 8) {
+      const id = get().activeSessionId;
+      if (!id) throw new Error('请先选择或创建一个会话。');
+      const goal = await createGoal(id, { objective, maxRounds, arm: true });
+      if (get().activeSessionId === id) set({ goal });
+    },
+
+    async cancelSessionGoal(goalId, reason) {
+      const id = get().activeSessionId;
+      if (!id) return;
+      const goal = await controlGoal(id, { action: 'cancel', goalId, ...(reason ? { reason } : {}) });
+      if (get().activeSessionId === id) set({ goal });
+    },
+
+    async rewindToTurn(input) {
+      const id = get().activeSessionId;
+      if (!id) throw new Error('当前没有活动会话。');
+      const res = await rewindSession(id, input);
+      await get().loadSessions(false);
+      await get().selectSession(res.session.sessionId);
+      return res.session;
     },
 
     clearCompactionBanner() {
@@ -729,3 +1097,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     },
   };
 });
+
+function prevFilter(list: PendingQuestionPrompt[], questionId: string): PendingQuestionPrompt[] {
+  return list.filter(q => q.questionId !== questionId);
+}

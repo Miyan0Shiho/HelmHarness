@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Check,
+  CheckCheck,
   ChevronLeft,
   ChevronRight,
   Code2,
@@ -10,11 +11,12 @@ import {
   MessageSquare,
   Minimize2,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
   X,
 } from 'lucide-react';
-import type { ApprovalRequest } from '../../api/types.ts';
-import { describeToolCall, formatElapsed, prettyJson } from '../../lib/format.ts';
+import type { ApprovalRequest, ApprovalResolutionAction } from '../../api/types.ts';
+import { describeToolCall, formatElapsed, isImeComposing, prettyJson } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { describeError } from '../../api/client.ts';
 import { Button } from '../ui/primitives.tsx';
@@ -55,7 +57,7 @@ function ApprovalToolIcon({ toolName }: { readonly toolName: string }) {
   if (toolName === 'write_file' || toolName === 'doc_generate') {
     return <FilePlus2 className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />;
   }
-  if (toolName === 'edit_file' || toolName === 'apply_patch' || toolName === 'doc_edit') {
+  if (toolName === 'edit' || toolName === 'edit_file' || toolName === 'apply_patch' || toolName === 'doc_edit') {
     return <FileDiff className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />;
   }
   if (toolName === 'shell' || toolName === 'run_shell' || toolName.startsWith('task_')) {
@@ -70,7 +72,11 @@ export function ApprovalBar({
   onOpenFile,
 }: {
   readonly approvals: readonly ApprovalRequest[];
-  readonly onDecide: (approvalId: string, decision: 'approve' | 'deny', reason?: string) => Promise<void>;
+  readonly onDecide: (
+    approvalId: string,
+    decision: ApprovalResolutionAction,
+    options?: { reason?: string; rulePattern?: string },
+  ) => Promise<void>;
   readonly onOpenFile?: (relPath: string) => void;
 }) {
   const [activeIdx, setActiveIdx] = useState(0);
@@ -93,12 +99,12 @@ export function ApprovalBar({
     setError(null);
   }, [current?.approvalId]);
 
-  const act = async (decision: 'approve' | 'deny', reason?: string) => {
+  const act = useCallback(async (decision: ApprovalResolutionAction, reason?: string) => {
     if (!current || busyId !== null) return;
     setBusyId(current.approvalId);
     setError(null);
     try {
-      await onDecide(current.approvalId, decision, reason);
+      await onDecide(current.approvalId, decision, reason ? { reason } : undefined);
       setShowDenyNote(false);
       setDenyNote('');
     } catch (err) {
@@ -106,12 +112,13 @@ export function ApprovalBar({
     } finally {
       setBusyId(null);
     }
-  };
+  }, [current, busyId, onDecide]);
 
-  // Keyboard shortcuts: Cmd/Ctrl+Enter approves cleanly when not composing a deny note
+  // Keyboard shortcuts: Cmd/Ctrl+Enter approves cleanly when not inside a modal or text input
   useEffect(() => {
     if (!current) return;
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !showDenyNote) {
         const target = e.target as HTMLElement | null;
         if (target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT') return;
@@ -124,7 +131,7 @@ export function ApprovalBar({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  });
+  }, [current, showDenyNote, act]);
 
   if (!current) return null;
   const info = describeToolCall(current.toolName, current.input);
@@ -257,7 +264,7 @@ export function ApprovalBar({
                 value={denyNote}
                 onChange={e => setDenyNote(e.target.value)}
                 onKeyDown={e => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  if (e.key === 'Enter' && !isImeComposing(e)) {
                     e.preventDefault();
                     void act('deny', denyNote);
                   } else if (e.key === 'Escape') {
@@ -300,7 +307,7 @@ export function ApprovalBar({
             >
               {waitingMs !== null && waitingMs >= 3000 ? `等待确认 · ${formatElapsed(waitingMs)}` : '等待确认'}
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap justify-end">
               {!showDenyNote && (
                 <button
                   type="button"
@@ -322,6 +329,28 @@ export function ApprovalBar({
               >
                 <X className="w-3.5 h-3.5" />
                 拒绝
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                data-approval-approve-session
+                title="本会话内自动放行同类工具调用"
+                disabled={busyId !== null}
+                onClick={() => { void act('approve_session'); }}
+              >
+                <CheckCheck className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">本会话允许</span>
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-approval-approve-rule
+                title="保存为永久允许规则（跨会话生效）"
+                disabled={busyId !== null}
+                onClick={() => { void act('approve_rule'); }}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">记住规则</span>
               </Button>
               <Button
                 size="xs"
