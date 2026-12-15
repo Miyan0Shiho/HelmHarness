@@ -32,7 +32,9 @@ export function WorkspaceTab({
   readonly revision: number;
 }) {
   const previewPath = useUiStore(s => s.workspacePreviewPath);
+  const previewLine = useUiStore(s => s.workspacePreviewLine);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
+  const clearWorkspacePreview = useUiStore(s => s.clearWorkspacePreview);
   const queueComposerInsert = useUiStore(s => s.queueComposerInsert);
 
   const [showHidden, setShowHidden] = useState(false);
@@ -230,7 +232,10 @@ export function WorkspaceTab({
         <div className="px-3 py-2 border-b border-[var(--hh-border)] flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setSelectedFile(null)}
+            onClick={() => {
+              setSelectedFile(null);
+              clearWorkspacePreview();
+            }}
             className="inline-flex items-center gap-1 text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] cursor-pointer shrink-0 transition-colors"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
@@ -300,6 +305,7 @@ export function WorkspaceTab({
                   <CodeBlock
                     bare
                     showLineNumbers
+                    highlightLine={selectedFile === previewPath ? previewLine : null}
                     code={preview.content}
                     language={preview.language ?? 'text'}
                   />

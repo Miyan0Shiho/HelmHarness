@@ -30,6 +30,20 @@ function makeControlledProvider(): {
 
       // Tool result continuation
       if (last?.role === 'tool') {
+        try {
+          const parsed = JSON.parse(last.content) as { status?: string; answers?: { id: string; selected: string[]; customText?: string }[] };
+          if (parsed.status === 'answered' && Array.isArray(parsed.answers)) {
+            const summary = parsed.answers.map(a => `${a.id}=${a.selected.join('+')}${a.customText ? `(${a.customText})` : ''}`).join('；');
+            const reply = `已收到多问题回答：${summary}。`;
+            yield { type: 'content', delta: reply };
+            yield {
+              type: 'turn',
+              message: { role: 'assistant', content: reply, reasoning: '', toolCalls: [], finishReason: 'stop' },
+              usage: { promptTokens: 320, completionTokens: 48, totalTokens: 368 },
+            };
+            return;
+          }
+        } catch { /* regular tool result */ }
         yield { type: 'reasoning', delta: '文件写入已确认完成，整理回复给用户。' };
         yield { type: 'content', delta: '已成功将内容写入 `hello-v040.txt`，你可以在右侧工作台的「工作区」或「恢复点」查看变更与快照。' };
         yield {
@@ -66,6 +80,53 @@ function makeControlledProvider(): {
             finishReason: 'stop',
           },
           usage: { promptTokens: 300, completionTokens: 40, totalTokens: 340 },
+        };
+        return;
+      }
+
+      // Multi-question ask_user test
+      if (latestUser.includes('ASK_USER_MULTI')) {
+        yield {
+          type: 'turn',
+          message: {
+            role: 'assistant',
+            content: '请先确认下面两个问题，确认后我继续执行。',
+            reasoning: '发起双问题结构化询问。',
+            toolCalls: [
+              {
+                id: 'call_ask_v040',
+                name: 'ask_user',
+                argumentsJson: JSON.stringify({
+                  title: '确认执行参数',
+                  questions: [
+                    {
+                      id: 'mode',
+                      header: '模式选择',
+                      question: '本次采用哪种执行模式？',
+                      multiSelect: false,
+                      options: [
+                        { label: '精简模式', description: '仅改核心文件', recommended: true },
+                        { label: '完整模式', description: '含全部配套文档' },
+                      ],
+                    },
+                    {
+                      id: 'targets',
+                      header: '覆盖范围',
+                      question: '需要同步检查哪些部分？',
+                      multiSelect: true,
+                      options: [
+                        { label: '前端构建' },
+                        { label: '服务端单测' },
+                        { label: '暗色主题' },
+                      ],
+                    },
+                  ],
+                }),
+              },
+            ],
+            finishReason: 'tool_calls',
+          },
+          usage: { promptTokens: 280, completionTokens: 64, totalTokens: 344 },
         };
         return;
       }
@@ -240,6 +301,17 @@ async function main() {
     await page.locator('[data-turn-rewind]').waitFor({ state: 'visible' });
     checks.inlineRewindVisibleBesideCopy = true;
 
+    // 3b. Click compressed blue file chip (`hello-v040.txt`) inside chat reply -> directly opens Right Workbench Workspace preview!
+    await page.locator('[data-final-report] [data-file-ref="hello-v040.txt"]').click();
+    await page.locator('[data-right-workbench]').waitFor({ state: 'visible' });
+    await page.locator('[data-workspace-preview]').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelector('[data-workspace-preview]')?.textContent?.includes('Hello from HelmHarness v0.4.0!'));
+    checks.inlineBlueFileChipJump = true;
+    // Return to directory tree and close workbench so step 4 toggles it open cleanly as before
+    await page.getByRole('button', { name: '目录' }).click();
+    await page.locator('[data-workbench-toggle]').click();
+    await page.waitForTimeout(260);
+
     // 4. Right Workbench — All 5 Tabs
     await page.locator('[data-workbench-toggle]').click();
     await page.locator('[data-right-workbench]').waitFor({ state: 'visible' });
@@ -299,7 +371,8 @@ async function main() {
 
     await input.fill('@index');
     await page.locator('[data-mention-popover]').waitFor({ state: 'visible' });
-    assert.ok((await page.locator('[data-mention-popover]').innerText()).includes('src/index.ts'));
+    const mentionText = await page.locator('[data-mention-popover]').innerText();
+    assert.ok(mentionText.includes('index.ts') && mentionText.includes('src'), `Unexpected mention text: ${mentionText}`);
     await input.fill('');
     checks.mentionAutocomplete = true;
 
@@ -318,6 +391,22 @@ async function main() {
     controlled.releaseSlowRun();
     await page.waitForFunction(() => document.querySelector('[data-composer]')?.getAttribute('data-composer-mode') === 'prompt', { timeout: 8000 });
     checks.inlineSteerAndStop = true;
+
+    // 6b. Multi-Question Interactive Prompt (`ask_user` with 2 simultaneous questions: single-select + multi-select + custom note)
+    await input.fill('请确认 ASK_USER_MULTI 参数');
+    await page.locator('[data-composer-send]').click();
+    await page.locator('[data-question-bar]').waitFor({ state: 'visible', timeout: 8000 });
+    await page.locator('[data-question-option="mode:0"]').click();
+    await page.screenshot({ path: join(outDir, '06c-multi-question-step1.png') });
+    await page.locator('[data-question-next]').click();
+    await page.locator('[data-question-option="targets:0"]').click();
+    await page.locator('[data-question-option="targets:1"]').click();
+    await page.locator('[data-question-custom="targets"]').fill('顺便核对截图');
+    await page.screenshot({ path: join(outDir, '06d-multi-question-step2.png') });
+    await page.locator('[data-question-submit]').click();
+    await page.locator('[data-question-bar]').waitFor({ state: 'hidden', timeout: 8000 });
+    await page.waitForFunction(() => document.body.innerText.includes('mode=精简模式；targets=前端构建+服务端单测(顺便核对截图)'));
+    checks.multiQuestionAskUser = true;
 
     // 7. Standalone Unified Control Center — Extensions (MCP, Skills & Rules, Hooks, Toolchain)
     await page.locator('[data-nav-extensions]').click();

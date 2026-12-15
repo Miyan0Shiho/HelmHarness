@@ -7,13 +7,16 @@ import {
   fetchCheckpoints,
   fetchGoal,
   fetchObservability,
+  fetchPendingQuestions,
   fetchSession,
   fetchSessionArtifacts,
   fetchSessionFiles,
+  fetchSessionInstructions,
   fetchSessions,
   fetchWorkflow,
   renameSession,
   resolveApproval,
+  resolveQuestionPrompt,
   steerSession,
   submitMessage,
 } from '../api/endpoints.ts';
@@ -25,6 +28,8 @@ import type {
   ContextBudgetSnapshot,
   GoalView,
   HistoryMessage,
+  PendingQuestionPrompt,
+  QuestionAnswerItem,
   SessionActivity,
   SessionArtifactRecord,
   SessionFileRecord,
@@ -83,6 +88,8 @@ interface SessionsState {
   messages: HistoryMessage[];
   checkpoint: CompactionCheckpoint | null;
   approvals: ApprovalRequest[];
+  pendingQuestions: PendingQuestionPrompt[];
+  sessionSkills: string[];
   activity: SessionActivity;
   workflow: WorkflowView | null;
   goal: GoalView | null;
@@ -111,6 +118,7 @@ interface SessionsState {
   refreshActiveSession: () => Promise<void>;
   refreshSessionFiles: () => Promise<void>;
   refreshCheckpoints: () => Promise<void>;
+  refreshPendingQuestions: () => Promise<void>;
   refreshGoal: () => Promise<void>;
   createNewSession: (input: { cwd?: string; title?: string }) => Promise<SessionRecord>;
   renameActiveOrTargetSession: (sessionId: string, title: string) => Promise<SessionRecord>;
@@ -119,7 +127,13 @@ interface SessionsState {
   sendSteer: (text: string) => Promise<void>;
   stopActive: () => Promise<void>;
   triggerCompaction: () => Promise<void>;
-  decideApproval: (approvalId: string, decision: 'approve' | 'deny') => Promise<void>;
+  decideApproval: (approvalId: string, decision: 'approve' | 'deny', reason?: string) => Promise<void>;
+  answerQuestion: (
+    questionId: string,
+    body:
+      | { readonly action: 'answer'; readonly answers: readonly QuestionAnswerItem[] }
+      | { readonly action: 'dismiss'; readonly note?: string },
+  ) => Promise<void>;
   clearCompactionBanner: () => void;
   clearSteerNotice: () => void;
 }
@@ -296,6 +310,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
             next.streamingReasoning = '';
             next.steerNotice = null;
             next.approvals = [];
+            next.pendingQuestions = [];
             next.workbenchRevision = prev.workbenchRevision + 1;
             if (event.status === 'failed' && event.error) {
               next.lastRunError = event.error.message;
@@ -370,6 +385,14 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     });
 
     // Authoritative resync after terminal run status so partial interrupted messages / updated timestamps sync cleanly
+    if (event.type === 'tool.started' && event.toolName === 'ask_user') {
+      void get().refreshPendingQuestions();
+    }
+    if (event.type === 'tool.finished' && event.toolName === 'ask_user') {
+      set(prev => ({
+        pendingQuestions: prev.pendingQuestions.filter(q => q.toolCallId !== event.message.toolCallId),
+      }));
+    }
     if (
       event.type === 'run.status' &&
       event.status !== 'running' &&
@@ -388,6 +411,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     messages: [],
     checkpoint: null,
     approvals: [],
+    pendingQuestions: [],
+    sessionSkills: [],
     activity: { kind: 'idle' },
     workflow: null,
     goal: null,
@@ -443,6 +468,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           messages: [],
           checkpoint: null,
           approvals: [],
+          pendingQuestions: [],
+          sessionSkills: [],
           activity: { kind: 'idle' },
           workflow: null,
           goal: null,
@@ -481,7 +508,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       });
 
       try {
-        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes, obsView] = await Promise.all([
+        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes, obsView, questionsRes, instrView] = await Promise.all([
           fetchSession(sessionId, abort.signal),
           fetchWorkflow(sessionId, abort.signal).catch(() => null),
           fetchGoal(sessionId, abort.signal).catch(() => null),
@@ -489,6 +516,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           fetchSessionArtifacts(sessionId, abort.signal).catch(() => ({ artifacts: [] })),
           fetchCheckpoints(sessionId, abort.signal).catch(() => ({ checkpoints: [] })),
           fetchObservability(sessionId, abort.signal).catch(() => null),
+          fetchPendingQuestions(sessionId, abort.signal).catch(() => ({ questions: [] })),
+          fetchSessionInstructions(sessionId, abort.signal).catch(() => null),
         ]);
         if (gen !== loadGeneration || abort.signal.aborted) return;
 
@@ -497,6 +526,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           messages: [...view.messages],
           checkpoint: view.checkpoint,
           approvals: [...view.approvals],
+          pendingQuestions: questionsRes.questions,
+          sessionSkills: instrView ? instrView.skills.map(s => s.name) : [],
           activity: view.activity,
           workflow,
           goal,
@@ -528,7 +559,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       if (!id) return;
       const gen = loadGeneration;
       try {
-        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes, obsView] = await Promise.all([
+        const [view, workflow, goal, filesRes, artifactsRes, checkpointsRes, obsView, questionsRes] = await Promise.all([
           fetchSession(id),
           fetchWorkflow(id).catch(() => null),
           fetchGoal(id).catch(() => null),
@@ -536,6 +567,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           fetchSessionArtifacts(id).catch(() => ({ artifacts: [] })),
           fetchCheckpoints(id).catch(() => ({ checkpoints: [] })),
           fetchObservability(id).catch(() => null),
+          fetchPendingQuestions(id).catch(() => ({ questions: [] })),
         ]);
         if (gen !== loadGeneration || get().activeSessionId !== id) return;
         set(prev => ({
@@ -543,6 +575,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           messages: [...view.messages],
           checkpoint: view.checkpoint,
           approvals: [...view.approvals],
+          pendingQuestions: questionsRes.questions,
           activity: view.activity,
           workflow: workflow ?? prev.workflow,
           goal: goal ?? prev.goal,
@@ -575,6 +608,17 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         const res = await fetchCheckpoints(id);
         if (get().activeSessionId === id) {
           set(prev => ({ sessionCheckpoints: res.checkpoints, workbenchRevision: prev.workbenchRevision + 1 }));
+        }
+      } catch { /* ignore */ }
+    },
+
+    async refreshPendingQuestions() {
+      const id = get().activeSessionId;
+      if (!id) return;
+      try {
+        const res = await fetchPendingQuestions(id);
+        if (get().activeSessionId === id) {
+          set({ pendingQuestions: res.questions });
         }
       } catch { /* ignore */ }
     },
@@ -661,12 +705,19 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       });
     },
 
-    async decideApproval(approvalId, decision) {
-      await resolveApproval(approvalId, decision);
+    async decideApproval(approvalId, decision, reason) {
+      await resolveApproval(approvalId, decision, reason);
       set(state => ({
         approvals: state.approvals.filter(a => a.approvalId !== approvalId),
       }));
       await get().refreshActiveSession();
+    },
+
+    async answerQuestion(questionId, body) {
+      await resolveQuestionPrompt(questionId, body);
+      set(state => ({
+        pendingQuestions: state.pendingQuestions.filter(q => q.questionId !== questionId),
+      }));
     },
 
     clearCompactionBanner() {

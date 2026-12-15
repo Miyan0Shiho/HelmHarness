@@ -1,40 +1,136 @@
-import { useState } from 'react';
-import { Check, X, Code2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  FileDiff,
+  FilePlus2,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  ShieldAlert,
+  Terminal,
+  X,
+} from 'lucide-react';
 import type { ApprovalRequest } from '../../api/types.ts';
 import { describeToolCall, formatElapsed, prettyJson } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { describeError } from '../../api/client.ts';
 import { Button } from '../ui/primitives.tsx';
 import { DiffView } from '../ui/DiffView.tsx';
+import { FileRefChip, fileExtension } from '../ui/InlineRefChip.tsx';
+import { CodeBlock } from './MarkdownView.tsx';
+
+function inferLanguage(path: string | null): string {
+  if (!path) return 'text';
+  const ext = fileExtension(path);
+  const map: Record<string, string> = {
+    ts: 'typescript',
+    tsx: 'tsx',
+    js: 'javascript',
+    jsx: 'jsx',
+    mjs: 'javascript',
+    cjs: 'javascript',
+    py: 'python',
+    md: 'markdown',
+    mdx: 'mdx',
+    json: 'json',
+    yaml: 'yaml',
+    yml: 'yaml',
+    sh: 'bash',
+    zsh: 'bash',
+    bash: 'bash',
+    css: 'css',
+    html: 'html',
+    sql: 'sql',
+    tex: 'latex',
+    rs: 'rust',
+    go: 'go',
+  };
+  return map[ext] ?? 'text';
+}
+
+function ApprovalToolIcon({ toolName }: { readonly toolName: string }) {
+  if (toolName === 'write_file' || toolName === 'doc_generate') {
+    return <FilePlus2 className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />;
+  }
+  if (toolName === 'edit_file' || toolName === 'apply_patch' || toolName === 'doc_edit') {
+    return <FileDiff className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />;
+  }
+  if (toolName === 'shell' || toolName === 'run_shell' || toolName.startsWith('task_')) {
+    return <Terminal className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />;
+  }
+  return <ShieldAlert className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />;
+}
 
 export function ApprovalBar({
   approvals,
   onDecide,
+  onOpenFile,
 }: {
   readonly approvals: readonly ApprovalRequest[];
-  readonly onDecide: (approvalId: string, decision: 'approve' | 'deny') => Promise<void>;
+  readonly onDecide: (approvalId: string, decision: 'approve' | 'deny', reason?: string) => Promise<void>;
+  readonly onOpenFile?: (relPath: string) => void;
 }) {
+  const [activeIdx, setActiveIdx] = useState(0);
   const [showRaw, setShowRaw] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [showDenyNote, setShowDenyNote] = useState(false);
+  const [denyNote, setDenyNote] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const current = approvals[0] ?? null;
+
+  const clampedIdx = approvals.length > 0 ? Math.min(activeIdx, approvals.length - 1) : 0;
+  const current = approvals[clampedIdx] ?? null;
   const waitingMs = useElapsedMs(current?.createdAt ?? null, current !== null);
 
-  if (!current) return null;
-  const info = describeToolCall(current.toolName, current.input);
-  const hasPreview = info.previewKind !== 'none' && Boolean(info.contentPreview);
+  useEffect(() => {
+    setShowRaw(false);
+    setExpanded(false);
+    setShowDenyNote(false);
+    setDenyNote('');
+    setError(null);
+  }, [current?.approvalId]);
 
-  const act = async (decision: 'approve' | 'deny') => {
+  const act = async (decision: 'approve' | 'deny', reason?: string) => {
+    if (!current || busyId !== null) return;
     setBusyId(current.approvalId);
     setError(null);
     try {
-      await onDecide(current.approvalId, decision);
+      await onDecide(current.approvalId, decision, reason);
+      setShowDenyNote(false);
+      setDenyNote('');
     } catch (err) {
       setError(describeError(err));
     } finally {
       setBusyId(null);
     }
   };
+
+  // Keyboard shortcuts: Cmd/Ctrl+Enter approves cleanly when not composing a deny note
+  useEffect(() => {
+    if (!current) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !showDenyNote) {
+        const target = e.target as HTMLElement | null;
+        if (target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT') return;
+        e.preventDefault();
+        void act('approve');
+      } else if (e.key === 'Escape' && showDenyNote) {
+        e.preventDefault();
+        setShowDenyNote(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  if (!current) return null;
+  const info = describeToolCall(current.toolName, current.input);
+  const hasPreview = info.previewKind !== 'none' && Boolean(info.contentPreview);
+  const previewLines = info.contentPreview ? info.contentPreview.split('\n').length : 0;
+  const isLongPreview = previewLines > 8;
 
   return (
     <div
@@ -43,52 +139,104 @@ export function ApprovalBar({
       className="mx-auto w-full max-w-[800px] mb-2.5 rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-md)] overflow-hidden hh-animate-in"
     >
       <div className="flex">
-        {/* Quiet 2px Amber Detent Edge */}
-        <div className="w-[2px] shrink-0 bg-[var(--hh-warn)]" />
+        {/* Quiet 2px Amber Safety Detent Edge */}
+        <div className="w-[2.5px] shrink-0 bg-[var(--hh-warn)]" />
         <div className="flex-1 min-w-0 px-4 py-3 space-y-2.5">
-          {/* Plain Human-Readable Decision Prompt */}
-          <div className="flex items-center justify-between gap-3">
+          {/* Header: Tool Icon + Action Verb + Clickable Blue File Chip + Queue Switcher */}
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
+              <ApprovalToolIcon toolName={current.toolName} />
               <span className="text-[13px] font-semibold text-[var(--hh-text-primary)] shrink-0">
                 允许{info.verb}
               </span>
-              {info.target && (
+              {info.filePath ? (
+                <FileRefChip
+                  relPath={info.filePath}
+                  onClick={onOpenFile ? () => onOpenFile(info.filePath!) : undefined}
+                />
+              ) : info.target ? (
                 <span className="font-mono text-[12px] text-[var(--hh-text-secondary)] truncate">
                   {info.target}
                 </span>
-              )}
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
               {approvals.length > 1 && (
-                <span className="text-[11px] text-[var(--hh-text-tertiary)] shrink-0">
-                  +{approvals.length - 1} 项待审
-                </span>
+                <div className="inline-flex items-center gap-0.5 rounded-[5px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] px-1 py-0.5 text-[11px] text-[var(--hh-text-secondary)] tabular-nums">
+                  <button
+                    type="button"
+                    disabled={clampedIdx <= 0}
+                    onClick={() => setActiveIdx(i => Math.max(0, i - 1))}
+                    aria-label="上一项审批"
+                    className="p-0.5 rounded hover:bg-[var(--hh-bg-hover)] disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3 h-3" />
+                  </button>
+                  <span className="px-1">{clampedIdx + 1}/{approvals.length}</span>
+                  <button
+                    type="button"
+                    disabled={clampedIdx >= approvals.length - 1}
+                    onClick={() => setActiveIdx(i => Math.min(approvals.length - 1, i + 1))}
+                    aria-label="下一项审批"
+                    className="p-0.5 rounded hover:bg-[var(--hh-bg-hover)] disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronRight className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
+              {hasPreview && isLongPreview && !showRaw && (
+                <button
+                  type="button"
+                  onClick={() => setExpanded(v => !v)}
+                  title={expanded ? '收起预览' : '展开完整预览'}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
+                >
+                  {expanded ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
+                  <span className="hidden sm:inline">{expanded ? '收起' : `${previewLines} 行`}</span>
+                </button>
+              )}
+
+              {hasPreview && (
+                <button
+                  type="button"
+                  onClick={() => setShowRaw(v => !v)}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
+                >
+                  <Code2 className="w-3 h-3" />
+                  <span>{showRaw ? '可读预览' : '原始参数'}</span>
+                </button>
               )}
             </div>
-            {hasPreview && (
-              <button
-                type="button"
-                onClick={() => setShowRaw(v => !v)}
-                className="inline-flex items-center gap-1 text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer shrink-0"
-              >
-                <Code2 className="w-3 h-3" />
-                <span>{showRaw ? '可读预览' : '原始参数'}</span>
-              </button>
-            )}
           </div>
 
-          {/* Readable Content / Diff / Command Preview */}
+          {/* Syntax-Highlighted / Diff / Terminal Preview */}
           {!showRaw && hasPreview ? (
             info.previewKind === 'patch' ? (
               <div data-approval-input className="rounded-[6px] border border-[var(--hh-border)] overflow-hidden">
-                <DiffView diff={info.contentPreview!} maxHeight="max-h-44" />
+                <DiffView diff={info.contentPreview!} maxHeight={expanded ? 'max-h-[52vh]' : 'max-h-44'} />
               </div>
-            ) : (
+            ) : info.previewKind === 'terminal' ? (
               <pre
                 data-approval-input
                 className="m-0 px-3 py-2.5 rounded-[6px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] max-h-44 overflow-auto text-[12px] leading-relaxed font-mono text-[var(--hh-text-primary)] whitespace-pre-wrap break-words"
               >
-                {info.previewKind === 'terminal' && <span className="text-[var(--hh-text-tertiary)] select-none">$ </span>}
+                <span className="text-[var(--hh-text-tertiary)] select-none">$ </span>
                 {info.contentPreview}
               </pre>
+            ) : (
+              <div
+                data-approval-input
+                className={`rounded-[6px] border border-[var(--hh-border)] overflow-auto ${expanded ? 'max-h-[52vh]' : 'max-h-44'}`}
+              >
+                <CodeBlock
+                  bare
+                  showLineNumbers
+                  code={info.contentPreview!}
+                  language={inferLanguage(info.filePath)}
+                />
+              </div>
             )
           ) : (
             <pre
@@ -99,12 +247,52 @@ export function ApprovalBar({
             </pre>
           )}
 
+          {/* Optional Reject-with-Reason Inline Bar */}
+          {showDenyNote && (
+            <div className="flex items-center gap-2 pt-0.5 hh-animate-in">
+              <input
+                type="text"
+                autoFocus
+                data-approval-deny-reason
+                value={denyNote}
+                onChange={e => setDenyNote(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void act('deny', denyNote);
+                  } else if (e.key === 'Escape') {
+                    setShowDenyNote(false);
+                  }
+                }}
+                placeholder="说明拒绝原因或修改建议（Enter 提交）…"
+                className="flex-1 h-7 px-2.5 rounded-[6px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-canvas)] text-[12px] text-[var(--hh-text-primary)] placeholder:text-[var(--hh-text-tertiary)] focus:outline-none focus:border-[var(--hh-border-focus)]"
+              />
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={busyId !== null}
+                onClick={() => { void act('deny', denyNote); }}
+              >
+                提交拒绝
+              </Button>
+              <button
+                type="button"
+                onClick={() => setShowDenyNote(false)}
+                className="p-1 rounded text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+                aria-label="取消输入拒绝原因"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {error && (
             <div role="alert" className="text-[12px] text-[var(--hh-err)]">
               {error}
             </div>
           )}
 
+          {/* Footer: Waiting Timer + Crisp Decision Buttons */}
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <span
               data-approval-elapsed
@@ -112,7 +300,19 @@ export function ApprovalBar({
             >
               {waitingMs !== null && waitingMs >= 3000 ? `等待确认 · ${formatElapsed(waitingMs)}` : '等待确认'}
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              {!showDenyNote && (
+                <button
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => setShowDenyNote(true)}
+                  title="拒绝并向 Agent 说明修改建议"
+                  className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-40 cursor-pointer transition-colors"
+                >
+                  <MessageSquare className="w-3 h-3" />
+                  <span className="hidden sm:inline">拒绝并说明</span>
+                </button>
+              )}
               <Button
                 size="xs"
                 variant="outline"
@@ -131,7 +331,7 @@ export function ApprovalBar({
                 onClick={() => { void act('approve'); }}
               >
                 <Check className="w-3.5 h-3.5" />
-                {busyId === current.approvalId ? '提交中…' : '允许一次'}
+                <span>{busyId === current.approvalId ? '提交中…' : '允许一次'}</span>
               </Button>
             </div>
           </div>

@@ -24,6 +24,7 @@ import { buildSessionObservability } from './observability/index.ts';
 import { HookManager, type HooksConfig } from './hooks/index.ts';
 import { FileArtifactManager, createFileTools } from './files/index.ts';
 import { CheckpointManager, wrapToolsWithCheckpoints } from './checkpoints/index.ts';
+import { QuestionManager, createQuestionTools } from './questions/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
@@ -120,6 +121,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     dataDir: options.dataDir,
     protectedPaths: serviceProtectedPaths,
   });
+  const questions = new QuestionManager();
   const mcp = new McpManagement({
     store: new McpConfigStore({ dataDir: options.dataDir }),
     sessionExists: async id => (await store.getSession(id)) !== null,
@@ -249,6 +251,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const mcpTools = mcp.toolsForSession(id);
       const memoryTools = memory.toolsForSession({ sessionId: id, cwd: record.cwd });
       const fileTools = createFileTools({ manager: files, sessionId: id, cwd: record.cwd });
+      const questionTools = createQuestionTools(questions, { sessionId: id });
       extensions = {
         agents,
         skills,
@@ -266,7 +269,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           const combined = createCompositeTools([
             local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
             createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
-            mcpTools, browsers.tools(id), desktop.tools, createCodeModeTools(), memoryTools, fileTools,
+            mcpTools, browsers.tools(id), desktop.tools, createCodeModeTools(), memoryTools, fileTools, questionTools,
           ]);
           const selected = profiles.get(id).kind === 'review'
             ? readonlyReviewTools(combined)
@@ -364,7 +367,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   }
 
   const service: HarnessService = {
-    browsers, desktops, memory, hooks, files, checkpoints,
+    browsers, desktops, memory, hooks, files, checkpoints, questions,
     protectedPaths: serviceProtectedPaths,
     mcp: {
       serversView: () => mcp.serversView(),
@@ -423,6 +426,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           await ext.close().catch(() => {});
         }
         await browsers.close(sessionId).catch(() => {});
+        questions.cancelSession(sessionId);
         const mcpState = await mcp.sessionView(sessionId).catch(() => null);
         if (mcpState !== null) {
           for (const srv of mcpState.servers) {
@@ -679,6 +683,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close(), hooks.close()]);
       files.close();
       checkpoints.close();
+      questions.close();
       entries.clear(); resources.clear(); listeners.clear();
       goals.close();
       if ([...closedRuntimes, ...closedResources, ...closedCapabilities].some(result => result.status === 'rejected')) {

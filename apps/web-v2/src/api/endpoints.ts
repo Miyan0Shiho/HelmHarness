@@ -12,7 +12,9 @@ import type {
   McpSessionView,
   MemoryNote,
   MemoryStatusView,
+  PendingQuestionPrompt,
   ProviderSettings,
+  QuestionAnswerItem,
   ReviewTarget,
   RunRecord,
   ServiceInfo,
@@ -68,8 +70,22 @@ export const compactSession = (sessionId: string, requestId: string) =>
     method: 'POST',
     body: { requestId },
   });
-export const resolveApproval = (approvalId: string, decision: 'approve' | 'deny') =>
-  apiRequest<{ ok: boolean }>(`/api/approvals/${enc(approvalId)}`, { method: 'POST', body: { decision } });
+export const resolveApproval = (approvalId: string, decision: 'approve' | 'deny', reason?: string) =>
+  apiRequest<{ ok: boolean }>(`/api/approvals/${enc(approvalId)}`, {
+    method: 'POST',
+    body: reason && reason.trim() ? { decision, reason: reason.trim() } : { decision },
+  });
+
+// Interactive Multi-Question Prompts (ask_user)
+export const fetchPendingQuestions = (sessionId: string, signal?: AbortSignal) =>
+  apiRequest<{ questions: PendingQuestionPrompt[] }>(`/api/sessions/${enc(sessionId)}/questions`, { signal });
+export const resolveQuestionPrompt = (
+  questionId: string,
+  body:
+    | { readonly action: 'answer'; readonly answers: readonly QuestionAnswerItem[] }
+    | { readonly action: 'dismiss'; readonly note?: string },
+) =>
+  apiRequest<{ ok: boolean }>(`/api/questions/${enc(questionId)}`, { method: 'POST', body });
 
 // Workflows
 export const fetchWorkflow = (sessionId: string, signal?: AbortSignal) =>

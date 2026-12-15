@@ -54,8 +54,90 @@ import {
   type TurnRewindInfo,
 } from '../../lib/turns.ts';
 import { Badge, Button, HelmMark, ModalDialog } from '../ui/primitives.tsx';
-import { MarkdownView } from './MarkdownView.tsx';
+import { FileRefChip, SkillRefChip, UrlRefChip } from '../ui/InlineRefChip.tsx';
+import { MarkdownView, parseInlineRef } from './MarkdownView.tsx';
 import { ImageGallery, ToolTimeline, buildToolNodes } from './ToolTimeline.tsx';
+
+/**
+ * Renders human prompt text with compressed clickable blue chips for
+ * `@workspace/file`, `/skill-name`, `请先激活技能 xxx`, and bare URLs.
+ */
+function UserPromptContent({
+  content,
+  knownSkills,
+  onOpenFile,
+  onOpenSkill,
+}: {
+  readonly content: string;
+  readonly knownSkills?: ReadonlySet<string>;
+  readonly onOpenFile?: (relPath: string, line?: number | null) => void;
+  readonly onOpenSkill?: (skillName: string) => void;
+}) {
+  const tokens: React.ReactNode[] = [];
+  const pattern = /(https?:\/\/[^\s<>()]+)|(@[A-Za-z0-9._/\-:#]+)|(请先激活技能\s+([a-zA-Z0-9_-]+))|((?:^|\s)\/([a-zA-Z0-9_-]+)(?=\s|$))/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+
+  while ((match = pattern.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push(content.slice(lastIndex, match.index));
+    }
+    const [full, urlMatch, atMatch, activatePhrase, activateSkill, slashFull, slashSkill] = match;
+    if (urlMatch) {
+      tokens.push(<UrlRefChip key={`u-${keyIdx++}`} href={urlMatch}>{urlMatch}</UrlRefChip>);
+    } else if (atMatch) {
+      const ref = parseInlineRef(atMatch, knownSkills);
+      if (ref?.kind === 'skill') {
+        tokens.push(
+          <SkillRefChip
+            key={`s-${keyIdx++}`}
+            skillName={ref.skillName}
+            onClick={onOpenSkill ? () => onOpenSkill(ref.skillName) : undefined}
+          />,
+        );
+      } else if (ref?.kind === 'file' && onOpenFile) {
+        tokens.push(
+          <FileRefChip
+            key={`f-${keyIdx++}`}
+            relPath={ref.relPath}
+            line={ref.line}
+            onClick={() => onOpenFile(ref.relPath, ref.line)}
+          />,
+        );
+      } else {
+        tokens.push(full);
+      }
+    } else if (activatePhrase && activateSkill) {
+      tokens.push(
+        <SkillRefChip
+          key={`as-${keyIdx++}`}
+          skillName={activateSkill}
+          onClick={onOpenSkill ? () => onOpenSkill(activateSkill) : undefined}
+        />,
+      );
+    } else if (slashFull && slashSkill && knownSkills?.has(slashSkill)) {
+      const leadingSpace = slashFull.startsWith(' ') ? ' ' : '';
+      if (leadingSpace) tokens.push(leadingSpace);
+      tokens.push(
+        <SkillRefChip
+          key={`sk-${keyIdx++}`}
+          skillName={slashSkill}
+          onClick={onOpenSkill ? () => onOpenSkill(slashSkill) : undefined}
+        />,
+      );
+    } else {
+      tokens.push(full);
+    }
+    lastIndex = match.index + full.length;
+  }
+
+  if (lastIndex < content.length) {
+    tokens.push(content.slice(lastIndex));
+  }
+
+  return <>{tokens.length > 0 ? tokens : content}</>;
+}
 
 function ReasoningBlock({
   text,
@@ -216,13 +298,17 @@ function ProcessStepView({
   toolResultMap,
   liveTools,
   persistedDurations,
+  knownSkills,
   onOpenFile,
+  onOpenSkill,
 }: {
   readonly step: ProcessStep;
   readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
   readonly liveTools: Record<string, LiveToolEntry>;
   readonly persistedDurations: Map<string, number>;
-  readonly onOpenFile?: (relPath: string) => void;
+  readonly knownSkills: ReadonlySet<string>;
+  readonly onOpenFile?: (relPath: string, line?: number | null) => void;
+  readonly onOpenSkill?: (skillName: string) => void;
 }) {
   if (step.kind === 'automation') {
     return <AutomationStepRow content={step.content} label={step.label} />;
@@ -233,7 +319,12 @@ function ProcessStepView({
       {msg.reasoning && <ReasoningBlock text={msg.reasoning} />}
       {msg.content.trim() && (
         <div className="text-[13px] leading-relaxed text-[var(--hh-text-secondary)]">
-          <MarkdownView content={msg.content} />
+          <MarkdownView
+            content={msg.content}
+            onOpenFile={onOpenFile}
+            onOpenSkill={onOpenSkill}
+            knownSkills={knownSkills}
+          />
         </div>
       )}
       {msg.toolCalls.length > 0 && (
@@ -260,7 +351,9 @@ function WorkProcessSection({
   toolResultMap,
   liveTools,
   persistedDurations,
+  knownSkills,
   onOpenFile,
+  onOpenSkill,
 }: {
   readonly turn: ConversationTurn;
   readonly isLiveTurn: boolean;
@@ -268,7 +361,9 @@ function WorkProcessSection({
   readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
   readonly liveTools: Record<string, LiveToolEntry>;
   readonly persistedDurations: Map<string, number>;
-  readonly onOpenFile?: (relPath: string) => void;
+  readonly knownSkills: ReadonlySet<string>;
+  readonly onOpenFile?: (relPath: string, line?: number | null) => void;
+  readonly onOpenSkill?: (skillName: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_PROCESS_SLICE);
@@ -329,7 +424,9 @@ function WorkProcessSection({
                     toolResultMap={toolResultMap}
                     liveTools={liveTools}
                     persistedDurations={persistedDurations}
+                    knownSkills={knownSkills}
                     onOpenFile={onOpenFile}
+                    onOpenSkill={onOpenSkill}
                   />
                 ))}
               </div>
@@ -345,7 +442,9 @@ function WorkProcessSection({
               toolResultMap={toolResultMap}
               liveTools={liveTools}
               persistedDurations={persistedDurations}
+              knownSkills={knownSkills}
               onOpenFile={onOpenFile}
+              onOpenSkill={onOpenSkill}
             />
           ))}
         </div>
@@ -425,7 +524,9 @@ function WorkProcessSection({
               toolResultMap={toolResultMap}
               liveTools={liveTools}
               persistedDurations={persistedDurations}
+              knownSkills={knownSkills}
               onOpenFile={onOpenFile}
+              onOpenSkill={onOpenSkill}
             />
           ))}
         </div>
@@ -442,7 +543,9 @@ function TurnView({
   toolResultMap,
   liveTools,
   persistedDurations,
+  knownSkills,
   onOpenFile,
+  onOpenSkill,
   onRequestRewind,
 }: {
   readonly turn: ConversationTurn;
@@ -452,7 +555,9 @@ function TurnView({
   readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
   readonly liveTools: Record<string, LiveToolEntry>;
   readonly persistedDurations: Map<string, number>;
-  readonly onOpenFile?: (relPath: string) => void;
+  readonly knownSkills: ReadonlySet<string>;
+  readonly onOpenFile?: (relPath: string, line?: number | null) => void;
+  readonly onOpenSkill?: (skillName: string) => void;
   readonly onRequestRewind: (rewind: TurnRewindInfo) => void;
 }) {
   const finalMsg = turn.finalReport?.message ?? null;
@@ -464,7 +569,12 @@ function TurnView({
       {turn.userMessage && (
         <div className="group/msg flex flex-col items-end gap-1" data-message-role="user">
           <div className="max-w-[82%] rounded-[12px] bg-[var(--hh-bg-subtle)] border border-[var(--hh-border)] px-3.5 py-2 text-[14px] text-[var(--hh-text-primary)] whitespace-pre-wrap break-words">
-            {turn.userMessage.content}
+            <UserPromptContent
+              content={turn.userMessage.content}
+              knownSkills={knownSkills}
+              onOpenFile={onOpenFile}
+              onOpenSkill={onOpenSkill}
+            />
           </div>
           {turn.userMessage.content && <CopyMessageButton content={turn.userMessage.content} />}
         </div>
@@ -480,7 +590,9 @@ function TurnView({
             toolResultMap={toolResultMap}
             liveTools={liveTools}
             persistedDurations={persistedDurations}
+            knownSkills={knownSkills}
             onOpenFile={onOpenFile}
+            onOpenSkill={onOpenSkill}
           />
 
           {finalMsg && (
@@ -491,7 +603,12 @@ function TurnView({
               )}
               {finalMsg.content && (
                 <div className="py-0.5" data-final-report>
-                  <MarkdownView content={finalMsg.content} />
+                  <MarkdownView
+                    content={finalMsg.content}
+                    onOpenFile={onOpenFile}
+                    onOpenSkill={onOpenSkill}
+                    knownSkills={knownSkills}
+                  />
                 </div>
               )}
             </div>
@@ -546,11 +663,13 @@ function TurnView({
 
 function LiveWaitingStatus({
   activity,
+  hasPendingQuestion,
   streamingContent,
   streamingReasoning,
   liveTools,
 }: {
   readonly activity: SessionActivity;
+  readonly hasPendingQuestion: boolean;
   readonly streamingContent: string;
   readonly streamingReasoning: string;
   readonly liveTools: Record<string, LiveToolEntry>;
@@ -563,15 +682,17 @@ function LiveWaitingStatus({
 
   const runningTool = Object.values(liveTools).find(t => t.status === 'running') ?? null;
   const phaseLabel =
-    activity.run.status === 'awaiting_approval'
-      ? '等待确认操作'
-      : runningTool
-        ? `正在${friendlyToolName(runningTool.toolName)}`
-        : streamingContent
-          ? '正在输出'
-          : streamingReasoning
-            ? '正在思考'
-            : '思考中';
+    hasPendingQuestion
+      ? '等待你的回答'
+      : activity.run.status === 'awaiting_approval'
+        ? '等待确认操作'
+        : runningTool
+          ? `正在${friendlyToolName(runningTool.toolName)}`
+          : streamingContent
+            ? '正在输出'
+            : streamingReasoning
+              ? '正在思考'
+              : '思考中';
 
   return (
     <div
@@ -750,7 +871,9 @@ export function MessageList({
   artifacts = [],
   stageCheckpoints = [],
   observability = null,
+  sessionSkills = [],
   hasPendingApproval = false,
+  hasPendingQuestion = false,
   checkpoint,
   activity,
   streamingContent,
@@ -772,7 +895,9 @@ export function MessageList({
   readonly artifacts?: readonly SessionArtifactRecord[];
   readonly stageCheckpoints?: readonly StageCheckpointView[];
   readonly observability?: SessionObservabilityView | null;
+  readonly sessionSkills?: readonly string[];
   readonly hasPendingApproval?: boolean;
+  readonly hasPendingQuestion?: boolean;
   readonly checkpoint: CompactionCheckpoint | null;
   readonly activity: SessionActivity;
   readonly streamingContent: string;
@@ -792,6 +917,8 @@ export function MessageList({
   const setSummaryOpen = useUiStore(s => s.setCompactionSummaryOpen);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
   const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
+  const openView = useUiStore(s => s.openView);
+  const knownSkills = useMemo(() => new Set(sessionSkills), [sessionSkills]);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -913,7 +1040,10 @@ export function MessageList({
   };
 
   const isRunning = activity.kind === 'run';
-  const handleOpenFile = sessionId ? (relPath: string) => openWorkspaceFile(sessionId, relPath) : undefined;
+  const handleOpenFile = sessionId
+    ? (relPath: string, line?: number | null) => openWorkspaceFile(sessionId, relPath, line)
+    : undefined;
+  const handleOpenSkill = () => openView('extensions', 'skills');
   const workspaceLabel = workspacePath ? pathBasename(workspacePath) : 'HelmHarness';
 
   return (
@@ -998,7 +1128,9 @@ export function MessageList({
                   toolResultMap={toolResultMap}
                   liveTools={liveTools}
                   persistedDurations={persistedDurations}
+                  knownSkills={knownSkills}
                   onOpenFile={handleOpenFile}
+                  onOpenSkill={handleOpenSkill}
                   onRequestRewind={openRewindModal}
                 />
               ))}
@@ -1030,7 +1162,9 @@ export function MessageList({
                 toolResultMap={toolResultMap}
                 liveTools={liveTools}
                 persistedDurations={persistedDurations}
+                knownSkills={knownSkills}
                 onOpenFile={handleOpenFile}
+                onOpenSkill={handleOpenSkill}
                 onRequestRewind={openRewindModal}
               />
             );
@@ -1042,7 +1176,12 @@ export function MessageList({
               {streamingReasoning && <ReasoningBlock text={streamingReasoning} streaming />}
               {streamingContent && (
                 <div className="py-0.5">
-                  <MarkdownView content={streamingContent} />
+                  <MarkdownView
+                    content={streamingContent}
+                    onOpenFile={handleOpenFile}
+                    onOpenSkill={handleOpenSkill}
+                    knownSkills={knownSkills}
+                  />
                 </div>
               )}
               {orphanLiveNodes.length > 0 && (
@@ -1050,6 +1189,7 @@ export function MessageList({
               )}
               <LiveWaitingStatus
                 activity={activity}
+                hasPendingQuestion={hasPendingQuestion}
                 streamingContent={streamingContent}
                 streamingReasoning={streamingReasoning}
                 liveTools={liveTools}
@@ -1203,7 +1343,13 @@ export function MessageList({
                     : '已改 · 将还原';
                 return (
                   <div key={file.relPath} className="px-3 py-2 flex items-center justify-between gap-2 text-[12px]">
-                    <span className="font-mono text-[var(--hh-text-primary)] truncate">{file.relPath}</span>
+                    <FileRefChip
+                      relPath={file.relPath}
+                      onClick={handleOpenFile ? () => {
+                        setPendingRewind(null);
+                        handleOpenFile(file.relPath);
+                      } : undefined}
+                    />
                     <div className="flex items-center gap-1.5 shrink-0">
                       {file.externallyModified && <Badge tone="warn">外部已改</Badge>}
                       <span className="text-[11px] text-[var(--hh-text-tertiary)]">{actionLabel}</span>

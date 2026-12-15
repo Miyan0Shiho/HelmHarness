@@ -157,7 +157,11 @@
   color: var(--hh-text-secondary);
 }
 .hh-prose a {
-  color: var(--hh-accent);
+  color: var(--hh-link);
+  text-decoration: none;
+}
+.hh-prose a:hover {
+  color: var(--hh-link-hover);
   text-decoration: underline;
   text-underline-offset: 2px;
 }

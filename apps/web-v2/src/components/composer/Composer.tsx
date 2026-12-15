@@ -5,7 +5,6 @@ import {
   Paperclip,
   Layers,
   X,
-  FileText,
   Compass,
   GitFork,
   FileSearch,
@@ -33,8 +32,9 @@ import type {
 } from '../../api/types.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
-import { fileToBase64, formatBytes, formatTokens, formatTokenWindowHint } from '../../lib/format.ts';
+import { fileToBase64, formatBytes, formatTokens, formatTokenWindowHint, pathBasename } from '../../lib/format.ts';
 import { Button, HelmMark } from '../ui/primitives.tsx';
+import { FileTypeIcon } from '../ui/InlineRefChip.tsx';
 
 interface SlashItem {
   readonly id: string;
@@ -195,7 +195,7 @@ export function Composer({
       label: `/${skill.name}`,
       description: skill.description || '可用技能',
       kind: 'skill',
-      icon: <Compass className="w-3.5 h-3.5 text-[var(--hh-accent)]" />,
+      icon: <Compass className="w-3.5 h-3.5 text-[var(--hh-link)]" />,
     }));
     return [...builtins, ...skillEntries].filter(
       item => needle === '' || item.label.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle),
@@ -430,20 +430,35 @@ export function Composer({
             <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--hh-text-tertiary)]">
               引用工作区文件
             </div>
-            {mentionResults.map((item, idx) => (
-              <button
-                key={item.relPath}
-                type="button"
-                onClick={() => { void handleSelectMention(item.relPath); }}
-                className={clsx(
-                  'w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[6px] text-left text-[12px] cursor-pointer',
-                  idx === paletteIndex ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)]' : 'hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-primary)]',
-                )}
-              >
-                <FileText className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-                <span className="font-mono truncate">{item.relPath}</span>
-              </button>
-            ))}
+            {mentionResults.map((item, idx) => {
+              const base = pathBasename(item.relPath);
+              const dir = item.relPath.includes('/') ? item.relPath.slice(0, item.relPath.lastIndexOf('/')) : '';
+              return (
+                <button
+                  key={item.relPath}
+                  type="button"
+                  onClick={() => { void handleSelectMention(item.relPath); }}
+                  className={clsx(
+                    'w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[6px] text-left text-[12px] cursor-pointer',
+                    idx === paletteIndex ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)]' : 'hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-primary)]',
+                  )}
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <FileTypeIcon
+                      path={item.relPath}
+                      kind={item.kind}
+                      className="w-3.5 h-3.5 text-[var(--hh-link)] shrink-0 opacity-85"
+                    />
+                    <span className="font-mono font-medium truncate">{base}</span>
+                  </span>
+                  {dir && (
+                    <span className="font-mono text-[11px] text-[var(--hh-text-tertiary)] truncate max-w-[45%]">
+                      {dir}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -473,29 +488,29 @@ export function Composer({
             </div>
           )}
 
-          {/* Attached Files Strip */}
+          {/* Attached Files Strip — Compact single-line precision blue clickable chips */}
           {sessionFiles.length > 0 && (
-            <div className="flex items-center gap-1.5 flex-wrap px-3 pt-2.5 pb-0.5" data-composer-attachments>
+            <div className="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar px-3 pt-2.5 pb-0.5" data-composer-attachments>
               {sessionFiles.map(file => (
                 <span
                   key={file.fileId}
-                  className="inline-flex items-center gap-1.5 max-w-[220px] pl-2 pr-1 py-0.5 rounded-[5px] bg-[var(--hh-bg-muted)] text-[12px] text-[var(--hh-text-primary)]"
+                  className="inline-flex items-center gap-1.5 shrink-0 max-w-[210px] pl-2 pr-1 py-0.5 rounded-[6px] border border-[var(--hh-link-border)] bg-[var(--hh-link-bg)] hover:bg-[var(--hh-link-bg-hover)] text-[12px] text-[var(--hh-link)] transition-colors"
                 >
-                  <FileText className="w-3 h-3 text-[var(--hh-text-tertiary)] shrink-0" />
+                  <FileTypeIcon
+                    path={file.workspaceRelPath ?? file.originalName}
+                    className="w-3 h-3 text-[var(--hh-link)] shrink-0 opacity-90"
+                  />
                   <button
                     type="button"
                     onClick={() => {
                       if (file.workspaceRelPath) openWorkspaceFile(sessionId, file.workspaceRelPath);
                       else openWorkbenchTab(sessionId, 'sources');
                     }}
-                    className="truncate hover:underline cursor-pointer"
-                    title={file.workspaceRelPath ?? file.originalName}
+                    className="font-mono text-[12px] font-medium truncate hover:underline cursor-pointer"
+                    title={`${file.workspaceRelPath ?? file.originalName} · ${formatBytes(file.sizeBytes)} · 点击在工作区预览`}
                   >
                     {file.originalName}
                   </button>
-                  <span className="text-[11px] text-[var(--hh-text-tertiary)] shrink-0 tabular-nums">
-                    {formatBytes(file.sizeBytes)}
-                  </span>
                   <button
                     type="button"
                     aria-label={`移除 ${file.originalName}`}
@@ -503,7 +518,7 @@ export function Composer({
                       if (!sessionId) return;
                       void deleteSessionFile(sessionId, file.fileId).then(() => onFilesChanged()).catch(() => {});
                     }}
-                    className="p-0.5 rounded hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
+                    className="p-0.5 rounded hover:bg-[var(--hh-link-bg-hover)] text-[var(--hh-link)] opacity-65 hover:opacity-100 cursor-pointer shrink-0 transition-opacity"
                   >
                     <X className="w-3 h-3" />
                   </button>

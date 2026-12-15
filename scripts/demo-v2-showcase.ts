@@ -386,9 +386,9 @@ function makeShowcaseProvider(): Provider {
 已完成对 \`showcase-app\` 核心模块、规范文档与技能配置的连续巡检，并将完整记录落盘至 \`docs/continuous-audit-report.md\`。
 
 #### 核心结论
-1. **预算安全余量（\`src/engine/budget.ts\`）**：\`availableInputTokens\` 已强制下限 \`512\`，但 \`utilizationRatio\` 在计算层做了 \`Math.min(1, ...)\` 夹紧，建议保留原始比值供超限告警使用，仅在进度条层夹紧。
-2. **模式白名单（\`src/engine/router.ts\`）**：\`review\` 只读白名单与 \`compaction\` 空工具集边界清晰，无写权限泄漏。
-3. **项目规范与技能（\`AGENTS.md\` / \`.agents/skills/\`）**：已配置 3 项项目技能与 2 条 Hook 规则，结构完整。
+1. **预算安全余量（\`src/engine/budget.ts:8\`）**：\`availableInputTokens\` 已强制下限 \`512\`，但 \`utilizationRatio\` 在计算层做了 \`Math.min(1, ...)\` 夹紧，建议保留原始比值供超限告警使用，仅在进度条层夹紧。
+2. **模式白名单（\`src/engine/router.ts:3\`）**：\`review\` 只读白名单与 \`compaction\` 空工具集边界清晰，无写权限泄漏。
+3. **项目规范与技能（\`AGENTS.md\` / \`.agents/skills/code-audit/SKILL.md\`）**：已配置 3 项项目技能与 2 条 Hook 规则，协议设计参考 https://modelcontextprotocol.io/specification/2025-03-26/basic/transports 。
 
 #### 产物与回退
 - 已生成报告：\`docs/continuous-audit-report.md\`（若不需要该修改，直接点击下方 **回退** 即可一键撤销本轮写入）
@@ -406,6 +406,32 @@ function makeShowcaseProvider(): Provider {
       // Tool result follow-up
       if (last?.role === 'tool') {
         const isImg = last.contentBlocks?.some(b => b.type === 'image');
+        const isAskResult = (() => {
+          try {
+            const parsed = JSON.parse(last.content) as { status?: string; answers?: { id: string; question: string; selected: string[]; customText?: string }[] };
+            if (parsed && (parsed.status === 'answered' || parsed.status === 'dismissed')) return parsed;
+          } catch { /* not ask_user JSON */ }
+          return null;
+        })();
+
+        if (isAskResult) {
+          const reasoning = '已收到用户通过多问题交互卡片提交的结构化选择，立即据此汇总执行方案。';
+          const content = isAskResult.status === 'dismissed'
+            ? '已收到你的跳过指令，我会按默认推荐方案推进，并在修改 `src/engine/budget.ts:8` 前再次向你确认。'
+            : `已收到你的全部决定，后续将严格按以下方案执行：\n\n${(isAskResult.answers ?? []).map((a, idx) => {
+              const picks = a.selected.length > 0 ? a.selected.map(s => `**${s}**`).join('、') : '未勾选预设项';
+              const extra = a.customText ? `（补充：${a.customText}）` : '';
+              return `${idx + 1}. **${a.question}** → ${picks}${extra}`;
+            }).join('\n')}\n\n相关入口已关联：\`src/engine/budget.ts:8\`、\`docs/architecture-notes.md\` 与 \`.agents/skills/code-audit/SKILL.md\`，参考协议规范见 https://modelcontextprotocol.io/specification/2025-03-26/basic/transports 。`;
+          yield { type: 'reasoning', delta: reasoning };
+          yield { type: 'content', delta: content };
+          yield {
+            type: 'turn',
+            message: { role: 'assistant', content, reasoning, toolCalls: [], finishReason: 'stop' },
+            usage: { promptTokens: 1120, completionTokens: 180, totalTokens: 1300, cachedPromptTokens: 610 },
+          };
+          return;
+        }
         const reasoning = last.isError
           ? '工具返回了错误结果，如实向用户报告错误细节与可行排查方案，不掩盖失败。'
           : '已收到真实工具执行结果，将其整理成清晰的 Markdown 结论返回。';
@@ -466,6 +492,59 @@ function makeShowcaseProvider(): Provider {
           type: 'turn',
           message: { role: 'assistant', content, reasoning, toolCalls, finishReason: 'tool_calls' },
           usage: { promptTokens: 1120, completionTokens: 98, totalTokens: 1218, cachedPromptTokens: 540 },
+        };
+        return;
+      }
+
+      if (text.includes('__SEED_ASK_USER__') || /询问|提问|\bASK\b/i.test(text)) {
+        const reasoning = '该需求涉及 3 个关键设计决策，一次性通过 ask_user 同时向用户提出，避免反复多轮追问。';
+        toolCalls.push({
+          id: `call_ask_${randomUUID().slice(0, 6)}`,
+          name: 'ask_user',
+          argumentsJson: JSON.stringify({
+            title: '请确认本次重构的 3 项关键选择',
+            questions: [
+              {
+                id: 'storage',
+                header: '持久化方案',
+                question: '会话与观测数据希望采用哪种持久化方式？',
+                multiSelect: false,
+                options: [
+                  { label: 'SQLite 本地单文件', description: '零外部依赖，适合个人桌面与本地 Web', recommended: true },
+                  { label: 'PostgreSQL 独立服务', description: '适合后续扩展多用户协作与集中查询' },
+                ],
+              },
+              {
+                id: 'verify',
+                header: '验收范围',
+                question: '提交前需要同步跑哪些自动化验证？（可多选）',
+                multiSelect: true,
+                options: [
+                  { label: '核心单元测试', description: '工具边界、权限与恢复点测试', recommended: true },
+                  { label: '真实 Chrome E2E', description: '完整交互链路与 390px 窄屏检查', recommended: true },
+                  { label: '暗色模式视觉对比', description: '逐页检查亮/暗双主题对比度' },
+                ],
+              },
+              {
+                id: 'rollout',
+                header: '交付方式',
+                question: '完成后希望如何交付？',
+                multiSelect: false,
+                options: [
+                  { label: '仅本地提交到当前分支', description: '便于你先在浏览器人工体验', recommended: true },
+                  { label: '同步更新架构与决定记录文档', description: '保持文档与代码完全一致' },
+                ],
+              },
+            ],
+          }),
+        });
+        const content = '在修改 `src/engine/budget.ts:8` 与 `.agents/skills/code-audit/SKILL.md` 之前，请先在下方确认这 3 项选择。';
+        yield { type: 'reasoning', delta: reasoning };
+        yield { type: 'content', delta: content };
+        yield {
+          type: 'turn',
+          message: { role: 'assistant', content, reasoning, toolCalls, finishReason: 'tool_calls' },
+          usage: { promptTokens: 840, completionTokens: 112, totalTokens: 952, cachedPromptTokens: 410 },
         };
         return;
       }
@@ -827,6 +906,20 @@ async function seedShowcase(address: string): Promise<void> {
     await delay(50);
   }
   await waitIdle(address, getHeaders, s7.sessionId);
+
+  // 10. Session 8: Live Multi-Question Interactive Prompt (ready for user to click through 3 simultaneous questions!)
+  const s8 = (await post('/api/sessions', { cwd: wsApp, title: '⑦ 多问题交互询问演示（单选·多选·直接提交）' })) as { sessionId: string };
+  await post(`/api/sessions/${s8.sessionId}/messages`, {
+    requestId: randomUUID(),
+    text: '准备基于 @src/engine/budget.ts 和 /code-audit 做一轮重构，请先确认方案 __SEED_ASK_USER__',
+  });
+  for (let i = 0; i < 60; i += 1) {
+    const qRes = (await (await fetch(`${address}/api/sessions/${s8.sessionId}/questions`, { headers: getHeaders })).json()) as {
+      questions: { questionId: string }[];
+    };
+    if (qRes.questions.length > 0) break;
+    await delay(40);
+  }
 }
 
 async function main() {

@@ -59,6 +59,8 @@ interface UiState {
   workbenchBySession: Record<string, SessionWorkbenchPrefs>;
   /** Pending preview path in right workbench workspace tab */
   workspacePreviewPath: string | null;
+  /** Optional 1-based line number to highlight/scroll in workspace preview */
+  workspacePreviewLine: number | null;
   /** Optional compaction summary modal/drawer content */
   compactionSummaryOpen: boolean;
   /** Recent workspace paths for quick session creation */
@@ -77,7 +79,8 @@ interface UiState {
   getWorkbench: (sessionId: string | null) => SessionWorkbenchPrefs;
   setWorkbenchOpen: (sessionId: string | null, open: boolean) => void;
   openWorkbenchTab: (sessionId: string | null, tab: WorkbenchTab) => void;
-  openWorkspaceFile: (sessionId: string | null, relPath: string) => void;
+  openWorkspaceFile: (sessionId: string | null, relPath: string, line?: number | null) => void;
+  clearWorkspacePreview: () => void;
   setCompactionSummaryOpen: (open: boolean) => void;
   rememberCwd: (cwd: string) => void;
   queueComposerInsert: (snippet: string | null) => void;
@@ -98,6 +101,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   rightWidth: Math.min(720, Math.max(280, readStorage<number>(RIGHT_WIDTH_KEY, 380))),
   workbenchBySession: readStorage<Record<string, SessionWorkbenchPrefs>>(WORKBENCH_MAP_KEY, {}),
   workspacePreviewPath: null,
+  workspacePreviewLine: null,
   compactionSummaryOpen: false,
   recentCwds: readStorage<string[]>(RECENT_CWDS_KEY, []),
   pendingComposerInsert: null,
@@ -175,13 +179,23 @@ export const useUiStore = create<UiState>((set, get) => ({
     });
   },
 
-  openWorkspaceFile(sessionId, relPath) {
+  openWorkspaceFile(sessionId, relPath, line = null) {
     if (!sessionId) return;
     set(state => {
       const next = { ...state.workbenchBySession, [sessionId]: { open: true, tab: 'workspace' as WorkbenchTab } };
       try { localStorage.setItem(WORKBENCH_MAP_KEY, JSON.stringify(next)); } catch { /* ignore */ }
-      return { workbenchBySession: next, workspacePreviewPath: relPath, mobileRightOpen: true, mainView: 'chat' };
+      return {
+        workbenchBySession: next,
+        workspacePreviewPath: relPath,
+        workspacePreviewLine: line ?? null,
+        mobileRightOpen: true,
+        mainView: 'chat',
+      };
     });
+  },
+
+  clearWorkspacePreview() {
+    set({ workspacePreviewPath: null, workspacePreviewLine: null });
   },
 
   setCompactionSummaryOpen(open) {

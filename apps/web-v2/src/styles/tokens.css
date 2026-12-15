@@ -26,11 +26,18 @@
   --hh-primary-hover: #2c2c31;
   --hh-primary-fg: #ffffff;
 
-  /* Restrained Maritime Instrument Accent (links, active heading needle, micro-ticks only) */
+  /* Restrained Maritime Instrument Accent (active heading needle, micro-ticks) */
   --hh-accent: #2c5e74;
   --hh-accent-hover: #214a5c;
   --hh-accent-soft: rgba(44, 94, 116, 0.08);
   --hh-accent-border: rgba(44, 94, 116, 0.24);
+
+  /* Precision Interactive Link Blue — Unified restrained blue for compressed file/skill/URL chips & questions */
+  --hh-link: #2563eb;
+  --hh-link-hover: #1d4ed8;
+  --hh-link-bg: rgba(37, 99, 235, 0.07);
+  --hh-link-bg-hover: rgba(37, 99, 235, 0.13);
+  --hh-link-border: rgba(37, 99, 235, 0.22);
 
   /* Semantic Status — Used sparingly for true state feedback */
   --hh-ok: #15803d;
@@ -105,6 +112,13 @@
   --hh-accent-hover: #8bc1da;
   --hh-accent-soft: rgba(116, 174, 201, 0.12);
   --hh-accent-border: rgba(116, 174, 201, 0.28);
+
+  /* Precision Interactive Link Blue (Dark) */
+  --hh-link: #60a5fa;
+  --hh-link-hover: #93c5fd;
+  --hh-link-bg: rgba(96, 165, 250, 0.11);
+  --hh-link-bg-hover: rgba(96, 165, 250, 0.18);
+  --hh-link-border: rgba(96, 165, 250, 0.28);
 
   --hh-ok: #4ade80;
   --hh-ok-bg: rgba(74, 222, 128, 0.11);

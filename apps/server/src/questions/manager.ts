@@ -1,0 +1,102 @@
+import { randomUUID } from 'node:crypto';
+import {
+  QuestionError,
+  type PendingQuestionPrompt,
+  type QuestionItem,
+  type QuestionManagementApi,
+  type QuestionResolution,
+} from './types.ts';
+
+interface PendingEntry {
+  readonly prompt: PendingQuestionPrompt;
+  readonly resolve: (value: QuestionResolution) => void;
+  readonly reject: (reason?: unknown) => void;
+}
+
+export class QuestionManager implements QuestionManagementApi {
+  readonly #pending = new Map<string, PendingEntry>();
+
+  listPending(sessionId: string): PendingQuestionPrompt[] {
+    const list: PendingQuestionPrompt[] = [];
+    for (const entry of this.#pending.values()) {
+      if (entry.prompt.sessionId === sessionId) list.push(entry.prompt);
+    }
+    list.sort((a, b) => a.createdAt - b.createdAt);
+    return list;
+  }
+
+  ask(input: {
+    readonly sessionId: string;
+    readonly runId: string;
+    readonly toolCallId: string;
+    readonly title?: string;
+    readonly questions: readonly QuestionItem[];
+    readonly signal: AbortSignal;
+  }): Promise<QuestionResolution> {
+    if (input.signal.aborted) {
+      return Promise.reject(input.signal.reason ?? new Error('Question aborted.'));
+    }
+
+    const questionId = randomUUID();
+    const prompt: PendingQuestionPrompt = {
+      questionId,
+      sessionId: input.sessionId,
+      runId: input.runId,
+      toolCallId: input.toolCallId,
+      ...(input.title === undefined ? {} : { title: input.title }),
+      questions: input.questions,
+      createdAt: Date.now(),
+    };
+
+    return new Promise<QuestionResolution>((resolve, reject) => {
+      const cleanup = () => {
+        this.#pending.delete(questionId);
+        input.signal.removeEventListener('abort', onAbort);
+      };
+
+      const onAbort = () => {
+        cleanup();
+        reject(input.signal.reason ?? new Error('Question cancelled.'));
+      };
+
+      this.#pending.set(questionId, {
+        prompt,
+        resolve: value => {
+          cleanup();
+          resolve(value);
+        },
+        reject: err => {
+          cleanup();
+          reject(err);
+        },
+      });
+
+      input.signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  resolve(questionId: string, resolution: QuestionResolution): PendingQuestionPrompt {
+    const entry = this.#pending.get(questionId);
+    if (entry === undefined) {
+      throw new QuestionError('QUESTION_NOT_FOUND', '该询问已结束或不再等待回复。', 409);
+    }
+    entry.resolve(resolution);
+    return entry.prompt;
+  }
+
+  cancelSession(sessionId: string): void {
+    for (const [id, entry] of this.#pending.entries()) {
+      if (entry.prompt.sessionId === sessionId) {
+        this.#pending.delete(id);
+        entry.reject(new Error('Session closed.'));
+      }
+    }
+  }
+
+  close(): void {
+    for (const [id, entry] of this.#pending.entries()) {
+      this.#pending.delete(id);
+      entry.reject(new Error('Service closed.'));
+    }
+  }
+}

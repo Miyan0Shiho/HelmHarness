@@ -9,6 +9,7 @@ import type { MemoryManagementApi } from './memory/index.ts';
 import type { HookManagementApi } from './hooks/index.ts';
 import type { FileArtifactManagementApi } from './files/index.ts';
 import type { CheckpointManagementApi } from './checkpoints/index.ts';
+import type { QuestionManagementApi } from './questions/index.ts';
 import type { SessionObservabilityView } from './observability/index.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
 import type { DesktopManager } from './desktop/index.ts';
@@ -91,6 +92,7 @@ export interface HarnessService {
   readonly hooks: HookManagementApi;
   readonly files: FileArtifactManagementApi;
   readonly checkpoints: CheckpointManagementApi;
+  readonly questions: QuestionManagementApi;
   readonly browsers: BrowserSessionManager;
   readonly desktops: DesktopManager;
   readonly protectedPaths: readonly string[];
@@ -114,7 +116,7 @@ export interface HarnessService {
   getObservability(input: { readonly sessionId: string }): Promise<SessionObservabilityView>;
   /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
   cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;
-  approve(input: { readonly approvalId: string; readonly decision: 'approve' | 'deny' }): Promise<void>;
+  approve(input: { readonly approvalId: string; readonly decision: 'approve' | 'deny'; readonly reason?: string }): Promise<void>;
   compact(input: { readonly sessionId: string; readonly requestId: string }): Promise<{ readonly compactionId: string }>;
   subscribe(listener: (notification: ServiceNotification) => void): () => void;
   close(): Promise<void>;

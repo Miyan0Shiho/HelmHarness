@@ -243,6 +243,7 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   doc_edit: '修订文档',
   latex_compile: '编译 LaTeX',
   artifact_publish: '发布成果',
+  ask_user: '向你询问',
 };
 
 export function friendlyToolName(name: string): string {

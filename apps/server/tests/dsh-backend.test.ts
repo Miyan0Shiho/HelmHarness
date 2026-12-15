@@ -73,6 +73,7 @@ class FakeService implements HarnessService {
   get hooks(): never { throw new Error('DSH wire unexpectedly accessed hooks management.'); }
   get files(): never { throw new Error('DSH wire unexpectedly accessed files management.'); }
   get checkpoints(): never { throw new Error('DSH wire unexpectedly accessed checkpoints management.'); }
+  get questions(): never { throw new Error('DSH wire unexpectedly accessed questions management.'); }
   get browsers(): never { throw new Error('DSH wire unexpectedly accessed the browser manager.'); }
   get desktops(): never { throw new Error('DSH wire unexpectedly accessed the desktop manager.'); }
   readonly protectedPaths: readonly string[] = [];

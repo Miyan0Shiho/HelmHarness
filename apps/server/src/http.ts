@@ -12,6 +12,7 @@ import { registerMemoryRoutes } from './memory/index.ts';
 import { registerHooksRoutes } from './hooks/index.ts';
 import { FileProcessingError, registerFileRoutes } from './files/index.ts';
 import { CheckpointError, registerCheckpointRoutes } from './checkpoints/index.ts';
+import { QuestionError, registerQuestionRoutes } from './questions/index.ts';
 import { registerObservabilityRoutes } from './observability/index.ts';
 import { DEEPSEEK_VISION_MODELS } from '@helmharness/runtime';
 import { registerBrowserRoutes } from './browser/index.ts';
@@ -29,7 +30,10 @@ const SessionParams = z.object({ id: Id });
 const CreateSession = z.object({ cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional() }).strict();
 const Submit = z.object({ requestId: Id, text: z.string().trim().min(1).max(1_000_000) }).strict();
 const Compact = z.object({ requestId: Id }).strict();
-const Approval = z.object({ decision: z.enum(['approve', 'deny']) }).strict();
+const Approval = z.object({
+  decision: z.enum(['approve', 'deny']),
+  reason: z.string().trim().min(1).max(1000).optional(),
+}).strict();
 const EventCursor = z.coerce.number().int().nonnegative();
 const Cursor = z.object({ after: EventCursor.optional() });
 const Empty = z.object({}).strict();
@@ -42,7 +46,7 @@ const GoalControl = z.discriminatedUnion('action', [
 ]);
 const RenameSession = z.object({ title: z.string().trim().min(1).max(200) }).strict();
 const InstructionsQuery = z.object({ cwd: z.string().min(1).max(4096).optional() });
-const restPath = /^\/api\/(?:(?:sessions|approvals|mcp|memory|hooks|files)(?:\/|\?|$)|(?:info|settings|health|desktop|instructions)(?:\?|$))/;
+const restPath = /^\/api\/(?:(?:sessions|approvals|questions|mcp|memory|hooks|files)(?:\/|\?|$)|(?:info|settings|health|desktop|instructions)(?:\?|$))/;
 
 /** REST and DSH share one service and one loopback admission rule. */
 export function createHttpServer({ service, frontend }: { service: HarnessService; frontend?: FrontendTransport }) {
@@ -84,6 +88,10 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
       catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
     },
   });
+  registerQuestionRoutes(app, {
+    manager: service.questions,
+    hasSession: async id => { await service.getSession({ sessionId: id }); return true; },
+  });
   registerBrowserRoutes(app, { manager: service.browsers, closeOnServerClose: false,
     hasSession: async id => { await service.getSession({ sessionId: id }); return true; } });
   registerDesktopRoutes(app, service.desktops, { resolveSession: async id => {
@@ -118,6 +126,7 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
     if (error instanceof FileProcessingError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.detail ? { detail: error.detail } : {}) } });
     if (error instanceof CheckpointError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.conflicts.length > 0 ? { conflicts: error.conflicts } : {}) } });
+    if (error instanceof QuestionError) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
     if (error instanceof WorkflowError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
     if (error instanceof GoalStoreError) {
       const status = error.code === 'GOAL_NOT_FOUND' ? 404 : error.code === 'GOAL_INPUT_INVALID' ? 400
@@ -183,7 +192,13 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
   });
   app.post('/api/sessions/:id/compact', async request => service.compact({ sessionId: SessionParams.parse(request.params).id, ...Compact.parse(request.body) }));
   app.post('/api/approvals/:id', async request => {
-    await service.approve({ approvalId: SessionParams.parse(request.params).id, ...Approval.parse(request.body) }); return { ok: true };
+    const body = Approval.parse(request.body);
+    await service.approve({
+      approvalId: SessionParams.parse(request.params).id,
+      decision: body.decision,
+      ...(body.reason === undefined ? {} : { reason: body.reason }),
+    });
+    return { ok: true };
   });
   app.get('/api/sessions/:id/stream', async (request, reply) => {
     const sessionId = SessionParams.parse(request.params).id;

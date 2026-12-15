@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -6,6 +6,7 @@ import rehypeKatex from 'rehype-katex';
 import { Check, Copy, WrapText } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useUiStore } from '../../stores/ui-store.ts';
+import { FileRefChip, SkillRefChip, UrlRefChip } from '../ui/InlineRefChip.tsx';
 
 type ShikiModule = typeof import('shiki');
 let shikiPromise: Promise<ShikiModule> | null = null;
@@ -14,22 +15,112 @@ function loadShiki(): Promise<ShikiModule> {
   return shikiPromise;
 }
 
+const RECOGNIZED_FILE_EXTS = new Set([
+  'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rs', 'go', 'java', 'kt',
+  'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'rb', 'php', 'swift', 'sh', 'zsh',
+  'bash', 'css', 'scss', 'html', 'vue', 'svelte', 'sql', 'tex', 'bib',
+  'md', 'mdx', 'txt', 'log', 'csv', 'tsv', 'json', 'yaml', 'yml', 'toml',
+  'xml', 'ini', 'env', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'pdf',
+  'docx', 'pptx', 'xlsx', 'lock', 'dockerfile',
+]);
+
+const CODE_IDENTIFIER_PREFIXES = new Set([
+  'math', 'console', 'process', 'window', 'document', 'json', 'object',
+  'array', 'number', 'string', 'boolean', 'promise', 'error', 'date',
+  'reflect', 'symbol', 'global', 'globalthis', 'navigator', 'location',
+  'history', 'localstorage', 'sessionstorage', 'react', 'node', 'fs',
+  'path', 'url', 'http', 'https', 'crypto', 'buffer', 'stream', 'events',
+  'tools', 'cfg', 'config', 'req', 'res', 'ctx', 'err', 'msg', 'state',
+  'prev', 'next', 'item', 'entry', 'file', 'view', 'app', 'store',
+]);
+
+export type ParsedInlineRef =
+  | { readonly kind: 'skill'; readonly skillName: string }
+  | { readonly kind: 'file'; readonly relPath: string; readonly line: number | null };
+
+/**
+ * Conservatively identifies workspace file paths and skill references inside inline code
+ * so verbose paths like `src/engine/budget.ts:14` or `.agents/skills/code-audit/SKILL.md`
+ * compress cleanly into clickable precision-blue chips without false positives on code symbols.
+ */
+export function parseInlineRef(
+  raw: string,
+  knownSkills?: ReadonlySet<string>,
+): ParsedInlineRef | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 240) return null;
+  if (/[\s()[\]{}=><|;&*$`"'?!]/.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) return null;
+
+  // 1. Explicit skill path: `.agents/skills/<name>/SKILL.md` or `.agents/skills/<name>`
+  const skillPathMatch = /^\.?\/?\.agents?\/skills\/([a-zA-Z0-9_-]+)(?:\/SKILL\.md)?\/?$/i.exec(trimmed);
+  if (skillPathMatch) {
+    return { kind: 'skill', skillName: skillPathMatch[1]! };
+  }
+
+  // 2. Explicit `/skill-name` or exact known skill name
+  if (knownSkills && knownSkills.size > 0) {
+    const slashSkill = trimmed.startsWith('/') ? trimmed.slice(1) : trimmed;
+    if (knownSkills.has(slashSkill)) {
+      return { kind: 'skill', skillName: slashSkill };
+    }
+  }
+
+  // 3. Parse optional `:line` / `:line-end` / `#L12` suffix
+  let pathPart = trimmed.replace(/^@/, '');
+  let line: number | null = null;
+  const lineSuffix = /(?::(\d+)(?:-\d+)?|#L(\d+)(?:-L?\d+)?)$/.exec(pathPart);
+  if (lineSuffix) {
+    line = Number(lineSuffix[1] ?? lineSuffix[2]);
+    pathPart = pathPart.slice(0, lineSuffix.index);
+  }
+  pathPart = pathPart.replace(/^\.\//, '');
+  if (!pathPart || pathPart.startsWith('/') || pathPart.includes('..')) return null;
+
+  // Reject version numbers like `v0.4.0` or `1.2.3`
+  if (/^v?\d+\.\d+/.test(pathPart)) return null;
+
+  const base = pathPart.split('/').pop() ?? pathPart;
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) {
+    // Allow well-known extensionless workspace files if explicitly named
+    if (/^(Dockerfile|Makefile|LICENSE)$/i.test(base)) {
+      return { kind: 'file', relPath: pathPart, line };
+    }
+    return null;
+  }
+
+  const stem = base.slice(0, dot).toLowerCase();
+  const ext = base.slice(dot + 1).toLowerCase();
+  if (!RECOGNIZED_FILE_EXTS.has(ext)) return null;
+
+  // If there's no `/` separator, reject JS/TS object property patterns like `Math.min` or `ctx.md`
+  if (!pathPart.includes('/') && CODE_IDENTIFIER_PREFIXES.has(stem)) {
+    return null;
+  }
+
+  return { kind: 'file', relPath: pathPart, line };
+}
+
 export function CodeBlock({
   code,
   language,
   bare = false,
   showLineNumbers = false,
+  highlightLine = null,
 }: {
   readonly code: string;
   readonly language: string;
   /** Omit outer card frame & header bar (used inside WorkspaceTab single-header preview) */
   readonly bare?: boolean;
   readonly showLineNumbers?: boolean;
+  readonly highlightLine?: number | null;
 }) {
   const theme = useUiStore(s => s.resolvedTheme);
   const [html, setHtml] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [wrap, setWrap] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const normalizedLang = (language || 'text').toLowerCase().trim();
 
   useEffect(() => {
@@ -52,6 +143,22 @@ export function CodeBlock({
     };
   }, [code, normalizedLang, theme]);
 
+  // Scroll & highlight target line if requested via `file.ts:14` jump
+  useEffect(() => {
+    if (!highlightLine || highlightLine < 1 || !containerRef.current) return;
+    const lines = containerRef.current.querySelectorAll<HTMLElement>('.line, [data-code-line]');
+    for (const el of lines) {
+      el.style.backgroundColor = '';
+      el.style.borderRadius = '';
+    }
+    const target = lines[highlightLine - 1];
+    if (target) {
+      target.style.backgroundColor = 'var(--hh-link-bg-hover)';
+      target.style.borderRadius = '3px';
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [highlightLine, html, code]);
+
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(code);
@@ -62,6 +169,7 @@ export function CodeBlock({
 
   const body = html ? (
     <div
+      ref={containerRef}
       className={clsx(
         'hh-shiki',
         wrap && 'hh-shiki-wrap',
@@ -70,9 +178,9 @@ export function CodeBlock({
       dangerouslySetInnerHTML={{ __html: html }}
     />
   ) : showLineNumbers ? (
-    <div className={clsx('py-3 font-mono text-[12px] leading-[1.6] overflow-x-auto', wrap && 'whitespace-pre-wrap break-words')}>
+    <div ref={containerRef} className={clsx('py-3 font-mono text-[12px] leading-[1.6] overflow-x-auto', wrap && 'whitespace-pre-wrap break-words')}>
       {code.replace(/\r\n/g, '\n').split('\n').map((line, idx) => (
-        <div key={idx} className="px-3.5 flex gap-3">
+        <div key={idx} data-code-line={idx + 1} className="px-3.5 flex gap-3">
           <span className="w-7 text-right text-[var(--hh-text-tertiary)] opacity-55 select-none shrink-0 tabular-nums">
             {idx + 1}
           </span>
@@ -84,6 +192,7 @@ export function CodeBlock({
     </div>
   ) : (
     <pre
+      ref={containerRef as React.RefObject<HTMLPreElement>}
       className={clsx(
         'm-0 p-3.5 overflow-x-auto text-[12px] leading-[1.6] font-mono text-[var(--hh-text-primary)]',
         wrap && 'whitespace-pre-wrap break-words',
@@ -130,7 +239,17 @@ export function CodeBlock({
   );
 }
 
-export const MarkdownView = React.memo(function MarkdownView({ content }: { readonly content: string }) {
+export const MarkdownView = React.memo(function MarkdownView({
+  content,
+  onOpenFile,
+  onOpenSkill,
+  knownSkills,
+}: {
+  readonly content: string;
+  readonly onOpenFile?: (relPath: string, line?: number | null) => void;
+  readonly onOpenSkill?: (skillName: string) => void;
+  readonly knownSkills?: ReadonlySet<string>;
+}) {
   return (
     <div className="hh-prose">
       <ReactMarkdown
@@ -152,6 +271,26 @@ export const MarkdownView = React.memo(function MarkdownView({ content }: { read
             const text = String(children).replace(/\n$/, '');
             const isBlock = Boolean(match) || text.includes('\n');
             if (!isBlock) {
+              if (onOpenFile || onOpenSkill) {
+                const ref = parseInlineRef(text, knownSkills);
+                if (ref?.kind === 'skill') {
+                  return (
+                    <SkillRefChip
+                      skillName={ref.skillName}
+                      onClick={onOpenSkill ? () => onOpenSkill(ref.skillName) : undefined}
+                    />
+                  );
+                }
+                if (ref?.kind === 'file' && onOpenFile) {
+                  return (
+                    <FileRefChip
+                      relPath={ref.relPath}
+                      line={ref.line}
+                      onClick={() => onOpenFile(ref.relPath, ref.line)}
+                    />
+                  );
+                }
+              }
               return (
                 <code className={className} {...props}>
                   {children}
@@ -160,12 +299,25 @@ export const MarkdownView = React.memo(function MarkdownView({ content }: { read
             }
             return <CodeBlock code={text} language={match?.[1] ?? 'text'} />;
           },
-          a({ href, children, ...props }) {
-            return (
-              <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
-                {children}
-              </a>
-            );
+          a({ href, children }) {
+            if (!href) return <>{children}</>;
+            if (/^https?:\/\//i.test(href)) {
+              return <UrlRefChip href={href}>{children}</UrlRefChip>;
+            }
+            // Local workspace link: `[预算模块](src/engine/budget.ts#L14)`
+            const ref = parseInlineRef(href, knownSkills);
+            if (ref?.kind === 'file' && onOpenFile) {
+              const label = typeof children === 'string' && children.trim() ? children.trim() : undefined;
+              return (
+                <FileRefChip
+                  relPath={ref.relPath}
+                  line={ref.line}
+                  displayLabel={label}
+                  onClick={() => onOpenFile(ref.relPath, ref.line)}
+                />
+              );
+            }
+            return <UrlRefChip href={href}>{children}</UrlRefChip>;
           },
         }}
       >

@@ -13,6 +13,7 @@ import { LeftSidebar } from './components/layout/LeftSidebar.tsx';
 import { SessionHeader } from './components/layout/SessionHeader.tsx';
 import { MessageList } from './components/chat/MessageList.tsx';
 import { ApprovalBar } from './components/chat/ApprovalBar.tsx';
+import { QuestionBar } from './components/chat/QuestionBar.tsx';
 import { Composer } from './components/composer/Composer.tsx';
 import { RightWorkbench } from './components/workbench/RightWorkbench.tsx';
 import { ControlCenter } from './components/control/ControlCenter.tsx';
@@ -58,6 +59,8 @@ export function App() {
   const messages = useSessionsStore(s => s.messages);
   const checkpoint = useSessionsStore(s => s.checkpoint);
   const approvals = useSessionsStore(s => s.approvals);
+  const pendingQuestions = useSessionsStore(s => s.pendingQuestions);
+  const sessionSkills = useSessionsStore(s => s.sessionSkills);
   const activity = useSessionsStore(s => s.activity);
   const workflow = useSessionsStore(s => s.workflow);
   const goal = useSessionsStore(s => s.goal);
@@ -80,6 +83,7 @@ export function App() {
   const stopActive = useSessionsStore(s => s.stopActive);
   const triggerCompaction = useSessionsStore(s => s.triggerCompaction);
   const decideApproval = useSessionsStore(s => s.decideApproval);
+  const answerQuestion = useSessionsStore(s => s.answerQuestion);
   const refreshSessionFiles = useSessionsStore(s => s.refreshSessionFiles);
   const refreshCheckpoints = useSessionsStore(s => s.refreshCheckpoints);
   const clearCompactionBanner = useSessionsStore(s => s.clearCompactionBanner);
@@ -96,6 +100,7 @@ export function App() {
   const workbench = useUiStore(s => s.getWorkbench(activeSessionId));
   const workspacePreviewPath = useUiStore(s => s.workspacePreviewPath);
   const setWorkbenchOpen = useUiStore(s => s.setWorkbenchOpen);
+  const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
   const openView = useUiStore(s => s.openView);
   const syncSystemTheme = useUiStore(s => s.syncSystemTheme);
 
@@ -357,7 +362,9 @@ export function App() {
                     artifacts={sessionArtifacts}
                     stageCheckpoints={sessionCheckpoints}
                     observability={sessionObservability}
+                    sessionSkills={sessionSkills}
                     hasPendingApproval={approvals.length > 0}
+                    hasPendingQuestion={pendingQuestions.length > 0}
                     checkpoint={checkpoint}
                     activity={activity}
                     streamingContent={streamingContent}
@@ -374,7 +381,12 @@ export function App() {
                   />
 
                   <div className="px-4 sm:px-6 shrink-0">
-                    <ApprovalBar approvals={approvals} onDecide={decideApproval} />
+                    <QuestionBar prompts={pendingQuestions} onSubmit={answerQuestion} />
+                    <ApprovalBar
+                      approvals={approvals}
+                      onDecide={decideApproval}
+                      onOpenFile={activeSessionId ? relPath => openWorkspaceFile(activeSessionId, relPath) : undefined}
+                    />
                   </div>
 
                   <Composer
