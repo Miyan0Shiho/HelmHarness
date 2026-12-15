@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
 import { FilesStore } from './store.ts';
@@ -446,13 +446,18 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     const compileDir = join(this.#artifactsRoot, 'latex-build-' + randomUUID());
     mkdirSync(compileDir, { recursive: true });
 
-    const result = await runDocWorker<Record<string, unknown>>(
-      { op: 'compile_latex', texPath: src.absolutePath, outDir: compileDir, engine: input.engine ?? 'pdflatex' },
-      this.#mergeWorkerOptions(input.workerOptions),
-    );
-    const producedPdf = String(result['pdfPath']);
-    mkdirSync(resolve(out.absolutePath, '..'), { recursive: true });
-    writeFileSync(out.absolutePath, readFileSync(producedPdf));
+    let result: Record<string, unknown>;
+    try {
+      result = await runDocWorker<Record<string, unknown>>(
+        { op: 'compile_latex', texPath: src.absolutePath, outDir: compileDir, engine: input.engine ?? 'pdflatex' },
+        this.#mergeWorkerOptions(input.workerOptions),
+      );
+      const producedPdf = String(result['pdfPath']);
+      mkdirSync(resolve(out.absolutePath, '..'), { recursive: true });
+      writeFileSync(out.absolutePath, readFileSync(producedPdf));
+    } finally {
+      rmSync(compileDir, { recursive: true, force: true });
+    }
 
     const artifact = await this.registerArtifact({
       sessionId: input.sessionId,

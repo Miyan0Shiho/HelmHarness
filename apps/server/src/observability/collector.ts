@@ -1,9 +1,34 @@
+import { findDeepSeekModelSpec } from '@helmharness/contracts';
 import {
   estimateTokens,
   isTerminalStatus,
   type ApprovalDecision,
   type StoredRuntimeEvent,
+  type TokenUsage,
 } from '@helmharness/runtime';
+
+const USD_TO_CNY_RATE = 7.25;
+
+function computeCallCost(model: string | null, usage: TokenUsage | null): {
+  readonly estimatedCostUsd: number | null;
+  readonly estimatedCostCny: number | null;
+  readonly cacheSavingsUsd: number | null;
+} {
+  if (usage === null) return { estimatedCostUsd: null, estimatedCostCny: null, cacheSavingsUsd: null };
+  const spec = model ? findDeepSeekModelSpec(model) : undefined;
+  const pricing = spec?.pricingUsdPerMillion ?? { inputMiss: 0.27, inputCacheHit: 0.07, output: 1.1 };
+  const cached = Math.max(0, Math.min(usage.promptTokens, usage.cachedPromptTokens ?? 0));
+  const miss = Math.max(0, usage.promptTokens - cached);
+  const usd =
+    (miss * pricing.inputMiss + cached * pricing.inputCacheHit + usage.completionTokens * pricing.output) / 1_000_000;
+  const savingsUsd = (cached * Math.max(0, pricing.inputMiss - pricing.inputCacheHit)) / 1_000_000;
+  const roundedUsd = Number(usd.toFixed(6));
+  return {
+    estimatedCostUsd: roundedUsd,
+    estimatedCostCny: Number((roundedUsd * USD_TO_CNY_RATE).toFixed(6)),
+    cacheSavingsUsd: Number(savingsUsd.toFixed(6)),
+  };
+}
 import type { MemoryAuditEntry, PipelineReport, SessionMemoryAudit } from '../memory/index.ts';
 import type {
   CompactionTrace,
@@ -230,9 +255,14 @@ function computeTotals(
   let providerPromptTokens = 0;
   let providerCompletionTokens = 0;
   let providerTotalTokens = 0;
+  let reasoningSum = 0;
+  let hasReasoningMetric = false;
   let cachedSum = 0;
   let hasCachedMetric = false;
   let cachedDenominator = 0;
+  let costUsdSum = 0;
+  let cacheSavingsUsdSum = 0;
+  let hasCostMetric = false;
   let estimatedInputTokens = 0;
   let estimatedOutputTokens = 0;
   let totalLatencyMs = 0;
@@ -244,10 +274,19 @@ function computeTotals(
       providerPromptTokens += call.providerUsage.promptTokens;
       providerCompletionTokens += call.providerUsage.completionTokens;
       providerTotalTokens += call.providerUsage.totalTokens;
+      if (call.reasoningTokens !== null) {
+        hasReasoningMetric = true;
+        reasoningSum += call.reasoningTokens;
+      }
       if (call.cachedPromptTokens !== null) {
         hasCachedMetric = true;
         cachedSum += call.cachedPromptTokens;
         cachedDenominator += call.providerUsage.promptTokens;
+      }
+      if (call.estimatedCostUsd !== null) {
+        hasCostMetric = true;
+        costUsdSum += call.estimatedCostUsd;
+        cacheSavingsUsdSum += call.cacheSavingsUsd ?? 0;
       }
     } else if (call.usageSource === 'estimated') {
       estimatedOnlyCalls += 1;
@@ -286,10 +325,14 @@ function computeTotals(
     providerPromptTokens,
     providerCompletionTokens,
     providerTotalTokens,
+    providerReasoningTokens: hasReasoningMetric ? reasoningSum : null,
     providerCachedPromptTokens: hasCachedMetric ? cachedSum : null,
     cacheHitRate: hasCachedMetric && cachedDenominator > 0
       ? Number((cachedSum / cachedDenominator).toFixed(4))
       : null,
+    estimatedCostUsd: hasCostMetric ? Number(costUsdSum.toFixed(6)) : null,
+    estimatedCostCny: hasCostMetric ? Number((costUsdSum * USD_TO_CNY_RATE).toFixed(6)) : null,
+    cacheSavingsUsd: hasCostMetric ? Number(cacheSavingsUsdSum.toFixed(6)) : null,
     estimatedInputTokens,
     estimatedOutputTokens,
     totalLatencyMs,
@@ -387,9 +430,11 @@ export function buildSessionObservability(input: {
           );
           const cachedPromptTokens = ev.usage?.cachedPromptTokens ?? null;
           const cacheMissPromptTokens = ev.usage?.cacheMissPromptTokens ?? null;
+          const reasoningTokens = ev.usage?.reasoningTokens ?? null;
           const cacheHitRate = ev.usage !== null && cachedPromptTokens !== null && ev.usage.promptTokens > 0
             ? Number((cachedPromptTokens / ev.usage.promptTokens).toFixed(4))
             : null;
+          const cost = computeCallCost(ev.model ?? null, ev.usage);
           run.modelCalls.push({
             step: ev.step ?? run.modelCalls.length,
             seq: record.seq,
@@ -406,6 +451,10 @@ export function buildSessionObservability(input: {
             cachedPromptTokens,
             cacheMissPromptTokens,
             cacheHitRate,
+            reasoningTokens,
+            estimatedCostUsd: cost.estimatedCostUsd,
+            estimatedCostCny: cost.estimatedCostCny,
+            cacheSavingsUsd: cost.cacheSavingsUsd,
             contextBreakdown: breakdown,
           });
         }

@@ -199,6 +199,44 @@ def read_pdf(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _register_cjk_font() -> Optional[str]:
+    """Register a system CJK TTF/TTC font for ReportLab so Chinese/Japanese/Korean render cleanly."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    candidates: List[Tuple[str, Optional[int]]] = [
+        ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", None),
+        ("/Library/Fonts/Arial Unicode.ttf", None),
+        ("/System/Library/Fonts/PingFang.ttc", 0),
+        ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+        ("/System/Library/Fonts/Songti.ttc", 0),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
+    ]
+    for font_path, subfont_idx in candidates:
+        if not os.path.isfile(font_path):
+            continue
+        try:
+            kwargs: Dict[str, Any] = {}
+            if subfont_idx is not None:
+                kwargs["subfontIndex"] = subfont_idx
+            pdfmetrics.registerFont(TTFont("HelmCJK", font_path, **kwargs))
+            return "HelmCJK"
+        except Exception:
+            continue
+    return None
+
+
+def _pdf_escape(text: Any) -> str:
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
 def generate_pdf(out_path: str, spec: Dict[str, Any]) -> Dict[str, Any]:
     require_py("reportlab", "reportlab")
     from reportlab.lib import colors
@@ -209,42 +247,51 @@ def generate_pdf(out_path: str, spec: Dict[str, Any]) -> Dict[str, Any]:
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     doc = SimpleDocTemplate(out_path, pagesize=letter, title=str(spec.get("title", "HelmHarness Document")))
     styles = getSampleStyleSheet()
+    cjk_font = _register_cjk_font()
+    if cjk_font:
+        for style_name in ("Title", "Heading1", "Heading2", "Heading3", "BodyText", "Normal"):
+            if style_name in styles:
+                styles[style_name].fontName = cjk_font
+                styles[style_name].wordWrap = "CJK"
     story: List[Any] = []
 
     title = spec.get("title")
     if title:
-        story.append(Paragraph(str(title), styles["Title"]))
+        story.append(Paragraph(_pdf_escape(title), styles["Title"]))
         story.append(Spacer(1, 12))
 
     for sec in spec.get("sections", []):
         if isinstance(sec, dict):
             heading = sec.get("heading")
             if heading:
-                story.append(Paragraph(str(heading), styles["Heading2"]))
+                story.append(Paragraph(_pdf_escape(heading), styles["Heading2"]))
                 story.append(Spacer(1, 6))
             for para in sec.get("paragraphs", []):
-                story.append(Paragraph(str(para), styles["BodyText"]))
+                story.append(Paragraph(_pdf_escape(para), styles["BodyText"]))
                 story.append(Spacer(1, 6))
             table_data = sec.get("table")
             if isinstance(table_data, list) and len(table_data) > 0:
                 tbl = Table([[str(c) for c in r] for r in table_data])
-                tbl.setStyle(TableStyle([
+                tbl_style = [
                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e5e7eb")),
                     ("TEXTCOLOR", (0, 0), (-1, 0), colors.black),
                     ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#9ca3af")),
                     ("FONTSIZE", (0, 0), (-1, -1), 9),
                     ("PADDING", (0, 0), (-1, -1), 5),
-                ]))
+                ]
+                if cjk_font:
+                    tbl_style.append(("FONTNAME", (0, 0), (-1, -1), cjk_font))
+                tbl.setStyle(TableStyle(tbl_style))
                 story.append(tbl)
                 story.append(Spacer(1, 10))
     for para in spec.get("paragraphs", []):
-        story.append(Paragraph(str(para), styles["BodyText"]))
+        story.append(Paragraph(_pdf_escape(para), styles["BodyText"]))
         story.append(Spacer(1, 6))
     if not story:
         story.append(Paragraph("Empty document.", styles["BodyText"]))
 
     doc.build(story)
-    return {"format": "pdf", "path": out_path, "sizeBytes": os.path.getsize(out_path)}
+    return {"format": "pdf", "path": out_path, "sizeBytes": os.path.getsize(out_path), "cjkFont": cjk_font}
 
 
 # ---- DOCX (with real OOXML tracked changes w:ins / w:del) --------------------
@@ -498,29 +545,47 @@ def _col_index(cell_ref: str) -> int:
     return max(0, idx - 1)
 
 
+MAX_ZIP_XML_BYTES = 50 * 1024 * 1024
+
+
+def _read_zip_xml_safe(zf: zipfile.ZipFile, member: str, parser: Any) -> Any:
+    from lxml import etree
+
+    info = zf.getinfo(member)
+    if info.file_size > MAX_ZIP_XML_BYTES:
+        fail("FILE_CORRUPTED", f"Archive member '{member}' exceeds 50 MiB decompressed limit.")
+    with zf.open(info, "r") as stream:
+        raw = stream.read(MAX_ZIP_XML_BYTES + 1)
+    if len(raw) > MAX_ZIP_XML_BYTES:
+        fail("FILE_CORRUPTED", f"Archive member '{member}' exceeds 50 MiB decompressed limit.")
+    return etree.fromstring(raw, parser=parser)
+
+
 def read_xlsx(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
     require_py("lxml", "lxml")
     from lxml import etree
 
+    safe_parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
     try:
         zf = zipfile.ZipFile(path, "r")
     except Exception as exc:
         fail("FILE_CORRUPTED", f"Failed to open XLSX zip archive: {exc}")
 
     with zf:
-        if "xl/workbook.xml" not in zf.namelist():
+        names = set(zf.namelist())
+        if "xl/workbook.xml" not in names:
             fail("FILE_CORRUPTED", "Invalid XLSX: missing xl/workbook.xml")
 
         shared: List[str] = []
-        if "xl/sharedStrings.xml" in zf.namelist():
-            ss_root = etree.fromstring(zf.read("xl/sharedStrings.xml"))
+        if "xl/sharedStrings.xml" in names:
+            ss_root = _read_zip_xml_safe(zf, "xl/sharedStrings.xml", safe_parser)
             for si in ss_root.findall(f"{{{S_NS}}}si"):
                 shared.append("".join(t.text or "" for t in si.findall(f".//{{{S_NS}}}t")))
 
-        wb_root = etree.fromstring(zf.read("xl/workbook.xml"))
+        wb_root = _read_zip_xml_safe(zf, "xl/workbook.xml", safe_parser)
         rels_map: Dict[str, str] = {}
-        if "xl/_rels/workbook.xml.rels" in zf.namelist():
-            rels_root = etree.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        if "xl/_rels/workbook.xml.rels" in names:
+            rels_root = _read_zip_xml_safe(zf, "xl/_rels/workbook.xml.rels", safe_parser)
             for rel in rels_root:
                 rels_map[rel.get("Id", "")] = rel.get("Target", "")
 
@@ -528,20 +593,22 @@ def read_xlsx(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
         target_sheet = req.get("sheet")
         row_limit = min(500, max(1, int(req.get("limit", 100))))
 
-        chart_files = [n for n in zf.namelist() if n.startswith("xl/charts/") and n.endswith(".xml")]
+        chart_files = [n for n in names if n.startswith("xl/charts/") and n.endswith(".xml")]
 
         for sheet_el in wb_root.findall(f".//{{{S_NS}}}sheet"):
             name = sheet_el.get("name", "Sheet")
             rid = sheet_el.get(f"{{{R_NS}}}id", "")
-            target = rels_map.get(rid, "")
-            if not target.startswith("xl/"):
-                target = "xl/" + target.lstrip("/")
-            if target not in zf.namelist():
+            raw_target = rels_map.get(rid, "").lstrip("/")
+            if not raw_target.startswith("xl/"):
+                target = "xl/" + raw_target
+            else:
+                target = raw_target
+            if target not in names:
                 continue
             if target_sheet and name != target_sheet:
                 continue
 
-            s_root = etree.fromstring(zf.read(target))
+            s_root = _read_zip_xml_safe(zf, target, safe_parser)
             rows: List[List[Any]] = []
             formulas: List[Dict[str, Any]] = []
             numeric_cols: Dict[int, List[float]] = {}
@@ -1042,9 +1109,21 @@ def render_preview(path: str, out_dir: str, max_pages: int = 5) -> Dict[str, Any
 def compile_latex(tex_path: str, out_dir: str, engine: str = "pdflatex") -> Dict[str, Any]:
     binary = require_cmd("xelatex" if engine == "xelatex" else "pdflatex")
     Path(out_dir).mkdir(parents=True, exist_ok=True)
+    latex_env = dict(os.environ)
+    latex_env["openin_any"] = "p"
+    latex_env["openout_any"] = "p"
+    tex_file = Path(tex_path)
     proc = subprocess.run(
-        [binary, "-interaction=nonstopmode", "-halt-on-error", f"-output-directory={out_dir}", tex_path],
-        cwd=str(Path(tex_path).parent),
+        [
+            binary,
+            "-no-shell-escape",
+            "-interaction=nonstopmode",
+            "-halt-on-error",
+            f"-output-directory={out_dir}",
+            tex_file.name,
+        ],
+        cwd=str(tex_file.parent),
+        env=latex_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=90,

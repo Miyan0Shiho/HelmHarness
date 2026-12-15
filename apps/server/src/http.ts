@@ -74,6 +74,20 @@ const RemoveWorktreeQuery = z.object({
   force: z.enum(['true', 'false']).optional(),
   deleteBranch: z.enum(['true', 'false']).optional(),
 }).strict();
+const TaskParams = z.object({ id: Id, taskId: Id });
+const TaskOutputQuery = z.object({
+  mode: z.enum(['page', 'tail']).optional(),
+  offset: z.coerce.number().int().min(0).optional(),
+  limit: z.coerce.number().int().min(1).max(262_144).optional(),
+  stripAnsi: z.enum(['0', '1', 'true', 'false']).optional(),
+});
+const TaskInputBody = z.object({
+  text: z.string().max(65_536),
+  eof: z.boolean().optional(),
+}).strict();
+const TaskStopBody = z.object({
+  signal: z.enum(['SIGTERM', 'SIGINT', 'SIGKILL']).optional(),
+}).strict();
 const GoalControl = z.discriminatedUnion('action', [
   z.object({ action: z.enum(['resume', 'pause', 'stop']), goalId: Id }).strict(),
   z.object({ action: z.literal('cancel'), goalId: Id, reason: z.string().trim().max(1000).optional() }).strict(),
@@ -225,6 +239,7 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
     },
     protectedPaths: service.protectedPaths,
+    onWorkspaceChanged: sessionId => bus.publish({ type: 'workspace.changed', sessionId, at: Date.now() }),
   });
 
   app.addHook('onRequest', async (request, reply) => {
@@ -469,6 +484,40 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       ...(query.deleteBranch === undefined ? {} : { deleteBranch: query.deleteBranch === 'true' }),
     });
     return { ok: true };
+  });
+  app.get('/api/sessions/:id/tasks', async request => ({
+    tasks: await service.listSessionTasks({ sessionId: SessionParams.parse(request.params).id }),
+  }));
+  app.get('/api/sessions/:id/tasks/:taskId/output', async request => {
+    const params = TaskParams.parse(request.params);
+    const query = TaskOutputQuery.parse(request.query ?? {});
+    return service.readSessionTaskOutput({
+      sessionId: params.id,
+      taskId: params.taskId,
+      ...(query.mode === undefined ? {} : { mode: query.mode }),
+      ...(query.offset === undefined ? {} : { offset: query.offset }),
+      ...(query.limit === undefined ? {} : { limit: query.limit }),
+      ...(query.stripAnsi === undefined ? {} : { stripAnsi: query.stripAnsi === '1' || query.stripAnsi === 'true' }),
+    });
+  });
+  app.post('/api/sessions/:id/tasks/:taskId/input', async request => {
+    const params = TaskParams.parse(request.params);
+    const body = TaskInputBody.parse(request.body);
+    return service.sendSessionTaskInput({
+      sessionId: params.id,
+      taskId: params.taskId,
+      text: body.text,
+      ...(body.eof === undefined ? {} : { eof: body.eof }),
+    });
+  });
+  app.post('/api/sessions/:id/tasks/:taskId/stop', async request => {
+    const params = TaskParams.parse(request.params);
+    const body = TaskStopBody.parse(request.body ?? {});
+    return service.stopSessionTask({
+      sessionId: params.id,
+      taskId: params.taskId,
+      ...(body.signal === undefined ? {} : { signal: body.signal }),
+    });
   });
   app.post('/api/sessions/:id/review', async request => service.startReview({
     sessionId: SessionParams.parse(request.params).id,

@@ -621,6 +621,10 @@ export class LocalToolRegistry implements ToolRegistry {
     return this.#guard.workspace;
   }
 
+  get tasks(): ProcessTaskManager {
+    return this.#tasks;
+  }
+
   /** Safe status for host/UI; no method or tool can upgrade this snapshot. */
   get executionPolicy(): ExecutionPolicySnapshot {
     return this.#executionPolicy;

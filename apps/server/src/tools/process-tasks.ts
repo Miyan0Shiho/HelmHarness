@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { TaskLog, type TaskLogPage } from './task-log.ts';
+import { stripAnsi, TaskLog, type TaskLogPage, type TaskLogTail } from './task-log.ts';
 import { killExecutionGroup, launchExecution, validateTerminalSize, type ExecutionHandle } from '../execution/launcher.ts';
 import { executionEnvironment, snapshotExecutionPolicy, type ExecutionPolicySnapshot } from '../execution/policy.ts';
 
@@ -53,6 +53,8 @@ export interface ProcessTaskView {
 }
 
 export type TaskOutputPage = TaskLogPage;
+export type TaskOutputTail = TaskLogTail;
+export { stripAnsi };
 
 export class TaskCancelledError extends Error {
   constructor(message: string) {
@@ -235,6 +237,16 @@ export class ProcessTaskManager {
   read(taskId: string, offset: number, limit: number): TaskOutputPage & { task: ProcessTaskView } {
     const task = this.#require(taskId);
     return { ...task.log.read(offset, limit), task: this.#view(task) };
+  }
+
+  readTail(taskId: string, limit?: number, cleanAnsi = false): TaskOutputTail & { task: ProcessTaskView } {
+    const task = this.#require(taskId);
+    const tail = task.log.readTail(limit);
+    return {
+      ...tail,
+      text: cleanAnsi ? stripAnsi(tail.text) : tail.text,
+      task: this.#view(task),
+    };
   }
 
   async input(taskId: string, text: string, eof: boolean, signal?: AbortSignal): Promise<ProcessTaskView> {

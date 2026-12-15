@@ -119,7 +119,13 @@ const DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'doc_generate',
-    description: 'Generate a deliverable document (PDF, DOCX with optional tracked changes, XLSX with formulas/charts, PPTX, pandoc Markdown conversion, or processed image) and register it as a previewable session artifact.',
+    description:
+      'Generate a deliverable document (PDF, DOCX, XLSX, PPTX, pandoc Markdown conversion, or processed image) and register it as a previewable session artifact. '
+      + 'Expected `spec` shapes: '
+      + 'pdf/docx: { title?, sections?: [{ heading?, paragraphs?: string[], table?: string[][] }], paragraphs?: string[] }; '
+      + 'xlsx: { sheets: [{ name, rows: (string|number|boolean|null)[][] }], chart?: { title, seriesName, categoriesRange, valuesRange } }; '
+      + 'pptx: { slides: [{ title?, bullets?: string[], notes?: string }] }; '
+      + 'image_process: { width?, height?, grayscale?: boolean }.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -128,7 +134,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
         outputPath: { type: 'string' },
         sourceFileId: { type: 'string' },
         sourcePath: { type: 'string' },
-        spec: { type: 'object' },
+        spec: { type: 'object', description: 'Format-specific JSON specification (see tool description).' },
         title: { type: 'string' },
         changeSummary: { type: 'string' },
         renderPreview: { type: 'boolean' },
@@ -139,7 +145,11 @@ const DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'doc_edit',
-    description: 'Edit an existing DOCX (preserving formatting and adding Word tracked changes) or PPTX, saving the revised output as a previewable session artifact.',
+    description:
+      'Edit an existing DOCX (preserving formatting and adding Word tracked changes) or PPTX, saving the revised output as a previewable session artifact. '
+      + 'Expected `spec` shapes: '
+      + 'docx: { author?, replacements?: [{ find: string, replace: string }], appendParagraphs?: string[] }; '
+      + 'pptx: { appendSlides?: [{ title?, bullets?: string[], notes?: string }] }.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -148,7 +158,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
         sourceFileId: { type: 'string' },
         sourcePath: { type: 'string' },
         outputPath: { type: 'string' },
-        spec: { type: 'object' },
+        spec: { type: 'object', description: 'Edit operations JSON specification (see tool description).' },
         title: { type: 'string' },
         changeSummary: { type: 'string' },
         renderPreview: { type: 'boolean' },

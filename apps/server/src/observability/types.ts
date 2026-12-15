@@ -46,6 +46,10 @@ export interface ModelCallTrace {
   readonly cachedPromptTokens: number | null;
   readonly cacheMissPromptTokens: number | null;
   readonly cacheHitRate: number | null;
+  readonly reasoningTokens: number | null;
+  readonly estimatedCostUsd: number | null;
+  readonly estimatedCostCny: number | null;
+  readonly cacheSavingsUsd: number | null;
   readonly contextBreakdown: ContextBreakdownTrace | null;
 }
 
@@ -129,8 +133,12 @@ export interface RunObservabilityTotals {
   readonly providerPromptTokens: number;
   readonly providerCompletionTokens: number;
   readonly providerTotalTokens: number;
+  readonly providerReasoningTokens: number | null;
   readonly providerCachedPromptTokens: number | null;
   readonly cacheHitRate: number | null;
+  readonly estimatedCostUsd: number | null;
+  readonly estimatedCostCny: number | null;
+  readonly cacheSavingsUsd: number | null;
   readonly estimatedInputTokens: number;
   readonly estimatedOutputTokens: number;
   readonly totalLatencyMs: number;

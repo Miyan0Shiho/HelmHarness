@@ -8,6 +8,8 @@ import {
   type RuntimeConfigOverrides, type ToolContentBlock, type ToolRegistry,
 } from '@helmharness/runtime';
 import { createCompositeTools, createImageTools, createLocalTools } from './tools/index.ts';
+import type { ProcessTaskManager } from './tools/process-tasks.ts';
+import { stripAnsi } from './tools/process-tasks.ts';
 import { createLspTools } from './lsp/index.ts';
 import { createCodeModeTools } from './code-mode/index.ts';
 import { ManagedWorktrees, collectReview, reviewInstructions, readonlyReviewTools } from './workflows/index.ts';
@@ -51,6 +53,7 @@ interface SessionResources {
   readonly instructions: InstructionSource;
   readonly agents: AgentsResolver;
   readonly skills: SkillLibrary;
+  readonly tasks: ProcessTaskManager;
   close(): Promise<void>;
 }
 
@@ -259,6 +262,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       extensions = {
         agents,
         skills,
+        tasks: local.tasks,
         createTools() {
           // A new Runtime gets the current endpoint, while durable session
           // resources remain alive. Pending approvals keep their old registry.
@@ -869,6 +873,47 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         ...(force === undefined ? {} : { force }),
         ...(deleteBranch === undefined ? {} : { deleteBranch }),
       });
+    },
+    async listSessionTasks({ sessionId }) {
+      ensureOpen();
+      await session(sessionId);
+      const ext = resources.get(sessionId);
+      return ext === undefined ? [] : ext.tasks.list();
+    },
+    async readSessionTaskOutput({ sessionId, taskId, mode, offset, limit, stripAnsi: clean }) {
+      ensureOpen();
+      await session(sessionId);
+      const ext = resources.get(sessionId);
+      if (ext === undefined || !ext.tasks.has(taskId)) {
+        throw new ServiceFailure('TASK_NOT_FOUND', `Background task "${taskId}" does not exist in this session.`, 404);
+      }
+      if (mode === 'tail') {
+        return ext.tasks.readTail(taskId, limit, clean === true);
+      }
+      const page = ext.tasks.read(taskId, offset ?? 0, limit ?? 65_536);
+      return clean ? { ...page, text: stripAnsi(page.text) } : page;
+    },
+    async sendSessionTaskInput({ sessionId, taskId, text, eof }) {
+      ensureOpen();
+      await session(sessionId);
+      const ext = resources.get(sessionId);
+      if (ext === undefined || !ext.tasks.has(taskId)) {
+        throw new ServiceFailure('TASK_NOT_FOUND', `Background task "${taskId}" does not exist in this session.`, 404);
+      }
+      try {
+        return await ext.tasks.input(taskId, text, eof ?? false);
+      } catch (err) {
+        throw new ServiceFailure('TASK_INPUT_FAILED', err instanceof Error ? err.message : 'Failed to write task input.', 409);
+      }
+    },
+    async stopSessionTask({ sessionId, taskId, signal }) {
+      ensureOpen();
+      await session(sessionId);
+      const ext = resources.get(sessionId);
+      if (ext === undefined || !ext.tasks.has(taskId)) {
+        throw new ServiceFailure('TASK_NOT_FOUND', `Background task "${taskId}" does not exist in this session.`, 404);
+      }
+      return ext.tasks.stop(taskId, signal ?? 'SIGTERM');
     },
     async startReview(input) {
       const record = await locked(input.sessionId, async () => {

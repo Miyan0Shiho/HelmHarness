@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { executionEnvironment } from '../execution/policy.ts';
 import { FileProcessingError } from './types.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -23,15 +24,23 @@ export async function runDocWorker<T = Record<string, unknown>>(
   }
 
   return new Promise<T>((resolve, reject) => {
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    const env: NodeJS.ProcessEnv = executionEnvironment(process.env, false);
     if (options.disableDeps && options.disableDeps.length > 0) {
       env['HELMHARNESS_DISABLE_DEPS'] = options.disableDeps.join(',');
     }
 
     const child = spawn('python3', [WORKER_SCRIPT], {
       env,
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+
+    const killGroup = (): void => {
+      if (child.pid !== undefined && process.platform !== 'win32') {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* ignore */ }
+      }
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    };
 
     let stdout = '';
     let stderr = '';
@@ -47,13 +56,13 @@ export async function runDocWorker<T = Record<string, unknown>>(
     };
 
     const onAbort = (): void => {
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      killGroup();
       done(() => reject(new FileProcessingError('CANCELLED', 'Document operation was cancelled.', 499)));
     };
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      killGroup();
       done(() => reject(new FileProcessingError('WORKER_TIMEOUT', `Document operation timed out after ${String(timeoutMs)}ms.`, 504)));
     }, timeoutMs);
 

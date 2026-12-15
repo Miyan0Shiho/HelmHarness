@@ -19,6 +19,7 @@ import type { SessionObservabilityView } from './observability/index.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
 import type { DesktopManager } from './desktop/index.ts';
 import type { ManagedWorktree, ReviewTarget } from './workflows/index.ts';
+import type { ProcessTaskView, TaskOutputPage, TaskOutputTail } from './tools/process-tasks.ts';
 import type { WorkflowProfile } from './workflow-profile.ts';
 import type { InstructionDiagnostic, SkillDiagnostic, SkillNameConflict, SkillSource } from './instructions/index.ts';
 
@@ -215,6 +216,26 @@ export interface HarnessService {
   listWorktrees(): Promise<readonly WorktreeStatusView[]>;
   getWorktreeDiff(input: { readonly id: string }): Promise<WorktreeDiffView>;
   removeWorktree(input: { readonly id: string; readonly force?: boolean; readonly deleteBranch?: boolean }): Promise<void>;
+  listSessionTasks(input: { readonly sessionId: string }): Promise<readonly ProcessTaskView[]>;
+  readSessionTaskOutput(input: {
+    readonly sessionId: string;
+    readonly taskId: string;
+    readonly mode?: 'page' | 'tail';
+    readonly offset?: number;
+    readonly limit?: number;
+    readonly stripAnsi?: boolean;
+  }): Promise<(TaskOutputPage | TaskOutputTail) & { readonly task: ProcessTaskView }>;
+  sendSessionTaskInput(input: {
+    readonly sessionId: string;
+    readonly taskId: string;
+    readonly text: string;
+    readonly eof?: boolean;
+  }): Promise<ProcessTaskView>;
+  stopSessionTask(input: {
+    readonly sessionId: string;
+    readonly taskId: string;
+    readonly signal?: 'SIGTERM' | 'SIGINT' | 'SIGKILL';
+  }): Promise<ProcessTaskView>;
   startReview(input: { readonly sessionId: string; readonly target: ReviewTarget }): Promise<{ readonly session: SessionRecord; readonly run: RunRecord }>;
   getWorkflow(input: { readonly sessionId: string }): Promise<{ readonly profile: WorkflowProfile; readonly lineage: unknown; readonly execution: { readonly mode: string; readonly network: string } }>;
   getObservability(input: { readonly sessionId: string }): Promise<SessionObservabilityView>;

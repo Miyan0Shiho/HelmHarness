@@ -1,10 +1,15 @@
-import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { extname, join, relative, sep } from 'node:path';
+import { execFile } from 'node:child_process';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, extname, join, relative, sep } from 'node:path';
+import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ToolInputError } from '@helmharness/runtime';
+import { compileGrepPattern, grepWorkspace } from '../tools/file-search.ts';
 import { PathGuard } from '../tools/path-guard.ts';
 import { ServiceFailure } from '../service-contract.ts';
+
+const execFileAsync = promisify(execFile);
 
 const IdParam = z.object({ id: z.string().min(1).max(256) });
 const TreeQuery = z.object({
@@ -18,6 +23,21 @@ const FileQuery = z.object({
 const SearchQuery = z.object({
   q: z.string().max(512).optional(),
   limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+const GrepQuery = z.object({
+  q: z.string().trim().min(1).max(512),
+  path: z.string().max(4096).optional(),
+  include: z.string().max(512).optional(),
+  fixed: z.enum(['0', '1', 'true', 'false']).optional(),
+  ignoreCase: z.enum(['0', '1', 'true', 'false']).optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+});
+const SaveFileBody = z.object({
+  path: z.string().min(1).max(4096),
+  content: z.string().max(2 * 1024 * 1024),
+}).strict();
+const GitQuery = z.object({
+  path: z.string().max(4096).optional(),
 });
 
 const DEFAULT_IGNORED_DIRS = new Set([
@@ -53,6 +73,21 @@ export interface WorkspaceFilePreview {
   readonly content?: string;
   readonly dataUrl?: string;
   readonly truncated: boolean;
+}
+
+export interface WorkspaceGitFile {
+  readonly path: string;
+  readonly indexStatus: string;
+  readonly worktreeStatus: string;
+  readonly status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflicted';
+}
+
+export interface WorkspaceGitView {
+  readonly isGitRepo: boolean;
+  readonly branch: string | null;
+  readonly files: readonly WorkspaceGitFile[];
+  readonly diff?: string;
+  readonly diffTruncated?: boolean;
 }
 
 export interface WorkspaceSearchResult {
@@ -154,6 +189,23 @@ function listTree(guard: PathGuard, relInput: string | undefined, showHidden: bo
   };
 }
 
+function readPrefixBytes(filePath: string, maxBytes: number): Buffer {
+  if (maxBytes <= 0) return Buffer.alloc(0);
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    let offset = 0;
+    while (offset < maxBytes) {
+      const n = readSync(fd, buf, offset, maxBytes - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return buf.subarray(0, offset);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function previewFile(guard: PathGuard, relInput: string, maxBytes: number): WorkspaceFilePreview {
   let targetFile: string;
   try {
@@ -187,23 +239,143 @@ function previewFile(guard: PathGuard, relInput: string, maxBytes: number): Work
     };
   }
 
+  // Bounded fd read prevents OOM when previewing multi-hundred-MB logs or binary blobs.
   const readLimit = Math.min(stat.size, maxBytes);
-  const full = readFileSync(targetFile);
-  const slice = full.subarray(0, readLimit);
+  const slice = readPrefixBytes(targetFile, readLimit);
   if (isBinaryBuffer(slice)) {
     return {
       relPath, name, sizeBytes: stat.size, kind: 'binary_unsupported',
       mimeType: 'application/octet-stream', truncated: stat.size > readLimit,
     };
   }
-  const language = EXT_LANGUAGE[ext] ?? (name.toLowerCase() === 'dockerfile' ? 'dockerfile' : 'text');
+  const language = ext === '.svg'
+    ? 'xml'
+    : (EXT_LANGUAGE[ext] ?? (name.toLowerCase() === 'dockerfile' ? 'dockerfile' : 'text'));
+  const svgDataUrl = ext === '.svg' && stat.size <= DEFAULT_MAX_TEXT_BYTES
+    ? `data:image/svg+xml;base64,${slice.toString('base64')}`
+    : undefined;
   return {
     relPath, name, sizeBytes: stat.size, kind: 'text',
-    mimeType: ext === '.md' ? 'text/markdown' : 'text/plain',
+    mimeType: ext === '.md' ? 'text/markdown' : ext === '.svg' ? 'image/svg+xml' : 'text/plain',
     language,
     content: slice.toString('utf8'),
+    ...(svgDataUrl === undefined ? {} : { dataUrl: svgDataUrl }),
     truncated: stat.size > readLimit,
   };
+}
+
+function saveWorkspaceFile(guard: PathGuard, relInput: string, content: string): { readonly relPath: string; readonly sizeBytes: number } {
+  let targetFile: string;
+  try {
+    targetFile = guard.resolve(relInput);
+  } catch (error) {
+    if (error instanceof ToolInputError) throw new ServiceFailure('WORKSPACE_PATH_DENIED', error.message, 403);
+    throw error;
+  }
+  let existingMode: number | null = null;
+  if (existsSync(targetFile)) {
+    const st = statSync(targetFile);
+    if (!st.isFile()) throw new ServiceFailure('WORKSPACE_INVALID_PATH', 'Target path is not a regular file.', 400);
+    existingMode = st.mode & 0o777;
+  }
+  mkdirSync(dirname(targetFile), { recursive: true });
+  const tmp = `${targetFile}.helm-edit-${process.pid}-${Date.now()}`;
+  const buf = Buffer.from(content, 'utf8');
+  writeFileSync(tmp, buf);
+  if (existingMode !== null) {
+    try { chmodSync(tmp, existingMode); } catch { /* ignore */ }
+  }
+  renameSync(tmp, targetFile);
+  return { relPath: toPosixRel(guard.workspace, targetFile), sizeBytes: buf.byteLength };
+}
+
+async function inspectWorkspaceGit(guard: PathGuard, diffPath?: string): Promise<WorkspaceGitView> {
+  const cwd = guard.workspace;
+  const runGit = async (args: readonly string[]): Promise<string> => {
+    const { stdout } = await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 8_000,
+    });
+    return stdout;
+  };
+  try {
+    await runGit(['rev-parse', '--is-inside-work-tree']);
+  } catch {
+    return { isGitRepo: false, branch: null, files: [] };
+  }
+
+  let branch: string | null = null;
+  try {
+    branch = (await runGit(['branch', '--show-current'])).trim() || null;
+  } catch { /* unborn or detached */ }
+
+  const rawStatus = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  const tokens = rawStatus.split('\0');
+  const files: WorkspaceGitFile[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token || token.length < 4) continue;
+    const x = token[0] ?? ' ';
+    const y = token[1] ?? ' ';
+    let relPath = token.slice(3);
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+      i += 1; // skip original path in porcelain -z
+    }
+    try {
+      const canonical = guard.resolve(relPath);
+      relPath = toPosixRel(cwd, canonical);
+    } catch {
+      continue; // hide protected paths like .env / .helmharness
+    }
+    let status: WorkspaceGitFile['status'] = 'modified';
+    if (x === '?' && y === '?') status = 'untracked';
+    else if (x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')) status = 'conflicted';
+    else if (x === 'R' || y === 'R') status = 'renamed';
+    else if (x === 'D' || y === 'D') status = 'deleted';
+    else if (x === 'A' || y === 'A') status = 'added';
+    files.push({ path: relPath, indexStatus: x, worktreeStatus: y, status });
+  }
+
+  if (diffPath !== undefined && diffPath.trim() !== '') {
+    let safeRel: string;
+    try {
+      safeRel = toPosixRel(cwd, guard.resolve(diffPath));
+    } catch (error) {
+      if (error instanceof ToolInputError) throw new ServiceFailure('WORKSPACE_PATH_DENIED', error.message, 403);
+      throw error;
+    }
+    let diff = '';
+    try {
+      diff = await runGit(['diff', '--no-ext-diff', 'HEAD', '--', safeRel]);
+    } catch {
+      try { diff = await runGit(['diff', '--no-ext-diff', '--', safeRel]); } catch { diff = ''; }
+    }
+    if (diff === '') {
+      // Untracked file: show synthetic addition diff if text and <= 128 KiB
+      const fullPath = guard.resolve(safeRel);
+      if (existsSync(fullPath) && statSync(fullPath).isFile()) {
+        const st = statSync(fullPath);
+        const bytes = readPrefixBytes(fullPath, Math.min(st.size, 128 * 1024));
+        if (!isBinaryBuffer(bytes)) {
+          const lines = bytes.toString('utf8').split('\n').map(l => '+' + l);
+          diff = `--- /dev/null\n+++ b/${safeRel}\n@@ -0,0 +1,${lines.length} @@\n${lines.join('\n')}`;
+        }
+      }
+    }
+    const maxDiff = 256 * 1024;
+    const diffTruncated = diff.length > maxDiff;
+    return {
+      isGitRepo: true,
+      branch,
+      files,
+      diff: diffTruncated ? diff.slice(0, maxDiff) + '\n…(truncated)' : diff,
+      diffTruncated,
+    };
+  }
+
+  return { isGitRepo: true, branch, files };
 }
 
 function searchWorkspace(guard: PathGuard, rawQuery: string, limit: number): WorkspaceSearchResult {
@@ -262,6 +434,7 @@ export function registerWorkspaceRoutes(
   options: {
     readonly resolveSessionCwd: (sessionId: string) => Promise<string | null>;
     readonly protectedPaths: readonly string[];
+    readonly onWorkspaceChanged?: (sessionId: string) => void;
   },
 ): void {
   async function guardFor(sessionId: string): Promise<PathGuard> {
@@ -290,10 +463,56 @@ export function registerWorkspaceRoutes(
     return previewFile(guard, query.path, query.maxBytes ?? DEFAULT_MAX_TEXT_BYTES);
   });
 
+  app.put('/api/sessions/:id/workspace/file', async request => {
+    const { id } = IdParam.parse(request.params);
+    const body = SaveFileBody.parse(request.body);
+    const guard = await guardFor(id);
+    const saved = saveWorkspaceFile(guard, body.path, body.content);
+    options.onWorkspaceChanged?.(id);
+    return saved;
+  });
+
   app.get('/api/sessions/:id/workspace/search', async request => {
     const { id } = IdParam.parse(request.params);
     const query = SearchQuery.parse(request.query);
     const guard = await guardFor(id);
     return searchWorkspace(guard, query.q ?? '', query.limit ?? 50);
+  });
+
+  app.get('/api/sessions/:id/workspace/grep', async request => {
+    const { id } = IdParam.parse(request.params);
+    const query = GrepQuery.parse(request.query);
+    const guard = await guardFor(id);
+    const fixed = query.fixed === '1' || query.fixed === 'true';
+    const ignoreCase = query.ignoreCase !== '0' && query.ignoreCase !== 'false';
+    let pattern: RegExp;
+    try {
+      pattern = compileGrepPattern(query.q, fixed, ignoreCase);
+    } catch (error) {
+      throw new ServiceFailure('INVALID_PATTERN', error instanceof Error ? error.message : 'Invalid grep pattern.', 400);
+    }
+    const targetRoot = resolveDir(guard, query.path);
+    const isFile = existsSync(targetRoot) && statSync(targetRoot).isFile();
+    const result = grepWorkspace({
+      guard,
+      base: targetRoot,
+      baseIsFile: isFile,
+      regex: pattern,
+      include: query.include ?? null,
+      maxMatches: query.limit ?? 100,
+    });
+    return {
+      query: query.q,
+      matches: result.matches,
+      truncated: result.truncated,
+      skippedBinaryFiles: result.skippedBinary,
+    };
+  });
+
+  app.get('/api/sessions/:id/workspace/git', async request => {
+    const { id } = IdParam.parse(request.params);
+    const query = GitQuery.parse(request.query ?? {});
+    const guard = await guardFor(id);
+    return inspectWorkspaceGit(guard, query.path);
   });
 }
