@@ -179,10 +179,32 @@ export function validateMcpServerConfigs(configs: readonly McpServerConfig[]): v
   });
 }
 
-/** PATH is required for interpreters and child commands; nothing else is inherited. */
+const SAFE_STDIO_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_CACHE_HOME',
+] as const;
+
+/** Safe runtime variables (PATH/HOME/TMPDIR/LANG/TLS/XDG) are preserved; secrets and provider keys are never inherited. */
 export function stdioEnvironment(explicit: Readonly<Record<string, string>> | undefined): Record<string, string> {
-  const path = process.env.PATH;
-  const environment: Record<string, string> = path === undefined || path === '' ? {} : { PATH: path };
+  const environment: Record<string, string> = {};
+  for (const key of SAFE_STDIO_ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined && value !== '') environment[key] = value;
+  }
   if (explicit !== undefined) Object.assign(environment, explicit);
   return environment;
 }

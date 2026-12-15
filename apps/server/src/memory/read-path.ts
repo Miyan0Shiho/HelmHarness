@@ -25,16 +25,31 @@ export function buildMemoryInjection(input: {
   if (!input.config.enabled || !input.config.use) return null;
   if (!input.store.sessionFlags(input.sessionId).use) return null;
   const stored = input.store.summary(input.scope);
-  if (stored === null || !hasSubstantiveSummary(stored.text)) return null;
+  const hasSummary = stored !== null && hasSubstantiveSummary(stored.text);
+  const notes = input.store.activeNotesForScope(input.scope).filter(n => n.kind !== 'forget');
+  if (!hasSummary && notes.length === 0) return null;
 
-  const bounded = truncateUtf8(stored.text.trim(), input.config.maxSummaryBytes);
+  const sections: string[] = [];
+  if (hasSummary && stored !== null) {
+    sections.push(stored.text.trim());
+  }
+  if (notes.length > 0) {
+    const noteLines = notes.slice(-20).map(n =>
+      `- [${n.kind}${n.projectScope === 'global' ? '/global' : ''}] ${n.text}`,
+    );
+    sections.push('## Active User Memory Notes\n' + noteLines.join('\n'));
+  }
+
+  const combined = sections.join('\n\n');
+  const bounded = truncateUtf8(combined, input.config.maxSummaryBytes);
   const text = renderTemplate(loadPrompt('read-path'), {
     memory_summary: bounded,
   });
+  const latestNoteAt = notes.reduce((acc, n) => Math.max(acc, n.createdAt), 0);
   return {
     text,
     summaryHash: hashText(bounded),
     bytes: utf8Bytes(text),
-    generatedAt: stored.generatedAt,
+    generatedAt: Math.max(stored?.generatedAt ?? 0, latestNoteAt),
   };
 }

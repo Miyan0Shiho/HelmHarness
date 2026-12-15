@@ -146,8 +146,11 @@ export function normalizeSummary(reply: string): string {
 
 /** Structural checks only; whether the claims are right is the model's job and the reason for the removed-pointer guard. */
 export function validateSummary(text: string, removed: readonly Phase2Item[], limitBytes = 12_000): string | null {
-  if (!/^v1\s/.test(text)) return 'must begin with v1';
-  for (const heading of REQUIRED_HEADINGS) if (!text.includes(heading)) return 'missing heading ' + heading;
+  if (!/^v1\s/i.test(text)) return 'must begin with v1';
+  const lower = text.toLowerCase();
+  for (const heading of REQUIRED_HEADINGS) {
+    if (!lower.includes(heading.toLowerCase())) return 'missing heading ' + heading;
+  }
   if (utf8Bytes(text) > limitBytes) return 'summary is too large';
   for (const item of removed) {
     if (item.kind !== 'summary') continue;

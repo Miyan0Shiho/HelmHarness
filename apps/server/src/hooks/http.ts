@@ -24,6 +24,12 @@ const LogsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).optional(),
 });
 
+const TestRuleBodySchema = z.object({
+  rule: HookRuleSchema,
+  cwd: z.string().min(1).max(4096).optional(),
+  samplePayload: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+
 export function registerHooksRoutes(
   app: FastifyInstance,
   options: { readonly manager: HookManagementApi; readonly defaultWorkspace: string },
@@ -57,6 +63,15 @@ export function registerHooksRoutes(
       ...(query.sessionId === undefined ? {} : { sessionId: query.sessionId }),
       ...(query.runId === undefined ? {} : { runId: query.runId }),
       ...(query.limit === undefined ? {} : { limit: query.limit }),
+    });
+  });
+
+  app.post('/api/hooks/test', async request => {
+    const body = TestRuleBodySchema.parse(request.body ?? {});
+    return options.manager.testRule({
+      rule: body.rule,
+      cwd: body.cwd ?? options.defaultWorkspace,
+      ...(body.samplePayload === undefined ? {} : { samplePayload: body.samplePayload }),
     });
   });
 }

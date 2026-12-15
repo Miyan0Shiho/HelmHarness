@@ -30,9 +30,15 @@ const LOCATE_ATTRIBUTES = new Set([
 
 export interface PlaywrightDriverOptions {
   readonly headless?: boolean;
-  /** Playwright browser channel; the experiment uses the installed Google Chrome. */
+  /** Playwright browser channel; defaults to 'chrome' with automatic fallback to bundled Chromium. */
   readonly channel?: string;
   readonly viewport?: { readonly width: number; readonly height: number };
+  /** Optional persistent profile directory (preserved across close when provided). */
+  readonly profileDir?: string;
+  /** Optional browser locale (defaults to 'zh-CN,zh;q=0.9,en-US;q=0.8' via 'zh-CN' or caller choice). */
+  readonly locale?: string;
+  /** Notified whenever a popup/new tab opens or closes so BrowserSession publishes immediately. */
+  readonly onPageChange?: () => void;
 }
 
 interface ScreencastEvent {
@@ -84,6 +90,7 @@ export class PlaywrightDriver implements BrowserDriver {
   #viewport: { width: number; height: number };
   #context: BrowserContext | null = null;
   #profile: string | null = null;
+  #ownsProfile = true;
   #closed = false;
   #launched = false;
   #active: Page | null = null;
@@ -109,14 +116,19 @@ export class PlaywrightDriver implements BrowserDriver {
     if (this.#launched) return;
     if (this.#closed) throw new Error('Browser driver has been closed.');
     const { chromium } = await import('playwright');
-    this.#profile = mkdtempSync(join(tmpdir(), 'helmharness-browser-'));
+    if (this.#options.profileDir !== undefined) {
+      this.#profile = this.#options.profileDir;
+      this.#ownsProfile = false;
+    } else {
+      this.#profile = mkdtempSync(join(tmpdir(), 'helmharness-browser-'));
+      this.#ownsProfile = true;
+    }
     this.#downloadsDir = mkdtempSync(join(tmpdir(), 'helmharness-browser-downloads-'));
-    const context = await chromium.launchPersistentContext(this.#profile, {
-      channel: this.#options.channel ?? 'chrome',
+    const launchOpts = {
       headless: this.#options.headless ?? true,
       viewport: this.#viewport,
       deviceScaleFactor: 1,
-      locale: 'en-US',
+      locale: this.#options.locale ?? 'en-US',
       timezoneId: 'UTC',
       acceptDownloads: true,
       args: [
@@ -131,7 +143,17 @@ export class PlaywrightDriver implements BrowserDriver {
         '--password-store=basic',
         '--use-mock-keychain',
       ],
-    });
+    };
+    let context: BrowserContext;
+    try {
+      context = await chromium.launchPersistentContext(this.#profile, {
+        ...launchOpts,
+        channel: this.#options.channel ?? 'chrome',
+      });
+    } catch {
+      // Fallback to Playwright's bundled Chromium if system Google Chrome isn't installed.
+      context = await chromium.launchPersistentContext(this.#profile, launchOpts);
+    }
     this.#context = context;
     context.on('download', download => {
       void this.#captureDownload(download);
@@ -141,6 +163,7 @@ export class PlaywrightDriver implements BrowserDriver {
       this.#active = page;
       void this.#refreshMeta();
       if (this.#streaming) void this.#restartScreencast().catch(() => {});
+      this.#options.onPageChange?.();
     });
     for (const page of context.pages()) this.#register(page);
     this.#active = context.pages()[0] ?? null;
@@ -522,11 +545,11 @@ export class PlaywrightDriver implements BrowserDriver {
   }
 
   async humanType(text: string): Promise<void> {
+    if (text.length === 0) return;
     const page = await this.#ensurePage();
     const cdp = await this.#cdpFor(page);
-    for (const character of text) {
-      await cdp.send('Input.dispatchKeyEvent', { type: 'char', text: character, unmodifiedText: character });
-    }
+    // Input.insertText delivers full CJK/IME/pasted strings in a single CDP round-trip.
+    await cdp.send('Input.insertText', { text });
   }
 
   async humanKey(key: string, modifiers: readonly BrowserModifier[]): Promise<void> {
@@ -627,10 +650,12 @@ export class PlaywrightDriver implements BrowserDriver {
       }
     }
     if (this.#profile !== null) {
-      try {
-        rmSync(this.#profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      } catch {
-        // Best effort: the evidence records whether the directory was removed.
+      if (this.#ownsProfile) {
+        try {
+          rmSync(this.#profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        } catch {
+          // Best effort: the evidence records whether the directory was removed.
+        }
       }
       this.#profile = null;
     }
@@ -721,6 +746,10 @@ export class PlaywrightDriver implements BrowserDriver {
     page.on('pageerror', error => {
       this.#pushConsole('pageerror', error.message);
     });
+    page.on('dialog', dialog => {
+      this.#pushConsole('dialog', `${dialog.type()}: ${dialog.message()}`);
+      void dialog.dismiss().catch(() => {});
+    });
     page.on('close', () => {
       this.#pages.delete(page);
       this.#meta.delete(page);
@@ -729,6 +758,7 @@ export class PlaywrightDriver implements BrowserDriver {
         this.#active = [...this.#pages.keys()].find(candidate => !candidate.isClosed()) ?? null;
         if (this.#streaming) void this.#restartScreencast().catch(() => {});
       }
+      this.#options.onPageChange?.();
     });
     page.on('framenavigated', frame => {
       if (frame === page.mainFrame()) {

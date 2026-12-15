@@ -89,7 +89,9 @@ export function registerMemoryRoutes(app: FastifyInstance, options: MemoryRoutes
   app.put('/api/memory/config', async (request, reply) =>
     replyWith(reply, () => {
       const patch = MemoryConfigPatchSchema.parse(request.body ?? {});
-      return manager.updateConfig(patch);
+      const updated = manager.updateConfig(patch);
+      // Return full MemoryStatusView (plus top-level config fields for backward compatibility)
+      return { ...updated, ...manager.status() };
     }));
 
   app.get('/api/memory/scopes', async (_request, reply) =>

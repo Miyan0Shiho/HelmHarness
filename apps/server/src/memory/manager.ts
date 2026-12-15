@@ -108,6 +108,7 @@ export class MemoryManager implements MemoryManagementApi {
   #running: Promise<PipelineReport> | null = null;
   #activeAbort: AbortController | null = null;
   #pendingBackground = false;
+  #idleTimer: NodeJS.Timeout | null = null;
   #lastReport: PipelineReport | null = null;
   #lastError: string | null = null;
   #closed = false;
@@ -123,6 +124,11 @@ export class MemoryManager implements MemoryManagementApi {
     this.#sessions = options.sessions;
     this.#getModel = options.getModel;
     this.#identity = normalizeIdentity(options.identity ?? DEFAULT_MEMORY_IDENTITY);
+    // Periodic idle scheduler so automatic memory extraction runs once sessions cross the idle threshold.
+    this.#idleTimer = setInterval(() => {
+      if (!this.#closed) this.scheduleBackgroundConsolidation();
+    }, 60_000);
+    this.#idleTimer.unref();
   }
 
   #assertOpen(): void {
@@ -409,6 +415,10 @@ export class MemoryManager implements MemoryManagementApi {
     if (this.#closed) return;
     this.#closed = true;
     this.#pendingBackground = false;
+    if (this.#idleTimer !== null) {
+      clearInterval(this.#idleTimer);
+      this.#idleTimer = null;
+    }
     this.#activeAbort?.abort();
     if (this.#running !== null) {
       try { await this.#running; } catch { /* ignore shutdown abort */ }

@@ -168,9 +168,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     getModel() {
       if (options.memory?.modelFactory !== undefined) return options.memory.modelFactory();
       const view = settings.view();
+      const memoryModel = view.provider.fastModel || view.provider.model;
       if (options.providerFactory !== undefined) {
         const apiKey = view.hasApiKey ? settings.credentials().apiKey : undefined;
-        return providerMemoryModel(options.providerFactory({ provider: view.provider, apiKey }), view.provider.model);
+        return providerMemoryModel(options.providerFactory({ provider: view.provider, apiKey }), memoryModel);
       }
       if (!view.hasApiKey) return null;
       const credentials = settings.credentials();
@@ -180,7 +181,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         reasoningEffort: credentials.provider.reasoningEffort,
         maxOutputTokens: Math.min(credentials.provider.maxOutputTokens, 4096),
         maxRetries: 0,
-      }), credentials.provider.model);
+      }), credentials.provider.fastModel || credentials.provider.model);
     },
   });
 
@@ -244,6 +245,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         ...projectDirectories.flatMap(path => [
           { path: join(path, '.agent', 'skills'), source: 'project' as const },
           { path: join(path, '.agents', 'skills'), source: 'project' as const },
+          { path: join(path, '.claude', 'skills'), source: 'project' as const },
         ]),
       ] });
       const unavailableSkills = restoreSessionSkills((await store.loadSession(id)).messages, skills);
@@ -274,10 +276,19 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             if (new URL(current.provider.baseUrl).origin !== origin) return null;
             return { apiKey: current.apiKey, origin };
           } })];
+          const dynamicMcpTools: ToolRegistry = {
+            list: () => (mcp.serversView().servers.length === 0 ? [] : mcpTools.list()),
+            prepare: (call, input) => mcpTools.prepare(call, input),
+            execute: (prepared, context) => mcpTools.execute(prepared, context),
+          };
+          const includeDesktop = process.platform === 'darwin';
           const combined = createCompositeTools([
             local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
             createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
-            mcpTools, browsers.tools(id), desktop.tools, createCodeModeTools(), memoryTools, fileTools, questionTools,
+            dynamicMcpTools,
+            browsers.tools(id),
+            ...(includeDesktop ? [desktop.tools] : []),
+            createCodeModeTools(), memoryTools, fileTools, questionTools,
           ]);
           const selected = profiles.get(id).kind === 'review'
             ? readonlyReviewTools(combined)
@@ -604,6 +615,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             ...projectDirectories.flatMap(path => [
               { path: join(path, '.agent', 'skills'), source: 'project' as const },
               { path: join(path, '.agents', 'skills'), source: 'project' as const },
+              { path: join(path, '.claude', 'skills'), source: 'project' as const },
             ]),
           ],
         });

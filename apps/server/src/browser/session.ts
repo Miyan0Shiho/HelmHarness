@@ -247,7 +247,10 @@ export class BrowserSession {
       try { await failed.close(); } catch { /* already unusable */ }
     }
     if (this.#controller === null) {
-      const driver = this.#options.driverFactory?.() ?? new PlaywrightDriver({ viewport: this.#viewport });
+      const driver = this.#options.driverFactory?.() ?? new PlaywrightDriver({
+        viewport: this.#viewport,
+        onPageChange: () => { void this.#publish(); },
+      });
       this.#controller = new BrowserController({
         driver,
         ...(this.#options.drainTimeoutMs === undefined ? {} : { drainTimeoutMs: this.#options.drainTimeoutMs }),

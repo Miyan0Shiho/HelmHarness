@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type {
   HookGateDecision,
+  JsonObject,
   LifecycleHookPort,
   PostToolHookDecision,
 } from '@helmharness/runtime';
 import type { HookObservationEntry } from '../observability/index.ts';
-import { executeHookCommand, matchesTool } from './executor.ts';
+import { executeHookCommand, matchesTool, type HookCommandResult } from './executor.ts';
 import { HooksStore } from './store.ts';
 import type {
   DiscoveredProjectHooks,
@@ -23,6 +24,7 @@ export interface HookManagementApi {
   discoverProject(cwd: string): DiscoveredProjectHooks;
   setProjectTrust(input: { readonly projectRoot: string; readonly fingerprint: string; readonly trusted: boolean }): HooksConfig;
   listLogs(filter?: { readonly sessionId?: string; readonly runId?: string; readonly limit?: number }): HookExecutionRecord[];
+  testRule(input: { readonly rule: HookRule; readonly cwd: string; readonly samplePayload?: Record<string, unknown> }): Promise<HookCommandResult>;
 }
 
 export class HookManager implements HookManagementApi {
@@ -61,6 +63,21 @@ export class HookManager implements HookManagementApi {
 
   listLogs(filter?: { readonly sessionId?: string; readonly runId?: string; readonly limit?: number }): HookExecutionRecord[] {
     return this.#store.listLogs(filter);
+  }
+
+  async testRule(input: { readonly rule: HookRule; readonly cwd: string; readonly samplePayload?: Record<string, unknown> }): Promise<HookCommandResult> {
+    return executeHookCommand({
+      rule: input.rule,
+      cwd: input.cwd,
+      payload: input.samplePayload ?? {
+        event: input.rule.event,
+        dryRun: true,
+        cwd: input.cwd,
+        toolName: 'shell',
+        input: { command: 'echo test' },
+        timestamp: Date.now(),
+      },
+    });
   }
 
   observationsForSession(sessionId: string): HookObservationEntry[] {
@@ -136,6 +153,8 @@ export class HookManager implements HookManagementApi {
           decision: res.blocked ? 'block' : 'allow',
           reason: res.blockReason,
           additionalContext: res.additionalContext,
+          ...(res.updatedInput === null ? {} : { updatedInput: res.updatedInput }),
+          ...(res.permissionDecision === null ? {} : { permissionDecision: res.permissionDecision }),
         } satisfies HookGateDecision;
       },
 
@@ -165,6 +184,8 @@ export class HookManager implements HookManagementApi {
           decision: res.blocked ? 'block' : 'allow',
           reason: res.blockReason,
           additionalContext: res.additionalContext,
+          ...(res.updatedInput === null ? {} : { updatedInput: res.updatedInput }),
+          ...(res.permissionDecision === null ? {} : { permissionDecision: res.permissionDecision }),
         } satisfies HookGateDecision;
       },
 
@@ -227,6 +248,8 @@ export class HookManager implements HookManagementApi {
           decision: res.blocked ? 'block' : 'allow',
           reason: res.blockReason,
           additionalContext: res.additionalContext,
+          ...(res.updatedInput === null ? {} : { updatedInput: res.updatedInput }),
+          ...(res.permissionDecision === null ? {} : { permissionDecision: res.permissionDecision }),
         } satisfies HookGateDecision;
       },
 
@@ -317,10 +340,12 @@ export class HookManager implements HookManagementApi {
     readonly blockReason: string | null;
     readonly additionalContext: string | null;
     readonly feedback: string | null;
+    readonly updatedInput: JsonObject | null;
+    readonly permissionDecision: 'allow' | 'deny' | 'ask' | null;
   }> {
-    if (this.#closed) return { blocked: false, blockReason: null, additionalContext: null, feedback: null };
+    if (this.#closed) return { blocked: false, blockReason: null, additionalContext: null, feedback: null, updatedInput: null, permissionDecision: null };
     const config = this.#store.getConfig();
-    if (!config.enabled) return { blocked: false, blockReason: null, additionalContext: null, feedback: null };
+    if (!config.enabled) return { blocked: false, blockReason: null, additionalContext: null, feedback: null, updatedInput: null, permissionDecision: null };
 
     const matching: Array<{ readonly rule: HookRule; readonly source: 'user' | 'project'; readonly trusted: boolean }> = [];
     for (const rule of config.userRules) {
@@ -339,11 +364,13 @@ export class HookManager implements HookManagementApi {
     }
 
     if (matching.length === 0) {
-      return { blocked: false, blockReason: null, additionalContext: null, feedback: null };
+      return { blocked: false, blockReason: null, additionalContext: null, feedback: null, updatedInput: null, permissionDecision: null };
     }
 
     let blocked = false;
     let blockReason: string | null = null;
+    let updatedInput: JsonObject | null = null;
+    let permissionDecision: 'allow' | 'deny' | 'ask' | null = null;
     const contexts: string[] = [];
     const feedbacks: string[] = [];
 
@@ -453,6 +480,12 @@ export class HookManager implements HookManagementApi {
       if (res.feedback && res.feedback.trim() !== '') {
         feedbacks.push(res.feedback.trim());
       }
+      if (res.updatedInput !== null) {
+        updatedInput = res.updatedInput;
+      }
+      if (res.permissionDecision !== null) {
+        permissionDecision = res.permissionDecision;
+      }
       if (effectiveBlocked) {
         blocked = true;
         blockReason = res.reason ?? `Blocked by hook ${item.rule.id}`;
@@ -465,6 +498,8 @@ export class HookManager implements HookManagementApi {
       blockReason,
       additionalContext: contexts.length > 0 ? contexts.join('\n') : null,
       feedback: feedbacks.length > 0 ? feedbacks.join('\n') : null,
+      updatedInput,
+      permissionDecision,
     };
   }
 

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -36,6 +37,19 @@ export async function createApplication(options: ApplicationOptions) {
       dataDir,
       environment: options.demo ? {} : options.environment ?? process.env,
     });
+    const home = homedir();
+    const defaultInstructions = {
+      userInstructionFiles: [
+        join(home, '.agents', 'AGENTS.md'),
+        join(home, '.claude', 'CLAUDE.md'),
+      ].filter(p => existsSync(p)),
+      userSkillDirectories: [
+        join(home, '.agents', 'skills'),
+        join(home, '.claude', 'skills'),
+        join(home, '.codex', 'skills'),
+      ].filter(p => existsSync(p)),
+    };
+    const effectiveInstructions = options.instructions ?? defaultInstructions;
     service = createHarnessService({
       store: database.store,
       settings,
@@ -45,7 +59,7 @@ export async function createApplication(options: ApplicationOptions) {
       worktreeRoot:
         options.worktreeRoot ??
         join(
-          homedir(),
+          home,
           'Library',
           'Application Support',
           'HelmHarness',
@@ -60,13 +74,13 @@ export async function createApplication(options: ApplicationOptions) {
           .enum(['off', 'on'])
           .parse((options.environment ?? process.env).HELMHARNESS_EXECUTION_NETWORK ?? 'off'),
         protectedPaths: [
-          join(homedir(), '.ssh'),
-          join(homedir(), '.aws'),
-          join(homedir(), '.codex'),
-          join(homedir(), '.config'),
+          join(home, '.ssh'),
+          join(home, '.aws'),
+          join(home, '.codex'),
+          join(home, '.config'),
         ],
       },
-      ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
+      instructions: effectiveInstructions,
       memory: { environment: options.demo ? {} : options.environment ?? process.env },
       ...(options.providerFactory !== undefined
         ? { providerFactory: options.providerFactory }

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { z } from 'zod';
+import type { JsonObject } from '@helmharness/runtime';
 import type { HookOutcome, HookRule } from './types.ts';
 
 const MAX_OUTPUT_BYTES = 128 * 1024;
@@ -7,6 +8,8 @@ const PREVIEW_CHARS = 400;
 
 const HookJsonOutputSchema = z.object({
   decision: z.enum(['allow', 'block']).optional(),
+  permissionDecision: z.enum(['allow', 'deny', 'ask']).optional(),
+  updatedInput: z.record(z.string(), z.unknown()).optional(),
   reason: z.string().max(4000).optional(),
   additionalContext: z.string().max(8192).optional(),
   feedback: z.string().max(4000).optional(),
@@ -15,6 +18,8 @@ const HookJsonOutputSchema = z.object({
 export interface HookCommandResult {
   readonly outcome: HookOutcome;
   readonly blocked: boolean;
+  readonly permissionDecision: 'allow' | 'deny' | 'ask' | null;
+  readonly updatedInput: JsonObject | null;
   readonly reason: string | null;
   readonly additionalContext: string | null;
   readonly feedback: string | null;
@@ -22,6 +27,27 @@ export interface HookCommandResult {
   readonly stderrPreview: string;
   readonly errorMessage: string | null;
   readonly durationMs: number;
+}
+
+/** Parse hook JSON output from stdout: try full stdout first, then scan backwards for the last valid JSON object line. */
+function parseHookJsonStdout(trimmedOut: string): z.infer<typeof HookJsonOutputSchema> | null {
+  if (trimmedOut === '') return null;
+  if (trimmedOut.startsWith('{') && trimmedOut.endsWith('}')) {
+    try {
+      const parsed = HookJsonOutputSchema.safeParse(JSON.parse(trimmedOut));
+      if (parsed.success) return parsed.data;
+    } catch { /* fall through to line scan */ }
+  }
+  const lines = trimmedOut.split(/\r?\n/u);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!.trim();
+    if (!line.startsWith('{') || !line.endsWith('}')) continue;
+    try {
+      const parsed = HookJsonOutputSchema.safeParse(JSON.parse(line));
+      if (parsed.success) return parsed.data;
+    } catch { /* keep scanning */ }
+  }
+  return null;
 }
 
 /**
@@ -82,6 +108,8 @@ export async function executeHookCommand(input: {
     return {
       outcome: 'cancelled',
       blocked: false,
+      permissionDecision: null,
+      updatedInput: null,
       reason: 'Cancelled before hook started.',
       additionalContext: null,
       feedback: null,
@@ -122,6 +150,8 @@ export async function executeHookCommand(input: {
       finish({
         outcome: 'cancelled',
         blocked: false,
+        permissionDecision: null,
+        updatedInput: null,
         reason: 'Hook cancelled by runtime signal.',
         additionalContext: null,
         feedback: null,
@@ -139,6 +169,8 @@ export async function executeHookCommand(input: {
       finish({
         outcome: 'timeout',
         blocked: false,
+        permissionDecision: null,
+        updatedInput: null,
         reason: `Hook timed out after ${String(input.rule.timeoutMs)}ms.`,
         additionalContext: null,
         feedback: null,
@@ -166,6 +198,8 @@ export async function executeHookCommand(input: {
       finish({
         outcome: 'error',
         blocked: false,
+        permissionDecision: null,
+        updatedInput: null,
         reason: null,
         additionalContext: null,
         feedback: null,
@@ -180,19 +214,17 @@ export async function executeHookCommand(input: {
       const trimmedOut = stdoutBuf.trim();
       const trimmedErr = stderrBuf.trim();
 
-      let parsedJson: z.infer<typeof HookJsonOutputSchema> | null = null;
-      if (trimmedOut.startsWith('{') && trimmedOut.endsWith('}')) {
-        try {
-          const parsed = HookJsonOutputSchema.safeParse(JSON.parse(trimmedOut));
-          if (parsed.success) parsedJson = parsed.data;
-        } catch { /* non-JSON stdout is allowed */ }
-      }
+      const parsedJson = parseHookJsonStdout(trimmedOut);
+      const updatedInput = (parsedJson?.updatedInput ?? null) as JsonObject | null;
+      const permissionDecision = parsedJson?.permissionDecision ?? null;
 
-      if (code === 2 || parsedJson?.decision === 'block') {
+      if (code === 2 || parsedJson?.decision === 'block' || permissionDecision === 'deny') {
         const reason = parsedJson?.reason?.trim() || trimmedErr || trimmedOut || `Blocked by hook ${input.rule.id}`;
         finish({
           outcome: 'blocked',
           blocked: true,
+          permissionDecision: permissionDecision ?? 'deny',
+          updatedInput,
           reason,
           additionalContext: parsedJson?.additionalContext ?? null,
           feedback: parsedJson?.feedback ?? null,
@@ -207,6 +239,8 @@ export async function executeHookCommand(input: {
         finish({
           outcome: 'error',
           blocked: false,
+          permissionDecision: null,
+          updatedInput: null,
           reason: null,
           additionalContext: null,
           feedback: null,
@@ -221,11 +255,15 @@ export async function executeHookCommand(input: {
       const feedback = parsedJson?.feedback ?? null;
       const hasModification = Boolean(
         (additionalContext && additionalContext.trim() !== '')
-        || (feedback && feedback.trim() !== ''),
+        || (feedback && feedback.trim() !== '')
+        || updatedInput !== null
+        || permissionDecision !== null,
       );
       finish({
         outcome: hasModification ? 'modified' : 'allowed',
         blocked: false,
+        permissionDecision,
+        updatedInput,
         reason: parsedJson?.reason ?? null,
         additionalContext,
         feedback,
@@ -235,6 +273,9 @@ export async function executeHookCommand(input: {
       });
     });
 
+    child.stdin.on('error', () => {
+      // Fast hooks (e.g. printf/exit) may exit before reading stdin; EPIPE is benign.
+    });
     try {
       child.stdin.write(JSON.stringify(input.payload) + '\n');
       child.stdin.end();

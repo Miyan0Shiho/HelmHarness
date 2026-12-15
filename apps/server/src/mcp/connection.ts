@@ -108,7 +108,7 @@ export class McpServerConnection {
     validateMcpServerConfigs([config]);
     this.#config = config;
     this.#clientName = options.clientName ?? 'helmharness';
-    this.#clientVersion = options.clientVersion ?? '0.2.0';
+    this.#clientVersion = options.clientVersion ?? '0.5.0';
     this.#connectTimeoutMs = options.connectTimeoutMs ?? 15_000;
     this.#requestTimeoutMs = config.requestTimeoutMs ?? MCP_DEFAULT_REQUEST_TIMEOUT_MS;
     this.#toolTimeoutMs = config.toolTimeoutMs ?? MCP_DEFAULT_TOOL_TIMEOUT_MS;

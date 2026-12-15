@@ -158,6 +158,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
     description: 'Read macOS Accessibility and Screen Recording permission state and the System Settings path for ungranted permissions. Read-only; never opens a prompt or changes a permission.',
     inputSchema: EMPTY_SCHEMA,
     requiresApproval: false,
+    concurrency: 'read_only_parallel',
   },
   {
     name: 'desktop_list_apps',
@@ -207,7 +208,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'desktop_screenshot',
-    description: 'Capture one application window as a PNG file. Returns the file path, size and digest; the image bytes are not attached to this answer. Read-only, requires Screen Recording permission.',
+    description: 'Capture one application window as a PNG file, attaching the visual image block when within size limits alongside file path, dimensions, and digest. Read-only, requires Screen Recording permission.',
     inputSchema: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -217,6 +218,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
       required: ['appHandle', 'windowId'],
     },
     requiresApproval: false,
+    concurrency: 'read_only_parallel',
   },
   {
     name: 'desktop_control_status',

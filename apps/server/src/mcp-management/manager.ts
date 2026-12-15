@@ -215,9 +215,17 @@ export class McpManagement {
     await this.#sync(state);
     await this.#assertIdle(sessionId);
     const targets = serverId === undefined
-      ? this.#store.list().map(server => server.id)
+      ? this.#store.list().filter(server => trustStateOf(server) === 'trusted').map(server => server.id)
       : [serverId];
-    if (targets.length === 0) return this.#view(sessionId, state);
+    if (targets.length === 0) {
+      if (serverId === undefined && this.#store.list().length > 0) {
+        throw new McpManagementError(
+          'MCP_TRUST_REQUIRED',
+          'No trusted MCP servers are configured. Review and trust at least one server before connecting.',
+        );
+      }
+      return this.#view(sessionId, state);
+    }
     const failures: string[] = [];
     for (const id of targets) {
       const server = this.#store.get(id);

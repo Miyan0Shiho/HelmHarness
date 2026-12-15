@@ -729,12 +729,12 @@ export class MemoryStore {
 
   // ---- phase 2 --------------------------------------------------------------
 
-  /** Every concrete `(userId, agentId, projectScope)` that currently has outputs, notes, or a summary. */
+  /** Every concrete `(userId, agentId, projectScope)` that currently has outputs, notes (including global), or a summary. */
   listKnownScopes(): MemoryScope[] {
     const rows = this.#db.prepare<[], { user_id: string; agent_id: string; project_scope: string }>(
       'SELECT user_id, agent_id, project_scope FROM stage1_outputs '
       + 'UNION SELECT user_id, agent_id, project_scope FROM memory_summaries '
-      + "UNION SELECT user_id, agent_id, project_scope FROM notes WHERE retracted_at IS NULL AND project_scope != 'global'",
+      + 'UNION SELECT user_id, agent_id, project_scope FROM notes WHERE retracted_at IS NULL',
     ).all();
     const seen = new Map<string, MemoryScope>();
     for (const row of rows) {

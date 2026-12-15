@@ -204,7 +204,7 @@ export class HooksStore {
       params.push(filter.runId);
     }
     if (where.length > 0) sql += ' WHERE ' + where.join(' AND ');
-    sql += ' ORDER BY started_at ASC LIMIT ?';
+    sql += ' ORDER BY started_at DESC LIMIT ?';
     params.push(limit);
 
     const rows = this.#db.prepare(sql).all(...params) as Array<Record<string, unknown>>;

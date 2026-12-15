@@ -104,15 +104,15 @@ test('metadata never exposes env, headers, arguments or credentials', () => {
   assert.equal(mcpServerMetadata(configs[1]!).endpointOrigin, 'https://example.test');
 });
 
-test('stdio environment inherits only PATH unless explicitly allowed', () => {
+test('stdio environment inherits only safe runtime vars and never leaks secrets', () => {
   const previous = process.env.HELMHARNESS_TEST_MODEL_KEY;
   process.env.HELMHARNESS_TEST_MODEL_KEY = 'must-not-leak';
   try {
     const environment = stdioEnvironment({ FIXTURE_MODE: '1' });
-    const keys = Object.keys(environment).sort();
-    assert.deepEqual(keys, ['FIXTURE_MODE', 'PATH'].filter(key => key === 'FIXTURE_MODE' || process.env.PATH !== undefined).sort());
     assert.equal(environment.HELMHARNESS_TEST_MODEL_KEY, undefined);
     assert.equal(environment.FIXTURE_MODE, '1');
+    if (process.env.PATH) assert.equal(environment.PATH, process.env.PATH);
+    if (process.env.HOME) assert.equal(environment.HOME, process.env.HOME);
   } finally {
     if (previous === undefined) delete process.env.HELMHARNESS_TEST_MODEL_KEY;
     else process.env.HELMHARNESS_TEST_MODEL_KEY = previous;

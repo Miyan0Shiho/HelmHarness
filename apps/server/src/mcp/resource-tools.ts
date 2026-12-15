@@ -271,6 +271,7 @@ function toolDefinitions(usableServers: readonly string[]): readonly ToolDefinit
         required: [],
       },
       requiresApproval: true,
+      concurrency: 'read_only_parallel',
     },
     {
       name: 'list_mcp_resource_templates',
@@ -282,6 +283,7 @@ function toolDefinitions(usableServers: readonly string[]): readonly ToolDefinit
         required: [],
       },
       requiresApproval: true,
+      concurrency: 'read_only_parallel',
     },
     {
       name: 'read_mcp_resource',
@@ -296,6 +298,7 @@ function toolDefinitions(usableServers: readonly string[]): readonly ToolDefinit
         required: ['uri'],
       },
       requiresApproval: true,
+      concurrency: 'read_only_parallel',
     },
     {
       name: 'list_mcp_prompts',
@@ -307,6 +310,7 @@ function toolDefinitions(usableServers: readonly string[]): readonly ToolDefinit
         required: [],
       },
       requiresApproval: true,
+      concurrency: 'read_only_parallel',
     },
     {
       name: 'get_mcp_prompt',
