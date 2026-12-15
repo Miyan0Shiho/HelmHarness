@@ -1,9 +1,10 @@
-import { readFileSync } from 'node:fs';
+const MIN_MAJOR = 22;
+const MIN_MINOR = 18;
+const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);
 
-const expected = readFileSync(new URL('../.node-version', import.meta.url), 'utf8').trim();
-const [major, minor] = process.versions.node.split('.').map(Number);
-const [expectedMajor, expectedMinor] = expected.split('.').map(Number);
-if (major !== expectedMajor || minor < expectedMinor) {
-  process.stderr.write(`HelmHarness requires Node ${expected} or a newer Node ${expectedMajor} minor; current ${process.versions.node}.\n`);
+if (major < MIN_MAJOR || (major === MIN_MAJOR && minor < MIN_MINOR)) {
+  process.stderr.write(
+    `HelmHarness requires Node >=${MIN_MAJOR}.${MIN_MINOR}.0 (LTS 22/24 or newer with native TypeScript support); current ${process.versions.node}.\n`,
+  );
   process.exitCode = 1;
 }

@@ -1,9 +1,11 @@
+import { createReadStream, statSync } from 'node:fs';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import Fastify from 'fastify';
 import { z } from 'zod';
+import { isDeepSeekVisionModel } from '@helmharness/contracts';
 import { RuntimeError, type StoredRuntimeEvent } from '@helmharness/runtime';
-import { EventStreams } from './event-stream.ts';
-import { createLocalRequestPolicy } from './request-policy.ts';
+import { EventStreams, GlobalEventBus } from './event-stream.ts';
+import { createLocalRequestPolicy, verifyRequestAuthToken } from './request-policy.ts';
 import { ModelNotConfiguredError } from './settings.ts';
 import { ServiceFailure, type HarnessService } from './service-contract.ts';
 import { GoalStoreError } from './goals/index.ts';
@@ -14,17 +16,18 @@ import { FileProcessingError, registerFileRoutes } from './files/index.ts';
 import { CheckpointError, registerCheckpointRoutes } from './checkpoints/index.ts';
 import { QuestionError, registerQuestionRoutes } from './questions/index.ts';
 import { registerObservabilityRoutes } from './observability/index.ts';
-import { DEEPSEEK_VISION_MODELS } from '@helmharness/runtime';
 import { registerBrowserRoutes } from './browser/index.ts';
 import { registerDesktopRoutes } from './desktop/index.ts';
 import { registerWorkspaceRoutes } from './workspace/index.ts';
 import { ReviewTargetSchema, WorkflowError } from './workflows/index.ts';
+import type { BlobStore } from './storage/blob-store.ts';
 
 export interface FrontendTransport {
   handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void>;
   attach(server: Server): () => void;
   close(): Promise<void>;
 }
+
 const Id = z.string().min(1).max(256);
 const SessionParams = z.object({ id: Id });
 const CreateSession = z.object({ cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional() }).strict();
@@ -50,18 +53,73 @@ const GoalControl = z.discriminatedUnion('action', [
 ]);
 const RenameSession = z.object({ title: z.string().trim().min(1).max(200) }).strict();
 const InstructionsQuery = z.object({ cwd: z.string().min(1).max(4096).optional() });
-const restPath = /^\/api\/(?:(?:sessions|approvals|questions|mcp|memory|hooks|files)(?:\/|\?|$)|(?:info|settings|health|desktop|instructions)(?:\?|$))/;
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-/** REST and DSH share one service and one loopback admission rule. */
-export function createHttpServer({ service, frontend }: { service: HarnessService; frontend?: FrontendTransport }) {
-  const app = Fastify({ logger: false, bodyLimit: 36 * 1024 * 1024 });
+function isApiPath(rawUrl: string): boolean {
+  const path = rawUrl.split('?', 1)[0] ?? rawUrl;
+  return path === '/api' || path.startsWith('/api/');
+}
+
+function formatZodIssues(error: z.ZodError) {
+  return error.issues.slice(0, 8).map(issue => ({
+    path: issue.path.join('.') || '(root)',
+    message: issue.message,
+  }));
+}
+
+/** Single-protocol REST + SSE server sharing one loopback origin boundary and optional local auth token. */
+export function createHttpServer({ service, frontend, authToken, blobs, globalBus }: {
+  service: HarnessService;
+  frontend?: FrontendTransport;
+  authToken?: string;
+  blobs?: BlobStore;
+  globalBus?: GlobalEventBus;
+}) {
+  const app = Fastify({ logger: false, bodyLimit: 48 * 1024 * 1024 });
   const permitted = createLocalRequestPolicy();
   const streams = new EventStreams<StoredRuntimeEvent>();
+  const bus = globalBus ?? new GlobalEventBus();
+
   const unsubscribe = service.subscribe(notification => {
-    if (notification.kind === 'event') streams.publish(notification.record);
+    const at = Date.now();
+    if (notification.kind === 'event') {
+      streams.publish(notification.record);
+      const evt = notification.record.event;
+      if (evt.type === 'run.status') {
+        const status = evt.status === 'running' ? 'running'
+          : evt.status === 'awaiting_approval' ? 'awaiting_approval'
+          : 'idle';
+        bus.publish({ type: 'session.status', sessionId: evt.sessionId, status, at });
+      } else if (evt.type === 'compaction.started') {
+        bus.publish({ type: 'session.status', sessionId: evt.sessionId, status: 'compacting', at });
+      } else if (evt.type === 'compaction.completed' || evt.type === 'compaction.failed' || evt.type === 'compaction.cancelled') {
+        bus.publish({ type: 'session.status', sessionId: evt.sessionId, status: 'idle', at });
+      } else if (evt.type === 'tool.finished') {
+        if (evt.toolName === 'write_file' || evt.toolName === 'edit' || evt.toolName === 'apply_patch' || evt.toolName === 'delete_file' || evt.toolName === 'move_file') {
+          bus.publish({ type: 'workspace.changed', sessionId: evt.sessionId, at });
+          bus.publish({ type: 'checkpoints.changed', sessionId: evt.sessionId, at });
+        } else if (evt.toolName === 'doc_generate' || evt.toolName === 'doc_edit' || evt.toolName === 'latex_compile' || evt.toolName === 'artifact_publish') {
+          bus.publish({ type: 'artifacts.changed', sessionId: evt.sessionId, at });
+        } else if (evt.toolName === 'create_goal' || evt.toolName === 'update_goal') {
+          bus.publish({ type: 'goal.changed', sessionId: evt.sessionId, goalId: null, at });
+        } else if (evt.toolName === 'skill') {
+          bus.publish({ type: 'skills.changed', sessionId: evt.sessionId, at });
+        }
+      }
+    } else if (notification.kind === 'session-created') {
+      bus.publish({ type: 'session.created', sessionId: notification.session.sessionId, at });
+    } else if (notification.kind === 'session-updated') {
+      bus.publish({ type: 'session.updated', sessionId: notification.session.sessionId, at });
+    } else if (notification.kind === 'session-deleted') {
+      bus.publish({ type: 'session.deleted', sessionId: notification.sessionId, at });
+    } else if (notification.kind === 'settings-changed') {
+      bus.publish({ type: 'settings.changed', at });
+    }
   });
+
   const detach = frontend?.attach(app.server);
   const activeStreams = new Set<AbortController>();
+
   registerMcpManagementRoutes(app, { manager: service.mcp });
   registerMemoryRoutes(app, {
     manager: service.memory,
@@ -83,7 +141,9 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
       try { return (await service.getSession({ sessionId: id })).session.cwd; }
       catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
     },
-    supportsVision: () => DEEPSEEK_VISION_MODELS.includes(service.settings().provider.model),
+    supportsVision: () => isDeepSeekVisionModel(service.settings().provider.model),
+    onFilesChanged: sessionId => bus.publish({ type: 'files.changed', sessionId, at: Date.now() }),
+    onArtifactsChanged: sessionId => bus.publish({ type: 'artifacts.changed', sessionId, at: Date.now() }),
   });
   registerCheckpointRoutes(app, {
     manager: service.checkpoints,
@@ -96,12 +156,17 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     manager: service.questions,
     hasSession: async id => { await service.getSession({ sessionId: id }); return true; },
   });
-  registerBrowserRoutes(app, { manager: service.browsers, closeOnServerClose: false,
-    hasSession: async id => { await service.getSession({ sessionId: id }); return true; } });
-  registerDesktopRoutes(app, service.desktops, { resolveSession: async id => {
-    try { return (await service.getSession({ sessionId: id })).session; }
-    catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-  } });
+  registerBrowserRoutes(app, {
+    manager: service.browsers,
+    closeOnServerClose: false,
+    hasSession: async id => { await service.getSession({ sessionId: id }); return true; },
+  });
+  registerDesktopRoutes(app, service.desktops, {
+    resolveSession: async id => {
+      try { return (await service.getSession({ sessionId: id })).session; }
+      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
+    },
+  });
   registerWorkspaceRoutes(app, {
     resolveSessionCwd: async id => {
       try { return (await service.getSession({ sessionId: id })).session.cwd; }
@@ -111,11 +176,33 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
   });
 
   app.addHook('onRequest', async (request, reply) => {
-    if (!permitted(request.raw) || request.headers['sec-fetch-site'] === 'cross-site') {
+    const fetchSite = request.headers['sec-fetch-site'];
+    const isMutating = MUTATING_METHODS.has(request.method);
+    if (!permitted(request.raw)
+      || fetchSite === 'cross-site'
+      || (isMutating && fetchSite === 'same-site')) {
       return reply.code(403).send({ error: { code: 'ORIGIN_DENIED', message: 'This application accepts local requests only.' } });
     }
     reply.header('cache-control', 'no-store');
-    if (frontend !== undefined && !restPath.test(request.url)) {
+    reply.header('x-content-type-options', 'nosniff');
+
+    const apiReq = isApiPath(request.url);
+    if (apiReq) {
+      const pathOnly = request.url.split('?', 1)[0];
+      if (authToken !== undefined && pathOnly !== '/api/health') {
+        if (!verifyRequestAuthToken(request.raw, authToken)) {
+          return reply.code(401).send({
+            error: {
+              code: 'AUTH_REQUIRED',
+              message: 'Valid local session token required. Open the web UI root URL or pass Authorization: Bearer <token>.',
+            },
+          });
+        }
+      }
+      return;
+    }
+
+    if (frontend !== undefined) {
       reply.hijack();
       try { await frontend.handleHttp(request.raw, reply.raw); }
       catch {
@@ -124,8 +211,21 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
       }
     }
   });
+
+  app.setNotFoundHandler((request, reply) => {
+    if (isApiPath(request.url)) {
+      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: `API route not found: ${request.method} ${request.url.split('?', 1)[0]}` } });
+    }
+    return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Resource not found.' } });
+  });
+
   app.setErrorHandler((error, _request, reply) => {
-    if (error instanceof z.ZodError) return reply.code(400).send({ error: { code: 'INVALID_INPUT', message: 'Request fields are invalid.' } });
+    if (error instanceof z.ZodError) {
+      const issues = formatZodIssues(error);
+      const first = issues[0];
+      const message = first ? `${first.path === '(root)' ? '' : `${first.path}: `}${first.message}` : 'Request fields are invalid.';
+      return reply.code(400).send({ error: { code: 'INVALID_INPUT', message, issues } });
+    }
     if (error instanceof ModelNotConfiguredError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
     if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
     if (error instanceof FileProcessingError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.detail ? { detail: error.detail } : {}) } });
@@ -172,20 +272,27 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
   }));
   app.post('/api/sessions/:id/skills/:name/activate', async request => {
     const params = z.object({ id: Id, name: z.string().trim().min(1).max(128) }).parse(request.params);
-    return service.activateSkill({ sessionId: params.id, name: params.name });
+    const res = await service.activateSkill({ sessionId: params.id, name: params.name });
+    bus.publish({ type: 'skills.changed', sessionId: params.id, at: Date.now() });
+    return res;
   });
   app.delete('/api/sessions/:id/skills/:name', async request => {
     const params = z.object({ id: Id, name: z.string().trim().min(1).max(128) }).parse(request.params);
-    return service.deactivateSkill({ sessionId: params.id, name: params.name });
+    const res = await service.deactivateSkill({ sessionId: params.id, name: params.name });
+    bus.publish({ type: 'skills.changed', sessionId: params.id, at: Date.now() });
+    return res;
   });
   app.get('/api/instructions', async request => {
     const query = InstructionsQuery.parse(request.query);
     return service.getInstructions(query.cwd === undefined ? {} : { cwd: query.cwd });
   });
   app.get('/api/sessions/:id/goal', async request => service.getGoal({ sessionId: SessionParams.parse(request.params).id }));
-  app.post('/api/sessions/:id/goal/control', async request => service.controlGoal({
-    sessionId: SessionParams.parse(request.params).id, ...GoalControl.parse(request.body),
-  }));
+  app.post('/api/sessions/:id/goal/control', async request => {
+    const sessionId = SessionParams.parse(request.params).id;
+    const res = await service.controlGoal({ sessionId, ...GoalControl.parse(request.body) });
+    bus.publish({ type: 'goal.changed', sessionId, goalId: res.goal?.goalId ?? null, at: Date.now() });
+    return res;
+  });
   app.post('/api/sessions/:id/messages', async request => {
     const sessionId = SessionParams.parse(request.params).id;
     const body = Submit.parse(request.body);
@@ -193,25 +300,44 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
       for (const skillName of body.skills) {
         await service.activateSkill({ sessionId, name: skillName });
       }
+      bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
     }
     return service.submit({ sessionId, requestId: body.requestId, text: body.text });
   });
-  app.post('/api/sessions/:id/steer', async request => service.steer({ sessionId: SessionParams.parse(request.params).id, ...Steer.parse(request.body) }));
+  app.post('/api/sessions/:id/steer', async request => {
+    const sessionId = SessionParams.parse(request.params).id;
+    const body = Steer.parse(request.body);
+    if (body.skills && body.skills.length > 0) {
+      for (const skillName of body.skills) {
+        await service.activateSkill({ sessionId, name: skillName });
+      }
+      bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
+    }
+    return service.steer({ sessionId, requestId: body.requestId, runId: body.runId, text: body.text });
+  });
   app.get('/api/sessions/:id/workflow', async request => service.getWorkflow({ sessionId: SessionParams.parse(request.params).id }));
   app.post('/api/sessions/:id/fork', async request => {
     const input = Fork.parse(request.body ?? {});
-    return service.forkSession({ sessionId: SessionParams.parse(request.params).id,
+    return service.forkSession({
+      sessionId: SessionParams.parse(request.params).id,
       ...(input.title === undefined ? {} : { title: input.title }),
       ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }),
-      ...(input.worktree === undefined ? {} : { worktree: input.worktree }) });
+      ...(input.worktree === undefined ? {} : { worktree: input.worktree }),
+    });
   });
-  app.post('/api/sessions/:id/review', async request => service.startReview({ sessionId: SessionParams.parse(request.params).id,
-    target: z.object({ target: ReviewTargetSchema }).strict().parse(request.body).target }));
+  app.post('/api/sessions/:id/review', async request => service.startReview({
+    sessionId: SessionParams.parse(request.params).id,
+    target: z.object({ target: ReviewTargetSchema }).strict().parse(request.body).target,
+  }));
   app.post('/api/sessions/:id/cancel', async request => {
     Empty.parse(request.body ?? {});
-    await service.cancel({ sessionId: SessionParams.parse(request.params).id }); return { ok: true };
+    await service.cancel({ sessionId: SessionParams.parse(request.params).id });
+    return { ok: true };
   });
-  app.post('/api/sessions/:id/compact', async request => service.compact({ sessionId: SessionParams.parse(request.params).id, ...Compact.parse(request.body) }));
+  app.post('/api/sessions/:id/compact', async request => service.compact({
+    sessionId: SessionParams.parse(request.params).id,
+    ...Compact.parse(request.body),
+  }));
   app.post('/api/approvals/:id', async request => {
     const body = Approval.parse(request.body);
     await service.approve({
@@ -221,6 +347,61 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     });
     return { ok: true };
   });
+
+  if (blobs !== undefined) {
+    app.get('/api/blobs/:blobId', async (request, reply) => {
+      const { blobId } = z.object({ blobId: z.string().regex(/^[a-f0-9]{64}$/) }).parse(request.params);
+      const blob = blobs.get(blobId);
+      if (blob === null) return reply.code(404).send({ error: { code: 'BLOB_NOT_FOUND', message: 'Blob not found.' } });
+      const stat = statSync(blob.path);
+      reply.header('content-type', blob.mimeType);
+      reply.header('content-length', String(stat.size));
+      reply.header('cache-control', 'private, max-age=31536000, immutable');
+      reply.header('content-security-policy', "default-src 'none'; sandbox");
+      reply.header('x-content-type-options', 'nosniff');
+      return reply.send(createReadStream(blob.path));
+    });
+  }
+
+  /** Global domain event SSE channel for multi-tab & real-time subsystem synchronization. */
+  app.get('/api/stream', async (_request, reply) => {
+    const abort = new AbortController();
+    activeStreams.add(abort);
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    reply.raw.flushHeaders();
+    reply.raw.write(': connected\n\n');
+    const unsubBus = bus.subscribe(serialized => {
+      if (abort.signal.aborted) return;
+      if (reply.raw.writableLength > 2 * 1024 * 1024) {
+        cleanup();
+        reply.raw.end();
+        return;
+      }
+      reply.raw.write(`event: domain\ndata: ${serialized}\n\n`);
+    });
+    const heartbeat = setInterval(() => {
+      if (reply.raw.writableLength > 1024 * 1024) { cleanup(); reply.raw.end(); }
+      else reply.raw.write(': heartbeat\n\n');
+    }, 15_000);
+    heartbeat.unref();
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubBus();
+      abort.abort();
+      activeStreams.delete(abort);
+    };
+    reply.raw.once('close', cleanup);
+    abort.signal.addEventListener('abort', () => {
+      try { reply.raw.end(); } catch { /* ignore */ }
+    }, { once: true });
+  });
+
   app.get('/api/sessions/:id/stream', async (request, reply) => {
     const sessionId = SessionParams.parse(request.params).id;
     await service.getSession({ sessionId });
@@ -241,12 +422,12 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     }, 15_000);
     heartbeat.unref();
     try {
-      for await (const record of streams.follow({
+      for await (const item of streams.followSerialized({
         sessionId, after, signal: abort.signal,
         load: cursor => service.events({ sessionId, afterSeq: cursor, limit: 500 }),
       })) {
         if (abort.signal.aborted) break;
-        if (!reply.raw.write(`id: ${record.seq}\nevent: record\ndata: ${JSON.stringify(record)}\n\n`)) {
+        if (!reply.raw.write(`id: ${item.record.seq}\nevent: record\ndata: ${item.serialized}\n\n`)) {
           await new Promise<void>(resolve => {
             const done = () => { reply.raw.off('drain', done); abort.signal.removeEventListener('abort', done); resolve(); };
             reply.raw.once('drain', done); abort.signal.addEventListener('abort', done, { once: true });
@@ -257,6 +438,7 @@ export function createHttpServer({ service, frontend }: { service: HarnessServic
     } catch { /* The persisted cursor permits a reconnect after a slow or disconnected reader. */ }
     finally { clearInterval(heartbeat); cleanup(); reply.raw.end(); }
   });
+
   app.addHook('preClose', async () => {
     for (const abort of activeStreams) abort.abort();
     await frontend?.close(); detach?.();

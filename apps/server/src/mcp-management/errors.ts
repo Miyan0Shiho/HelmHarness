@@ -1,4 +1,4 @@
-import type { McpError, McpErrorCode } from '../../../web/shared/mcp-contract.ts';
+import type { McpError, McpErrorCode } from '@helmharness/contracts';
 import { McpConfigError, McpConnectionError, McpTrustError } from '../mcp/index.ts';
 
 /** Stable HTTP status for every management error code. */

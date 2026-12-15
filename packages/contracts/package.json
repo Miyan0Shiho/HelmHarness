@@ -1,0 +1,31 @@
+{
+  "name": "@helmharness/contracts",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "description": "Authoritative shared wire contracts, canonical tool constants, permission schemas, and domain event envelopes for HelmHarness.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

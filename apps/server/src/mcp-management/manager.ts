@@ -4,8 +4,8 @@ import type {
 import type {
   McpError, McpServerCreateInput, McpServerSessionStatus, McpServerUpdateInput,
   McpServerView, McpServersView, McpSessionView,
-} from '../../../web/shared/mcp-contract.ts';
-import { MCP_CONTRACT_VERSION } from '../../../web/shared/mcp-contract.ts';
+} from '@helmharness/contracts';
+import { MCP_CONTRACT_VERSION } from '@helmharness/contracts';
 import {
   McpToolRegistry, createMcpModelToolRegistry,
   type McpRegistryOptions,

@@ -15,7 +15,7 @@ import {
   type DesktopManagerView,
   type DesktopPermissionsResponse,
   type DesktopSessionView,
-} from '../../../web/shared/desktop-contract.ts';
+} from '@helmharness/contracts';
 import type {
   DesktopManager,
   DesktopManagerState,

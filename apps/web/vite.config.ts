@@ -27,7 +27,6 @@ export default defineConfig({
             '@radix-ui/react-dropdown-menu',
             '@radix-ui/react-popover',
             '@radix-ui/react-switch',
-            '@radix-ui/react-tabs',
             '@radix-ui/react-tooltip',
           ],
           'markdown-vendor': ['react-markdown', 'remark-gfm', 'remark-math', 'rehype-katex', 'katex'],

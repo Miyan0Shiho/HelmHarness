@@ -8,6 +8,8 @@ import { createHttpServer, type FrontendTransport } from '../src/http.ts';
 import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
+import { BlobStore } from '../src/storage/blob-store.ts';
+import { GlobalEventBus } from '../src/event-stream.ts';
 import { GoalStore } from '../src/goals/index.ts';
 
 async function fixture(frontend?: FrontendTransport, overrides: Partial<CreateServiceOptions> = {}) {
@@ -134,26 +136,98 @@ test('goal REST validates scope, revisions and local origin without implicitly a
   } finally { await f.close(); }
 });
 
-test('native DSH RPC receives its unconsumed request body while REST keeps Fastify JSON validation', async () => {
-  let received = '';
+test('unknown /api/* routes return JSON 404 without falling through to frontend, and authToken guards API routes', async () => {
+  let forwarded = 0;
   const frontend: FrontendTransport = {
-    async handleHttp(request, response) {
-      for await (const chunk of request) received += String(chunk);
-      response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"native":true}');
+    async handleHttp(_request, response) {
+      forwarded += 1;
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end('<html>ok</html>');
     }, attach: () => () => {}, async close() {},
   };
-  const f = await fixture(frontend);
+  const directory = mkdtempSync(join(tmpdir(), 'helmharness-http-auth-'));
+  const db = await openHarnessStore({ dataDir: join(directory, '.data') });
+  const blobs = new BlobStore(join(directory, '.data'));
+  const globalBus = new GlobalEventBus();
+  const service = createHarnessService({
+    store: db.store,
+    settings: new SettingsStore({ dataDir: join(directory, '.data'), environment: {} }),
+    defaultWorkspace: directory,
+    dataDir: join(directory, '.data'),
+    demo: true,
+    providerFactory: createDemoProvider,
+  });
+  const token = 'test-local-token-123456';
+  const app = createHttpServer({ service, frontend, authToken: token, blobs, globalBus });
   try {
-    const payload = { type: 'client-request', rpcId: 'one', method: 'session/prompt', payload: { args: [{ request: { text: 'original body' } }] } };
-    const response = await f.app.inject({ method: 'POST', url: '/api/session/prompt', payload });
-    assert.equal(response.statusCode, 200);
-    assert.deepEqual(JSON.parse(received), payload);
-    received = '';
-    const describe = await f.app.inject({ method: 'POST', url: '/api/settings/describe', payload });
-    assert.equal(describe.statusCode, 200);
-    assert.deepEqual(JSON.parse(received), payload);
-    assert.equal((await f.app.inject({ method: 'POST', url: '/api/sessions', payload: {} })).statusCode, 200);
-  } finally { await f.close(); }
+    // Health stays open; other API routes reject missing/wrong token with 401
+    assert.equal((await app.inject({ url: '/api/health' })).statusCode, 200);
+    assert.equal((await app.inject({ url: '/api/info' })).statusCode, 401);
+    assert.equal((await app.inject({ url: '/api/info', headers: { authorization: 'Bearer wrong' } })).statusCode, 401);
+    assert.equal((await app.inject({ url: '/api/info', headers: { authorization: `Bearer ${token}` } })).statusCode, 200);
+    assert.equal((await app.inject({ url: '/api/info', headers: { cookie: `hh_auth=${token}` } })).statusCode, 200);
+
+    // Unknown /api/* routes return JSON 404 instead of forwarding to frontend
+    const missing = await app.inject({ method: 'POST', url: '/api/nonexistent/route', headers: { authorization: `Bearer ${token}` }, payload: {} });
+    assert.equal(missing.statusCode, 404);
+    assert.equal(missing.json<{ error: { code: string } }>().error.code, 'NOT_FOUND');
+    assert.equal(forwarded, 0);
+
+    // Same-site mutating request is rejected with 403
+    const sameSite = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { authorization: `Bearer ${token}`, 'sec-fetch-site': 'same-site' },
+      payload: {},
+    });
+    assert.equal(sameSite.statusCode, 403);
+
+    // Blob store serves stored image safely with nosniff + sandbox CSP
+    const ref = blobs.put(Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'image/png');
+    const blobRes = await app.inject({ url: ref.url, headers: { authorization: `Bearer ${token}` } });
+    assert.equal(blobRes.statusCode, 200);
+    assert.equal(blobRes.headers['content-type'], 'image/png');
+    assert.equal(blobRes.headers['x-content-type-options'], 'nosniff');
+    assert.ok(String(blobRes.headers['content-security-policy']).includes('sandbox'));
+
+    // HTML upload cannot be rendered inline same-origin (XSS blocked)
+    const { sessionId } = await service.createSession({});
+    const uploaded = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/files`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        items: [{
+          kind: 'upload',
+          name: 'evil.html',
+          mimeType: 'text/html',
+          dataBase64: Buffer.from('<script>alert(1)</script>').toString('base64'),
+        }],
+      },
+    });
+    assert.equal(uploaded.statusCode, 200);
+    const fileId = uploaded.json<{ files: Array<{ fileId: string }> }>().files[0]?.fileId;
+    assert.ok(fileId);
+    const content = await app.inject({
+      url: `/api/sessions/${sessionId}/files/${fileId}/content`,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(content.statusCode, 200);
+    assert.equal(content.headers['content-type'], 'application/octet-stream');
+    assert.ok(String(content.headers['content-disposition']).startsWith('attachment;'));
+    assert.ok(String(content.headers['content-security-policy']).includes('sandbox'));
+    assert.equal(content.headers['x-content-type-options'], 'nosniff');
+
+    // Non-API routes still forward to frontend
+    const rootRes = await app.inject({ url: '/' });
+    assert.equal(rootRes.statusCode, 200);
+    assert.equal(forwarded, 1);
+  } finally {
+    await app.close();
+    await service.close();
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('actual HTTP SSE carries persisted live deltas and terminal state; cursor replay survives reconnect', async () => {

@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z, ZodError } from 'zod';
-import type { McpServerCreateInput, McpServerUpdateInput } from '../../../web/shared/mcp-contract.ts';
+import type { McpServerCreateInput, McpServerUpdateInput } from '@helmharness/contracts';
 import { asManagementError, McpManagementError } from './errors.ts';
 import type { McpManagement } from './manager.ts';
 

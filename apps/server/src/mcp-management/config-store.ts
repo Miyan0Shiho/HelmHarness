@@ -7,7 +7,7 @@ import { z } from 'zod';
 import type {
   McpHttpWriteTransport, McpServerConfigView, McpServerCreateInput, McpServerUpdateInput,
   McpStdioWriteTransport, McpTransportDetails, McpTrustState,
-} from '../../../web/shared/mcp-contract.ts';
+} from '@helmharness/contracts';
 import {
   MCP_DEFAULT_REQUEST_TIMEOUT_MS, MCP_DEFAULT_TOOL_TIMEOUT_MS,
   validateMcpServerConfigs, type McpServerConfig,

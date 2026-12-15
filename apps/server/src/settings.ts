@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
+import { createSecretVault, type SecretVault } from './security/keychain.ts';
 
 export const CONTEXT_SAFETY_MARGIN_TOKENS = 512;
+const KEYCHAIN_ACCOUNT = 'deepseek-api-key';
 
 const BaseUrl = z.url().refine(value => {
   const url = new URL(value);
@@ -15,7 +17,8 @@ const BaseUrl = z.url().refine(value => {
 export const ProviderSettings = z.object({
   baseUrl: BaseUrl,
   model: z.string().trim().min(1),
-  reasoningEffort: z.enum(['low', 'high', 'max']),
+  fastModel: z.string().trim().min(1).optional(),
+  reasoningEffort: z.enum(['low', 'medium', 'high', 'max']),
   contextWindow: z.number().int().positive(),
   maxOutputTokens: z.number().int().positive().max(393_216),
 }).strict().refine(value => value.maxOutputTokens + CONTEXT_SAFETY_MARGIN_TOKENS < value.contextWindow,
@@ -26,11 +29,15 @@ const Credential = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('none') }).strict(),
   z.object({ kind: z.literal('environment'), origin: z.string().url() }).strict(),
   z.object({ kind: z.literal('saved'), origin: z.string().url(), apiKey: z.string().min(1) }).strict(),
+  z.object({ kind: z.literal('keychain'), origin: z.string().url(), account: z.string().min(1) }).strict(),
 ]);
+
 const SavedSettings = z.object({
-  version: z.literal(1), provider: ProviderSettings, credential: Credential,
+  version: z.literal(1),
+  provider: ProviderSettings,
+  credential: Credential,
 }).strict().superRefine((value, ctx) => {
-  if (value.credential.kind === 'saved'
+  if ((value.credential.kind === 'saved' || value.credential.kind === 'keychain')
       && new URL(value.provider.baseUrl).origin !== value.credential.origin) {
     ctx.addIssue({ code: 'custom', message: 'Saved credential origin does not match its provider.' });
   }
@@ -39,8 +46,10 @@ type SavedSettings = z.infer<typeof SavedSettings>;
 
 const UpdateSettings = z.object({
   provider: z.object({
-    baseUrl: BaseUrl.optional(), model: z.string().trim().min(1).optional(),
-    reasoningEffort: z.enum(['low', 'high', 'max']).optional(),
+    baseUrl: BaseUrl.optional(),
+    model: z.string().trim().min(1).optional(),
+    fastModel: z.string().trim().min(1).nullable().optional(),
+    reasoningEffort: z.enum(['low', 'medium', 'high', 'max']).optional(),
     contextWindow: z.number().int().positive().optional(),
     maxOutputTokens: z.number().int().positive().max(393_216).optional(),
   }).strict().optional(),
@@ -49,23 +58,28 @@ const UpdateSettings = z.object({
 
 export class ModelNotConfiguredError extends Error {
   readonly code = 'MODEL_NOT_CONFIGURED';
-  constructor() { super('Configure an API key for the selected provider.'); }
+  constructor() { super('Configure an API key for the selected DeepSeek provider.'); }
 }
 
-/** Persisted credentials have an explicit origin; public views never include their value. */
+/** Persisted credentials have an explicit origin and prefer macOS Keychain; public views never include their value. */
 export class SettingsStore {
   readonly #path: string;
   readonly #environmentOrigin: string;
   readonly #environmentKey: string | undefined;
+  readonly #vault: SecretVault;
   #state: SavedSettings;
 
-  constructor({ dataDir, environment = process.env }: {
-    dataDir: string; environment?: NodeJS.ProcessEnv;
+  constructor({ dataDir, environment = process.env, vault }: {
+    dataDir: string;
+    environment?: NodeJS.ProcessEnv;
+    vault?: SecretVault;
   }) {
     this.#path = join(dataDir, 'settings-v1.json');
+    this.#vault = vault ?? createSecretVault({ dataDir, environment });
     const provider = ProviderSettings.parse({
       baseUrl: environment.HELMHARNESS_BASE_URL || 'https://api.deepseek.com',
       model: environment.HELMHARNESS_MODEL || 'deepseek-flash',
+      ...(environment.HELMHARNESS_FAST_MODEL ? { fastModel: environment.HELMHARNESS_FAST_MODEL } : {}),
       reasoningEffort: environment.HELMHARNESS_REASONING_EFFORT || 'low',
       contextWindow: Number(environment.HELMHARNESS_CONTEXT_WINDOW || 1_048_576),
       maxOutputTokens: Number(environment.HELMHARNESS_MAX_OUTPUT_TOKENS || 8192),
@@ -73,7 +87,8 @@ export class SettingsStore {
     this.#environmentOrigin = new URL(provider.baseUrl).origin;
     this.#environmentKey = environment.HELMHARNESS_API_KEY?.trim() || undefined;
     this.#state = {
-      version: 1, provider,
+      version: 1,
+      provider,
       credential: { kind: 'environment', origin: this.#environmentOrigin },
     };
     try {
@@ -89,18 +104,31 @@ export class SettingsStore {
     const credential = this.#state.credential;
     const origin = new URL(this.#state.provider.baseUrl).origin;
     switch (credential.kind) {
-      case 'saved': return credential.origin === origin ? credential.apiKey : undefined;
-      case 'environment': return credential.origin === origin && origin === this.#environmentOrigin
-        ? this.#environmentKey : undefined;
-      case 'none': return undefined;
+      case 'saved':
+        return credential.origin === origin ? credential.apiKey : undefined;
+      case 'keychain':
+        if (credential.origin !== origin) return undefined;
+        return this.#vault.get(credential.account) ?? undefined;
+      case 'environment':
+        return credential.origin === origin && origin === this.#environmentOrigin
+          ? this.#environmentKey
+          : undefined;
+      case 'none':
+        return undefined;
     }
   }
 
   view() {
+    const hasKey = this.#key() !== undefined;
+    const rawKind = this.#state.credential.kind;
+    const credentialSource: 'none' | 'environment' | 'saved' = !hasKey
+      ? 'none'
+      : rawKind === 'keychain' ? 'saved' : rawKind;
     return {
       provider: { ...this.#state.provider },
-      hasApiKey: this.#key() !== undefined,
-      credentialSource: this.#key() === undefined ? 'none' : this.#state.credential.kind,
+      hasApiKey: hasKey,
+      credentialSource,
+      secretStorage: rawKind === 'keychain' ? 'macos-keychain' as const : this.#vault.backend,
     };
   }
 
@@ -112,12 +140,31 @@ export class SettingsStore {
 
   update(input: unknown) {
     const patch = UpdateSettings.parse(input);
-    const provider = ProviderSettings.parse({ ...this.#state.provider, ...patch.provider });
+    const mergedProvider: Record<string, unknown> = {
+      ...this.#state.provider,
+      ...patch.provider,
+    };
+    if (patch.provider?.fastModel === null) {
+      delete mergedProvider.fastModel;
+    }
+    const provider = ProviderSettings.parse(mergedProvider);
     const origin = new URL(provider.baseUrl).origin;
     let credential = this.#state.credential;
-    if (patch.apiKey === null) credential = { kind: 'none' };
-    else if (patch.apiKey !== undefined) credential = { kind: 'saved', origin, apiKey: patch.apiKey };
-    else if (origin !== new URL(this.#state.provider.baseUrl).origin) credential = { kind: 'none' };
+
+    if (patch.apiKey === null) {
+      if (credential.kind === 'keychain') this.#vault.delete(credential.account);
+      credential = { kind: 'none' };
+    } else if (patch.apiKey !== undefined) {
+      if (this.#vault.backend === 'macos-keychain' && this.#vault.set(KEYCHAIN_ACCOUNT, patch.apiKey)) {
+        credential = { kind: 'keychain', origin, account: KEYCHAIN_ACCOUNT };
+      } else {
+        credential = { kind: 'saved', origin, apiKey: patch.apiKey };
+      }
+    } else if (origin !== new URL(this.#state.provider.baseUrl).origin) {
+      if (credential.kind === 'keychain') this.#vault.delete(credential.account);
+      credential = { kind: 'none' };
+    }
+
     const next = SavedSettings.parse({ version: 1, provider, credential });
     const directory = dirname(this.#path);
     mkdirSync(directory, { recursive: true, mode: 0o700 });

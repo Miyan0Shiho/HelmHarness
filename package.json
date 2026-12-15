@@ -1,22 +1,22 @@
 {
   "name": "helmharness",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@11.7.0",
   "engines": {
-    "node": ">=26.14.0 <27",
-    "pnpm": ">=11.7.0 <12"
+    "node": ">=22.18.0",
+    "pnpm": ">=11.0.0 <12"
   },
   "scripts": {
     "preinstall": "node scripts/check-runtime.mjs",
     "check:docs": "python3 scripts/check_repository.py",
-    "typecheck": "pnpm -r --if-present typecheck && pnpm --dir apps/web typecheck",
-    "test": "pnpm --filter @helmharness/runtime build && pnpm -r --if-present test",
-    "build": "pnpm --filter @helmharness/runtime build && pnpm --dir apps/web build",
+    "typecheck": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && pnpm -r --if-present typecheck",
+    "test": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && pnpm -r --if-present test",
+    "build": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && pnpm --filter helmharness-web build",
     "check": "pnpm test && pnpm typecheck && pnpm check:architecture && pnpm check:docs",
-    "bootstrap": "pnpm install --frozen-lockfile && pnpm --dir apps/web install --frozen-lockfile && pnpm build",
+    "bootstrap": "pnpm install && pnpm build",
     "check:architecture": "node scripts/check-architecture.mjs && node --test scripts/check-architecture.test.mjs",
     "start": "node scripts/check-runtime.mjs && node apps/server/src/main.ts",
     "demo": "node scripts/check-runtime.mjs && HELMHARNESS_DEMO=1 node apps/server/src/main.ts",

@@ -3,11 +3,13 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { createDemoProvider } from './demo-provider.ts';
+import { GlobalEventBus } from './event-stream.ts';
 import { createHttpServer } from './http.ts';
 import { createHarnessService, type CreateServiceOptions } from './service.ts';
 import type { HarnessService } from './service-contract.ts';
 import { SettingsStore } from './settings.ts';
 import { createStaticWebFrontend } from './static-web.ts';
+import { BlobStore } from './storage/blob-store.ts';
 import { openHarnessStore } from './storage/index.ts';
 
 export interface ApplicationOptions {
@@ -15,6 +17,7 @@ export interface ApplicationOptions {
   readonly workspace: string;
   readonly webRoot: string;
   readonly demo?: boolean;
+  readonly authToken?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly providerFactory?: CreateServiceOptions['providerFactory'];
   readonly instructions?: CreateServiceOptions['instructions'];
@@ -25,6 +28,8 @@ export interface ApplicationOptions {
 export async function createApplication(options: ApplicationOptions) {
   const dataDir = resolve(options.dataDir);
   const database = await openHarnessStore({ dataDir });
+  const blobs = new BlobStore(dataDir);
+  const globalBus = new GlobalEventBus();
   let service: HarnessService | undefined;
   try {
     const settings = new SettingsStore({
@@ -69,20 +74,30 @@ export async function createApplication(options: ApplicationOptions) {
           ? { providerFactory: createDemoProvider }
           : {}),
     });
-    const frontend = createStaticWebFrontend({ distDir: resolve(options.webRoot, 'dist') });
-    const app = createHttpServer({ service, frontend });
+    const frontend = createStaticWebFrontend({
+      distDir: resolve(options.webRoot, 'dist'),
+      ...(options.authToken === undefined ? {} : { authToken: options.authToken }),
+    });
+    const app = createHttpServer({
+      service,
+      frontend,
+      blobs,
+      globalBus,
+      ...(options.authToken === undefined ? {} : { authToken: options.authToken }),
+    });
     const activeService = service;
     let closing: Promise<void> | undefined;
     return {
       app,
       service: activeService,
+      blobs,
+      globalBus,
+      authToken: options.authToken,
       async listen(port = 4317): Promise<string> {
         return app.listen({ host: '127.0.0.1', port });
       },
       close(): Promise<void> {
         closing ??= (async () => {
-          // A live HTTP handler may be waiting for MCP discovery. Cancel
-          // service work while HTTP drains, so neither waits on the other.
           const outcomes = await Promise.allSettled([
             Promise.resolve()
               .then(() => activeService.close())
@@ -91,7 +106,6 @@ export async function createApplication(options: ApplicationOptions) {
               }),
             Promise.resolve().then(() => app.close()),
           ]);
-          // Keep storage open until every owner has finished its cleanup.
           try {
             const failed = outcomes.find(outcome => outcome.status === 'rejected');
             if (failed?.status === 'rejected') throw failed.reason;

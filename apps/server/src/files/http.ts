@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { createReadStream, existsSync, statSync } from 'node:fs';
 import { extname } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -14,6 +14,22 @@ const PreviewPageParams = z.object({
   artifactId: z.string().min(1).max(256),
   page: z.coerce.number().int().min(1).max(50),
 });
+
+/** Only non-scripting MIME types may ever be served inline (never text/html or image/svg+xml). */
+const SAFE_INLINE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+  'text/plain',
+]);
+
+function contentDisposition(mode: 'inline' | 'attachment', filename: string): string {
+  const asciiFallback = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download';
+  const encoded = encodeURIComponent(filename).replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${mode}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
 
 const UploadItemSchema = z.discriminatedUnion('kind', [
   z.object({
@@ -45,6 +61,8 @@ export function registerFileRoutes(
     readonly manager: FileArtifactManagementApi;
     readonly resolveSessionCwd: (sessionId: string) => Promise<string | null>;
     readonly supportsVision: () => boolean;
+    readonly onFilesChanged?: (sessionId: string) => void;
+    readonly onArtifactsChanged?: (sessionId: string) => void;
   },
 ): void {
   const requireCwd = async (sessionId: string): Promise<string> => {
@@ -87,6 +105,7 @@ export function registerFileRoutes(
             ...(item.mimeType === undefined ? {} : { mimeType: item.mimeType }),
           })),
     });
+    options.onFilesChanged?.(id);
     return { files: created };
   });
 
@@ -97,10 +116,17 @@ export function registerFileRoutes(
     if (record === null || !existsSync(record.storedPath)) {
       throw new FileProcessingError('FILE_NOT_FOUND', 'File not found.', 404);
     }
-    const data = readFileSync(record.storedPath);
-    reply.header('content-type', record.mimeType);
-    reply.header('content-disposition', `inline; filename="${encodeURIComponent(record.originalName)}"`);
-    return reply.send(data);
+    const baseMime = record.mimeType.split(';')[0]?.trim().toLowerCase() ?? 'application/octet-stream';
+    const allowInline = SAFE_INLINE_MIMES.has(baseMime);
+    const servedMime = allowInline ? baseMime : 'application/octet-stream';
+    const stat = statSync(record.storedPath);
+    reply.header('content-type', servedMime);
+    reply.header('content-length', String(stat.size));
+    reply.header('content-disposition', contentDisposition(allowInline ? 'inline' : 'attachment', record.originalName));
+    reply.header('content-security-policy', "default-src 'none'; sandbox");
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('x-frame-options', 'DENY');
+    return reply.send(createReadStream(record.storedPath));
   });
 
   app.delete('/api/sessions/:id/files/:fileId', async request => {
@@ -108,6 +134,7 @@ export function registerFileRoutes(
     await requireCwd(id);
     const deleted = options.manager.deleteFile(id, fileId);
     if (!deleted) throw new FileProcessingError('FILE_NOT_FOUND', 'File not found.', 404);
+    options.onFilesChanged?.(id);
     return { ok: true };
   });
 
@@ -129,6 +156,7 @@ export function registerFileRoutes(
       ...(body.changeSummary === undefined ? {} : { changeSummary: body.changeSummary }),
       ...(body.renderPreview === undefined ? {} : { renderPreview: body.renderPreview }),
     });
+    options.onArtifactsChanged?.(id);
     return { artifact };
   });
 
@@ -139,10 +167,12 @@ export function registerFileRoutes(
     if (artifact === null || !existsSync(artifact.filePath)) {
       throw new FileProcessingError('FILE_NOT_FOUND', 'Artifact file not found.', 404);
     }
-    const data = readFileSync(artifact.filePath);
+    const stat = statSync(artifact.filePath);
     reply.header('content-type', artifact.mimeType);
-    reply.header('content-disposition', `attachment; filename="${encodeURIComponent(artifact.fileName)}"`);
-    return reply.send(data);
+    reply.header('content-length', String(stat.size));
+    reply.header('content-disposition', contentDisposition('attachment', artifact.fileName));
+    reply.header('x-content-type-options', 'nosniff');
+    return reply.send(createReadStream(artifact.filePath));
   });
 
   app.get('/api/sessions/:id/artifacts/:artifactId/preview', async request => {
@@ -172,9 +202,13 @@ export function registerFileRoutes(
     if (artifact === null || artifact.previewPdfPath === null || !existsSync(artifact.previewPdfPath)) {
       throw new FileProcessingError('FILE_NOT_FOUND', 'PDF preview is not available for this artifact.', 404);
     }
+    const stat = statSync(artifact.previewPdfPath);
     reply.header('content-type', 'application/pdf');
-    reply.header('content-disposition', `inline; filename="${encodeURIComponent(artifact.fileName)}.pdf"`);
-    return reply.send(readFileSync(artifact.previewPdfPath));
+    reply.header('content-length', String(stat.size));
+    reply.header('content-disposition', contentDisposition('inline', `${artifact.fileName}.pdf`));
+    reply.header('content-security-policy', "default-src 'none'; sandbox");
+    reply.header('x-content-type-options', 'nosniff');
+    return reply.send(createReadStream(artifact.previewPdfPath));
   });
 
   app.get('/api/sessions/:id/artifacts/:artifactId/preview/:page', async (request, reply) => {
@@ -190,7 +224,10 @@ export function registerFileRoutes(
       : ext === '.webp' ? 'image/webp'
       : ext === '.gif' ? 'image/gif'
       : 'image/png';
+    const stat = statSync(imgPath);
     reply.header('content-type', mime);
-    return reply.send(readFileSync(imgPath));
+    reply.header('content-length', String(stat.size));
+    reply.header('x-content-type-options', 'nosniff');
+    return reply.send(createReadStream(imgPath));
   });
 }

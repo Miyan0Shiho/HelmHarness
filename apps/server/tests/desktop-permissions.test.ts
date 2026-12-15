@@ -6,7 +6,7 @@ import test from 'node:test';
 import Fastify from 'fastify';
 import { DesktopManager } from '../src/desktop/coordinator.ts';
 import { registerDesktopRoutes } from '../src/desktop/http.ts';
-import { isDesktopPermissionsResponse } from '../../web/shared/desktop-contract.ts';
+import { isDesktopPermissionsResponse } from '@helmharness/contracts';
 
 test('only an explicit permission POST starts the helper and returns bounded capability metadata', async () => {
   const dir = mkdtempSync('/tmp/hhp-');

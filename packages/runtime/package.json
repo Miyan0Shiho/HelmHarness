@@ -1,6 +1,6 @@
 {
   "name": "@helmharness/runtime",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "HelmHarness independent agent runtime: domain types, ports, loop, provider adapter and compaction.",
@@ -23,6 +23,7 @@
     "check": "pnpm typecheck && pnpm test"
   },
   "dependencies": {
+    "@helmharness/contracts": "workspace:*",
     "ajv": "8.20.0",
     "openai": "7.68.0",
     "zod": "4.6.7"
@@ -33,6 +34,6 @@
     "vitest": "4.1.11"
   },
   "engines": {
-    "node": ">=26.0.0"
+    "node": ">=22.18.0"
   }
 }

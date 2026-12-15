@@ -11,7 +11,7 @@ import { registerDesktopRoutes } from '../src/desktop/http.ts';
 import {
   isDesktopActionResponse,
   isDesktopManagerView,
-} from '../../web/shared/desktop-contract.ts';
+} from '@helmharness/contracts';
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-desktop-helper.mjs', import.meta.url));
 interface Harness { manager: DesktopManager; dir: string; runtime: string; log: string; }

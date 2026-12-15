@@ -1,4 +1,7 @@
-import { isAbsolute, resolve, join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { createApplication } from './application.ts';
@@ -8,33 +11,115 @@ const Port = z.coerce.number().int().min(0).max(65535);
 const InstructionPaths = z.array(z.string().min(1).max(4096).refine(isAbsolute)).max(32);
 const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
 
+function defaultAppDataDir(demo: boolean): string {
+  const suffix = demo ? 'HelmHarness-Demo' : 'HelmHarness';
+  if (process.platform === 'darwin') {
+    return join(homedir(), 'Library', 'Application Support', suffix);
+  }
+  if (process.platform === 'win32') {
+    return join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), suffix);
+  }
+  const xdg = process.env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share');
+  return join(xdg, demo ? 'helmharness-demo' : 'helmharness');
+}
+
+interface ParsedArgs {
+  port?: string;
+  workspace?: string;
+  dataDir?: string;
+  demo?: boolean;
+  noAuth?: boolean;
+  help?: boolean;
+  version?: boolean;
+}
+
+function parseCliArgs(argv: readonly string[]): ParsedArgs {
+  const parsed: ParsedArgs = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') parsed.help = true;
+    else if (arg === '--version' || arg === '-v') parsed.version = true;
+    else if (arg === '--demo') parsed.demo = true;
+    else if (arg === '--no-auth') parsed.noAuth = true;
+    else if (arg === '--port' && argv[i + 1] !== undefined) { parsed.port = argv[++i]!; }
+    else if (arg === '--workspace' && argv[i + 1] !== undefined) { parsed.workspace = argv[++i]!; }
+    else if (arg === '--data-dir' && argv[i + 1] !== undefined) { parsed.dataDir = argv[++i]!; }
+  }
+  return parsed;
+}
+
 /** Startup is explicit about demo mode; it never falls back to fake replies on API failure. */
-export async function runApplication(): Promise<void> {
-  const demo = process.env.HELMHARNESS_DEMO === '1';
+export async function runApplication(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+  const args = parseCliArgs(argv);
+  if (args.help) {
+    console.log([
+      'HelmHarness v0.5.0 — Local Single-Agent Harness',
+      '',
+      'Usage: helmharness [options]',
+      '  --port <number>       HTTP port (default: 4317, env: HELMHARNESS_PORT)',
+      '  --workspace <path>    Default workspace directory (env: HELMHARNESS_WORKSPACE)',
+      '  --data-dir <path>     Data directory (env: HELMHARNESS_DATA_DIR)',
+      '  --demo                Controlled local demo mode with zero external API calls',
+      '  --no-auth             Disable per-instance local auth token (development only)',
+      '  -h, --help            Show help',
+      '  -v, --version         Show version',
+    ].join('\n'));
+    return;
+  }
+  if (args.version) {
+    console.log('0.5.0');
+    return;
+  }
+
+  const demo = args.demo === true || process.env.HELMHARNESS_DEMO === '1';
   if (!demo) {
     try { process.loadEnvFile(join(projectRoot, '.env')); }
     catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
-        console.error('Could not load the project .env file.'); process.exitCode = 1; return;
+        console.error(`Could not load the project .env file: ${error instanceof Error ? error.message : String(error)}`);
+        process.exitCode = 1;
+        return;
       }
     }
   }
+
+  const webRoot = join(projectRoot, 'apps/web');
+  const distIndex = join(webRoot, 'dist', 'index.html');
+  if (!existsSync(distIndex)) {
+    console.warn(`Warning: Web UI build missing at ${distIndex}. Run \`pnpm build\` to serve the web interface.`);
+  }
+
   let application: Awaited<ReturnType<typeof createApplication>> | undefined;
   try {
-    const port = Port.parse(process.env.HELMHARNESS_PORT ?? 4317);
+    const port = Port.parse(args.port ?? process.env.HELMHARNESS_PORT ?? 4317);
     const userSkillDirectories = demo || process.env.HELMHARNESS_SKILL_DIRS === undefined
       ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_SKILL_DIRS));
     const userInstructionFiles = demo || process.env.HELMHARNESS_INSTRUCTION_FILES === undefined
       ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_INSTRUCTION_FILES));
+    const resolvedDataDir = args.dataDir !== undefined
+      ? resolve(args.dataDir)
+      : process.env.HELMHARNESS_DATA_DIR !== undefined
+        ? resolve(projectRoot, process.env.HELMHARNESS_DATA_DIR)
+        : defaultAppDataDir(demo);
+    const authDisabled = args.noAuth === true || process.env.HELMHARNESS_NO_AUTH === '1';
+    const authToken = authDisabled
+      ? undefined
+      : (process.env.HELMHARNESS_AUTH_TOKEN?.trim() || randomBytes(24).toString('hex'));
+
     application = await createApplication({
-      dataDir: resolve(projectRoot, process.env.HELMHARNESS_DATA_DIR ?? (demo ? '.helmharness-demo' : '.helmharness')),
-      workspace: resolve(process.env.HELMHARNESS_WORKSPACE ?? projectRoot),
-      webRoot: join(projectRoot, 'apps/web'),
+      dataDir: resolvedDataDir,
+      workspace: resolve(args.workspace ?? process.env.HELMHARNESS_WORKSPACE ?? projectRoot),
+      webRoot,
       demo,
+      ...(authToken === undefined ? {} : { authToken }),
       instructions: { userSkillDirectories, userInstructionFiles },
     });
     const url = await application.listen(port);
-    console.log(`HelmHarness ${demo ? '(controlled demo; no model requests)' : '(configured model API)'}: ${url}`);
+    console.log(`HelmHarness v0.5.0 ${demo ? '(controlled demo; no model requests)' : '(DeepSeek API)'}: ${url}`);
+    console.log(`Data directory: ${resolvedDataDir}`);
+    if (authToken) {
+      console.log('Local session auth token enabled (browser authenticates automatically via HttpOnly cookie on /).');
+    }
     console.log('Stop with Ctrl+C.');
     let stopping = false;
     const stop = async () => {
@@ -48,10 +133,14 @@ export async function runApplication(): Promise<void> {
   } catch (error) {
     await application?.close();
     const addressError = z.object({ code: z.literal('EADDRINUSE') }).safeParse(error);
-    console.error(error instanceof InstanceLockedError
-      ? 'This data directory already has a running HelmHarness instance. Stop that instance or choose another HELMHARNESS_DATA_DIR.'
-      : addressError.success ? 'The local port is already in use. Choose another HELMHARNESS_PORT.'
-      : 'HelmHarness could not start. Check Node 26, installed frontend dependencies, a completed build and local settings.');
+    if (error instanceof InstanceLockedError) {
+      console.error('This data directory already has a running HelmHarness instance. Stop that instance or choose another --data-dir / HELMHARNESS_DATA_DIR.');
+    } else if (addressError.success) {
+      console.error('The local port is already in use. Choose another --port / HELMHARNESS_PORT.');
+    } else {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(`HelmHarness failed to start: ${detail}`);
+    }
     process.exitCode = 1;
   }
 }
