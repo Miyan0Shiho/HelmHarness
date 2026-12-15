@@ -1,4 +1,19 @@
-# v0.2 验证入口
+# 验证入口
+
+## v0.5.0 当前验证入口（推荐）
+
+全部自动化验收使用本地受控 Provider，**零付费真实模型 API 调用**。
+
+| 验证路径 | 仓库根运行命令 | 覆盖范围 |
+| --- | --- | --- |
+| 全量工程检查 | `pnpm check` | Runtime 83 项 + Server 328 项单测、4 包 `typecheck`、218 源文件 DAG 架构正负门禁、仓库文档链接检查 |
+| v0.5.0 真浏览器全链路 | `pnpm verify:v050` | Real Chrome 12 项验收：DeepSeek 专属设置、Memory 全局笔记、MCP 信任指纹、Hooks 用户 CRUD 与试运行、四档权限与 `approve_session`、Shadow-Git `shell` 捕获与 409 强制覆盖、IDE Grep/内联保存/Git Diff/终端 Tab、多模态图片上传、对话 DAG 编辑重发与分支切换、DeepSeek 成本 KPI |
+| v0.4.0 核心 UI 回归 | `pnpm verify:v040` | Real Chrome 28 项核心交互回归（含 390px 零溢出与亮暗主题） |
+| Agent 行为受控评估 | `pnpm eval:run` | 8 场景 + 4 组 A/B 对照实验 |
+
+---
+
+## v0.2 历史验证入口（保留备查）
 
 基础检查为 `pnpm check`（Runtime、服务端、类型、架构、文档），前端回归为 `pnpm check:compat`。以下完整路径使用真实应用与本地受控 Provider；按顺序运行，避免同时占用多个 Chrome 或物理桌面。不把 `pnpm verify:release` 的 v0.1.0 基线当作 v0.2 全版证明。
 

@@ -1,6 +1,30 @@
 # 开发与验证
 
-## v0.4.0 自研前端与验证入口（当前主线）
+## v0.5.0 统一工作区与验证入口（当前主线）
+
+工程已收敛为统一 pnpm 4 包工作区（`@helmharness/contracts` → `@helmharness/runtime` → `@helmharness/server` → `helmharness-web`），仅需 Node 22.18+（推荐 Node 24/26 LTS）与 pnpm 11.7，零外部前端壳依赖，聚焦 DeepSeek 原生能力。
+
+```bash
+pnpm bootstrap       # 安装统一 workspace 锁定依赖并构建 contracts、runtime 与 web 前端
+pnpm build           # 构建 @helmharness/contracts、@helmharness/runtime 与 apps/web 生产包
+pnpm check           # 运行 Runtime + Server 全部单测、四包 typecheck、4 包 DAG 架构门禁与文档链接检查
+pnpm verify:v040     # 真实 Chrome Playwright 28 项核心交互回归（受控 Provider，零付费调用）
+pnpm verify:v050     # 真实 Chrome Playwright 12 项 v0.5.0 全新能力验收（权限/Shadow-Git/DAG/IDE/MCP/Hooks/Memory）
+pnpm eval:run        # 运行 8 场景 + 4 对照受控评估套件（零付费调用）
+pnpm start           # 启动生产入口（默认 http://127.0.0.1:4317）
+pnpm demo            # 启动显式无网络演示（默认数据目录 .helmharness-demo）
+pnpm demo:showcase   # 启动 2 工作区 / 8 会话全功能交互演示环境（可通过 HELMHARNESS_PORT 指定端口）
+```
+
+v0.5.0 新增核心服务端接口：
+- **全局同步与存储**：`GET /api/stream`（全局多会话 SSE）、`GET /api/blobs/:blobId`（内容寻址富媒体二进制）、macOS Keychain 密钥加密存储。
+- **DeepSeek 设置与诊断**：`POST /api/settings/test`（连接延迟与可用模型检测）、`GET /api/settings/models`（模型目录发现）、`fastModel` 轻量副模型与 `medium` 推理强度。
+- **四档权限与规则**：`GET/PUT /api/sessions/:id/permissions`、`POST /api/approvals/:id` 支持 `approve` / `approve_session` / `approve_rule` / `deny` 与可选 `rulePattern`。
+- **Shadow-Git、DAG 与 Worktrees**：`GET /api/sessions/:id/branches`、`POST /api/sessions/:id/rewind`、`POST .../checkpoints/:cpId/restore` 支持 `force` 与 `rewindConversation`；`GET /api/worktrees`、`GET /api/worktrees/:id/diff`、`DELETE /api/worktrees/:id`。
+- **IDE 工作区与终端任务**：`PUT /api/sessions/:id/workspace/file`、`GET /api/sessions/:id/workspace/{grep,git}`；`GET /api/sessions/:id/tasks`、`GET .../tasks/:taskId/output`（支持 `mode=tail` 与 `stripAnsi`）、`POST .../tasks/:taskId/{input,stop}`。
+- **扩展与目标**：`POST /api/hooks/test`（钩子试运行）、`POST /api/sessions/:id/goal`（直接创建目标）与 `cancel` 动作、`GET /api/memory/{scopes,search}`。
+
+## v0.4.0 自研前端与验证入口（历史记录）
 
 `apps/web` 已正式切换为完全自研的单协议（REST + SSE）React 前端，旧版 DeepSeek Harness 前端壳、`apps/server/src/dsh/` 与 `vendor/dsh-web` 已清理完毕。
 
@@ -43,28 +67,20 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 ## 当前环境
 
-项目已在清理后基线 f7730e5 上恢复开发。系统默认 Node 为 23.11.0；本机已核实隔离 Node 26.14.0 位于 `/Users/liuminxuan/.npm/_npx/467e8368f001f19b/node_modules/node/bin/node`，pnpm 位于 `/opt/homebrew/bin/pnpm`。该路径仅是本机已验证环境，不是安装说明。
-
-工程使用 Node 26.14、pnpm 11.7、TypeScript 6、Fastify、better-sqlite3 与独立 Runtime。真实 DSH 发布前端使用已验证的 React 18.3.1/Vite 6.4.3，在 `apps/web` 保留独立 workspace 与锁文件，避免把历史预选版本写成当前事实。
+项目要求 Node `>=22.18.0`（已验证 Node 24 LTS / Node 26 LTS）与 pnpm `11.7.x`，由 `package.json` 的 `engines` 与 `scripts/check-runtime.mjs` 自动核对。工程采用统一 pnpm workspace 管理 `packages/contracts`、`packages/runtime`、`apps/server` 与 `apps/web`，使用 TypeScript 6、Fastify 5、Zod 4、better-sqlite3 13、React 18.3.1 与 Vite 6.4.3。
 
 ## 安装、构建与检查
-
-在 Node 26 环境运行：
 
 ```bash
 pnpm bootstrap
 pnpm check
-pnpm check:compat
-pnpm verify:release
+pnpm verify:v040
+pnpm verify:v050
 ```
 
-`bootstrap` 安装根 workspace 和前端各自的锁定依赖，并构建 Runtime 与真实前端。`check` 运行内核、服务端行为测试，双方与前端的类型检查、架构正负检查及文档检查；`check:compat` 在本地 fixture 上验证真实 DSH 聊天壳的浏览器行为。这些命令不调用真实模型。
+`bootstrap` 安装统一 workspace 的锁定依赖并构建全部包与前端产物；`check` 运行 Runtime Vitest 套件、Server Node test 套件、四包 TypeScript 类型检查、4 包 DAG 架构正负门禁及仓库文档链接检查；`verify:v040` 与 `verify:v050` 使用本机 Chrome 与受控 Provider 执行完整端到端浏览器验收，零付费真实模型调用。
 
-v0.1.0 整合基线为内核56项、服务端63项行为测试和1项架构负对照测试；v0.2.0新增测试与实际被测版本见工作状态。`verify:release` 当前仍为v0.1.0脚本，使用隔离目录和真实本地服务、Runtime、SQLite、文件工具与Chrome，模型固定为无网络受控provider；覆盖原生审批/刷新/跨会话/取消、设置保存/清除/重启、压缩生成检查点/摘要后续行/停止保留与390宽。证据写到output/v0.1.0，进程由脚本关闭，不读取根.env。它与fixture上的check:compat分开，均不调用真实模型，不能代替v0.2.0完整验收。此前真实API核心工具与压缩续行按4请求上限验收；被测版本见工作状态。单独重跑服务端需先构建Runtime。`node scripts/check-runtime.mjs`拒绝不支持的Node。
-
-v0.2.0 的代码、研究、目标/后台任务/压缩、图片/共享浏览器和实机桌面完整路径见[验证入口](../scripts/verification/README.md)，其中分别链接原始脚本与实际报告。它们使用真实本地服务、文件、进程、LSP、Chrome 或原生 helper，Provider 与 Search/Fetch 对端受控；不能由 v0.1.0 的 release 脚本代替。
-
-`python3 scripts/check_repository.py` 只检查文档结构、入口长度与本地链接。前端隔离检查与根架构检查是静态模块边检查，不代表任意程序不会联网。
+`python3 scripts/check_repository.py` 只检查文档结构、入口长度与本地链接。架构门禁是静态模块边检查，不代表任意程序不会联网。
 
 ## 配置与数据
 

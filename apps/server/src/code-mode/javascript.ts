@@ -70,7 +70,7 @@ export async function runJavaScript({ code, timeoutMs, context }: {
 }): Promise<ToolResult> {
   const engine = await getQuickJS();
   const runtime = engine.newRuntime();
-  runtime.setMemoryLimit(96 * 1024 * 1024);
+  runtime.setMemoryLimit(56 * 1024 * 1024);
   runtime.setMaxStackSize(1024 * 1024);
   const vm = runtime.newContext();
   const abort = new AbortController();
@@ -225,6 +225,8 @@ export async function runJavaScript({ code, timeoutMs, context }: {
     signal.removeEventListener('abort', onAbortWake);
     await Promise.allSettled([...pending]);
     disposed = true;
+    runtime.setInterruptHandler(() => false);
+    runtime.setMemoryLimit(-1);
     for (const deferred of promises) deferred.dispose();
     vm.dispose();
     runtime.dispose();

@@ -114,6 +114,9 @@ export function suggestRulePattern(toolName: string, input: JsonValue): string |
     }
     return parts[0] ? `${parts[0]}*` : undefined;
   }
+  if (WORKSPACE_EDIT_TOOLS.has(toolName) || toolName === 'web_search' || toolName === 'web_fetch') {
+    return undefined;
+  }
   return target;
 }
 

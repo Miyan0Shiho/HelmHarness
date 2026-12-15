@@ -601,6 +601,16 @@ async function evalCodeModeAndComparison(): Promise<{
       takeaway: 'On multi-file filtering tasks, Code Mode substantially cuts model steps and cumulative context tokens.',
     };
 
+    const smallTokenDelta = cmSmall.obs.totals.estimatedInputTokens - dirSmall.obs.totals.estimatedInputTokens;
+    const smallStepDelta = cmSmall.obs.totals.modelCalls - dirSmall.obs.totals.modelCalls;
+    const smallLatencyOverhead = cmSmall.durationMs > dirSmall.durationMs;
+    const smallVerdict: EvalComparisonResult['verdict'] =
+      smallTokenDelta < 0 && !smallLatencyOverhead
+        ? 'improved'
+        : smallTokenDelta < 0 || smallStepDelta < 0
+          ? 'mixed_tradeoff'
+          : 'degraded_or_overhead';
+
     const smallTaskComparison: EvalComparisonResult = {
       id: 'code_mode_vs_direct_single_file',
       title: 'Code Mode vs direct read_file on a single small lookup (honest overhead case)',
@@ -623,15 +633,17 @@ async function evalCodeModeAndComparison(): Promise<{
         estimatedInputTokens: cmSmall.obs.totals.estimatedInputTokens,
         extraAuxiliaryCalls: 0,
         durationMs: cmSmall.durationMs,
-        notes: `Same model steps (${cmSmall.obs.totals.modelCalls}); adds QuickJS startup/wrapping overhead (${cmSmall.durationMs}ms vs ${dirSmall.durationMs}ms).`,
+        notes: `Same model steps (${cmSmall.obs.totals.modelCalls}); token delta ${smallTokenDelta}, duration ${cmSmall.durationMs}ms vs ${dirSmall.durationMs}ms.`,
       },
       delta: {
-        estimatedInputTokens: cmSmall.obs.totals.estimatedInputTokens - dirSmall.obs.totals.estimatedInputTokens,
-        modelCalls: cmSmall.obs.totals.modelCalls - dirSmall.obs.totals.modelCalls,
+        estimatedInputTokens: smallTokenDelta,
+        modelCalls: smallStepDelta,
         extraAuxiliaryCalls: 0,
       },
-      verdict: 'degraded_or_overhead',
-      takeaway: 'Retained negative/overhead finding: Code Mode does not reduce model steps on single-file reads and adds sandbox startup latency.',
+      verdict: smallVerdict,
+      takeaway: smallVerdict === 'degraded_or_overhead'
+        ? 'Code Mode does not reduce model steps or tokens on single-file reads and adds sandbox startup latency.'
+        : 'Code Mode slightly shrinks returned payload tokens on single-file reads, while trading QuickJS startup latency without reducing model steps.',
     };
 
     return { scenario, batchComparison, smallTaskComparison };

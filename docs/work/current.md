@@ -1,6 +1,37 @@
 # 工作状态
 
-更新：2026-12-15。当前工作分支 `frontend_redesign_v040`（派生自 `v0.3.0` 基线 `fc2b4ad`，已推送至 `origin/frontend_redesign_v040`）。主仓库 `/Users/liuminxuan/Desktop/job-prep/02-projects/HelmHarness` 的 `v0.1.0` / `v0.2.0` / `v0.3.0` 本地标签保留。
+更新：2026-12-15。当前工作分支 `v0.5.0-redesign`（派生自 `v0.4.0` 基线 `d0db181`，隔离工作树 `helmharness_feature_audit`）。主仓库 `v0.1.0` / `v0.2.0` / `v0.3.0` 与 `frontend_redesign_v040` 分支均保持原样未改动。
+
+## v0.5.0 架构级重做与全量 Bug 清扫（Phase 0–7 全部完成）
+
+基于对 `v0.4.0` 的全链路审查，按用户确认的四项决策完成全面重构与缺陷清扫：
+1. **只做 DeepSeek**：彻底移除伪多商预设（OpenAI / OpenRouter / Ollama），聚焦 DeepSeek 原生能力（视觉多模态 `user`/`tool` 图片块、深度思考、`medium` 推理强度、`fastModel` 副模型、Prompt Cache 命中与 USD/CNY 费用节省核算、实时连接测试与模型发现）。
+2. **引入四档权限与规则引擎**：`PermissionManager` 四档会话模式（`plan` / `ask` / `auto-edit` / `sandbox-auto`）+ 会话级/持久化 Allow/Deny 规则 + 安全只读 Shell 分类器 + 破坏性 Shell 守卫 + 审批条四按钮决策（允许一次 / 本会话允许 / 记住规则 / 拒绝）。
+3. **升级时空模型**：Shadow-Git 全工作区快照（透明捕获 `shell` / `task_*` / `mcp__*` 对工作区文件的修改，支持多阶段逆序恢复、409 冲突强制覆盖与对话同步回退）+ 对话 DAG 分支（编辑重发、重新生成、从任意轮次分叉、顶栏 `< i/N >` 分支切换器）+ Worktree 完整管理（`helm/` 前缀、状态/Diff/删除）。
+4. **先全部重做，再解决 Bug**：按 Phase 0–6 分阶段交付全部重构，Phase 7 完成全量回归、QuickJS OOM 释放防崩溃修复、脚本/评估修复、文档同步与真实 Chrome 端到端验收。
+
+### v0.5.0 分阶段交付摘要
+
+- **Phase 0（契约与安全底座）**：新增 `@helmharness/contracts` 共享契约包、统一 pnpm 4 包 workspace 与严格 DAG 架构门禁、macOS Keychain 密钥加密存储、内容寻址 `BlobStore`（`/api/blobs/:id`）、全局事件总线 `/api/stream`、`authToken` 与 `/api/*` 严格 JSON 404 及文件下载 XSS 加固。
+- **Phase 1（DeepSeek 核心与运行性能）**：原生 `user` 角色多模态图片透传、`read_only_parallel` 并行只读工具执行、可重试 `ProviderError` 指数退避、KV-Cache 友好的动态 Hook 尾部注入、SQLite `synchronous=NORMAL` 与复合索引、`list_session_files` 工具、`POST /api/settings/test` 与 `GET /api/settings/models`。
+- **Phase 2（权限、沙箱、目标与 Code Mode）**：四档权限引擎与 `/api/sessions/:id/permissions`、Seatbelt `.git/hooks` 根路径锚定与隔离 `scratchTmp`、Goals `cancelled` 终态与 `POST /api/sessions/:id/goal`、`ask_user` 全局提醒与 0 选项自由输入、QuickJS 安全 `console.log` / 56 MiB 限额 / 事件驱动零轮询唤醒与 OOM 释放保护（释放前解除内存上限防止 `JS_FreeRuntime` 断言崩溃）。
+- **Phase 3（Shadow-Git、DAG 与 Worktree）**：`ShadowGitStore` 集成、对话 DAG `GET /api/sessions/:id/branches` 与 `POST /api/sessions/:id/rewind`、Worktree 管理路由与会话删除自动清理、Code Review 支持 unborn HEAD / 锁文件排除 / 256 KiB Diff 上限与禁用修改类 Hooks。
+- **Phase 4（IDE 工作区、终端环缓冲、文档与成本）**：工作区有界前缀读修复 OOM、SVG 预览、`PUT /workspace/file` 内联原子保存、`GET /workspace/grep` 全文检索、`GET /workspace/git` Diff；后台任务 128 KiB 滚动尾缓冲与 HTTP 控制路由；文档 Worker 密钥脱敏、`-pid` 进程组强杀、ReportLab XML 转义与 CJK 字体、XLSX 路径/XXE/Zip-Bomb 校验、LaTeX `-no-shell-escape` + `openin_any=p` 安全隔离；DeepSeek USD/CNY 成本与缓存节省统计。
+- **Phase 5（Hooks、Memory、MCP、Browser、Desktop、Skills）**：Hooks 倒序日志、抗前导输出 JSON 解析、`stdin` EPIPE 保护、`updatedInput`/`permissionDecision` 接线与 `POST /api/hooks/test`；Memory 60s 后台空闲定时巩固、全局 `global` 作用域、手工笔记即时注入与 `fastModel` 路由；MCP 安全环境变量保留与 0 服务动态隐藏；Browser 多标签即时刷新、单次 CDP `Input.insertText`、`dialog` 自动关闭与 Chromium 回退；Desktop 按 `darwin` 平台门控；Skills/规则自动发现 `~/.agents` / `~/.claude` / `~/.codex`。
+- **Phase 6（高性能前端与全功能控制台）**：`shiki/core` + JS 引擎使构建产物从 **12 MB / 366 文件** 缩减至 **4.4 MB / 92 文件（主包 93 kB gzip）**；`<StreamingTurnLeaf>` 独立订阅与 60fps rAF 节流消除流式重渲染；全局 SSE 同步与后台桌面通知；4 档权限切换器 + 4 按钮审批条；对话 DAG 编辑重发/重新生成/分支切换；IDE 工作区（文件/全文 Grep/Git Diff/内联编辑保存）+ 终端任务 Tab + 浏览器 FIFO 队列与隐藏 `<textarea>` CJK IME 桥接；DeepSeek 专属设置页、MCP 编辑/JSON 导入与 `expectedFingerprint` 修复、Skills 在线启停、Hooks 用户规则 CRUD 与试运行、Memory 全局笔记与检索。
+
+### v0.5.0 验证与证据（Node 24.21.0 / pnpm 11.7.0，零付费真实模型调用）
+
+- `pnpm build`：`@helmharness/contracts`、`@helmharness/runtime` 与 `helmharness-web` 生产构建全部通过（`apps/web/dist` 4.4 MB / 92 资源）。
+- `pnpm check`：Runtime 83/83、Server 328/328（含 `phase2-v050`、`phase3-v050`、`phase4-v050`、`phase5-v050`、`code-mode` OOM 回归等全部单测）、四包 `typecheck`、218 源文件 4 包 DAG 架构正负门禁、仓库文档链接检查全部通过。
+- `node scripts/eval/run-eval.ts`：受控评估 8/8 场景、4/4 对照实验全通过（修正单文件 Code Mode 结论动态计算逻辑）。
+- `pnpm verify:v040`：真实 Chrome Playwright 28/28 向下兼容回归全通过（390px 零横向溢出、零控制台/页面错误）。
+- `pnpm verify:v050`：真实 Chrome Playwright **12/12** v0.5.0 专项全链路验收全通过（DeepSeek 专属设置与 `medium`/`fastModel`、Memory 全局笔记、MCP 信任 `expectedFingerprint`、Hooks 用户规则 CRUD 与试运行、四档权限与 `approve_session` 自动放行、Shadow-Git 捕获 `shell` 改动与 409 强制覆盖恢复、工作区全文 Grep + 内联保存 + Git Diff + 终端 Tab、多模态图片上传与来源缩略图、对话 DAG 编辑重发与 `2/2` 分支切换、DeepSeek 成本 KPI、零控制台/页面/5xx 错误）。
+- **未验证范围**：全部自动化与真浏览器验收采用本地受控 Provider（零付费真实 DeepSeek API 调用）；未在无头环境重跑物理 macOS TCC 桌面控制或非 macOS 操作系统。
+
+### 下一步
+
+- 分支 `v0.5.0-redesign` 已达到交付标准，用户可运行 `pnpm demo:showcase` 或 `pnpm start` 体验完整 v0.5.0 产品后决定合并与发布标签。
 
 ## v0.4.0 自研前端重构与单协议切换（Phase 1–7 全部完成）
 

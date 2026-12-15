@@ -1,5 +1,13 @@
 # 架构
 
+## v0.5.0 架构级重做（4 包 DAG · DeepSeek 原生 · 权限/时空/IDE 升级）
+
+- **4 包严格有向无环图（DAG）与单一真相源**：引入 `packages/contracts`（`@helmharness/contracts`），将权限模式/规则、审批动作、DeepSeek 模型与定价、DAG 分支与协议 Schema 统一沉淀至共享零框架契约层；`scripts/check-architecture.mjs` 强制执行 `contracts → runtime → server → web` 静态边约束（218 源文件），`packages/runtime` 仍保持零 Web/SQLite/React/OS 进程依赖。
+- **DeepSeek 原生与安全底座**：移除伪多商预设，聚焦 DeepSeek 视觉多模态（`user`/`tool` 图片块）、思维链、`medium` 推理强度、`fastModel` 副模型与 KV 缓存成本统计；凭据优先经 macOS Keychain 加密持久化，富媒体二进制通过内容寻址 `BlobStore`（`/api/blobs/:blobId`）解耦 SQLite，`/api/stream` 提供全局多会话事件总线。
+- **四档权限与规则引擎（`apps/server/src/permissions/`）**：统一 `plan` / `ask` / `auto-edit` / `sandbox-auto` 四档会话策略、会话/持久化 Allow/Deny 规则、安全只读 Shell 分类器与破坏性命令守卫；与 Runtime `PermissionGatePort`、`PreToolUse` Hook `updatedInput`/`permissionDecision` 协同工作。
+- **Shadow-Git 全工作区快照与对话 DAG（`apps/server/src/checkpoints/shadow-git.ts` + `storage/sqlite-store.ts`）**：Shadow-Git 裸仓库（独立于用户 `.git`）透明捕获 `shell`/`task_*`/`mcp__*` 产生的工作区文件改动，支持多阶段逆序恢复、外部编辑 409 冲突阻断与显式 `force` 覆盖，以及原子级文件+对话同步回退；会话支持分支树查询、任意轮次编辑重发/重新生成/分叉与 `helm/` Worktree 管理。
+- **高性能前端与 IDE 工作台（`apps/web`）**：`shiki/core` + JS 引擎将生产构建体积由 12 MB / 366 文件压缩至 4.4 MB / 92 文件；`<StreamingTurnLeaf>` 叶节点订阅与 60fps rAF 节流隔离流式 Token 渲染；工作台支持文件/全文 Grep/Git Diff/内联原子保存、滚动尾缓冲终端任务 Tab、浏览器 FIFO 队列与隐藏 `<textarea>` CJK IME 输入桥接。
+
 ## v0.4.0 单协议自研前端架构（Phase 7 已完成切换）
 
 - **单协议与零外部前端壳依赖**：`apps/web` 已全面切换为 HelmHarness 完全自研的 React 18 + TypeScript 6 + Vite 6 + Tailwind CSS v4 + Radix UI + Zustand 单页应用，彻底移除 `@deepseek-ai/dsh-*` / `@deepseek-ai/cordis*`、`apps/server/src/dsh/` 与 `vendor/dsh-web`。Fastify 直接托管构建产物 `apps/web/dist` 并通过 `/api/*` REST + `/api/sessions/:id/stream` SSE 与唯一 `HarnessService` 通信。
@@ -40,10 +48,11 @@
 
 | 模块 | 职责与所有权 |
 | --- | --- |
-| `packages/runtime` | 领域类型/端口、运行循环、provider 适配、压缩控制与行为测试；不依赖 React/Fastify/具体数据库 |
-| `apps/server` | 单协议 REST + SSE 路由、SQLite Store、本地工具、工作区/多问题/记忆/Hooks/文件/恢复点/观测服务与启动；实现 Runtime 端口 |
-| `apps/web` | 完全自研的 v0.4.0 Web 前端（`src/`）与零依赖共享 wire 契约（`shared/`）；纯 REST + SSE 消费 `apps/server` |
-| 根工程与共享文档 | 主整合者：命令、依赖统一、运行说明、决定和整体验收；工作 Agent 不并发改根 lockfile |
+| `packages/contracts` | 零框架共享线协议与领域契约（权限、审批、模型、DAG、工具分类），被 runtime / server / web 共同依赖 |
+| `packages/runtime` | 领域类型/端口、并行工具调度、指数退避重试、provider 适配、KV 友好 Hook 注入与压缩控制；零 Web/SQLite/OS 依赖 |
+| `apps/server` | 单协议 REST + 全局/会话 SSE、Keychain/BlobStore、四档权限、Shadow-Git 检查点、IDE 工作区、终端任务、记忆/Hooks/文件/观测服务 |
+| `apps/web` | 统一 pnpm workspace 下的自研 v0.5.0 Web 前端（`src/`），纯 REST + SSE 消费 `apps/server` 与 `@helmharness/contracts` |
+| 根工程与共享文档 | 主整合者：命令、统一锁文件、架构门禁、评估与真浏览器端到端验收 |
 
 外部输入在边界解析成类型，内部使用具名领域对象；非法状态用可区分联合表达。类型来源和具体导出由 Runtime 的单一模块承载，不再另造一套前后端并行定义。DSH wire 只在服务端适配层，不成为内核依赖。
 

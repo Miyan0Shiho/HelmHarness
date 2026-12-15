@@ -700,7 +700,7 @@ export function utilizationRatio(inputTokens: number, cfg: BudgetConfig): number
       const reasoning = '整理结构化示例回复，覆盖 Markdown、代码块高亮、数学公式与交互触发词提示。';
       const content = `已收到你的消息：「${text}」
 
-这里展示 **HelmHarness v0.4.0** 的富文本与排版效果：
+这里展示 **HelmHarness v0.5.0** 的富文本与排版效果：
 
 - **公式渲染（KaTeX）**：上下文可用预算满足 $$T_{\\text{avail}} = T_{\\text{window}} - T_{\\text{out}} - 512$$
 - **代码高亮（Shiki，亮/暗自适应）**：
@@ -748,10 +748,16 @@ async function seedShowcase(address: string): Promise<void> {
 
   const post = async (path: string, body: unknown) => {
     const res = await fetch(`${address}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!res.ok) {
+      throw new Error(`POST ${path} failed with ${res.status}: ${await res.text()}`);
+    }
     return res.json();
   };
   const put = async (path: string, body: unknown) => {
     const res = await fetch(`${address}${path}`, { method: 'PUT', headers, body: JSON.stringify(body) });
+    if (!res.ok) {
+      throw new Error(`PUT ${path} failed with ${res.status}: ${await res.text()}`);
+    }
     return res.json();
   };
 
@@ -763,7 +769,7 @@ async function seedShowcase(address: string): Promise<void> {
   })) as { servers: { id: string; fingerprint: string }[] };
   const docSrv = mcp1.servers.find(s => s.id === 'local-docs');
   if (docSrv) {
-    await post(`/api/mcp/servers/${docSrv.id}/trust`, { trusted: true, fingerprint: docSrv.fingerprint });
+    await post(`/api/mcp/servers/${docSrv.id}/trust`, { trusted: true, expectedFingerprint: docSrv.fingerprint });
   }
   await post('/api/mcp/servers', {
     id: 'remote-metrics',
@@ -827,7 +833,7 @@ async function seedShowcase(address: string): Promise<void> {
   });
   await post(`/api/sessions/${s1.sessionId}/artifacts`, {
     path: 'assets/benchmark-chart.png',
-    title: 'v0.4.0 基准对照图表（演示交付成果）',
+    title: 'v0.5.0 基准对照图表（演示交付成果）',
     changeSummary: '包含 4 组对照基准数据趋势图，支持右栏直接预览与导出下载。',
     renderPreview: true,
   });
@@ -949,8 +955,8 @@ async function main() {
   });
   const url = await app.listen(port);
   await seedShowcase(url);
-  console.log(`HelmHarness v0.4.0 Interactive Showcase ready at: ${url}`);
-  console.log('Seeded 6 sessions across 2 workspaces, MCP servers, Skills/AGENTS, Hooks, Checkpoints, Artifacts & Memory.');
+  console.log(`HelmHarness v0.5.0 Interactive Showcase ready at: ${url}`);
+  console.log('Seeded 8 sessions across 2 workspaces, MCP servers, Skills/AGENTS, Hooks, Shadow-Git Checkpoints, Artifacts & Memory.');
   const stop = async () => {
     await app.close();
     process.exit(0);

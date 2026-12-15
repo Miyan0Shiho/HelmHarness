@@ -1,5 +1,14 @@
 # 决定记录
 
+## 2026-12-15 · v0.5.0 架构级重做与四项核心产品决策
+
+经全功能挑剔审计后，按用户确认的四项决策推进 v0.5.0 全量重构，并遵循“先完成架构重做，再清扫遗留缺陷”的节奏落地：
+
+1. **只做 DeepSeek，聚焦原生能力深度**：移除无法落地多商特性的 OpenAI/OpenRouter/Ollama 伪预设，将工程投入集中在 DeepSeek 原生视觉多模态（含 `user` 角色图片附件）、思维链与 `medium` 推理强度、`fastModel` 轻量副模型路由、KV-Cache 友好的尾部动态 Hook 注入，以及 USD/CNY 费用与缓存节省核算。
+2. **四档权限模式与规则引擎取代二元审批**：引入 `plan` / `ask` / `auto-edit` / `sandbox-auto` 四档会话策略与会话/持久化 Allow/Deny 规则，辅以只读 Shell 白名单与破坏性命令守卫；点击「本会话允许」对工作区编辑类工具按工具粒度在 `PathGuard` 边界内放行，对 `shell`/`task_start` 按命令前缀放行，兼顾流畅度与安全性。
+3. **Shadow-Git 全工作区快照 + 对话 DAG 时空模型**：在原有内容寻址快照基础上叠加独立 Shadow-Git 裸仓，透明捕获 `shell` / `task_*` / `mcp__*` 对工作区文件的变更；支持外部修改 409 冲突阻断与显式强制覆盖、文件+对话同步回退，以及编辑重发/重新生成/分叉与顶栏分支切换器，工作树统一使用 `helm/` 分支前缀。
+4. **工程底座与性能彻底收敛**：引入 `@helmharness/contracts` 形成 4 包严格 DAG 门禁；凭据优先入 macOS Keychain、富媒体走内容寻址 `BlobStore`；前端切换 `shiki/core` JS 引擎使构建产物缩减 63%（12 MB → 4.4 MB），流式渲染隔离至 `<StreamingTurnLeaf>` + 60fps rAF 节流；QuickJS 沙箱释放前解除内存上限，彻底消除 OOM 触发 `JS_FreeRuntime` WASM 断言崩溃的风险。
+
 ## 2026-12-15 · v0.4.0 完全自研前端与单协议正式切换（方案 B 落地）
 
 v0.1.0–v0.3.0 过渡期复用的 DeepSeek Harness 预编译前端壳在扩展管理、设置体验、三栏响应停靠与单协议维护上长期受限。经用户确认采用方案 B 并完成五轮深度设计打磨与实机验证后，正式将自研前端晋升为 `apps/web`，并彻底移除 `@deepseek-ai/dsh-*`、`apps/server/src/dsh/` 与 `vendor/dsh-web`。
