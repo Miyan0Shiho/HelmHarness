@@ -94,7 +94,7 @@ const UsageSchema = z
   .object({
     prompt_tokens: z.number().int().nonnegative(),
     completion_tokens: z.number().int().nonnegative(),
-    total_tokens: z.number().int().nonnegative(),
+    total_tokens: z.number().int().nonnegative().nullish(),
     prompt_cache_hit_tokens: z.number().int().nonnegative().nullish(),
     prompt_cache_miss_tokens: z.number().int().nonnegative().nullish(),
     prompt_tokens_details: z
@@ -246,6 +246,19 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
           }
           for (const part of delta.tool_calls ?? []) {
             accumulateToolCall(toolCalls, part);
+            const current = toolCalls.get(part.index);
+            const argDelta = part.function?.arguments ?? undefined;
+            const nameDelta = part.function?.name ?? current?.name ?? undefined;
+            const idDelta = part.id ?? current?.id ?? undefined;
+            if (argDelta !== undefined || part.function?.name !== undefined) {
+              yield {
+                type: 'tool_call_delta',
+                index: part.index,
+                ...(idDelta === undefined ? {} : { id: idDelta }),
+                ...(nameDelta === undefined ? {} : { name: nameDelta }),
+                ...(argDelta === undefined ? {} : { argumentsDelta: argDelta }),
+              };
+            }
           }
           if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
             finish = mapFinishReason(choice.finish_reason);
@@ -333,8 +346,37 @@ function toWireMessage(
   includeReasoning: boolean,
   visionEnabled: boolean,
 ): OpenAI.ChatCompletionMessageParam {
-  if (message.role === 'system' || message.role === 'user') {
-    return { role: message.role, content: message.content };
+  if (message.role === 'system') {
+    return { role: 'system', content: message.content };
+  }
+  if (message.role === 'user') {
+    const blocks = message.contentBlocks;
+    if (blocks === undefined || blocks.length === 0) {
+      return { role: 'user', content: message.content };
+    }
+    const images = visionEnabled ? blocks.filter(block => block.type === 'image') : [];
+    const nonImageBlocks = blocks.filter(block => block.type !== 'image');
+    const fallbackNote = !visionEnabled
+      ? renderToolContentText(blocks)
+      : nonImageBlocks.length > 0
+        ? renderToolContentText(nonImageBlocks)
+        : '';
+    const mergedText = fallbackNote !== ''
+      ? (message.content.trim() !== '' ? `${message.content}\n\n${fallbackNote}` : fallbackNote)
+      : message.content;
+    if (images.length === 0) {
+      return { role: 'user', content: mergedText };
+    }
+    const parts: OpenAI.ChatCompletionContentPart[] = [];
+    if (mergedText !== '') parts.push({ type: 'text', text: mergedText });
+    for (const block of images) {
+      if (block.type !== 'image') continue;
+      parts.push({
+        type: 'image_url',
+        image_url: { url: 'data:' + block.mimeType + ';base64,' + block.data },
+      });
+    }
+    return { role: 'user', content: parts };
   }
   if (message.role === 'tool') {
     const text = toolMessageText(message);
@@ -410,7 +452,7 @@ function assertWireLimits(
   settings: WireSettings,
 ): void {
   for (const message of params.messages) {
-    if (message.role !== 'tool' || typeof message.content === 'string') continue;
+    if ((message.role !== 'tool' && message.role !== 'user') || typeof message.content === 'string') continue;
     const parts = message.content as unknown as Array<{
       readonly type?: string;
       readonly image_url?: { readonly url?: string };
@@ -562,16 +604,29 @@ function mapFinishReason(reason: string): FinishReason {
 function toUsage(usage: z.infer<typeof UsageSchema>): TokenUsage {
   const cachedPromptTokens =
     usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? undefined;
-  const cacheMissPromptTokens = usage.prompt_cache_miss_tokens ?? undefined;
+  const cacheMissPromptTokens =
+    usage.prompt_cache_miss_tokens
+    ?? (cachedPromptTokens !== undefined ? Math.max(0, usage.prompt_tokens - cachedPromptTokens) : undefined);
   const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens ?? undefined;
+  const totalTokens = usage.total_tokens ?? (usage.prompt_tokens + usage.completion_tokens);
   return {
     promptTokens: usage.prompt_tokens,
     completionTokens: usage.completion_tokens,
-    totalTokens: usage.total_tokens,
+    totalTokens,
     ...(cachedPromptTokens === undefined ? {} : { cachedPromptTokens }),
     ...(cacheMissPromptTokens === undefined ? {} : { cacheMissPromptTokens }),
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
   };
+}
+
+function sanitizeUpstreamReason(raw: string | undefined): string {
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '[redacted]')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim();
+  return cleaned.length > 180 ? cleaned.slice(0, 180) + '…' : cleaned;
 }
 
 function mapProviderError(error: unknown, signal: AbortSignal): ProviderError {
@@ -612,7 +667,9 @@ function mapProviderError(error: unknown, signal: AbortSignal): ProviderError {
       });
     }
     if (status === 400 || status === 404 || status === 422) {
-      return new ProviderError('provider_bad_request', `Provider rejected the request:${status}`, {
+      const detail = sanitizeUpstreamReason(error.message);
+      const suffix = detail !== '' && !detail.startsWith(String(status)) ? ` (${detail})` : '';
+      return new ProviderError('provider_bad_request', `Provider rejected the request:${status}${suffix}`, {
         status,
       });
     }

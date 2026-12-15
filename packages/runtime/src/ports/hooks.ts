@@ -9,6 +9,10 @@ export interface HookGateDecision {
   readonly decision: 'allow' | 'block';
   readonly reason?: string | null;
   readonly additionalContext?: string | null;
+  /** Optional rewritten tool input returned by PreToolUse hooks. */
+  readonly updatedInput?: JsonValue | undefined;
+  /** Optional permission override returned by PreToolUse hooks. */
+  readonly permissionDecision?: 'allow' | 'deny' | 'ask' | undefined;
 }
 
 export interface PostToolHookDecision {
@@ -79,7 +83,7 @@ export interface LifecycleHookPort {
     readonly status: Extract<RunStatus, 'completed' | 'failed' | 'cancelled' | 'interrupted'>;
     readonly reason: string | null;
     readonly finishReason: FinishReason | null;
-  }): Promise<void>;
+  }): Promise<HookGateDecision | void>;
 
   onNotification?(input: {
     readonly sessionId: string;

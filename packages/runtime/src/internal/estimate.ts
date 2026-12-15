@@ -55,9 +55,18 @@ export function estimateMessageTokens(
   let size = 4;
   switch (message.role) {
     case 'system':
-    case 'user':
       size += estimateTokens(message.content);
       break;
+    case 'user': {
+      size += estimateTokens(message.content);
+      if (message.contentBlocks !== undefined && message.contentBlocks.length > 0) {
+        const blockText = renderToolContentText(message.contentBlocks);
+        if (blockText !== '') size += estimateTokens(blockText);
+        const images = message.contentBlocks.filter(block => block.type === 'image').length;
+        size += images * (options.imageTokensPerImage ?? 0);
+      }
+      break;
+    }
     case 'assistant':
       size += estimateTokens(message.content);
       if (message.toolCalls.length > 0 || options.includeAllReasoning === true) {

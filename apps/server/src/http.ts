@@ -35,6 +35,16 @@ const Submit = z.object({
   requestId: Id,
   text: z.string().trim().min(1).max(1_000_000),
   skills: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+  attachments: z.array(Id).max(20).optional(),
+}).strict();
+const ListSessionsQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(1000).optional(),
+  offset: z.coerce.number().int().min(0).optional(),
+  q: z.string().max(200).optional(),
+});
+const TestSettingsBody = z.object({
+  baseUrl: z.string().trim().min(1).max(2048).optional(),
+  apiKey: z.string().trim().min(1).max(4096).optional(),
 }).strict();
 const Compact = z.object({ requestId: Id }).strict();
 const Approval = z.object({
@@ -250,7 +260,22 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   app.get('/api/info', async () => service.info());
   app.get('/api/settings', async () => service.settings());
   app.put('/api/settings', async request => service.updateSettings(request.body));
-  app.get('/api/sessions', async () => service.listSessions());
+  app.post('/api/settings/test', async request => {
+    const body = TestSettingsBody.parse(request.body ?? {});
+    return service.testModelConnection({
+      ...(body.baseUrl === undefined ? {} : { baseUrl: body.baseUrl }),
+      ...(body.apiKey === undefined ? {} : { apiKey: body.apiKey }),
+    });
+  });
+  app.get('/api/settings/models', async () => service.listAvailableModels());
+  app.get('/api/sessions', async request => {
+    const q = ListSessionsQuery.parse(request.query ?? {});
+    return service.listSessions({
+      ...(q.limit === undefined ? {} : { limit: q.limit }),
+      ...(q.offset === undefined ? {} : { offset: q.offset }),
+      ...(q.q === undefined ? {} : { query: q.q }),
+    });
+  });
   app.post('/api/sessions', async request => {
     const input = CreateSession.parse(request.body ?? {});
     return service.createSession({
@@ -302,7 +327,12 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       }
       bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
     }
-    return service.submit({ sessionId, requestId: body.requestId, text: body.text });
+    return service.submit({
+      sessionId,
+      requestId: body.requestId,
+      text: body.text,
+      ...(body.attachments === undefined ? {} : { attachments: body.attachments }),
+    });
   });
   app.post('/api/sessions/:id/steer', async request => {
     const sessionId = SessionParams.parse(request.params).id;

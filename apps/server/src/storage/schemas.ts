@@ -128,6 +128,7 @@ const UserMessageSchema = z.object({
   role: z.literal('user'),
   content: z.string(),
   origin: UserMessageOriginSchema.optional(),
+  contentBlocks: z.array(ToolContentBlockSchema).max(TOOL_CONTENT_LIMITS.maxBlocks).optional(),
 }).strict();
 
 const AssistantMessageSchema = z.object({
@@ -288,6 +289,33 @@ const CompactionCancelledEventSchema = z.object({
   compactionId: z.string().min(1),
 }).strict();
 
+const ToolProgressEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('tool.progress'),
+  toolCallId: z.string().min(1),
+  toolName: z.string().min(1),
+  stream: z.enum(['stdout', 'stderr', 'status']),
+  text: z.string(),
+}).strict();
+
+const ToolCallDeltaEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('tool.call.delta'),
+  index: nonNegativeInteger,
+  toolCallId: z.string().min(1).nullable(),
+  toolName: z.string().min(1).nullable(),
+  argumentsDelta: z.string(),
+}).strict();
+
+const ProviderRetryingEventSchema = z.object({
+  ...eventBase,
+  type: z.literal('provider.retrying'),
+  attempt: nonNegativeInteger,
+  maxAttempts: nonNegativeInteger,
+  delayMs: nonNegativeInteger,
+  reason: z.string(),
+}).strict();
+
 /** Runtime event contract. `appendEvent` validates through this before touching SQL. */
 const RuntimeEventData = z.discriminatedUnion('type', [
   z.object({ ...eventBase, type: z.literal('steering.queued'), requestId: z.string().min(1), message: UserMessageSchema }).strict(),
@@ -297,6 +325,9 @@ const RuntimeEventData = z.discriminatedUnion('type', [
   AssistantMessageEventSchema,
   ToolStartedEventSchema,
   ToolFinishedEventSchema,
+  ToolProgressEventSchema,
+  ToolCallDeltaEventSchema,
+  ProviderRetryingEventSchema,
   ToolSubcallStartedEventSchema,
   ToolSubcallFinishedEventSchema,
   ApprovalRequestedEventSchema,

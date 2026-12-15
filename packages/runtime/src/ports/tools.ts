@@ -2,6 +2,8 @@ import type { JsonObject, JsonValue } from '../domain/json.js';
 import type { ToolCall } from '../domain/messages.js';
 import type { ToolContentBlock } from '../domain/tool-content.js';
 
+export type ToolConcurrencyMode = 'read_only_parallel' | 'exclusive';
+
 export interface ToolDefinition {
   readonly name: string;
   readonly description: string;
@@ -9,6 +11,8 @@ export interface ToolDefinition {
   readonly inputSchema: JsonObject;
   /** File writes and shell execution are expected to set this. */
   readonly requiresApproval: boolean;
+  /** Optional concurrency classification; read-only tools may run concurrently in a batch. */
+  readonly concurrency?: ToolConcurrencyMode | undefined;
 }
 
 export interface PreparedToolCall {
@@ -17,12 +21,19 @@ export interface PreparedToolCall {
   readonly input: JsonValue;
 }
 
+export interface ToolProgressChunk {
+  readonly stream?: 'stdout' | 'stderr' | 'status' | undefined;
+  readonly text: string;
+}
+
 export interface ToolExecutionContext {
   readonly runId: string;
   readonly sessionId: string;
   readonly toolCallId: string;
   /** Aborted when the run is cancelled; executors should stop promptly. */
   readonly signal: AbortSignal;
+  /** Optional streaming progress callback for live shell output or long-running tools. */
+  readonly onProgress?: ((chunk: ToolProgressChunk) => void) | undefined;
   /** Runtime-owned dispatch for programmatic calls; adapters must never bypass it. */
   readonly invokeTool?: (name: string, input: JsonValue, options?: { readonly signal?: AbortSignal }) => Promise<ToolResult>;
 }

@@ -7,7 +7,8 @@ import type {
 } from './domain/run.js';
 import { isTerminalStatus } from './domain/run.js';
 import type { CompactionCheckpoint, CompactionOutcome, CompactionSkipReason } from './domain/compaction.js';
-import type { JsonObject } from './domain/json.js';
+import type { JsonObject, JsonValue } from './domain/json.js';
+import type { ToolContentBlock } from './domain/tool-content.js';
 import type { ContextBudgetSnapshot, RuntimeEvent, StoredRuntimeEvent } from './domain/events.js';
 import type {
   AssistantMessage,
@@ -28,6 +29,7 @@ import { providerImageTokensPerImage } from './ports/provider.js';
 import type { ToolDefinition, ToolRegistry, PreparedToolCall, ToolResult } from './ports/tools.js';
 import type { InstructionSource } from './ports/instructions.js';
 import type { LifecycleHookPort, PostToolHookDecision } from './ports/hooks.js';
+import type { PermissionGatePort } from './ports/permissions.js';
 import type { Clock, IdFactory } from './ports/clock.js';
 import { systemClock, systemIds } from './ports/clock.js';
 import {
@@ -50,8 +52,12 @@ import { normalizeToolResult } from './loop/tool-result.js';
 
 export interface RuntimeConfig {
   readonly model: string;
+  /** Optional dedicated fast/cheap model for compaction summaries; defaults to `model`. */
+  readonly compactionModel?: string | undefined;
   readonly systemPrompt: string;
   readonly maxSteps: number;
+  /** Automatic retry attempts for transient retriable provider errors (429/5xx/network). */
+  readonly maxProviderRetries: number;
   /** Cancel waits this long for in-flight tools, then finalizes anyway. */
   readonly cancelTimeoutMs: number;
   /** Provider context window used for the automatic compaction guard. */
@@ -65,8 +71,10 @@ export interface RuntimeConfig {
 
 export interface RuntimeConfigOverrides {
   readonly model?: string;
+  readonly compactionModel?: string | undefined;
   readonly systemPrompt?: string;
   readonly maxSteps?: number;
+  readonly maxProviderRetries?: number;
   readonly cancelTimeoutMs?: number;
   readonly contextWindowTokens?: number;
   readonly reservedOutputTokens?: number;
@@ -79,6 +87,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   systemPrompt:
     'You are HelmHarness, a local general-purpose agent. Use tools when they are useful, keep answers concise and accurate, and never claim a tool succeeded unless its result says so.',
   maxSteps: 32,
+  maxProviderRetries: 0,
   cancelTimeoutMs: 10_000,
   // Current DeepSeek defaults used by the application settings; callers that
   // select another model must pass its context window explicitly.
@@ -94,6 +103,8 @@ export interface SubmitInput {
   readonly text: string;
   /** Trusted host metadata; external transports must not forward caller-supplied origins. */
   readonly origin?: UserMessageOrigin;
+  /** Optional multimodal blocks (images/resources) attached to the user message. */
+  readonly contentBlocks?: readonly ToolContentBlock[] | undefined;
 }
 
 export interface SteerInput {
@@ -139,6 +150,7 @@ export interface RuntimeDeps {
   readonly tools: ToolRegistry;
   readonly instructions?: InstructionSource;
   readonly hooks?: LifecycleHookPort;
+  readonly permissions?: PermissionGatePort;
   readonly clock?: Clock;
   readonly ids?: IdFactory;
   readonly config?: RuntimeConfigOverrides;
@@ -187,7 +199,8 @@ interface ActiveRun {
   readonly pendingApprovals: Map<string, PendingApproval>;
   readonly steering: Array<{ readonly requestId: string; readonly message: UserMessage; readonly persisted: Promise<void> }>;
   readonly steeringIds: Map<string, string>;
-  readonly hookContexts: string[];
+  readonly promptHookContexts: string[];
+  readonly toolHookContexts: string[];
 }
 
 interface CompactionEventState {
@@ -217,9 +230,11 @@ export class AgentRuntime {
   private readonly tools: ToolRegistry;
   private readonly instructions: InstructionSource | undefined;
   private readonly hooks: LifecycleHookPort | undefined;
+  private readonly permissions: PermissionGatePort | undefined;
   private readonly clock: Clock;
   private readonly ids: IdFactory;
   private readonly config: RuntimeConfig;
+  private tokenCalibration = 1;
 
   private readonly runs = new Map<string, ActiveRun>();
   private readonly activeBySession = new Map<string, ActiveRun>();
@@ -238,13 +253,16 @@ export class AgentRuntime {
     this.tools = deps.tools;
     this.instructions = deps.instructions;
     this.hooks = deps.hooks;
+    this.permissions = deps.permissions;
     this.clock = deps.clock ?? systemClock;
     this.ids = deps.ids ?? systemIds;
     const overrides = deps.config ?? {};
     this.config = {
       model: overrides.model ?? DEFAULT_RUNTIME_CONFIG.model,
+      ...(overrides.compactionModel === undefined ? {} : { compactionModel: overrides.compactionModel }),
       systemPrompt: overrides.systemPrompt ?? DEFAULT_RUNTIME_CONFIG.systemPrompt,
       maxSteps: overrides.maxSteps ?? DEFAULT_RUNTIME_CONFIG.maxSteps,
+      maxProviderRetries: overrides.maxProviderRetries ?? DEFAULT_RUNTIME_CONFIG.maxProviderRetries,
       cancelTimeoutMs: overrides.cancelTimeoutMs ?? DEFAULT_RUNTIME_CONFIG.cancelTimeoutMs,
       contextWindowTokens:
         overrides.contextWindowTokens ?? DEFAULT_RUNTIME_CONFIG.contextWindowTokens,
@@ -287,8 +305,12 @@ export class AgentRuntime {
       throw new RuntimeError('INVALID_INPUT', 'Message origin must have a bounded automation label.');
     }
     const userMessage: UserMessage = {
-      role: 'user', content: input.text,
+      role: 'user',
+      content: input.text,
       ...(parsedOrigin?.success ? { origin: parsedOrigin.data } : {}),
+      ...(input.contentBlocks !== undefined && input.contentBlocks.length > 0
+        ? { contentBlocks: input.contentBlocks }
+        : {}),
     };
     const sessionId = input.sessionId;
     const requestId = input.requestId;
@@ -609,16 +631,18 @@ export class AgentRuntime {
       pendingApprovals: new Map(),
       steering: [],
       steeringIds: new Map(),
-      hookContexts: [],
+      promptHookContexts: [],
+      toolHookContexts: [],
     };
   }
 
-  private addHookContext(run: ActiveRun, text: string | null | undefined): void {
+  private addHookContext(run: ActiveRun, text: string | null | undefined, scope: 'prompt' | 'tool' = 'tool'): void {
     if (typeof text !== 'string') return;
     const trimmed = text.trim();
-    if (trimmed === '' || run.hookContexts.length >= 16) return;
+    const target = scope === 'prompt' ? run.promptHookContexts : run.toolHookContexts;
+    if (trimmed === '' || target.length >= 16) return;
     const bounded = trimmed.length > 2048 ? trimmed.slice(0, 2048) + '…' : trimmed;
-    run.hookContexts.push(bounded);
+    target.push(bounded);
   }
 
   private handleFor(run: ActiveRun, duplicate: boolean): RunHandle {
@@ -657,7 +681,7 @@ export class AgentRuntime {
           await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
           return;
         }
-        this.addHookContext(run, decision.additionalContext);
+        this.addHookContext(run, decision.additionalContext, 'prompt');
         if (decision.decision === 'block') {
           const reason = decision.reason?.trim() || 'Blocked by UserPromptSubmit hook.';
           await this.finish(
@@ -711,16 +735,20 @@ export class AgentRuntime {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
         return;
       }
-      const hookBlock = run.hookContexts.length > 0
-        ? `[Hook context]\n${run.hookContexts.join('\n')}`
+      const promptHookBlock = run.promptHookContexts.length > 0
+        ? `[Hook context]\n${run.promptHookContexts.join('\n')}`
         : '';
-      const extraParts = [additional, hookBlock].filter((p): p is string => Boolean(p && p.trim() !== ''));
+      const extraParts = [additional, promptHookBlock].filter((p): p is string => Boolean(p && p.trim() !== ''));
       const instructions = extraParts.length > 0
         ? `${this.config.systemPrompt}\n\n${extraParts.join('\n\n')}`
         : this.config.systemPrompt;
       checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools, instructions);
       const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
-      const messages = buildModelMessages(history, checkpoint);
+      const baseMessages = buildModelMessages(history, checkpoint);
+      // Keep mid-run dynamic hook notes at the tail so the stable system + history KV prefix stays cached.
+      const messages: ModelMessage[] = run.toolHookContexts.length > 0
+        ? [...baseMessages, { role: 'system', content: `[Hook context]\n${run.toolHookContexts.join('\n')}` }]
+        : baseMessages;
       const turn = await this.consumeProvider(
         run,
         {
@@ -1057,76 +1085,116 @@ export class AgentRuntime {
     request: ProviderRequest,
     telemetry: { readonly step: number; readonly budget: ContextBudget },
   ): Promise<{ readonly message: AssistantMessage }> {
-    const startedAt = this.clock.now();
-    let terminal: AssistantMessage | null = null;
-    let usage: import('./domain/messages.js').TokenUsage | null = null;
-    const iterator = this.provider.stream(request, { signal: run.abort.signal })[Symbol.asyncIterator]();
+    for (let attempt = 0; ; attempt += 1) {
+      const startedAt = this.clock.now();
+      let terminal: AssistantMessage | null = null;
+      let usage: import('./domain/messages.js').TokenUsage | null = null;
+      let emittedOutput = false;
+      const iterator = this.provider.stream(request, { signal: run.abort.signal })[Symbol.asyncIterator]();
 
-    try {
-      while (true) {
-        const next = await iterator.next();
-        if (run.stopRequested) {
-          await iterator.return?.();
-          throw new RuntimeError('INTERNAL', 'Run cancelled');
+      try {
+        while (true) {
+          const next = await iterator.next();
+          if (run.stopRequested) {
+            await iterator.return?.();
+            throw new RuntimeError('INTERNAL', 'Run cancelled');
+          }
+          if (next.done) break;
+          const event = next.value;
+          switch (event.type) {
+            case 'content':
+              if (event.delta.length > 0) {
+                emittedOutput = true;
+                await this.appendRunEvent(run, {
+                  ...this.runEventBase(run),
+                  type: 'assistant.delta',
+                  channel: 'content',
+                  text: event.delta,
+                });
+              }
+              break;
+            case 'reasoning':
+              if (event.delta.length > 0) {
+                emittedOutput = true;
+                await this.appendRunEvent(run, {
+                  ...this.runEventBase(run),
+                  type: 'assistant.delta',
+                  channel: 'reasoning',
+                  text: event.delta,
+                });
+              }
+              break;
+            case 'tool_call_delta':
+              emittedOutput = true;
+              break;
+            case 'usage':
+              usage = event.usage;
+              break;
+            case 'turn':
+              if (terminal !== null) {
+                throw new ProviderError('provider_protocol', 'Provider emitted more than one terminal turn');
+              }
+              terminal = assertAssistantMessage(event.message);
+              if (event.usage !== null) usage = event.usage;
+              break;
+          }
         }
-        if (next.done) break;
-        const event = next.value;
-        switch (event.type) {
-          case 'content':
-            if (event.delta.length > 0) {
-              await this.appendRunEvent(run, {
-                ...this.runEventBase(run),
-                type: 'assistant.delta',
-                channel: 'content',
-                text: event.delta,
-              });
-            }
-            break;
-          case 'reasoning':
-            if (event.delta.length > 0) {
-              await this.appendRunEvent(run, {
-                ...this.runEventBase(run),
-                type: 'assistant.delta',
-                channel: 'reasoning',
-                text: event.delta,
-              });
-            }
-            break;
-          case 'usage':
-            usage = event.usage;
-            break;
-          case 'turn':
-            if (terminal !== null) {
-              throw new ProviderError('provider_protocol', 'Provider emitted more than one terminal turn');
-            }
-            terminal = assertAssistantMessage(event.message);
-            if (event.usage !== null) usage = event.usage;
-            break;
+      } catch (error) {
+        await iterator.return?.().catch(() => undefined);
+        const canRetry = !emittedOutput
+          && !run.stopRequested
+          && !run.abort.signal.aborted
+          && attempt < this.config.maxProviderRetries
+          && error instanceof ProviderError
+          && error.retriable;
+        if (canRetry) {
+          const baseDelay = Math.min(8_000, 400 * (2 ** attempt));
+          const jitter = Math.floor(Math.random() * 250);
+          const delayMs = baseDelay + jitter;
+          await this.appendRunEvent(run, {
+            ...this.runEventBase(run),
+            type: 'provider.retrying',
+            attempt: attempt + 1,
+            maxAttempts: this.config.maxProviderRetries,
+            delayMs,
+            reason: error.message,
+          });
+          await sleepWithAbort(delayMs, run.abort.signal);
+          if (run.stopRequested || run.abort.signal.aborted) {
+            throw new RuntimeError('INTERNAL', 'Run cancelled');
+          }
+          continue;
+        }
+        throw error;
+      }
+
+      if (run.stopRequested) throw new RuntimeError('INTERNAL', 'Run cancelled');
+      if (terminal === null) {
+        throw new ProviderError('provider_protocol', 'Provider stream ended without a terminal turn');
+      }
+
+      // Online calibration from provider-reported prompt tokens
+      if (usage !== null && usage.promptTokens > 0 && telemetry.budget.inputTokens > 0) {
+        const ratio = usage.promptTokens / telemetry.budget.inputTokens;
+        if (Number.isFinite(ratio) && ratio > 0.2 && ratio < 4) {
+          this.tokenCalibration = Math.max(0.85, Math.min(2.0, this.tokenCalibration * 0.7 + ratio * 0.3));
         }
       }
-    } catch (error) {
-      await iterator.return?.().catch(() => undefined);
-      throw error;
-    }
 
-    if (run.stopRequested) throw new RuntimeError('INTERNAL', 'Run cancelled');
-    if (terminal === null) {
-      throw new ProviderError('provider_protocol', 'Provider stream ended without a terminal turn');
+      const latencyMs = Math.max(0, this.clock.now() - startedAt);
+      await this.appendRunEvent(run, {
+        ...this.runEventBase(run),
+        type: 'message.assistant',
+        model: this.config.model,
+        providerId: this.provider.id,
+        step: telemetry.step,
+        latencyMs,
+        budget: telemetry.budget,
+        message: terminal,
+        usage,
+      });
+      return { message: terminal };
     }
-
-    const latencyMs = Math.max(0, this.clock.now() - startedAt);
-    await this.appendRunEvent(run, {
-      ...this.runEventBase(run),
-      type: 'message.assistant',
-      model: this.config.model,
-      providerId: this.provider.id,
-      step: telemetry.step,
-      latencyMs,
-      budget: telemetry.budget,
-      message: terminal,
-      usage,
-    });
-    return { message: terminal };
   }
 
   private async executeToolGroup(
@@ -1175,8 +1243,237 @@ export class AgentRuntime {
       }
     }
 
+    const executePreparedItem = async (
+      item: (typeof validation.valid)[number],
+      effectiveInput: JsonValue,
+      prepared: PreparedToolCall,
+      approvalId: string | null,
+    ): Promise<ToolResult> => {
+      await this.appendRunEvent(run, {
+        ...this.runEventBase(run),
+        type: 'tool.started',
+        toolCallId: item.call.id,
+        toolName: item.call.name,
+        input: effectiveInput,
+        approvalId,
+      });
+
+      let result: ToolResult;
+      let subcallSequence = 0;
+      let childAdmissionClosed = false;
+      let childPersistenceFailure: RuntimeError | null = null;
+      const childAbort = new AbortController();
+      const children = new Set<Promise<ToolResult>>();
+      try {
+        result = await this.tools.execute(prepared, {
+          runId: run.runId,
+          sessionId: run.sessionId,
+          toolCallId: item.call.id,
+          signal: run.abort.signal,
+          onProgress: chunk => {
+            if (run.stopRequested || run.terminal || !chunk.text) return;
+            void this.appendRunEvent(run, {
+              ...this.runEventBase(run),
+              type: 'tool.progress',
+              toolCallId: item.call.id,
+              toolName: item.call.name,
+              stream: chunk.stream ?? 'stdout',
+              text: chunk.text.length > 8192 ? chunk.text.slice(0, 8192) : chunk.text,
+            }).catch(() => {});
+          },
+          invokeTool: (name, input, options) => {
+            if (childAdmissionClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
+              return Promise.reject(new Error('Parent tool is no longer accepting calls.'));
+            }
+            subcallSequence += 1;
+            if (subcallSequence > 64) return Promise.reject(new Error('Programmatic tool call limit exceeded (64).'));
+            let childId = `${item.call.id}:sub:${subcallSequence}`;
+            while (existingToolCallIds.has(childId)) childId += ':child';
+            existingToolCallIds.add(childId);
+            const childSignal = options?.signal === undefined ? childAbort.signal : AbortSignal.any([childAbort.signal, options.signal]);
+            const child = this.executeSubcall(run, item.call.id, childId, name, input, tools, childSignal);
+            children.add(child);
+            void child.then(() => children.delete(child), error => {
+              children.delete(child);
+              if (error instanceof RuntimeError && error.code === 'STORE_FAILURE') {
+                childPersistenceFailure = error;
+                childAbort.abort();
+              }
+            });
+            return child;
+          },
+        });
+      } catch (error) {
+        if (run.stopRequested || isAbortError(error)) {
+          result = {
+            content:
+              'Tool execution was cancelled; any partial external effect is unknown and is not rolled back.',
+            isError: true,
+          };
+        } else {
+          result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
+        }
+      } finally {
+        childAdmissionClosed = true;
+        await Promise.allSettled([...children]);
+      }
+
+      if (childPersistenceFailure !== null) throw childPersistenceFailure;
+
+      if (!run.stopRequested) {
+        try {
+          result = normalizeToolResult(item.call.name, result);
+        } catch (error) {
+          result = { content: messageOf(error), isError: true };
+        }
+      }
+
+      if (run.stopRequested) {
+        result = {
+          content:
+            'Tool execution was cancelled; any partial external effect is unknown and is not rolled back.',
+          isError: true,
+        };
+      } else if (this.hooks?.afterToolUse !== undefined && !run.terminal) {
+        const post = await this.hooks.afterToolUse({
+          sessionId: run.sessionId,
+          runId: run.runId,
+          toolCallId: item.call.id,
+          parentToolCallId: null,
+          toolName: item.call.name,
+          input: effectiveInput,
+          result,
+          signal: run.abort.signal,
+        }).catch((): PostToolHookDecision => ({}));
+        this.addHookContext(run, post.additionalContext);
+        if (typeof post.feedback === 'string' && post.feedback.trim() !== '') {
+          result = {
+            ...result,
+            content: `${result.content}\n\n[Hook feedback] ${post.feedback.trim().slice(0, 2048)}`,
+          };
+        }
+      }
+      return result;
+    };
+
     try {
-      for (const item of validation.valid) {
+      let idx = 0;
+      while (idx < validation.valid.length) {
+        // Group consecutive read-only parallelizable tools into a concurrent batch
+        const first = validation.valid[idx]!;
+        if (
+          first.definition.concurrency === 'read_only_parallel'
+          && !this.hasPendingSteering(run)
+          && !run.stopRequested
+        ) {
+          const batch: Array<(typeof validation.valid)[number]> = [first];
+          while (
+            idx + batch.length < validation.valid.length
+            && validation.valid[idx + batch.length]!.definition.concurrency === 'read_only_parallel'
+            && batch.length < 8
+          ) {
+            batch.push(validation.valid[idx + batch.length]!);
+          }
+
+          if (batch.length > 1) {
+            const ready: Array<{
+              item: (typeof validation.valid)[number];
+              effectiveInput: JsonValue;
+              prepared: PreparedToolCall;
+            }> = [];
+            const immediateClose = new Map<string, ToolResult>();
+            let fallbackToSequential = false;
+
+            for (const item of batch) {
+              if (this.hasPendingSteering(run) || run.stopRequested) {
+                immediateClose.set(item.call.id, { content: 'Tool execution cancelled or superseded before start.', isError: true });
+                continue;
+              }
+              let effectiveInput: JsonValue = item.input;
+              let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
+              if (this.hooks?.beforeToolUse !== undefined) {
+                const gate = await this.hooks.beforeToolUse({
+                  sessionId: run.sessionId,
+                  runId: run.runId,
+                  toolCallId: item.call.id,
+                  parentToolCallId: null,
+                  toolName: item.call.name,
+                  input: effectiveInput,
+                  signal: run.abort.signal,
+                });
+                if (run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
+                  immediateClose.set(item.call.id, { content: 'Tool execution cancelled or superseded during PreToolUse hook.', isError: true });
+                  continue;
+                }
+                this.addHookContext(run, gate.additionalContext);
+                if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
+                hookPerm = gate.permissionDecision;
+                if (gate.decision === 'block' || hookPerm === 'deny') {
+                  const reason = gate.reason?.trim() || 'Blocked by PreToolUse hook.';
+                  immediateClose.set(item.call.id, { content: `Tool execution blocked by hook: ${reason}`, isError: true });
+                  continue;
+                }
+              }
+
+              const permOutcome = hookPerm === 'allow'
+                ? { kind: 'allow' as const }
+                : hookPerm === 'ask'
+                  ? { kind: 'ask' as const }
+                  : this.permissions !== undefined
+                    ? await this.permissions.evaluate({
+                        sessionId: run.sessionId,
+                        runId: run.runId,
+                        toolCallId: item.call.id,
+                        toolName: item.call.name,
+                        input: effectiveInput,
+                        definitionRequiresApproval: item.definition.requiresApproval,
+                      })
+                    : { kind: item.definition.requiresApproval ? ('ask' as const) : ('allow' as const) };
+
+              if (permOutcome.kind === 'deny') {
+                immediateClose.set(item.call.id, { content: `Tool execution denied by permission policy: ${permOutcome.reason}`, isError: true });
+                continue;
+              }
+              if (permOutcome.kind === 'ask') {
+                fallbackToSequential = true;
+                break;
+              }
+
+              try {
+                const prepared = await this.tools.prepare(item.call, effectiveInput);
+                if (prepared.call.id !== item.call.id || prepared.call.name !== item.call.name) {
+                  throw new Error('ToolRegistry.prepare returned a different tool call');
+                }
+                ready.push({ item, effectiveInput, prepared });
+              } catch (error) {
+                immediateClose.set(item.call.id, { content: `Tool call was rejected before execution: ${messageOf(error)}`, isError: true });
+              }
+            }
+
+            if (!fallbackToSequential) {
+              const executedResults = new Map<string, ToolResult>();
+              await Promise.all(
+                ready.map(async entry => {
+                  const res = await executePreparedItem(entry.item, entry.effectiveInput, entry.prepared, null);
+                  executedResults.set(entry.item.call.id, res);
+                }),
+              );
+              for (const item of batch) {
+                const res = immediateClose.get(item.call.id) ?? executedResults.get(item.call.id) ?? {
+                  content: 'Tool execution skipped.',
+                  isError: true,
+                };
+                await close(item.call, res);
+              }
+              idx += batch.length;
+              continue;
+            }
+          }
+        }
+
+        const item = validation.valid[idx]!;
+        idx += 1;
+
         if (this.hasPendingSteering(run)) {
           await close(item.call, { content: 'Tool execution superseded by new user instructions before start.', isError: true });
           continue;
@@ -1189,6 +1486,8 @@ export class AgentRuntime {
           continue;
         }
 
+        let effectiveInput: JsonValue = item.input;
+        let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
         if (this.hooks?.beforeToolUse !== undefined) {
           const gate = await this.hooks.beforeToolUse({
             sessionId: run.sessionId,
@@ -1196,7 +1495,7 @@ export class AgentRuntime {
             toolCallId: item.call.id,
             parentToolCallId: null,
             toolName: item.call.name,
-            input: item.input,
+            input: effectiveInput,
             signal: run.abort.signal,
           });
           if (run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
@@ -1207,7 +1506,9 @@ export class AgentRuntime {
             continue;
           }
           this.addHookContext(run, gate.additionalContext);
-          if (gate.decision === 'block') {
+          if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
+          hookPerm = gate.permissionDecision;
+          if (gate.decision === 'block' || hookPerm === 'deny') {
             const reason = gate.reason?.trim() || 'Blocked by PreToolUse hook.';
             await close(item.call, {
               content: `Tool execution blocked by hook: ${reason}`,
@@ -1219,7 +1520,7 @@ export class AgentRuntime {
 
         let prepared: PreparedToolCall;
         try {
-          prepared = await this.tools.prepare(item.call, item.input);
+          prepared = await this.tools.prepare(item.call, effectiveInput);
           if (prepared.call.id !== item.call.id || prepared.call.name !== item.call.name) {
             throw new Error('ToolRegistry.prepare returned a different tool call');
           }
@@ -1231,9 +1532,32 @@ export class AgentRuntime {
           continue;
         }
 
+        const permOutcome = hookPerm === 'allow'
+          ? { kind: 'allow' as const }
+          : hookPerm === 'ask'
+            ? { kind: 'ask' as const }
+            : this.permissions !== undefined
+              ? await this.permissions.evaluate({
+                  sessionId: run.sessionId,
+                  runId: run.runId,
+                  toolCallId: item.call.id,
+                  toolName: item.call.name,
+                  input: effectiveInput,
+                  definitionRequiresApproval: item.definition.requiresApproval,
+                })
+              : { kind: item.definition.requiresApproval ? ('ask' as const) : ('allow' as const) };
+
+        if (permOutcome.kind === 'deny') {
+          await close(item.call, {
+            content: `Tool execution denied by permission policy: ${permOutcome.reason}`,
+            isError: true,
+          });
+          continue;
+        }
+
         let approvalId: string | null = null;
-        if (item.definition.requiresApproval) {
-          const approval = await this.requestApproval(run, item.call, item.input);
+        if (permOutcome.kind === 'ask') {
+          const approval = await this.requestApproval(run, item.call, effectiveInput);
           approvalId = approval.approvalId;
           if (approval.decision === 'cancelled') {
             await close(item.call, {
@@ -1261,105 +1585,7 @@ export class AgentRuntime {
           continue;
         }
 
-        // Persist the start event before any side effect. If this append
-        // fails, execution is skipped and the run fails.
-        await this.appendRunEvent(run, {
-          ...this.runEventBase(run),
-          type: 'tool.started',
-          toolCallId: item.call.id,
-          toolName: item.call.name,
-          input: item.input,
-          approvalId,
-        });
-
-        let result: ToolResult;
-        let subcallSequence = 0;
-        let childAdmissionClosed = false;
-        let childPersistenceFailure: RuntimeError | null = null;
-        const childAbort = new AbortController();
-        const children = new Set<Promise<ToolResult>>();
-        try {
-          result = await this.tools.execute(prepared, {
-            runId: run.runId,
-            sessionId: run.sessionId,
-            toolCallId: item.call.id,
-            signal: run.abort.signal,
-            invokeTool: (name, input, options) => {
-              if (childAdmissionClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
-                return Promise.reject(new Error('Parent tool is no longer accepting calls.'));
-              }
-              subcallSequence += 1;
-              if (subcallSequence > 64) return Promise.reject(new Error('Programmatic tool call limit exceeded (64).'));
-              let childId = `${item.call.id}:sub:${subcallSequence}`;
-              while (existingToolCallIds.has(childId)) childId += ':child';
-              existingToolCallIds.add(childId);
-              const childSignal = options?.signal === undefined ? childAbort.signal : AbortSignal.any([childAbort.signal, options.signal]);
-              const child = this.executeSubcall(run, item.call.id, childId, name, input, tools, childSignal);
-              children.add(child);
-              void child.then(() => children.delete(child), error => {
-                children.delete(child);
-                if (error instanceof RuntimeError && error.code === 'STORE_FAILURE') {
-                  childPersistenceFailure = error;
-                  childAbort.abort();
-                }
-              });
-              return child;
-            },
-          });
-        } catch (error) {
-          if (run.stopRequested || isAbortError(error)) {
-            result = {
-              content:
-                'Tool execution was cancelled; any partial external effect is unknown and is not rolled back.',
-              isError: true,
-            };
-          } else {
-            result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
-          }
-        } finally {
-          childAdmissionClosed = true;
-          // A program cannot hide an admitted side effect by omitting await.
-          await Promise.allSettled([...children]);
-        }
-
-        // A script may catch ordinary tool errors, but cannot turn a failed
-        // durable audit append into a successful run or admit later effects.
-        if (childPersistenceFailure !== null) throw childPersistenceFailure;
-
-        if (!run.stopRequested) {
-          try {
-            result = normalizeToolResult(item.call.name, result);
-          } catch (error) {
-            result = { content: messageOf(error), isError: true };
-          }
-        }
-
-        if (run.stopRequested) {
-          result = {
-            content:
-              'Tool execution was cancelled; any partial external effect is unknown and is not rolled back.',
-            isError: true,
-          };
-        } else if (this.hooks?.afterToolUse !== undefined && !run.terminal) {
-          const post = await this.hooks.afterToolUse({
-            sessionId: run.sessionId,
-            runId: run.runId,
-            toolCallId: item.call.id,
-            parentToolCallId: null,
-            toolName: item.call.name,
-            input: item.input,
-            result,
-            signal: run.abort.signal,
-          }).catch((): PostToolHookDecision => ({}));
-          this.addHookContext(run, post.additionalContext);
-          if (typeof post.feedback === 'string' && post.feedback.trim() !== '') {
-            result = {
-              ...result,
-              content: `${result.content}\n\n[Hook feedback] ${post.feedback.trim().slice(0, 2048)}`,
-            };
-          }
-        }
-
+        const result = await executePreparedItem(item, effectiveInput, prepared, approvalId);
         await close(item.call, result);
       }
     } finally {
@@ -1407,6 +1633,8 @@ export class AgentRuntime {
     const item = checked.valid[0];
     if (item === undefined) return finish({ content: checked.invalid.get(call.id) ?? 'Invalid programmatic tool call.', isError: true });
     if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) return finish({ content: 'Programmatic tool call cancelled or superseded before preparation.', isError: true });
+    let effectiveInput: JsonValue = item.input;
+    let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
     if (this.hooks?.beforeToolUse !== undefined) {
       const gate = await this.hooks.beforeToolUse({
         sessionId: run.sessionId,
@@ -1414,35 +1642,54 @@ export class AgentRuntime {
         toolCallId: call.id,
         parentToolCallId,
         toolName: name,
-        input: item.input,
+        input: effectiveInput,
         signal,
       });
       if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
         return finish({ content: 'Programmatic tool call cancelled or superseded during PreToolUse hook.', isError: true });
       }
       this.addHookContext(run, gate.additionalContext);
-      if (gate.decision === 'block') {
+      if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
+      hookPerm = gate.permissionDecision;
+      if (gate.decision === 'block' || hookPerm === 'deny') {
         const reason = gate.reason?.trim() || 'Blocked by PreToolUse hook.';
         return finish({ content: `Tool execution blocked by hook: ${reason}`, isError: true });
       }
     }
     let prepared: PreparedToolCall;
     try {
-      prepared = await this.tools.prepare(call, item.input);
+      prepared = await this.tools.prepare(call, effectiveInput);
       if (prepared.call.id !== call.id || prepared.call.name !== name) throw new Error('Prepared tool identity changed.');
     } catch (error) {
       return finish({ content: `Tool call rejected: ${messageOf(error)}`, isError: true });
     }
+    const permOutcome = hookPerm === 'allow'
+      ? { kind: 'allow' as const }
+      : hookPerm === 'ask'
+        ? { kind: 'ask' as const }
+        : this.permissions !== undefined
+          ? await this.permissions.evaluate({
+              sessionId: run.sessionId,
+              runId: run.runId,
+              toolCallId: call.id,
+              toolName: name,
+              input: effectiveInput,
+              definitionRequiresApproval: item.definition.requiresApproval,
+            })
+          : { kind: item.definition.requiresApproval ? ('ask' as const) : ('allow' as const) };
+    if (permOutcome.kind === 'deny') {
+      return finish({ content: `Tool execution denied by permission policy: ${permOutcome.reason}`, isError: true });
+    }
     let approvalId: string | null = null;
-    if (item.definition.requiresApproval && !signal.aborted && !run.stopRequested) {
-      const approval = await this.requestApproval(run, call, item.input, signal);
+    if (permOutcome.kind === 'ask' && !signal.aborted && !run.stopRequested) {
+      const approval = await this.requestApproval(run, call, effectiveInput, signal);
       approvalId = approval.approvalId;
       if (approval.decision !== 'approved') return finish({ content: `Tool execution ${approval.decision} by the user or execution cancellation.`, isError: true });
     }
     if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) return finish({ content: 'Programmatic tool call cancelled or superseded before execution.', isError: true });
     await this.appendRunEvent(run, {
       ...this.runEventBase(run), type: 'tool.subcall.started', parentToolCallId,
-      toolCallId: call.id, toolName: name, input: item.input, approvalId,
+      toolCallId: call.id, toolName: name, input: effectiveInput, approvalId,
     });
     let result: ToolResult;
     try {
@@ -1739,7 +1986,7 @@ export class AgentRuntime {
     let terminal: AssistantMessage | null = null;
     for await (const event of this.provider.stream(
       {
-        model: this.config.model,
+        model: this.config.compactionModel ?? this.config.model,
         instructions: this.config.compaction.summaryInstructions,
         messages,
         tools: [],
@@ -2109,6 +2356,22 @@ function outcomeFromRecord(record: RunRecord): RunOutcome {
     error: record.error,
     finishReason: null,
   };
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 

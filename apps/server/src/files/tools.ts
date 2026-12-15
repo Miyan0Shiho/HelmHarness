@@ -1,6 +1,9 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { z } from 'zod';
 import {
+  TOOL_CONTENT_LIMITS,
   ToolInputError,
+  isToolImageMediaType,
   type JsonObject,
   type JsonValue,
   type PreparedToolCall,
@@ -65,7 +68,20 @@ const PublishArtifactSchema = z.object({
   changeSummary: z.string().min(1).max(500).optional(),
 }).strict();
 
+const ListFilesSchema = z.object({}).strict();
+
 const DEFINITIONS: readonly ToolDefinition[] = [
+  {
+    name: 'list_session_files',
+    description: 'List all files and images uploaded, pasted, or referenced in the current session, returning each fileId, originalName, format, mimeType, sizeBytes, and workspaceRelPath.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    requiresApproval: false,
+    concurrency: 'read_only_parallel',
+  },
   {
     name: 'doc_inspect',
     description: 'Inspect metadata, page/sheet/slide count, format and integrity of an uploaded file or workspace document (PDF, DOCX, XLSX, PPTX, image, CSV, JSON, Markdown, LaTeX).',
@@ -78,10 +94,11 @@ const DEFINITIONS: readonly ToolDefinition[] = [
       },
     },
     requiresApproval: false,
+    concurrency: 'read_only_parallel',
   },
   {
     name: 'doc_read',
-    description: 'Read structured or chunked content from PDF (text, tables, optional OCR), DOCX (paragraphs, tables, tracked revisions), XLSX (sheets, formulas, numeric stats), PPTX, CSV, JSON, Markdown, or LaTeX.',
+    description: 'Read structured or chunked content from PDF (text, tables, optional OCR), DOCX (paragraphs, tables, tracked revisions), XLSX (sheets, formulas, numeric stats), PPTX, images (attaches visual pixels for vision models), CSV, JSON, Markdown, or LaTeX.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -98,6 +115,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
       },
     },
     requiresApproval: false,
+    concurrency: 'read_only_parallel',
   },
   {
     name: 'doc_generate',
@@ -168,7 +186,7 @@ const DEFINITIONS: readonly ToolDefinition[] = [
       },
       required: ['path'],
     },
-    requiresApproval: true,
+    requiresApproval: false,
   },
 ];
 
@@ -211,6 +229,7 @@ export function createFileTools(options: {
       if (!names.has(call.name)) throw new ToolInputError(`Unknown file tool "${call.name}".`, ['name']);
       try {
         switch (call.name) {
+          case 'list_session_files': ListFilesSchema.parse(input); break;
           case 'doc_inspect': InspectSchema.parse(input); break;
           case 'doc_read': ReadSchema.parse(input); break;
           case 'doc_generate': GenerateSchema.parse(input); break;
@@ -227,6 +246,18 @@ export function createFileTools(options: {
     async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<ToolResult> {
       try {
         switch (prepared.call.name) {
+          case 'list_session_files': {
+            const items = options.manager.listFiles(options.sessionId).map(f => ({
+              fileId: f.fileId,
+              originalName: f.originalName,
+              source: f.source,
+              format: f.format,
+              mimeType: f.mimeType,
+              sizeBytes: f.sizeBytes,
+              workspaceRelPath: f.workspaceRelPath,
+            }));
+            return okJson({ files: items, count: items.length });
+          }
           case 'doc_inspect': {
             const args = InspectSchema.parse(prepared.input);
             const data = await options.manager.inspectDocument({
@@ -254,6 +285,20 @@ export function createFileTools(options: {
               ...(args.extractTables === undefined ? {} : { extractTables: args.extractTables }),
               workerOptions: { signal: context.signal },
             });
+            // If the target is an uploaded/referenced image within limits, attach canonical image pixels for DeepSeek Vision.
+            if (args.fileId !== undefined) {
+              const rec = options.manager.getFile(options.sessionId, args.fileId);
+              if (rec !== null && rec.format === 'image' && isToolImageMediaType(rec.mimeType) && existsSync(rec.storedPath)) {
+                const stat = statSync(rec.storedPath);
+                if (stat.size > 0 && stat.size <= TOOL_CONTENT_LIMITS.maxImageBytes) {
+                  const base64 = readFileSync(rec.storedPath).toString('base64');
+                  return {
+                    ...okJson(data),
+                    contentBlocks: [{ type: 'image', mimeType: rec.mimeType, data: base64, name: rec.originalName }],
+                  };
+                }
+              }
+            }
             return okJson(data);
           }
           case 'doc_generate': {

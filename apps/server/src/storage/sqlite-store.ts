@@ -67,12 +67,15 @@ export interface SessionLineage {
 
 export interface ListSessionsOptions {
   readonly limit?: number;
+  readonly offset?: number;
+  readonly query?: string;
 }
 
 export interface ListEventsOptions {
   readonly sessionId: string;
   readonly afterSeq?: number;
   readonly limit?: number;
+  readonly excludeTypes?: readonly string[];
 }
 
 export interface RecoveryReport {
@@ -152,7 +155,9 @@ const CreateSessionSchema = z.object({
   at: z.number().int().nonnegative().optional(),
 }).strict();
 const ListSessionsSchema = z.object({
-  limit: z.number().int().min(1).max(500).default(50),
+  limit: z.number().int().min(1).max(1000).default(200),
+  offset: z.number().int().min(0).default(0),
+  query: z.string().max(200).optional(),
 }).strict();
 const ForkSessionSchema = z.object({
   sourceSessionId: IdSchema,
@@ -171,6 +176,7 @@ const ListEventsSchema = z.object({
   sessionId: IdSchema,
   afterSeq: z.number().int().nonnegative().default(0),
   limit: z.number().int().min(1).max(10_000).default(1000),
+  excludeTypes: z.array(z.string().min(1).max(64)).max(16).optional(),
 }).strict();
 
 function parseInput<T>(schema: z.ZodType<T>, what: string, value: unknown): T {
@@ -523,9 +529,21 @@ export class SqliteStore implements Store {
   async listSessions(options: ListSessionsOptions = {}): Promise<SessionRecord[]> {
     const parsed = parseInput(ListSessionsSchema, 'listSessions', options);
     this.#assertOpen();
-    const rows = this.#db.prepare<[number], SessionRow>(
-      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions ORDER BY updated_at DESC, created_at DESC, session_id ASC LIMIT ?',
-    ).all(parsed.limit);
+    const q = parsed.query?.trim();
+    if (q) {
+      const pattern = `%${q.replace(/[%_\\]/g, ch => `\\${ch}`)}%`;
+      const rows = this.#db.prepare<[string, string, number, number], SessionRow>(
+        `SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id
+         FROM sessions
+         WHERE COALESCE(title, '') LIKE ? ESCAPE '\\' OR cwd LIKE ? ESCAPE '\\'
+         ORDER BY updated_at DESC, created_at DESC, session_id ASC
+         LIMIT ? OFFSET ?`,
+      ).all(pattern, pattern, parsed.limit, parsed.offset);
+      return rows.map(sessionRecord);
+    }
+    const rows = this.#db.prepare<[number, number], SessionRow>(
+      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions ORDER BY updated_at DESC, created_at DESC, session_id ASC LIMIT ? OFFSET ?',
+    ).all(parsed.limit, parsed.offset);
     return rows.map(sessionRecord);
   }
 
@@ -860,6 +878,16 @@ export class SqliteStore implements Store {
   async listEvents(options: ListEventsOptions): Promise<StoredRuntimeEvent[]> {
     const parsed = parseInput(ListEventsSchema, 'listEvents', options);
     this.#assertOpen();
+    if (parsed.excludeTypes && parsed.excludeTypes.length > 0) {
+      const placeholders = parsed.excludeTypes.map(() => '?').join(', ');
+      const rows = this.#db.prepare<unknown[], EventRow>(
+        `SELECT event_id, session_id, run_id, seq, type, at, payload_json
+         FROM events
+         WHERE session_id = ? AND seq > ? AND type NOT IN (${placeholders})
+         ORDER BY seq ASC LIMIT ?`,
+      ).all(parsed.sessionId, parsed.afterSeq, ...parsed.excludeTypes, parsed.limit);
+      return rows.map(row => ({ event: storedEvent(row.payload_json), seq: row.seq }));
+    }
     const rows = this.#db.prepare<[string, number, number], EventRow>(
       'SELECT event_id, session_id, run_id, seq, type, at, payload_json FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?',
     ).all(parsed.sessionId, parsed.afterSeq, parsed.limit);

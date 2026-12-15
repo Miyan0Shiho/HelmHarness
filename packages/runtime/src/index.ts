@@ -48,6 +48,9 @@ export type {
   AssistantMessageEvent,
   ToolStartedEvent,
   ToolFinishedEvent,
+  ToolProgressEvent,
+  ToolCallDeltaEvent,
+  ProviderRetryingEvent,
   ToolSubcallStartedEvent,
   ToolSubcallFinishedEvent,
   ApprovalRequestedEvent,
@@ -76,12 +79,15 @@ export {
 
 export type { SessionSnapshot, ReserveRunInput, ReserveRunResult, Store } from './ports/store.js';
 export type {
+  ToolConcurrencyMode,
   ToolDefinition,
   PreparedToolCall,
+  ToolProgressChunk,
   ToolExecutionContext,
   ToolResult,
   ToolRegistry,
 } from './ports/tools.js';
+export type { PermissionGateOutcome, PermissionGatePort } from './ports/permissions.js';
 export type { InstructionSource } from './ports/instructions.js';
 export type {
   HookGateDecision,

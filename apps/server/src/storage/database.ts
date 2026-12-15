@@ -163,9 +163,11 @@ export function openDatabase(filePath: string): DatabaseHandle {
   try {
     db.pragma('busy_timeout = 5000');
     db.pragma('journal_mode = WAL');
-    db.pragma('synchronous = FULL');
+    db.pragma('synchronous = NORMAL');
     db.pragma('foreign_keys = ON');
     migrate(db);
+    // Composite index eliminates full-table delta scans on observability & startup recovery.
+    db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_type ON events (session_id, type, seq);');
     // Conversation and tool output data is private to the local user.
     chmodSync(filePath, 0o600);
     return db;

@@ -152,6 +152,30 @@ export interface CompactionFailedEvent extends EventBase {
   readonly error: SerializedError;
 }
 
+export interface ToolProgressEvent extends EventBase {
+  readonly type: 'tool.progress';
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly stream: 'stdout' | 'stderr' | 'status';
+  readonly text: string;
+}
+
+export interface ToolCallDeltaEvent extends EventBase {
+  readonly type: 'tool.call.delta';
+  readonly index: number;
+  readonly toolCallId: string | null;
+  readonly toolName: string | null;
+  readonly argumentsDelta: string;
+}
+
+export interface ProviderRetryingEvent extends EventBase {
+  readonly type: 'provider.retrying';
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly delayMs: number;
+  readonly reason: string;
+}
+
 export interface CompactionCancelledEvent extends EventBase {
   readonly type: 'compaction.cancelled';
   readonly compactionId: string;
@@ -165,6 +189,9 @@ export type RuntimeEvent =
   | AssistantMessageEvent
   | ToolStartedEvent
   | ToolFinishedEvent
+  | ToolProgressEvent
+  | ToolCallDeltaEvent
+  | ProviderRetryingEvent
   | ToolSubcallStartedEvent
   | ToolSubcallFinishedEvent
   | ApprovalRequestedEvent

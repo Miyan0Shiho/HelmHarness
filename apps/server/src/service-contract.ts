@@ -85,7 +85,34 @@ export type ServiceNotification =
   | { readonly kind: 'session-deleted'; readonly sessionId: string }
   | { readonly kind: 'settings-changed'; readonly settings: SettingsView };
 
-/** Application operations shared by the REST and DSH wire adapters. */
+export interface ModelTestResult {
+  readonly ok: boolean;
+  readonly latencyMs: number;
+  readonly models: readonly string[];
+  readonly error?: string;
+}
+
+export interface AvailableModelsView {
+  readonly source: 'live' | 'catalog';
+  readonly models: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly description: string;
+    readonly contextWindow: number;
+    readonly maxOutputTokens: number;
+    readonly supportsVision: boolean;
+    readonly supportsThinking: boolean;
+    readonly supportsReasoningEffort: boolean;
+    readonly pricingUsdPerMillion?: {
+      readonly inputMiss: number;
+      readonly inputCacheHit: number;
+      readonly output: number;
+    };
+  }[];
+  readonly error?: string;
+}
+
+/** Application operations shared by the REST API and host services. */
 export interface HarnessService {
   readonly mcp: McpManagementApi;
   readonly memory: MemoryManagementApi;
@@ -99,10 +126,12 @@ export interface HarnessService {
   info(): ServiceInfo;
   settings(): SettingsView;
   updateSettings(input: unknown): SettingsView;
+  testModelConnection(input?: { readonly baseUrl?: string; readonly apiKey?: string }): Promise<ModelTestResult>;
+  listAvailableModels(): Promise<AvailableModelsView>;
   createSession(input: { readonly sessionId?: string; readonly cwd?: string; readonly title?: string }): Promise<SessionRecord>;
   renameSession(input: { readonly sessionId: string; readonly title: string }): Promise<SessionRecord>;
   deleteSession(input: { readonly sessionId: string }): Promise<void>;
-  listSessions(): Promise<readonly SessionRecord[]>;
+  listSessions(options?: { readonly limit?: number; readonly offset?: number; readonly query?: string }): Promise<readonly SessionRecord[]>;
   getSession(input: { readonly sessionId: string }): Promise<SessionView>;
   getInstructions(input: { readonly sessionId?: string; readonly cwd?: string }): Promise<InstructionsView>;
   activateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;
@@ -110,7 +139,7 @@ export interface HarnessService {
   events(input: { readonly sessionId: string; readonly afterSeq?: number; readonly limit?: number }): Promise<readonly StoredRuntimeEvent[]>;
   getGoal(input: { readonly sessionId: string }): Promise<GoalView>;
   controlGoal(input: GoalControlInput): Promise<GoalView>;
-  submit(input: SubmitInput): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
+  submit(input: SubmitInput & { readonly attachments?: readonly string[] }): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
   steer(input: { readonly sessionId: string; readonly runId: string; readonly requestId: string; readonly text: string }): Promise<{ readonly runId: string; readonly duplicate: boolean }>;
   forkSession(input: { readonly sessionId: string; readonly title?: string; readonly messageCount?: number; readonly worktree?: boolean }): Promise<SessionRecord>;
   startReview(input: { readonly sessionId: string; readonly target: ReviewTarget }): Promise<{ readonly session: SessionRecord; readonly run: RunRecord }>;

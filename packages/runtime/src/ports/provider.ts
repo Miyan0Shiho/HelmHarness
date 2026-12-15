@@ -53,6 +53,13 @@ export interface ProviderRequest {
 export type ProviderEvent =
   | { readonly type: 'content'; readonly delta: string }
   | { readonly type: 'reasoning'; readonly delta: string }
+  | {
+      readonly type: 'tool_call_delta';
+      readonly index: number;
+      readonly id?: string | undefined;
+      readonly name?: string | undefined;
+      readonly argumentsDelta?: string | undefined;
+    }
   | { readonly type: 'usage'; readonly usage: TokenUsage }
   | { readonly type: 'turn'; readonly message: AssistantMessage; readonly usage: TokenUsage | null };
 

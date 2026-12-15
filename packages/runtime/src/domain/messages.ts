@@ -26,6 +26,8 @@ export interface UserMessage {
   readonly role: 'user';
   readonly content: string;
   readonly origin?: UserMessageOrigin | undefined;
+  /** Optional multimodal blocks (images/resources) attached directly to the user turn. */
+  readonly contentBlocks?: readonly ToolContentBlock[] | undefined;
 }
 
 export interface AssistantMessage {

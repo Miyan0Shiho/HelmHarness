@@ -1,9 +1,11 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
+import { DEEPSEEK_MODELS, findDeepSeekModelSpec } from '@helmharness/contracts';
 import {
-  createDeepSeekProvider, createRuntime, isTerminalStatus, type AgentRuntime, type CompactionHandle,
-  type InstructionSource, type Provider, type RuntimeConfigOverrides, type ToolRegistry,
+  TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
+  type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
+  type RuntimeConfigOverrides, type ToolContentBlock, type ToolRegistry,
 } from '@helmharness/runtime';
 import { createCompositeTools, createImageTools, createLocalTools } from './tools/index.ts';
 import { createLspTools } from './lsp/index.ts';
@@ -302,7 +304,18 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             runId: context.runId,
             cwd: record.cwd,
           })?.text ?? '';
-          return [text, notice, memoryBlock].filter(Boolean).join('\n\n');
+          const uploadedFiles = files.listFiles(id);
+          const filesBlock = uploadedFiles.length === 0
+            ? ''
+            : [
+                '<session_files>',
+                'The user has attached/referenced the following files in this session. Use `doc_inspect`/`doc_read` with `fileId` (or `list_session_files`) to inspect or read them directly:',
+                ...uploadedFiles.map(f =>
+                  `- fileId=${f.fileId} name="${f.originalName}" format=${f.format} mime=${f.mimeType} size=${f.sizeBytes}B${f.workspaceRelPath ? ` path="${f.workspaceRelPath}"` : ''}`,
+                ),
+                '</session_files>',
+              ].join('\n');
+          return [text, notice, filesBlock, memoryBlock].filter(Boolean).join('\n\n');
         } },
       };
       resources.set(id, extensions);
@@ -337,7 +350,20 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
       hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }),
       config: {
-        ...options.runtimeConfig, model: view.provider.model,
+        systemPrompt: [
+          'You are HelmHarness, a local general-purpose autonomous agent powered by DeepSeek.',
+          `Active workspace directory: ${record.cwd}`,
+          'Execution principles:',
+          '- Use tools proactively to inspect real files, code, documents, web sources, and command outputs before making claims. Never fabricate tool success or file contents.',
+          '- When the user attaches or pastes files/images, inspect them directly (images are provided visually when supported, and all uploaded files are listed under <session_files> or via list_session_files / doc_inspect / doc_read).',
+          '- When producing deliverable documents, charts, PDFs, reports, or images in the workspace, publish them with artifact_publish (or doc_generate/doc_edit/latex_compile) so the user can preview and export them cleanly.',
+          '- When requirements are ambiguous and multiple choices exist, use ask_user to clarify concisely instead of guessing.',
+          '- Keep responses clear, well-structured, and concise.',
+        ].join('\n'),
+        maxProviderRetries: options.demo ? 0 : 2,
+        ...(view.provider.fastModel ? { compactionModel: view.provider.fastModel } : {}),
+        ...options.runtimeConfig,
+        model: view.provider.model,
         contextWindowTokens: view.provider.contextWindow,
         reservedOutputTokens: view.provider.maxOutputTokens,
         contextSafetyMarginTokens: CONTEXT_SAFETY_MARGIN_TOKENS,
@@ -440,7 +466,92 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         notify({ kind: 'session-deleted', sessionId });
       }));
     },
-    async listSessions() { ensureOpen(); return store.listSessions(); },
+    async listSessions(listOptions) { ensureOpen(); return store.listSessions(listOptions); },
+    async testModelConnection(input) {
+      ensureOpen();
+      const current = settings.view();
+      const rawBase = input?.baseUrl?.trim() || current.provider.baseUrl;
+      const apiKey = input?.apiKey?.trim() || (current.hasApiKey ? settings.credentials().apiKey : undefined);
+      if (!apiKey) {
+        return { ok: false, latencyMs: 0, models: [], error: '请先填写或保存 DeepSeek API 密钥后再测试连接。' };
+      }
+      let targetUrl: URL;
+      try {
+        const cleanBase = rawBase.replace(/\/+$/, '');
+        const modelsPath = cleanBase.endsWith('/v1') ? `${cleanBase}/models` : `${cleanBase}/v1/models`;
+        targetUrl = new URL(modelsPath);
+        if (!['http:', 'https:'].includes(targetUrl.protocol)) throw new Error('仅支持 HTTP/HTTPS 地址。');
+      } catch (err) {
+        return { ok: false, latencyMs: 0, models: [], error: err instanceof Error ? err.message : '服务地址格式无效。' };
+      }
+      const started = Date.now();
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), 8_000);
+      timer.unref?.();
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+          signal: abort.signal,
+          redirect: 'error',
+        });
+        const latencyMs = Math.max(0, Date.now() - started);
+        if (!res.ok) {
+          return {
+            ok: false,
+            latencyMs,
+            models: [],
+            error: res.status === 401 ? 'API 密钥无效或已过期 (401)。' : `DeepSeek 接口返回 HTTP ${res.status}。`,
+          };
+        }
+        const json = await res.json().catch(() => ({})) as { data?: Array<{ id?: unknown }> };
+        const models = Array.isArray(json.data)
+          ? json.data.map(item => (typeof item?.id === 'string' ? item.id : null)).filter((id): id is string => id !== null)
+          : [];
+        return { ok: true, latencyMs, models };
+      } catch (err) {
+        const latencyMs = Math.max(0, Date.now() - started);
+        const isTimeout = err instanceof Error && err.name === 'AbortError';
+        return {
+          ok: false,
+          latencyMs,
+          models: [],
+          error: isTimeout ? '连接超时（8 秒），请检查网络或代理设置。' : '无法连接到指定的 DeepSeek 服务地址。',
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    async listAvailableModels() {
+      ensureOpen();
+      const current = settings.view();
+      if (!current.hasApiKey || options.demo) {
+        return { source: 'catalog' as const, models: DEEPSEEK_MODELS };
+      }
+      const probe = await service.testModelConnection();
+      if (!probe.ok || probe.models.length === 0) {
+        return {
+          source: 'catalog' as const,
+          models: DEEPSEEK_MODELS,
+          ...(probe.error ? { error: probe.error } : {}),
+        };
+      }
+      const mapped = probe.models.map(id => {
+        const spec = findDeepSeekModelSpec(id);
+        return {
+          id,
+          label: spec?.label ?? id,
+          description: spec?.description ?? 'DeepSeek 服务端可用模型',
+          contextWindow: spec?.contextWindow ?? current.provider.contextWindow,
+          maxOutputTokens: spec?.maxOutputTokens ?? current.provider.maxOutputTokens,
+          supportsVision: spec?.supportsVision ?? false,
+          supportsThinking: spec?.supportsThinking ?? true,
+          supportsReasoningEffort: spec?.supportsReasoningEffort ?? true,
+          ...(spec ? { pricingUsdPerMillion: spec.pricingUsdPerMillion } : {}),
+        };
+      });
+      return { source: 'live' as const, models: mapped };
+    },
     async getInstructions({ sessionId, cwd }): Promise<InstructionsView> {
       ensureOpen();
       let resolvedCwd: string;
@@ -558,7 +669,49 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     async submit(input) {
       return admitted(() => locked(input.sessionId, async () => {
         const entry = await runtimeFor(input.sessionId);
-        const handle = await entry.runtime.submit(input);
+        // Resolve attached/uploaded files & bind images directly to UserMessage.contentBlocks for DeepSeek Vision.
+        const blocks: ToolContentBlock[] = [...(input.contentBlocks ?? [])];
+        const attachedLines: string[] = [];
+        if (input.attachments && input.attachments.length > 0) {
+          let totalImageBytes = 0;
+          for (const fileId of input.attachments) {
+            const rec = files.getFile(input.sessionId, fileId);
+            if (!rec) continue;
+            attachedLines.push(
+              `- fileId=${rec.fileId} name="${rec.originalName}" format=${rec.format} mime=${rec.mimeType} size=${rec.sizeBytes}B${rec.workspaceRelPath ? ` path="${rec.workspaceRelPath}"` : ''}`,
+            );
+            if (
+              rec.format === 'image'
+              && isToolImageMediaType(rec.mimeType)
+              && existsSync(rec.storedPath)
+              && blocks.length < TOOL_CONTENT_LIMITS.maxBlocks
+            ) {
+              const stat = statSync(rec.storedPath);
+              if (
+                stat.size > 0
+                && stat.size <= TOOL_CONTENT_LIMITS.maxImageBytes
+                && totalImageBytes + stat.size <= TOOL_CONTENT_LIMITS.maxTotalImageBytes
+              ) {
+                totalImageBytes += stat.size;
+                blocks.push({
+                  type: 'image',
+                  mimeType: rec.mimeType,
+                  data: readFileSync(rec.storedPath).toString('base64'),
+                  name: rec.originalName,
+                });
+              }
+            }
+          }
+        }
+        const submitText = attachedLines.length > 0
+          ? `${input.text}\n\n[本轮附加文件]\n${attachedLines.join('\n')}`
+          : input.text;
+        const { attachments: _ignoredAttachments, ...runtimeInput } = input;
+        const handle = await entry.runtime.submit({
+          ...runtimeInput,
+          text: submitText,
+          ...(blocks.length > 0 ? { contentBlocks: blocks } : {}),
+        });
         const run = await store.getRun(handle.runId);
         if (run === null) throw new ServiceFailure('RUN_NOT_FOUND', 'Reserved run was not persisted.', 500);
         return { run, duplicate: handle.duplicate };
@@ -583,7 +736,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const allEvents: import('@helmharness/runtime').StoredRuntimeEvent[] = [];
       let cursor = 0;
       for (;;) {
-        const batch = await store.listEvents({ sessionId, afterSeq: cursor, limit: 500 });
+        const batch = await store.listEvents({
+          sessionId,
+          afterSeq: cursor,
+          limit: 500,
+          excludeTypes: ['assistant.delta', 'tool.progress', 'tool.call.delta'],
+        });
         if (batch.length === 0) break;
         allEvents.push(...batch);
         const last = batch[batch.length - 1];
