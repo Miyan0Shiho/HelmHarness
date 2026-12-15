@@ -6,10 +6,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import type { Provider, ToolCall } from '@helmharness/runtime';
 import { createApplication } from '../apps/server/src/application.ts';
-import { createDshBackend } from '../apps/server/src/dsh/index.ts';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const webV2Root = join(projectRoot, 'apps', 'web-v2');
+const webRoot = join(projectRoot, 'apps', 'web');
 const showcaseRoot = join(projectRoot, 'output', 'demo-v2-showcase');
 const dataDir = join(showcaseRoot, 'data');
 const wsApp = join(showcaseRoot, 'showcase-app');
@@ -944,11 +943,9 @@ async function main() {
   const app = await createApplication({
     dataDir,
     workspace: wsApp,
-    webRoot: webV2Root,
-    webMode: 'static',
+    webRoot,
     demo: true,
     providerFactory: () => makeShowcaseProvider(),
-    backendFactory: service => createDshBackend(service),
   });
   const url = await app.listen(port);
   await seedShowcase(url);

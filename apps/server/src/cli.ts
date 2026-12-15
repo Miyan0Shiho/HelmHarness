@@ -1,7 +1,7 @@
 import { isAbsolute, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { createApplication, type ApplicationOptions } from './application.ts';
+import { createApplication } from './application.ts';
 import { InstanceLockedError } from './storage/index.ts';
 
 const Port = z.coerce.number().int().min(0).max(65535);
@@ -9,7 +9,7 @@ const InstructionPaths = z.array(z.string().min(1).max(4096).refine(isAbsolute))
 const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
 
 /** Startup is explicit about demo mode; it never falls back to fake replies on API failure. */
-export async function runApplication(backendFactory: ApplicationOptions['backendFactory']): Promise<void> {
+export async function runApplication(): Promise<void> {
   const demo = process.env.HELMHARNESS_DEMO === '1';
   if (!demo) {
     try { process.loadEnvFile(join(projectRoot, '.env')); }
@@ -26,13 +26,11 @@ export async function runApplication(backendFactory: ApplicationOptions['backend
       ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_SKILL_DIRS));
     const userInstructionFiles = demo || process.env.HELMHARNESS_INSTRUCTION_FILES === undefined
       ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_INSTRUCTION_FILES));
-    const useWebV2 = process.env.HELMHARNESS_WEB_APP === 'v2';
     application = await createApplication({
       dataDir: resolve(projectRoot, process.env.HELMHARNESS_DATA_DIR ?? (demo ? '.helmharness-demo' : '.helmharness')),
       workspace: resolve(process.env.HELMHARNESS_WORKSPACE ?? projectRoot),
-      webRoot: join(projectRoot, useWebV2 ? 'apps/web-v2' : 'apps/web'),
-      webMode: useWebV2 ? 'static' : 'dsh',
-      demo, backendFactory,
+      webRoot: join(projectRoot, 'apps/web'),
+      demo,
       instructions: { userSkillDirectories, userInstructionFiles },
     });
     const url = await application.listen(port);

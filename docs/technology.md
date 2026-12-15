@@ -1,6 +1,14 @@
 # 首版技术栈与采用依据
 
-## 2026-12-03 重启后的实际采用
+## v0.4.0 正式采用（2026-12-15 单协议自研前端切换完成）
+
+当前工程固定为 Node 26.14、pnpm 11.7、TypeScript 6.0.3、Fastify 5、Zod 4、better-sqlite3 13 与 OpenAI Node SDK 7.68；内核使用 Vitest，服务端使用 Node test，浏览器验收使用本机 Chrome + Playwright 1.65.1。
+
+- **自研 Web 前端（`apps/web`，独立锁文件）**：React 18.3.1 + Vite 6.4.3 + Tailwind CSS v4 + Radix UI Primitives（Dialog / DropdownMenu / Popover / Switch / Tabs / Tooltip）+ Lucide Icons + Zustand + Shiki + KaTeX + ReactMarkdown（remark-gfm / remark-math / rehype-katex）。
+- **传输协议**：彻底移除历史 `@deepseek-ai/dsh-*`、`@deepseek-ai/cordis*`、`apps/server/src/dsh/` 与 `vendor/dsh-web`，前后端收敛为单一 REST（`/api/*`）+ SSE（`/api/sessions/:id/stream`）协议，Fastify 直接托管 `apps/web/dist`。
+- **v0.2.0–v0.3.0 服务端能力栈**：官方 MCP TypeScript SDK 1.32.2、yaml 2.9.1、typescript-language-server 6.0.1 / Pyright 1.1.414、Playwright 共享浏览器（支持动态 `resize`）、独立 MIT macOS 原生桌面 helper（`vendor/macos-desktop`）、Python 文档处理 worker（PyMuPDF/ReportLab/python-docx/python-pptx/Pillow/Poppler/LibreOffice/Tesseract/Pandoc/TeX Live）。
+
+## 2026-12-03 重启后的历史过渡记录（已被 v0.4.0 替代）
 
 当前为Node 26.14、pnpm 11.7、TypeScript 6、Fastify 5、better-sqlite3 13与OpenAI Node SDK 7.68；内核使用Vitest，服务端使用Node test，浏览器使用Playwright。前端保留DSH alpha.2已验证的React 18.3.1/Vite 6.4.3，在apps/web使用独立锁文件。没有采用Drizzle、Tailwind、ESLint/Prettier或@fastify/sse作为当前实现层；实际命令以开发说明与package清单为准。DSH聊天使用HTTP/WS，原生设置分区与header操作使用REST，状态提示另用SSE。
 

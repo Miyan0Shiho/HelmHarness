@@ -2,7 +2,7 @@
 
 更新：2026-12-03。工作树 `../.worktrees/HelmHarness/dsh-backend`，分支 `codex/dsh-backend`，输入提交 `17c0a23`，成果提交 `c5a6bad`（实现）、`c551fe0`（持久身份字段修正）、`3c1ed66`（终态部分正文保留），本文件随后单独提交。依赖已由主仓库 `ae681a0`（Runtime 事件身份）、`0bbc702`/`6a5a8ba`（SQLite 可选字段）、`b3d4edd`（服务/适配整合）落地。
 
-本文件记录 [FrontendBackend](../../apps/web/server/backend.ts) 的生产实现边界、验证证据和待整合项。当前产品状态见[当前工作](current.md)，模块边界见[架构](../../ARCHITECTURE.md)，运行命令见[开发说明](../development.md)。
+本文件为历史归档记录（v0.4.0 Phase 7 已移除旧版 DSH 前端与 `apps/server/src/dsh/`、`apps/web/server/backend.ts` 适配层）。当前产品状态见[当前工作](current.md)，模块边界见[架构](../../ARCHITECTURE.md)，运行命令见[开发说明](../development.md)。
 
 ## 目标与范围
 

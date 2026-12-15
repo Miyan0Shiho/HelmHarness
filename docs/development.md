@@ -1,5 +1,21 @@
 # 开发与验证
 
+## v0.4.0 自研前端与验证入口（当前主线）
+
+`apps/web` 已正式切换为完全自研的单协议（REST + SSE）React 前端，旧版 DeepSeek Harness 前端壳、`apps/server/src/dsh/` 与 `vendor/dsh-web` 已清理完毕。
+
+```bash
+pnpm bootstrap       # 安装根 workspace 与 apps/web 锁定依赖，并构建 Runtime 与前端
+pnpm build           # 构建 Runtime 与 apps/web 生产静态包
+pnpm check           # 运行 Runtime + Server 全部单测、全包 typecheck、架构边界门禁、文档链接检查
+pnpm verify:v040     # 真实 Chrome Playwright 28 项端到端交互验收（受控 Provider，零付费调用）
+pnpm start           # 启动生产入口（默认 http://127.0.0.1:4317）
+pnpm demo            # 启动显式无网络演示（默认数据目录 .helmharness-demo）
+pnpm demo:showcase   # 启动多工作区/多会话全功能交互演示环境（可通过 HELMHARNESS_PORT 指定端口）
+```
+
+v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,search}`、`PATCH/DELETE /api/sessions/:id`、`GET /api/sessions/:id/instructions`、`POST/DELETE /api/sessions/:id/skills/:name`、`GET /api/sessions/:id/questions`、`POST /api/questions/:id`、`POST /api/approvals/:id`（支持可选 `reason`）、浏览器动态 `resize` 动作。
+
 ## v0.3.0 扩展能力与验证入口（M2–M6）
 
 - **M2 Hooks 生命周期**：用户级规则存放在 `<dataDir>/hooks-config.json`（0600 原子写），项目级配置位于 `<projectRoot>/.helmharness/hooks.json`（须在“设置 → Hooks 生命周期”或 `POST /api/hooks/trust` 显式信任当前 SHA-256 指纹后才执行），执行日志持久化在 `<dataDir>/hooks.sqlite` 并通过 `GET /api/hooks/logs` 与 M5 观测面板查看。

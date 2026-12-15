@@ -6,10 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import type { Provider } from '@helmharness/runtime';
 import { createApplication } from '../../apps/server/src/application.ts';
-import { createDshBackend } from '../../apps/server/src/dsh/index.ts';
 
 const projectRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
-const webV2Root = join(projectRoot, 'apps', 'web-v2');
+const webRoot = join(projectRoot, 'apps', 'web');
 const stamp = new Date().toISOString().replaceAll(':', '-');
 const outDir = join(projectRoot, 'output', 'v0.4.0', `ui-${stamp}`);
 mkdirSync(outDir, { recursive: true });
@@ -218,11 +217,9 @@ async function main() {
   const app = await createApplication({
     dataDir,
     workspace,
-    webRoot: webV2Root,
-    webMode: 'static',
+    webRoot,
     demo: true,
     providerFactory: () => controlled.provider,
-    backendFactory: service => createDshBackend(service),
   });
 
   const url = await app.listen(0);

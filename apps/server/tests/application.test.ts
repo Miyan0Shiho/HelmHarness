@@ -4,23 +4,21 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createApplication } from '../src/application.ts';
 
 const webRoot = fileURLToPath(new URL('../../web', import.meta.url));
 const mcpFixture = fileURLToPath(new URL('./mcp-fixtures/stdio-server.mjs', import.meta.url));
 
-test('application shutdown cancels a live HTTP MCP connect before waiting for HTTP drain', async t => {
-  if (!existsSync(join(webRoot, 'node_modules/ws'))) {
-    t.skip('frontend transport dependencies must be installed with pnpm bootstrap');
-    return;
-  }
-  const { createApplication } = await import('../src/application.ts');
-  const { createDshBackend } = await import('../src/dsh/index.ts');
+test('application shutdown cancels a live HTTP MCP connect before waiting for HTTP drain', async () => {
   const directory = mkdtempSync('/tmp/hh-app-close-');
   const workspace = join(directory, 'workspace');
   mkdirSync(workspace);
   const application = await createApplication({
-    workspace, dataDir: join(directory, 'data'), webRoot, demo: true, environment: {},
-    backendFactory: service => createDshBackend(service, { approvalTransport: 'waterfall' }),
+    workspace,
+    dataDir: join(directory, 'data'),
+    webRoot,
+    demo: true,
+    environment: {},
   });
   const pidFile = join(directory, 'child.pid');
   const rpcLog = join(directory, 'rpc.log');
@@ -40,17 +38,28 @@ test('application shutdown cancels a live HTTP MCP connect before waiting for HT
   let deadline: NodeJS.Timeout | undefined;
   try {
     const { sessionId } = await application.service.createSession({});
-    const configured = await application.service.mcp.createServer({ id: 'slow', requestTimeoutMs: 20000, transport: {
-      type: 'stdio', command: process.execPath, args: [mcpFixture], env: {
-        MCP_FIXTURE_PID_FILE: pidFile, MCP_FIXTURE_RPC_LOG: rpcLog, MCP_FIXTURE_START_LOG: startLog,
-        MCP_FIXTURE_RECORD_TOOLS: '1', MCP_FIXTURE_FIRST_LIST_DELAY_MS: '15000',
+    const configured = await application.service.mcp.createServer({
+      id: 'slow',
+      requestTimeoutMs: 20000,
+      transport: {
+        type: 'stdio',
+        command: process.execPath,
+        args: [mcpFixture],
+        env: {
+          MCP_FIXTURE_PID_FILE: pidFile,
+          MCP_FIXTURE_RPC_LOG: rpcLog,
+          MCP_FIXTURE_START_LOG: startLog,
+          MCP_FIXTURE_RECORD_TOOLS: '1',
+          MCP_FIXTURE_FIRST_LIST_DELAY_MS: '15000',
+        },
       },
-    } });
+    });
     const config = configured.servers[0]; assert.ok(config);
     await application.service.mcp.setTrust(config.id, true, config.fingerprint);
     const origin = await application.listen(0);
     const request = fetch(`${origin}/api/sessions/${sessionId}/mcp/slow/connect`, {
-      method: 'POST', signal: abort.signal,
+      method: 'POST',
+      signal: abort.signal,
     }).then(async response => {
       phases.push('response-status:' + response.status);
       await response.text(); phases.push('response-read'); return response.status;
@@ -84,7 +93,6 @@ test('application shutdown cancels a live HTTP MCP connect before waiting for HT
     if (deadline !== undefined) clearTimeout(deadline);
     abort.abort();
     application.app.server.closeAllConnections();
-    // Also releases the fixture when proving the old sequential close fails.
     await application.service.close();
     await application.close();
     rmSync(directory, { recursive: true, force: true });

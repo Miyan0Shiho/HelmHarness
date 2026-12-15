@@ -1,5 +1,11 @@
 # 架构
 
+## v0.4.0 单协议自研前端架构（Phase 7 已完成切换）
+
+- **单协议与零外部前端壳依赖**：`apps/web` 已全面切换为 HelmHarness 完全自研的 React 18 + TypeScript 6 + Vite 6 + Tailwind CSS v4 + Radix UI + Zustand 单页应用，彻底移除 `@deepseek-ai/dsh-*` / `@deepseek-ai/cordis*`、`apps/server/src/dsh/` 与 `vendor/dsh-web`。Fastify 直接托管构建产物 `apps/web/dist` 并通过 `/api/*` REST + `/api/sessions/:id/stream` SSE 与唯一 `HarnessService` 通信。
+- **共享线协议契约**：`apps/web/shared/{browser,desktop,goal,mcp}-contract.ts` 作为无框架依赖的纯 wire 契约保留，由 `apps/server` 与前端共用；新增 `apps/server/src/workspace/`（只读树/预览/搜索）、`apps/server/src/questions/`（多问题 `ask_user` 工具与待答状态管理）、`PATCH/DELETE /api/sessions/:id`、`POST/DELETE /api/sessions/:id/skills/:name`（服务端确定性 Skill 激活）及 `POST /api/approvals/:id` 可选拒绝原因。
+- **前端结构与体验边界**：三栏同级停靠布局（`apps/web/src/lib/layout.ts`）、独立全窗口控制台（`ControlCenter.tsx` 聚合设置与扩展中心）、长周期工作过程折叠与行内 `toolCallId` 精确回退（`apps/web/src/lib/turns.ts`）、全链路等待计时与观测持久耗时、精密蓝压缩引用芯片（`InlineRefChip.tsx` 连通对话/工作区行号/扩展中心）与百级技能 `/skill:` 模糊检索引擎（`fuzzy-skills.ts`）。
+
 ## v0.3.0 扩展架构（M2–M6）
 
 - **M2 Hooks 生命周期（`packages/runtime/src/ports/hooks.ts` + `apps/server/src/hooks/`）**：Runtime 仅定义纯端口 `LifecycleHookPort`（零进程/存储依赖）；`PreToolUse`/`PostToolUse`/`PostToolUseFailure` 在普通工具与 Code Mode 子调用共用门禁，返回后立即复查停止与纠正状态。项目级 `.helmharness/hooks.json` 须匹配已显式信任的 SHA-256 指纹才可执行；超时/取消按进程组终止；关闭 Hooks 后审批、沙箱与取消语义不变。
@@ -34,9 +40,9 @@
 
 | 模块 | 职责与所有权 |
 | --- | --- |
-| `packages/runtime` | 领域类型/端口、运行循环、provider 适配、压缩控制与行为测试；不依赖 DSH/React/Fastify/具体数据库 |
-| `apps/server` | HTTP/DSH wire 适配、SQLite Store、本地工具、设置与启动；实现 Runtime 端口 |
-| `apps/web`、`vendor/dsh-web` | 实际 DSH 功能前端、受控后端/验证入口、来源许可；不接入上游执行内核 |
+| `packages/runtime` | 领域类型/端口、运行循环、provider 适配、压缩控制与行为测试；不依赖 React/Fastify/具体数据库 |
+| `apps/server` | 单协议 REST + SSE 路由、SQLite Store、本地工具、工作区/多问题/记忆/Hooks/文件/恢复点/观测服务与启动；实现 Runtime 端口 |
+| `apps/web` | 完全自研的 v0.4.0 Web 前端（`src/`）与零依赖共享 wire 契约（`shared/`）；纯 REST + SSE 消费 `apps/server` |
 | 根工程与共享文档 | 主整合者：命令、依赖统一、运行说明、决定和整体验收；工作 Agent 不并发改根 lockfile |
 
 外部输入在边界解析成类型，内部使用具名领域对象；非法状态用可区分联合表达。类型来源和具体导出由 Runtime 的单一模块承载，不再另造一套前后端并行定义。DSH wire 只在服务端适配层，不成为内核依赖。
