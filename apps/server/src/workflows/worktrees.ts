@@ -54,7 +54,7 @@ export class ManagedWorktrees {
       const sourceDirty = (await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'], { cwd: repository, ...(signal === undefined ? {} : { signal }) })).length > 0;
       const id = randomUUID();
       const name = request.name ?? 'task';
-      const branch = 'codex/' + name + '-' + id.slice(0, 8);
+      const branch = 'helm/' + name + '-' + id.slice(0, 8);
       const path = join(root, id);
       // Repository-local checkout filters can execute commands. Override every configured driver for this operation.
       const filters = await git(['config', '--includes', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'], {
@@ -83,7 +83,35 @@ export class ManagedWorktrees {
     });
   }
 
-  async remove(id: string): Promise<void> {
+  async status(id: string): Promise<{ readonly record: ManagedWorktree; readonly exists: boolean; readonly dirty: boolean; readonly ahead: number; readonly behind: number }> {
+    z.string().uuid().parse(id);
+    const records = await this.list();
+    const record = records.find(item => item.id === id);
+    if (record === undefined) throw new WorkflowError('WORKTREE_NOT_FOUND', 'Only managed worktrees can be inspected.');
+    const exists = await lstat(record.path).then(() => true, () => false);
+    if (!exists) return { record, exists: false, dirty: false, ahead: 0, behind: 0 };
+    const dirty = (await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'], { cwd: record.path })).length > 0;
+    let ahead = 0;
+    let behind = 0;
+    try {
+      const counts = (await git(['rev-list', '--left-right', '--count', `${record.baseCommit}...HEAD`], { cwd: record.path })).trim().split(/\s+/);
+      behind = Number(counts[0] ?? 0) || 0;
+      ahead = Number(counts[1] ?? 0) || 0;
+    } catch { /* ignore */ }
+    return { record, exists: true, dirty, ahead, behind };
+  }
+
+  async diff(id: string): Promise<{ readonly record: ManagedWorktree; readonly diff: string; readonly stat: string }> {
+    z.string().uuid().parse(id);
+    const records = await this.list();
+    const record = records.find(item => item.id === id);
+    if (record === undefined) throw new WorkflowError('WORKTREE_NOT_FOUND', 'Only managed worktrees can be inspected.');
+    const stat = await git(['diff', '--stat', record.baseCommit], { cwd: record.path });
+    const diff = await git(['diff', '--no-ext-diff', record.baseCommit], { cwd: record.path });
+    return { record, stat, diff: diff.length > 256 * 1024 ? diff.slice(0, 256 * 1024) + '\n…(truncated)' : diff };
+  }
+
+  async remove(id: string, options: { readonly force?: boolean; readonly deleteBranch?: boolean } = {}): Promise<void> {
     z.string().uuid().parse(id);
     return this.#locked(async () => {
       const records = await this.#records();
@@ -93,15 +121,25 @@ export class ManagedWorktrees {
       if (resolve(record.path) !== join(root, record.id) || !record.path.startsWith(root + sep)) {
         throw new WorkflowError('WORKTREE_PATH_UNSAFE', 'Managed worktree path is outside its owned directory.');
       }
-      if ((await lstat(record.path)).isSymbolicLink() || await realpath(record.path) !== record.path) {
-        throw new WorkflowError('WORKTREE_PATH_UNSAFE', 'Managed worktree path no longer identifies the owned checkout.');
+      const pathExists = await lstat(record.path).then(s => s, () => null);
+      if (pathExists !== null) {
+        if (pathExists.isSymbolicLink() || await realpath(record.path) !== record.path) {
+          throw new WorkflowError('WORKTREE_PATH_UNSAFE', 'Managed worktree path no longer identifies the owned checkout.');
+        }
+        if (!options.force && (await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: record.path })).length > 0) {
+          throw new WorkflowError('WORKTREE_DIRTY', 'Commit or preserve worktree changes before removing it.');
+        }
+        await git(
+          options.force ? ['worktree', 'remove', '--force', '--', record.path] : ['worktree', 'remove', '--', record.path],
+          { cwd: record.repositoryRoot },
+        );
+      } else {
+        await git(['worktree', 'prune'], { cwd: record.repositoryRoot }).catch(() => undefined);
       }
-      if ((await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: record.path })).length > 0) {
-        throw new WorkflowError('WORKTREE_DIRTY', 'Commit or preserve worktree changes before removing it.');
+      if (options.deleteBranch) {
+        await git(['branch', options.force ? '-D' : '-d', '--', record.branch], { cwd: record.repositoryRoot }).catch(() => undefined);
       }
-      await git(['worktree', 'remove', '--', record.path], { cwd: record.repositoryRoot });
       await this.#save(records.filter(item => item.id !== id));
-      // The branch remains as a recovery point; removal never deletes commits.
     });
   }
 }

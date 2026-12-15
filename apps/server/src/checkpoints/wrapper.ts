@@ -1,3 +1,4 @@
+import { classifyToolName } from '@helmharness/contracts';
 import type {
   JsonValue,
   PreparedToolCall,
@@ -12,19 +13,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Parse standard unified diff headers (stripping optional `\t<timestamp>` and ignoring hunk body lines). */
 function extractPatchPaths(patch: string): string[] {
   const paths = new Set<string>();
-  for (const line of patch.split('\n')) {
-    if (line.startsWith('--- a/')) paths.add(line.slice(6).trim());
-    else if (line.startsWith('+++ b/')) paths.add(line.slice(6).trim());
+  let inHunk = false;
+  for (const rawLine of patch.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    if (line.startsWith('diff --git ')) {
+      inHunk = false;
+      continue;
+    }
+    if (line.startsWith('@@ ')) {
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) {
+      if (line.startsWith('--- a/')) {
+        const cleaned = line.slice(6).split('\t', 1)[0]?.trim() ?? '';
+        if (cleaned) paths.add(cleaned);
+      } else if (line.startsWith('+++ b/')) {
+        const cleaned = line.slice(6).split('\t', 1)[0]?.trim() ?? '';
+        if (cleaned) paths.add(cleaned);
+      }
+    }
   }
   return [...paths].filter(p => p !== '' && p !== '/dev/null');
 }
 
 function targetPathsForTool(toolName: string, input: JsonValue): string[] | null {
   if (!isRecord(input)) return null;
-  if (toolName === 'write_file' || toolName === 'edit') {
+  if (toolName === 'write_file' || toolName === 'edit' || toolName === 'delete_file') {
     return typeof input['path'] === 'string' ? [input['path']] : null;
+  }
+  if (toolName === 'move_file') {
+    const out: string[] = [];
+    if (typeof input['from'] === 'string') out.push(input['from']);
+    if (typeof input['to'] === 'string') out.push(input['to']);
+    return out.length > 0 ? out : null;
   }
   if (toolName === 'apply_patch') {
     return typeof input['patch'] === 'string' ? extractPatchPaths(input['patch']) : null;
@@ -39,21 +64,31 @@ function targetPathsForTool(toolName: string, input: JsonValue): string[] | null
   return null;
 }
 
+function shouldUseShadowGit(toolName: string): boolean {
+  return toolName === 'shell'
+    || toolName === 'task_start'
+    || toolName === 'task_input'
+    || toolName.startsWith('mcp__');
+}
+
 function nonRecoverableSummary(toolName: string, input: JsonValue): string | null {
-  if (toolName === 'shell' || toolName === 'task_start') {
-    const cmd = isRecord(input) && typeof input['command'] === 'string' ? input['command'].slice(0, 120) : '';
-    return `Shell/进程命令（${cmd}）可能产生外部副作用，不在文件恢复范围内。`;
+  const meta = classifyToolName(toolName);
+  // Pure read-only tools (web_search, web_fetch, browser_screenshot, desktop_screenshot, etc.)
+  // never cause irreversible side effects and should not spam non-recoverable warnings.
+  if (meta.readOnly) return null;
+  if (toolName === 'shell' || toolName === 'task_start' || toolName === 'task_input') {
+    const cmd = isRecord(input) && typeof input['command'] === 'string' ? input['command'].slice(0, 120) : toolName;
+    return `Shell/进程命令（${cmd}）的外部或进程副作用不在文件恢复范围内（工作区文件改动已由影子快照追踪）。`;
   }
-  if (toolName.startsWith('browser_') || toolName.startsWith('desktop_') || toolName.startsWith('mcp__') || toolName.startsWith('web_')) {
+  if (toolName.startsWith('browser_') || toolName.startsWith('desktop_') || toolName.startsWith('mcp__')) {
     return `外部操作工具（${toolName}）的网页、桌面或远程副作用无法通过文件恢复撤销。`;
   }
   return null;
 }
 
 /**
- * Wraps a session's ToolRegistry so every trackable workspace file mutation
- * captures pre/post snapshots automatically, while irreversible side-effect
- * tools are recorded explicitly on the stage checkpoint.
+ * Wraps a session's ToolRegistry so EVERY workspace file mutation (both direct file tools
+ * and arbitrary shell/Python/MCP workspace edits via ShadowGitStore) is checkpointed automatically.
  */
 export function wrapToolsWithCheckpoints(
   inner: ToolRegistry,
@@ -72,29 +107,43 @@ export function wrapToolsWithCheckpoints(
       const snapshots = targetPaths !== null && targetPaths.length > 0
         ? manager.captureBefore({ cwd: options.cwd, paths: targetPaths })
         : [];
+      const useShadow = snapshots.length === 0 && shouldUseShadowGit(prepared.call.name);
+      const beforeTree = useShadow
+        ? manager.captureShadowBefore(options.sessionId, options.cwd)
+        : null;
 
       const result = await inner.execute(prepared, context);
 
+      if (snapshots.length > 0) {
+        // Record even if a tool failed mid-way after mutating disk (recordAfter skips unchanged files).
+        manager.recordAfter({
+          sessionId: options.sessionId,
+          runId: context.runId,
+          toolCallId: context.toolCallId,
+          toolName: prepared.call.name,
+          snapshots,
+        });
+      } else if (beforeTree !== null) {
+        manager.recordShadowAfter({
+          sessionId: options.sessionId,
+          cwd: options.cwd,
+          runId: context.runId,
+          toolCallId: context.toolCallId,
+          toolName: prepared.call.name,
+          beforeTree,
+        });
+      }
+
       if (!result.isError) {
-        if (snapshots.length > 0) {
-          manager.recordAfter({
+        const summary = nonRecoverableSummary(prepared.call.name, prepared.input);
+        if (summary !== null) {
+          manager.recordNonRecoverable({
             sessionId: options.sessionId,
             runId: context.runId,
             toolCallId: context.toolCallId,
             toolName: prepared.call.name,
-            snapshots,
+            summary,
           });
-        } else {
-          const summary = nonRecoverableSummary(prepared.call.name, prepared.input);
-          if (summary !== null) {
-            manager.recordNonRecoverable({
-              sessionId: options.sessionId,
-              runId: context.runId,
-              toolCallId: context.toolCallId,
-              toolName: prepared.call.name,
-              summary,
-            });
-          }
         }
       }
 

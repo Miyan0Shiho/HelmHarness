@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
+import { ShadowGitStore } from './shadow-git.ts';
 import { CheckpointStore } from './store.ts';
 import {
   CheckpointError,
+  type FileCheckpointEntry,
   type FileCheckpointView,
   type NonRecoverableOpEntry,
   type RestoreConflict,
@@ -15,7 +17,7 @@ import {
 const MAX_DIFF_BYTES = 512 * 1024;
 const MAX_DIFF_PREVIEW_CHARS = 8_000;
 const SCOPE_NOTICE =
-  '恢复范围仅覆盖可追踪的工作区文件修改（write_file / edit / apply_patch / doc_* / latex_compile）；不撤销任意 Shell 命令、数据库或网页外部副作用。';
+  '恢复范围覆盖工作区所有文件修改（包括直接文件工具及 Shell / Python / MCP 通过影子快照捕获的改动）；不撤销数据库、网络请求或远程服务等外部副作用。';
 
 export interface PreEditSnapshot {
   readonly relPath: string;
@@ -81,6 +83,21 @@ function writeAtomic(targetPath: string, data: Buffer, mode: number | null): voi
   renameSync(tmp, targetPath);
 }
 
+function removeEmptyParents(filePath: string, workspaceRoot: string): void {
+  let root: string;
+  try { root = realpathSync(workspaceRoot); } catch { root = resolve(workspaceRoot); }
+  let dir = dirname(resolve(filePath));
+  while (dir !== root && dir.startsWith(root + '/')) {
+    try {
+      if (readdirSync(dir).length > 0) break;
+      rmdirSync(dir);
+      dir = dirname(dir);
+    } catch {
+      break;
+    }
+  }
+}
+
 export interface CheckpointManagementApi {
   listCheckpoints(sessionId: string, cwd: string): StageCheckpointView[];
   restore(input: {
@@ -91,15 +108,99 @@ export interface CheckpointManagementApi {
     readonly path?: string;
     readonly force?: boolean;
   }): RestoreResult;
+  deleteSession(sessionId: string): void;
 }
 
 export class CheckpointManager implements CheckpointManagementApi {
   readonly #store: CheckpointStore;
+  readonly #shadow: ShadowGitStore;
   readonly #protectedPaths: readonly string[];
 
   constructor(options: { readonly dataDir: string; readonly protectedPaths?: readonly string[] }) {
     this.#store = new CheckpointStore(options.dataDir);
+    this.#shadow = new ShadowGitStore(options.dataDir);
     this.#protectedPaths = [resolve(options.dataDir), ...(options.protectedPaths ?? [])];
+  }
+
+  captureShadowBefore(sessionId: string, cwd: string): string | null {
+    return this.#shadow.captureTree(sessionId, cwd);
+  }
+
+  recordShadowAfter(input: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly runId: string;
+    readonly toolCallId: string;
+    readonly toolName: string;
+    readonly beforeTree: string;
+  }): void {
+    const afterTree = this.#shadow.captureTree(input.sessionId, input.cwd);
+    if (afterTree === null || afterTree === input.beforeTree) return;
+    const changes = this.#shadow.diffTrees(input.sessionId, input.cwd, input.beforeTree, afterTree);
+    if (changes.length === 0) return;
+
+    const guard = this.#guard(input.cwd);
+    const now = Date.now();
+    const stage = this.#store.ensureStage({
+      checkpointId: randomUUID(),
+      sessionId: input.sessionId,
+      runId: input.runId,
+      now,
+    });
+
+    for (const change of changes) {
+      let canonical: string;
+      try {
+        canonical = guard.resolve(change.path);
+      } catch {
+        continue;
+      }
+      const relPath = guard.relativePath(canonical);
+      const beforeData = change.status === 'A'
+        ? null
+        : this.#shadow.readBlobAtTree(input.sessionId, input.cwd, input.beforeTree, change.path);
+      const beforeExists = beforeData !== null;
+      const beforeSha256 = beforeData === null ? null : this.#store.saveBlob(beforeData);
+
+      let afterExists = false;
+      let afterData: Buffer | null = null;
+      let afterSha256: string | null = null;
+      let afterMode: number | null = null;
+      if (existsSync(canonical) && statSync(canonical).isFile()) {
+        afterExists = true;
+        afterMode = statSync(canonical).mode;
+        afterData = readFileSync(canonical);
+        afterSha256 = this.#store.saveBlob(afterData);
+      }
+      if (beforeExists === afterExists && beforeSha256 === afterSha256) continue;
+
+      const existingEntry = this.#store.getFileEntry(stage.checkpointId, relPath);
+      const effectiveBeforeData = existingEntry !== null
+        ? (existingEntry.beforeSha256 === null ? null : this.#store.readBlob(existingEntry.beforeSha256))
+        : beforeData;
+
+      this.#store.upsertFileEntry({
+        entryId: randomUUID(),
+        checkpointId: stage.checkpointId,
+        sessionId: input.sessionId,
+        runId: input.runId,
+        toolCallId: input.toolCallId,
+        toolName: input.toolName,
+        relPath,
+        beforeExists,
+        beforeSha256,
+        beforeMode: beforeExists ? afterMode : null,
+        afterExists,
+        afterSha256,
+        diffPreview: buildDiffPreview(relPath, effectiveBeforeData, afterData),
+        updatedAt: now,
+      });
+    }
+  }
+
+  deleteSession(sessionId: string): void {
+    this.#store.deleteSession(sessionId);
+    this.#shadow.deleteSession(sessionId);
   }
 
   #guard(cwd: string): PathGuard {
@@ -265,17 +366,33 @@ export class CheckpointManager implements CheckpointManagementApi {
     if (stage === null) {
       throw new CheckpointError('CHECKPOINT_NOT_FOUND', 'Checkpoint does not exist in this session.', 404);
     }
-    const allFiles = this.#store.listFileEntries(stage.checkpointId);
-    const targets = input.scope === 'file'
+    const allStages = this.#store.listStages(input.sessionId);
+    const stageIdx = allStages.findIndex(s => s.checkpointId === stage.checkpointId);
+
+    const targets: FileCheckpointEntry[] = input.scope === 'file'
       ? (() => {
           if (!input.path) throw new CheckpointError('INVALID_INPUT', 'Single-file restore requires path.', 400);
+          const allFiles = this.#store.listFileEntries(stage.checkpointId);
           const matched = allFiles.find(f => f.relPath === input.path);
           if (matched === undefined) {
             throw new CheckpointError('CHECKPOINT_FILE_NOT_FOUND', `File "${input.path}" was not modified in this checkpoint.`, 404);
           }
           return [matched];
         })()
-      : allFiles;
+      : (() => {
+          // Stage restore rolls back this stage AND any later stages in the session
+          // by taking the earliest recorded `before*` state for each modified path from `stage` onward.
+          const affectedStages = stageIdx >= 0 ? allStages.slice(stageIdx) : [stage];
+          const earliestByPath = new Map<string, FileCheckpointEntry>();
+          for (const s of affectedStages) {
+            for (const entry of this.#store.listFileEntries(s.checkpointId)) {
+              if (!earliestByPath.has(entry.relPath)) {
+                earliestByPath.set(entry.relPath, entry);
+              }
+            }
+          }
+          return [...earliestByPath.values()];
+        })();
 
     if (targets.length === 0) {
       throw new CheckpointError('CHECKPOINT_EMPTY', 'This checkpoint has no restorable file changes.', 409);
@@ -313,7 +430,10 @@ export class CheckpointManager implements CheckpointManagementApi {
     for (const entry of targets) {
       const canonical = guard.resolve(entry.relPath);
       if (!entry.beforeExists) {
-        if (existsSync(canonical)) unlinkSync(canonical);
+        if (existsSync(canonical)) {
+          unlinkSync(canonical);
+          removeEmptyParents(canonical, input.cwd);
+        }
         this.#store.recordTrackedHash(input.sessionId, entry.relPath, null, now);
         restored.push(entry.relPath);
         continue;
@@ -332,8 +452,6 @@ export class CheckpointManager implements CheckpointManagementApi {
     }
 
     // Collect non-recoverable ops from this stage and any later stages in the session
-    const allStages = this.#store.listStages(input.sessionId);
-    const stageIdx = allStages.findIndex(s => s.checkpointId === stage.checkpointId);
     const nonRecoverableWarning: NonRecoverableOpEntry[] = [];
     for (const s of stageIdx >= 0 ? allStages.slice(stageIdx) : [stage]) {
       nonRecoverableWarning.push(...this.#store.listNonRecoverableOps(s.checkpointId));

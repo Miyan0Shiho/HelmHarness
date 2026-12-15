@@ -348,9 +348,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         });
       })();
     const extensions = await resourcesFor(record);
+    const isReview = profiles.get(id).kind === 'review';
     const runtime = createRuntime({
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
-      hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }),
+      ...(isReview ? {} : { hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }) }),
       permissions: permissions.createRuntimeGate(id),
       config: {
         systemPrompt: [
@@ -459,8 +460,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         questions.cancelSession(sessionId);
         permissions.deleteSession(sessionId);
         goals.deleteForSession(sessionId);
+        checkpoints.deleteSession(sessionId);
         for (const f of files.listFiles(sessionId)) {
           files.deleteFile(sessionId, f.fileId);
+        }
+        const managedList = await worktrees.list().catch(() => []);
+        const ownedWorktree = managedList.find(wt => resolve(wt.path) === resolve(record.cwd));
+        if (ownedWorktree !== undefined) {
+          // Only auto-remove if clean; dirty worktrees are preserved so user edits are never lost.
+          await worktrees.remove(ownedWorktree.id, { force: false, deleteBranch: false }).catch(() => {});
         }
         const mcpState = await mcp.sessionView(sessionId).catch(() => null);
         if (mcpState !== null) {
@@ -814,6 +822,53 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           throw error;
         }
       }));
+    },
+    async listBranches({ sessionId }) {
+      ensureOpen();
+      await session(sessionId);
+      return store.listSessionBranches(sessionId);
+    },
+    async rewindSession(input) {
+      const forked = await service.forkSession({
+        sessionId: input.sessionId,
+        messageCount: input.messageCount,
+        ...(input.title === undefined ? {} : { title: input.title }),
+      });
+      const sourcePerm = permissions.getPolicy(input.sessionId);
+      if (sourcePerm.mode !== 'ask') {
+        permissions.setMode(forked.sessionId, sourcePerm.mode);
+      }
+      if (input.skills && input.skills.length > 0) {
+        for (const skillName of input.skills) {
+          await service.activateSkill({ sessionId: forked.sessionId, name: skillName });
+        }
+      }
+      if (input.newPrompt !== undefined && input.newPrompt.trim() !== '') {
+        const submitted = await service.submit({
+          sessionId: forked.sessionId,
+          requestId: input.requestId ?? randomUUID(),
+          text: input.newPrompt,
+          ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+        });
+        return { session: forked, run: submitted.run };
+      }
+      return { session: forked };
+    },
+    async listWorktrees() {
+      ensureOpen();
+      const records = await worktrees.list();
+      return Promise.all(records.map(r => worktrees.status(r.id)));
+    },
+    async getWorktreeDiff({ id }) {
+      ensureOpen();
+      return worktrees.diff(id);
+    },
+    async removeWorktree({ id, force, deleteBranch }) {
+      ensureOpen();
+      await worktrees.remove(id, {
+        ...(force === undefined ? {} : { force }),
+        ...(deleteBranch === undefined ? {} : { deleteBranch }),
+      });
     },
     async startReview(input) {
       const record = await locked(input.sessionId, async () => {

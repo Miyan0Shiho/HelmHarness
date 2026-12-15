@@ -434,6 +434,98 @@ export class SqliteStore implements Store {
     };
   }
 
+  /** Walk the session_lineage DAG to return the full branch tree containing `sessionId`. */
+  async listSessionBranches(sessionId: string): Promise<Array<{
+    readonly sessionId: string;
+    readonly title: string | null;
+    readonly cwd: string;
+    readonly createdAt: number;
+    readonly updatedAt: number;
+    readonly parentSessionId: string | null;
+    readonly forkMessageCount: number | null;
+    readonly messageCount: number;
+    readonly isCurrent: boolean;
+  }>> {
+    this.#assertOpen();
+    const id = parseInput(IdSchema, 'listSessionBranches', sessionId);
+    return this.#readTransaction(() => {
+      const exists = this.#db.prepare<[string], { session_id: string }>(
+        'SELECT session_id FROM sessions WHERE session_id = ?',
+      ).get(id);
+      if (exists === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session.');
+
+      // 1. Walk up lineage to find the root ancestor that still exists in `sessions`.
+      let rootId = id;
+      const seenAncestors = new Set<string>([rootId]);
+      while (true) {
+        const parentRow = this.#db.prepare<[string], { source_session_id: string }>(
+          'SELECT source_session_id FROM session_lineage WHERE session_id = ?',
+        ).get(rootId);
+        if (parentRow === undefined || seenAncestors.has(parentRow.source_session_id)) break;
+        const parentSession = this.#db.prepare<[string], { session_id: string }>(
+          'SELECT session_id FROM sessions WHERE session_id = ?',
+        ).get(parentRow.source_session_id);
+        if (parentSession === undefined) break;
+        rootId = parentRow.source_session_id;
+        seenAncestors.add(rootId);
+      }
+
+      // 2. BFS downward from rootId to collect all existing descendants.
+      const visited = new Set<string>([rootId]);
+      const queue: string[] = [rootId];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        const children = this.#db.prepare<[string], { session_id: string }>(
+          'SELECT l.session_id FROM session_lineage l INNER JOIN sessions s ON s.session_id = l.session_id WHERE l.source_session_id = ? ORDER BY l.created_at ASC',
+        ).all(current);
+        for (const child of children) {
+          if (!visited.has(child.session_id)) {
+            visited.add(child.session_id);
+            queue.push(child.session_id);
+          }
+        }
+      }
+
+      // 3. Hydrate branch metadata for every node in the DAG family.
+      const result: Array<{
+        readonly sessionId: string;
+        readonly title: string | null;
+        readonly cwd: string;
+        readonly createdAt: number;
+        readonly updatedAt: number;
+        readonly parentSessionId: string | null;
+        readonly forkMessageCount: number | null;
+        readonly messageCount: number;
+        readonly isCurrent: boolean;
+      }> = [];
+      for (const nodeId of visited) {
+        const session = this.#db.prepare<[string], SessionRow>(
+          'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
+        ).get(nodeId);
+        if (session === undefined) continue;
+        const lineage = this.#db.prepare<[string], { source_session_id: string; source_message_count: number }>(
+          'SELECT source_session_id, source_message_count FROM session_lineage WHERE session_id = ?',
+        ).get(nodeId);
+        const msgCount = this.#db.prepare<[string], { count: number }>(
+          'SELECT COUNT(*) AS count FROM messages WHERE session_id = ?',
+        ).get(nodeId)?.count ?? 0;
+        result.push({
+          sessionId: session.session_id,
+          title: session.title,
+          cwd: session.cwd,
+          createdAt: session.created_at,
+          updatedAt: session.updated_at,
+          parentSessionId: lineage?.source_session_id ?? null,
+          forkMessageCount: lineage?.source_message_count ?? null,
+          messageCount: msgCount,
+          isCurrent: session.session_id === id,
+        });
+      }
+      result.sort((a, b) => a.createdAt - b.createdAt);
+      return result;
+    });
+  }
+
   /** Copy a closed snapshot atomically. Historical events cannot restart effects or carry pending approvals. */
   async forkSession(input: ForkSessionInput): Promise<SessionRecord> {
     const parsed = parseInput(ForkSessionSchema, 'forkSession', input);

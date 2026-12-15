@@ -24,7 +24,7 @@ test('managed worktree starts from resolved commit and preserves dirty source; r
   const created = await manager.create({ cwd, name: 'test-task' });
   assert.equal(created.sourceDirty, true);
   assert.equal(created.baseCommit, base);
-  assert.match(created.branch, /^codex\/test-task-/u);
+  assert.match(created.branch, /^helm\/test-task-/u);
   assert.equal(readFileSync(join(created.path, 'file.txt'), 'utf8'), 'one\n');
   assert.equal(readFileSync(join(cwd, 'file.txt'), 'utf8'), 'source uncommitted\n');
   assert.equal(git(cwd, 'branch', '--show-current'), 'main');

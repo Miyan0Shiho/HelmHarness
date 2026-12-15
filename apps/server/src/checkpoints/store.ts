@@ -224,6 +224,20 @@ export class CheckpointStore {
     }));
   }
 
+  deleteSession(sessionId: string): void {
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      this.#db.prepare('DELETE FROM non_recoverable_ops WHERE session_id = ?').run(sessionId);
+      this.#db.prepare('DELETE FROM file_checkpoints WHERE session_id = ?').run(sessionId);
+      this.#db.prepare('DELETE FROM tracked_hashes WHERE session_id = ?').run(sessionId);
+      this.#db.prepare('DELETE FROM stage_checkpoints WHERE session_id = ?').run(sessionId);
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      try { this.#db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
   close(): void {
     this.#db.close();
   }

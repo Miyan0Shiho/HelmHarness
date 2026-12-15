@@ -62,6 +62,18 @@ const Cursor = z.object({ after: EventCursor.optional() });
 const Empty = z.object({}).strict();
 const Steer = Submit.extend({ runId: Id }).strict();
 const Fork = z.object({ title: z.string().max(200).optional(), messageCount: z.number().int().nonnegative().optional(), worktree: z.boolean().optional() }).strict();
+const RewindBody = z.object({
+  messageCount: z.number().int().min(0),
+  newPrompt: z.string().max(200_000).optional(),
+  requestId: Id.optional(),
+  attachments: z.array(Id).max(20).optional(),
+  skills: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+  title: z.string().max(200).optional(),
+}).strict();
+const RemoveWorktreeQuery = z.object({
+  force: z.enum(['true', 'false']).optional(),
+  deleteBranch: z.enum(['true', 'false']).optional(),
+}).strict();
 const GoalControl = z.discriminatedUnion('action', [
   z.object({ action: z.enum(['resume', 'pause', 'stop']), goalId: Id }).strict(),
   z.object({ action: z.literal('cancel'), goalId: Id, reason: z.string().trim().max(1000).optional() }).strict(),
@@ -178,6 +190,18 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     resolveSessionCwd: async id => {
       try { return (await service.getSession({ sessionId: id })).session.cwd; }
       catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
+    },
+    isSessionBusy: async id => {
+      try { return (await service.getSession({ sessionId: id })).activity.kind !== 'idle'; }
+      catch { return false; }
+    },
+    onRewindConversation: async ({ sessionId, messageCount }) => {
+      const rewound = await service.rewindSession({ sessionId, messageCount });
+      return { sessionId: rewound.session.sessionId, title: rewound.session.title };
+    },
+    onRestored: sessionId => {
+      bus.publish({ type: 'checkpoints.changed', sessionId, at: Date.now() });
+      bus.publish({ type: 'workspace.changed', sessionId, at: Date.now() });
     },
   });
   registerQuestionRoutes(app, {
@@ -413,6 +437,38 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }),
       ...(input.worktree === undefined ? {} : { worktree: input.worktree }),
     });
+  });
+  app.get('/api/sessions/:id/branches', async request => ({
+    branches: await service.listBranches({ sessionId: SessionParams.parse(request.params).id }),
+  }));
+  app.post('/api/sessions/:id/rewind', async request => {
+    const sessionId = SessionParams.parse(request.params).id;
+    const body = RewindBody.parse(request.body);
+    return service.rewindSession({
+      sessionId,
+      messageCount: body.messageCount,
+      ...(body.newPrompt === undefined ? {} : { newPrompt: body.newPrompt }),
+      ...(body.requestId === undefined ? {} : { requestId: body.requestId }),
+      ...(body.attachments === undefined ? {} : { attachments: body.attachments }),
+      ...(body.skills === undefined ? {} : { skills: body.skills }),
+      ...(body.title === undefined ? {} : { title: body.title }),
+    });
+  });
+  app.get('/api/worktrees', async () => ({
+    worktrees: await service.listWorktrees(),
+  }));
+  app.get('/api/worktrees/:id/diff', async request => service.getWorktreeDiff({
+    id: z.object({ id: z.string().uuid() }).parse(request.params).id,
+  }));
+  app.delete('/api/worktrees/:id', async request => {
+    const id = z.object({ id: z.string().uuid() }).parse(request.params).id;
+    const query = RemoveWorktreeQuery.parse(request.query ?? {});
+    await service.removeWorktree({
+      id,
+      ...(query.force === undefined ? {} : { force: query.force === 'true' }),
+      ...(query.deleteBranch === undefined ? {} : { deleteBranch: query.deleteBranch === 'true' }),
+    });
+    return { ok: true };
   });
   app.post('/api/sessions/:id/review', async request => service.startReview({
     sessionId: SessionParams.parse(request.params).id,

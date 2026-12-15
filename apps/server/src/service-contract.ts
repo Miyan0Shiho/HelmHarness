@@ -18,7 +18,7 @@ import type { QuestionManagementApi } from './questions/index.ts';
 import type { SessionObservabilityView } from './observability/index.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
 import type { DesktopManager } from './desktop/index.ts';
-import type { ReviewTarget } from './workflows/index.ts';
+import type { ManagedWorktree, ReviewTarget } from './workflows/index.ts';
 import type { WorkflowProfile } from './workflow-profile.ts';
 import type { InstructionDiagnostic, SkillDiagnostic, SkillNameConflict, SkillSource } from './instructions/index.ts';
 
@@ -125,6 +125,47 @@ export interface AvailableModelsView {
   readonly error?: string;
 }
 
+export interface SessionBranchNode {
+  readonly sessionId: string;
+  readonly title: string | null;
+  readonly cwd: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly parentSessionId: string | null;
+  readonly forkMessageCount: number | null;
+  readonly messageCount: number;
+  readonly isCurrent: boolean;
+}
+
+export interface RewindSessionInput {
+  readonly sessionId: string;
+  readonly messageCount: number;
+  readonly newPrompt?: string;
+  readonly requestId?: string;
+  readonly attachments?: readonly string[];
+  readonly skills?: readonly string[];
+  readonly title?: string;
+}
+
+export interface RewindSessionResult {
+  readonly session: SessionRecord;
+  readonly run?: RunRecord;
+}
+
+export interface WorktreeStatusView {
+  readonly record: ManagedWorktree;
+  readonly exists: boolean;
+  readonly dirty: boolean;
+  readonly ahead: number;
+  readonly behind: number;
+}
+
+export interface WorktreeDiffView {
+  readonly record: ManagedWorktree;
+  readonly stat: string;
+  readonly diff: string;
+}
+
 /** Application operations shared by the REST API and host services. */
 export interface HarnessService {
   readonly mcp: McpManagementApi;
@@ -169,6 +210,11 @@ export interface HarnessService {
   submit(input: SubmitInput & { readonly attachments?: readonly string[] }): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
   steer(input: { readonly sessionId: string; readonly runId: string; readonly requestId: string; readonly text: string }): Promise<{ readonly runId: string; readonly duplicate: boolean }>;
   forkSession(input: { readonly sessionId: string; readonly title?: string; readonly messageCount?: number; readonly worktree?: boolean }): Promise<SessionRecord>;
+  listBranches(input: { readonly sessionId: string }): Promise<readonly SessionBranchNode[]>;
+  rewindSession(input: RewindSessionInput): Promise<RewindSessionResult>;
+  listWorktrees(): Promise<readonly WorktreeStatusView[]>;
+  getWorktreeDiff(input: { readonly id: string }): Promise<WorktreeDiffView>;
+  removeWorktree(input: { readonly id: string; readonly force?: boolean; readonly deleteBranch?: boolean }): Promise<void>;
   startReview(input: { readonly sessionId: string; readonly target: ReviewTarget }): Promise<{ readonly session: SessionRecord; readonly run: RunRecord }>;
   getWorkflow(input: { readonly sessionId: string }): Promise<{ readonly profile: WorkflowProfile; readonly lineage: unknown; readonly execution: { readonly mode: string; readonly network: string } }>;
   getObservability(input: { readonly sessionId: string }): Promise<SessionObservabilityView>;
