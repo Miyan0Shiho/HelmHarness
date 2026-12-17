@@ -1,5 +1,7 @@
 # 研究入口
 
+- [Freefall 桌面执行原理与改造前验证](freefall.md)
+
 - [v0.3.0 长期记忆技术调研](long-term-memory/README.md)
 
 ## DeepSeek Harness 历史研究
