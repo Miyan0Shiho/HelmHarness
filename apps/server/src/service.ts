@@ -391,6 +391,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           '- When producing deliverable documents, charts, PDFs, reports, or images in the workspace, publish them with artifact_publish (or doc_generate/doc_edit/latex_compile) so the user can preview and export them cleanly.',
           '- When requirements are ambiguous and multiple choices exist, use ask_user to clarify concisely instead of guessing.',
           '- Keep responses clear, well-structured, and concise.',
+          '- Honor exact output constraints. If the user asks for only a value, an acknowledgement, or a specific format, return just that. Omit extra commentary and formatting. Do not repeat data the user asks you to withhold.',
         ].join('\n'),
         maxProviderRetries: options.demo ? 0 : 2,
         ...(view.provider.fastModel ? { compactionModel: view.provider.fastModel } : {}),

@@ -65,6 +65,9 @@ test('core exercises SDK SSE, real file, summary usage, SQLite and no-reread; no
   assert.deepEqual(snapshots.map(body => stats(body).names), [['read_file'], ['read_file'], [], ['read_file']]);
   assert.ok(snapshots.every(body => !body.includes(key) && !body.includes('helm-eval-')
     && !body.includes(JSON.stringify(homedir()).slice(1, -1)) && Buffer.byteLength(body) <= limits.bytes));
+  const system = JSON.parse(snapshots[0]!).messages[0];
+  assert.equal(system.role, 'system');
+  assert.match(system.content, /Honor exact output constraints/);
   assert.ok(!snapshots[0]!.includes(task.answer));
   assert.ok(snapshots[1]!.includes(task.answer) && snapshots[2]!.includes(task.answer));
   assert.ok(snapshots[3]!.includes(task.answer) && !snapshots[3]!.includes('CANARY='));
