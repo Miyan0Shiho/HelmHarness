@@ -165,3 +165,9 @@ export { AssistantMessageSchema, FinishReasonSchema, ToolCallSchema, assertAssis
 export { collectHistoricalToolCallIds, validateToolCalls } from './loop/tool-validation.js';
 export type { ToolValidationResult, ValidatedToolCall } from './loop/tool-validation.js';
 export { normalizeToolResult } from './loop/tool-result.js';
+export { observe } from './diagnostics.js';
+export type {
+  TraceScope, EvidenceClass, DiagnosticPort, EvidenceEncoder,
+  TraceFieldsFactory, TransportObserver, ProtocolIssue,
+} from './diagnostics.js';
+export { observeModel } from './provider/observe.js';

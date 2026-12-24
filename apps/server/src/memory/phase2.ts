@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { noteMemory } from './model.ts';
 import { loadPrompt } from './prompts.ts';
 import { redactSecrets, utf8Bytes } from './redact.ts';
 import { MemoryStore, diffItems, hashText, type Phase2Item } from './store.ts';
@@ -47,6 +49,8 @@ export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status>
 
   const owner = store.claimPhase2(scope, config.leaseSeconds);
   if (owner === null) return 'busy';
+  const diagnostic = { phase: 'consolidate' as const, operationId: randomUUID(), sources: outputs.map((output) => output.sessionId) };
+  let attempted = false;
   try {
     if (deps.signal.aborted) {
       store.failPhase2(scope, owner, 'Aborted before consolidation.', 60);
@@ -58,7 +62,9 @@ export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status>
       return 'updated';
     }
     const diff = diffItems(store.baselineItems(scope), items);
+    attempted = true;
     const reply = await deps.model.complete({
+      ...(deps.model.diagnostics ? { diagnostic } : {}),
       system: loadPrompt('consolidation'),
       user: buildPhase2Input({ scope, diff, previous: current?.text ?? null, outputs, notes }),
       signal: deps.signal,
@@ -68,8 +74,10 @@ export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status>
     const problem = validateSummary(text, diff.removed, limitBytes);
     if (problem !== null) throw new Error('Rejected consolidation: ' + problem);
     store.finishPhase2Success(scope, owner, { text, signature, items });
+    noteMemory(deps.model, diagnostic, 'stored');
     return 'updated';
   } catch (error) {
+    if (attempted) noteMemory(deps.model, diagnostic, 'failed');
     store.failPhase2(
       scope,
       owner,

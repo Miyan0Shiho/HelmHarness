@@ -14,6 +14,7 @@ import type {
   ToolCall,
 } from '../domain/messages.js';
 import { base64DecodedBytes, renderToolContentText } from '../domain/tool-content.js';
+import type { ProtocolIssue, TransportObserver } from '../diagnostics.js';
 import { ProviderError, isAbortError } from '../domain/errors.js';
 import { assertAssistantMessage } from '../domain/assistant-turn.js';
 import {
@@ -162,6 +163,13 @@ interface ToolAccumulator {
   argumentsText: string;
 }
 
+function validating<T>(observer: TransportObserver | undefined, issue: ProtocolIssue, run: () => T): T {
+  try { return run(); } catch (error) {
+    observer?.issue(issue);
+    throw error;
+  }
+}
+
 export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider {
   const parsedConfig = ConfigSchema.parse(config);
   const client = new OpenAI({
@@ -186,8 +194,12 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
     id: 'deepseek-chat-completions',
     capabilities: capabilitiesFor(settings),
     async *stream(request, options): AsyncIterable<ProviderEvent> {
-      const params = buildParams(request, settings, imageInputEnabled(request.model, settings));
-      assertWireLimits(params, settings);
+      const { observer } = options;
+      const params = validating(observer, 'preflight', () => {
+        const built = buildParams(request, settings, imageInputEnabled(request.model, settings));
+        assertWireLimits(built, settings);
+        return built;
+      });
       let content = '';
       let reasoning = '';
       let usage: TokenUsage | null = null;
@@ -196,8 +208,26 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
 
       let stream;
       try {
-        stream = await client.chat.completions.create(params, { signal: options.signal });
+        // A scoped fetch sees SDK resends as separate dispatches. Never inspect
+        // auth headers, URLs, transport error text or response bodies here.
+        const transport = parsedConfig.fetch ?? globalThis.fetch;
+        const scopedClient = !observer ? client : client.withOptions({
+          fetch: async (input, init) => {
+            observer.dispatch(init?.body);
+            try {
+              const response = await transport(input, init);
+              observer.headers(response.status);
+              return response;
+            } catch (error) {
+              observer.failed(init?.signal?.aborted === true);
+              throw error;
+            }
+          },
+        });
+        stream = await scopedClient.chat.completions.create(params, { signal: options.signal });
       } catch (error) {
+        observer?.issue(error instanceof APIConnectionTimeoutError ? 'timeout'
+          : error instanceof APIConnectionError ? 'network' : 'http');
         throw mapProviderError(error, options.signal);
       }
 
@@ -206,7 +236,8 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
           if (options.signal.aborted) {
             throw new ProviderError('provider_aborted', 'Provider request was aborted');
           }
-          const chunk = parseChunk(raw);
+          observer?.frame();
+          const chunk = validating(observer, 'invalid_frame', () => parseChunk(raw));
           if (chunk.usage !== null && chunk.usage !== undefined) {
             usage = toUsage(chunk.usage);
             yield { type: 'usage', usage };
@@ -228,6 +259,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
                 delta.tool_calls.length > 0) ||
               (choice.finish_reason !== null && choice.finish_reason !== undefined)
             ) {
+              observer?.issue('after_finish');
               throw new ProviderError(
                 'provider_protocol',
                 'Provider sent content after finish_reason',
@@ -249,7 +281,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
             yield { type: 'reasoning', delta: delta.reasoning_content };
           }
           for (const part of delta.tool_calls ?? []) {
-            accumulateToolCall(toolCalls, part);
+            validating(observer, 'tool_delta', () => accumulateToolCall(toolCalls, part));
             const current = toolCalls.get(part.index);
             const argDelta = part.function?.arguments ?? undefined;
             const nameDelta = part.function?.name ?? current?.name ?? undefined;
@@ -266,6 +298,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
           }
           if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
             finish = mapFinishReason(choice.finish_reason);
+            observer?.finish(choice.finish_reason);
           }
         }
       } catch (error) {
@@ -276,13 +309,14 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
         throw new ProviderError('provider_aborted', 'Provider request was aborted');
       }
       if (finish === null) {
+        observer?.issue('no_finish');
         throw new ProviderError(
           'provider_protocol',
           'Provider stream ended without a finish_reason',
         );
       }
 
-      const calls = finalizeToolCalls(toolCalls);
+      const calls = finalizeToolCalls(toolCalls, observer);
       const message: AssistantMessage = {
         role: 'assistant',
         content,
@@ -290,7 +324,9 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
         toolCalls: calls,
         finishReason: finish,
       };
-      const validated = assertAssistantMessage(message);
+      const validated = validating(observer,
+        (calls.length > 0) !== (finish === 'tool_calls') ? 'finish_conflict' : 'invalid_terminal',
+        () => assertAssistantMessage(message));
       yield { type: 'turn', message: validated, usage };
     },
   };
@@ -551,23 +587,26 @@ function accumulateToolCall(
   }
 }
 
-function finalizeToolCalls(acc: Map<number, ToolAccumulator>): ToolCall[] {
+function finalizeToolCalls(acc: Map<number, ToolAccumulator>, observer?: TransportObserver): ToolCall[] {
   const entries = [...acc.entries()].sort(([left], [right]) => left - right);
   const calls: ToolCall[] = [];
   for (const [index, current] of entries) {
     if (current.id === null || current.id === '') {
+      observer?.issue('missing_tool_id');
       throw new ProviderError(
         'provider_protocol',
         `Provider sent tool call index ${index} without an id`,
       );
     }
     if (current.name === null || current.name === '') {
+      observer?.issue('missing_tool_name');
       throw new ProviderError(
         'provider_protocol',
         `Provider sent tool call "${current.id}" without a name`,
       );
     }
     if (current.argumentsText.trim() === '') {
+      observer?.issue('missing_arguments');
       throw new ProviderError(
         'provider_protocol',
         `Provider sent tool call "${current.name}" without arguments`,
@@ -576,6 +615,7 @@ function finalizeToolCalls(acc: Map<number, ToolAccumulator>): ToolCall[] {
     try {
       JSON.parse(current.argumentsText);
     } catch {
+      observer?.issue('incomplete_arguments');
       throw new ProviderError(
         'provider_protocol',
         `Provider sent incomplete JSON arguments for tool "${current.name}"`,

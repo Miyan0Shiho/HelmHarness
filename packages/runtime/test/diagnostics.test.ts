@@ -1,0 +1,176 @@
+import { describe, expect, it } from 'vitest';
+import type { TraceFields, TraceKind } from '@helmharness/contracts';
+import type { DiagnosticPort, EvidenceEncoder, TraceScope } from '../src/diagnostics.js';
+import { ProviderError } from '../src/domain/errors.js';
+import type { Provider, ProviderRequest } from '../src/ports/provider.js';
+import { createDeepSeekProvider } from '../src/provider/deepseek.js';
+import { observeModel } from '../src/provider/observe.js';
+import { createRuntime } from '../src/runtime.js';
+import { contentChunk, finishChunk, reasoningChunk, toolDeltaChunk, usageChunk } from './support/chat-fixture.js';
+import { MemoryStore } from './support/memory-store.js';
+import { ScriptedTools } from './support/scripted-tools.js';
+
+const mask = (value: string) => 'redacted-' + value.length;
+const encoder: EvidenceEncoder = { ref: mask, tool: mask, model: mask, text: (_, value) => ({ size: value.length }) };
+function capture() {
+  const rows: { scope: TraceScope; kind: TraceKind; fields: TraceFields }[] = [];
+  const port: DiagnosticPort = {
+    record(scope, kind, fields) { rows.push({ scope, kind, fields: fields(encoder) }); },
+  };
+  return {
+    port, rows,
+    select: (kind: TraceKind) => rows.filter(row => row.kind === kind),
+    last: () => rows.findLast(row => row.kind === 'provider.finished')?.fields,
+  };
+}
+const request: ProviderRequest = {
+  model: 'fake-model', instructions: 'PRIVATE-INSTRUCTIONS', tools: [],
+  messages: [{ role: 'user', content: 'PRIVATE-QUESTION' }],
+};
+const meta = { sessionId: 's', runId: 'r', purpose: 'answer' as const, step: 1, modelCallId: 'c' };
+function response(...chunks: unknown[]) {
+  const stream = [...chunks.map((part) => 'data: ' + JSON.stringify(part)), 'data: [DONE]', ''].join('\n\n');
+  return new Response(stream, { headers: { 'Content-Type': 'text/event-stream', 'x-sensitive': 'PRIVATE-HEADER' } });
+}
+function fake(fetch: typeof globalThis.fetch, config: { maxRetries?: number; maxRequestBytes?: number } = {}) {
+  return createDeepSeekProvider({ apiKey: 'PRIVATE-SECRET', baseURL: 'http://invalid.example/v1', fetch, ...config });
+}
+const normal = [contentChunk('hello'), finishChunk('stop'), usageChunk(100, 23)];
+const half = [
+  reasoningChunk('PRIVATE-REASONING'), toolDeltaChunk(0, { id: 'x', name: 'write_file', arguments: '{"PRIVATE-BROKEN":' }),
+  finishChunk('length'), usageChunk(100, 23),
+];
+async function run(provider: Provider, controller = new AbortController()) {
+  const cap = capture();
+  let failed = false;
+  try {
+    for await (const _event of observeModel(cap.port, meta, provider, request, controller.signal)) { /* consume */ }
+  } catch { failed = true; }
+  return { ...cap, failed };
+}
+
+describe('per-attempt trace contract', () => {
+  it.each([
+    { label: 'stop', frames: normal, issue: null, finish: 'stop', state: 'settled', total: 123 },
+    { label: 'length', frames: [contentChunk('half'), finishChunk('length'), usageChunk(100, 23)],
+      issue: null, finish: 'length', state: 'settled', total: 123 },
+    { label: 'half a tool', frames: half, issue: 'incomplete_arguments', finish: 'length', state: 'provisional', total: 123 },
+    { label: 'missing finish', frames: [contentChunk('hi'), usageChunk(100, 23)], issue: 'no_finish',
+      finish: null, state: 'provisional', total: 123 },
+    { label: 'conflict with tools', frames: [finishChunk('tool_calls'), usageChunk(100, 23)], issue: 'finish_conflict',
+      finish: 'tool_calls', state: 'provisional', total: 123 },
+    { label: 'missing usage', frames: [contentChunk('hello'), finishChunk('stop')], issue: null,
+      finish: 'stop', state: 'missing', total: null },
+    { label: 'two equal reports', frames: [...normal, usageChunk(100, 23)], issue: null,
+      finish: 'stop', state: 'settled', total: 123 },
+    { label: 'two different reports', frames: [...normal, usageChunk(100, 24)], issue: null,
+      finish: 'stop', state: 'conflicting', total: null },
+    { label: 'late frame', frames: [...normal, contentChunk('late')], issue: 'after_finish',
+      finish: 'stop', state: 'provisional', total: 123 },
+  ])('$label', async ({ frames, issue, finish, state, total }) => {
+    const cap = await run(fake(async () => response(...frames)));
+    expect(cap.failed).toBe(issue !== null);
+    for (const kind of ['model.requested', 'provider.attempted', 'transport.dispatched', 'transport.headers',
+      'provider.finished'] as const) expect(cap.select(kind)).toHaveLength(1);
+    expect(cap.last()).toMatchObject({ validTerminal: issue === null, status: 200, issue, finish,
+      usageState: state, usage: total === null ? null : { totalTokens: total } });
+    expect(cap.select('transport.dispatched')[0]?.fields['bytes']).toBeGreaterThan(0);
+    expect(JSON.stringify(cap.rows)).not.toContain('PRIVATE-');
+  });
+
+  it('keeps a partial tool out of durable history even when usage arrived', async () => {
+    const cap = capture();
+    const tools = new ScriptedTools();
+    const store = new MemoryStore();
+    const runtime = createRuntime({
+      provider: fake(async () => response(...half)), tools, store, diagnostics: cap.port,
+      config: { model: 'fake', maxProviderRetries: 0 },
+    });
+    try {
+      const handle = await runtime.submit({ sessionId: 's', requestId: 'req', text: 'hello' });
+      expect((await handle.done).status).toBe('failed');
+      expect(store.eventsOfType('message.assistant')).toHaveLength(0);
+      expect(store.eventsOfType('tool.started')).toHaveLength(0);
+      expect(cap.last()).toMatchObject({ slots: [{ index: 0, argumentChars: 18 }], usageState: 'provisional' });
+      expect(JSON.stringify(cap.rows)).not.toContain('PRIVATE-');
+    } finally { await runtime.close(); }
+  });
+
+  it('separates preflight, network failure, HTTP failure and cancellation', async () => {
+    const short = await run(fake(async () => response(...normal), { maxRequestBytes: 1 }));
+    expect(short.last()).toMatchObject({ issue: 'preflight', usageState: 'notDispatched', dispatches: 0 });
+    const net = await run(fake(async () => { throw new TypeError('PRIVATE-SECRET'); }));
+    expect(net.last()).toMatchObject({ issue: 'network', dispatches: 1, usageState: 'missing' });
+    expect(net.select('transport.failure')[0]?.fields).toMatchObject({ remoteAccepted: null });
+    const http = await run(fake(async () => new Response('PRIVATE-BODY', { status: 429 })));
+    expect(http.last()).toMatchObject({ issue: 'http', status: 429, usageState: 'missing' });
+    const controller = new AbortController();
+    const cancelled = await run(fake(async () => { controller.abort(); return response(...normal); }), controller);
+    expect(cancelled.last()).toMatchObject({ issue: 'cancelled', validTerminal: false });
+    expect(JSON.stringify([net.rows, http.rows, cancelled.rows])).not.toContain('PRIVATE-');
+  });
+
+  it('closes an attempt after usage followed by a broken SSE stream', async () => {
+    let count = 0;
+    const cap = await run(fake(async () => new Response(new ReadableStream({
+      pull(controller) {
+        if (count++ === 0) controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(usageChunk(100, 23)) + '\n\n'));
+        else controller.error(new Error('PRIVATE-IO'));
+      },
+    }), { headers: { 'Content-Type': 'text/event-stream' } })));
+    expect(cap.failed).toBe(true);
+    expect(cap.last()).toMatchObject({ status: 200, usageState: 'provisional', validTerminal: false });
+  });
+
+  it('distinguishes an SDK retry from a second logical call', async () => {
+    let hits = 0;
+    const cap = await run(fake(async () => hits++ === 0
+      ? new Response('', { status: 503, headers: { 'retry-after-ms': '1' } }) : response(...normal), { maxRetries: 1 }));
+    const dispatches = cap.select('transport.dispatched');
+    expect(cap.select('provider.attempted')).toHaveLength(1);
+    expect(dispatches).toHaveLength(2);
+    expect(dispatches[1]?.fields['retryOf']).toBe(dispatches[0]?.scope.dispatchId);
+    expect(cap.select('transport.headers').map(row => row.fields['status'])).toEqual([503, 200]);
+    expect(cap.last()).toMatchObject({ dispatches: 2, usageState: 'settled' });
+  });
+
+  it('runtime retries preserve the logical id and start fresh attempts', async () => {
+    const cap = capture();
+    let entered = 0;
+    const runtime = createRuntime({
+      provider: { id: 'custom', async *stream() {
+        if (entered++ === 0) throw new ProviderError('provider_network', 'failure', { retriable: true });
+        yield { type: 'turn', message: {
+          role: 'assistant', finishReason: 'stop', content: 'ok', reasoning: '', toolCalls: [],
+        }, usage: null };
+      } },
+      tools: new ScriptedTools(), store: new MemoryStore(), diagnostics: cap.port,
+      config: { model: 'fake', maxProviderRetries: 1 },
+    });
+    try {
+      const handle = await runtime.submit({ sessionId: 's', requestId: 'r', text: 'test' });
+      expect((await handle.done).status).toBe('completed');
+      const attempts = cap.select('provider.attempted');
+      expect(cap.select('model.requested')).toHaveLength(1);
+      expect(attempts.map(row => row.fields['retryOfIndex'])).toEqual([null, 0]);
+      expect(attempts[0]?.scope.modelCallId).toBe(attempts[1]?.scope.modelCallId);
+      expect(attempts[0]?.scope.attemptId).not.toBe(attempts[1]?.scope.attemptId);
+      expect(cap.select('transport.dispatched')).toHaveLength(0);
+    } finally { await runtime.close(); }
+  });
+
+  it('does not change a wire byte or the emitted events when storage throws', async () => {
+    const bodies: unknown[] = [];
+    const provider = fake(async (_url, init) => { bodies.push(init?.body); return response(...normal); });
+    const broken: DiagnosticPort = { record() { throw new Error('full'); } };
+    const outputs = [];
+    for (const port of [undefined, broken]) {
+      const events = [];
+      for await (const event of observeModel(port, meta, provider, request, new AbortController().signal)) events.push(event);
+      outputs.push(events);
+    }
+    expect(outputs[0]).toEqual(outputs[1]);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toBe(bodies[1]);
+  });
+});

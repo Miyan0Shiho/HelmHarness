@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import type { DiagnosticPort, TraceScope } from './diagnostics.js';
+import { observeModel } from './provider/observe.js';
 import type {
   ApprovalDecision,
   ApprovalRequest,
@@ -148,6 +151,7 @@ export type RuntimeEventListener = (event: StoredRuntimeEvent) => void;
 export interface RuntimeDeps {
   readonly store: Store;
   readonly provider: Provider;
+  readonly diagnostics?: DiagnosticPort;
   readonly tools: ToolRegistry;
   readonly instructions?: InstructionSource;
   readonly hooks?: LifecycleHookPort;
@@ -184,6 +188,7 @@ interface PendingApproval {
 }
 
 interface ActiveRun {
+  currentStep?: number;
   readonly runId: string;
   readonly sessionId: string;
   readonly requestId: string;
@@ -205,6 +210,8 @@ interface ActiveRun {
 }
 
 interface CompactionEventState {
+  readonly triggerRunId?: string;
+  readonly triggerStep?: number | null;
   readonly compactionId: string;
   readonly sessionId: string;
   readonly requestId: string;
@@ -228,6 +235,7 @@ type ContextBudget = ContextBudgetSnapshot;
 export class AgentRuntime {
   private readonly store: Store;
   private readonly provider: Provider;
+  private readonly diagnostics: DiagnosticPort | undefined;
   private readonly tools: ToolRegistry;
   private readonly instructions: InstructionSource | undefined;
   private readonly hooks: LifecycleHookPort | undefined;
@@ -251,6 +259,7 @@ export class AgentRuntime {
   constructor(deps: RuntimeDeps) {
     this.store = deps.store;
     this.provider = deps.provider;
+    this.diagnostics = deps.diagnostics;
     this.tools = deps.tools;
     this.instructions = deps.instructions;
     this.hooks = deps.hooks;
@@ -727,6 +736,7 @@ export class AgentRuntime {
     const existingToolCallIds = collectHistoricalToolCallIds(history);
 
     for (let step = 0; step < this.config.maxSteps; step += 1) {
+      run.currentStep = step;
       if (run.stopRequested) {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
         return;
@@ -959,7 +969,7 @@ export class AgentRuntime {
     let summary: string;
     try {
       summary = await this.summarizeForCompaction(
-        run.abort.signal,
+        state,
         plan.prefix,
         plan.priorSummary,
       );
@@ -1057,6 +1067,8 @@ export class AgentRuntime {
     return {
       compactionId,
       sessionId: run.sessionId,
+      triggerRunId: run.runId,
+      triggerStep: run.currentStep ?? null,
       requestId: `auto:${run.runId}`,
       // The run's controller is the single cancellation owner: cancelling the
       // run aborts the summary call as well.
@@ -1102,12 +1114,16 @@ export class AgentRuntime {
     request: ProviderRequest,
     telemetry: { readonly step: number; readonly budget: ContextBudget },
   ): Promise<{ readonly message: AssistantMessage }> {
+    const modelCallId = randomUUID();
     for (let attempt = 0; ; attempt += 1) {
       const startedAt = this.clock.now();
       let terminal: AssistantMessage | null = null;
       let usage: import('./domain/messages.js').TokenUsage | null = null;
       let emittedOutput = false;
-      const iterator = this.provider.stream(request, { signal: run.abort.signal })[Symbol.asyncIterator]();
+      const iterator = observeModel(this.diagnostics, {
+        sessionId: run.sessionId, runId: run.runId, step: telemetry.step, purpose: 'answer',
+        modelCallId, attemptIndex: attempt, reserve: telemetry.budget.availableInputTokens,
+      }, this.provider, request, run.abort.signal)[Symbol.asyncIterator]();
 
       try {
         while (true) {
@@ -1883,7 +1899,7 @@ export class AgentRuntime {
       });
 
       const summary = await this.summarizeForCompaction(
-        state.abort.signal,
+        state,
         plan.prefix,
         plan.priorSummary,
       );
@@ -1982,33 +1998,44 @@ export class AgentRuntime {
   }
 
   private async summarizeForCompaction(
-    signal: AbortSignal,
+    state: CompactionEventState,
     prefix: readonly HistoryMessage[],
     priorSummary: string | null,
   ): Promise<string> {
+    let segment = 0;
+    const signal = state.abort.signal;
+    const scope: TraceScope = {
+      sessionId: state.sessionId, runId: state.triggerRunId ?? null,
+      step: state.triggerStep ?? null, compactionId: state.compactionId,
+    };
     return summarizeBounded({
       prefix,
       priorSummary,
       config: this.config.compaction,
       maxInputTokens: this.summaryInputBudget(),
       signal,
-      summarize: (messages) => this.summarizeOne(signal, messages),
+      summarize: (messages) => this.summarizeOne(signal, messages, scope, segment++),
     });
   }
 
   private async summarizeOne(
     signal: AbortSignal,
     messages: readonly ModelMessage[],
+    scope: TraceScope,
+    segment: number,
   ): Promise<string> {
     let terminal: AssistantMessage | null = null;
-    for await (const event of this.provider.stream(
+    for await (const event of observeModel(
+      this.diagnostics, {
+        ...scope, purpose: 'summary', modelCallId: randomUUID(), segment, reserve: this.summaryInputBudget(),
+      }, this.provider,
       {
         model: this.config.compactionModel ?? this.config.model,
         instructions: this.config.compaction.summaryInstructions,
         messages,
         tools: [],
       },
-      { signal },
+      signal,
     )) {
       if (event.type === 'turn') {
         if (terminal !== null) {
@@ -2397,5 +2424,3 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
     signal.addEventListener('abort', onAbort, { once: true });
   });
 }
-
-

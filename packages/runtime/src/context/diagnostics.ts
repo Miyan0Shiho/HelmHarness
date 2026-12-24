@@ -1,0 +1,105 @@
+import type { TraceFields } from '@helmharness/contracts';
+import type { EvidenceClass, EvidenceEncoder } from '../diagnostics.js';
+import type { AssistantMessage, ModelMessage, ToolCall } from '../domain/messages.js';
+import type { ProviderRequest } from '../ports/provider.js';
+import { estimateTokens } from '../internal/estimate.js';
+
+/** Ordered projections, never a dump of provider objects, message blocks or SDK parameters. */
+export function proposal(e: EvidenceEncoder, call: ToolCall): TraceFields {
+  return {
+    call: e.ref(call.id), tool: e.tool(call.name), arguments: e.text('arguments', call.argumentsJson),
+  };
+}
+
+export function assistant(e: EvidenceEncoder, message: AssistantMessage, category: EvidenceClass): TraceFields {
+  return {
+    content: e.text(category, message.content),
+    opaqueChars: message.reasoning.length,
+    calls: message.toolCalls.map((call) => proposal(e, call)),
+  };
+}
+
+export function describeMessage(e: EvidenceEncoder, m: ModelMessage, internal?: 'memory' | 'summary'): TraceFields {
+  switch (m.role) {
+    case 'assistant':
+      return { role: m.role, ...assistant(e, m, internal ?? 'assistant') };
+    case 'system':
+      return { role: m.role, content: e.text(internal ?? 'instructions', m.content) };
+    case 'user':
+    case 'tool':
+      return {
+        role: m.role,
+        content: e.text(internal ?? (m.role === 'user' ? 'user' : 'result'), m.content),
+        ...(m.role === 'tool' ? { call: e.ref(m.toolCallId), error: m.isError } : {}),
+        ...(m.contentBlocks?.length ? {
+          blocks: m.contentBlocks.map((block) => ({
+            type: block.type === 'image' ? 'image' : block.type === 'text' ? 'text' : 'resource',
+            version: e.ref(JSON.stringify(block)),
+          })),
+        } : {}),
+      };
+  }
+}
+
+export function describeRequest(
+  e: EvidenceEncoder, request: ProviderRequest, internal?: 'memory' | 'summary',
+): TraceFields {
+  return {
+    model: e.model(request.model),
+    instructions: e.text('instructions', request.instructions),
+    messages: request.messages.map((m) => describeMessage(e, m, internal)),
+    tools: request.tools.map((tool) => ({ tool: e.tool(tool.name), schema: e.ref(JSON.stringify(tool)) })),
+  };
+}
+
+function object(x: unknown): Record<string, unknown> {
+  return x && typeof x === 'object' && !Array.isArray(x) ? x as Record<string, unknown> : {};
+}
+function list(x: unknown): readonly unknown[] { return Array.isArray(x) ? x : []; }
+function str(x: unknown): string { return typeof x === 'string' ? x : ''; }
+function enumValue(x: unknown, allowed: readonly string[]): string | null {
+  return typeof x === 'string' && allowed.includes(x) ? x : null;
+}
+
+/** Observe exactly the serialized body given to the transport, not an inferred request.
+ * Never persist the whole body, its headers, base64 or private reasoning. */
+export function describeWire(e: EvidenceEncoder, body: unknown): TraceFields {
+  if (typeof body !== 'string') return { format: 'unavailable' };
+  const bytes = Buffer.byteLength(body);
+  if (bytes > 16 * 1024 * 1024) return { format: 'too_large', bytes };
+  let root: Record<string, unknown>;
+  try { root = object(JSON.parse(body)); } catch { return { format: 'unrecognized', bytes }; }
+  if (!Array.isArray(root.messages)) return { format: 'unrecognized', bytes };
+  return {
+    format: 'chat_completions', bytes, model: e.model(str(root.model)),
+    effort: enumValue(root.reasoning_effort, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
+    thinking: enumValue(object(root.thinking).type, ['enabled', 'disabled']),
+    maxOutputTokens: typeof root.max_tokens === 'number' && Number.isSafeInteger(root.max_tokens) ? root.max_tokens : null,
+    tools: list(root.tools).map((entry) => {
+      const fn = object(object(entry).function);
+      return { tool: e.tool(str(fn.name)), version: e.ref(JSON.stringify(fn)) };
+    }),
+    messages: root.messages.map((value: unknown) => {
+      const row = object(value);
+      const role = enumValue(row.role, ['system', 'assistant', 'user', 'tool']);
+      const reasoning = str(row.reasoning_content);
+      return {
+        role,
+        ...(typeof row.content === 'string'
+          ? { content: e.text('schema', row.content) }
+          : { parts: list(row.content).map((item) => {
+              const block = object(item);
+              return block.type === 'text' ? { type: 'text', text: e.text('schema', str(block.text)) }
+                : { type: block.type === 'image_url' ? 'image' : 'other', version: e.ref(JSON.stringify(block)) };
+            }) }),
+        ...(typeof row.tool_call_id === 'string' ? { call: e.ref(row.tool_call_id) } : {}),
+        ...(Array.isArray(row.tool_calls) ? { calls: row.tool_calls.map((item: unknown) => {
+          const call = object(item);
+          const fn = object(call.function);
+          return { call: e.ref(str(call.id)), tool: e.tool(str(fn.name)), arguments: e.text('schema', str(fn.arguments)) };
+        }) } : {}),
+        ...(reasoning ? { opaqueChars: reasoning.length, opaqueEstimate: estimateTokens(reasoning) } : {}),
+      };
+    }),
+  };
+}

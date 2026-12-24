@@ -67,5 +67,8 @@ export interface Provider {
   readonly id: string;
   /** Optional input capabilities; omitted means text only / unknown. */
   readonly capabilities?: ProviderCapabilities | undefined;
-  stream(request: ProviderRequest, options: { readonly signal: AbortSignal }): AsyncIterable<ProviderEvent>;
+  stream(request: ProviderRequest, options: {
+    readonly signal: AbortSignal;
+    readonly observer?: import('../diagnostics.js').TransportObserver;
+  }): AsyncIterable<ProviderEvent>;
 }

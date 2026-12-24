@@ -67,6 +67,11 @@ export interface MemorySessionSource {
 }
 
 export interface MemoryModelRequest {
+  readonly diagnostic?: {
+    readonly phase: 'extract' | 'consolidate';
+    readonly sources: readonly string[];
+    readonly operationId: string;
+  };
   readonly system: string;
   readonly user: string;
   readonly signal: AbortSignal;
@@ -74,6 +79,7 @@ export interface MemoryModelRequest {
 
 /** One auxiliary, tool-free model call. Implemented over the configured Provider. */
 export interface MemoryModel {
+  readonly diagnostics?: import('@helmharness/runtime').DiagnosticPort;
   complete(request: MemoryModelRequest): Promise<string>;
 }
 

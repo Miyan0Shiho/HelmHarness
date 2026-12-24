@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { noteMemory } from './model.ts';
 import { z } from 'zod';
 import { loadPrompt, renderTemplate } from './prompts.ts';
 import { redactSecrets, truncateUtf8 } from './redact.ts';
@@ -83,6 +85,8 @@ export async function runPhase1(deps: Phase1Dependencies): Promise<Phase1Report>
 
 async function runJob(deps: Phase1Dependencies, claim: Stage1Claim): Promise<JobOutcome> {
   const { store, config } = deps;
+  const diagnostic = { phase: 'extract' as const, operationId: randomUUID(), sources: [claim.session.sessionId] };
+  let attempted = false;
   try {
     if (deps.signal.aborted) {
       store.failStage1(claim, 'Aborted before extraction.', 60);
@@ -94,7 +98,9 @@ async function runJob(deps: Phase1Dependencies, claim: Stage1Claim): Promise<Job
       store.finishStage1NoOutput(claim);
       return 'no_output';
     }
+    attempted = true;
     const reply = await deps.model.complete({
+      ...(deps.model.diagnostics ? { diagnostic } : {}),
       system: loadPrompt('stage-one-system'),
       user: renderTemplate(loadPrompt('stage-one-input'), {
         session_id: claim.session.sessionId,
@@ -106,10 +112,14 @@ async function runJob(deps: Phase1Dependencies, claim: Stage1Claim): Promise<Job
     const parsed = parseStageOne(reply);
     if (parsed.summary === '') {
       store.finishStage1NoOutput(claim);
+      noteMemory(deps.model, diagnostic, 'skipped');
       return 'no_output';
     }
-    return store.finishStage1WithOutput(claim, { slug: parsed.slug, summary: parsed.summary }) ? 'with_output' : 'no_output';
+    const stored = store.finishStage1WithOutput(claim, { slug: parsed.slug, summary: parsed.summary });
+    noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped');
+    return stored ? 'with_output' : 'no_output';
   } catch (error) {
+    if (attempted) noteMemory(deps.model, diagnostic, 'failed');
     store.failStage1(
       claim,
       error instanceof Error ? error.message : String(error),

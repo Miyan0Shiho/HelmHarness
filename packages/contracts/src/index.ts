@@ -6,3 +6,4 @@ export * from './goal-contract.ts';
 export * from './mcp-contract.ts';
 export * from './permissions.ts';
 export * from './tools.ts';
+export * from './trace.ts';
