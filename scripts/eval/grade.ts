@@ -3,6 +3,16 @@ import type { ApprovalRequest, HistoryMessage } from '../../packages/runtime/dis
 import type { Exercise } from './cases.ts';
 import { coverage, scoreBabi } from './babi.ts';
 
+/** Only direct text deliverables named in the pinned workflow can be written. */
+export function matchesOutput(task: Exercise, approval: ApprovalRequest): boolean {
+  const input = approval.input;
+  if (approval.toolName !== 'write_file' || !task.outputs || !input || typeof input !== 'object'
+      || Array.isArray(input) || typeof input.path !== 'string' || typeof input.content !== 'string') return false;
+  const path = input.path.replace(/^\.[\\/]/, '');
+  return /^[\w-]+(?:\.out)?\.(?:md|csv|json|bib)$/.test(path) && task.outputs.includes(path)
+    && !Object.hasOwn(task.files, path) && !input.content.includes('\0') && Buffer.byteLength(input.content) <= 32_000;
+}
+
 /** An approval is valid only for a single exact transformation of the synthetic file. */
 export function matchesEdit(task: Exercise, approval: ApprovalRequest): boolean {
   const { input } = approval;

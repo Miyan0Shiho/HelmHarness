@@ -9,6 +9,9 @@ export const limits = {
   perCase: 4, bytes: 16_000, outputTokens: 512, retries: 0, timeoutMs: 30_000,
   reserveCny: 0.04, maxCases: 21,
 } as const;
+export const workflowLimits = {
+  ...limits, perCase: 8, bytes: 32_000, outputTokens: 2_048, reserveCny: 0.09, maxCases: 5,
+} as const;
 // Peak tariff, CNY per million tokens. This estimates charges, it cannot cap the provider's bill.
 export const pricing = {
   input: 2, cached: 0.04, output: 8, checked: '2026-12-24',
@@ -42,9 +45,20 @@ export class Budget {
   stopped: string | null = null;
 
   readonly paired: boolean;
-  constructor(mode: Mode, cases: number | { pairs: number }, recheck = false) {
+  readonly profile: typeof limits | typeof workflowLimits;
+  constructor(mode: Mode, cases: number | { pairs: number } | { workflows: number }, recheck = false) {
     this.mode = mode;
-    this.paired = typeof cases !== 'number';
+    this.paired = typeof cases !== 'number' && 'pairs' in cases;
+    if (typeof cases !== 'number' && 'workflows' in cases) {
+      if (recheck || !Number.isInteger(cases.workflows) || cases.workflows < 1 || cases.workflows > 4) {
+        throw new Error('Invalid workflow count');
+      }
+      this.profile = workflowLimits;
+      this.taskLimit = workflowLimits.perCase;
+      this.maxRequests = limits.perCase + cases.workflows * this.taskLimit;
+      return;
+    }
+    this.profile = limits;
     if (typeof cases !== 'number') {
       if (!Number.isInteger(cases.pairs) || cases.pairs < 1 || cases.pairs > 20) throw new Error('Invalid pair count');
       if (recheck) throw new Error('Recheck is only for baseline tasks');
@@ -80,7 +94,7 @@ export class Budget {
           .some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 0))
         || (usage.reasoningTokens !== undefined && usage.reasoningTokens > usage.completionTokens)
         || usage.promptTokens + usage.completionTokens !== usage.totalTokens
-        || usage.completionTokens > limits.outputTokens || usage.promptTokens < 1
+        || usage.completionTokens > this.profile.outputTokens || usage.promptTokens < 1
         || (hit !== undefined && hit > usage.promptTokens)
         || (miss !== undefined && miss > usage.promptTokens)
         || (hit !== undefined && miss !== undefined && hit + miss !== usage.promptTokens)) {
@@ -89,7 +103,7 @@ export class Budget {
     call.usage = usage;
     call.estimatedPeakCny = estimateCny(usage);
     this.estimatedPeakCny += call.estimatedPeakCny;
-    if (call.estimatedPeakCny > limits.reserveCny) this.stop('cost_reserve_exceeded');
+    if (call.estimatedPeakCny > this.profile.reserveCny) this.stop('cost_reserve_exceeded');
   }
 }
 
@@ -97,10 +111,10 @@ function record(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-export function stats(body: string) {
+export function stats(body: string, outputTokens: number = limits.outputTokens) {
   const data: unknown = JSON.parse(body);
   if (!record(data) || !Array.isArray(data.messages) || !data.messages.length
-      || data.model !== model || data.reasoning_effort !== 'low' || data.max_tokens !== limits.outputTokens
+      || data.model !== model || data.reasoning_effort !== 'low' || data.max_tokens !== outputTokens
       || data.stream !== true || !record(data.stream_options) || data.stream_options.include_usage !== true
       || !record(data.thinking) || data.thinking.type !== 'enabled'
       || !data.messages.every(message => record(message) && (typeof message.content === 'string' || message.content === null))
@@ -139,8 +153,8 @@ export function guardedProvider(options: {
         || body.includes(homedir().replaceAll('\\', '/'))) {
       budget.stop('private_input');
     }
-    if (Buffer.byteLength(body) > limits.bytes) budget.stop('body_limit');
-    const { names, sizes } = stats(body);
+    if (Buffer.byteLength(body) > budget.profile.bytes) budget.stop('body_limit');
+    const { names, sizes } = stats(body, budget.profile.outputTokens);
     if (names.some(name => !allowed.includes(name))) budget.stop('unexpected_tool');
     budget.admit(calls.length, options.taskId);
     const call: Call = { ...sizes, status: null, elapsedMs: 0, usage: null, estimatedPeakCny: null };
@@ -164,7 +178,7 @@ export function guardedProvider(options: {
   };
   const provider = createDeepSeekProvider({
     apiKey: 'verification-transport', baseURL: origin, reasoningEffort: 'low', maxRetries: 0,
-    maxOutputTokens: limits.outputTokens, timeoutMs: limits.timeoutMs, fetch,
+    maxOutputTokens: budget.profile.outputTokens, timeoutMs: limits.timeoutMs, fetch,
   });
   return {
     id: provider.id,

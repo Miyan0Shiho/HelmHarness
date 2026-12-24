@@ -24,7 +24,7 @@ export function cleanText(text: string, workspace: string, key: string) {
 export function buildTrace(input: {
   task: Exercise; workspace: string; key: string; history: readonly HistoryMessage[];
   calls: Call[]; tools: readonly ToolCallTrace[]; phase: string; summary: string | undefined;
-  editAfter: string | undefined; limit: number; transitionAt: number | undefined;
+  editAfter: string | undefined; limit: number; outputTokens?: number; transitionAt: number | undefined;
 }) {
   const { task, history, calls, phase } = input;
   const clean = (s: string) => cleanText(s, input.workspace, input.key);
@@ -97,7 +97,7 @@ export function buildTrace(input: {
     turns.push({ kind: 'assistant' as const, request, finish: m.finishReason, content: clean(m.content), actions });
   }
   if (input.limit > 1 && calls.length === input.limit && task.id !== 'core') observations.add('last_step');
-  if (calls.some(c => (c.usage?.completionTokens ?? 0) >= 0.9 * limits.outputTokens)) warnings.add('near_output_cap');
+  if (calls.some(c => (c.usage?.completionTokens ?? 0) >= 0.9 * (input.outputTokens ?? limits.outputTokens))) warnings.add('near_output_cap');
   if (calls.some(c => c.finishReason === 'length')) warnings.add('truncated');
   if (task.babi?.arm === 'files' && readRounds > 1) observations.add('sequential_reads');
   const last = history.at(-1);

@@ -18,6 +18,8 @@ export type Exercise = {
   onlyRead?: string;
   json?: boolean;
   babi?: Babi;
+  /** Pinned workflow outputs, resolved and graded separately from the answer fixtures. */
+  outputs?: string[];
 };
 const read = (path: string): Step => ({ name: 'read_file', input: { path } });
 const edit = (path: string, oldText: string, newText: string): Step => ({
@@ -170,6 +172,7 @@ export function baselineCases(): Exercise[] {
 }
 
 export function toolsFor(task: Exercise): string[] {
+  if (task.outputs) return ['list', 'glob', 'read_file', 'write_file'];
   if (task.babi) return task.babi.arm === 'files' ? ['read_file'] : [];
   if (task.id === 'core') return ['read_file'];
   return ['list', 'read_file', 'glob', 'grep', ...(task.edit ? ['edit'] : [])];

@@ -10,14 +10,14 @@ import type { HarnessService } from '../../apps/server/src/service-contract.ts';
 import { SettingsStore } from '../../apps/server/src/settings.ts';
 import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
 import { toolsFor, type Exercise } from './cases.ts';
-import { answerClass, grade, matchesEdit, validateRead } from './grade.ts';
+import { answerClass, grade, matchesEdit, matchesOutput, validateRead } from './grade.ts';
 import { replayTransport } from './replay.ts';
 import { buildTrace, type Trace } from './trace.ts';
 import { Budget, guardedProvider, limits, origin, projectBody, stats, type Call } from './transport.ts';
 
 const fakeKey = 'offline-key-never-transmit';
 
-function fixture(task: Exercise) {
+export function fixture(task: Exercise) {
   const base = realpathSync(tmpdir());
   const root = mkdtempSync(join(base, 'helm-eval-'));
   const workspace = join(root, 'workspace');
@@ -26,7 +26,8 @@ function fixture(task: Exercise) {
   mkdirSync(join(root, '.git'));
   mkdirSync(workspace);
   for (const [name, source] of Object.entries(task.files)) {
-    if (!/^[a-zA-Z0-9_-]+\.[a-zA-Z0-9]+$/.test(name)) throw new Error('Invalid fixture name');
+    if (!/^(?:[\w-]+\/)*[\w-]+\.[a-zA-Z0-9]+$/.test(name)) throw new Error('Invalid fixture name');
+    mkdirSync(dirname(join(workspace, name)), { recursive: true });
     writeFileSync(join(workspace, name), source, { flag: 'wx', mode: 0o600 });
   }
   return {
@@ -38,14 +39,15 @@ function fixture(task: Exercise) {
   };
 }
 
-async function openHost(dir: ReturnType<typeof fixture>, provider: Provider, task: Exercise, maxSteps: number, full = false) {
+export async function openHost(dir: ReturnType<typeof fixture>, provider: Provider, task: Exercise,
+    maxSteps: number, full = false, outputTokens: number = limits.outputTokens) {
   const { workspace, dataDir } = dir;
   const db = await openHarnessStore({ dataDir });
   try {
     const service = createHarnessService({
       store: db.store, dataDir, defaultWorkspace: workspace,
       settings: new SettingsStore({ dataDir, environment: {
-        HELMHARNESS_MAX_OUTPUT_TOKENS: String(limits.outputTokens),
+        HELMHARNESS_MAX_OUTPUT_TOKENS: String(outputTokens),
       } }),
       providerFactory: () => provider,
       ...(full ? {} : { toolAllowlist: toolsFor(task) }),
@@ -67,13 +69,14 @@ async function openHost(dir: ReturnType<typeof fixture>, provider: Provider, tas
 }
 
 type Decisions = { approvals: number; denials: number; unexpected: number };
-async function idle(service: HarnessService, sessionId: string, task: Exercise, decisions: Decisions, maxSteps: number) {
+export async function idle(service: HarnessService, sessionId: string, task: Exercise, decisions: Decisions, maxSteps: number) {
   const until = Date.now() + limits.timeoutMs * maxSteps + 10_000;
   while (Date.now() < until) {
     const view = await service.getSession({ sessionId });
     if (view.activity.kind === 'idle') return view;
     for (const req of view.approvals) {
-      const valid = matchesEdit(task, req) && decisions.approvals + decisions.denials === 0;
+      const valid = task.outputs ? matchesOutput(task, req)
+        : matchesEdit(task, req) && decisions.approvals + decisions.denials === 0;
       const approve = valid && !task.edit?.deny;
       if (!valid) decisions.unexpected++;
       if (approve) decisions.approvals++;
@@ -129,7 +132,7 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
   let transitionAt: number | undefined;
   try {
     const maxSteps = budget.limitFor(task.id);
-    let host = await openHost(dir, provider, task, maxSteps);
+    let host = await openHost(dir, provider, task, maxSteps, false, budget.profile.outputTokens);
     try {
       const { sessionId } = await host.service.createSession({ title: task.id });
       if (task.note) {
@@ -174,7 +177,7 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
             };
           } else {
             await host.close();
-            host = await openHost(dir, provider, task, maxSteps);
+            host = await openHost(dir, provider, task, maxSteps, false, budget.profile.outputTokens);
             view = await host.service.getSession({ sessionId });
           }
           if (!isDeepStrictEqual(before, view.messages)) failures.push('history_changed');
@@ -204,7 +207,7 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
           calls, tools: obs.runs.flatMap(run => run.tools), phase, summary: view.checkpoint?.summary,
           editAfter: editPath && readdirSync(workspace).includes(task.edit!.path)
             ? readFileSync(editPath, 'utf8') : undefined,
-          limit: maxSteps, transitionAt,
+          limit: maxSteps, transitionAt, outputTokens: budget.profile.outputTokens,
         }));
       }
       const last = view.messages.at(-1);
