@@ -7,6 +7,8 @@
 | 项目概览 | [README](../README.md) |
 | 失误复盘、有效要求与清理范围 | [重启前核对](work/restart-review.md) |
 | 当前状态和接续条件 | [当前工作](work/current.md) |
+| v0.6.0 长任务复盘的范围、顺序与验收 | [开发计划](work/v0.6.0-plan.md) · [诊断记录设计草案](work/v0.6.0-trace-contract.md) |
+| 日志缺口、逐步证据与可重复对照 | [现状审计](work/v0.6.0-observability-audit.md) · [离线命令](development.md) |
 | 核心验证、API 预算与试题判分 | [v0.6.0 P0 验收与任务基线](work/v0.6.0.md) |
 | 公开工作区任务、终态判分和安全约束 | [Harness-Bench](work/v0.6.0-harness-bench.md) |
 | 公开题对照、计分与逐题日志 | [bAbI 与执行复核](work/v0.6.0-evidence.md) |
