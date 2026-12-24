@@ -10,10 +10,10 @@ import { sha } from '../trace/format.mjs';
 
 const repo = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
 const opts = process.argv.slice(2).filter(v => v !== '--');
-if (opts.some(v => !/^--(out|packets)=.+/.test(v)) || opts.length !== new Set(opts.map(v => v.split('=')[0])).size)
-  throw new Error('Usage: node scripts/eval/run-trace-audit.mjs [--out=NEW_DIRECTORY] [--packets=PUBLIC_SAMPLES]');
+if (opts.some(v => !/^--(out|packets|historical)=.+/.test(v)) || opts.length !== new Set(opts.map(v => v.split('=')[0])).size)
+  throw new Error('Usage: node scripts/eval/run-trace-audit.mjs [--out=NEW_DIRECTORY] [--packets=PUBLIC_SAMPLES] [--historical=LOCKED_REPORTS]');
 const option = key => opts.find(v => v.startsWith('--' + key + '='))?.slice(key.length + 3);
-const packets = option('packets');
+const packets = option('packets'), historical = option('historical');
 const selected = resolve(option('out') ?? join(repo, 'output', 'trace-audit-' + randomUUID()));
 mkdirSync(dirname(selected), { recursive: true, mode: 0o700 });
 mkdirSync(selected, { recursive: false, mode: 0o700 });
@@ -52,6 +52,8 @@ for (const script of ['observability', 'long-session', 'tool-boundaries', 'effec
   run(script, [join(repo, 'scripts', 'eval', 'audit-' + script + '.ts'), '--trace-dir=' + captures,
     ...(script === 'handover' && packets ? ['--packets=' + resolve(packets)] : [])]);
 }
+if (historical) run('historical', [join(repo, 'scripts', 'eval', 'audit-historical.ts'),
+  '--trace-dir=' + captures, '--historical=' + resolve(historical)]);
 const stamp = JSON.parse(run('reconstruct', ['--permission', '--allow-fs-read=' + code, '--allow-fs-read=' + source,
   '--allow-fs-write=' + sealed, '--allow-fs-write=' + join(sealed, '*'), join(code, 'reconstruct.mjs'), source, sealed], true));
 assert.equal(stamp.restricted, true);
@@ -68,11 +70,22 @@ const labels = [
     .flatMap(n => ['long-' + n, 'fork-' + n]),
   ...[-1, 0, 1, 2].flatMap(n => ['mixed-' + n + '-approve', 'mixed-' + n + '-deny']),
   'handover-approved', 'handover-denied', ...(packets ? ['handover-complete'] : []),
+  ...(historical ? ['070', '074', '079', '251', '240', '246', '248', '250', '252', '253', '254', '015', '041',
+    '041-no-finish', '041-broken-args'].map(code => 'historical-' + code) : []),
 ];
 assert.deepEqual(verdict.cases.map(v => v.label).sort(), labels.sort(), 'Fixture coverage changed');
 assert.equal(verdict.errors.length, 0);
 assert.equal(verdict.indexHash, stamp.seal);
-const result = { source: 'offline', started: start, node: process.version, platform: process.platform,
+if (historical) {
+  const target = join(source, verdict.cases.find(v => v.label === 'historical-246').id);
+  const proof = join(root, 'packing.json');
+  run('packing', ['--permission', '--allow-fs-read=' + code, '--allow-fs-read=' + target, '--allow-fs-write=' + proof,
+    join(code, 'check-packing.mjs'), target, proof], true);
+  const data = JSON.parse(readFileSync(proof));
+  assert.deepEqual([data.possibilities, data.maximumPlaced, data.firstFitPlaced, data.strictlyBetterExists], [243, 3, 3, false]);
+  assert.equal(data.sourceHash, sha(readFileSync(target)));
+}
+const result = { source: 'offline', historical: !!historical, started: start, node: process.version, platform: process.platform,
   elapsedMs: Math.round(performance.now() - time), packets: !!packets, cases: verdict.cases.length, checks: verdict.checks,
   errors: 0, seal: stamp.seal, checked: sha(readFileSync(checks)), restricted: true };
 write(join(root, 'result.json'), JSON.stringify(result, null, 2) + '\n');

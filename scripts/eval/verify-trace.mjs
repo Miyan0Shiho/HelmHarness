@@ -188,6 +188,58 @@ function compareCase(id, label, d, c, bundle) {
       check('denial warning', d.anomalies.some(a => a.code === 'summary_conflicts_with_denial'), c.denyUpdate);
       check('guard appears on wire', c.wire.slice(8).every(r => r.hasLedgerMarker === assessment.quoted));
     }
+  } else if (label.startsWith('historical-')) {
+    check('event gaps', d.gaps, c.prefixOnly ? ['pending'] : []);
+    check('dispatch count', t.dispatches, c.prior.length);
+    check('valid turns', t.terminals, c.approved);
+    check('first body exactly archived length', c.actual[0], c.prior[0].bodyBytes);
+    check('settled', t.totalTokens, c.prior.filter(p => p.confirmed).reduce((n, p) => n + p.tokens, 0));
+    check('unsettled', t.provisionalTokens, c.prior.filter(p => !p.confirmed).reduce((n, p) => n + p.tokens, 0));
+    check('approvals', n.approvals, c.approvals);
+    check('receipts', n.receipts, c.tools.length);
+    check('executions', n.executed, c.tools.length);
+    check('changes', n.effects, c.changes.length);
+    check('distinct outputs', new Set(actions.flatMap(a => a.changes.map(v => v.pathId))).size, c.artifacts);
+    for (const [i, p] of c.prior.entries()) {
+      const r = q[i], a = r.tries[0];
+      check('single attempt ' + i, r.tries.length, 1);
+      check('offline boundary ' + i, a.dispatches[0].route, 'replay');
+      check('bytes ' + i, a.dispatches[0].bytes, c.actual[i]);
+      check('tokens ' + i, a.tokens, p.tokens);
+      if (p.confirmed) check('finish ' + i, a.finish, p.finish);
+    }
+    for (const [i, p] of c.tools.entries()) {
+      const a = actions[i];
+      check('name ' + i, a.tool, p.name);
+      check('result ' + i, a.error, p.error);
+      check('return size ' + i, a.bytes, p.bytes);
+      check('permission ' + i, a.approval, p.approval);
+      check('exact result in next input ' + i, a.nextReceiptQ, a.step + 2);
+      check('actual forwarding ' + i, a.nextReceiptBoundary, 'forwarded');
+    }
+    for (const [i, effect] of actions.flatMap(a => a.changes).entries()) {
+      check('content equals approved proposal ' + i, effect.match);
+      check('change bytes ' + i, effect.bytes, c.changes[i].bytes);
+      if (c.code === '246') {
+        const record = bundle.evidence.find(e => e.version === effect.artifact);
+        check('reviewed original ' + i, record?.publicText && sha(record.publicText), c.changes[i].sha256);
+      }
+    }
+    const last = q.at(-1).tries[0];
+    if (c.prefixOnly) {
+      check('pending, no guessed subtype', last.end, null);
+      check('uncertainty', t.pending, 1);
+      check('no paid terminal', last.issue, null);
+    } else if (c.code === '041') {
+      check('hypothetical subtype', last.issue, c.contrast === 'no-finish' ? 'no_finish' : 'incomplete_arguments');
+      check('no downstream proposal', actions.some(a => a.seq > q.at(-1).seq), false);
+    } else if (c.code === '253') {
+      check('valid length', last.terminal);
+      check('empty public text', last.stream.contentChars, 0);
+      check('output fully used', last.usage.completionTokens, last.dispatches[0].maxOutput);
+      check('opaque counter', last.usage.reasoningTokens, last.usage.completionTokens);
+      check('incomplete business result', d.runs.at(-1).error, 'INCOMPLETE_RESPONSE');
+    }
   } else if (label.startsWith('fork-')) {
     check('inherited', d.inherited);
     check('no new requests', t.attempts, c.additionalRequests);
