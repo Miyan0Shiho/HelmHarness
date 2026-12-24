@@ -4,13 +4,22 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { sha } from '../trace/format.mjs';
-const [batch, sealed, destination] = process.argv.slice(2);
+const [batch, sealed, destination, argument] = process.argv.slice(2);
 if (!batch || !sealed || !destination) throw new Error('Usage: node scripts/eval/verify-trace.mjs BATCH SEALED RESULTS.json');
 const read = path => readFileSync(path);
 const json = path => JSON.parse(read(path));
 const indexHash = sha(read(join(sealed, 'index.json')));
 assert.equal(indexHash, read(join(sealed, 'index.sha256')).toString('utf8').trim(), 'Unsealed analysis');
 const index = json(join(sealed, 'index.json'));
+assert.equal(index.version, 1);
+assert.ok(Array.isArray(index.cases) && index.cases.length > 0, 'Empty seal');
+if (argument != null) {
+  assert.equal(argument, '--seal=' + indexHash, 'Pinned seal mismatch');
+  assert.equal(index.restricted, true, 'Blind run must use filesystem isolation');
+  for (const file of ['format.mjs', 'diagnose.mjs', 'reconstruct.mjs']) {
+    assert.equal(index.modules[file], sha(readFileSync(new URL('../trace/' + file, import.meta.url))), 'Wrong reader ' + file);
+  }
+}
 const result = { indexHash, restricted: index.restricted, checks: 0, errors: [], cases: [] };
 const refs = tags => tags.filter(k => /^REF_\d{3}$/.test(k)).sort();
 const sorted = list => [...list].sort((a, b) => a - b);
@@ -236,6 +245,7 @@ function compareCase(id, label, d, c, bundle) {
 }
 const filenames = readdirSync(join(batch, 'controls')).sort();
 assert.deepEqual(index.cases.map(v => v.id).sort(), filenames);
+assert.deepEqual(readdirSync(join(batch, 'evidence')).sort(), filenames, 'Missing or extra exports');
 for (const item of index.cases) {
   assert.ok(/^[\da-f-]+\.json$/.test(item.id) && /^[\da-f]{64}$/.test(item.sourceHash));
   const { label, control, sha256 } = json(join(batch, 'controls', item.id));
