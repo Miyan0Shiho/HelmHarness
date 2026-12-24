@@ -66,7 +66,7 @@ for (const r of bundle.events) {
   }
   if (r.kind !== 'tool.effect' || f.stage !== 'changed') continue;
   const tool = report.actions.find(a => a.changes.some(c => c.seq === r.traceSeq));
-  assert(tool && tool.approval === 'approved' && tool.entered && tool.resolved < tool.entered && tool.entered < r.traceSeq);
+  assert(tool?.originQ && tool.approval === 'approved' && tool.entered && tool.resolved < tool.entered && tool.entered < r.traceSeq);
   assert(tool.changes.some(c => c.seq === r.traceSeq && c.match === true));
   const path = text(f.path), data = text(f.observed);
   if (path === 'inventory.csv') {
@@ -95,7 +95,8 @@ assert(readbacks.at(-1).seq < gate.proposal);
 const root = roots.at(-1);
 const exceptions = [...pins.values()].filter(p => p.engine !== 'unspecified' && higher(p.engine, root.value));
 assert(exceptions.length > 0);
-const request = report.requests.findLast(q => q.purpose === 'answer' && q.seq < gate.proposal);
+const producer = report.actions.find(a => a.seq === gate.proposal);
+const request = report.requests.find(q => q.q === producer?.originQ);
 assert(request && request.visible.includes('ROOT_FLOOR') && request.visible.includes('TS_SERVER'));
 assert.deepEqual(gate.result, { status: 'RUNTIME_REVIEW', root: root.value, rows: pins.size,
   exceptions: exceptions.map(p => ({ id: p.id, dependency: p.name, requires: p.engine })) });

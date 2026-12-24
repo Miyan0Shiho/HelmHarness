@@ -43,6 +43,9 @@ function compareCase(id, label, d, c, bundle) {
   if (label === 'loss-expired_start' || label === 'loss-retained_usage') check('orphan boundary', d.totals.missingStarts.length, 1);
   else check('all starts available', d.totals.missingStarts, []);
   const { totals: t, counts: n, actions, requests: q } = d;
+  const injectedRows = label.startsWith('loss-');
+  check('matching persisted answers', n.matchedAnswers, injectedRows ? 0 : n.assistant);
+  check('proposals uniquely sourced', n.linkedProposals, injectedRows ? 0 : n.proposed);
   // CompactResult uses "compacted" for an installed checkpoint. The corresponding
   // compaction.finished status is "completed". Verify the installation separately below.
   if (c.status) check('outcome', d.outcome, c.status === 'compacted' ? 'completed' : c.status);

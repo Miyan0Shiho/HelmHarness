@@ -352,3 +352,30 @@ test('compare only serial readbacks with the same prepared arguments, including 
   assert.equal(d.anomalies.filter(a => a.code === 'changed_receipt').length, 2);
   assert.equal(d.repeats.length, 2);
 });
+
+test('a proposal needs one unique matching answer, even if the adjacent request shares a step', () => {
+  const b = sample([miss, miss, miss, miss]);
+  const [q, attempt, end, proposal] = b.events;
+  const calls = [{ call: ref(52), tool: 'write_file', arguments: miss }];
+  for (const row of b.events) { row.modelCallId = q.modelCallId; row.step = q.step; }
+  attempt.kind = 'provider.attempted';
+  end.kind = 'provider.finished';
+  attempt.attemptId = end.attemptId = ref(51);
+  end.fields = { validTerminal: true, finish: 'tool_calls', output: { content: miss, calls } };
+  proposal.kind = 'journal.link';
+  proposal.fields = { type: 'message.assistant', finish: 'tool_calls', content: miss, calls };
+  const d = diagnose(b);
+  assert.equal(d.actions[0].originQ, 1);
+  assert.equal(d.requests[0].delivery.assistant, proposal.traceSeq);
+  assert.equal(diagnose(b, end.traceSeq).requests[0].delivery.state, 'no_journal_answer');
+  proposal.fields.calls = [{ ...calls[0], arguments: hit }];
+  const drift = diagnose(b);
+  assert.equal(drift.actions[0].originQ, null);
+  assert.deepEqual(drift.requests[0].delivery.changes, ['proposals']);
+  assert.equal(drift.anomalies[0].code, 'answer_differs');
+  proposal.modelCallId = ref(999);
+  proposal.fields.calls = calls;
+  const wrong = diagnose(b);
+  assert.equal(wrong.actions[0].originQ, null);
+  assert.equal(wrong.requests[0].delivery.state, 'no_journal_answer');
+});

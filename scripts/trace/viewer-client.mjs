@@ -64,6 +64,8 @@ export function mount(frame, analyse) {
     'model.requested': '构造请求', 'provider.attempted': '进入适配器', 'provider.finished': '适配器收口',
     'transport.blocked': '本地拦截', 'transport.failure': '传输异常',
     'transport.dispatched': 'SDK 派发', 'transport.forwarded': '守卫转发', 'transport.headers': '收到响应头',
+    answer_matched: '终态与业务消息一致', answer_differs: '终态与业务消息不同',
+    no_valid_end: '未见有效终态', unconfirmed_answer: '未见对应的有效终态', no_journal_answer: '未见助手消息入库',
     read_after_change: '写入前后读回不同', changed_receipt: '同一读取参数返回不同内容',
     same_size_new_version: '大小相同的不同文件版本', version_discontinuity: '写入前版本不连续',
     clock_regression: '时钟顺序异常', awaiting_approval: '等待审批',
@@ -248,8 +250,7 @@ export function mount(frame, analyse) {
   }
   function requestView(q) {
     const run = report.runs.find(r => r.run === q.run);
-    const related = report.actions.filter(a => a.run === q.run && a.step === q.step && a.seq > q.seq &&
-      q.purpose === 'answer' && (!report.requests[q.q] || a.seq < report.requests[q.q].seq));
+    const related = report.actions.filter(a => a.originQ === q.q);
     const budget = report.budgets.filter(b => b.q === q.q);
     const source = report.instructions.findLast(s => s.run === q.run && s.step === q.step && s.seq < q.seq);
     const messages = lookup.get(q.wire ?? q.seq)?.fields.messages ?? [];
@@ -266,7 +267,13 @@ export function mount(frame, analyse) {
         q.segment == null ? null : tag('分段索引 ' + q.segment)),
       ...q.tries.map(attemptView),
       !q.tries.length ? empty('目前只看到投影，没有看到适配器尝试。') : null,
-      related.length ? box('接下来的工具提案', row(related.map(actionLink))) : null,
+      q.delivery ? box('助手回复是否入库', row(flag(q.delivery.state),
+        q.delivery.terminal ? row('终态', link(q.delivery.terminal)) : null,
+        q.delivery.assistant ? row('助手消息', link(q.delivery.assistant), tag('J' + q.delivery.journal)) : null),
+        q.delivery.state === 'answer_matched'
+          ? p('同一请求的可核对正文版本、结束原因、工具提案及顺序一致。非正文部分只核对长度。')
+          : q.delivery.changes?.length ? p(q.delivery.changes.map(tr).join('、')) : null,
+        related.length ? line('已核实提案', row(...related.map(actionLink))) : null) : null,
       ...report.summaries.filter(s => s.requests.includes(q.q)).map(summaryView),
       budget.length ? box('输入预算 · 本地估算', ...budget.map(b => el(
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
@@ -289,7 +296,7 @@ export function mount(frame, analyse) {
   }
   function actionView(a) {
     const proposal = lookup.get(a.seq)?.fields.calls?.find(c => c.call === a.call);
-    const q = report.requests.findLast(q => q.purpose === 'answer' && q.run === a.run && q.step === a.step && q.seq < a.seq);
+    const q = a.originQ != null ? report.requests[a.originQ - 1] : null;
     const state = a.changes.length ? tag('已记录变化', 'green') : flag(a.disk);
     const written = a.changes.map(c => {
       const out = lookup.get(c.seq)?.fields.observed;
@@ -302,7 +309,7 @@ export function mount(frame, analyse) {
     const receipt = lookup.get(a.observedAt)?.fields.content;
     return [
       title('A' + (report.actions.indexOf(a) + 1) + '  /  ' + step(a.step), actionName(a), flag(a.execution), state),
-      row(q ? qLink(q.q) : null, link(a.seq), tag(a.tool), tag('J' + val(a.journal))),
+      row(q ? row(qLink(q.q), link(q.delivery.terminal), flag(a.originState)) : tag('无法核实发起请求'), link(a.seq), tag(a.tool), tag('J' + val(a.journal))),
       box('提案与决策', proposal ? referenced(proposal.arguments, '原始参数') : null,
         ...a.decisions.map(d => line(tr(d.stage), row(link(d.seq), flag(d.outcome), d.changed ? tag('参数有变动', 'amber') : null,
           d.source ? tag(tr(d.source)) : null, d.mode ? tag(tr(d.mode)) : null))),
@@ -397,6 +404,7 @@ export function mount(frame, analyse) {
       version_discontinuity: '写入前版本与上次记录的写入后版本不同。请核查恢复、外部修改与采集缺口。',
       forwarded_input_changed: '同一派发在 SDK 和转发层的可比字段发生变化。旧导出没有记录转换原因，请分别检查两条输入。',
       forwarding_conflict: '转发层声明与实际观测的差异不相符。',
+      answer_differs: '同一请求的终态与入库助手消息存在差异。已停止按时间或步号匹配提案，请对照两条事件。',
       changed_receipt: '两次已执行的读取，准备后的参数与路径相同，工具回执不同。期间没有匹配的文件变更记录。不能据此判断谁改了文件。',
       read_after_change: '同一路径、相同参数在文件变更前后产生了不同的回执。回执可能是节选，不能由此证明全部内容。',
       unlinked_effect: '记录到了文件版本变化，当前证据中缺少唯一对应的提案。请勿据此推断审批、变更原因或操作者。',
@@ -460,7 +468,7 @@ export function mount(frame, analyse) {
           version.matchesProposal ? 'green' : 'red') : null,
         ...version.interveningReads.map(r => line('其间读取', row(link(r.receipt), r.nextInput ? qLink(r.nextInput) : null,
           r.beforeProposal ? tag('回执先于新提案进入输入') : null))),
-        row('提案', link(version.proposal), version.approval ? row('审批', link(version.approval)) : null,
+        row(version.originQ ? row('来源', qLink(version.originQ)) : null, '提案', link(version.proposal), version.approval ? row('审批', link(version.approval)) : null,
           '执行', link(version.executor), version.receipt ? row('回执', link(version.receipt)) : null),
         info && detail(info)?.publicText != null ? referenced(info, '该版本内容') : null);
     };

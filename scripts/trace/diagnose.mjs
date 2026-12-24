@@ -268,6 +268,34 @@ function attemptDetails(entries, start, row, projected, reader) {
     output: reader.tags(v.output?.content), outputVersion: v.output?.content?.version };
 }
 
+// Correlate by invocation first, then verify the actual persisted answer.
+// Step proximity or a shared tool name is insufficient to identify a proposal.
+function answerReceipt(row, entries) {
+  if (row.purpose !== 'answer') return null;
+  const ends = entries.filter(e => e.kind === 'provider.finished' && e.fields.validTerminal);
+  const commits = entries.filter(e => e.kind === 'journal.link' && e.fields.type === 'message.assistant');
+  const terminal = ends.length === 1 ? ends[0] : null;
+  const durable = commits.length === 1 ? commits[0] : null;
+  const result = { terminal: seq(terminal), assistant: seq(durable), journal: durable?.journalSeq ?? null };
+  if (ends.length > 1 || commits.length > 1) return { ...result, state: 'ambiguous' };
+  if (!terminal) return { ...result, state: durable ? 'unconfirmed_answer' : 'no_valid_end' };
+  if (!durable) return { ...result, state: 'no_journal_answer' };
+  const output = terminal.fields.output;
+  const comparable = x => x?.content?.version && Array.isArray(x.calls) && x.calls.every(c =>
+    c.tool && c.call && c.arguments?.version);
+  if (!comparable(output) || !comparable(durable.fields)) return { ...result, state: 'unknown' };
+  const changes = [];
+  if (seq(terminal) <= seq(row) || seq(durable) <= seq(terminal)) changes.push('order');
+  if (!eq(row.runId, durable.runId) || row.runId !== terminal.runId || row.step !== durable.step || row.step !== terminal.step)
+    changes.push('scope');
+  if (output.content.version !== durable.fields.content.version) changes.push('content');
+  if (terminal.fields.finish !== durable.fields.finish) changes.push('finish');
+  const signature = v => JSON.stringify(v.calls.map(c => [c.call, c.tool, c.arguments.version]));
+  if (signature(output) !== signature(durable.fields)) changes.push('proposals');
+  if (output.opaqueChars !== durable.fields.opaqueChars) changes.push('opaque_length');
+  return { ...result, state: changes.length ? 'answer_differs' : 'answer_matched', changes };
+}
+
 function makeRequests(events, reader) {
   const origins = originIndex(events);
   const calls = group(events, row => row.modelCallId);
@@ -302,6 +330,7 @@ function makeRequests(events, reader) {
       compaction: row.compactionId, segment: row.fields.segment ?? null, origin, messages: row.fields.messages?.length ?? null,
       inputs: inputSources(row, origins), tries, visible: scan.visible, unavailable, instructions: reader.tags(row.fields.instructions),
       wire: seq(last), userInput: (row.fields.messages ?? []).filter(x => x.role === 'user').map(x => x.content?.version),
+      delivery: answerReceipt(row, connected),
       output: tries.at(-1)?.output ?? [], outputVersion: tries.at(-1)?.outputVersion ?? null,
     };
     outputs.push(item);
@@ -343,6 +372,7 @@ function actionsOf(events, reader, requests, scans) {
     if (row.fields.type !== 'message.assistant' || row.kind !== 'journal.link') continue;
     for (const p of row.fields.calls ?? []) proposals.push({ ...p, seq: seq(row), journal: row.journalSeq, step: row.step, run: row.runId });
   }
+  const producers = group(requests, r => r.delivery?.assistant);
   const index = group(proposals, p => key(p.run, p.call));
   const rows = [];
   for (const p of proposals) {
@@ -379,7 +409,11 @@ function actionsOf(events, reader, requests, scans) {
     const target = previousStage?.fields.targets?.find(t => eq(t.path?.version, path?.version));
     const disk = changes.length ? 'change_observed' : notStarted ? 'no_invocation'
       : capture.some(c => c.stage === 'checkpoint_error' || c.stage === 'uncaptured') || !end ? 'unknown' : 'no_change_recorded';
+    const origins = producers.get(p.seq) ?? [];
+    const producer = origins.length === 1 ? origins[0] : null;
     rows.push({ seq: p.seq, journal: p.journal, run: p.run, step: p.step, call: p.call, tool: p.tool,
+      originQ: producer?.delivery.state === 'answer_matched' ? producer.q : null,
+      originState: producer?.delivery.state ?? (origins.length ? 'ambiguous' : 'unknown'),
       proposed: reader.tags(p.arguments), proposedVersion: p.arguments.version, decisions,
       approval, prompted: seq(prompted), resolved: seq(resolution), approvalWaitMs: prompted && resolution
         ? Math.max(0, fields(resolution).at - fields(prompted).at) : null,
@@ -679,7 +713,7 @@ function fileHistory(actions, restores, requests, effects) {
       const matchPrevious = !prior || prior.after == null || change.before == null ? null : prior.after === change.before;
       const candidates = owners.get(change.seq) ?? [];
       const source = candidates.length === 1 ? candidates[0].action : null;
-      versions.push({ seq: change.seq, proposal: source?.seq, approval: source?.resolved, executor: source?.entered,
+      versions.push({ seq: change.seq, originQ: source?.originQ ?? null, proposal: source?.seq, approval: source?.resolved, executor: source?.entered,
         receipt: source?.observedAt, before: change.before, after: change.after, bytes: change.bytes,
         sameBytesDifferentVersion: !!prior && prior.bytes != null && prior.bytes === change.bytes && prior.after != null
           && change.after != null && prior.after !== change.after, continuous: matchPrevious, matchesProposal: source ? candidates[0].change.match : null,
@@ -789,6 +823,8 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     conflicts: e.fields.conflicts?.length ?? 0, matchesOriginal: e.fields.version != null
       ? actions.some(a => a.changes.some(c => c.entry === e.fields.entry && eq(c.before, e.fields.version))) : null }));
   const counts = {
+    matchedAnswers: count(requests, q => q.delivery?.state === 'answer_matched'),
+    linkedProposals: count(actions, a => a.originQ != null),
     assistant: business('message.assistant').length, proposed: actions.length, started: business('tool.started').length,
     executed: ofKind('tool.executing').length, returned: ofKind('tool.returned').length, receipts: business('tool.finished').length,
     approvals: business('approval.requested').length, denied: count(actions, a => a.approval === 'denied'),
@@ -826,6 +862,8 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)) });
   for (const r of changedReads) flag(r.changedBetween.length ? 'read_after_change' : 'changed_receipt', r.seq,
     [r.previous, ...r.changedBetween]);
+  for (const q of requests) if (q.delivery?.state === 'answer_differs')
+    flag('answer_differs', q.delivery.assistant, [q.seq, q.delivery.terminal]);
   for (const a of detached) flag('unlinked_attempt', a.first, a.events.slice(1));
   for (const file of files) for (const [i, v] of file.versions.entries()) {
     if (v.proposal == null) flag('unlinked_effect', v.seq);
