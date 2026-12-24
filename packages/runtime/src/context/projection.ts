@@ -1,5 +1,6 @@
 import type { CompactionCheckpoint } from '../domain/compaction.js';
 import type { HistoryMessage, ModelMessage, SystemMessage } from '../domain/messages.js';
+import { quoteTranscript } from './summary-evidence.js';
 
 export const SUMMARY_PREAMBLE =
   'Earlier conversation summary provided by HelmHarness. It replaces older turns in the model-visible history; the full transcript remains stored locally.';
@@ -18,7 +19,7 @@ export function buildModelMessages(
   if (checkpoint !== null && checkpoint.summary.trim() !== '') {
     const system: SystemMessage = {
       role: 'system',
-      content: `${SUMMARY_PREAMBLE}\n\n${checkpoint.summary}`,
+      content: `${SUMMARY_PREAMBLE}\n\n${quoteTranscript(checkpoint.summary)}`,
     };
     messages.push(system);
   }

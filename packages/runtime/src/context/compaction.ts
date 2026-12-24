@@ -1,4 +1,5 @@
 import type { CompactionCheckpoint, CompactionSkipReason } from '../domain/compaction.js';
+import { quoteTranscript } from './summary-evidence.js';
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
 import {
   estimateHistoryTokens,
@@ -172,7 +173,7 @@ export function planCompaction(
     cutIndex: selected.cutIndex,
     prefix: selected.prefix,
     retained: selected.retained,
-    priorSummary: checkpoint?.summary ?? null,
+    priorSummary: checkpoint ? quoteTranscript(checkpoint.summary) : null,
     estimatedTokensBefore: estimateMessagesTokens(beforeProjection, estimateOptions),
     // Conservative placeholder: a future summary has non-zero size; the
     // runtime computes the real after-size and rejects a non-shrinking summary.

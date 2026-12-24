@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { TraceFields } from '@helmharness/contracts';
 import type { DiagnosticPort, EvidenceEncoder } from '../src/diagnostics.js';
+import { buildModelMessages } from '../src/context/projection.js';
+import { planCompaction, DEFAULT_COMPACTION_CONFIG } from '../src/context/compaction.js';
+import type { HistoryMessage } from '../src/domain/messages.js';
 import { noteSummaryOutput, quoteTranscript } from '../src/context/summary-evidence.js';
 
 const mask = (s: string) => 'h_' + s.length;
@@ -47,6 +50,23 @@ describe('generated transcript boundaries', () => {
     const many = inspect((malformed + '\n').repeat(100));
     expect(many.claims).toHaveLength(32);
     expect(many.row['truncated']).toBe(true);
+  });
+
+  it('labels historical checkpoints during projection and rolling without altering stored history', () => {
+    const prior = { summary: transcript, checkpointId: 'cp', sessionId: 's', coveredMessages: 0,
+      cutIndex: 0, createdAt: 1, estimatedTokensBefore: 100, estimatedTokensAfter: 50 };
+    const history: HistoryMessage[] = [
+      { role: 'user', content: 'question'.repeat(800) },
+      { role: 'assistant', content: 'response', reasoning: '', toolCalls: [], finishReason: 'stop' },
+    ];
+    const rendered = buildModelMessages(history, prior);
+    expect(rendered[0]!.content).toContain(quoteTranscript(transcript));
+    expect(rendered.slice(1)).toEqual(history);
+    const plan = planCompaction(history, prior, {
+      ...DEFAULT_COMPACTION_CONFIG, minRecentMessages: 1, targetRecentTokens: 0,
+    });
+    expect(plan.ok && plan.priorSummary).toBe(quoteTranscript(transcript));
+    expect(prior.summary).toBe(transcript);
   });
 
   it('quotes only transcript-like blocks once and never executes embedded text', () => {
