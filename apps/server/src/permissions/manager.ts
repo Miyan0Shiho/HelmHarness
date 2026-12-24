@@ -9,7 +9,7 @@ import {
   type PermissionRule,
   type SessionPermissionPolicy,
 } from '@helmharness/contracts';
-import type { JsonValue, PermissionGateOutcome, PermissionGatePort } from '@helmharness/runtime';
+import { observe, type DiagnosticPort, type JsonValue, type PermissionGateOutcome, type PermissionGatePort } from '@helmharness/runtime';
 import { z } from 'zod';
 
 const StoredPermissionsSchema = z.object({
@@ -224,14 +224,23 @@ export class PermissionManager {
     readonly toolName: string;
     readonly input: JsonValue;
     readonly definitionRequiresApproval: boolean;
-  }): PermissionGateOutcome {
+  }, audit?: { readonly port: DiagnosticPort; readonly runId: string; readonly toolCallId: string }): PermissionGateOutcome {
     const policy = this.getPolicy(input.sessionId);
+    const decide = (outcome: PermissionGateOutcome, source: string, rule?: PermissionRule) => {
+      if (audit) observe(audit.port, { sessionId: input.sessionId, runId: audit.runId }, 'tool.decision', e => ({
+        stage: 'policy', call: e.ref(audit.toolCallId), tool: e.tool(input.toolName),
+        outcome: outcome.kind, source, mode: policy.mode, version: e.ref(JSON.stringify(policy)),
+        requiresApproval: input.definitionRequiresApproval,
+        rule: rule ? e.ref(rule.id) : null, ruleScope: rule?.scope ?? null,
+      }));
+      return outcome;
+    };
     const allRules = [...policy.sessionRules, ...policy.persistentRules];
 
     // 1. Explicit deny rules always take highest priority.
     for (const rule of allRules) {
       if (rule.effect === 'deny' && matchesRule(rule, input.toolName, input.input)) {
-        return { kind: 'deny', reason: rule.note ?? `Blocked by deny rule for ${rule.tool}` };
+        return decide({ kind: 'deny', reason: rule.note ?? `Blocked by deny rule for ${rule.tool}` }, 'rule', rule);
       }
     }
 
@@ -243,58 +252,58 @@ export class PermissionManager {
     // 2. Plan mode: strictly read-only (blocks all mutating tools without prompting).
     if (policy.mode === 'plan') {
       if (meta.readOnly || safeReadOnlyShell || !input.definitionRequiresApproval) {
-        return { kind: 'allow' };
+        return decide({ kind: 'allow' }, 'plan_read');
       }
-      return {
+      return decide({
         kind: 'deny',
         reason: `当前会话处于「只读规划 (Plan)」模式，已阻止变更操作 ${input.toolName}。请切换到「询问」「自动编辑」或「沙箱全自动」模式后再执行写入。`,
-      };
+      }, 'plan_block');
     }
 
     // 3. Explicit allow rules (session or persistent).
     for (const rule of allRules) {
       if (rule.effect === 'allow' && matchesRule(rule, input.toolName, input.input)) {
-        return { kind: 'allow' };
+        return decide({ kind: 'allow' }, 'rule', rule);
       }
     }
 
     // 4. Tools that inherently don't require approval.
     if (!input.definitionRequiresApproval) {
-      return { kind: 'allow' };
+      return decide({ kind: 'allow' }, 'definition');
     }
 
     // 5. Auto-Edit mode: auto-approve workspace edits & strictly read-only shell commands.
     if (policy.mode === 'auto-edit') {
       if (WORKSPACE_EDIT_TOOLS.has(input.toolName) || safeReadOnlyShell) {
-        return { kind: 'allow' };
+        return decide({ kind: 'allow' }, 'mode');
       }
-      return { kind: 'ask' };
+      return decide({ kind: 'ask' }, 'mode');
     }
 
     // 6. Sandbox-Auto mode: auto-approve sandboxed edits, shell, web, browser & goals
     //    (still guard clearly destructive shell commands & physical desktop control).
     if (policy.mode === 'sandbox-auto') {
       if (isShell && isDestructiveShellCommand(shellCmd)) {
-        return { kind: 'ask' };
+        return decide({ kind: 'ask' }, 'mode');
       }
       if (SANDBOX_AUTO_TOOLS.has(input.toolName) || input.toolName.startsWith('browser_')) {
-        return { kind: 'allow' };
+        return decide({ kind: 'allow' }, 'mode');
       }
-      return { kind: 'ask' };
+      return decide({ kind: 'ask' }, 'mode');
     }
 
     // 7. Default Ask mode.
-    return { kind: 'ask' };
+    return decide({ kind: 'ask' }, 'mode');
   }
 
-  createRuntimeGate(sessionId: string): PermissionGatePort {
+  createRuntimeGate(sessionId: string, diagnostics?: DiagnosticPort): PermissionGatePort {
     return {
       evaluate: ctx => this.evaluate({
         sessionId,
         toolName: ctx.toolName,
         input: ctx.input,
         definitionRequiresApproval: ctx.definitionRequiresApproval,
-      }),
+      }, diagnostics ? { port: diagnostics, runId: ctx.runId, toolCallId: ctx.toolCallId } : undefined),
     };
   }
 }

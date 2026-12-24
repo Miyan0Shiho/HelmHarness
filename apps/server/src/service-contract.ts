@@ -240,6 +240,12 @@ export interface HarnessService {
   startReview(input: { readonly sessionId: string; readonly target: ReviewTarget }): Promise<{ readonly session: SessionRecord; readonly run: RunRecord }>;
   getWorkflow(input: { readonly sessionId: string }): Promise<{ readonly profile: WorkflowProfile; readonly lineage: unknown; readonly execution: { readonly mode: string; readonly network: string } }>;
   getObservability(input: { readonly sessionId: string; readonly runId?: string }): Promise<SessionObservabilityView>;
+  /** Transport progress only. A socket write does not acknowledge rendering on a client. */
+  recordDelivery?(event: {
+    sessionId: string; connection: string; after: number; lastWritten: number | null;
+    written: number; backpressure: number; stage: 'opened' | 'progress' | 'closed';
+    reason: 'open' | 'progress' | 'closed' | 'slow_consumer' | 'stream_error' | 'server_shutdown';
+  }): void;
   getTrace(input: TraceQuery): Promise<TraceOverview>;
   listTraceEvents(input: TraceQuery): Promise<TracePage>;
   exportTrace(input: TraceQuery): Promise<TraceBundle>;

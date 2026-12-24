@@ -636,7 +636,9 @@ export function buildSessionObservability(input: {
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
       durationMs: run.finishedAt !== null ? Math.max(0, run.finishedAt - run.startedAt) : null,
-      totals: computeTotals(run.modelCalls, tools, compactions, runHooks),
+      totals: run.stopReason === 'fork_history_snapshot'
+        ? computeTotals([], [], [], [])
+        : computeTotals(run.modelCalls, tools, compactions, runHooks),
       modelCalls: run.modelCalls,
       tools,
       compactions,
@@ -645,10 +647,12 @@ export function buildSessionObservability(input: {
     };
   });
 
-  const allModelCalls = runs.flatMap(r => r.modelCalls);
-  const allTools = runs.flatMap(r => r.tools);
+  // A fork preserves history for inspection. It did not make the parent's calls.
+  const local = runs.filter(run => !run.inherited);
+  const allModelCalls = local.flatMap(r => r.modelCalls);
+  const allTools = local.flatMap(r => r.tools);
   const topCompactions = finalizeCompactions(sessionCompactions);
-  const allCompactions = [...runs.flatMap(r => r.compactions), ...topCompactions];
+  const allCompactions = [...local.flatMap(r => r.compactions), ...topCompactions];
 
   return {
     sessionId: input.sessionId,

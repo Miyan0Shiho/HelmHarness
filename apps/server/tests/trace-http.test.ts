@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TraceBundle, TraceOverview, TracePage } from '@helmharness/contracts';
 import { createDeepSeekProvider, type Provider } from '@helmharness/runtime';
+import { QuestionManager } from '../src/questions/manager.ts';
 import { createHttpServer } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
 import type { HarnessService } from '../src/service-contract.ts';
@@ -42,7 +43,7 @@ async function idle(service: HarnessService, sessionId: string) {
 
 async function testService(work: (s: HarnessService, request: (url: string, auth?: boolean) => Promise<{
   statusCode: number; json(): unknown; headers: Record<string, unknown>;
-}>, hits: () => number, mode: (name: string) => void) => Promise<void>, enabled = true) {
+}>, hits: () => number, mode: (name: string) => void, app: ReturnType<typeof createHttpServer>) => Promise<void>, enabled = true) {
   const dir = mkdtempSync(join(tmpdir(), 'helm-ledger-'));
   const workspace = join(dir, 'workspace');
   const dataDir = join(dir, 'state');
@@ -64,7 +65,7 @@ async function testService(work: (s: HarnessService, request: (url: string, auth
     try {
       await work(service, (url, auth = true) => app.inject({
         method: 'GET', url, headers: auth ? headers : { host: headers.host },
-      }), () => hits, name => { mode = name; });
+      }), () => hits, name => { mode = name; }, app);
     } finally { await app.close(); await service.close(); }
   } finally { db.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 }
@@ -152,4 +153,86 @@ test('disable diagnostics without changing invocation or the existing task histo
     assert.deepEqual(report.overview.gaps, ['disabled']);
     assert.equal((await service.getObservability({ sessionId })).totals.modelCalls, 1);
   }, false);
+});
+
+test('revisions, prompt resolution, attachments and a fork stay distinct from locally executed requests', async () => {
+  await testService(async (service, _request, hits) => {
+    const { sessionId } = await service.createSession({ title: 'test' });
+    const { goal } = await service.createGoal({ sessionId, objective: sensitive, maxRounds: 3, arm: false });
+    assert.ok(goal);
+    await service.controlGoal({ sessionId, goalId: goal.goalId, action: 'budget',
+      expectedRevision: goal.revision, maxRounds: 4 });
+    await service.controlGoal({ sessionId, goalId: goal.goalId, action: 'cancel', reason: sensitive });
+    await service.updatePermissions({ sessionId, mode: 'plan' });
+    const mgr = service.questions;
+    assert.ok(mgr instanceof QuestionManager);
+    for (const action of ['dismiss', 'answer', 'cancelled'] as const) {
+      const abort = new AbortController();
+      const asked = mgr.ask({ sessionId, runId: randomUUID(), toolCallId: randomUUID(), signal: abort.signal,
+        questions: [{ id: 'a', question: sensitive, allowCustom: true, options: [], multiSelect: false }] });
+      if (action === 'cancelled') {
+        abort.abort();
+        await assert.rejects(asked);
+      } else {
+        mgr.resolve(mgr.listPending(sessionId)[0]!.questionId, action === 'dismiss'
+          ? { action, note: sensitive } : { action, answers: [{ id: 'a', selected: [], customText: sensitive }] });
+        await asked;
+      }
+    }
+    await service.submit({ sessionId, requestId: randomUUID(), text: sensitive, attachments: [randomUUID()] });
+    await idle(service, sessionId);
+    const report = await service.exportTrace({ sessionId });
+    assert.equal(report.overview.dropped, 0);
+    const controls = report.events.filter(row => row.kind === 'control.changed').map(row => row.fields);
+    assert.deepEqual(controls.filter(v => v['control'] === 'goal').map(v => v['limit']), [3, 4, 4]);
+    assert.equal(controls.find(v => v['control'] === 'permission')?.['mode'], 'plan');
+    assert.deepEqual(controls.filter(v => v['control'] === 'question' && v['stage'] === 'resolved')
+      .map(v => v['action']), ['dismiss', 'answer', 'cancelled']);
+    const submit = controls.find(v => v['control'] === 'submit');
+    assert.match(JSON.stringify(submit), /"included":false/);
+    assert.ok(!JSON.stringify(report).includes(sensitive));
+    const fork = await service.forkSession({ sessionId, title: 'copy' });
+    const copy = await service.getObservability({ sessionId: fork.sessionId });
+    assert.equal(copy.runs[0]?.inherited, true);
+    assert.equal(copy.runs[0]?.modelCalls.length, 1);
+    assert.equal(copy.runs[0]?.totals.modelCalls, 0);
+    assert.equal(copy.totals.modelCalls, 0);
+    assert.equal(copy.diagnostics?.overall.dispatches, 0);
+    assert.equal(hits(), 1);
+  });
+});
+
+test('SSE cursors are scoped per connection and socket writes never imply client acknowledgement', async () => {
+  await testService(async (service, _request, hits, _mode, app) => {
+    const { sessionId } = await service.createSession({ title: 'test' });
+    await service.submit({ sessionId, requestId: randomUUID(), text: 'test' });
+    await idle(service, sessionId);
+    const address = await app.listen({ host: '127.0.0.1', port: 0 });
+    for (const after of [0, 1]) {
+      const response = await fetch(address + '/api/sessions/' + sessionId + '/stream?after=0', {
+        headers: { authorization: headers.authorization, 'last-event-id': String(after) },
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(response.status, 200);
+      const reader = response.body!.getReader();
+      try {
+        const { value } = await reader.read();
+        assert.match(new TextDecoder().decode(value), new RegExp('^id: ' + String(after + 1) + '\\n'));
+      } finally { await reader.cancel(); }
+      const end = Date.now() + 3000;
+      for (;;) {
+        const { events } = await service.exportTrace({ sessionId });
+        const row = events.find(r => r.fields['control'] === 'sse' && r.fields['after'] === after && r.fields['stage'] === 'closed');
+        if (row) {
+          assert.equal(row.fields['clientAck'], 'unknown');
+          assert.ok(Number(row.fields['lastWritten']) > after);
+          assert.ok(events.some(r => r.fields['connection'] === row.fields['connection'] && r.fields['stage'] === 'opened'));
+          break;
+        }
+        assert.ok(Date.now() < end);
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    assert.equal(hits(), 1);
+  });
 });

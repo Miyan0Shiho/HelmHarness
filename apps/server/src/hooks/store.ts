@@ -1,3 +1,4 @@
+import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -47,9 +48,11 @@ export function findProjectRoot(cwd: string): string {
 export class HooksStore {
   readonly #configPath: string;
   readonly #db: Database.Database;
+  readonly #diagnostics: DiagnosticPort | undefined;
   #config: HooksConfig;
 
-  constructor(dataDir: string, initialConfig?: Partial<HooksConfig>) {
+  constructor(dataDir: string, initialConfig?: Partial<HooksConfig>, diagnostics?: DiagnosticPort) {
+    this.#diagnostics = diagnostics;
     mkdirSync(dataDir, { recursive: true });
     this.#configPath = join(dataDir, CONFIG_FILE);
     this.#config = this.#loadConfig(initialConfig);
@@ -168,6 +171,22 @@ export class HooksStore {
   }
 
   recordLog(entry: HookExecutionRecord): void {
+    let stored = false;
+    try {
+      this.#insert(entry);
+      stored = true;
+    } finally {
+      observe(this.#diagnostics, { sessionId: entry.sessionId, runId: entry.runId }, 'hook.finished', e => ({
+        hook: e.ref(entry.hookId), execution: e.ref(entry.executionId), event: entry.event,
+        call: entry.toolCallId ? e.ref(entry.toolCallId) : null, tool: entry.toolName ? e.tool(entry.toolName) : null,
+        source: entry.source, mode: entry.mode, startedAt: entry.startedAt, durationMs: entry.durationMs,
+        outcome: entry.outcome, blocked: entry.blocked, addedContextChars: entry.addedContextChars, stored,
+        reason: entry.reason ? e.text('error', entry.reason) : null, hasError: !!entry.errorMessage,
+      }));
+    }
+  }
+
+  #insert(entry: HookExecutionRecord): void {
     this.#db.prepare(`
       INSERT INTO hook_logs (
         execution_id, hook_id, event, source, mode, session_id, run_id, tool_name, tool_call_id,

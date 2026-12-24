@@ -112,28 +112,30 @@ export function wrapToolsWithCheckpoints(
         ? manager.captureShadowBefore(options.sessionId, options.cwd)
         : null;
 
-      const result = await inner.execute(prepared, context);
-
-      if (snapshots.length > 0) {
-        // Record even if a tool failed mid-way after mutating disk (recordAfter skips unchanged files).
-        manager.recordAfter({
-          sessionId: options.sessionId,
-          runId: context.runId,
-          toolCallId: context.toolCallId,
-          toolName: prepared.call.name,
-          snapshots,
-        });
-      } else if (beforeTree !== null) {
-        manager.recordShadowAfter({
-          sessionId: options.sessionId,
-          cwd: options.cwd,
-          runId: context.runId,
-          toolCallId: context.toolCallId,
-          toolName: prepared.call.name,
-          beforeTree,
-        });
+      const tool = prepared.call.name;
+      const scope = { sessionId: options.sessionId, runId: context.runId, toolCallId: context.toolCallId, toolName: tool };
+      if (targetPaths !== null || useShadow) {
+        manager.captureEvidence(context, tool, snapshots.length || beforeTree ? 'before' : 'uncaptured', snapshots, beforeTree);
       }
-
+      const checkpoint = () => {
+        try {
+          if (snapshots.length) manager.recordAfter({ ...scope, cwd: options.cwd, snapshots });
+          else if (beforeTree !== null) manager.recordShadowAfter({ ...scope, cwd: options.cwd, beforeTree });
+        } catch (error) {
+          manager.captureEvidence(context, tool, 'checkpoint_error', snapshots, beforeTree);
+          throw error;
+        }
+      };
+      let result: ToolResult;
+      try {
+        result = await inner.execute(prepared, context);
+      } catch (error) {
+        // A registry may write part of a file and then throw. Preserve both the
+        // observed change and the original failure without invoking it again.
+        try { checkpoint(); } catch { /* the original failure has precedence */ }
+        throw error;
+      }
+      checkpoint();
       if (!result.isError) {
         const summary = nonRecoverableSummary(prepared.call.name, prepared.input);
         if (summary !== null) {

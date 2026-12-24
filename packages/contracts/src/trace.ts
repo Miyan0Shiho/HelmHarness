@@ -71,6 +71,8 @@ export interface TraceOverview {
   readonly firstSeq: number | null;
   readonly rows: number;
   readonly journalThrough: number;
+  /** Independent of the 500-row recent Hook preview. */
+  readonly hookRecords: number;
   readonly gaps: readonly TraceGap[];
   readonly dropped: number;
   readonly removed: number;

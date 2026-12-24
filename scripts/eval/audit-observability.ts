@@ -221,7 +221,10 @@ async function memoryProbe(dir: Dir) {
 }
 
 async function hookRetention(dir: Dir) {
-  const store = new HooksStore(dir.dataDir);
+  const traces = new TraceStore(dir.dataDir);
+  const store = new HooksStore(dir.dataDir, undefined, traces);
+  traces.record({ sessionId: 'other' }, 'session.opened', () => ({ origin: 'fixture' }));
+  traces.record({ sessionId: 'long' }, 'session.opened', () => ({ origin: 'fixture' }));
   try {
     const record = (n: number, sessionId: string) => store.recordLog({
       executionId: 'e' + n, hookId: 'h', event: 'PreToolUse', source: 'user', mode: 'sync',
@@ -234,10 +237,19 @@ async function hookRetention(dir: Dir) {
     assert.equal(count('other'), 1);
     for (let n = 2; n <= 502; n++) record(n, 'long');
     const returnedOf501 = count('long');
+    const after501 = traces.overview({ sessionId: 'long' }, 0);
+    assert.equal(after501.hookRecords, 501);
     const oldestStillPresent = store.listLogs({ sessionId: 'long', runId: 'r2' }).length;
     for (let n = 503; n <= 2001; n++) record(n, 'long');
-    return { returnedOf501, oldestStillPresent, otherAfter2000: count('other') };
-  } finally { store.close(); }
+    const other = traces.export({ sessionId: 'other' }, 0);
+    const all = traces.export({ sessionId: 'long' }, 0);
+    assert.equal(other.overview.hookRecords, 1);
+    assert.equal(all.overview.hookRecords, 2000);
+    saveTrace('retention-other', other, { records: 1, visibleLegacy: count('other') });
+    saveTrace('retention-long', all, { records: 2000, visibleLegacy: count('long') });
+    return { returnedOf501, oldestStillPresent, otherAfter2000: count('other'),
+      retainedOf501: after501.hookRecords, retainedOf2000: all.overview.hookRecords, retainedOther: other.overview.hookRecords };
+  } finally { store.close(); traces.close(); }
 }
 
 // Isolate one manually requested compaction. A prior, longer context may

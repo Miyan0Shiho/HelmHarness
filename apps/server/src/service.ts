@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DEEPSEEK_MODELS, findDeepSeekModelSpec } from '@helmharness/contracts';
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
-  type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
+  linkJournal, type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
   type RuntimeConfigOverrides, type ToolContentBlock, type ToolRegistry,
 } from '@helmharness/runtime';
 import { createCompositeTools, createImageTools, createLocalTools } from './tools/index.ts';
@@ -107,6 +107,23 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const listeners = new Set<(notification: ServiceNotification) => void>();
   const traces = new TraceStore(options.dataDir, options.trace);
   const diagnostics = traces.port;
+  // The business store has already recovered. Never infer a successful
+  // external effect, re-issue a tool or synthesize provider usage here.
+  const resumed = new Set<string>();
+  const compensation = () => {
+    try { return store.takeRecoveredEvents(!!diagnostics); }
+    catch { return []; } // The durable journal cursor still exposes the missing diagnostic links.
+  };
+  for (const recovered of compensation()) {
+    const { sessionId, runId } = recovered.event;
+    if (!resumed.has(sessionId)) {
+      diagnostics?.record({ sessionId, runId }, 'session.resume', () => ({
+        reason: 'startup_recovery', replayed: false, externalEffect: 'unknown',
+      }));
+      resumed.add(sessionId);
+    }
+    linkJournal(diagnostics, recovered, {}, true);
+  }
   const goals = GoalStore.open({ dataDir: options.dataDir });
   const profiles = new WorkflowProfiles(join(options.dataDir, 'workflow-profiles'));
   const worktrees = new ManagedWorktrees({ root: options.worktreeRoot ?? resolve(options.dataDir) + '-worktrees' });
@@ -118,6 +135,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const browsers = new BrowserSessionManager({ ...options.browser, artifactsRoot: join(options.dataDir, 'artifacts', 'browser') });
   const desktops = new DesktopManager({ ...options.desktop, artifactsRoot: join(options.dataDir, 'artifacts', 'desktop'), defaultWorkspace });
   const hooks = new HookManager({
+    ...(diagnostics ? { diagnostics } : {}),
     dataDir: options.dataDir,
     ...(options.hooks?.initialConfig === undefined ? {} : { initialConfig: options.hooks.initialConfig }),
   });
@@ -132,6 +150,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     protectedPaths: serviceProtectedPaths,
   });
   const checkpoints = new CheckpointManager({
+    ...(diagnostics ? { diagnostics } : {}),
     dataDir: options.dataDir,
     protectedPaths: serviceProtectedPaths,
   });
@@ -399,7 +418,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ...(diagnostics ? { diagnostics } : {}),
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
       ...(isReview ? {} : { hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }) }),
-      permissions: permissions.createRuntimeGate(id),
+      permissions: permissions.createRuntimeGate(id, diagnostics),
       config: {
         systemPrompt: [
           'You are HelmHarness, a local general-purpose autonomous agent powered by DeepSeek.',
@@ -696,6 +715,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const ext = await resourcesFor(record);
         try {
           ext.skills.load(name);
+          diagnostics?.record({ sessionId }, 'control.changed', e => ({
+            control: 'skill', action: 'activate', skill: e.ref(name),
+          }));
         } catch (err) {
           throw new ServiceFailure('SKILL_ACTIVATE_FAILED', err instanceof Error ? err.message : 'Unable to activate skill.', 400);
         }
@@ -707,6 +729,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const record = await session(sessionId);
         const ext = await resourcesFor(record);
         ext.skills.deactivate(name);
+        diagnostics?.record({ sessionId }, 'control.changed', e => ({
+          control: 'skill', action: 'deactivate', skill: e.ref(name),
+        }));
         return service.getInstructions({ sessionId });
       }));
     },
@@ -763,6 +788,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       if (mode !== undefined) permissions.setMode(sessionId, mode);
       if (addRule !== undefined) permissions.addRule(sessionId, addRule);
       if (removeRuleId !== undefined) permissions.removeRule(sessionId, removeRuleId);
+      diagnostics?.record({ sessionId }, 'control.changed', e => ({
+        control: 'permission', version: e.ref(JSON.stringify(permissions.getPolicy(sessionId))),
+        mode: mode ?? null, added: !!addRule, removed: !!removeRuleId,
+      }));
       return permissions.getPolicy(sessionId);
     },
     async submit(input) {
@@ -771,11 +800,17 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         // Resolve attached/uploaded files & bind images directly to UserMessage.contentBlocks for DeepSeek Vision.
         const blocks: ToolContentBlock[] = [...(input.contentBlocks ?? [])];
         const attachedLines: string[] = [];
+        const selected: { id: string; included: boolean; image: boolean }[] = [];
         if (input.attachments && input.attachments.length > 0) {
           let totalImageBytes = 0;
           for (const fileId of input.attachments) {
             const rec = files.getFile(input.sessionId, fileId);
-            if (!rec) continue;
+            if (!rec) {
+              selected.push({ id: fileId, included: false, image: false });
+              continue;
+            }
+            const selection = { id: fileId, included: true, image: false };
+            selected.push(selection);
             attachedLines.push(
               `- fileId=${rec.fileId} name="${rec.originalName}" format=${rec.format} mime=${rec.mimeType} size=${rec.sizeBytes}B${rec.workspaceRelPath ? ` path="${rec.workspaceRelPath}"` : ''}`,
             );
@@ -792,6 +827,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
                 && totalImageBytes + stat.size <= TOOL_CONTENT_LIMITS.maxTotalImageBytes
               ) {
                 totalImageBytes += stat.size;
+                selection.image = true;
                 blocks.push({
                   type: 'image',
                   mimeType: rec.mimeType,
@@ -805,6 +841,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const submitText = attachedLines.length > 0
           ? `${input.text}\n\n[本轮附加文件]\n${attachedLines.join('\n')}`
           : input.text;
+        diagnostics?.record({ sessionId: input.sessionId }, 'control.changed', e => ({
+          control: 'submit', stage: 'received', request: e.ref(input.requestId),
+          content: e.text('user', input.text), rendered: e.text('user', submitText),
+          attachments: selected.map(x => ({ id: e.ref(x.id), included: x.included, image: x.image })),
+          blocks: blocks.length,
+        }));
         const { attachments: _ignoredAttachments, ...runtimeInput } = input;
         const handle = await entry.runtime.submit({
           ...runtimeInput,
@@ -828,6 +870,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ensureOpen(); await session(sessionId);
       return { profile: profiles.get(sessionId), lineage: await store.getSessionLineage(sessionId),
         execution: { mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on' } };
+    },
+    recordDelivery({ sessionId, connection, ...value }) {
+      diagnostics?.record({ sessionId }, 'control.changed', e => ({
+        control: 'sse', connection: e.ref(connection), ...value, clientAck: 'unknown',
+      }));
     },
     async getTrace(query) {
       ensureOpen();
@@ -1065,6 +1112,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           scope: input.decision === 'approve_rule' ? 'persistent' : 'session',
         });
       }
+      diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
+        control: 'approval', stage: 'submitted', action: input.decision,
+        approval: e.ref(input.approvalId), call: e.ref(approval.toolCallId),
+        ruleGranted: input.decision === 'approve_rule' || input.decision === 'approve_session',
+      }));
       await entry.runtime.resolveApproval({
         approvalId: input.approvalId,
         decision: input.decision === 'deny' ? 'deny' : 'approve',
@@ -1116,6 +1168,33 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   };
   const goalHost = createServiceGoalHost(service);
   goalDriver = new GoalDriver({ store: goals, host: goalHost });
+  if (diagnostics) {
+    goals.subscribe(goal => diagnostics.record({ sessionId: goal.sessionId }, 'control.changed', e => ({
+      control: 'goal', goal: e.ref(goal.goalId), status: goal.status, revision: goal.revision,
+      objective: e.text('user', goal.objective), source: e.ref(goal.sourceRequest),
+      used: goal.roundsUsed, limit: goal.maxRounds, remaining: Math.max(0, goal.maxRounds - goal.roundsUsed),
+      blockers: goal.blockers.length, evidence: goal.evidence.length, progress: goal.progress.length,
+      completed: goal.completionSummary !== null,
+    })));
+    goalDriver.subscribe(event => diagnostics.record({
+      sessionId: event.sessionId, runId: 'runId' in event ? event.runId : null,
+    }, 'control.changed', e => ({
+      control: 'goal_driver', action: event.type, goal: e.ref(event.goalId), at: event.at,
+      ...('round' in event ? { round: event.round } : {}),
+      ...('status' in event ? { status: event.status } : {}),
+      ...(event.type === 'retry-scheduled'
+        ? { reason: event.reason, attempt: event.attempt, delayMs: event.delayMs } : {}),
+      ...(event.type === 'budget-exhausted' ? { used: event.roundsUsed, limit: event.maxRounds } : {}),
+      ...(event.type === 'driver-error' ? { error: e.text('error', event.message) } : {}),
+    })));
+    questions.subscribe(event => diagnostics.record({
+      sessionId: event.prompt.sessionId, runId: event.prompt.runId,
+    }, 'control.changed', e => ({
+      control: 'question', stage: event.kind, question: e.ref(event.prompt.questionId),
+      call: e.ref(event.prompt.toolCallId), count: event.prompt.questions.length,
+      ...('action' in event ? { action: event.action, answers: event.answers } : {}),
+    })));
+  }
   return service;
 }
 

@@ -1,7 +1,28 @@
+import { createHash } from 'node:crypto';
 import { observe, type DiagnosticPort, type TraceScope } from '../diagnostics.js';
 import type { JsonValue } from '../domain/json.js';
 import type { ToolCall } from '../domain/messages.js';
 import type { PreparedToolCall, ToolResult } from '../ports/tools.js';
+
+function fileInput(e: import('../diagnostics.js').EvidenceEncoder, name: string, input: JsonValue) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+  const obj = input as Record<string, JsonValue>;
+  const path = obj['path'];
+  const contents = obj['content'];
+  const positions: Record<string, number> = {};
+  for (const key of ['offset', 'limit', 'startLine', 'endLine']) {
+    const n = obj[key];
+    if (typeof n === 'number' && Number.isSafeInteger(n)) positions[key] = n;
+  }
+  return {
+    ...(typeof path === 'string' ? { path: e.text('path', path.replaceAll('\\', '/')) } : {}),
+    ...(name === 'read_file' ? { positions } : {}),
+    ...(name === 'write_file' && typeof contents === 'string' ? {
+      proposedVersion: e.ref(createHash('sha256').update(contents).digest('hex')),
+      proposedBytes: Buffer.byteLength(contents),
+    } : {}),
+  };
+}
 
 interface ClockMarks {
   start: number;
@@ -58,6 +79,7 @@ export class ToolObservation {
       batch: batch ?? null, approval: approval ? e.ref(approval) : null,
       effective: e.text('arguments', JSON.stringify(input)),
       prepared: e.text('arguments', JSON.stringify(prepared.input)), monoMs: mono(),
+      ...fileInput(e, call.name, prepared.input),
     }));
     this.#marks.set(call.id, { start: performance.now(), ...(batch ? { batch } : {}) });
   }

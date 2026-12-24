@@ -285,6 +285,7 @@ export class SqliteStore implements Store {
   readonly #db: DatabaseHandle;
   readonly #now: () => number;
   readonly #filePath: string;
+  readonly #recovered: string[] = [];
   #closed = false;
 
   private constructor(db: DatabaseHandle, now: () => number, filePath: string) {
@@ -1028,13 +1029,28 @@ export class SqliteStore implements Store {
    */
   async recover(): Promise<RecoveryReport> {
     try {
-      return this.#transaction(() => this.#recoverInTransaction());
+      const committed: string[] = [];
+      const result = this.#transaction(() => this.#recoverInTransaction(committed));
+      for (const id of committed) this.#recovered.push(id);
+      return result;
     } catch (error) {
       throw storeFailure(error);
     }
   }
 
-  #recoverInTransaction(): RecoveryReport {
+  /** Called by the composition root after recovery commits. Only references
+   * to compensation records are buffered, never original stream content. */
+  takeRecoveredEvents(read = true): StoredRuntimeEvent[] {
+    const ids = this.#recovered.splice(0);
+    if (!read || !ids.length) return [];
+    const statement = this.#db.prepare<[string], EventRow>('SELECT * FROM events WHERE event_id = ?');
+    return ids.flatMap(id => {
+      const row = statement.get(id);
+      return row ? [{ event: storedEvent(row.payload_json), seq: row.seq }] : [];
+    });
+  }
+
+  #recoverInTransaction(committed: string[]): RecoveryReport {
     const interruptedRuns: string[] = [];
     const closedToolCalls: string[] = [];
     const expiredApprovals: string[] = [];
@@ -1042,7 +1058,7 @@ export class SqliteStore implements Store {
       "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC",
     ).all();
     for (const run of unfinished) {
-      const closed = this.#closeIncompleteToolCalls(run);
+      const closed = this.#closeIncompleteToolCalls(run, committed);
       closedToolCalls.push(...closed);
       const statusEvent: RuntimeEvent = {
         type: 'run.status',
@@ -1060,7 +1076,7 @@ export class SqliteStore implements Store {
         },
         finishReason: null,
       };
-      this.#appendValidated(parseRuntimeEvent(statusEvent));
+      committed.push(this.#appendValidated(parseRuntimeEvent(statusEvent)).event.id);
       interruptedRuns.push(run.run_id);
     }
     const pending = this.#db.prepare<[], ApprovalRow>(
@@ -1077,7 +1093,7 @@ export class SqliteStore implements Store {
         decision: 'cancelled',
         reason: 'expired_after_restart',
       };
-      this.#appendValidated(parseRuntimeEvent(resolved));
+      committed.push(this.#appendValidated(parseRuntimeEvent(resolved)).event.id);
       expiredApprovals.push(approval.approval_id);
     }
     // Accepted steering survives a crash even when the active tool group never reached its safe boundary.
@@ -1091,15 +1107,15 @@ export class SqliteStore implements Store {
       const applied = this.#db.prepare<[string, string], { count: number }>(
         "SELECT COUNT(*) AS count FROM events WHERE session_id = ? AND type = 'message.user' AND json_extract(payload_json, '$.requestId') = ?",
       ).get(event.sessionId, event.requestId)?.count ?? 0;
-      if (applied === 0) this.#appendValidated({
+      if (applied === 0) committed.push(this.#appendValidated({
         type: 'message.user', id: 'evt_' + randomUUID(), at: Math.max(this.#now(), event.at),
         sessionId: event.sessionId, runId: event.runId, requestId: event.requestId, message: event.message,
-      });
+      }).event.id);
     }
     return { interruptedRuns, closedToolCalls, expiredApprovals };
   }
 
-  #closeIncompleteToolCalls(run: RunRow): string[] {
+  #closeIncompleteToolCalls(run: RunRow, committed: string[]): string[] {
     const rows = this.#db.prepare<[string], MessageRow>(
       'SELECT payload_json FROM messages WHERE session_id = ? ORDER BY position ASC',
     ).all(run.session_id);
@@ -1142,7 +1158,7 @@ export class SqliteStore implements Store {
           isError: true,
         },
       };
-      this.#appendValidated(parseRuntimeEvent(event));
+      committed.push(this.#appendValidated(parseRuntimeEvent(event)).event.id);
       closedIds.push(call.toolCallId);
     }
     return closedIds;

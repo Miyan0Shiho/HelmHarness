@@ -151,7 +151,7 @@ export class TraceStore implements DiagnosticPort {
       this.#bytes += bytes;
       if (!this.#touched.has(traceId) || this.#pending.length >= 16 || this.#bytes >= 128 * 1024 ||
         boundaries.has(kind) || kind === 'journal.link' && (data['type'] === 'run.status' ||
-          String(data['type']).startsWith('compaction.'))) this.#flush();
+          /^(?:approval|steering|compaction)\./u.test(String(data['type'])))) this.#flush();
     } catch { this.#drop(traceId); }
   }
 
@@ -184,6 +184,7 @@ export class TraceStore implements DiagnosticPort {
               row.journalSeq, item.payload, item.meter, item.refs, item.bytes);
           if (!result.changes) continue;
           if (item.capped) db.prepare('UPDATE sessions SET capped=1 WHERE trace=?').run(trace);
+          if (row.kind === 'session.resume') db.prepare('UPDATE sessions SET interrupted=1 WHERE trace=?').run(trace);
           if (row.kind === 'capture.gap') db.prepare('UPDATE sessions SET dropped=dropped+1 WHERE trace=?').run(trace);
           for (const detail of item.evidence.values()) {
             const body = JSON.stringify(detail);

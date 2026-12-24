@@ -193,6 +193,10 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
           parentCompactions: view.totals.compactionCount, childCompactions: child.totals.compactionCount,
         };
         assert.equal(fork.additionalRequests, 0);
+        assert.equal(fork.childCalls, 0);
+        assert.equal(fork.childTools, 0);
+        assert.equal(childRun.inherited, true);
+        assert.equal(childRun.modelCalls.length, view.totals.modelCalls);
         const scenario = [placement, maxResult ?? 2000, reportRefs ? 'codes' : 'count'].join('-');
         saveTrace('long-' + scenario, await service.exportTrace({ sessionId }), {
           placement, reportRefs, requests, reports, proposalEvidence, approvals, steering,

@@ -43,7 +43,7 @@ function anchor(b: Bounds): Anchored {
   return { state, gaps, through: Math.max(0, Math.min(high, b.through ?? high)) };
 }
 
-interface CountRow { first: number | null; count: number; details: number }
+interface CountRow { first: number | null; count: number; details: number; hooks: number | null }
 interface MeterEntry { kind: TraceKind; purpose: TracePurpose | null; attempt: string | null; meter: string }
 
 function filter(b: Bounds, through: number) {
@@ -58,7 +58,7 @@ export function overview(b: Bounds): TraceOverview {
   const { state, gaps, through } = anchor(b);
   const { where, args } = filter(b, through);
   const counts = db?.prepare<unknown[], CountRow>(`
-    SELECT MIN(seq) AS first, COUNT(*) AS count, COUNT(refs) AS details
+    SELECT MIN(seq) AS first, COUNT(*) AS count, COUNT(refs) AS details, SUM(kind='hook.finished') AS hooks
       FROM observations WHERE ${where}
   `).get(...args);
   const events = db?.prepare<unknown[], MeterEntry>(`
@@ -81,6 +81,7 @@ export function overview(b: Bounds): TraceOverview {
   return {
     schemaVersion: 1, traceId: trace, runId: b.run, mode: b.mode,
     through, firstSeq: counts?.first ?? null, rows, journalThrough: b.journalThrough, gaps: [...gaps],
+    hookRecords: counts?.hooks ?? 0,
     dropped: (state?.dropped ?? 0) + b.lost, removed: state?.removed ?? 0, inherited: !!state?.inherited,
     coverage: !rows ? 'none' : gaps.size ? 'partial' : 'recorded',
     disclosure: {

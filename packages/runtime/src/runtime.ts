@@ -496,6 +496,8 @@ export class AgentRuntime {
       return run.completion;
     }
 
+    observe(this.diagnostics, { sessionId: run.sessionId, runId, step: run.currentStep ?? null },
+      'control.changed', () => ({ control: 'cancel', stage: 'requested', pendingApprovals: run.pendingApprovals.size }));
     run.stopRequested = true;
     run.abort.abort();
     this.resolvePendingApprovals(run, 'cancelled', 'Run cancelled');
@@ -505,6 +507,8 @@ export class AgentRuntime {
     if (timedOut === TIMED_OUT) {
       // A tool may ignore AbortSignal. Finalize anyway; late results are
       // dropped by the terminal guard and are never recorded as success.
+      observe(this.diagnostics, { sessionId: run.sessionId, runId, step: run.currentStep ?? null }, 'control.changed',
+        () => ({ control: 'cancel', stage: 'timeout', timeoutMs: this.config.cancelTimeoutMs, externalEffect: 'unknown' }));
       await this.finish(run, 'cancelled', null, null, 'cancelled_after_timeout');
     }
     return run.completion;

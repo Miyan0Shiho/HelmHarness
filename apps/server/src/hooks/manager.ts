@@ -1,3 +1,4 @@
+import type { DiagnosticPort } from '@helmharness/runtime';
 import { randomUUID } from 'node:crypto';
 import type {
   HookGateDecision,
@@ -33,8 +34,8 @@ export class HookManager implements HookManagementApi {
   readonly #asyncTasks = new Set<Promise<void>>();
   #closed = false;
 
-  constructor(options: { readonly dataDir: string; readonly initialConfig?: Partial<HooksConfig> }) {
-    this.#store = new HooksStore(options.dataDir, options.initialConfig);
+  constructor(options: { readonly dataDir: string; readonly initialConfig?: Partial<HooksConfig>; readonly diagnostics?: DiagnosticPort }) {
+    this.#store = new HooksStore(options.dataDir, options.initialConfig, options.diagnostics);
   }
 
   status(cwd?: string): HooksStatusView {
@@ -505,9 +506,7 @@ export class HookManager implements HookManagementApi {
 
   #safeRecord(entry: HookExecutionRecord): void {
     if (this.#closed) return;
-    try {
-      this.#store.recordLog(entry);
-    } catch { /* Never break execution on telemetry write failure. */ }
+    try { this.#store.recordLog(entry); } catch { /* logging is best effort */ }
   }
 
   async close(): Promise<void> {
