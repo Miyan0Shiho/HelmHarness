@@ -83,12 +83,14 @@ try {
       await page.locator('[data-new-session-btn]').click();
       await page.locator('[data-new-session-title]').fill('压缩恢复验证');
       await page.locator('[data-create-session-submit]').click();
-      await page.locator('[data-composer-input]').waitFor();
+      // The composer is mounted while the new session is still loading.
+      const composer = page.locator('[data-composer-input][contenteditable="true"]');
+      await composer.waitFor();
       const session = (await app.service.listSessions()).find(item => item.title === '压缩恢复验证');
       assert.ok(session);
       const view = () => app.service.getSession({ sessionId: session.sessionId });
       async function send(text: string, reply: string) {
-        await page.locator('[data-composer-input]').fill(text);
+        await composer.fill(text);
         await page.locator('[data-composer-send]').click();
         await page.getByText(reply, { exact: true }).first().waitFor();
       }
