@@ -232,7 +232,7 @@ export function buildContinuationPrompt(goal: GoalRecord, round: number): string
     'Goal id: ' + goal.goalId,
     'Objective: ' + goal.objective,
     'User authorization: ' + goal.sourceRequest,
-    'Goal revision: ' + goal.revision + '; continuation round ' + round + ' of ' + goal.maxRounds + '.' + blocked,
+    'Continuation round ' + round + ' of ' + goal.maxRounds + '.' + blocked,
     '',
     'Progress so far:',
     progress,
@@ -241,7 +241,8 @@ export function buildContinuationPrompt(goal: GoalRecord, round: number): string
     evidence,
     '',
     'Take the next concrete step now. Work autonomously and verify actual behavior rather than restating the plan. Do not create another goal.',
-    'Before ending this round, call update_goal with goalId "' + goal.goalId + '" and the current revision to record meaningful progress.',
+    'Before calling update_goal, call get_goal. Starting this round changes the revision. Check goalId "' + goal.goalId + '", status and objective, then use the returned revision as expectedRevision.',
+    'Record progress before ending this round. On a revision conflict, re-read the goal and check what changed before updating. Do not repeat completed actions.',
     'If the goal is blocked on a user decision, call update_goal action=blocked with the reason. If the objective is genuinely achieved and verified, call update_goal action=complete with a result summary and concrete evidence entries; never claim completion from status alone.',
   ].join('\n');
 }
@@ -607,7 +608,7 @@ export class GoalDriver {
         state.lastEventAt = this.#clock();
         this.#emit({
           type: 'continuation-submitted', goalId: ref.goalId, sessionId: ref.sessionId,
-          basisRevision: goal.revision, revisionInPrompt: goal.revision,
+          basisRevision: goal.revision, revisionInPrompt: null,
           runId: handle.runId, round, at: this.#clock(),
         });
 

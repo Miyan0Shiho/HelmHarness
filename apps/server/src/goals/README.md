@@ -64,7 +64,14 @@ reports `continuation.armed = false`; no autonomous round is implied.
 
 ## Lifecycle
 
-- Statuses are `active`, `paused`, `blocked` and `complete`; every write
+An accepted continuation consumes a round and increments the goal revision.
+The prompt is constructed before submission, so it carries no writable revision.
+Read the current goal with `get_goal` before `update_goal`. On a conflict,
+check the latest objective and progress before updating. Do not repeat work
+solely because its progress record was rejected. A completed run may leave the
+goal active with no rounds remaining.
+
+- Statuses include `active`, `paused`, `blocked`, `cancelled` and `complete`. Every write
   requires the current revision and the session that owns the goal.
 - A session can have one unfinished goal. Paused and blocked goals still hold
   the slot: resume and complete them before creating another.

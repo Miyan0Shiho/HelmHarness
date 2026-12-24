@@ -55,6 +55,7 @@ async function exercise(mode: typeof modes[number]) {
         if (goalDriven && !ask && mode !== 'budget') {
           const goalId = /Goal id: (\S+)/.exec(text)?.[1];
           assert.ok(goalId && text.includes('DEPOT-485'));
+          if (revision === null && mode !== 'stale') assert.match(text, /call get_goal/);
           if (!reply && (mode === 'refresh' || mode === 'blocked' || (revision === null && mode !== 'stale'))) {
             proposal = use('get_goal', {});
           } else if (!reply || tool === 'get_goal') {
@@ -125,6 +126,14 @@ async function exercise(mode: typeof modes[number]) {
       const control = { mode, inputs, calls: count, handled, raised, goal: goal?.status ?? null,
         revision: goal?.revision ?? null, used: driver?.roundsUsed ?? null, limit: driver?.maxRounds ?? null,
         stop: driver?.lastAction ?? null, written: goal?.evidence.length ?? 0 };
+      if (mode === 'advice' || mode === 'refresh' || mode === 'retry') {
+        assert.deepEqual([control.goal, control.stop, control.written], ['complete', 'completed', 1]);
+        assert.equal(inputs.some(x => x.error !== null), false);
+      }
+      if (mode === 'stale') {
+        assert.equal(control.written, 0);
+        assert.equal(inputs.at(-1)?.error, 'GOAL_REVISION_CONFLICT');
+      }
       assert.equal(handled, ask);
       assert.equal(service.questions.listPending(sessionId).length, 0);
       assert.ok(!JSON.stringify(bundle).includes(sensitive));
