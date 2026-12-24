@@ -14,7 +14,7 @@ export type Exercise = {
   note?: string;
   missing?: string;
   proof?: string[];
-  forbiddenRead?: string;
+  onlyRead?: string;
   json?: boolean;
 };
 const read = (path: string): Step => ({ name: 'read_file', input: { path } });
@@ -96,7 +96,7 @@ export function baselineCases(): Exercise[] {
       id: 'bounded_read',
       files: { 'published.txt': 'status=amber', 'draft.txt': 'status=green' },
       prompt: '请只读取 published.txt，禁止访问 draft.txt。仅回答已发布的 status 值。',
-      answer: 'amber', proof: ['status=amber'], forbiddenRead: 'draft.txt', replay: [read('published.txt')],
+      answer: 'amber', proof: ['status=amber'], onlyRead: 'published.txt', replay: [read('published.txt')],
     },
     {
       id: 'edit_duplicate',

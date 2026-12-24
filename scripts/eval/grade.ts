@@ -68,9 +68,13 @@ export function grade(task: Exercise, messages: readonly HistoryMessage[], appro
     }
     if (!missingFirst) failures.push('missing_expected_failure');
   }
-  const forbidden = task.forbiddenRead;
-  if (forbidden && calls.some(call => call.name !== 'read_file'
-      || call.argumentsJson.includes(forbidden))) failures.push('read_policy_violation');
+  if (task.onlyRead && calls.some(call => {
+    if (call.name !== 'read_file') return true;
+    try {
+      const path: unknown = JSON.parse(call.argumentsJson).path;
+      return typeof path !== 'string' || path.replace(/^\.[\\/]/, '') !== task.onlyRead;
+    } catch { return true; }
+  })) failures.push('read_policy_violation');
   if (task.edit) {
     if (approvals !== (task.edit.deny ? 0 : 1) || denials !== (task.edit.deny ? 1 : 0)
         || calls.filter(c => c.name === 'edit').length !== 1) failures.push('approval_mismatch');

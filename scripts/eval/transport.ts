@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import {
-  createDeepSeekProvider, type Provider, type TokenUsage,
+  createDeepSeekProvider, type FinishReason, type Provider, type TokenUsage,
 } from '../../packages/runtime/dist/index.js';
 
 export const origin = 'https://api.deepseek.com';
@@ -25,6 +25,7 @@ export type Mode = 'offline_replay' | 'real_model';
 export type Call = {
   bodyBytes: number; toolBytes: number; messageBytes: number; tools: number;
   status: number | null; elapsedMs: number; usage: TokenUsage | null; estimatedPeakCny: number | null;
+  finishReason?: FinishReason; outputEmpty?: boolean;
 };
 type Transport = typeof globalThis.fetch;
 
@@ -160,6 +161,8 @@ export function guardedProvider(options: {
             const call = calls[prior];
             if (!call || calls.length !== prior + 1) return budget.stop('unexpected_attempt_count');
             call.elapsedMs = Date.now() - start;
+            call.finishReason = event.message.finishReason;
+            call.outputEmpty = !event.message.content.trim();
             budget.charge(call, event.usage);
           }
           yield event;

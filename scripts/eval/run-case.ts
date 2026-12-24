@@ -66,8 +66,8 @@ async function openHost(dir: ReturnType<typeof fixture>, provider: Provider, tas
 }
 
 type Decisions = { approvals: number; denials: number; unexpected: number };
-async function idle(service: HarnessService, sessionId: string, task: Exercise, decisions: Decisions) {
-  const until = Date.now() + limits.timeoutMs * limits.perCase + 10_000;
+async function idle(service: HarnessService, sessionId: string, task: Exercise, decisions: Decisions, maxSteps: number) {
+  const until = Date.now() + limits.timeoutMs * maxSteps + 10_000;
   while (Date.now() < until) {
     const view = await service.getSession({ sessionId });
     if (view.activity.kind === 'idle') return view;
@@ -101,7 +101,7 @@ export async function fullProfilePreview(task: Exercise) {
     try {
       const { sessionId } = await host.service.createSession({ title: 'profile-preview' });
       await host.service.submit({ sessionId, requestId: randomUUID(), text: task.prompt });
-      await idle(host.service, sessionId, task, { approvals: 0, denials: 0, unexpected: 0 });
+      await idle(host.service, sessionId, task, { approvals: 0, denials: 0, unexpected: 0 }, 1);
       if (!sizes) throw new Error('Preview failed');
       return sizes;
     } finally { await host.close(); }
@@ -137,9 +137,10 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
       }
       const submit = async (text: string) => {
         await host.service.submit({ sessionId, requestId: randomUUID(), text });
-        return idle(host.service, sessionId, task, decisions);
+        return idle(host.service, sessionId, task, decisions, maxSteps);
       };
       let view = await submit(task.prompt);
+      let phase: 'answer' | 'acknowledgement' | 'summary' | 'continuation' = task.transition ? 'acknowledgement' : 'answer';
       if (task.transition && !budget.stopped) {
         const before = view.messages;
         const readFailure = validateRead(task, before);
@@ -148,11 +149,23 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
           failures.push('insufficient_continuation_steps');
         } else {
           if (task.transition === 'compact') {
+            phase = 'summary';
+            const summaryStart = calls.length;
             await host.service.compact({ sessionId, requestId: randomUUID() });
-            view = await idle(host.service, sessionId, task, decisions);
+            view = await idle(host.service, sessionId, task, decisions, maxSteps);
             const cp = view.checkpoint;
-            if (!cp || cp.cutIndex !== before.length || !cp.summary.includes(task.answer)
-                || cp.estimatedTokensAfter >= cp.estimatedTokensBefore) failures.push('summary_or_coverage');
+            const summaryCall = calls.slice(summaryStart).at(-1);
+            if (!budget.stopped) {
+              if (summaryCall?.finishReason === 'length') failures.push('summary_output_limit');
+              else if (summaryCall?.finishReason !== 'stop') failures.push('summary_incomplete');
+              else if (summaryCall.outputEmpty) failures.push('summary_empty');
+              else if (!cp) failures.push('summary_no_checkpoint');
+              else {
+                if (cp.cutIndex !== before.length) failures.push('summary_partial_coverage');
+                if (!cp.summary.includes(task.answer)) failures.push('summary_missing_value');
+                if (cp.estimatedTokensAfter >= cp.estimatedTokensBefore) failures.push('summary_not_shorter');
+              }
+            }
             if (cp) checkpoint = {
               cutIndex: cp.cutIndex, estimatedBefore: cp.estimatedTokensBefore, estimatedAfter: cp.estimatedTokensAfter,
             };
@@ -163,6 +176,7 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
           }
           if (!isDeepStrictEqual(before, view.messages)) failures.push('history_changed');
           if (!failures.length && !budget.stopped) {
+            phase = 'continuation';
             view = await submit(task.followup!);
             if (view.messages.slice(before.length).some(m => m.role === 'tool')) failures.push('continuation_reread');
           }
@@ -181,7 +195,9 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
       const { toolCalls, toolFailures, toolRetries, estimatedInputTokens } = obs.totals;
       if (task.note && obs.memory.injectionCount < 1) failures.push('missing_memory_injection');
       const last = view.messages.at(-1);
-      metrics = { answerClass: last?.role === 'assistant' ? answerClass(task, last.content) : 'absent',
+      metrics = { phase,
+        answerClass: phase === 'summary' ? 'not_applicable'
+          : last?.role === 'assistant' ? answerClass(task, last.content) : 'absent',
         lastStatus: obs.runs.at(-1)?.status ?? null,
         lastError: obs.runs.at(-1)?.error?.code === 'TOOL_LOOP_LIMIT' ? 'step_limit' : null,
         toolCalls, toolFailures, toolRetries, estimatedInputTokens,

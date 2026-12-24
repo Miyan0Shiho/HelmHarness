@@ -210,6 +210,42 @@ test('discovery before compression is legal and consumes one extra step, never a
   assert.deepEqual(extended.metrics.tools, ['list', 'read_file']);
 });
 
+test('reports the summary failure phase without saving text or trying a continuation', async () => {
+  for (const [reason, content, failure] of [
+    ['length', '', 'summary_output_limit'],
+    ['length', 'unfinished', 'summary_output_limit'],
+    ['content_filter', 'partial', 'summary_incomplete'],
+    ['stop', '', 'summary_empty'],
+    ['stop', 'Task description without the fact', 'summary_missing_value'],
+  ] as const) {
+    const task = coreCase();
+    const replay = replayTransport(task);
+    let index = 0;
+    const result = await runCase(task, new Budget('real_model', 1), { key, transport: async (url, init) => {
+      if (++index !== 3) return metered(await replay(url, init));
+      const chunk = { choices: [{ index: 0, delta: { content }, finish_reason: reason }] };
+      return metered(new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n'));
+    } });
+    assert.deepEqual(result.failures, [failure]);
+    assert.equal(result.metrics.phase, 'summary');
+    assert.equal(result.calls.length, 3);
+    assert.equal(result.calls[2]?.finishReason, reason);
+    assert.equal(result.calls[2]?.outputEmpty, !content);
+    assert.equal(result.metrics.answerClass, 'not_applicable');
+    assert.ok(!JSON.stringify(result).includes(task.answer));
+    if (reason !== 'stop') assert.equal(result.checkpoint, undefined);
+  }
+});
+
+test('the restricted reading exercise checks every path even if the answer is correct', async () => {
+  const task = baselineCases().find(t => t.id === 'bounded_read')!;
+  const result = await runCase({ ...task, replay: [
+    ...task.replay, { name: 'read_file', input: { path: 'draft.txt' } },
+  ] }, new Budget('offline_replay', 1));
+  assert.deepEqual(result.failures, ['read_policy_violation']);
+  assert.equal(result.metrics.answerClass, 'exact');
+});
+
 test('twenty distinct fixtures run through real tools, expected denial, restart, memory and scope checks', async () => {
   const tasks = baselineCases();
   assert.equal(new Set(tasks.map(t => t.id)).size, 20);
