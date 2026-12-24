@@ -23,6 +23,7 @@ export interface TraceRow {
   readonly kind: TraceKind;
   readonly runId: string | null;
   readonly step: number | null;
+  readonly stepSource?: 'call_link' | 'approval_link';
   readonly compactionId: string | null;
   readonly modelCallId: string | null;
   readonly attemptId: string | null;

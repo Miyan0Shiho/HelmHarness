@@ -45,6 +45,8 @@ test('a write can succeed before the tool throws, later overwrite and restore pr
   assert.deepEqual(overview.gaps, []);
   const changes = events.filter(row => row.kind === 'tool.effect' && row.fields['stage'] === 'changed');
   assert.equal(changes.length, 2);
+  assert.deepEqual(changes.map(row => row.step), [0, 1]);
+  assert.ok(changes.every(row => row.stepSource === 'call_link'));
   const [a, b] = changes;
   assert.notEqual(a!.fields['beforeVersion'], a!.fields['afterVersion']);
   assert.equal(a!.fields['afterVersion'], b!.fields['beforeVersion']);

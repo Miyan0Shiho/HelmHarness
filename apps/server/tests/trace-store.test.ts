@@ -147,6 +147,21 @@ test('a later review does not inherit text, markers or expiration from a differe
   } finally { second.close(); }
 });
 
+test('host facts join by exact run and call only, ambiguous ids stay unassigned', () => {
+  const store = new TraceStore(sandbox());
+  try {
+    start(store);
+    const call = 'reused';
+    store.record({ ...run, step: 2 }, 'tool.decision', e => ({ call: e.ref(call) }));
+    store.record({ ...run, runId: randomUUID() }, 'tool.effect', e => ({ call: e.ref(call) }));
+    store.record(run, 'tool.effect', e => ({ call: e.ref(call) }));
+    store.record({ ...run, step: 3 }, 'tool.decision', e => ({ call: e.ref(call) }));
+    store.record(run, 'tool.effect', e => ({ call: e.ref(call) }));
+    assert.deepEqual(store.export(s, 0).events.filter(r => r.kind === 'tool.effect').map(r => r.step), [null, 2, null]);
+    assert.equal(store.page({ ...run, step: 2, section: 'action' }, 0).events.length, 2);
+  } finally { store.close(); }
+});
+
 test('fixed high water pages isolate concurrent runs, retain order, and export a verifiable projection', () => {
   const dir = sandbox();
   const store = new TraceStore(dir);

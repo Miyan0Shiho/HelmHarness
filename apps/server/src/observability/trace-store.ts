@@ -69,6 +69,7 @@ export class TraceStore implements DiagnosticPort {
   readonly #lost = new Map<string, number>();
   readonly #touched = new Set<string>();
   readonly #deleted = new Set<string>();
+  readonly #steps = new Map<string, Map<string, number | null>>();
   #db: TraceDatabase | undefined;
   #key = Buffer.from(randomBytes(32));
   #closed = false;
@@ -111,6 +112,34 @@ export class TraceStore implements DiagnosticPort {
     this.#nextExpiry = now + 60_000;
   }
 
+  // Host callbacks (permissions, checkpoints, async hooks) carry a call
+  // identity, not the loop counter. Never attribute by clock or "last step".
+  #linkedStep(trace: string, runId: string | null, supplied: number | null, data: TraceFields) {
+    if (!runId) return { step: supplied };
+    const key = trace + '/' + runId;
+    const refs = [data['call'], data['approval']].map((v, i) =>
+      typeof v === 'string' && /^h_[a-f0-9]{32}$/.test(v) ? i + '/' + v : '');
+    const known = this.#steps.get(key);
+    if (supplied !== null && refs.some(Boolean)) {
+      const map = known ?? new Map<string, number | null>();
+      for (const ref of refs) {
+        if (!ref) continue;
+        if (map.has(ref) && map.get(ref) !== supplied) map.set(ref, null);
+        else if (map.size < 4096) map.set(ref, supplied);
+      }
+      this.#steps.set(key, map);
+      if (this.#steps.size > 128) this.#steps.delete(this.#steps.keys().next().value!);
+    }
+    if (supplied === null && known) {
+      const steps = refs.map(ref => known.get(ref));
+      const index = steps.findIndex(s => s != null);
+      if (index >= 0 && steps.every(s => s == null || s === steps[index])) {
+        return { step: steps[index]!, stepSource: index ? 'approval_link' as const : 'call_link' as const };
+      }
+    }
+    return { step: supplied };
+  }
+
   record(scope: TraceScope, kind: TraceKind, fields: TraceFieldsFactory): void {
     if (!this.port) return;
     const traceId = this.traceId(scope.sessionId);
@@ -130,10 +159,11 @@ export class TraceStore implements DiagnosticPort {
       stage = 'policy';
       checkFields(data, versions);
       stage = 'serialize';
+      const runId = publicId(key, scope.runId);
       const row = {
         schemaVersion: 1 as const, traceId, eventId: randomUUID(), processInstanceId: this.#owner, recordedAt,
         captureMode: grant ? 'review' as const : 'metadata' as const, kind,
-        runId: publicId(key, scope.runId), step: scope.step ?? null, purpose: scope.purpose ?? null,
+        runId, ...this.#linkedStep(traceId, runId, scope.step ?? null, data), purpose: scope.purpose ?? null,
         compactionId: publicId(key, scope.compactionId), modelCallId: publicId(key, scope.modelCallId),
         attemptId: publicId(key, scope.attemptId), dispatchId: publicId(key, scope.dispatchId),
         journalSeq: scope.journalSeq ?? null, fields: data,
@@ -255,6 +285,7 @@ export class TraceStore implements DiagnosticPort {
     this.#flush();
     const trace = this.traceId(sessionId);
     this.#deleted.add(trace);
+    for (const key of this.#steps.keys()) if (key.startsWith(trace + '/')) this.#steps.delete(key);
     this.#lost.delete(trace);
     this.#touched.delete(trace);
     try {
@@ -267,6 +298,7 @@ export class TraceStore implements DiagnosticPort {
     if (this.#closed) return;
     this.#flush();
     this.#closed = true;
+    this.#steps.clear();
     const db = this.#db;
     this.#db = undefined;
     if (!db) return;
