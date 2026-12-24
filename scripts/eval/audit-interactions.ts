@@ -87,7 +87,7 @@ async function exercise(mode: typeof modes[number]) {
         maxRounds: mode === 'retry' ? 2 : 1, arm: true })).goal : null;
       if (!created) await service.submit({ sessionId, requestId: 'checks', text: task.prompt });
       const deadline = Date.now() + 15000;
-      let handled = false, raised = false;
+      let handled = false, raised = false, rejected = false;
       for (;;) {
         assert.ok(Date.now() < deadline, 'Timed out in ' + mode);
         const view = await service.getSession(ref);
@@ -101,12 +101,23 @@ async function exercise(mode: typeof modes[number]) {
             await service.controlGoal({ ...ref, action: 'pause', goalId: created.goalId });
           } else if (mode === 'cancel') await service.cancel(ref);
           else if (mode === 'dismiss') service.questions.resolve(pending.questionId, { action: 'dismiss', note: sensitive });
-          else service.questions.resolve(pending.questionId, {
-            action: 'answer', answers: [
-              { id: mode === 'invalid' ? 'absent' : 'side', selected: ['WEST-58'] },
-              { id: 'check', selected: [], ...(mode === 'answered' ? { customText: sensitive } : {}) },
-            ],
-          });
+          else {
+            if (mode === 'invalid') {
+              assert.throws(() => service.questions.resolve(pending.questionId, {
+                action: 'answer', answers: [
+                  { id: 'absent', selected: ['WEST-58'] }, { id: 'check', selected: [] },
+                ],
+              }), { code: 'QUESTION_INVALID_RESPONSE' });
+              assert.equal(service.questions.listPending(sessionId)[0]?.questionId, pending.questionId);
+              rejected = true;
+            }
+            service.questions.resolve(pending.questionId, {
+              action: 'answer', answers: [
+                { id: 'side', selected: ['WEST-58'] },
+                { id: 'check', selected: [], ...(mode === 'answered' ? { customText: sensitive } : {}) },
+              ],
+            });
+          }
         }
         const { driver, goal } = await service.getGoal(ref);
         if (view.activity.kind === 'idle' && count > 0 && (!driver || (!driver.armed && !driver.pendingRunId))) {
@@ -123,7 +134,7 @@ async function exercise(mode: typeof modes[number]) {
       await delay(15);
       const { driver, goal } = await service.getGoal(ref);
       const bundle = await service.exportTrace(ref);
-      const control = { mode, inputs, calls: count, handled, raised, goal: goal?.status ?? null,
+      const control = { mode, inputs, calls: count, handled, raised, rejected, goal: goal?.status ?? null,
         revision: goal?.revision ?? null, used: driver?.roundsUsed ?? null, limit: driver?.maxRounds ?? null,
         stop: driver?.lastAction ?? null, written: goal?.evidence.length ?? 0 };
       if (mode === 'advice' || mode === 'refresh' || mode === 'retry') {

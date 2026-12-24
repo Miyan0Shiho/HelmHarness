@@ -210,6 +210,35 @@ test('revisions, prompt resolution, attachments and a fork stay distinct from lo
   });
 });
 
+test('malformed question replies stay pending across HTTP, one valid partial reply settles them once', async () => {
+  await testService(async (service, _request, _hits, _mode, app) => {
+    const { sessionId } = await service.createSession({});
+    const manager = service.questions;
+    assert.ok(manager instanceof QuestionManager);
+    const field = { question: sensitive, options: [], multiSelect: false, allowCustom: true };
+    const answer = manager.ask({ sessionId, runId: randomUUID(), toolCallId: randomUUID(),
+      signal: new AbortController().signal, questions: [{ ...field, id: 'a' }, { ...field, id: 'b' }] });
+    const id = manager.listPending(sessionId)[0]!.questionId;
+    const post = (key: string) => app.inject({ method: 'POST', headers, url: '/api/questions/' + id,
+      payload: { action: 'answer', answers: [{ id: key, selected: [], customText: sensitive }, { id: 'b', selected: [] }] } });
+    const wrong = await post('other');
+    assert.equal(wrong.statusCode, 400);
+    assert.equal(wrong.json().error.code, 'QUESTION_INVALID_RESPONSE');
+    assert.ok(!wrong.body.includes(sensitive));
+    assert.equal(manager.listPending(sessionId)[0]?.questionId, id);
+    assert.equal((await post('a')).statusCode, 200);
+    assert.equal((await answer).action, 'answer');
+    assert.equal((await post('a')).statusCode, 409);
+    const trace = await service.exportTrace({ sessionId });
+    const rows = trace.events.map(r => r.fields).filter(f => f['control'] === 'question');
+    assert.deepEqual(rows.map(f => f['stage']), ['asked', 'rejected', 'resolved']);
+    assert.equal(rows[1]!['reason'], 'unknown_item');
+    assert.equal(rows[2]!['answers'], 2);
+    assert.equal(rows[2]!['filled'], 1);
+    assert.ok(!JSON.stringify(trace).includes(sensitive));
+  });
+});
+
 test('a clean restart exposes stable journal anchors around a duplicate with no new work', async () => {
   const root = mkdtempSync(join(tmpdir(), 'helm-reopen-'));
   const dataDir = join(root, 'state'), workspace = join(root, 'workspace');

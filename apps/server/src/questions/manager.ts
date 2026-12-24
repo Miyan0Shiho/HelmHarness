@@ -15,6 +15,8 @@ interface PendingEntry {
 
 export type QuestionEvent =
   | { readonly kind: 'asked'; readonly prompt: PendingQuestionPrompt }
+  | { readonly kind: 'rejected'; readonly prompt: PendingQuestionPrompt; readonly reason: string;
+      readonly answers: number; readonly filled: number; readonly unmatched: number; readonly duplicate: number }
   | { readonly kind: 'resolved'; readonly prompt: PendingQuestionPrompt;
       readonly action: 'answer' | 'dismiss' | 'cancelled'; readonly answers: number; readonly filled: number;
       readonly unmatched: number; readonly duplicate: number; readonly waitMs: number };
@@ -120,6 +122,22 @@ export class QuestionManager implements QuestionManagementApi {
     const entry = this.#pending.get(questionId);
     if (entry === undefined) {
       throw new QuestionError('QUESTION_NOT_FOUND', '该询问已结束或不再等待回复。', 409);
+    }
+    if (resolution.action === 'answer') {
+      const counts = replyCounts(entry.prompt, resolution);
+      const invalidChoice = resolution.answers.some(answer => {
+        const item = entry.prompt.questions.find(q => q.id === answer.id);
+        return !item || (!item.multiSelect && answer.selected.length > 1) ||
+          (!item.allowCustom && !!answer.customText?.trim()) ||
+          new Set(answer.selected).size !== answer.selected.length ||
+          answer.selected.some(value => !item.options.some(o => o.label === value));
+      });
+      const reason = counts.unmatched ? 'unknown_item' : counts.duplicate ? 'duplicate_item' :
+        invalidChoice ? 'invalid_choice' : !counts.filled ? 'empty_answer' : null;
+      if (reason) {
+        this.#emit({ kind: 'rejected', prompt: entry.prompt, reason, ...counts });
+        throw new QuestionError('QUESTION_INVALID_RESPONSE', '回答与当前问题不匹配或为空，请核对后重新提交。');
+      }
     }
     entry.resolve(resolution);
     return entry.prompt;

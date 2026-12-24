@@ -1221,8 +1221,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }, 'control.changed', e => ({
       control: 'question', stage: event.kind, question: e.ref(event.prompt.questionId),
       call: e.ref(event.prompt.toolCallId), count: event.prompt.questions.length,
-      ...('action' in event ? { action: event.action, answers: event.answers, filled: event.filled,
-        unmatched: event.unmatched, duplicate: event.duplicate, waitMs: event.waitMs } : {}),
+      ...(event.kind !== 'asked' ? { answers: event.answers, filled: event.filled,
+        unmatched: event.unmatched, duplicate: event.duplicate } : {}),
+      ...(event.kind === 'resolved' ? { action: event.action, waitMs: event.waitMs } : {}),
+      ...(event.kind === 'rejected' ? { reason: event.reason } : {}),
     })));
   }
   return service;

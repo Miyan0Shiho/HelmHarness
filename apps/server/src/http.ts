@@ -162,7 +162,8 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   });
 
   const unsubQuestions = 'subscribe' in service.questions && typeof service.questions.subscribe === 'function'
-    ? (service.questions as { subscribe(fn: (ev: { kind: 'asked' | 'resolved'; prompt: { sessionId: string; questionId: string } }) => void): () => void }).subscribe(ev => {
+    ? (service.questions as { subscribe(fn: (ev: { kind: 'asked' | 'resolved' | 'rejected'; prompt: { sessionId: string; questionId: string } }) => void): () => void }).subscribe(ev => {
+        if (ev.kind === 'rejected') return; // the same question is still pending
         bus.publish({
           type: ev.kind === 'asked' ? 'question.asked' : 'question.resolved',
           sessionId: ev.prompt.sessionId,
