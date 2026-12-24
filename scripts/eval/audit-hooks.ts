@@ -12,7 +12,7 @@ import { fixture } from './run-case.ts';
 import { fixtureReview, saveTrace } from './trace-fixtures.ts';
 
 const modes = ['off', 'unmatched', 'untrusted', 'async', 'error', 'denied'] as const;
-const task = { id: 'core', files: {}, prompt: 'Store one test receipt.', replay: [], answer: 'end' } as const;
+const task = { id: 'core' as const, files: {}, prompt: 'Store one test receipt.', replay: [], answer: 'end' };
 const memo = { path: 'memo.txt', content: 'LOCAL-RECEIPT' };
 const args = JSON.stringify(memo);
 const sentinel = 'HIDDEN_HOOK_STIMULUS';
@@ -67,6 +67,7 @@ async function exercise(mode: typeof modes[number]) {
         assert.ok(Date.now() < deadline, 'Timed out awaiting hook and tool');
         for (const a of view.approvals) {
           assert.equal(a.toolName, 'write_file');
+          assert.ok(a.input && typeof a.input === 'object' && !Array.isArray(a.input));
           assert.equal(a.input['path'], memo.path);
           assert.equal(a.input['content'], memo.content);
           assert.equal(++asked, 1);
