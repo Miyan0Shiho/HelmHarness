@@ -26,6 +26,7 @@ export interface HookCommandResult {
   readonly stdoutPreview: string;
   readonly stderrPreview: string;
   readonly errorMessage: string | null;
+  readonly errorClass?: 'spawn_missing' | 'spawn_denied' | 'process_error' | 'nonzero_exit' | 'no_exit_code' | 'timeout';
   readonly durationMs: number;
 }
 
@@ -176,6 +177,7 @@ export async function executeHookCommand(input: {
         feedback: null,
         stdoutPreview: stdoutBuf.slice(0, PREVIEW_CHARS),
         stderrPreview: stderrBuf.slice(0, PREVIEW_CHARS),
+        errorClass: 'timeout',
         errorMessage: `Hook "${input.rule.id}" exceeded ${String(input.rule.timeoutMs)}ms timeout.`,
       });
     }, input.rule.timeoutMs);
@@ -195,7 +197,9 @@ export async function executeHookCommand(input: {
     });
 
     child.on('error', error => {
+      const code = (error as NodeJS.ErrnoException).code;
       finish({
+        errorClass: code === 'ENOENT' ? 'spawn_missing' : code === 'EACCES' || code === 'EPERM' ? 'spawn_denied' : 'process_error',
         outcome: 'error',
         blocked: false,
         permissionDecision: null,
@@ -246,6 +250,7 @@ export async function executeHookCommand(input: {
           feedback: null,
           stdoutPreview: trimmedOut.slice(0, PREVIEW_CHARS),
           stderrPreview: trimmedErr.slice(0, PREVIEW_CHARS),
+          errorClass: code === null ? 'no_exit_code' : 'nonzero_exit',
           errorMessage: trimmedErr || `Hook exited with status ${String(code)}`,
         });
         return;

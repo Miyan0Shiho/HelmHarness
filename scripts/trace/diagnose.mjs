@@ -364,7 +364,34 @@ function changeDetails(r, reader, start) {
     match: start?.fields.proposedVersion ? eq(v.afterVersion, start.fields.proposedVersion) : null };
 }
 
-function actionsOf(events, reader, requests, scans) {
+function hookRuns(events) {
+  const starts = events.filter(r => r.kind === 'hook.started');
+  const ends = events.filter(r => r.kind === 'hook.finished');
+  const identity = r => r.fields.execution == null ? null : JSON.stringify([r.runId, r.fields.execution, r.fields.call,
+    r.fields.hook, r.fields.mode, r.fields.event, r.fields.source]);
+  const opened = group(starts, identity), closed = group(ends, identity);
+  const paired = new Set();
+  const entry = (a, b) => {
+    const r = a ?? b, info = fields(r), result = fields(b);
+    return { seq: seq(r), start: seq(a), end: seq(b), run: r.runId, step: r.step, event: info.event, mode: info.mode,
+      hook: info.hook, call: info.call, source: info.source, canBlock: fields(a).canBlock, timeoutMs: fields(a).timeoutMs,
+      outcome: result.outcome ?? 'pending', errorClass: result.errorClass ?? null, blocked: result.blocked,
+      proposedChange: result.proposedChange, requestedPermission: result.requestedPermission, requestedBlock: result.requestedBlock,
+      stored: result.stored, durationMs: result.durationMs };
+  };
+  const rows = starts.map(a => {
+    const k = identity(a), lone = opened.get(k)?.length === 1 && closed.get(k)?.length === 1;
+    const b = lone ? closed.get(k)[0] : null;
+    if (!b || seq(b) <= seq(a)) return entry(a, null);
+    paired.add(b);
+    return entry(a, b);
+  });
+  for (const b of ends) if (!paired.has(b)) rows.push(entry(null, b));
+  return rows.sort((a, b) => a.seq - b.seq);
+}
+
+function actionsOf(events, reader, requests, scans, hooks) {
+  const byHook = group(hooks, h => h.call ? key(h.run, h.call) : null);
   const byCall = group(events, row => row.fields.call ? key(row.runId, row.fields.call) : null);
   const approvals = group(events.filter(x => x.fields.type === 'approval.resolved'), r => r.fields.approval);
   const proposals = [];
@@ -387,6 +414,11 @@ function actionsOf(events, reader, requests, scans) {
     const prompted = business('approval.requested');
     const resolution = (approvals.get(fields(prompted).approval) ?? []).find(x => x.runId === p.run);
     const approval = fields(resolution).decision ?? null;
+    // A permission check may proceed even though a synchronous guard failed.
+    // The actual launch, the guard's response and any approval are different facts.
+    const hookRoutes = related.filter(r => r.kind === 'hook.routed').map(r => ({
+      seq: seq(r), enabled: r.fields.enabled, matched: r.fields.matched, trusted: r.fields.trusted }));
+    const hookEntries = (byHook.get(id) ?? []).filter(h => h.seq > p.seq && (!conflict || h.step != null && h.step === p.step));
     const decisionRows = related.filter(r => r.kind === 'tool.decision');
     const decisions = decisionRows.map(r => ({ seq: seq(r), stage: r.fields.stage, outcome: r.fields.outcome ?? null,
       changed: r.fields.changed, source: r.fields.source, mode: r.fields.mode, version: r.fields.input?.version }));
@@ -414,7 +446,7 @@ function actionsOf(events, reader, requests, scans) {
     rows.push({ seq: p.seq, journal: p.journal, run: p.run, step: p.step, call: p.call, tool: p.tool,
       originQ: producer?.delivery.state === 'answer_matched' ? producer.q : null,
       originState: producer?.delivery.state ?? (origins.length ? 'ambiguous' : 'unknown'),
-      proposed: reader.tags(p.arguments), proposedVersion: p.arguments.version, decisions,
+      proposed: reader.tags(p.arguments), proposedVersion: p.arguments.version, decisions, hookRoutes, hooks: hookEntries,
       approval, prompted: seq(prompted), resolved: seq(resolution), approvalWaitMs: prompted && resolution
         ? Math.max(0, fields(resolution).at - fields(prompted).at) : null,
       entered: seq(start), returned: seq(end), execution, batch: fields(start).batch ?? null,
@@ -778,7 +810,8 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const business = type => events.filter(e => e.kind === 'journal.link' && e.fields.type === type);
   const boundariesSeen = boundaryRows(events);
   const { requests, scans, lookup, detached } = makeRequests(boundariesSeen, reader);
-  const actions = actionsOf(events, reader, requests, scans);
+  const hooks = hookRuns(events);
+  const actions = actionsOf(events, reader, requests, scans, hooks);
   const { summaries, clips, argumentOnly, rolling } = summariesOf(events, reader, requests, scans, lookup, actions);
   const markers = markerHistory(reader, requests, scans, clips, actions, summaries);
   const totals = accounting(boundariesSeen, bundle.overview, partial);
@@ -901,6 +934,11 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     flag(b.q ? 'projected_overflow_sent' : 'projected_overflow_blocked', b.seq, [requests[b.q - 1]?.seq]);
   }
   for (const a of actions) {
+    for (const h of a.hooks) {
+      if (h.event !== 'PreToolUse' || h.mode !== 'sync' || h.blocked !== false || !['timeout', 'error'].includes(h.outcome)) continue;
+      const allowed = a.decisions.find(d => d.stage === 'pre_hook' && d.seq > h.end && d.outcome === 'allow');
+      if (allowed) flag('pre_hook_error_continued', h.end, [h.start, allowed.seq, a.prompted, a.resolved, a.entered, ...a.changes.map(c => c.seq)]);
+    }
     if (a.approval === 'denied' && a.entered) flag('denied_but_entered', a.entered, [a.resolved]);
     if (a.execution === 'threw' && a.changes.length) flag('changed_before_throw', a.changes[0].seq, [a.entered, a.returned]);
     if (a.execution === 'no_return') flag('unconfirmed_execution', a.entered, [a.observedAt]);
@@ -910,6 +948,12 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       if (['pre_hook', 'permission', 'prepare'].includes(stage) && choices.length > 1)
         flag('repeated_' + stage, choices[1].seq, choices.map(d => d.seq));
     }
+  }
+  for (const h of hooks) {
+    if (!h.end) flag('hook_unconfirmed', h.seq);
+    if (h.stored === false) flag('hook_store_failure', h.end, [h.start]);
+    if (h.mode === 'async' && (h.requestedBlock || h.outcome === 'error' || h.outcome === 'timeout'))
+      flag('hook_async_observation', h.end, [h.start]);
   }
   for (const s of summaries) if (s.size && !s.size.checks) flag('summary_size_inconsistent', s.size.seq, [s.terminal]);
   for (const summary of summaries) for (const out of summary.outputs) {
@@ -942,7 +986,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
     runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions,
-    requests, detached, actions, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
+    requests, detached, actions, hooks, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',
       ...(reader.labels.length ? [] : ['no_marker_scope']), ...(gaps.length ? ['partial_evidence'] : [])],

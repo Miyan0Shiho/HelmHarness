@@ -15,9 +15,11 @@ const kinds: Record<TraceKind, string> = {
   'transport.forwarded': '转交受控传输', 'transport.headers': '收到响应头', 'transport.failure': '传输异常', 'usage.observed': '收到用量',
   'provider.progress': '流片段快照', 'provider.finished': '请求结束', 'tool.decision': '工具决策', 'tool.executing': '进入执行器',
   'tool.returned': '执行器返回', 'tool.effect': '文件检查点', 'journal.link': '业务记录',
-  'control.changed': '控制事件', 'hook.finished': 'Hook 结束', 'memory.updated': '记忆更新', 'capture.gap': '采集缺口',
+  'control.changed': '控制事件', 'hook.routed': 'Hook 匹配', 'hook.started': 'Hook 启动', 'hook.finished': 'Hook 结束', 'memory.updated': '记忆更新', 'capture.gap': '采集缺口',
 };
 const labels: Record<string, string> = {
+  spawn_missing: '启动目标或工作目录不存在', spawn_denied: '启动被拒绝', process_error: '进程错误', nonzero_exit: '非零退出',
+  no_exit_code: '未取得退出码', untrusted_skipped: '未获信任，跳过', sync: '同步', async: '异步', timeout: '超时', error: '错误',
   request_limit: '请求次数用尽', private_input: '隐私保护', body_limit: '请求体超限', guard_blocked: '本地拦截',
   unexpected_tool: '不允许的工具', invalid_shape: '请求结构不符', unexpected_endpoint: '地址不符', accounting_error: '登记失败',
   notDispatched: '发送前拦截', missing: '用量缺失', settled: '已核算', provisional: '待核销', conflicting: '用量冲突',
@@ -57,6 +59,9 @@ export function rowSummary(row: TraceRow) {
       case 'transport.headers': return ['HTTP ' + String(v['status']), ms(v['elapsedMs'])];
       case 'provider.progress': return [v['stage'], ms(v['elapsedMs']), v['frames'] ? String(v['frames']) + ' 帧' : ''];
       case 'provider.finished': return [v['issue'] ?? v['finish'], v['usageState'], ms(v['elapsedMs'])];
+      case 'hook.routed': return [v['event'], v['enabled'] ? '匹配 ' + v['matched'] + '，可信 ' + v['trusted'] : '未启用'];
+      case 'hook.started': return [v['event'], v['mode'], v['canBlock'] ? '可拦截' : '仅观察'];
+      case 'hook.finished': return [v['event'], v['outcome'], v['errorClass'], v['blocked'] ? '已拦截' : '未拦截'];
       case 'tool.executing': return [v['tool'], v['batch'] ? '并行' : ''];
       case 'tool.returned': return [v['tool'], v['outcome'], ms(v['elapsedMs'])];
       case 'tool.decision': return [v['stage'], v['outcome'], v['returnToJournalMs'] != null ? '返回后 ' + ms(v['returnToJournalMs']) : ''];
@@ -73,7 +78,8 @@ export function rowSummary(row: TraceRow) {
       default: return [v['stage'], v['outcome'] ?? v['status'] ?? v['reason']];
     }
   })();
-  const alert = !!v['issue'] || v['finish'] === 'length' || v['error'] === true || v['decision'] === 'denied'
+  const alert = row.kind === 'hook.finished' && (v['hasError'] === true || v['blocked'] === true || v['stored'] === false)
+    || !!v['issue'] || v['finish'] === 'length' || v['error'] === true || v['decision'] === 'denied'
     || ['failed', 'interrupted'].includes(String(v['status'])) || v['outcome'] === 'threw' || v['stage'] === 'restore_conflict'
     || ['provisional', 'conflicting', 'missing'].includes(String(v['usageState'])) || row.kind === 'capture.gap'
     || row.kind === 'transport.blocked' || row.kind === 'transport.failure' || row.kind === 'session.resume' || v['transcriptSyntax'] === true

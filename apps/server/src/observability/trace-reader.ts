@@ -139,7 +139,7 @@ const sections: Record<NonNullable<TraceQuery['section']>, readonly TraceKind[]>
   model: ['model.requested', 'provider.attempted', 'transport.dispatched', 'transport.forwarded', 'transport.blocked', 'transport.headers', 'transport.failure',
     'provider.progress', 'usage.observed', 'provider.finished'],
   context: ['context.sources', 'context.budget', 'context.compaction', 'context.segment', 'memory.updated'],
-  action: ['tool.decision', 'tool.executing', 'tool.returned', 'tool.effect', 'hook.finished'],
+  action: ['tool.decision', 'tool.executing', 'tool.returned', 'tool.effect', 'hook.routed', 'hook.started', 'hook.finished'],
   control: ['control.changed', 'session.opened', 'session.resume', 'session.forked', 'request.duplicate', 'capture.gap'],
   journal: ['journal.link'],
 };

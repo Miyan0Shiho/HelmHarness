@@ -1,4 +1,5 @@
 import { observe, type DiagnosticPort } from '@helmharness/runtime';
+import type { HookCommandResult } from './executor.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -170,7 +171,7 @@ export class HooksStore {
     }
   }
 
-  recordLog(entry: HookExecutionRecord): void {
+  recordLog(entry: HookExecutionRecord, result?: HookCommandResult): void {
     let stored = false;
     try {
       this.#insert(entry);
@@ -181,6 +182,8 @@ export class HooksStore {
         call: entry.toolCallId ? e.ref(entry.toolCallId) : null, tool: entry.toolName ? e.tool(entry.toolName) : null,
         source: entry.source, mode: entry.mode, startedAt: entry.startedAt, durationMs: entry.durationMs,
         outcome: entry.outcome, blocked: entry.blocked, addedContextChars: entry.addedContextChars, stored,
+        ...(result ? { requestedBlock: result.blocked, requestedPermission: result.permissionDecision,
+          proposedChange: result.updatedInput !== null, errorClass: result.errorClass ?? null } : {}),
         reason: entry.reason ? e.text('error', entry.reason) : null, hasError: !!entry.errorMessage,
       }));
     }

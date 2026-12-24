@@ -33,7 +33,7 @@ const maxExportBytes = 72 * MiB;
 const boundaries = new Set<TraceKind>([
   'model.requested', 'transport.dispatched', 'transport.forwarded', 'transport.blocked', 'transport.headers', 'transport.failure',
   'provider.progress', 'usage.observed', 'provider.finished', 'tool.executing', 'tool.returned',
-  'tool.effect', 'session.opened', 'session.forked', 'memory.updated', 'capture.gap',
+  'tool.effect', 'hook.started', 'session.opened', 'session.forked', 'memory.updated', 'capture.gap',
 ]);
 
 function limits(input: Partial<TraceRetention> | undefined): TraceRetention {

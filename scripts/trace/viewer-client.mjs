@@ -57,6 +57,10 @@ export function mount(frame, analyse) {
     output_limit: '输出达到上限', projected_overflow_blocked: '超预算输入已拦截', projected_overflow_sent: '超预算输入已发送',
     unconfirmed_execution: '执行结果未知', changed_before_throw: '抛错前已改动文件',
     longer_wait_than_execution: '执行后等待较长', usage_conflict: '用量不一致', missing_usage: '缺少用量',
+    pre_hook_error_continued: '同步 Hook 失败后继续', hook_unconfirmed: 'Hook 未见结束',
+    hook_store_failure: 'Hook 旧日志写入失败', hook_async_observation: '异步 Hook 异常或请求拦截',
+    spawn_missing: '启动时目标或工作目录不存在', spawn_denied: '操作系统拒绝启动', nonzero_exit: '非零退出',
+    no_exit_code: '未取得退出码', process_error: '进程错误', untrusted_skipped: '未获信任，跳过',
     repeated_pre_hook: '前置 Hook 重复', repeated_permission: '权限检查重复', repeated_prepare: '重复准备',
     cursor_restricted: '只读至当前游标', position_limit: '重复位置超限', clipped_tags: '标记明细不全',
     expired: '详情过期', inherited: '继承历史', legacy: '旧会话', dropped: '存在丢行', corrupt: '记录损坏',
@@ -294,6 +298,12 @@ export function mount(frame, analyse) {
       raw(q),
     ];
   }
+  function hookStatus(h) {
+    return row(h.start ? link(h.start) : null, h.end ? link(h.end) : null, tag(h.event), tag(h.mode === 'sync' ? '同步' : '异步'),
+      flag(h.outcome), h.errorClass ? tag(tr(h.errorClass), 'red') : null,
+      h.requestedBlock ? tag('请求拦截') : null, h.blocked == null ? null : tag(h.blocked ? '已拦截' : '未拦截'),
+      h.stored === false ? tag('旧日志写入失败', 'red') : null, h.durationMs != null ? ms(h.durationMs) : null);
+  }
   function actionView(a) {
     const proposal = lookup.get(a.seq)?.fields.calls?.find(c => c.call === a.call);
     const q = a.originQ != null ? report.requests[a.originQ - 1] : null;
@@ -310,6 +320,10 @@ export function mount(frame, analyse) {
     return [
       title('A' + (report.actions.indexOf(a) + 1) + '  /  ' + step(a.step), actionName(a), flag(a.execution), state),
       row(q ? row(qLink(q.q), link(q.delivery.terminal), flag(a.originState)) : tag('无法核实发起请求'), link(a.seq), tag(a.tool), tag('J' + val(a.journal))),
+      a.hookRoutes.length || a.hooks.length ? box('Hook 执行',
+        ...a.hookRoutes.map(r => row(link(r.seq), r.enabled ? '已启用' : '未启用', '匹配 ' + r.matched, '可信 ' + r.trusted)),
+        ...a.hooks.map(hookStatus),
+        a.hooks.length ? p('允许继续检查权限不代表每条 Hook 都执行成功。实际写入请核对审批与版本变化。') : null) : null,
       box('提案与决策', proposal ? referenced(proposal.arguments, '原始参数') : null,
         ...a.decisions.map(d => line(tr(d.stage), row(link(d.seq), flag(d.outcome), d.changed ? tag('参数有变动', 'amber') : null,
           d.source ? tag(tr(d.source)) : null, d.mode ? tag(tr(d.mode)) : null))),
@@ -400,6 +414,10 @@ export function mount(frame, analyse) {
   function anomalyView(x) {
     const rowData = lookup.get(x.seq);
     const notes = {
+      pre_hook_error_continued: '同步前置 Hook 发生错误或超时。流程仍进入后续检查。请分别确认权限、审批、执行器和文件效果。',
+      hook_async_observation: '该规则异步执行。其异常或拦截请求仅供观察，不能据此判断工具已被阻止。',
+      hook_store_failure: 'Hook 执行历史没有成功落库。此处为独立诊断记录。',
+      hook_unconfirmed: '观察到启动尝试，尚无可关联的结果。可能仍在执行，不能推断已放行。',
       same_size_new_version: '两次写入返回的字节数相同，但文件版本不同。不能仅用成功回执里的大小判断版本。',
       version_discontinuity: '写入前版本与上次记录的写入后版本不同。请核查恢复、外部修改与采集缺口。',
       forwarded_input_changed: '同一派发在 SDK 和转发层的可比字段发生变化。旧导出没有记录转换原因，请分别检查两条输入。',
@@ -504,6 +522,8 @@ export function mount(frame, analyse) {
       box('中途插话', ...report.steering.map(r => row(link(r.seq), '→',
         r.appliedSeq ? link(r.appliedSeq) : tag('未见应用'), r.q ? qLink(r.q) : tag('未定位后续输入'), ...r.labels.map(marker))),
         !report.steering.length ? p('未见排队记录。') : null),
+      report.hooks.length ? box('Hook 活动', ...report.hooks.slice(0, 100).map(hookStatus),
+        report.hooks.length > 100 ? p('这里显示前 100 条，全部事件中可继续查。') : null) : null,
       box('控制状态', ...changes.slice(0, 100).map(r =>
         row(link(r.traceSeq), tag(r.fields.control), tag(val(r.fields.stage ?? r.fields.action)),
           r.fields.reason != null ? tag(tr(r.fields.reason)) : null)),

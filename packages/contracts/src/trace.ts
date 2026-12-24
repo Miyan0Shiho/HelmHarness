@@ -9,7 +9,7 @@ export type TraceKind =
   | 'model.requested' | 'provider.attempted' | 'transport.dispatched' | 'transport.forwarded' | 'transport.blocked' | 'transport.headers'
   | 'transport.failure' | 'provider.progress' | 'usage.observed' | 'provider.finished'
   | 'tool.decision' | 'tool.executing' | 'tool.returned' | 'tool.effect'
-  | 'journal.link' | 'control.changed' | 'hook.finished' | 'memory.updated' | 'capture.gap';
+  | 'journal.link' | 'control.changed' | 'hook.routed' | 'hook.started' | 'hook.finished' | 'memory.updated' | 'capture.gap';
 
 export interface TraceRow {
   readonly schemaVersion: 1;

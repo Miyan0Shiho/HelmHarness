@@ -389,6 +389,42 @@ function compareCase(id, label, d, c, bundle) {
     check('last provisional', t.provisionalTokens, streamCut ? 123 : 0);
     check('isolated transports', overall.priced, expectedState === 'settled' && c.guarded ? 1 : 0);
     check('no predicted charge outside controlled route', overall.injectedPrices, overall.priced);
+  } else if (label.startsWith('hook-')) {
+    check('no gaps', d.gaps, []);
+    check('no hidden network', t.dispatches, 0);
+    check('turns', t.modelCalls, c.calls);
+    check('one request for approval', n.approvals, c.asked);
+    check('one write proposal', n.proposed, 1);
+    check('actual starts', n.executed, Number(c.written));
+    check('file effect', n.effects, Number(c.written));
+    check('decision', actions[0].approval, c.decision === 'deny' ? 'denied' : 'approved');
+    check('file state', actions[0].disk, c.written ? 'change_observed' : 'no_invocation');
+    const a = actions[0], r = a.hookRoutes[0], h = a.hooks[0];
+    check('one route', a.hookRoutes.length, 1);
+    check('enabled', r.enabled, c.mode !== 'off');
+    check('matches', r.matched, Number(c.outcome != null));
+    check('trusted', r.trusted, Number(c.outcome === 'error'));
+    check('guard events', n.hooks, Number(c.outcome != null));
+    check('unique join', d.hooks, a.hooks);
+    check('observed hook result', h?.outcome ?? null, c.outcome);
+    check('error class', h?.errorClass ?? null, c.errorClass);
+    check('attempted', h?.start != null, c.outcome === 'error');
+    if (h) {
+      check('legacy hook log', h.stored);
+      check('no veto', h.blocked, false);
+      check('matching tool', h.call, a.call);
+      if (h.start != null) {
+        check('hook order', h.start > r.seq && h.start < h.end);
+        check('blocking role', h.canBlock, c.mode !== 'async');
+      }
+    }
+    const alerts = d.anomalies.filter(x => x.code.includes('hook'));
+    check('guard risk', alerts.map(x => x.code), c.outcome !== 'error' ? [] :
+      [c.mode === 'async' ? 'hook_async_observation' : 'pre_hook_error_continued']);
+    if (alerts[0]?.code === 'pre_hook_error_continued') {
+      check('approval evidence', alerts[0].evidence.includes(a.resolved));
+      check('execution evidence', alerts[0].evidence.includes(a.entered), c.written);
+    }
   } else if (label.startsWith('fork-')) {
     check('inherited', d.inherited);
     check('no new requests', t.attempts, c.additionalRequests);

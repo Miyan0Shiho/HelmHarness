@@ -379,3 +379,25 @@ test('a proposal needs one unique matching answer, even if the adjacent request 
   assert.equal(wrong.actions[0].originQ, null);
   assert.equal(wrong.requests[0].delivery.state, 'no_journal_answer');
 });
+
+test('a hook start alone cannot imply permission, and a different guard cannot finish it', () => {
+  const b = sample([hit, hit, hit, hit]);
+  const [proposal, start, end, decision] = b.events;
+  proposal.kind = 'journal.link';
+  proposal.fields = { type: 'message.assistant', calls: [{ call: 'c', tool: 'write_file', arguments: hit }] };
+  start.kind = 'hook.started';
+  start.fields = { event: 'PreToolUse', mode: 'sync', execution: 'e', hook: 'h', call: 'c', canBlock: true };
+  end.kind = 'hook.finished';
+  end.fields = { ...start.fields, outcome: 'timeout', blocked: false, stored: false };
+  decision.kind = 'tool.decision';
+  decision.fields = { call: 'c', stage: 'pre_hook', outcome: 'allow' };
+  const facts = diagnose(b, start.traceSeq);
+  assert.deepEqual(facts.anomalies.map(a => a.code), ['hook_unconfirmed']);
+  assert.equal(facts.hooks[0].end, null);
+  assert.equal(facts.actions[0].execution, 'unknown');
+  assert.deepEqual(diagnose(b, end.traceSeq).anomalies.map(a => a.code), ['hook_store_failure']);
+  assert.ok(diagnose(b).anomalies.some(a => a.code === 'pre_hook_error_continued'));
+  end.fields.call = 'other';
+  assert.deepEqual(diagnose(b).anomalies.map(a => a.code), ['hook_unconfirmed', 'hook_store_failure']);
+  assert.equal(diagnose(b).hooks.length, 2);
+});

@@ -1,4 +1,4 @@
-import type { DiagnosticPort } from '@helmharness/runtime';
+import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import { randomUUID } from 'node:crypto';
 import type {
   HookGateDecision,
@@ -30,11 +30,13 @@ export interface HookManagementApi {
 
 export class HookManager implements HookManagementApi {
   readonly #store: HooksStore;
+  readonly #diagnostics: DiagnosticPort | undefined;
   readonly #asyncControllers = new Set<AbortController>();
   readonly #asyncTasks = new Set<Promise<void>>();
   #closed = false;
 
   constructor(options: { readonly dataDir: string; readonly initialConfig?: Partial<HooksConfig>; readonly diagnostics?: DiagnosticPort }) {
+    this.#diagnostics = options.diagnostics;
     this.#store = new HooksStore(options.dataDir, options.initialConfig, options.diagnostics);
   }
 
@@ -346,7 +348,18 @@ export class HookManager implements HookManagementApi {
   }> {
     if (this.#closed) return { blocked: false, blockReason: null, additionalContext: null, feedback: null, updatedInput: null, permissionDecision: null };
     const config = this.#store.getConfig();
-    if (!config.enabled) return { blocked: false, blockReason: null, additionalContext: null, feedback: null, updatedInput: null, permissionDecision: null };
+    const scope = { sessionId: input.sessionId, runId: input.runId };
+    const route = (matched: number, trusted: number) => {
+      if (input.event !== 'PreToolUse') return;
+      observe(this.#diagnostics, scope, 'hook.routed', e => ({
+        event: input.event, call: input.toolCallId ? e.ref(input.toolCallId) : null,
+        tool: input.toolName ? e.tool(input.toolName) : null, enabled: config.enabled, matched, trusted,
+      }));
+    };
+    if (!config.enabled) {
+      route(0, 0);
+      return { blocked: false, blockReason: null, additionalContext: null, feedback: null, updatedInput: null, permissionDecision: null };
+    }
 
     const matching: Array<{ readonly rule: HookRule; readonly source: 'user' | 'project'; readonly trusted: boolean }> = [];
     for (const rule of config.userRules) {
@@ -364,6 +377,7 @@ export class HookManager implements HookManagementApi {
       }
     }
 
+    route(matching.length, matching.filter(item => item.trusted).length);
     if (matching.length === 0) {
       return { blocked: false, blockReason: null, additionalContext: null, feedback: null, updatedInput: null, permissionDecision: null };
     }
@@ -402,6 +416,13 @@ export class HookManager implements HookManagementApi {
         continue;
       }
 
+      const executionId = randomUUID();
+      observe(this.#diagnostics, scope, 'hook.started', e => ({
+        hook: e.ref(item.rule.id), execution: e.ref(executionId), event: input.event, source: item.source, mode: item.rule.mode,
+        tool: input.toolName ? e.tool(input.toolName) : null, call: input.toolCallId ? e.ref(input.toolCallId) : null,
+        canBlock: input.allowBlock && item.rule.mode === 'sync', timeoutMs: item.rule.timeoutMs,
+      }));
+
       if (item.rule.mode === 'async') {
         const controller = new AbortController();
         const combined = input.signal === undefined
@@ -416,7 +437,7 @@ export class HookManager implements HookManagementApi {
           signal: combined,
         }).then(res => {
           this.#safeRecord({
-            executionId: randomUUID(),
+            executionId,
             hookId: item.rule.id,
             event: input.event,
             source: item.source,
@@ -434,7 +455,7 @@ export class HookManager implements HookManagementApi {
             stdoutPreview: res.stdoutPreview,
             stderrPreview: res.stderrPreview,
             errorMessage: res.errorMessage,
-          });
+          }, res);
         }).finally(() => {
           this.#asyncControllers.delete(controller);
           this.#asyncTasks.delete(task);
@@ -455,7 +476,7 @@ export class HookManager implements HookManagementApi {
       const effectiveBlocked = input.allowBlock && res.blocked;
       const addedChars = (res.additionalContext?.length ?? 0) + (res.feedback?.length ?? 0);
       this.#safeRecord({
-        executionId: randomUUID(),
+        executionId,
         hookId: item.rule.id,
         event: input.event,
         source: item.source,
@@ -473,7 +494,7 @@ export class HookManager implements HookManagementApi {
         stdoutPreview: res.stdoutPreview,
         stderrPreview: res.stderrPreview,
         errorMessage: res.errorMessage,
-      });
+      }, res);
 
       if (res.additionalContext && res.additionalContext.trim() !== '') {
         contexts.push(res.additionalContext.trim());
@@ -504,9 +525,9 @@ export class HookManager implements HookManagementApi {
     };
   }
 
-  #safeRecord(entry: HookExecutionRecord): void {
+  #safeRecord(entry: HookExecutionRecord, result?: HookCommandResult): void {
     if (this.#closed) return;
-    try { this.#store.recordLog(entry); } catch { /* logging is best effort */ }
+    try { this.#store.recordLog(entry, result); } catch { /* logging is best effort */ }
   }
 
   async close(): Promise<void> {
