@@ -5,7 +5,7 @@ import type { ContextBudgetSnapshot } from '../domain/events.js';
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
 import { estimateMessagesTokens, estimateTokens } from '../internal/estimate.js';
 import type { InstructionPart } from '../ports/instructions.js';
-import type { CompactionPlan, CompactionPlanSuccess } from './compaction.js';
+import type { CompactionPlan, CompactionPlanSuccess, RenderRanges } from './compaction.js';
 import { describeMessage } from './diagnostics.js';
 import type { SummarySegment } from './summary-budget.js';
 
@@ -92,7 +92,7 @@ export function notePlan(
 /** Map each input unit to its durable source before any model sees a summary request. */
 export function noteRender(
   port: DiagnosticPort | undefined, scope: TraceScope, plan: CompactionPlanSuccess,
-  units: readonly string[], maxToolResultChars: number,
+  units: readonly string[], ranges: readonly RenderRanges[], maxToolResultChars: number,
 ): void {
   const from = plan.cutIndex - plan.prefix.length;
   // Bound each batch even if a manual compression covers thousands of short messages.
@@ -107,6 +107,7 @@ export function noteRender(
         const end = limited ? Math.max(0, maxToolResultChars) : content.length;
         return {
           historyIndex: from + index, index, ...describeMessage(e, message),
+          contentRange: ranges[index]!.contentRange, argumentRanges: ranges[index]!.argumentRanges,
           rendered: e.text('summary', rendered), reason: limited ? 'maxToolResultChars' : null,
           included: [[0, end]], omitted: limited ? [[end, content.length]] : [],
           ...(message.role === 'assistant' ? { toolArgumentsIncluded: true, opaqueIncluded: false } : {}),

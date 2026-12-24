@@ -1967,8 +1967,8 @@ export class AgentRuntime {
       config: this.config.compaction,
       maxInputTokens: this.summaryInputBudget(),
       signal,
-      onRender: (units) => {
-        if (this.diagnostics) noteRender(this.diagnostics, scope, plan, units, this.config.compaction.maxToolResultChars);
+      onRender: (units, ranges) => {
+        if (this.diagnostics) noteRender(this.diagnostics, scope, plan, units, ranges, this.config.compaction.maxToolResultChars);
       },
       summarize: (messages, part) => {
         const call = { ...scope, modelCallId: randomUUID() };

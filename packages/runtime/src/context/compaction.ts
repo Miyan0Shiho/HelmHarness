@@ -209,21 +209,33 @@ export function buildSummaryMessages(
   return [{ role: 'user', content: renderSummaryInput(prefix, priorSummary, config) }];
 }
 
-export function renderSummaryMessage(
-  message: HistoryMessage,
-  maxToolResultChars: number,
-): string {
-  if (message.role === 'user') return `USER:\n${message.content}`;
+export interface RenderRanges {
+  readonly contentRange: [number, number];
+  readonly argumentRanges: [number, number][];
+}
+
+/** Offsets come from the formatter itself. Repeated text cannot disambiguate a proposal. */
+export function renderSummaryUnit(message: HistoryMessage, maxToolResultChars: number): RenderRanges & { text: string } {
+  const header = message.role === 'user' ? 'USER:\n' : message.role === 'assistant' ? 'ASSISTANT:\n'
+    : 'TOOL RESULT (' + (message.isError ? 'error' : 'ok') + '):\n';
+  const limited = message.role === 'tool' && message.content.length > maxToolResultChars;
+  const content = limited ? message.content.slice(0, maxToolResultChars) : message.content;
+  let text = header + content;
+  const contentRange: [number, number] = [header.length, text.length];
+  const argumentRanges: [number, number][] = [];
+  if (limited) text += '\n[result truncated]';
   if (message.role === 'assistant') {
-    const lines = [`ASSISTANT:\n${message.content}`];
     for (const call of message.toolCalls) {
-      lines.push(`TOOL CALL ${call.name}(${call.argumentsJson})`);
+      text += '\nTOOL CALL ' + call.name + '(';
+      const begin = text.length;
+      text += call.argumentsJson;
+      argumentRanges.push([begin, text.length]);
+      text += ')';
     }
-    return lines.join('\n');
   }
-  const body =
-    message.content.length > maxToolResultChars
-      ? `${message.content.slice(0, maxToolResultChars)}\n[result truncated]`
-      : message.content;
-  return `TOOL RESULT (${message.isError ? 'error' : 'ok'}):\n${body}`;
+  return { text, contentRange, argumentRanges };
+}
+
+export function renderSummaryMessage(message: HistoryMessage, maxToolResultChars: number): string {
+  return renderSummaryUnit(message, maxToolResultChars).text;
 }

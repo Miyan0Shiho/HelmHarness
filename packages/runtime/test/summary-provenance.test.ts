@@ -9,7 +9,8 @@ describe('summary input provenance', () => {
     const prefix: HistoryMessage[] = [
       { role: 'user', content: '第一个'.repeat(390) + '🌳'.repeat(403) },
       { role: 'assistant', content: 'start', reasoning: 'PRIVATE', finishReason: 'tool_calls',
-        toolCalls: [{ id: 't', name: 'read_file', argumentsJson: '{"path":"input"}' }] },
+        toolCalls: [{ id: 't', name: 'read_file', argumentsJson: '{"path":"input"}' },
+          { id: 't2', name: 'read_file', argumentsJson: '{"path":"input"}' }] },
       { role: 'tool', toolCallId: 't', isError: false, content: '🌊'.repeat(1500) + 'not-in-input' },
     ];
     const config = { ...DEFAULT_COMPACTION_CONFIG, summaryInstructions: 'Summarize only the evidence.' };
@@ -19,7 +20,16 @@ describe('summary input provenance', () => {
     const final = await summarizeBounded({
       prefix, config, priorSummary: 'First-' + '早😀'.repeat(700) + '-Last', signal: new AbortController().signal,
       maxInputTokens: 1056,
-      onRender(rendered) { expect(rendered).toEqual(units); },
+      onRender(rendered, ranges) {
+        expect(rendered).toEqual(units);
+        for (const [i, message] of prefix.entries()) {
+          const unit = rendered[i]!;
+          expect(unit.slice(...ranges[i]!.contentRange)).toBe(message.role === 'tool'
+            ? message.content.slice(0, config.maxToolResultChars) : message.content);
+          if (message.role === 'assistant') expect(ranges[i]!.argumentRanges.map(range => unit.slice(...range)))
+            .toEqual(message.toolCalls.map(call => call.argumentsJson));
+        }
+      },
       async summarize(messages, part) {
         const body = messages[0]!.content;
         expect(part.segment).toEqual(count++);

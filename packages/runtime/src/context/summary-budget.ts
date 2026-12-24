@@ -1,5 +1,5 @@
 import type { CompactionConfig } from './compaction.js';
-import { renderSummaryMessage } from './compaction.js';
+import { renderSummaryUnit, type RenderRanges } from './compaction.js';
 import { RuntimeError } from '../domain/errors.js';
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
 import { estimateMessagesTokens, estimateTokens } from '../internal/estimate.js';
@@ -40,7 +40,7 @@ export interface BoundedSummaryOptions {
   readonly signal: AbortSignal;
   readonly summarize: (messages: readonly ModelMessage[], segment: SummarySegment) => Promise<string>;
   /** Optional diagnostics at the exact boundary, before the first segment. */
-  readonly onRender?: (units: readonly string[]) => void;
+  readonly onRender?: (units: readonly string[], ranges: readonly RenderRanges[]) => void;
   readonly maxChunks?: number;
 }
 
@@ -62,10 +62,9 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     });
   }
 
-  const units = options.prefix.map((message) =>
-    renderSummaryMessage(message, options.config.maxToolResultChars),
-  );
-  options.onRender?.(units);
+  const formatted = options.prefix.map(message => renderSummaryUnit(message, options.config.maxToolResultChars));
+  const units = formatted.map(item => item.text);
+  options.onRender?.(units, formatted);
   let rolling = options.priorSummary ?? '';
   let unitIndex = 0;
   let pending = '';
