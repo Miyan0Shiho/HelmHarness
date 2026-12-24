@@ -322,3 +322,33 @@ test('usage without its starting rows stays provisional and cannot imply a logic
   assert.equal(d.detached[0].request, null);
   assert.equal(d.anomalies[0].code, 'unlinked_attempt');
 });
+
+test('absence from a summary can leave the exact same tool receipt in both main prompts', () => {
+  const b = sample([hit, miss, hit]);
+  b.events[1].purpose = 'summary';
+  for (const n of [0, 2]) b.events[n].fields.messages = [{ role: 'tool', call: ref(77), content: hit }];
+  const m = diagnose(b).markers[0];
+  assert.deepEqual(m.spans.map(s => s.status), ['seen', 'absent', 'seen']);
+  assert.equal(m.answers.length, 1);
+  assert.equal(m.answers[0].requests, 2);
+  assert.deepEqual(m.auxiliaryOnly, [{ before: 1, after: 3, missing: [2], sameReceipts: [ref(77)] }]);
+  assert.deepEqual(diagnose(b, b.events[1].traceSeq).markers[0].auxiliaryOnly, []);
+});
+
+test('compare only serial readbacks with the same prepared arguments, including A to B to A', () => {
+  const b = sample(Array(12).fill(miss), []);
+  for (let i = 0; i < 4; i++) {
+    const call = ref(70 + i);
+    const [p, e, r] = b.events.slice(3 * i, 3 * i + 3);
+    p.kind = 'journal.link';
+    p.fields = { type: 'message.assistant', calls: [{ tool: 'read_file', call, arguments: miss }] };
+    e.kind = 'tool.executing';
+    e.fields = { tool: 'read_file', call, path: miss, prepared: { version: ref(i === 3 ? 21 : 20) } };
+    r.kind = 'journal.link';
+    r.fields = { type: 'tool.finished', call, error: false, content: { version: ref(30 + i % 2), bytes: 8 } };
+  }
+  const d = diagnose(b);
+  assert.deepEqual(d.changedReads.map(r => [r.previous, r.seq]), [[7, 16], [16, 25]]);
+  assert.equal(d.anomalies.filter(a => a.code === 'changed_receipt').length, 2);
+  assert.equal(d.repeats.length, 2);
+});

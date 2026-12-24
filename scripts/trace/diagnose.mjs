@@ -519,12 +519,32 @@ function markerHistory(reader, requests, scans, clips, actions, summaries) {
   const receipts = group(actions, a => a.call);
   const history = [];
   for (const label of reader.labels) {
-    const spans = [];
+    const spans = [], answers = [], auxiliaryOnly = [];
+    let lastMain, skipped = [];
     let seen = false;
     for (const r of requests) {
       const scan = scans.get(r.q);
       const matches = scan.hits.filter(t => t.label === label);
       const status = matches.length ? 'seen' : !scan.membership.has(label) ? 'unknown' : 'absent';
+      // A summary sees a segment, not the full next answer context. A tag
+      // absent in that segment can still be present in the retained tail.
+      if (r.purpose === 'answer') {
+        const main = answers.at(-1);
+        if (main?.status === status) { main.last = r.q; main.requests++; }
+        else {
+          const transition = status === 'absent' && main?.status === 'seen' ? 'lost' :
+            status === 'seen' && main?.status === 'absent' && answers.some(a => a.status === 'seen') ? 'restored' : status;
+          answers.push({ first: r.q, last: r.q, requests: 1, status, transition, seq: r.wire ?? r.seq });
+        }
+        if (status === 'seen' && lastMain?.status === 'seen' && skipped.length) {
+          const calls = matches.filter(m => m.role === 'tool' && m.call &&
+            lastMain.matches.some(n => eq(n.call, m.call) && eq(n.version, m.version) && n.role === 'tool'));
+          auxiliaryOnly.push({ before: lastMain.q, after: r.q, missing: skipped,
+            sameReceipts: uniq(calls.map(m => m.call)) });
+        }
+        skipped = [];
+        lastMain = { q: r.q, status, matches };
+      } else if (status === 'absent') skipped.push(r.q);
       const previous = spans.at(-1);
       if (previous?.status === status) { previous.last = r.q; continue; }
       const source = matches.slice(0, 4).map(m => {
@@ -544,7 +564,7 @@ function markerHistory(reader, requests, scans, clips, actions, summaries) {
       if (status === 'seen') seen = true;
       spans.push({ first: r.q, last: r.q, seq: r.wire ?? r.seq, status, transition, source, priorClips });
     }
-    history.push({ label, spans });
+    history.push({ label, spans, answers, auxiliaryOnly });
   }
   return history;
 }
@@ -778,8 +798,9 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     answer: count(requests, r => r.purpose === 'answer'), summary: count(requests, r => r.purpose === 'summary'),
     memory: count(requests, r => r.purpose === 'memory'), storedCompactions: count(summaries, c => c.replaced === true),
   };
-  const repeats = [];
-  const priorReads = new Map();
+  const repeats = [], changedReads = [];
+  const priorReads = new Map(), sameRequest = new Map();
+  const effects = ofKind('tool.effect').filter(r => r.fields.stage === 'changed').map(r => changeDetails(r, reader));
   for (const a of actions) {
     if (a.tool !== 'read_file' || !a.pathId || !a.content || !a.entered || a.error !== false) continue;
     const key = a.pathId + '/' + a.content;
@@ -788,12 +809,23 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       version: a.content, afterCompression: summaries.some(s => s.replaced && s.terminal > prior.observedAt
         && s.terminal < a.seq), nextReceiptQ: a.nextReceiptQ });
     priorReads.set(key, a);
+    if (!a.prepared || !a.observedAt) continue;
+    const input = a.pathId + '/' + a.prepared;
+    const old = sameRequest.get(input);
+    // Never order overlapping calls or compare different ranges as revisions.
+    if (old && old.observedAt < a.entered && old.content !== a.content) {
+      changedReads.push({ seq: a.observedAt, previous: old.observedAt, path: a.path, pathId: a.pathId, prepared: a.prepared,
+        from: old.content, to: a.content, priorQ: old.nextReceiptQ, nextQ: a.nextReceiptQ,
+        changedBetween: effects.filter(c => c.pathId === a.pathId && c.seq > old.observedAt && c.seq < a.entered).map(c => c.seq) });
+    }
+    if (!old || old.observedAt < a.observedAt) sameRequest.set(input, a);
   }
   const load = workload(requests, detached, actions, repeats, budgets, runs, totals, bundle.overview, partial);
-  const effects = ofKind('tool.effect').filter(r => r.fields.stage === 'changed').map(r => changeDetails(r, reader));
   const files = fileHistory(actions, restores, requests, effects);
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)) });
+  for (const r of changedReads) flag(r.changedBetween.length ? 'read_after_change' : 'changed_receipt', r.seq,
+    [r.previous, ...r.changedBetween]);
   for (const a of detached) flag('unlinked_attempt', a.first, a.events.slice(1));
   for (const file of files) for (const [i, v] of file.versions.entries()) {
     if (v.proposal == null) flag('unlinked_effect', v.seq);
@@ -872,7 +904,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
     runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions,
-    requests, detached, actions, clips, rolling, summaries, markers, argumentOnly, restores, repeats,
+    requests, detached, actions, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',
       ...(reader.labels.length ? [] : ['no_marker_scope']), ...(gaps.length ? ['partial_evidence'] : [])],
