@@ -621,11 +621,14 @@ test('a second instance is rejected and a killed owner releases its lock', async
   const script = join(directory, 'lock-holder.ts');
   writeFileSync(script, [
     'import { acquireInstanceLock } from ' + JSON.stringify(lockModule) + ';',
-    'acquireInstanceLock(process.argv[2]);',
+    // Keep ownership reachable until the process is killed, as openHarnessStore does.
+    // A discarded better-sqlite3 handle can release the OS lock during garbage collection.
+    'globalThis.heldOwnership = acquireInstanceLock(process.argv[2]);',
+    'globalThis.gc();',
     "console.log('locked');",
     'setInterval(() => {}, 1000);',
   ].join('\n') + '\n');
-  const child = spawn(process.execPath, [script, directory], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--expose-gc', script, directory], { stdio: ['ignore', 'pipe', 'pipe'] });
   try {
     await waitForLine(child, 'locked');
     assert.throws(() => acquireInstanceLock(directory), InstanceLockedError);
