@@ -1,0 +1,479 @@
+/** Pure, single-export analysis. Never import runtime state, prompts, fixtures, controls or a grader. */
+const uniq = list => [...new Set(list)].sort();
+const count = (rows, check) => rows.reduce((n, row) => n + Number(check(row)), 0);
+const eq = (a, b) => a != null && a === b;
+const key = (run, call) => JSON.stringify([run, call]);
+const seq = row => row?.traceSeq ?? null;
+const fields = row => row?.fields ?? {};
+function group(items, identify) {
+  const result = new Map();
+  for (const item of items) {
+    const id = identify(item);
+    if (id == null) continue;
+    if (!result.has(id)) result.set(id, []);
+    result.get(id).push(item);
+  }
+  return result;
+}
+
+function evidenceReader(bundle) {
+  const items = new Map(bundle.evidence.map(item => [item.version, item]));
+  const dictionary = new Map();
+  const invalid = new Set();
+  const scopes = new Map();
+  const warnings = new Set();
+  for (const item of items.values()) {
+    if (!item.markers) continue;
+    const scope = new Map();
+    for (const { label, chars, literalId } of item.markers) {
+      if (dictionary.has(label) && dictionary.get(label) !== literalId) invalid.add(label);
+      dictionary.set(label, literalId);
+      scope.set(label, chars);
+    }
+    scopes.set(item.version, scope);
+  }
+  if (invalid.size) warnings.add('redefined_marker');
+  const labels = [...dictionary.keys()].filter(label => !invalid.has(label)).sort();
+  const eligible = new Set(labels);
+  function inspect(value) {
+    if (!value || typeof value.version !== 'string') return { hits: [], checked: null, empty: false };
+    if (value.chars === 0) return { hits: [], checked: null, empty: true };
+    const catalog = scopes.get(value.catalog);
+    const detail = items.get(value.detail ?? value.version);
+    if (value.detail && (!detail || !eq(detail.contentVersion, value.version))) {
+      warnings.add('detail_unavailable');
+      return { hits: [], checked: null };
+    }
+    if (value.catalog && !catalog) warnings.add('catalog_unavailable');
+    const hits = (detail?.tags ?? []).filter(t => {
+      const valid = !invalid.has(t.label) && t.end <= value.chars
+        && (!catalog || catalog.get(t.label) === t.end - t.start);
+      if (!valid) warnings.add('tag_outside_scope');
+      return valid;
+    });
+    const complete = catalog && !detail?.clipped && (value.state === 'redacted'
+      || (detail && ['reviewed', 'positions'].includes(value.state)));
+    if (detail?.clipped) warnings.add('clipped_tags');
+    return { hits, checked: complete ? catalog : null, empty: false };
+  }
+  const tags = value => uniq(inspect(value).hits.map(t => t.label));
+  function scan(parts) {
+    const hits = [];
+    let checked = eligible;
+    let nonempty = false;
+    for (const { content, ...source } of parts) {
+      const data = inspect(content);
+      if (data.empty) continue;
+      nonempty = true;
+      for (const tag of data.hits) hits.push({ ...tag, ...source, version: content.version });
+      const scope = data.checked;
+      if (!scope) checked = new Set();
+      else if (checked.size && scope.size !== dictionary.size) checked = new Set([...checked].filter(label => scope.has(label)));
+    }
+    return { visible: uniq(hits.map(t => t.label)), hits, checked: nonempty ? checked : new Set() };
+  }
+  return { labels, tags, inspect, scan, warnings };
+}
+
+// Deliberately limited to the reviewable text and argument channels. Binary,
+// protocol-only and private reasoning fields never contribute to marker claims.
+function messageParts(row) {
+  const v = fields(row), parts = [];
+  if (v.instructions) parts.push({ role: 'instructions', content: v.instructions });
+  for (const [index, m] of (v.messages ?? []).entries()) {
+    if (m.content) parts.push({ role: m.role, index, content: m.content, call: m.call });
+    for (const b of m.parts ?? []) if (b.type === 'text') parts.push({ role: m.role, index, content: b.text, call: m.call });
+    for (const c of m.calls ?? []) parts.push({ role: 'arguments', index, call: c.call, content: c.arguments });
+  }
+  return parts;
+}
+
+function makeRequests(events, reader) {
+  const calls = group(events, row => row.modelCallId);
+  const attempts = group(events, row => row.attemptId);
+  const outputs = [], scans = new Map(), lookup = new Map();
+  const labels = reader.labels;
+  let q = 0;
+  for (const row of events) {
+    if (row.kind !== 'model.requested') continue;
+    q++;
+    const connected = calls.get(row.modelCallId) ?? [];
+    const projected = reader.scan(messageParts(row));
+    const wire = connected.filter(e => e.kind === 'transport.dispatched');
+    const lastDispatch = wire.at(-1);
+    const forwarded = connected.find(e => e.kind === 'transport.forwarded' && eq(e.dispatchId, lastDispatch?.dispatchId));
+    const last = forwarded ?? lastDispatch;
+    const sent = last && last.fields.format === 'chat_completions' ? reader.scan(messageParts(last)) : null;
+    const scan = last ? sent ?? reader.scan([]) : projected;
+    const unavailable = labels.filter(label => !scan.checked.has(label) && !scan.visible.includes(label));
+    const starts = connected.filter(e => e.kind === 'provider.attempted');
+    const tries = starts.map(start => {
+      const entries = attempts.get(start.attemptId) ?? [];
+      const end = entries.find(e => e.kind === 'provider.finished');
+      const v = fields(end);
+      const reported = entries.filter(e => e.kind === 'usage.observed');
+      const dispatches = entries.filter(x => x.kind === 'transport.dispatched').map(d => {
+        const response = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.headers');
+        const effective = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.forwarded');
+        const payload = (effective ?? d).fields;
+        const observed = reader.scan(messageParts(effective ?? d));
+        return { seq: seq(d), id: d.dispatchId, header: seq(response), status: fields(response).status ?? null,
+          sdkBytes: d.fields.bytes ?? null, forwarded: seq(effective),
+          bytes: payload.bytes ?? null, route: payload.route ?? null, retryOf: payload.retryOf,
+          effort: payload.effort, maxOutput: payload.maxOutputTokens, visible: observed.visible,
+          model: payload.model, matchedProjection: payload.format === 'chat_completions'
+            ? JSON.stringify(observed.visible) === JSON.stringify(projected.visible) : null };
+      });
+      return { seq: seq(start), end: seq(end), id: start.attemptId, dispatches,
+        retryOfIndex: start.fields.retryOfIndex, reports: reported.map(e => seq(e)),
+        issue: v.issue ?? null, finish: v.finish ?? null, terminal: v.validTerminal ?? null, state: v.usageState ?? 'pending',
+        tokens: v.usage?.totalTokens ?? (!end && !reported.some(x => x.fields.conflicting)
+          ? reported.at(-1)?.fields.usage?.totalTokens ?? null : null),
+        usage: v.usage ?? null, slots: v.slots, price: v.price ?? null, durationMs: v.elapsedMs ?? null,
+        output: reader.tags(v.output?.content), outputVersion: v.output?.content?.version };
+    });
+    const origin = forwarded ? 'forwarded' : last ? 'sdk' : 'projection';
+    const item = {
+      q, seq: seq(row), run: row.runId, step: row.step, purpose: row.purpose,
+      compaction: row.compactionId, segment: row.fields.segment ?? null, origin, messages: row.fields.messages?.length ?? null,
+      tries, visible: scan.visible, unavailable, instructions: reader.tags(row.fields.instructions),
+      wire: seq(last), userInput: (row.fields.messages ?? []).filter(x => x.role === 'user').map(x => x.content?.version),
+      output: tries.at(-1)?.output ?? [], outputVersion: tries.at(-1)?.outputVersion ?? null,
+    };
+    outputs.push(item);
+    scans.set(q, { ...scan, projected });
+    lookup.set(row.modelCallId, item);
+  }
+  return { requests: outputs, scans, lookup };
+}
+
+function actionsOf(events, reader, requests, scans) {
+  const byCall = group(events, row => row.fields.call ? key(row.runId, row.fields.call) : null);
+  const approvals = group(events.filter(x => x.fields.type === 'approval.resolved'), r => r.fields.approval);
+  const proposals = [];
+  for (const row of events) {
+    if (row.fields.type !== 'message.assistant' || row.kind !== 'journal.link') continue;
+    for (const p of row.fields.calls ?? []) proposals.push({ ...p, seq: seq(row), journal: row.journalSeq, step: row.step, run: row.runId });
+  }
+  const index = group(proposals, p => key(p.run, p.call));
+  const rows = [];
+  for (const p of proposals) {
+    const id = key(p.run, p.call);
+    const conflict = index.get(id).length > 1;
+    // A reused provider id cannot identify a later result on its own.
+    const related = (byCall.get(id) ?? []).filter(r => r.traceSeq > p.seq && (!conflict || r.step != null && r.step === p.step));
+    const find = type => related.find(r => r.kind === type);
+    const business = type => related.find(r => r.kind === 'journal.link' && r.fields.type === type);
+    const start = find('tool.executing'), end = find('tool.returned'), returned = fields(end);
+    const delivered = business('tool.finished'), receipt = fields(delivered);
+    const prompted = business('approval.requested');
+    const resolution = (approvals.get(fields(prompted).approval) ?? []).find(x => x.runId === p.run);
+    const approval = fields(resolution).decision ?? null;
+    const decisionRows = related.filter(r => r.kind === 'tool.decision');
+    const decisions = decisionRows.map(r => ({ seq: seq(r), stage: r.fields.stage, outcome: r.fields.outcome ?? null,
+      changed: r.fields.changed, source: r.fields.source, mode: r.fields.mode, version: r.fields.input?.version }));
+    const marks = fields(decisionRows.find(r => r.fields.stage === 'delivery'));
+    const replaced = decisions.some(d => d.outcome === 'superseded');
+    const changes = related.filter(r => r.kind === 'tool.effect' && r.fields.stage === 'changed').map(r => {
+      const v = r.fields;
+      return { seq: seq(r), source: v.source, entry: v.entry, checkpoint: v.checkpoint, path: reader.tags(v.path),
+        pathId: v.path?.version, before: v.beforeVersion, after: v.afterVersion, exists: v.afterExists,
+        bytes: v.bytes, markers: reader.tags(v.observed),
+        match: start?.fields.proposedVersion ? eq(v.afterVersion, start.fields.proposedVersion) : null };
+    });
+    const capture = related.filter(r => r.kind === 'tool.effect').map(r => ({ seq: seq(r), stage: r.fields.stage }));
+    const notStarted = !start && (replaced || ['denied', 'cancelled'].includes(approval) || marks.started === false);
+    const execution = conflict ? 'id_reused' : start
+      ? end ? returned.outcome : 'no_return'
+      : replaced ? 'superseded' : notStarted ? approval ?? 'not_started' : 'unknown';
+    const next = delivered && requests.find(r => r.seq > seq(delivered) &&
+      scans.get(r.q).hits.some(hit => eq(hit.call, p.call) && eq(hit.version, receipt.content?.version)));
+    const path = fields(start).path;
+    const previousStage = related.find(e => e.fields.stage === 'before');
+    const target = previousStage?.fields.targets?.find(t => eq(t.path?.version, path?.version));
+    const disk = changes.length ? 'change_observed' : notStarted ? 'no_invocation'
+      : capture.some(c => c.stage === 'checkpoint_error' || c.stage === 'uncaptured') || !end ? 'unknown' : 'no_change_recorded';
+    rows.push({ seq: p.seq, journal: p.journal, run: p.run, step: p.step, call: p.call, tool: p.tool,
+      proposed: reader.tags(p.arguments), proposedVersion: p.arguments.version, decisions,
+      approval, prompted: seq(prompted), resolved: seq(resolution), approvalWaitMs: prompted && resolution
+        ? Math.max(0, fields(resolution).at - fields(prompted).at) : null,
+      entered: seq(start), returned: seq(end), execution, batch: fields(start).batch ?? null,
+      path: reader.tags(path), pathId: path?.version, effective: fields(start).effective?.version,
+      prepared: fields(start).prepared?.version, initialFile: target?.version,
+      observedAt: seq(delivered), journalResult: delivered?.journalSeq, receipt: receipt.source,
+      error: receipt.error ?? null, responseTags: reader.tags(receipt.content), content: receipt.content?.version,
+      bytes: receipt.content?.bytes, rawBytes: returned.rawResult?.bytes,
+      rawEqualsReceipt: returned.rawResult && receipt.content ? eq(returned.rawResult.version, receipt.content.version) : null,
+      nextMatchedMarkerQ: next?.q ?? null, elapsedMs: returned.elapsedMs ?? null,
+      returnToJournalMs: marks.returnToJournalMs ?? null, readyToJournalMs: marks.readyToJournalMs ?? null,
+      postProcessMs: marks.postProcessMs ?? null, capture, changes, disk });
+  }
+  return rows;
+}
+
+function summariesOf(events, reader, requests, scans, lookup, actions) {
+  const groups = group(events, r => r.compactionId);
+  const clips = [], argumentOnly = [], rolling = [], summaries = [];
+  const proposalIndex = group(actions, a => a.call);
+  for (const [id, entries] of groups) {
+    const plan = entries.find(x => x.kind === 'context.compaction');
+    const terminal = entries.find(x => x.kind === 'journal.link' &&
+      ['compaction.completed', 'compaction.skipped', 'compaction.cancelled', 'compaction.failed'].includes(x.fields.type));
+    const input = fields(plan), output = fields(terminal);
+    const calls = requests.filter(r => r.compaction === id);
+    const sourceMap = new Map();
+    const pieces = entries.filter(x => x.kind === 'context.segment' && x.fields.stage === 'segment');
+    for (const row of entries.filter(x => x.kind === 'context.segment' && x.fields.stage === 'render')) {
+      for (const source of row.fields.sources ?? []) {
+        sourceMap.set(source.historyIndex, source);
+        if (!source.omitted?.length) continue;
+        const removed = reader.inspect(source.content).hits.filter(t =>
+          source.omitted.some(([a, b]) => t.start < b && t.end > a));
+        const piecesForSource = pieces.filter(x => x.fields.spans.some(s => s.historyIndex === source.historyIndex));
+        const origin = (proposalIndex.get(source.call) ?? []).filter(x => x.content === source.content?.version && x.observedAt < row.traceSeq);
+        const hit = origin.length === 1 ? origin[0] : null;
+        clips.push({ seq: seq(row), sourceSeq: hit?.observedAt ?? null, journal: hit?.journalResult ?? null,
+          path: hit?.path ?? [], history: source.historyIndex, call: source.call, reason: source.reason,
+          kept: source.included, omitted: source.omitted, removed, original: source.content?.chars,
+          segments: piecesForSource.map(x => seq(x)), requests: piecesForSource.map(x => lookup.get(x.modelCallId)?.q ?? null) });
+      }
+    }
+    for (const row of pieces) {
+      const v = row.fields, request = lookup.get(row.modelCallId);
+      if (v.omitted?.length) rolling.push({ seq: seq(row), q: request?.q, omitted: v.omitted,
+        prior: v.prior?.chars, kept: v.included, bounded: v.bounded?.chars,
+        removed: reader.inspect(v.prior).hits.filter(t => v.omitted.some(([a, b]) => t.start < b && t.end > a)) });
+      if (!request) continue;
+      const scan = scans.get(request.q).projected;
+      // A tag can be attributed solely to a proposal only when *all* its occurrences
+      // in this request map inside one rendered assistant unit, with one matching
+      // argument, no hit in the assistant's own text, and no unexamined input.
+      for (const [label, hits] of group(scan.hits, h => h.label)) {
+        if (!scan.checked.has(label)) continue;
+        const candidates = hits.map(hit => {
+          if (hit.index !== 0 || hit.role === 'arguments') return null;
+          const span = v.spans.find(s => s.to[0] <= hit.start && s.to[1] >= hit.end);
+          const src = sourceMap.get(span?.historyIndex);
+          if (!src || src.role !== 'assistant' || !src.toolArgumentsIncluded) return null;
+          const own = reader.scan([{ content: src.content }, ...(src.calls ?? []).map(c => ({ content: c.arguments }))]);
+          if (!own.checked.has(label) || reader.tags(src.content).includes(label)) return null;
+          const offset = span.from[0] + hit.start - span.to[0];
+          const possible = (src.calls ?? []).filter((c, i) => {
+            const range = src.argumentRanges?.[i];
+            if (!range || offset < range[0] || offset + (hit.end - hit.start) > range[1]) return false;
+            return reader.inspect(c.arguments).hits.some(tag => tag.label === label && tag.start === offset - range[0]);
+          });
+          if (possible.length !== 1) return null;
+          const proposal = possible[0];
+          const linked = (proposalIndex.get(proposal.call) ?? []).filter(a =>
+            a.proposedVersion === proposal.arguments.version && a.seq < row.traceSeq);
+          return linked.length === 1 ? linked[0] : null;
+        });
+        const a = candidates[0];
+        if (a && candidates.every(item => item === a)) argumentOnly.push({
+          label, call: a.call, proposal: a.seq, decision: a.approval, decisionSeq: a.resolved, entered: a.entered,
+          disposition: a.execution, q: request.q, seq: request.seq, segmentSeq: seq(row), positions: hits.map(h => h.start),
+          projectionOnly: request.origin === 'projection',
+        });
+      }
+    }
+    const final = calls.at(-1);
+    summaries.push({ id, seq: seq(plan) ?? seq(entries[0]), run: plan?.runId ?? entries[0].runId,
+      trigger: input.trigger, prefix: input.prefix, retained: input.retained, priorCut: input.priorCut,
+      previous: input.priorCheckpoint, segments: pieces.length, requests: calls.map(x => x.q), finish: final?.tries.at(-1)?.finish,
+      result: output.type?.replace('compaction.', '') ?? 'unknown', replaced: output.replaced ?? null,
+      terminal: seq(terminal), checkpoint: output.checkpoint, installed: reader.tags(output.summary),
+      summaryVersion: output.summary?.version, error: output.error });
+  }
+  return { summaries, clips, argumentOnly, rolling };
+}
+
+function markerHistory(reader, requests, scans, clips, actions, summaries) {
+  const receipts = group(actions, a => a.call);
+  const history = [];
+  for (const label of reader.labels) {
+    const spans = [];
+    let seen = false;
+    for (const r of requests) {
+      const scan = scans.get(r.q);
+      const matches = scan.hits.filter(t => t.label === label);
+      const status = matches.length ? 'seen' : !scan.checked.has(label) ? 'unknown' : 'absent';
+      const previous = spans.at(-1);
+      if (previous?.status === status) { previous.last = r.q; continue; }
+      const source = matches.slice(0, 4).map(m => {
+        const prior = (receipts.get(m.call) ?? []).filter(a => a.observedAt && a.observedAt < r.seq &&
+          (a.content === m.version || a.proposedVersion === m.version));
+        const from = prior.length === 1 ? prior[0] : null;
+        const summary = summaries.find(s => s.terminal < r.seq && eq(s.summaryVersion, m.version));
+        return { role: m.role, index: m.index, at: m.start, fromSeq: from
+          ? m.role === 'arguments' ? from.seq : from.observedAt : summary?.terminal ?? null,
+          journal: from ? m.role === 'arguments' ? from.journal : from.journalResult : null };
+      });
+      const priorClips = status === 'absent' ? clips.filter(c => c.seq < r.seq && c.seq >= (previous?.seq ?? 0)
+        && c.removed.some(tag => tag.label === label)).map(c => c.seq) : [];
+      const transition = status === 'seen' ? (seen && previous?.status === 'absent' ? 'restored' : 'seen')
+        : status === 'absent' && previous?.status === 'seen' ? 'lost' : status;
+      if (status === 'seen') seen = true;
+      spans.push({ first: r.q, last: r.q, seq: r.wire ?? r.seq, status, transition, source, priorClips });
+    }
+    history.push({ label, spans });
+  }
+  return history;
+}
+
+function accounting(events, overview, partial) {
+  const byAttempt = group(events, r => r.attemptId);
+  const end = events.filter(r => r.kind === 'provider.finished');
+  const pending = [...byAttempt.values()].filter(rows => rows.some(r => r.kind === 'provider.attempted')
+    && !rows.some(r => r.kind === 'provider.finished'));
+  const unresolved = pending.flatMap(rows => {
+    const reports = rows.filter(r => r.kind === 'usage.observed');
+    const known = reports.some(r => r.fields.conflicting) ? null : reports.at(-1)?.fields.usage?.totalTokens;
+    return known == null ? [] : [known];
+  });
+  const present = k => count(events, x => x.kind === k || x.kind === 'capture.gap' && x.fields.lostKind === k);
+  const tokens = state => end.filter(r => r.fields.usageState === state)
+    .reduce((n, r) => n + (r.fields.usage?.totalTokens ?? 0), 0);
+  const seen = {
+    modelCalls: present('model.requested'), attempts: present('provider.attempted'), dispatches: present('transport.dispatched'),
+    terminals: count(end, e => e.fields.validTerminal), pending: pending.length,
+    settled: count(end, e => e.fields.usageState === 'settled'),
+    totalTokens: tokens('settled'), provisionalTokens: tokens('provisional') + unresolved.reduce((a, b) => a + b, 0),
+  };
+  const issues = partial ? [] : Object.entries(seen).filter(([k, v]) => overview.overall[k] !== v).map(([k]) => k);
+  const duplicates = [], missing = [];
+  for (const rows of byAttempt.values()) {
+    const terminals = rows.filter(row => row.kind === 'provider.finished');
+    if (terminals.length > 1) duplicates.push(...terminals.map(seq));
+    if (terminals.some(row => row.fields.usageState === 'settled' && !row.fields.validTerminal)) issues.push('bad_settlement');
+    if (!rows.some(r => r.kind === 'provider.attempted')) missing.push(seq(rows[0]));
+  }
+  return { ...seen, duplicateEnds: duplicates, missingStarts: missing, mismatches: uniq(issues) };
+}
+
+/** Every claim uses only observations up to the chosen cursor, including the version references.
+ * A partial view omits later outcomes and the final overview. */
+export function diagnose(bundle, through = bundle.manifest.through) {
+  const partial = through < bundle.manifest.through;
+  const events = partial ? bundle.events.filter(e => e.traceSeq <= through) : bundle.events;
+  const relevant = partial ? new Set() : null;
+  if (relevant) {
+    const visit = v => {
+      if (!v || typeof v !== 'object') return;
+      if (v.catalog) relevant.add(v.catalog);
+      if (v.detail) relevant.add(v.detail);
+      if (v.version && !v.detail && ['positions', 'reviewed', 'truncated'].includes(v.state)) relevant.add(v.version);
+      for (const child of Object.values(v)) visit(child);
+    };
+    for (const row of events) visit(row.fields);
+  }
+  const reader = evidenceReader(relevant ? { evidence: bundle.evidence.filter(x => relevant.has(x.version)) } : bundle);
+  const ofKind = type => events.filter(e => e.kind === type);
+  const business = type => events.filter(e => e.kind === 'journal.link' && e.fields.type === type);
+  const { requests, scans, lookup } = makeRequests(events, reader);
+  const actions = actionsOf(events, reader, requests, scans);
+  const { summaries, clips, argumentOnly, rolling } = summariesOf(events, reader, requests, scans, lookup, actions);
+  const markers = markerHistory(reader, requests, scans, clips, actions, summaries);
+  const totals = accounting(events, bundle.overview, partial);
+  const budgets = ofKind('context.budget').map(row => {
+    const v = row.fields;
+    const answer = requests.find(q => q.purpose === 'answer' && eq(q.run, row.runId) && q.step === row.step && q.seq > row.traceSeq);
+    return { seq: seq(row), run: row.runId, step: row.step, stage: v.stage, action: v.action, input: v.inputTokens,
+      available: v.availableInputTokens, projected: v.projectedInput, tail: v.tailTokens, opaque: v.opaqueEstimate, history: v.historyRange,
+      tailCounted: v.tailCounted, memory: v.memoryTokens, headroom: v.headroom, q: answer?.q ?? null,
+      prior: v.checkpoint, window: v.contextWindowTokens, output: v.reservedOutputTokens };
+  });
+  const runs = [...group(business('run.status'), r => r.runId)].map(([run, entries]) => {
+    const first = entries[0], last = entries.at(-1);
+    const answer = requests.filter(x => x.run === run && x.purpose === 'answer');
+    return { run, start: seq(first), end: seq(last), outcome: last.fields.status, reason: last.fields.reason,
+      finish: last.fields.finish, error: last.fields.error, elapsedMs: Math.max(0, last.fields.at - first.fields.at),
+      firstQ: answer[0]?.q, lastQ: answer.at(-1)?.q, steps: answer.length };
+  });
+  const final = runs.at(-1);
+  const instructions = ofKind('context.sources').map(row => ({
+    seq: seq(row), run: row.runId, step: row.step, markers: reader.tags(row.fields.rendered),
+    parts: (row.fields.sources ?? []).map(s => ({ kind: s.kind, tokens: s.estimatedTokens, status: s.selection,
+      range: s.range, markers: reader.tags(s.text), truncated: count(s.items ?? [], x => x.truncated) })),
+  }));
+  const duplicate = ofKind('request.duplicate').map(row => ({
+    seq: seq(row), run: row.runId, source: row.fields.source,
+    laterStartsInRun: count(events, x => x.traceSeq > row.traceSeq && x.runId === row.runId
+      && (x.kind === 'tool.executing' || x.kind === 'provider.attempted')),
+  }));
+  const steering = business('steering.queued').map(r => {
+    const applied = business('message.user').find(m => m.traceSeq > r.traceSeq && eq(m.fields.request, r.fields.request));
+    const labels = reader.tags(r.fields.content);
+    const visible = applied && requests.find(x => x.seq > applied.traceSeq && x.purpose === 'answer'
+      && (x.userInput.includes(r.fields.content?.version) || labels.some(label => x.visible.includes(label))));
+    return { seq: seq(r), queued: r.journalSeq, applied: applied?.journalSeq ?? null,
+      appliedSeq: seq(applied), q: visible?.q ?? null, step: visible ? visible.step + 1 : null, labels };
+  });
+  const resume = ofKind('session.resume').map(row => ({ seq: seq(row), replayed: row.fields.replayed,
+    externalEffect: row.fields.externalEffect, reason: row.fields.reason }));
+  const restores = ofKind('tool.effect').filter(e => e.fields.stage?.startsWith('restore_')).map(e => ({
+    seq: seq(e), stage: e.fields.stage, checkpoint: e.fields.checkpoint, version: e.fields.version, force: e.fields.force,
+    conflicts: e.fields.conflicts?.length ?? 0, matchesOriginal: e.fields.version != null
+      ? actions.some(a => a.changes.some(c => c.entry === e.fields.entry && eq(c.before, e.fields.version))) : null }));
+  const counts = {
+    assistant: business('message.assistant').length, proposed: actions.length, started: business('tool.started').length,
+    executed: ofKind('tool.executing').length, returned: ofKind('tool.returned').length, receipts: business('tool.finished').length,
+    approvals: business('approval.requested').length, denied: count(actions, a => a.approval === 'denied'),
+    superseded: count(actions, a => a.execution === 'superseded'), effects: count(ofKind('tool.effect'), x => x.fields.stage === 'changed'),
+    recovered: count(ofKind('journal.link'), r => r.fields.source === 'recovered'), hooks: ofKind('hook.finished').length,
+    reports: ofKind('usage.observed').length,
+    answer: count(requests, r => r.purpose === 'answer'), summary: count(requests, r => r.purpose === 'summary'),
+    memory: count(requests, r => r.purpose === 'memory'), storedCompactions: count(summaries, c => c.replaced === true),
+  };
+  const anomalies = [];
+  const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)) });
+  for (const row of events) {
+    const v = row.fields;
+    if (row.kind === 'capture.gap') flag('capture_gap', seq(row));
+    if (row.kind === 'provider.finished') {
+      if (v.issue) flag('provider_' + v.issue, seq(row));
+      if (v.finish === 'length') flag('output_limit', seq(row));
+      if (v.usageState === 'conflicting') flag('usage_conflict', seq(row));
+      if (v.usageState === 'missing' && v.dispatches > 0) flag('missing_usage', seq(row));
+    }
+  }
+  for (const b of budgets) if (b.projected > b.available) {
+    if (b.stage === 'before' && b.action === 'compact') continue;
+    flag(b.q ? 'projected_overflow_sent' : 'projected_overflow_blocked', b.seq, [requests[b.q - 1]?.seq]);
+  }
+  for (const a of actions) {
+    if (a.approval === 'denied' && a.entered) flag('denied_but_entered', a.entered, [a.resolved]);
+    if (a.execution === 'threw' && a.changes.length) flag('changed_before_throw', a.changes[0].seq, [a.entered, a.returned]);
+    if (a.execution === 'no_return') flag('unconfirmed_execution', a.entered, [a.observedAt]);
+    if (a.returnToJournalMs > 30 && a.returnToJournalMs > a.elapsedMs * 2)
+      flag('longer_wait_than_execution', a.returned, [a.entered, a.observedAt]);
+    for (const [stage, choices] of group(a.decisions, d => d.stage)) {
+      if (['pre_hook', 'permission', 'prepare'].includes(stage) && choices.length > 1)
+        flag('repeated_' + stage, choices[1].seq, choices.map(d => d.seq));
+    }
+  }
+  for (const a of argumentOnly) if (a.decision === 'denied')
+    flag('denied_argument_only', a.seq, [a.proposal, a.decisionSeq, a.segmentSeq]);
+  for (const c of clips) if (c.removed.length) flag('removed_before_summary', c.seq, [c.sourceSeq]);
+  const gaps = partial ? ['cursor_restricted'] : [...bundle.overview.gaps];
+  if (reader.warnings.size) gaps.push(...reader.warnings);
+  if (totals.mismatches.length || totals.missingStarts.length || totals.duplicateEnds.length) gaps.push('ledger_inconsistent');
+  const boundaries = ofKind('control.changed').filter(r => r.fields.control === 'runtime').map(r => ({
+    seq: seq(r), process: r.processInstanceId, stage: r.fields.stage, cursor: r.fields.cursor,
+    lastPosition: r.fields.lastPosition, checkpoint: r.fields.checkpoint,
+  }));
+  const processes = [];
+  for (const r of events) if (r.processInstanceId !== processes.at(-1)?.process) {
+    processes.push({ seq: seq(r), process: r.processInstanceId, run: r.runId });
+  }
+  return {
+    version: 1, through, partial, captured: events.length, scope: bundle.manifest.scope, gaps: uniq(gaps),
+    reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
+    outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
+    runs, totals, counts, resume, boundaries, duplicate, steering, budgets, instructions,
+    requests, actions, clips, rolling, summaries, markers, argumentOnly, restores,
+    anomalies: anomalies.sort((a, b) => a.seq - b.seq),
+    limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',
+      ...(reader.labels.length ? [] : ['no_marker_scope']), ...(gaps.length ? ['partial_evidence'] : [])],
+  };
+}
