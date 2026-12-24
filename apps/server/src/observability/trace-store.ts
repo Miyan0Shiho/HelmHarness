@@ -4,7 +4,7 @@ import type {
 } from '@helmharness/contracts';
 import type { DiagnosticPort, TraceFieldsFactory, TraceScope } from '@helmharness/runtime';
 import { cleanGrant, checkFields, encoderFor, fingerprint, publicId, scopeKey, type TraceReviewGrant } from './trace-policy.ts';
-import { day, enforceCapacity, expire, openTraceDatabase, type TraceDatabase, type TraceRetention } from './trace-database.ts';
+import { day, enforceCapacity, expire, openTraceDatabase, prepareWrites, type TraceDatabase, type TraceRetention } from './trace-database.ts';
 import { priceSnapshot } from './trace-price.ts';
 import { meterPayload } from './trace-meter.ts';
 import { attribution, bundle, overview, page } from './trace-reader.ts';
@@ -71,7 +71,10 @@ export class TraceStore implements DiagnosticPort {
   readonly #deleted = new Set<string>();
   readonly #steps = new Map<string, Map<string, number | null>>();
   #db: TraceDatabase | undefined;
+  #writes: ReturnType<typeof prepareWrites> | undefined;
   #key = Buffer.from(randomBytes(32));
+  // Cache one scope derivation, never message text.
+  #scope: { sessionId: string; id: string; key: Buffer } | undefined;
   #closed = false;
   #fault: TraceGap | undefined;
   #nextExpiry = 0;
@@ -89,6 +92,7 @@ export class TraceStore implements DiagnosticPort {
         if (!identity || identity.secret.length !== 32) throw new Error('Invalid diagnostic identity');
         this.#key = Buffer.from(identity.secret);
         this.#expire(true);
+        if (this.#enabled) this.#writes = prepareWrites(this.#db);
       }
     } catch (error) {
       this.#fault = error instanceof Error && error.message === 'Unsupported diagnostic schema' ? 'unsupported' : 'unavailable';
@@ -98,7 +102,13 @@ export class TraceStore implements DiagnosticPort {
   }
 
   get port(): DiagnosticPort | undefined { return this.#enabled && this.#db && !this.#closed ? this : undefined; }
-  traceId(sessionId: string): string { return fingerprint(this.#key, 'trace-id\0' + sessionId); }
+  #identity(sessionId: string) {
+    if (this.#scope?.sessionId !== sessionId) this.#scope = {
+      sessionId, id: fingerprint(this.#key, 'trace-id\0' + sessionId), key: scopeKey(this.#key, sessionId),
+    };
+    return this.#scope;
+  }
+  traceId(sessionId: string): string { return this.#identity(sessionId).id; }
   #grant(sessionId: string, at: number) {
     return this.#review?.sessionId === sessionId && at < this.#review.expiresAt ? this.#review : undefined;
   }
@@ -142,7 +152,7 @@ export class TraceStore implements DiagnosticPort {
 
   record(scope: TraceScope, kind: TraceKind, fields: TraceFieldsFactory): void {
     if (!this.port) return;
-    const traceId = this.traceId(scope.sessionId);
+    const { id: traceId, key } = this.#identity(scope.sessionId);
     if (this.#deleted.has(traceId)) {
       if (kind !== 'session.opened') return;
       this.#deleted.delete(traceId);
@@ -151,7 +161,6 @@ export class TraceStore implements DiagnosticPort {
     try {
       const recordedAt = this.#now();
       const grant = this.#grant(scope.sessionId, recordedAt);
-      const key = scopeKey(this.#key, scope.sessionId);
       const evidence = new Map<string, TraceEvidence>();
       const versions = new Set<string>();
       const input = fields(encoderFor(key, grant, evidence));
@@ -197,7 +206,8 @@ export class TraceStore implements DiagnosticPort {
 
   #flush(): void {
     const db = this.#db;
-    if (!db || !this.#pending.length) return;
+    const writes = this.#writes;
+    if (!db || !writes || !this.#pending.length) return;
     const batch = this.#pending.splice(0);
     this.#bytes = 0;
     const touched = new Set<string>();
@@ -209,31 +219,24 @@ export class TraceStore implements DiagnosticPort {
           const trace = row.traceId;
           const dropped = this.#lost.get(trace) ?? 0;
           if (!touched.has(trace)) {
-            db.prepare(`INSERT INTO sessions(trace,owner,inherited,legacy,dropped)
-              VALUES(?,?,?,?,?) ON CONFLICT(trace) DO UPDATE SET
-                interrupted=MAX(interrupted, CASE WHEN owner IS NOT NULL AND owner<>excluded.owner THEN 1 ELSE 0 END),
-                owner=excluded.owner,dropped=dropped+excluded.dropped`).run(
+            writes.touch.run(
               trace, this.#owner, Number(row.kind === 'session.forked'),
               Number(!['session.opened', 'session.forked'].includes(row.kind) && row.purpose !== 'memory'), dropped,
             );
             touched.add(trace);
           }
-          const result = db.prepare(`INSERT OR IGNORE INTO observations
-            (trace,id,run,attempt,purpose,kind,at,journal,payload,meter,refs,bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
-            .run(trace, row.eventId, row.runId, row.attemptId, row.purpose, row.kind, row.recordedAt,
-              row.journalSeq, item.payload, item.meter, item.refs, item.bytes);
+          const result = writes.append.run(trace, row.eventId, row.runId, row.attemptId, row.purpose, row.kind, row.recordedAt,
+            row.journalSeq, item.payload, item.meter, item.refs, item.bytes);
           if (!result.changes) continue;
           if (item.capped) db.prepare('UPDATE sessions SET capped=1 WHERE trace=?').run(trace);
           if (row.kind === 'session.resume') db.prepare('UPDATE sessions SET interrupted=1 WHERE trace=?').run(trace);
           if (row.kind === 'capture.gap') db.prepare('UPDATE sessions SET dropped=dropped+1 WHERE trace=?').run(trace);
           for (const detail of item.evidence.values()) {
             const body = JSON.stringify(detail);
-            db.prepare(`INSERT INTO evidence(trace,version,expires,body,last_seq,bytes)
-              VALUES(?,?,?,?,?,?) ON CONFLICT(trace,version) DO UPDATE SET last_seq=excluded.last_seq`)
-              .run(trace, detail.version, detail.expiresAt, body, result.lastInsertRowid, Buffer.byteLength(body));
+            writes.detail.run(trace, detail.version, detail.expiresAt, body, result.lastInsertRowid, Buffer.byteLength(body));
           }
         }
-        for (const trace of touched) enforceCapacity(db, trace, this.#retention);
+        for (const trace of touched) enforceCapacity(db, writes, trace, this.#retention);
       })();
       for (const trace of touched) { this.#lost.delete(trace); this.#touched.add(trace); }
     } catch {
@@ -248,7 +251,7 @@ export class TraceStore implements DiagnosticPort {
     const gap = fault ?? this.#fault;
     return {
       db: fault ? undefined : this.#db, trace, owner: this.#owner, mode, journalThrough, now, retention: this.#retention,
-      run: publicId(scopeKey(this.#key, query.sessionId), query.runId),
+      run: publicId(this.#identity(query.sessionId).key, query.runId),
       lost: this.#lost.get(trace) ?? 0, ...(gap ? { fault: gap } : {}),
       ...(query.through === undefined ? {} : { through: query.through }),
     };
@@ -285,6 +288,7 @@ export class TraceStore implements DiagnosticPort {
     this.#flush();
     const trace = this.traceId(sessionId);
     this.#deleted.add(trace);
+    if (this.#scope?.id === trace) this.#scope = undefined;
     for (const key of this.#steps.keys()) if (key.startsWith(trace + '/')) this.#steps.delete(key);
     this.#lost.delete(trace);
     this.#touched.delete(trace);
@@ -299,8 +303,10 @@ export class TraceStore implements DiagnosticPort {
     this.#flush();
     this.#closed = true;
     this.#steps.clear();
+    this.#scope = undefined;
     const db = this.#db;
     this.#db = undefined;
+    this.#writes = undefined;
     if (!db) return;
     try {
       db.transaction(() => {

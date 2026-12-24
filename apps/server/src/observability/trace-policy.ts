@@ -109,7 +109,12 @@ export function checkFields(value: TraceField, versions: Set<string>, depth = 0)
   if (depth > 16) throw new Error('Trace depth exceeded');
   if (value === null || typeof value === 'boolean') return;
   if (typeof value === 'number' && Number.isFinite(value)) return;
-  if (typeof value === 'string' && value.length <= 140 && /^[a-zA-Z0-9._/-]*$/u.test(value) && !sensitive.test(value)) return;
+  if (typeof value === 'string') {
+    // Only exact, fixed-format references and UUIDs bypass general text scanning.
+    if (versionPattern.test(value) || generated.test(value)) return;
+    if (value.length <= 140 && /^[a-zA-Z0-9._/-]*$/u.test(value) && !sensitive.test(value)) return;
+    throw new Error('Unsafe diagnostic value');
+  }
   if (Array.isArray(value)) {
     for (const item of value) checkFields(item, versions, depth + 1);
     return;

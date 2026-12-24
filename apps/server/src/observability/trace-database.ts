@@ -70,7 +70,9 @@ export function openTraceDatabase(dataDir: string, disabled: boolean): TraceData
     db.pragma('journal_mode=WAL');
     db.pragma('synchronous=NORMAL');
     db.pragma('secure_delete=ON');
-    db.pragma('wal_autocheckpoint=256');
+    // About 4 MiB at the default 4 KiB page size. Same transaction boundaries,
+    // fewer eager checkpoints during bursts of approval and tool events.
+    db.pragma('wal_autocheckpoint=1024');
     db.pragma('journal_size_limit=4194304');
     db.transaction(() => db.exec(SCHEMA))();
     return db;
@@ -113,14 +115,31 @@ export function expire(db: TraceDatabase, now: number, retention: TraceRetention
     .run(now - 2 * retention.metadataDays * day);
 }
 
+/** Reuse the hot statements. A statement, like the transaction using it,
+ * belongs to exactly one connection. Do not cache any of its input data. */
+export function prepareWrites(db: TraceDatabase) {
+  return {
+    touch: db.prepare(`INSERT INTO sessions(trace,owner,inherited,legacy,dropped)
+      VALUES(?,?,?,?,?) ON CONFLICT(trace) DO UPDATE SET
+        interrupted=MAX(interrupted, CASE WHEN owner IS NOT NULL AND owner<>excluded.owner THEN 1 ELSE 0 END),
+        owner=excluded.owner,dropped=dropped+excluded.dropped`),
+    append: db.prepare(`INSERT OR IGNORE INTO observations
+      (trace,id,run,attempt,purpose,kind,at,journal,payload,meter,refs,bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`),
+    detail: db.prepare(`INSERT INTO evidence(trace,version,expires,body,last_seq,bytes)
+      VALUES(?,?,?,?,?,?) ON CONFLICT(trace,version) DO UPDATE SET last_seq=excluded.last_seq`),
+    size: db.prepare<[string], { own: number; total: number }>(
+      'SELECT sessions.bytes AS own, capacity.bytes AS total FROM sessions, capacity WHERE trace=? AND capacity.id=1'),
+  };
+}
+
 /** Keep the most recent tail. Removal counts survive eviction. An old content
  * reference disappears once its last retained event was evicted. */
-export function enforceCapacity(db: TraceDatabase, trace: string, retention: TraceRetention): void {
-  const sessionSize = db.prepare<[string], { bytes: number }>('SELECT bytes FROM sessions WHERE trace=?');
-  const globalSize = db.prepare<[], { bytes: number }>('SELECT bytes FROM capacity WHERE id=1');
+export function enforceCapacity(db: TraceDatabase, writer: ReturnType<typeof prepareWrites>, trace: string, retention: TraceRetention): void {
   for (;;) {
-    const own = (sessionSize.get(trace)?.bytes ?? 0) > retention.perSession;
-    if (!own && (globalSize.get()?.bytes ?? 0) <= retention.total) break;
+    const size = writer.size.get(trace);
+    if (!size) throw new Error('Diagnostic accounting unavailable');
+    const own = size.own > retention.perSession;
+    if (!own && size.total <= retention.total) break;
     const oldest = own ? { trace } : db.prepare<[], { trace: string }>(
       'SELECT trace FROM observations ORDER BY seq LIMIT 1').get();
     if (!oldest) break;
