@@ -16,7 +16,23 @@ interface PendingEntry {
 export type QuestionEvent =
   | { readonly kind: 'asked'; readonly prompt: PendingQuestionPrompt }
   | { readonly kind: 'resolved'; readonly prompt: PendingQuestionPrompt;
-      readonly action: 'answer' | 'dismiss' | 'cancelled'; readonly answers: number };
+      readonly action: 'answer' | 'dismiss' | 'cancelled'; readonly answers: number; readonly filled: number;
+      readonly unmatched: number; readonly duplicate: number; readonly waitMs: number };
+
+function replyCounts(prompt: PendingQuestionPrompt, resolution?: QuestionResolution) {
+  const answers = resolution?.action === 'answer' ? resolution.answers : [];
+  // Match the tool's last-value map, including the Web client's blank entries.
+  const submitted = new Map(answers.map(a => [a.id, a]));
+  let filled = 0;
+  let unmatched = submitted.size;
+  for (const question of prompt.questions) {
+    const item = submitted.get(question.id);
+    if (!item) continue;
+    unmatched--;
+    if (item.selected.some(x => x.trim()) || item.customText?.trim()) filled++;
+  }
+  return { answers: answers.length, filled, unmatched, duplicate: answers.length - submitted.size };
+}
 
 export class QuestionManager implements QuestionManagementApi {
   readonly #pending = new Map<string, PendingEntry>();
@@ -65,6 +81,7 @@ export class QuestionManager implements QuestionManagementApi {
       createdAt: Date.now(),
     };
 
+    const started = performance.now();
     return new Promise<QuestionResolution>((resolve, reject) => {
       let settled = false;
       const cleanup = (resolution?: QuestionResolution) => {
@@ -73,7 +90,7 @@ export class QuestionManager implements QuestionManagementApi {
         this.#pending.delete(questionId);
         input.signal.removeEventListener('abort', onAbort);
         this.#emit({ kind: 'resolved', prompt, action: resolution?.action ?? 'cancelled',
-          answers: resolution?.action === 'answer' ? resolution.answers.length : 0 });
+          waitMs: Math.round((performance.now() - started) * 100) / 100, ...replyCounts(prompt, resolution) });
       };
 
       const onAbort = () => {

@@ -111,6 +111,8 @@ export type GoalDriverEvent =
   }
   | {
     readonly type: 'continuation-submitted';
+    readonly basisRevision: number;
+    readonly revisionInPrompt: number | null;
     readonly goalId: string;
     readonly sessionId: string;
     readonly runId: string;
@@ -605,6 +607,7 @@ export class GoalDriver {
         state.lastEventAt = this.#clock();
         this.#emit({
           type: 'continuation-submitted', goalId: ref.goalId, sessionId: ref.sessionId,
+          basisRevision: goal.revision, revisionInPrompt: goal.revision,
           runId: handle.runId, round, at: this.#clock(),
         });
 

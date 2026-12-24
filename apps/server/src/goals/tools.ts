@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type {
+  DiagnosticPort,
   JsonObject,
   JsonValue,
   PreparedToolCall,
@@ -222,8 +223,11 @@ export class GoalToolRegistry implements ToolRegistry {
   readonly #store: GoalStore;
   readonly #control: GoalToolControl | null;
 
-  constructor(store: GoalStore, control?: GoalToolControl) {
+  readonly #diagnostics: DiagnosticPort | undefined;
+
+  constructor(store: GoalStore, control?: GoalToolControl, diagnostics?: DiagnosticPort) {
     this.#store = store;
+    this.#diagnostics = diagnostics;
     this.#control = control ?? null;
   }
 
@@ -244,6 +248,24 @@ export class GoalToolRegistry implements ToolRegistry {
     }
   }
 
+  // A successful turn can contain a rejected compare-and-set. Preserve the
+  // revision actually returned by the authoritative store, never the note.
+  #operation(context: ToolExecutionContext, input: z.infer<typeof UpdateInput> | null,
+    result: GoalRecord | null, failure?: unknown): void {
+    try {
+      const error = failure instanceof GoalStoreError ? failure : null;
+      const id = result?.goalId ?? input?.goalId;
+      const revision = result?.revision ?? error?.details['currentRevision'];
+      this.#diagnostics?.record({ sessionId: context.sessionId, runId: context.runId }, 'control.changed', e => ({
+        control: 'goal_tool', call: e.ref(context.toolCallId), goal: id ? e.ref(id) : null,
+        action: input?.action ?? 'read', expected: input?.expectedRevision ?? null,
+        revision: typeof revision === 'number' && Number.isSafeInteger(revision) ? revision : null,
+        outcome: failure !== undefined ? 'rejected' : result === null ? 'empty' : input ? 'stored' : 'read',
+        code: failure !== undefined ? error?.code ?? 'GOAL_STORE_FAILURE' : null,
+      }));
+    } catch { /* Never let an optional observer change the tool outcome. */ }
+  }
+
   async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<ToolResult> {
     try {
       switch (prepared.call.name) {
@@ -261,16 +283,24 @@ export class GoalToolRegistry implements ToolRegistry {
         case 'get_goal': {
           parseInput(GetInput, prepared.call.name, prepared.input);
           const goal = this.#store.getOpen(context.sessionId);
+          this.#operation(context, null, goal);
           return successResult({ goal });
         }
         case 'update_goal': {
           const input = parseInput(UpdateInput, prepared.call.name, prepared.input);
-          const goal = this.#store.update({
-            sessionId: context.sessionId,
-            goalId: input.goalId,
-            expectedRevision: input.expectedRevision,
-            action: updateAction(input),
-          });
+          let goal: GoalRecord;
+          try {
+            goal = this.#store.update({
+              sessionId: context.sessionId,
+              goalId: input.goalId,
+              expectedRevision: input.expectedRevision,
+              action: updateAction(input),
+            });
+          } catch (error) {
+            this.#operation(context, input, null, error);
+            throw error;
+          }
+          this.#operation(context, input, goal);
           if (input.action !== 'resume') return successResult({ goal });
           const continuation = await this.#runControl('onResumed', goal);
           return successResult({ goal, continuation });
@@ -320,8 +350,8 @@ export class GoalToolRegistry implements ToolRegistry {
   }
 }
 
-export function createGoalTools(store: GoalStore, control?: GoalToolControl): ToolRegistry {
-  return new GoalToolRegistry(store, control);
+export function createGoalTools(store: GoalStore, control?: GoalToolControl, diagnostics?: DiagnosticPort): ToolRegistry {
+  return new GoalToolRegistry(store, control, diagnostics);
 }
 
 export { DEFINITIONS as GOAL_TOOL_DEFINITIONS, DEFINITION_BY_NAME as GOAL_TOOL_DEFINITIONS_BY_NAME };

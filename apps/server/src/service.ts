@@ -312,7 +312,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           const includeDesktop = process.platform === 'darwin';
           const combined = createCompositeTools([
             local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
-            createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
+            createGoalTools(goals, createDriverGoalControl(goalDriver), diagnostics), images, ...web,
             dynamicMcpTools,
             browsers.tools(id),
             ...(includeDesktop ? [desktop.tools] : []),
@@ -1208,6 +1208,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }, 'control.changed', e => ({
       control: 'goal_driver', action: event.type, goal: e.ref(event.goalId), at: event.at,
       ...('round' in event ? { round: event.round } : {}),
+      ...(event.type === 'continuation-submitted'
+        ? { basisRevision: event.basisRevision, revisionInPrompt: event.revisionInPrompt } : {}),
       ...('status' in event ? { status: event.status } : {}),
       ...(event.type === 'retry-scheduled'
         ? { reason: event.reason, attempt: event.attempt, delayMs: event.delayMs } : {}),
@@ -1219,7 +1221,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }, 'control.changed', e => ({
       control: 'question', stage: event.kind, question: e.ref(event.prompt.questionId),
       call: e.ref(event.prompt.toolCallId), count: event.prompt.questions.length,
-      ...('action' in event ? { action: event.action, answers: event.answers } : {}),
+      ...('action' in event ? { action: event.action, answers: event.answers, filled: event.filled,
+        unmatched: event.unmatched, duplicate: event.duplicate, waitMs: event.waitMs } : {}),
     })));
   }
   return service;

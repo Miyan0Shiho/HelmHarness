@@ -196,7 +196,10 @@ export class TraceStore implements DiagnosticPort {
       });
       this.#bytes += bytes;
       if (!this.#touched.has(traceId) || this.#pending.length >= 16 || this.#bytes >= 128 * 1024 ||
-        boundaries.has(kind) || kind === 'journal.link' && (data['type'] === 'run.status' ||
+        boundaries.has(kind) || kind === 'control.changed' && (
+          data['control'] === 'question' || data['control'] === 'goal' ||
+          data['control'] === 'goal_driver' || data['control'] === 'goal_tool'
+        ) || kind === 'journal.link' && (data['type'] === 'run.status' ||
           /^(?:approval|steering|compaction)\./u.test(String(data['type'])))) this.#flush();
     } catch {
       // Preserve the failed boundary and its identity. Never serialize the
