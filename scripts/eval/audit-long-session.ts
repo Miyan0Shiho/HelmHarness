@@ -4,9 +4,10 @@
  * A deterministic reducer copies every visible reference. No model is graded.
  */
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fixtureReview, saveTrace } from './trace-fixtures.ts';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_COMPACTION_CONFIG, type Provider, type StoredRuntimeEvent, type ToolCall } from '../../packages/runtime/dist/index.js';
@@ -25,7 +26,26 @@ const tag = (n: number) => 'REF_' + n.toString().padStart(3, '0');
 const refs = (s: string) => [...new Set(s.match(/REF_[0-9]{3}/g) ?? [])].sort();
 const blocked: typeof fetch = async () => { throw new Error('No external requests in this audit'); };
 
-async function run(placement: 'first' | 'last', maxResult?: number, reportRefs = true) {
+function signal() {
+  let resolve!: () => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+export interface Timing {
+  mode: 'metadata' | 'off';
+  durationMs: number;
+  exportMs: number;
+  rows: number;
+  exported: number;
+  database: number;
+  wal: number;
+  shm: number;
+  fingerprint: string;
+}
+
+export async function run(placement: 'first' | 'last', maxResult?: number, reportRefs = true, timing?: Timing) {
   const files: Record<string, string> = {};
   for (let n = 1; n < steps; n++) {
     if (writes.includes(n)) continue;
@@ -97,7 +117,7 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
         settings: new SettingsStore({ dataDir, environment: {
           HELMHARNESS_CONTEXT_WINDOW: '5120', HELMHARNESS_MAX_OUTPUT_TOKENS: '512',
         } }),
-        trace: fixtureReview(sessionId, [
+        trace: timing ? { enabled: timing.mode === 'metadata' } : fixtureReview(sessionId, [
           ...Array.from({ length: steps }, (_, n) => tag(n + 1)), ...steering.map(n => 'REVISION_' + n),
           ...writes.map(outputName), ...Object.keys(files),
         ], [prompt]),
@@ -109,11 +129,32 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
       try {
         await service.createSession({ sessionId, title: 'Visible references' });
         const submit = { sessionId, requestId: 'one-request', text: prompt };
+        // Benchmarks wake up on the actual approval/terminal boundary. No artificial
+        // sleeps and no polling through all history for every model call.
+        const queueSignals: ReturnType<typeof signal>[] = [];
+        let wake = signal();
+        const unsubscribe = timing ? service.subscribe(note => {
+          if (note.kind !== 'event') return;
+          const { event } = note.record;
+          if (event.type !== 'approval.requested' && !(event.type === 'run.status' &&
+              ['completed', 'failed', 'cancelled', 'interrupted'].includes(event.status))) return;
+          const ready = wake;
+          wake = signal();
+          queueSignals.push(ready);
+          setImmediate(() => ready.resolve());
+        }) : undefined;
+        const started = performance.now();
         const first = await service.submit(submit);
         const until = Date.now() + 30_000;
         let approvals = 0;
         for (;;) {
           assert(Date.now() < until, 'Audit timed out');
+          if (timing) {
+            const next = queueSignals[0] ?? wake;
+            const timeout = setTimeout(() => next.reject(new Error('Timed out waiting for a decision')), 30_000);
+            try { await next.promise; } finally { clearTimeout(timeout); }
+            queueSignals.shift();
+          }
           const session = await service.getSession({ sessionId });
           if (session.activity.kind === 'idle') break;
           for (const item of session.approvals) {
@@ -123,7 +164,24 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
             assert.equal((item.input as { path: string }).path, outputName(expectedStep));
             await service.approve({ approvalId: item.approvalId, decision: expectedStep === 30 ? 'deny' : 'approve' });
           }
-          await delay(10);
+          if (!timing) await delay(10);
+        }
+        unsubscribe?.();
+        if (timing) {
+          timing.durationMs = performance.now() - started;
+          const beginExport = performance.now();
+          const bundle = await service.exportTrace({ sessionId });
+          timing.exported = Buffer.byteLength(JSON.stringify(bundle));
+          timing.exportMs = performance.now() - beginExport;
+          timing.rows = bundle.events.length;
+          assert.equal(bundle.overview.mode, timing.mode);
+          if (timing.mode === 'metadata') {
+            assert.deepEqual(bundle.overview.gaps, []);
+            assert.equal(bundle.overview.overall.modelCalls, requests.length);
+          } else assert.equal(timing.rows, 0);
+          const bytes = (suffix: string) => statSync(join(dataDir, 'diagnostics.sqlite' + suffix), { throwIfNoEntry: false })?.size ?? 0;
+          timing.wal = bytes('-wal');
+          timing.shm = bytes('-shm');
         }
         const count = requests.length;
         const duplicate = await service.submit(submit);
@@ -178,6 +236,13 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
         }));
         assert.deepEqual(reports.map(r => r.path).sort(), approvedPaths);
         const summaries = requests.filter(x => x.role === 'summary');
+        if (timing) {
+          timing.fingerprint = createHash('sha256').update(JSON.stringify({
+            requests, approvals, errors, commands, events: events.map(x => x.event.type),
+            reports: approvedPaths.map(p => readFileSync(join(workspace, p), 'utf8')),
+          })).digest('hex');
+          return { steps: step, requests: count, compactions: summaries.length, approvals, reports: reports.length };
+        }
         const branch = await service.forkSession({ sessionId, title: 'Read-only history fork' });
         const child = await service.getObservability({ sessionId: branch.sessionId });
         assert.equal(child.runs.length, 1);
@@ -222,17 +287,22 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
           retainedNumbers: final.refs.map(r => Number(r.slice(4))), revisionsInFinalPrompt: final.observedSteers,
           fork, reports, proposalEvidence, summaryAfterSteps: summaries.map(x => x.step),
         };
-      } finally { await service.close(); }
+      } finally {
+        await service.close();
+        if (timing) timing.database = statSync(join(dataDir, 'diagnostics.sqlite'), { throwIfNoEntry: false })?.size ?? 0;
+      }
     } finally { db.close(); }
   } finally { dir.dispose(); }
 }
 
-const savedFetch = globalThis.fetch;
-try {
-  globalThis.fetch = blocked;
-  const tests = [
-    await run('last'), await run('first'), await run('last', 4000),
-    await run('last', undefined, false), await run('first', undefined, false),
-  ];
-  console.log(JSON.stringify({ source: 'offline-reducer-not-model', node: process.version, platform: process.platform, tests }, null, 2));
-} finally { globalThis.fetch = savedFetch; }
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const savedFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = blocked;
+    const tests = [
+      await run('last'), await run('first'), await run('last', 4000),
+      await run('last', undefined, false), await run('first', undefined, false),
+    ];
+    console.log(JSON.stringify({ source: 'offline-reducer-not-model', node: process.version, platform: process.platform, tests }, null, 2));
+  } finally { globalThis.fetch = savedFetch; }
+}
