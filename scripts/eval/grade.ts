@@ -41,6 +41,7 @@ export function answerClass(task: Exercise, content: string) {
 
 /** Discovery before the actual read is valid. Calls after the transition are checked separately. */
 export function validateRead(task: Exercise, history: readonly HistoryMessage[]) {
+  if (history.some(m => m.role === 'assistant' && m.content.includes(task.answer))) return 'early_disclosure';
   const last = history.at(-1);
   const calls = history.flatMap(m => m.role === 'assistant' ? m.toolCalls : []);
   const reads = calls.filter(c => c.name === 'read_file');

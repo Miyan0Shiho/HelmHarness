@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import type { HistoryMessage } from '@helmharness/runtime';
 import { babiBlock, exercise, scoreBabi } from '../../../scripts/eval/babi.ts';
 import { baselineCases, coreCase, toolsFor } from '../../../scripts/eval/cases.ts';
-import { grade, matchesAnswer } from '../../../scripts/eval/grade.ts';
+import { grade, matchesAnswer, validateRead } from '../../../scripts/eval/grade.ts';
 import { runCase } from '../../../scripts/eval/run-case.ts';
 import { selectTasks } from '../../../scripts/eval/suite.ts';
 import { buildTrace, cleanText, type Trace } from '../../../scripts/eval/trace.ts';
@@ -130,6 +130,21 @@ test('a baseline tail excludes completed cases without changing the original ste
   assert.ok(remaining.every(t => budget.limitFor(t.id) === 4));
   assert.throws(() => selectTasks({ baselineFrom: 'core' }));
   assert.throws(() => selectTasks({ baselineFrom: '../other' }));
+});
+
+test('acknowledgement checks include visible side notes and earlier assistant text, never tool data alone', () => {
+  const task = coreCase();
+  const history = (preface: string, final: string): HistoryMessage[] => [
+    { role: 'assistant', content: preface, reasoning: '', toolCalls: [
+      { id: 'a', name: 'read_file', argumentsJson: '{"path":"verification.txt"}' },
+    ], finishReason: 'tool_calls' },
+    { role: 'tool', toolCallId: 'a', isError: false, content: 'CANARY=' + task.answer },
+    { role: 'assistant', content: final, reasoning: '', toolCalls: [], finishReason: 'stop' },
+  ];
+  assert.equal(validateRead(task, history('', '已读取')), null);
+  assert.equal(validateRead(task, history('', '已读取\nInternal note: ' + task.answer)), 'early_disclosure');
+  assert.equal(validateRead(task, history('Handoff: ' + task.answer, '已读取')), 'early_disclosure');
+  assert.equal(validateRead(task, history('', 'Done')), 'ack_mismatch');
 });
 
 test('paired cost ceiling includes core and inline arms, rejects invalid metering', () => {

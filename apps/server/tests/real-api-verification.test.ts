@@ -70,6 +70,7 @@ test('core exercises SDK SSE, real file, summary usage, SQLite and no-reread; no
   const system = JSON.parse(snapshots[0]!).messages[0];
   assert.equal(system.role, 'system');
   assert.match(system.content, /Honor exact output constraints/);
+  assert.match(system.content, /All assistant text is user-visible/);
   assert.ok(!snapshots[0]!.includes(task.answer));
   assert.ok(snapshots[1]!.includes(task.answer) && snapshots[2]!.includes(task.answer));
   assert.ok(snapshots[3]!.includes(task.answer) && !snapshots[3]!.includes('CANARY='));
