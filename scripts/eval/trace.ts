@@ -34,6 +34,9 @@ export function buildTrace(input: {
   const observations = new Set<string>();
   const reads = new Map<string, Set<string>>();
   const previous = new Map<string, { step: number; args: unknown }>();
+  // An immediately preceding failed action can explain a fallback without
+  // establishing retry ancestry. Never infer a response within the same batch.
+  let previousError: { name: string; args: unknown; step: number } | undefined;
   let changed = false;
   let step = 0;
   let userTurns = 0;
@@ -43,12 +46,15 @@ export function buildTrace(input: {
   for (const m of history) {
     if (m.role === 'user') {
       userTurns++;
+      previousError = undefined;
       turns.push({ kind: 'user' as const, content: clean(m.content) });
       continue;
     }
     if (m.role !== 'assistant') continue;
     step++;
     const priorReads = new Set(reads.keys());
+    const fallback = previousError;
+    previousError = undefined;
     const actions = m.toolCalls.map(c => {
       const name = toolsFor(task).includes(c.name) ? c.name : 'unexpected';
       const result = results.get(c.id);
@@ -62,7 +68,10 @@ export function buildTrace(input: {
         if (typeof value === 'string') path = value.replace(/^\.[\\/]/, '');
       } catch { warnings.add('malformed_arguments'); }
       if (!result) warnings.add('missing_result');
-      const prior = trace?.retryOfToolCallId ? previous.get(trace.retryOfToolCallId) : undefined;
+      const explicit = trace?.retryOfToolCallId ? previous.get(trace.retryOfToolCallId) : undefined;
+      const prior = explicit ?? (fallback && fallback.name === name && m.toolCalls.length === 1 ? fallback : undefined);
+      if (name !== 'unexpected' && result?.isError && trace?.execution === 'execution_error'
+        && m.toolCalls.length === 1 && args !== undefined) previousError = { step, args, name };
       if (prior) {
         if (prior.step === step) observations.add('same_batch_after_error');
         else if (args !== undefined && isDeepStrictEqual(prior.args, args)) observations.add('same_args_retry');
@@ -85,6 +94,7 @@ export function buildTrace(input: {
       if (name === 'unexpected') warnings.add('unexpected_tool');
       return {
         name, args: name === 'unexpected' ? null : clean(c.argumentsJson),
+        ...(prior ? { relation: explicit ? 'explicit_retry' : 'adjacent_after_error', priorStep: prior.step } : {}),
         output: result ? clean(result.content) : null, error: result?.isError ?? null,
         approval: trace?.approvalDecision ?? null, elapsedMs: trace?.durationMs ?? null,
         startedAt: trace?.startedAt ?? null, finishedAt: trace?.finishedAt ?? null,

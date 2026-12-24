@@ -123,6 +123,12 @@ test('separate recovery via a fallback file from a repeated failed request', asy
   }
   assert.deepEqual(traces[0]?.observations, ['changed_args_after_error']);
   assert.ok(traces[1]?.observations.includes('same_args_retry'));
+  for (const trace of traces) {
+    const next = trace.turns[2]!;
+    assert.equal(next.kind, 'assistant');
+    assert.equal(next.actions[0]?.relation, 'adjacent_after_error');
+    assert.equal(next.actions[0]?.priorStep, 1);
+  }
 });
 
 test('offline audit checks actual file contents, visible output and historical grade separately', async () => {
