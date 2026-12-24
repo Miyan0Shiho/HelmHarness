@@ -42,7 +42,10 @@ const provider: Provider = {
         } };
         return;
       }
-      if (turns === 4) {
+      if (turns === 5 || turns === 6) {
+        limited = true;
+        content = turns === 5 ? '' : '仅保留这段未完成的回复';
+      } else if (turns === 4) {
         assert.equal(request.messages[0]?.role, 'system');
         assert.ok(request.messages[0]?.content.includes(ticket));
         assert.ok(!JSON.stringify(request.messages).includes(partial));
@@ -89,9 +92,12 @@ try {
       const session = (await app.service.listSessions()).find(item => item.title === '压缩恢复验证');
       assert.ok(session);
       const view = () => app.service.getSession({ sessionId: session.sessionId });
-      async function send(text: string, reply: string) {
+      async function submit(text: string) {
         await composer.fill(text);
         await page.locator('[data-composer-send]').click();
+      }
+      async function send(text: string, reply: string) {
+        await submit(text);
         await page.getByText(reply, { exact: true }).first().waitFor();
       }
       const context = '保留交接记录，后续仍需根据编号继续核对。'.repeat(64);
@@ -127,12 +133,32 @@ try {
       await send('只给出之前交接的编号。', ticket);
       assert.equal(summaries, 2);
       assert.equal(turns, 4);
+      // A completed HTTP stream can contain zero reply tokens, or just a fragment.
+      const limited = page.locator('[data-incomplete-response="length"]');
+      await submit('测试空回复触顶');
+      await limited.first().waitFor();
+      assert.match(await limited.first().innerText(), /没有生成正文/);
+      await submit('测试部分回复触顶');
+      await limited.nth(1).waitFor();
+      assert.match(await limited.nth(1).innerText(), /未完成/);
+      assert.equal(await page.locator('[data-partial-reply]').innerText(), '仅保留这段未完成的回复');
+      const observed = await app.service.getObservability({ sessionId: session.sessionId });
+      const failed = observed.runs.filter(run => run.error?.code === 'INCOMPLETE_RESPONSE');
+      assert.equal(failed.length, 2);
+      assert.ok(failed.every(run => run.status === 'failed' && run.finishReason === 'length'));
+      await send('只回答下一段', '已确认第7段');
+      await page.reload();
+      await limited.nth(1).waitFor();
+      await page.getByText('已确认第7段', { exact: true }).first().waitFor();
+      assert.equal(await limited.count(), 2);
+      assert.equal(turns, 7);
       assert.equal(reads, 1);
       assert.equal(errors, 0);
       assert.equal(external, 0);
       console.log(JSON.stringify({ mode: 'controlled_browser', status: 'passed', chrome: browser.version(),
         reads, summaries, turns, originalHistory: after.messages.length, covered: first.checkpoint.cutIndex,
         preservedAfterFailure: true, failedBeforeAcknowledgement: true, continuedFromSummary: true,
+        incompleteRuns: failed.length, warningsAfterReload: await limited.count(),
         errors, external, realModelCalls: 0 }));
     } finally { await browser.close(); }
   } finally { await app.close(); }

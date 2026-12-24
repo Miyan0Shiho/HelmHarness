@@ -212,7 +212,8 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
         answerClass: phase === 'summary' ? 'not_applicable'
           : last?.role === 'assistant' ? answerClass(task, last.content) : 'absent',
         lastStatus: obs.runs.at(-1)?.status ?? null,
-        lastError: obs.runs.at(-1)?.error?.code === 'TOOL_LOOP_LIMIT' ? 'step_limit' : null,
+        lastError: obs.runs.at(-1)?.error?.code === 'TOOL_LOOP_LIMIT' ? 'step_limit'
+          : obs.runs.at(-1)?.error?.code === 'INCOMPLETE_RESPONSE' ? 'incomplete_response' : null,
         toolCalls, toolFailures, toolRetries, estimatedInputTokens,
         memoryInjections: obs.memory.injectionCount, ...decisions,
         // Only known tool names enter report.json. Explicit fixture traces are separate files.

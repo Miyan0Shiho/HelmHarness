@@ -299,6 +299,7 @@ export class AgentRuntime {
       createdAt: run.createdAt,
       updatedAt: this.clock.now(),
       error: run.error,
+      finishReason: run.finishReason,
     };
   }
 
@@ -768,8 +769,18 @@ export class AgentRuntime {
       history.push(turn.message);
 
       if (turn.message.toolCalls.length === 0) {
+        const { finishReason, content } = turn.message;
+        // The terminal message and usage are already durable. An interrupted answer
+        // is still useful for inspection, but must not trigger success hooks or retries.
+        if (finishReason !== 'stop') {
+          const error = new RuntimeError('INCOMPLETE_RESPONSE',
+            'Assistant response did not finish normally (' + finishReason + ').',
+            { finishReason, outputEmpty: content.trim().length === 0 });
+          await this.finish(run, 'failed', serializeError(error), finishReason, 'incomplete_response');
+          return;
+        }
         if (this.hasPendingSteering(run)) continue;
-        if (await this.finish(run, 'completed', null, turn.message.finishReason, 'completed')) return;
+        if (await this.finish(run, 'completed', null, finishReason, 'completed')) return;
         continue;
       }
 
@@ -2367,7 +2378,7 @@ function outcomeFromRecord(record: RunRecord): RunOutcome {
     sessionId: record.sessionId,
     status: record.status,
     error: record.error,
-    finishReason: null,
+    finishReason: record.finishReason ?? null,
   };
 }
 

@@ -443,7 +443,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
             next.pendingQuestions = [];
             next.workbenchRevision = prev.workbenchRevision + 1;
             if (event.status === 'failed' && event.error) {
-              next.lastRunError = event.error.message;
+              // The transcript renders this warning beside the partial reply, including after reload.
+              const last = prev.messages.at(-1);
+              const shownInTurn = event.error.code === 'INCOMPLETE_RESPONSE' && last?.role === 'assistant'
+                && last.finishReason === event.finishReason;
+              next.lastRunError = shownInTurn ? null : event.error.message;
             } else if (event.status === 'cancelled') {
               next.lastRunError = null;
             }

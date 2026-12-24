@@ -363,6 +363,7 @@ test('reserveRun deduplicates requestId and allows only one active run per sessi
   const oldReplay = await store.reserveRun({ runId: 'run_5', sessionId, requestId: 'req_1', at: 106 });
   assert.equal(oldReplay.kind, 'existing');
   assert.equal(oldReplay.kind === 'existing' ? oldReplay.run.status : null, 'completed');
+  assert.equal(oldReplay.kind === 'existing' ? oldReplay.run.finishReason : null, 'stop');
 
   const otherSession = await store.createSession({ cwd: directory, at: 107 });
   const independent = await store.reserveRun({
@@ -404,6 +405,7 @@ test('appendEvent projects messages, checkpoints and approvals atomically and is
   assert.equal(snapshot.checkpoint?.summary, 'summary of earlier work');
   assert.equal(snapshot.activeRun, null);
   assert.equal((await store.getRun(runId))?.status, 'completed');
+  assert.equal((await store.getRun(runId))?.finishReason, 'stop');
   assert.equal((await store.getRunOutcome(runId))?.finishReason, 'stop');
   assert.deepEqual((await store.listEvents({ sessionId })).map(row => row.seq), [1, 2, 3, 4, 5, 6, 7]);
   assert.deepEqual((await store.listEvents({ sessionId, afterSeq: 5 })).map(row => row.seq), [6, 7]);

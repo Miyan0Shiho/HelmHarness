@@ -134,7 +134,7 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 
 ## 模型验收与费用
 
-先运行 `pnpm verify:offline`。已安装 Chrome 并完成生产构建时，可用 `pnpm verify:compaction-ui` 复测正常压缩、截断失败和续行。单独验证时可执行 `node --test apps/server/tests/real-api-verification.test.ts`。真实调用必须先确认范围与预算，再显式设置进程开关。默认 `pnpm verify:real` 只做核心验收，扩展套件另加 `--suite=pilot` 或 `--suite=baseline`。三档分别最多 4、16、84 次模型请求。单独使用 `--recheck=<逗号分隔的题号>` 可复测 1–6 题，含核心校验最多 40 次。每次 JSON 最多 16,000 字节，输出最多 512 Token，SDK 与 Runtime 都不重试。具体命令、报告路径和停止条件见 [v0.6.0 验收与任务基线](work/v0.6.0.md)。历史真实请求只适用于对应提交。
+先运行 `pnpm verify:offline`。已安装 Chrome 并完成生产构建时，可用 `pnpm verify:compaction-ui` 复测正常压缩、摘要截断、续行和普通回答触顶后的历史提示。[公开题复核](work/v0.6.0-evidence.md)说明离线复算与按提交分列的方法。单独验证时可执行 `node --test apps/server/tests/real-api-verification.test.ts`。真实调用必须先确认范围与预算，再显式设置进程开关。默认 `pnpm verify:real` 只做核心验收，扩展套件另加 `--suite=pilot` 或 `--suite=baseline`。三档分别最多 4、16、84 次模型请求。单独使用 `--recheck=<逗号分隔的题号>` 可复测 1–6 题，含核心校验最多 40 次。每次 JSON 最多 16,000 字节，输出最多 512 Token，SDK 与 Runtime 都不重试。具体命令、报告路径和停止条件见 [v0.6.0 验收与任务基线](work/v0.6.0.md)。历史真实请求只适用于对应提交。
 
 ## 状态与来源
 

@@ -26,6 +26,8 @@ export interface RunRecord {
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly error: SerializedError | null;
+  /** Older store implementations may omit the provider's terminal reason. */
+  readonly finishReason?: FinishReason | null;
 }
 
 export interface RunOutcome {

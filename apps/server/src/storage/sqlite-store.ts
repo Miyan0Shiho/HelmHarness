@@ -238,6 +238,7 @@ function storedRun(row: RunRow): RunRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     error,
+    finishReason: storedFinishReason(row),
   };
 }
 
@@ -953,7 +954,7 @@ export class SqliteStore implements Store {
       sessionId: run.sessionId,
       status: run.status,
       error: run.error,
-      finishReason: storedFinishReason(row),
+      finishReason: run.finishReason ?? null,
     };
   }
 
