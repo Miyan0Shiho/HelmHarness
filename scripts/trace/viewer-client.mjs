@@ -754,18 +754,80 @@ export function mount(frame, analyse) {
     $('note').value = '';
     $('saved').textContent = '已记在当前页面';
   };
-  $('save').onclick = () => {
-    const visible = notes.filter(n => n.through <= report.through);
-    const file = new Blob([JSON.stringify({ through: report.through, notes: visible }, null, 2)], { type: 'application/json' });
+  const download = (kind, value) => {
+    const file = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
     const a = e('a');
     a.href = URL.createObjectURL(file);
-    a.download = 'hh-notes-' + report.through + '.json';
+    a.download = 'hh-' + kind + '-' + report.through + '.json';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 3000);
   };
+  $('save').onclick = () => download('notes', { through: report.through, notes: notes.filter(n => n.through <= report.through) });
+  $('report').onclick = () => download('report', report);
   $('overview').onclick = () => go('w', 1);
   $('scope').onclick = () => $('help').showModal();
   $('close').onclick = () => $('help').close();
   addEventListener('hashchange', () => { if (location.hash) showAll(); });
-  showAll();
+  if (frame.stepwise) reveal(Math.min(1, all.length), null, true);
+  else showAll();
+}
+
+/** A standalone reader has no preselected file, origin access or knowledge of the filesystem. */
+export function chooseFile(mountTrace, analyse, format) {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const input = $('choose');
+  const target = $('drop');
+  const status = $('load-status');
+  let busy = false;
+  const explain = {
+    UNSUPPORTED_FILE: '请选择一份非空的 JSON 或 JSONL 导出，文件上限为 84 MiB。',
+    INTEGRITY_MISMATCH: '正文大小或 SHA-256 校验不符。请重新导出，检查内容是否被修改。',
+    BAD_WATERLINE: '读取水位不一致。',
+    ROW_COUNT_MISMATCH: '记录数量不符，请检查是否缺页。',
+    SCOPE_MISMATCH: '包含了其他会话或运行的事件。',
+    DUPLICATE_OR_UNORDERED: '存在重复事件或次序异常。',
+    UNSUPPORTED_BUNDLE: '需要 HelmHarness 的完整诊断导出。分析结论和笔记不能作为原始记录。',
+    INVALID_JSONL_ORDER: '请保持 JSONL 的清单、统计、事件和证据顺序。',
+    NO_DIGEST: '当前浏览器不提供本地校验。请用支持 Web Crypto 的浏览器直接打开此文件。',
+  };
+  async function load(files) {
+    if (busy) return;
+    busy = true;
+    input.disabled = $('browse').disabled = true;
+    status.className = '';
+    status.textContent = '正在本机校验文件和记录范围…';
+    try {
+      if (files.length !== 1 || !/\.jsonl?$/i.test(files[0].name) || !files[0].size || files[0].size > format.maxSize)
+        throw new Error('UNSUPPORTED_FILE');
+      if (!globalThis.crypto?.subtle) throw new Error('NO_DIGEST');
+      const data = format.decode(await files[0].arrayBuffer(), /\.jsonl$/i.test(files[0].name));
+      const bytes = format.bodyOf(data);
+      const raw = await crypto.subtle.digest('SHA-256', bytes);
+      const digest = Array.from(new Uint8Array(raw), b => b.toString(16).padStart(2, '0')).join('');
+      format.check(data, bytes.length, digest);
+      const frame = { data, through: data.manifest.through, restricted: false, stepwise: $('from-start').checked };
+      mountTrace(frame, analyse);
+      $('chooser').hidden = true;
+      $('reader').hidden = false;
+      $('new-file').onclick = () => location.reload();
+      $('headline').focus();
+    } catch (err) {
+      const reason = Object.hasOwn(explain, err?.message) ? explain[err.message] : '未识别文件或字段不完整，请检查导出格式。';
+      status.className = 'load-error';
+      status.textContent = reason;
+      input.disabled = $('browse').disabled = false;
+      busy = false;
+    } finally {
+      input.value = '';
+      target.classList.remove('drag');
+    }
+  }
+  $('browse').onclick = () => input.click();
+  input.onchange = () => { if (input.files?.length) void load(input.files); };
+  document.addEventListener('dragover', e => e.preventDefault());
+  document.addEventListener('drop', e => e.preventDefault());
+  target.ondragover = () => target.classList.add('drag');
+  target.ondragleave = () => target.classList.remove('drag');
+  target.ondrop = e => { e.preventDefault(); if (e.dataTransfer?.files) void load(e.dataTransfer.files); };
 }

@@ -69,6 +69,10 @@
 
 ## 脱离应用复盘
 
+`pnpm trace:reader 新文件.html` 生成可离线使用的本地阅读器。打开 HTML，拖入工作台导出的一份 JSON 或 JSONL。浏览器需支持安全上下文的 Web Crypto。默认逐条揭示，支持切到全量、定位事件或请求、下载当前分析和笔记。文件保留在本地页面，切换或关闭后笔记不再保留。逐条查看时同一文件仍含未来事件，不能用来隔离答案。
+
+`node scripts/trace/view.mjs 单文件 新目录 [截至序号]` 可直接生成离线的 `index.html`、`report.json` 和 `files.json`。完整导出另含 `events.jsonl`。序号早于最后水位时会物理移除后续记录、最终概览、原文件摘要和没有被引用的证据。独立复盘时只交出截取目录，另存完整包进行核对。地址末尾 `#q12` 定位第 12 次请求，`#s195` 定位事件 195，`#a3` 定位第 3 个提案，`#w2` 查看文件版本，`#w4` 查看计量。运行 `node scripts/verification/offline-trace.mjs` 检查文件选择、损坏拒绝、逐步阅读、物理裁剪和外联限制。
+
 `node scripts/trace/reconstruct.mjs 输入路径 新目录 [截至序号]` 读取一份 JSON、JSONL 或一批匿名导出。最后一个参数只适用于单文件。只需要 Node 和 `scripts/trace/`，不加载业务数据库、模型、题面、真值或判分器。执行 `node --test scripts/trace/reader.test.mjs` 验证缺页、篡改、截断、越界和缺证的处理。
 
 - 复盘顺序以诊断序号为准。`requests` 逐次区分运行时构造、SDK 派发和受控转发，`tries` 保存每次尝试和可核对用量。`actions` 关联提案、准备后的目标、批准、调用、执行结果、排队及文件效果。`nextReceiptQ` 只连接调用标识与回执版本同时匹配的下一次请求，即使没有可读内容也能查。`nextReceiptBoundary` 可能仅为运行时投影。`repeats` 对同路径、同回执版本的再次读取列出前后序号，不能据此认定重读一定多余。`markers` 保存检查过的标签何时可见、何时失去、何时补回。`clips` 标出进入摘要前省略的范围。`argumentOnly` 对每个出现位置核对渲染参数的确切偏移。字段缺失时不把提案或许可当作执行。

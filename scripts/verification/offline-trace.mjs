@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
-import { build } from '../trace/view.mjs';
+import { build, page as render } from '../trace/view.mjs';
 import { sha } from '../trace/format.mjs';
 
 const sandbox = mkdtempSync(join(tmpdir(), 'hh-view-'));
@@ -92,6 +92,38 @@ try {
   assert.ok(await page.locator('#nextq').isDisabled());
   await visit(sample, 0);
   assert.equal(await page.locator('#list .item').count(), 0);
+  const reader = join(sandbox, 'reader.html');
+  writeFileSync(reader, render(null));
+  await page.goto(pathToFileURL(reader).href);
+  count++;
+  assert.ok(await page.locator('#chooser').isVisible());
+  const pick = page.locator('#choose');
+  await pick.setInputFiles({ name: 'bad.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify({ manifest, overview, events: events.slice(1), evidence })) });
+  await page.waitForSelector('#load-status.load-error');
+  assert.match(await page.locator('#load-status').textContent(), /校验不符/);
+  assert.ok(await page.locator('#reader').isHidden());
+  await pick.setInputFiles(sample);
+  await page.waitForSelector('#reader:visible');
+  assert.equal(await page.locator('#cursor').innerText(), '#1');
+  assert.ok(!/Q70/.test(await page.locator('body').innerText()));
+  assert.equal(await page.locator('img').count(), 0);
+  const prefixFile = page.waitForEvent('download');
+  await page.locator('#report').click();
+  const prefix = JSON.parse(readFileSync(await (await prefixFile).path()));
+  assert.equal(prefix.partial, true);
+  assert.equal(prefix.requests.length, 1);
+  await Promise.all([page.waitForEvent('load'), page.locator('#new-file').click()]);
+  assert.ok(await page.locator('#chooser').isVisible());
+  await page.locator('#from-start').uncheck();
+  await pick.setInputFiles(join(sandbox, 'test-1', 'events.jsonl'));
+  await page.waitForSelector('#reader:visible');
+  assert.equal(await page.locator('#cursor').innerText(), '#70');
+  const fullFile = page.waitForEvent('download');
+  await page.locator('#report').click();
+  const full = JSON.parse(readFileSync(await (await fullFile).path()));
+  assert.deepEqual(full, JSON.parse(readFileSync(join(sandbox, 'test-1', 'report.json'))));
+  assert.equal(await page.locator('img').count(), 0);
   for (const input of process.argv.slice(2)) {
     const report = await visit(input);
     const lists = [report.requests, report.actions, report.markers, report.anomalies];
