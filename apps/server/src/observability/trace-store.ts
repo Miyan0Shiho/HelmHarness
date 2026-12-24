@@ -118,6 +118,7 @@ export class TraceStore implements DiagnosticPort {
       if (kind !== 'session.opened') return;
       this.#deleted.delete(traceId);
     }
+    let stage = 'encode';
     try {
       const recordedAt = this.#now();
       const grant = this.#grant(scope.sessionId, recordedAt);
@@ -126,7 +127,9 @@ export class TraceStore implements DiagnosticPort {
       const versions = new Set<string>();
       const input = fields(encoderFor(key, grant, evidence));
       const data = kind === 'provider.finished' ? { ...input, price: priceSnapshot(input) } : input;
+      stage = 'policy';
       checkFields(data, versions);
+      stage = 'serialize';
       const row = {
         schemaVersion: 1 as const, traceId, eventId: randomUUID(), processInstanceId: this.#owner, recordedAt,
         captureMode: grant ? 'review' as const : 'metadata' as const, kind,
@@ -154,7 +157,12 @@ export class TraceStore implements DiagnosticPort {
       if (!this.#touched.has(traceId) || this.#pending.length >= 16 || this.#bytes >= 128 * 1024 ||
         boundaries.has(kind) || kind === 'journal.link' && (data['type'] === 'run.status' ||
           /^(?:approval|steering|compaction)\./u.test(String(data['type'])))) this.#flush();
-    } catch { this.#drop(traceId); }
+    } catch {
+      // Preserve the failed boundary and its identity. Never serialize the
+      // rejected payload, the key that failed policy or error text.
+      if (kind === 'capture.gap') this.#drop(traceId);
+      else this.record(scope, 'capture.gap', () => ({ lostKind: kind, stage }));
+    }
   }
 
   #flush(): void {
@@ -236,7 +244,7 @@ export class TraceStore implements DiagnosticPort {
     return this.#read(query, journal, overview);
   }
   page(query: TraceQuery, journal: number): TracePage {
-    return this.#read(query, journal, (bounds) => page(bounds, query.after ?? 0, query.limit ?? 100));
+    return this.#read(query, journal, (bounds) => page(bounds, query.after ?? 0, query.limit ?? 100, query));
   }
   export(query: TraceQuery, journal: number, memory = false): TraceBundle {
     return this.#read(query, journal, (bounds) =>

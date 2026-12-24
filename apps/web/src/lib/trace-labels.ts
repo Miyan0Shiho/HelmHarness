@@ -1,0 +1,66 @@
+import type { TraceGap, TraceKind, TraceMeter, TraceRow } from '@helmharness/contracts';
+
+export const gapLabel: Record<TraceGap, string> = {
+  disabled: '已停采', unavailable: '诊断库不可用', legacy: '早期记录未采集', journal_ahead: '业务进度领先',
+  interrupted: '曾中断', dropped: '写入缺失', expired: '部分已过期', corrupt: '记录损坏', capped: '达到容量限制',
+  inherited: '含继承历史', pending: '请求未结束', unsupported: '版本不兼容',
+};
+export const purposes = { answer: '主循环', summary: '压缩', memory: '记忆' } as const;
+export const sections = { model: '模型', context: '上下文', action: '工具与 Hook', control: '控制', journal: '业务回执' } as const;
+const kinds: Record<TraceKind, string> = {
+  'session.opened': '创建会话', 'session.forked': '复制历史', 'session.resume': '启动恢复', 'request.duplicate': '重复请求',
+  'context.sources': '指令来源', 'context.budget': '预算检查', 'context.compaction': '选择压缩范围', 'context.segment': '分段处理',
+  'model.requested': '构造请求', 'provider.attempted': '调用适配器', 'transport.dispatched': '派发请求',
+  'transport.headers': '收到响应头', 'transport.failure': '传输异常', 'usage.observed': '收到用量',
+  'provider.finished': '请求结束', 'tool.decision': '工具决策', 'tool.executing': '进入执行器',
+  'tool.returned': '执行器返回', 'tool.effect': '文件检查点', 'journal.link': '业务记录',
+  'control.changed': '控制事件', 'hook.finished': 'Hook 结束', 'memory.updated': '记忆更新', 'capture.gap': '采集缺口',
+};
+const labels: Record<string, string> = {
+  notDispatched: '发送前拦截', missing: '用量缺失', settled: '已核算', provisional: '待核销', conflicting: '用量冲突',
+  length: '输出达上限', stop: '正常结束', tool_calls: '提议工具', incomplete_arguments: '工具参数残缺', no_finish: '缺结束标记',
+  'tool.started': '工具开始', 'tool.finished': '工具回执', 'approval.requested': '等待审批', 'approval.resolved': '审批结束',
+  'steering.queued': '插话排队', 'message.user': '用户输入', 'message.assistant': '助手消息', 'run.status': '运行状态',
+  'compaction.started': '压缩开始', 'compaction.completed': '替换检查点', 'compaction.failed': '压缩失败',
+  executed: '已执行', returned: '已返回', threw: '抛出异常', denied: '已拒绝', approved: '已批准', allow: '放行',
+  failed: '失败', interrupted: '中断', completed: '已完成', running: '进行中', cancelled: '已取消', awaiting_approval: '等待审批',
+  delivery: '回执入库', permission: '权限', prepare: '准备参数', pre_hook: '执行前 Hook', approval: '审批',
+  changed: '观察到变更', before: '变更前', restore_conflict: '恢复冲突', restore_applied: '已恢复', uncaptured: '未捕获',
+  render: '裁剪与拼接', segment: '摘要输入', submit: '提交', goal: '目标修订', question: '提问', sse: '事件连接',
+};
+function label(v: unknown) {
+  const s = typeof v === 'string' || typeof v === 'number' ? String(v) : '';
+  return Object.hasOwn(labels, s) ? labels[s] : s;
+}
+
+export const numberText = (n: number) => n.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+export function comparison(m: TraceMeter): string {
+  if (!m.priced) return '无可计价项';
+  const money = (v: number) => (v / 1e9).toFixed(9).replace(/0+$/, '').replace(/\.$/, '') || '0';
+  return '¥' + money(m.priceMinNanoCny) + (m.priceMaxNanoCny === m.priceMinNanoCny ? '' : ' – ' + money(m.priceMaxNanoCny));
+}
+
+export function rowSummary(row: TraceRow) {
+  const v = row.fields;
+  const ms = (n: unknown) => typeof n === 'number' ? numberText(n) + ' ms' : '';
+  const brief = (() => {
+    switch (row.kind) {
+      case 'transport.dispatched': return [v['bytes'] != null ? String(v['bytes']) + ' B' : '', v['retryOf'] ? '重发' : ''];
+      case 'transport.headers': return ['HTTP ' + String(v['status']), ms(v['elapsedMs'])];
+      case 'provider.finished': return [v['issue'] ?? v['finish'], v['usageState'], ms(v['elapsedMs'])];
+      case 'tool.executing': return [v['tool'], v['batch'] ? '并行' : ''];
+      case 'tool.returned': return [v['tool'], v['outcome'], ms(v['elapsedMs'])];
+      case 'tool.decision': return [v['stage'], v['outcome'], v['returnToJournalMs'] != null ? '返回后 ' + ms(v['returnToJournalMs']) : ''];
+      case 'context.budget': return [v['action'], v['projectedInput'] != null
+        ? String(v['projectedInput']) + ' / ' + String(v['availableInputTokens']) : ''];
+      case 'control.changed': return [v['control'], v['action'] ?? v['stage'], v['reason']];
+      case 'journal.link': return [v['type'], v['decision'] ?? v['status'] ?? v['tool'], v['source'] === 'recovered' ? '重启补偿' : ''];
+      default: return [v['stage'], v['outcome'] ?? v['status'] ?? v['reason']];
+    }
+  })();
+  const alert = !!v['issue'] || v['finish'] === 'length' || v['error'] === true || v['decision'] === 'denied'
+    || ['failed', 'interrupted'].includes(String(v['status'])) || v['outcome'] === 'threw' || v['stage'] === 'restore_conflict'
+    || ['provisional', 'conflicting', 'missing'].includes(String(v['usageState'])) || row.kind === 'capture.gap'
+    || row.kind === 'transport.failure' || row.kind === 'session.resume';
+  return { name: kinds[row.kind] ?? row.kind, brief: brief.map(label).filter(Boolean).join(' · '), alert };
+}

@@ -1,3 +1,4 @@
+import type { TraceBundle, TracePage, TraceQuery, TraceOverview } from '@helmharness/contracts';
 import { apiRequest } from './client.ts';
 import type {
   ApprovalResolutionAction,
@@ -325,6 +326,21 @@ export const restoreCheckpoint = (
 // Observability
 export const fetchObservability = (sessionId: string, signal?: AbortSignal) =>
   apiRequest<SessionObservabilityView>(`/api/sessions/${enc(sessionId)}/observability`, { signal });
+
+function traceUrl({ sessionId, ...query }: TraceQuery, suffix = '') {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  return '/api/sessions/' + enc(sessionId) + '/trace' + suffix + '?' + params;
+}
+
+export const fetchTraceOverview = (input: Pick<TraceQuery, 'sessionId' | 'runId' | 'through'>, signal?: AbortSignal) =>
+  apiRequest<TraceOverview>(traceUrl(input), { signal });
+export const fetchTracePage = (input: TraceQuery, signal?: AbortSignal) =>
+  apiRequest<TracePage>(traceUrl(input, '/events'), { signal });
+export const fetchTraceBundle = (input: Pick<TraceQuery, 'sessionId' | 'runId' | 'through'>, signal?: AbortSignal) =>
+  apiRequest<TraceBundle>(traceUrl(input, '/export'), { signal });
 
 // Browser
 export const fetchBrowser = (sessionId: string, signal?: AbortSignal) =>

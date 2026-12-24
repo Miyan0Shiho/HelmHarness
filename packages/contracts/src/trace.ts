@@ -133,6 +133,9 @@ export interface TraceBundle {
 export interface TraceQuery {
   readonly sessionId: string;
   readonly runId?: string;
+  /** Only events pages accept these two filters. Exports always cover the chosen session or run. */
+  readonly step?: number;
+  readonly section?: 'model' | 'context' | 'action' | 'control' | 'journal';
   readonly after?: number;
   readonly limit?: number;
   readonly through?: number;

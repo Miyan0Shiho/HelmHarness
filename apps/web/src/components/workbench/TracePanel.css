@@ -1,0 +1,80 @@
+.hh-trace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding: 14px 16px;
+  color: var(--hh-text-secondary);
+  border-bottom: 1px solid var(--hh-border);
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.hh-trace-row, .hh-trace-totals {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.hh-trace-totals { align-items: baseline; gap: 0 8px; font-size: 11px }
+.hh-trace h3, .hh-trace strong, .hh-trace b { color: var(--hh-text-primary); font-weight: 600 }
+.hh-trace b { font-size: 21px; letter-spacing: -.03em; margin-right: 3px }
+.hh-trace-muted, .hh-trace small { font-size: 11px; color: var(--hh-text-secondary) }
+.hh-trace-grid { display: grid; gap: 2px; padding: 7px 9px; background: var(--hh-bg-subtle); border-radius: 7px }
+.hh-trace-grid > div { display: grid; grid-template-columns: 1.4fr repeat(5, 1fr); text-align: right }
+.hh-trace-grid > div > span:first-child { text-align: left }
+.hh-trace-head { font-size: 11px; padding: 0 0 4px; margin-bottom: 2px; border-bottom: 1px solid var(--hh-border) }
+.hh-trace .hh-trace-danger { color: var(--hh-err) }
+.hh-trace-warning {
+  border-left: 2px solid #c68123;
+  background: color-mix(in srgb, #e6ac52 12%, transparent);
+  padding: 7px 9px;
+  color: var(--hh-text-primary);
+}
+.hh-trace-row > button, .hh-trace select, .hh-trace input {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--hh-text-secondary);
+  border: 1px solid var(--hh-border);
+  background: var(--hh-bg-surface);
+  border-radius: 6px;
+  min-height: 28px;
+  padding: 4px 7px;
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.hh-trace button:not(:disabled):hover { background: var(--hh-bg-hover); cursor: pointer }
+.hh-trace button:disabled { opacity: .5 }
+.hh-trace .hh-trace-primary { background: var(--hh-bg-subtle); color: var(--hh-text-primary); font-weight: 500 }
+.hh-trace-filters { display: grid; grid-template-columns: 1fr 1.1fr minmax(60px,.65fr); gap: 5px }
+.hh-trace-list { overflow: auto; max-height: min(440px, 55vh); overscroll-behavior: contain }
+.hh-trace-event { border-top: 1px solid var(--hh-border) }
+.hh-trace-event > button {
+  text-align: left;
+  width: 100%;
+  padding: 8px 3px;
+  display: grid;
+  grid-template-columns: minmax(46px, auto) minmax(0, 1fr) 16px;
+  align-items: center;
+  gap: 6px;
+}
+.hh-trace-event > button > :first-child { font-family: ui-monospace, monospace }
+.hh-trace-event > button > span > span { display: block; font-size: 11px; line-height: 1.6 }
+.hh-trace-event small { margin-left: 6px }
+.hh-trace-event pre {
+  margin: 6px 0 10px;
+  border-radius: 6px;
+  padding: 8px;
+  background: var(--hh-bg-subtle);
+  white-space: pre-wrap;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  max-height: 265px;
+  overflow: auto;
+}
+.hh-trace-tags span { display: inline-block; padding: 2px 6px; background: var(--hh-bg-muted); margin: 3px 4px 0 0 }

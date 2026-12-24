@@ -14,6 +14,7 @@ type MeterRow = Pick<TraceRow, 'purpose' | 'kind' | 'attemptId' | 'fields'>;
 /** Index only metering data, so totals never deserialize unrelated prompts or results. */
 export function meterPayload(kind: TraceKind, fields: TraceFields): TraceFields | null {
   switch (kind) {
+    case 'capture.gap': return { lostKind: fields['lostKind'] ?? null };
     case 'model.requested': return {};
     case 'provider.attempted': return { retry: fields['retryOfIndex'] != null };
     case 'transport.dispatched': return { retry: fields['retryOf'] != null };
@@ -37,10 +38,13 @@ class Counter {
   add(row: MeterRow) {
     const id = row.attemptId;
     const fields = row.fields;
-    if (row.kind === 'model.requested') { this.total.modelCalls++; return; }
+    // A redacted boundary establishes its occurrence, never a valid finish or charge.
+    const kind = row.kind === 'capture.gap' && ['model.requested', 'provider.attempted', 'transport.dispatched']
+      .includes(String(fields['lostKind'])) ? fields['lostKind'] : row.kind;
+    if (kind === 'model.requested') { this.total.modelCalls++; return; }
     if (id === null) return;
     const usage = (fields['usage'] ?? {}) as TraceFields;
-    switch (row.kind) {
+    switch (kind) {
       case 'provider.attempted':
         this.total.attempts++;
         if (fields['retry']) this.total.retries++;

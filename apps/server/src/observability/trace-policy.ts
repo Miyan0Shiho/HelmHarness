@@ -110,6 +110,9 @@ export function checkFields(value: TraceField, versions: Set<string>, depth = 0)
   }
   for (const [name, field] of Object.entries(data)) {
     if (forbidden.test(name) || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) throw new Error('Unsafe trace key');
+    // This is an exact, built-in tool identifier. Its arguments and output
+    // still go through the usual redaction. Never allow arbitrary cookie text.
+    if (name === 'tool' && field === 'browser_cookies') continue;
     checkFields(field, versions, depth + 1);
   }
 }

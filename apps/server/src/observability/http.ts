@@ -9,11 +9,15 @@ const RunParams = z.object({ id: z.string().min(1).max(256), runId: z.string().m
 
 const Cursor = z.string().regex(/^\d{1,16}$/).transform(Number).pipe(z.number().int().nonnegative());
 const Filter = z.object({ runId: z.string().min(1).max(256).optional(), through: Cursor.optional() }).strict();
-const Window = Filter.extend({ after: Cursor.optional(), limit: Cursor.pipe(z.number().min(1).max(200)).optional() });
+const Window = Filter.extend({
+  after: Cursor.optional(), limit: Cursor.pipe(z.number().min(1).max(200)).optional(),
+  step: Cursor.optional(), section: z.enum(['model', 'context', 'action', 'control', 'journal']).optional(),
+});
 function traceQuery(sessionId: string, input: z.infer<typeof Window>): TraceQuery {
-  const { runId, through, after, limit } = input;
+  const { runId, through, after, limit, step, section } = input;
   return {
     sessionId, ...(runId !== undefined ? { runId } : {}), ...(through !== undefined ? { through } : {}),
+    ...(step !== undefined ? { step } : {}), ...(section ? { section } : {}),
     ...(after !== undefined ? { after } : {}), ...(limit !== undefined ? { limit } : {}),
   };
 }

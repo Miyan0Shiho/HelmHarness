@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import type {
-  TraceBundle, TraceEvidence, TraceGap, TraceKind, TraceMode, TraceOverview, TracePage, TracePurpose, TraceRow,
+  TraceBundle, TraceEvidence, TraceGap, TraceKind, TraceMode, TraceOverview, TracePage, TracePurpose, TraceQuery, TraceRow,
 } from '@helmharness/contracts';
 import { checkFields } from './trace-policy.ts';
 import { tally } from './trace-meter.ts';
-import type { TraceDatabase, TraceRetention, TraceSession } from './trace-database.ts';
+import { stepExpression, type TraceDatabase, type TraceRetention, type TraceSession } from './trace-database.ts';
 
 interface Bounds {
   readonly db: TraceDatabase | undefined;
@@ -135,15 +135,28 @@ interface PageEntry { seq: number; payload: string; bytes: number }
 interface BodyEntry { body: string }
 const pageLimit = 2 * 1024 * 1024;
 
-export function page(b: Bounds, after: number, limit: number): TracePage {
+const sections: Record<NonNullable<TraceQuery['section']>, readonly TraceKind[]> = {
+  model: ['model.requested', 'provider.attempted', 'transport.dispatched', 'transport.headers', 'transport.failure',
+    'usage.observed', 'provider.finished'],
+  context: ['context.sources', 'context.budget', 'context.compaction', 'context.segment', 'memory.updated'],
+  action: ['tool.decision', 'tool.executing', 'tool.returned', 'tool.effect', 'hook.finished'],
+  control: ['control.changed', 'session.opened', 'session.resume', 'session.forked', 'request.duplicate', 'capture.gap'],
+  journal: ['journal.link'],
+};
+
+export function page(b: Bounds, after: number, limit: number, query: Pick<TraceQuery, 'step' | 'section'> = {}): TracePage {
   const { through, gaps } = anchor(b);
   const { db, trace } = b;
   const { where, args } = filter(b, through);
   const size = Math.max(1, Math.min(limit, 200));
+  const kinds = query.section && sections[query.section];
+  const byStep = query.step === undefined ? '' : ' AND ' + stepExpression + '=?';
+  const byKind = kinds ? ' AND kind IN (' + kinds.map(() => '?').join(',') + ')' : '';
+  const values = [...args, ...(query.step !== undefined ? [query.step] : []), ...(kinds ?? [])];
   const entries = db?.prepare<unknown[], PageEntry>(`
     SELECT seq, payload, bytes FROM observations
-      WHERE ${where} AND seq>? ORDER BY seq LIMIT ?
-  `).iterate(...args, after, size + 1);
+      WHERE ${where}${byStep}${byKind} AND seq>? ORDER BY seq LIMIT ?
+  `).iterate(...values, after, size + 1);
   const events: TraceRow[] = [];
   const versions = new Set<string>();
   let next: number | null = null;

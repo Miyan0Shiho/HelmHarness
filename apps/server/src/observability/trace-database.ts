@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 
+export const stepExpression = "CASE WHEN json_valid(payload) THEN json_extract(payload,'$.step') END";
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK (id = 1), secret BLOB NOT NULL);
   INSERT OR IGNORE INTO identity VALUES (1, randomblob(32));
@@ -19,6 +20,7 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS idx_trace_seq ON observations(trace, seq);
   CREATE INDEX IF NOT EXISTS idx_trace_run ON observations(trace, run, seq);
+  CREATE INDEX IF NOT EXISTS idx_trace_step ON observations(trace, run, ${stepExpression}, seq);
   CREATE INDEX IF NOT EXISTS idx_trace_time ON observations(at);
   CREATE INDEX IF NOT EXISTS idx_trace_meter ON observations(trace, seq) WHERE meter IS NOT NULL;
   CREATE INDEX IF NOT EXISTS idx_trace_run_meter ON observations(trace, run, seq) WHERE meter IS NOT NULL;

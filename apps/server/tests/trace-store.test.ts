@@ -42,6 +42,9 @@ test('metadata is per session and private on disk, including sensitive low entro
     assert.notEqual(first.events[0]?.fields['id'], second.events[0]?.fields['id']);
     assert.equal(first.evidence.length, 0);
     assert.equal(first.overview.dropped, 2);
+    const gaps = first.events.filter(r => r.kind === 'capture.gap');
+    assert.equal(gaps.length, 2);
+    assert.ok(gaps.every(r => r.fields['lostKind'] === 'tool.returned' && r.fields['stage'] === 'policy'));
     assert.ok(first.overview.gaps.includes('dropped'));
     assert.equal(first.overview.coverage, 'partial');
     for (const sample of [JSON.stringify(first), ...readdirSync(dir).map(p => readFileSync(join(dir, p)).toString())]) {
@@ -52,6 +55,29 @@ test('metadata is per session and private on disk, including sensitive low entro
   } finally { store.close(); }
   const reopened = new TraceStore(dir);
   try { assert.equal(reopened.overview(s, 0).dropped, 2); } finally { reopened.close(); }
+});
+
+test('built-in browser tool names do not erase requests, unsafe values leave a scoped diagnostic gap', () => {
+  const store = new TraceStore(sandbox());
+  const scope = { ...run, attemptId: randomUUID(), purpose: 'answer' as const };
+  try {
+    start(store);
+    store.record(scope, 'model.requested', e => ({ tools: [{ tool: e.tool('browser_cookies') }] }));
+    store.record(scope, 'provider.attempted', () => ({}));
+    store.record(scope, 'transport.dispatched', () => ({ tool: 'browser_cookies_PRIVATE' }));
+    store.record(scope, 'provider.finished', () => { throw new Error(secret); });
+    const { overview, events } = store.export(s, 0);
+    assert.equal(overview.dropped, 2);
+    assert.equal(overview.overall.modelCalls, 1);
+    assert.equal(overview.overall.dispatches, 1);
+    assert.equal(overview.overall.pending, 1);
+    assert.equal(overview.overall.settled, 0);
+    assert.equal(events.at(-1)?.fields['stage'], 'encode');
+    assert.equal(events.at(-2)?.fields['stage'], 'policy');
+    assert.equal(events.at(-2)?.attemptId, scope.attemptId);
+    assert.equal(JSON.stringify(events).includes(secret), false);
+    assert.equal(JSON.stringify(events).includes('PRIVATE'), false);
+  } finally { store.close(); }
 });
 
 test('review requires predeclared literals, task scope and a live lease, with independent expiry and erasure', () => {

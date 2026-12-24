@@ -79,6 +79,9 @@ test('session and run reads expose incomplete streams, no raw values, no duplica
     assert.equal((await request(prefix + '/events?limit=5000')).statusCode, 400);
     assert.equal((await request(prefix + '/events?after=-1')).statusCode, 400);
     assert.equal((await request(prefix + '/events?raw=1')).statusCode, 400);
+    assert.equal((await request(prefix + '/events?step=-1')).statusCode, 400);
+    assert.equal((await request(prefix + '/events?section=unknown')).statusCode, 400);
+    assert.equal((await request(prefix + '/export?section=action')).statusCode, 400);
     const other = await service.createSession({ title: 'sibling' });
     let calls = 0;
     for (const [testCase, state, status, issue] of [
@@ -118,6 +121,11 @@ test('session and run reads expose incomplete streams, no raw values, no duplica
       const last = body.events.find(e => e.kind === 'provider.finished');
       assert.equal(last?.fields['issue'], issue);
       assert.equal(last?.fields['status'], 200);
+      const filtered = (await request(prefix + '/events?runId=' + run.runId + '&section=model&step=0')).json() as TracePage;
+      assert.ok(filtered.events.length > 2);
+      assert.ok(filtered.events.every(x => x.runId === run.runId && x.step === 0 && x.kind !== 'journal.link'));
+      assert.equal(filtered.events.at(-1)?.eventId, last?.eventId);
+      assert.deepEqual(((await request(prefix + '/events?step=100')).json() as TracePage).events, []);
       assert.equal(body.events.filter(e => e.fields['type'] === 'message.assistant').length, Number(issue === null));
       assert.equal(body.events.findLast(e => e.fields['type'] === 'run.status')?.fields['status'], status);
       assert.equal((await request('/api/sessions/' + other.sessionId + '/trace/runs/' + run.runId)).statusCode, 404);

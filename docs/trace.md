@@ -37,6 +37,12 @@
 - `session.forked` 保留继承范围。历史消息仍可检查，派生会话的本次用量、动作与重试统计排除继承的快照。`hook.finished` 的独立条数见 `hookRecords`。旧 Hook 列表是最近记录，单次最多 500 条，跨会话总上限 2,000 条。
 - 受控复测用 `node scripts/eval/audit-effects.ts --trace-dir=output/effects`。只在新建的临时工作区主动中断测试 Worker。分别测试写入前后、收到用量、等待审批、记录变更后，以及先写入再抛错和强制恢复。另见 `scripts/eval/audit-tool-boundaries.ts` 的混合权限批次。
 
+## 工作台查看
+
+打开右侧“运行观测”，先看“请求与执行记录”。上面按主循环、压缩、记忆分列逻辑生成、适配器尝试、SDK 派发、合法终态与核算次数。下方业务历史仅反映已持久化的助手消息。两者分母不同。展开时间线后固定读取水位，可按轮次、类型和从 1 开始的步骤过滤。点击一行查看标记、区间、业务序号、各层引用及判断依据。页面层的筛选不会裁掉导出中的相关事件。导出范围为所选轮次或整个会话。
+
+采集字段被策略拦截时，`capture.gap` 仅保留本次事件的边界类型与失败阶段。可以确定发生过派发时仍计数，不能用缺失的内容核算费用。对于存储本身不可用的情况，可能只剩内存中的丢失计数或业务进度领先提示。`node scripts/verification/trace-ui.ts` 使用本机 Chrome、构建后的 Web 和完整演示工具清单验证翻页、步骤、失败流、下载及隔离。
+
 ## 只读接口
 
 沿用本机服务的鉴权。下面均为 GET，查询与导出不调用模型。旧的 `/observability` 接口保留按助手消息统计的 `totals`，增加可选 `diagnostics`。指定运行的旧端点同样走运行索引。
@@ -45,7 +51,7 @@
 | --- | --- |
 | `/api/sessions/:id/trace` | 模式、固定水位、缺口、所有与分用途统计 |
 | `/api/sessions/:id/trace/runs/:runId` | 该运行的记录概览，未采集时返回 404 |
-| `/api/sessions/:id/trace/events` | 用 `runId` 过滤。首批记下 `through`，后续以此固定水位，`after` 使用上一页的 `next`，为空时结束。每页 1 至 200 条，默认 100 |
+| `/api/sessions/:id/trace/events` | 用 `runId`、从 0 开始的 `step` 和 `section`（model、context、action、control、journal）过滤。首批记下 `through`，后续以此固定水位，`after` 使用上一页的 `next`，为空时结束。每页 1 至 200 条，默认 100 |
 | `/api/sessions/:id/trace/export` | 可选 `runId` 和 `through`。单文件 JSON，包含 manifest、overview、events、evidence |
 | `/api/diagnostics/background`、`/api/diagnostics/background/export` | 独立的跨会话记忆汇总请求 |
 
