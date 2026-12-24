@@ -65,14 +65,17 @@ export function openTraceDatabase(dataDir: string, disabled: boolean): TraceData
     try { chmodSync(path, 0o600); } catch { /* Non-POSIX filesystem. */ }
     const version = db.pragma('user_version', { simple: true });
     if (version !== 0 && version !== 1) throw new Error('Unsupported diagnostic schema');
+    // Many tiny transactions touch multiple index pages. Smaller pages reduce
+    // WAL traffic on a new database. Never rebuild or vacuum an existing file.
+    if (version === 0 && db.pragma('page_count', { simple: true }) === 0) db.pragma('page_size=2048');
     db.pragma('foreign_keys=ON');
     db.pragma('trusted_schema=OFF');
     db.pragma('journal_mode=WAL');
     db.pragma('synchronous=NORMAL');
     db.pragma('secure_delete=ON');
-    // About 4 MiB at the default 4 KiB page size. Same transaction boundaries,
-    // fewer eager checkpoints during bursts of approval and tool events.
-    db.pragma('wal_autocheckpoint=1024');
+    const pageBytes = Number(db.pragma('page_size', { simple: true }));
+    // Keep the automatic checkpoint threshold close to 4 MiB on both layouts.
+    db.pragma('wal_autocheckpoint=' + Math.max(1, Math.floor(4194304 / pageBytes)));
     db.pragma('journal_size_limit=4194304');
     db.transaction(() => db.exec(SCHEMA))();
     return db;

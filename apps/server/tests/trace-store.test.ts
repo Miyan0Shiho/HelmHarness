@@ -141,6 +141,30 @@ test('controlled artifacts require a separate exact allowlist, with no disclosur
   } finally { store.close(); }
 });
 
+test('opening a populated diagnostic database preserves the page layout, evidence and cursors', () => {
+  for (const pageSize of [2048, 4096]) {
+    const dir = sandbox();
+    const path = join(dir, 'diagnostics.sqlite');
+    if (pageSize === 4096) {
+      const old = new Database(path);
+      old.pragma('page_size=4096');
+      old.exec('CREATE TABLE old_setting(a INTEGER)');
+      old.close();
+    }
+    const store = new TraceStore(dir);
+    start(store);
+    const saved = store.export(s, 0).events;
+    assert.equal(saved.length, 1);
+    store.close();
+    const other = new TraceStore(dir);
+    assert.deepEqual(other.export(s, 0).events, saved);
+    other.close();
+    const check = new Database(path, { readonly: true });
+    try { assert.equal(check.pragma('page_size', { simple: true }), pageSize); }
+    finally { check.close(); }
+  }
+});
+
 test('a frequent tag cannot starve a later tag at the position limit', () => {
   const store = new TraceStore(sandbox(), { review: { ...s, expiresAt: Date.now() + 60_000,
     markers: [{ label: 'common', literal: 'big' }, { label: 'rare', literal: 'tail' }, { label: 'miss', literal: 'other' }] } });

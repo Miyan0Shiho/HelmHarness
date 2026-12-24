@@ -132,11 +132,16 @@ export function checkFields(value: TraceField, versions: Set<string>, depth = 0)
   }
   if (typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) throw new Error('Invalid trace value');
   const data = value as TraceFields;
-  if (versionPattern.test(String(data['catalog']))) versions.add(String(data['catalog']));
-  if (['positions', 'reviewed', 'truncated'].includes(String(data['state'])) && versionPattern.test(String(data['version']))) {
-    versions.add(String(data['detail'] ?? data['version'])); // v1 before scoped references
+  const { catalog, version, state, detail } = data;
+  if (typeof catalog === 'string' && versionPattern.test(catalog)) versions.add(catalog);
+  if ((state === 'positions' || state === 'reviewed' || state === 'truncated') &&
+      typeof version === 'string' && versionPattern.test(version)) {
+    const ref = detail ?? version; // v1 before scoped references
+    if (typeof ref !== 'string' || !versionPattern.test(ref)) throw new Error('Invalid diagnostic reference');
+    versions.add(ref);
   }
-  for (const [name, field] of Object.entries(data)) {
+  for (const name of Object.keys(data)) {
+    const field = data[name]!;
     if (forbidden.test(name) || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) throw new Error('Unsafe trace key');
     // This is an exact, built-in tool identifier. Its arguments and output
     // still go through the usual redaction. Never allow arbitrary cookie text.

@@ -179,14 +179,15 @@ export class TraceStore implements DiagnosticPort {
         journalSeq: scope.journalSeq ?? null, fields: data,
       };
       let payload = JSON.stringify(row);
-      const capped = Buffer.byteLength(payload) > maxRowBytes;
+      let bytes = Buffer.byteLength(payload);
+      const capped = bytes > maxRowBytes;
       if (capped) {
         row.fields = shrink(kind, data);
         payload = JSON.stringify(row);
+        bytes = Buffer.byteLength(payload);
         versions.clear();
         evidence.clear();
       }
-      const bytes = Buffer.byteLength(payload);
       if (bytes > maxRowBytes) throw new Error('Diagnostic row too large');
       const meter = meterPayload(kind, row.fields);
       this.#pending.push({
