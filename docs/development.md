@@ -45,7 +45,7 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 - **M2 Hooks 生命周期**：用户级规则存放在 `<dataDir>/hooks-config.json`（0600 原子写），项目级配置位于 `<projectRoot>/.helmharness/hooks.json`（须在“设置 → Hooks 生命周期”或 `POST /api/hooks/trust` 显式信任当前 SHA-256 指纹后才执行），执行日志持久化在 `<dataDir>/hooks.sqlite` 并通过 `GET /api/hooks/logs` 与 M5 观测面板查看。
 - **M3 文件处理与成果交付**：会话顶部“文件与成果”支持拖拽、多文件上传、剪贴板粘贴图片与工作区路径引用（单文件上限 25 MiB），REST 入口为 `/api/sessions/:id/files`、`/api/sessions/:id/artifacts` 与 `/api/files/capabilities`；Agent 通过 `doc_inspect`/`doc_read`/`doc_generate`/`doc_edit`/`latex_compile`/`artifact_publish` 处理 PDF/DOCX/XLSX/PPTX/图片/Markdown/CSV/JSON/LaTeX 并自动渲染持久化预览。缺少外部依赖（如 `soffice`/`tesseract`/`pdflatex`）时返回结构化 `MISSING_DEPENDENCY`。
 - **M4 Checkpoint 与恢复**：会话顶部“恢复点”通过 `GET /api/sessions/:id/checkpoints` 与 `POST /api/sessions/:id/checkpoints/:checkpointId/restore` 提供差异预览、单文件及阶段恢复；快照保存在 `<dataDir>/checkpoints.sqlite` 与 `checkpoints/blobs/`。检测到外部并发修改时返回 `409 CHECKPOINT_CONFLICT`，不静默覆盖用户工作。
-- **M5 观测与 M6 评估**：会话顶部“观测”读取 `GET /api/sessions/:id/observability`；运行可复跑评估与对照实验使用 `pnpm eval:baseline`（写基线 `scripts/eval/baseline-v0.3.0.json`）与 `pnpm eval:run`（写终版报告 `scripts/eval/report-v0.3.0.json` 与 `output/eval/`）。真浏览器全界面验收运行 `pnpm verify:v030`（产物写入 `output/v0.3.0/ui-*/`）。上述命令均使用本地受控 Provider，零付费真实模型请求。
+- **M5 观测与 M6 评估**：会话顶部“观测”读取 `GET /api/sessions/:id/observability`；受控实验通过 `pnpm eval:baseline` 记录基线，`pnpm eval:run` 记录后续结果。每次运行在 `output/eval/v<包版本>/<完整提交>[-dirty]/` 创建独立目录，保留原有 v0.3.0 归档。单个场景异常会记录为失败并继续其余场景，场景失败或对照组缺失时命令返回非零。真浏览器全界面验收运行 `pnpm verify:v030`（产物写入 `output/v0.3.0/ui-*/`）。上述命令均使用本地受控 Provider，零付费真实模型请求。
 
 ## 长期记忆（v0.3.0 M1）
 
