@@ -776,8 +776,9 @@ export class AgentRuntime {
         ? [{ role: 'system', content: `[Hook context]\n${run.toolHookContexts.join('\n')}` }] : [];
       const input: StepInput = { base: this.config.systemPrompt, instructions, promptHook: promptHookBlock, sources, tail };
       noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
-      checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools, input);
-      const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
+      const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input);
+      checkpoint = checked.checkpoint;
+      const budget = checked.budget;
       const baseMessages = buildModelMessages(history, checkpoint);
       const messages = tail.length ? [...baseMessages, ...tail] : baseMessages;
       const turn = await this.consumeProvider(
@@ -830,18 +831,21 @@ export class AgentRuntime {
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
     input: StepInput,
-  ): Promise<CompactionCheckpoint | null> {
+  ): Promise<{ checkpoint: CompactionCheckpoint | null; budget: ContextBudget }> {
     const { instructions, tail } = input;
+    const tailTokens = estimateMessagesTokens(tail);
     const scope = { sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null, purpose: 'answer' as const };
     const settings = {
-      includeAllReasoning: tools.length > 0, imageTokensPerImage: this.imageTokensPerImage(), countedTail: false,
+      includeAllReasoning: tools.length > 0, imageTokensPerImage: this.imageTokensPerImage(),
+      memoryTokens: input.sources.reduce((total, part) =>
+        part.kind === 'memory' && part.text && instructions.includes(part.text) ? total + estimateTokens(part.text) : total, 0),
     };
-    const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
+    const budget = this.measureContextBudget(history, checkpoint, tools, instructions, tailTokens);
     noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings);
-    if (budget.inputTokens <= budget.availableInputTokens) return checkpoint;
+    if (budget.inputTokens <= budget.availableInputTokens) return { checkpoint, budget };
 
     const availableProjectionTokens =
-      budget.availableInputTokens - budget.instructionTokens - budget.toolTokens;
+      budget.availableInputTokens - budget.instructionTokens - budget.toolTokens - tailTokens;
     if (availableProjectionTokens <= 0) {
       throw this.budgetError('no_projection_budget', budget, {});
     }
@@ -857,14 +861,14 @@ export class AgentRuntime {
       budget,
       maxRetainedTokens,
     );
-    const after = this.measureContextBudget(history, next, tools, instructions);
+    const after = this.measureContextBudget(history, next, tools, instructions, tailTokens);
     noteBudget(this.diagnostics, scope, 'after', after, history, next, tail, settings);
     if (after.inputTokens > after.availableInputTokens) {
       throw this.budgetError('still_over', after, {
         previousInputTokens: budget.inputTokens,
       });
     }
-    return next;
+    return { checkpoint: next, budget: after };
   }
 
   /** Zero unless the provider declares image input for the selected model. */
@@ -877,10 +881,12 @@ export class AgentRuntime {
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
     instructions: string,
+    tailTokens: number,
   ): ContextBudget {
     const projection = buildModelMessages(history, checkpoint);
     const includeAllReasoning = tools.length > 0;
-    const projectionTokens = estimateMessagesTokens(projection, {
+    // Post-tool notes are real messages, outside the history slice that a summary can shrink.
+    const projectionTokens = tailTokens + estimateMessagesTokens(projection, {
       includeAllReasoning,
       imageTokensPerImage: this.imageTokensPerImage(),
     });

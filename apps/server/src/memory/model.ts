@@ -29,14 +29,18 @@ export function providerMemoryModel(provider: Provider, model: string, diagnosti
     ...(diagnostics ? { diagnostics } : {}),
     async complete(request: MemoryModelRequest): Promise<string> {
       let text: string | null = null;
+      let turns = 0;
       const scope = identity(request.diagnostic ?? { phase: 'consolidate', operationId: randomUUID(), sources: [] });
       for await (const event of observeModel(diagnostics, scope, provider, {
         model, instructions: request.system, messages: [{ role: 'user', content: request.user }], tools: [],
       }, request.signal)) {
-        if (event.type === 'turn') text = event.message.content;
+        if (event.type !== 'turn') continue;
+        turns += 1;
+        if (event.message.finishReason === 'stop' && event.message.toolCalls.length === 0) text = event.message.content;
       }
       if (request.signal.aborted) throw new MemoryError('ABORTED', 'Memory model call was cancelled.');
-      if (text === null) throw new MemoryError('MODEL_NO_TURN', 'The provider ended without a final message.');
+      if (turns === 0) throw new MemoryError('MODEL_NO_TURN', 'The provider ended without a final message.');
+      if (text === null || turns !== 1) throw new MemoryError('MODEL_INCOMPLETE', 'Memory requires one complete tool-free answer.');
       return text;
     },
   };

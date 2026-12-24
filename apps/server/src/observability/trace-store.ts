@@ -6,7 +6,7 @@ import type { DiagnosticPort, TraceFieldsFactory, TraceScope } from '@helmharnes
 import { cleanGrant, checkFields, encoderFor, fingerprint, publicId, scopeKey, type TraceReviewGrant } from './trace-policy.ts';
 import { day, enforceCapacity, expire, openTraceDatabase, type TraceDatabase, type TraceRetention } from './trace-database.ts';
 import { meterPayload } from './trace-meter.ts';
-import { bundle, overview, page } from './trace-reader.ts';
+import { attribution, bundle, overview, page } from './trace-reader.ts';
 
 export interface TraceOptions {
   readonly enabled?: boolean;
@@ -223,6 +223,10 @@ export class TraceStore implements DiagnosticPort {
       if (error instanceof RangeError) throw error;
       return input(this.#bounds(query, journal, 'unavailable'));
     }
+  }
+
+  attribution(query: TraceQuery) {
+    return this.#read(query, 0, attribution);
   }
 
   overview(query: TraceQuery, journal: number): TraceOverview {

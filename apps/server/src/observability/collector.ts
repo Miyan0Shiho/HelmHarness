@@ -164,9 +164,10 @@ function flattenMemoryAudit(audit: SessionMemoryAudit | null): MemoryAuditEntry[
 
 function buildBreakdown(
   budget: NonNullable<Extract<StoredRuntimeEvent['event'], { type: 'message.assistant' }>['budget']>,
-  memoryTokensForStep: number,
+  measured: { memoryTokens: number; tailTokens: number } | undefined,
 ): ContextBreakdownTrace {
-  const clampedMemory = Math.min(memoryTokensForStep, budget.additionalInstructionTokens);
+  const clampedMemory = Math.min(measured?.memoryTokens ?? 0, budget.additionalInstructionTokens);
+  const hookTailTokens = Math.min(measured?.tailTokens ?? 0, budget.projectionTokens);
   const instructionTokens = Math.max(0, budget.instructionTokens - clampedMemory);
   const ratio = budget.contextWindowTokens > 0
     ? Number((budget.inputTokens / budget.contextWindowTokens).toFixed(4))
@@ -176,7 +177,9 @@ function buildBreakdown(
     instructionTokens,
     memoryTokens: clampedMemory,
     toolTokens: budget.toolTokens,
-    historyTokens: budget.projectionTokens,
+    historyTokens: budget.projectionTokens - hookTailTokens,
+    memorySource: measured === undefined ? 'unknown' : 'step',
+    hookTailTokens,
     totalInputTokens: budget.inputTokens,
     availableInputTokens: budget.availableInputTokens,
     contextWindowTokens: budget.contextWindowTokens,
@@ -351,6 +354,7 @@ function computeTotals(
 }
 
 export function buildSessionObservability(input: {
+  readonly attribution?: import('./trace-reader.ts').TraceAttribution;
   readonly sessionId: string;
   readonly events: readonly StoredRuntimeEvent[];
   readonly memoryAudit: SessionMemoryAudit | null;
@@ -389,18 +393,11 @@ export function buildSessionObservability(input: {
     return run;
   };
 
-  const memoryInjectedByRun = new Map<string, number>();
-  for (const entry of memoryEntries) {
-    if (entry.kind === 'injected' && entry.runId !== null) {
-      const bytes = numericDetail(entry.detail, 'bytes');
-      const explicit = numericDetail(entry.detail, 'estimatedTokens');
-      const tokens = explicit > 0 ? explicit : Math.ceil(bytes / 3);
-      memoryInjectedByRun.set(entry.runId, Math.max(memoryInjectedByRun.get(entry.runId) ?? 0, tokens));
-    }
-  }
-
   for (const record of input.events) {
-    const ev = record.event;
+    const source = record.event;
+    const owner = 'compactionId' in source ? input.attribution?.compactions.get(source.compactionId) : undefined;
+    // Only the derived view attaches a trigger run. Persisted compactions keep their original session scope.
+    const ev = owner && source.runId === null ? { ...source, runId: owner } : source;
     const run = ev.runId !== null ? getOrCreateRun(ev.runId, ev.at) : null;
 
     switch (ev.type) {
@@ -425,8 +422,8 @@ export function buildSessionObservability(input: {
             : ev.budget !== undefined
               ? 'estimated'
               : 'missing';
-          const memTokens = memoryInjectedByRun.get(run.runId) ?? 0;
-          const breakdown = ev.budget === undefined ? null : buildBreakdown(ev.budget, memTokens);
+          const measured = ev.step === undefined ? undefined : input.attribution?.steps.get(run.runId)?.get(ev.step);
+          const breakdown = ev.budget === undefined ? null : buildBreakdown(ev.budget, measured);
           const estimatedOutputTokens = estimateTokens(
             ev.message.content + (ev.message.reasoning ? '\n' + ev.message.reasoning : ''),
           );

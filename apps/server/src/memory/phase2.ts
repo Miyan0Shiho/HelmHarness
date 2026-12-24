@@ -73,8 +73,8 @@ export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status>
     const limitBytes = Math.max(config.maxSummaryBytes + 2_000, 12_000);
     const problem = validateSummary(text, diff.removed, limitBytes);
     if (problem !== null) throw new Error('Rejected consolidation: ' + problem);
-    store.finishPhase2Success(scope, owner, { text, signature, items });
-    noteMemory(deps.model, diagnostic, 'stored');
+    const stored = store.finishPhase2Success(scope, owner, { text, signature, items });
+    noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped');
     return 'updated';
   } catch (error) {
     if (attempted) noteMemory(deps.model, diagnostic, 'failed');

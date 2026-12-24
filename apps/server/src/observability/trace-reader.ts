@@ -91,6 +91,38 @@ export function overview(b: Bounds): TraceOverview {
   };
 }
 
+/** Only contemporaneous measurements may be attributed to a particular answer. */
+export interface TraceAttribution {
+  readonly steps: Map<string, Map<number, { memoryTokens: number; tailTokens: number }>>;
+  readonly compactions: Map<string, string>;
+  readonly related: Map<number, string>;
+}
+
+export function attribution(b: Bounds): TraceAttribution {
+  const result: TraceAttribution = { steps: new Map(), compactions: new Map(), related: new Map() };
+  const { where, args } = filter(b, anchor(b).through);
+  const entries = b.db?.prepare<unknown[], { payload: string }>(
+    `SELECT payload FROM observations WHERE ${where} AND run IS NOT NULL
+       AND (kind='context.budget' OR (purpose='summary' AND kind IN ('journal.link','context.compaction'))) ORDER BY seq`
+  ).iterate(...args);
+  if (!entries) return result;
+  for (const { payload } of entries) {
+    const { kind, fields, runId, step, compactionId, journalSeq } = JSON.parse(payload) as TraceRow;
+    if (!runId) continue;
+    if (kind === 'context.budget' && step !== null && typeof fields['memoryTokens'] === 'number') {
+      const map = result.steps.get(runId) ?? new Map<number, { memoryTokens: number; tailTokens: number }>();
+      map.set(step, {
+        memoryTokens: fields['memoryTokens'], tailTokens: typeof fields['tailTokens'] === 'number' ? fields['tailTokens'] : 0,
+      });
+      result.steps.set(runId, map);
+    } else if (compactionId) {
+      result.compactions.set(compactionId, runId);
+      if (journalSeq !== null && kind === 'journal.link') result.related.set(journalSeq, compactionId);
+    }
+  }
+  return result;
+}
+
 interface PageEntry { seq: number; payload: string; bytes: number }
 interface BodyEntry { body: string }
 const pageLimit = 2 * 1024 * 1024;

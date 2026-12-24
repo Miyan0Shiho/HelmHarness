@@ -47,7 +47,7 @@ export function noteSources(port: DiagnosticPort | undefined, scope: TraceScope,
 export function noteBudget(
   port: DiagnosticPort | undefined, scope: TraceScope, stage: 'before' | 'after', budget: ContextBudgetSnapshot,
   history: readonly HistoryMessage[], checkpoint: CompactionCheckpoint | null, tail: readonly ModelMessage[],
-  settings: { includeAllReasoning: boolean; imageTokensPerImage: number; countedTail: boolean },
+  settings: { includeAllReasoning: boolean; imageTokensPerImage: number; memoryTokens: number },
 ) {
   observe(port, scope, 'context.budget', (e) => {
     const cut = checkpoint?.cutIndex ?? 0;
@@ -57,13 +57,13 @@ export function noteBudget(
       if (m.role === 'assistant' && (settings.includeAllReasoning || m.toolCalls.length)) opaqueEstimate += estimateTokens(m.reasoning);
     }
     const tailTokens = estimateMessagesTokens(tail);
-    const projectedInput = budget.inputTokens + (settings.countedTail ? 0 : tailTokens);
+    const projectedInput = budget.inputTokens;
     const headroom = budget.availableInputTokens - budget.inputTokens;
-    const fixed = budget.instructionTokens + budget.toolTokens + (settings.countedTail ? tailTokens : 0);
+    const fixed = budget.instructionTokens + budget.toolTokens + tailTokens;
     const action = headroom >= 0 ? 'fits' : stage === 'after' || fixed >= budget.availableInputTokens ? 'reject' : 'compact';
     return {
       ...budget, stage, action, estimator: 'ascii4-wide-v1', headroom, opaqueEstimate,
-      tailTokens, tailCounted: settings.countedTail, projectedInput,
+      tailTokens, tailCounted: true, projectedInput, memoryTokens: settings.memoryTokens,
       includeAllReasoning: settings.includeAllReasoning, imageTokensPerImage: settings.imageTokensPerImage,
       historyRange: [cut, history.length], covered: [0, cut],
       historyCandidates: history.length, countProjected: values.length + (checkpoint ? 1 : 0) + tail.length,

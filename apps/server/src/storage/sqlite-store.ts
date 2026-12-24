@@ -983,6 +983,22 @@ export class SqliteStore implements Store {
     return rows.map(row => ({ event: storedEvent(row.payload_json), seq: row.seq }));
   }
 
+  /** Join only authenticated, same-session compaction references from the read-side index. */
+  linkedCompactions(sessionId: string, links: ReadonlyMap<number, string>): StoredRuntimeEvent[] {
+    this.#assertOpen();
+    const result: StoredRuntimeEvent[] = [];
+    if (!links.size) return result;
+    const statement = this.#db.prepare<[string, number], EventRow>(
+      "SELECT * FROM events WHERE session_id=? AND seq=? AND run_id IS NULL AND type LIKE 'compaction.%'");
+    for (const [seq, expectedId] of links) {
+      const row = statement.get(sessionId, seq);
+      if (!row) continue;
+      const event = storedEvent(row.payload_json);
+      if ('compactionId' in event && event.compactionId === expectedId) result.push({ seq, event });
+    }
+    return result;
+  }
+
   async listPendingApprovals(sessionId?: string): Promise<ApprovalRequest[]> {
     const id = sessionId === undefined ? null : parseInput(IdSchema, 'listPendingApprovals', sessionId);
     this.#assertOpen();

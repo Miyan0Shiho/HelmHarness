@@ -202,7 +202,11 @@ async function memoryProbe(dir: Dir) {
         yield { type: 'turn', message: { ...turn(), finishReason: 'length' }, usage: null };
       },
     }, 'offline');
-    const lengthText = await auxiliary.complete({ system: 's', user: 'u', signal: new AbortController().signal });
+    let lengthText: string | null = null;
+    try { lengthText = await auxiliary.complete({ system: 's', user: 'u', signal: new AbortController().signal }); }
+    catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'MODEL_INCOMPLETE')) throw error;
+    }
     return {
       steps: run.modelCalls.map((c, i) => ({
         markerInInstruction: visible[i], projectInstructionPresent: project[i], projectedMemoryTokens: c.contextBreakdown?.memoryTokens,

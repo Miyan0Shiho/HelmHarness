@@ -874,9 +874,14 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         if (last === undefined || batch.length < 500) break;
         cursor = last.seq;
       }
+      const attribution = traces.attribution({ sessionId, ...(runId === undefined ? {} : { runId }) });
+      if (runId && attribution.related.size) {
+        allEvents.push(...store.linkedCompactions(sessionId, attribution.related));
+        allEvents.sort((a, b) => a.seq - b.seq);
+      }
       const memView = memory.sessionView(sessionId, record.cwd, undefined, runId);
       const view = buildSessionObservability({
-        sessionId,
+        sessionId, attribution,
         events: allEvents,
         memoryAudit: memView.audit,
         lastPipelineReport: memory.status().lastReport,

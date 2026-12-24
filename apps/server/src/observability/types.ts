@@ -20,6 +20,8 @@ export interface ContextBreakdownTrace {
   readonly baseSystemTokens: number;
   readonly instructionTokens: number;
   readonly memoryTokens: number;
+  readonly memorySource: 'step' | 'unknown';
+  readonly hookTailTokens: number;
   readonly toolTokens: number;
   readonly historyTokens: number;
   readonly totalInputTokens: number;
