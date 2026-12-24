@@ -58,6 +58,8 @@ export function mount(frame, analyse) {
     journal_ahead: '业务记录领先', capped: '超出保留上限', not_started: '未开始', disabled: '停采',
     'model.requested': '构造请求', 'provider.attempted': '进入适配器', 'provider.finished': '适配器收口',
     'transport.dispatched': 'SDK 派发', 'transport.forwarded': '守卫转发', 'transport.headers': '收到响应头',
+    'provider.progress': '流片段快照', first_content: '首次正文', first_tool: '首次工具片段', first_opaque: '首个非正文片段',
+    interrupted_attempt: '中断时请求未收口', sample: '进度抽样',
     'usage.observed': '收到用量', 'tool.decision': '工具决策', 'tool.executing': '开始执行', 'tool.returned': '执行返回',
     'tool.effect': '文件与检查点', 'context.sources': '输入来源', 'context.budget': '预算评估',
     'context.compaction': '压缩计划', 'context.segment': '摘要分段', 'journal.link': '业务记录',
@@ -210,8 +212,13 @@ export function mount(frame, analyse) {
       info.push(boundaryView(d.encoding, '投影到 SDK'), boundaryView(d.forwarding, 'SDK 到转发', d.transform));
       if (d.matchedMarkers === false) info.push(p('运行时投影与传输中的标记集合不同，请对照两条事件。'));
     }
+    if (a.progress.length) info.push(details('已落盘的流进度 · ' + a.progress.length + ' 条',
+      ...a.progress.map(p => row(link(p.seq), tag(tr(p.stage)), '第 ' + fmt(p.frames) + ' 帧', ms(p.ms)))));
+    if (a.end == null && a.lastObservation != null)
+      info.push(row(link(a.lastObservation), '以下为最后一次快照，结束和执行状态仍未确定。',
+        a.observedFinish ? tag('当时已见 ' + a.observedFinish) : null));
     if (s.frames != null) info.push(fields([['响应头耗时', ms(s.headersMs)], ['首帧', ms(s.firstFrameMs)],
-      ['首个正文', ms(s.firstContentMs)], ['首个工具片段', ms(s.firstToolMs)], ['末帧', ms(s.lastFrameMs)],
+      ['首个正文', ms(s.firstContentMs)], ['首个非正文片段', ms(s.firstOpaqueMs)], ['首个工具片段', ms(s.firstToolMs)], ['末帧', ms(s.lastFrameMs)],
       ['总耗时', ms(a.durationMs)], ['帧数', fmt(s.frames)], ['正文字数', fmt(s.contentChars)], ['非正文字数', fmt(s.opaqueChars)]]));
     for (const slot of a.slots ?? []) info.push(line('工具槽 ' + slot.index, row(tag(val(slot.tool, '工具名未记录')),
       '参数 ' + fmt(slot.argumentChars) + ' 字符', slot.parts == null ? null : tag(fmt(slot.parts) + ' 段'),

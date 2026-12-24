@@ -284,6 +284,23 @@ function compareCase(id, label, d, c, bundle) {
       check('started', n.executed, c.executions);
       check('new work on duplicate', d.duplicate.at(-1)?.laterStartsInRun, c.extraRequests);
       check('interruption disclosed', d.gaps.includes('interrupted'));
+      if (['effect-usage', 'effect-headers', 'effect-tool_fragment'].includes(label)) {
+        const a = q[0].tries[0];
+        check('not guessed', a.end, null);
+        check('pending', t.pending, 1);
+        check('interrupted attempt', d.anomalies.some(x => x.code === 'interrupted_attempt'));
+        check('HTTP status', a.dispatches[0].status, 200);
+        check('no accepted tool', n.proposed, 0);
+        check('no settlement', t.totalTokens, 0);
+        check('no terminal', a.terminal, null);
+        if (label === 'effect-headers') check('no fragment yet', a.progress.length, 0);
+        else {
+          check('tool snapshot', a.progress[0]?.stage, 'first_tool');
+          check('slot name', a.slots[0]?.tool, 'write_file');
+          if (label === 'effect-tool_fragment') check('fragment size', a.slots[0]?.argumentChars, 8);
+          if (label === 'effect-usage') check('observed finish before validation', a.observedFinish, 'tool_calls');
+        }
+      }
       if (label === 'effect-usage') {
         check('unconfirmed', t.provisionalTokens, 123);
         check('not settled', t.totalTokens, 0);

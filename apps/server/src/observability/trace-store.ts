@@ -31,7 +31,8 @@ const defaultRetention = { perSession: 64 * MiB, total: 1024 * MiB, metadataDays
 const maxRowBytes = 512 * 1024;
 const maxExportBytes = 72 * MiB;
 const boundaries = new Set<TraceKind>([
-  'model.requested', 'transport.dispatched', 'transport.forwarded', 'usage.observed', 'provider.finished', 'tool.executing', 'tool.returned',
+  'model.requested', 'transport.dispatched', 'transport.forwarded', 'transport.headers', 'transport.failure',
+  'provider.progress', 'usage.observed', 'provider.finished', 'tool.executing', 'tool.returned',
   'tool.effect', 'session.opened', 'session.forked', 'memory.updated', 'capture.gap',
 ]);
 

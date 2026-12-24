@@ -7,8 +7,9 @@ for (const mode of faultModes) {
     const { bundle: { events, overview }, control } = await effects(mode);
     assert.equal(control.requests, 1);
     assert.equal(overview.overall.dispatches, 1);
-    assert.equal(overview.overall.pending, mode === 'usage' ? 1 : 0);
-    assert.equal(overview.overall.totalTokens, mode === 'usage' ? 0 : 123);
+    const open = ['headers', 'tool_fragment', 'usage'].includes(mode);
+    assert.equal(overview.overall.pending, Number(open));
+    assert.equal(overview.overall.totalTokens, open ? 0 : 123);
     assert.equal(overview.overall.provisionalTokens, mode === 'usage' ? 123 : 0);
     assert.ok(overview.gaps.includes('interrupted'));
     assert.equal(overview.dropped, 0);
@@ -28,7 +29,20 @@ for (const mode of faultModes) {
       assert.ok(prompt);
       assert.ok(links.some(row => row.fields['approval'] === prompt.fields['approval'] && row.fields['decision'] === 'cancelled'));
     }
-    if (mode === 'usage' || mode === 'approval') assert.equal(started.length, 0);
+    if (open) {
+      assert.equal(events.find(row => row.kind === 'transport.headers')?.fields['status'], 200);
+      assert.equal(events.some(row => row.kind === 'provider.finished'), false);
+      const fragments = events.filter(row => row.kind === 'provider.progress');
+      assert.equal(fragments.length, Number(mode !== 'headers'));
+      if (mode === 'tool_fragment') {
+        assert.equal(fragments[0]?.fields['stage'], 'first_tool');
+        const slots = fragments[0]?.fields['slots'] as { tool: string; argumentChars: number }[];
+        assert.equal(slots[0]?.tool, 'write_file');
+        assert.equal(slots[0]?.argumentChars, 8);
+        assert(!JSON.stringify(fragments).includes('{"path"'));
+      }
+    }
+    if (open || mode === 'approval') assert.equal(started.length, 0);
     else {
       assert.equal(started.length, 1);
       if (mode === 'after_checkpoint') assert.equal(changed[0]!.fields['afterVersion'], started[0]!.fields['proposedVersion']);

@@ -246,6 +246,9 @@ function makeRequests(events, reader) {
       const end = entries.find(e => e.kind === 'provider.finished');
       const v = fields(end);
       const reported = entries.filter(e => e.kind === 'usage.observed');
+      const progress = entries.filter(e => e.kind === 'provider.progress');
+      const snapshot = entries.findLast(e => e.kind === 'provider.progress' || e.kind === 'usage.observed' && e.fields.snapshot);
+      const sample = end ? v : snapshot?.fields.snapshot ?? fields(snapshot);
       const dispatches = entries.filter(x => x.kind === 'transport.dispatched').map(d => {
         const response = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.headers');
         const effective = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.forwarded');
@@ -262,13 +265,16 @@ function makeRequests(events, reader) {
       });
       return { seq: seq(start), end: seq(end), id: start.attemptId, dispatches,
         retryOfIndex: start.fields.retryOfIndex, reports: reported.map(e => seq(e)),
+        progress: progress.map(p => ({ seq: seq(p), stage: p.fields.stage, ms: p.fields.elapsedMs, frames: p.fields.frames })),
+        lastObservation: seq(end ?? snapshot), observedFinish: reported.find(p => p.fields.observedFinish)?.fields.observedFinish ?? null,
         issue: v.issue ?? null, finish: v.finish ?? null, terminal: v.validTerminal ?? null, state: v.usageState ?? 'pending',
         tokens: v.usage?.totalTokens ?? (!end && !reported.some(x => x.fields.conflicting)
           ? reported.at(-1)?.fields.usage?.totalTokens ?? null : null),
-        usage: v.usage ?? null, slots: v.slots, slotsTruncated: v.slotsTruncated ?? null,
+        usage: v.usage ?? null, slots: sample.slots, slotsTruncated: sample.slotsTruncated ?? null,
         price: v.price ?? null, durationMs: v.elapsedMs ?? null, error: v.errorCode ?? null,
-        stream: { frames: v.frames, headersMs: v.headersMs, firstFrameMs: v.firstFrameMs, lastFrameMs: v.lastFrameMs,
-          firstContentMs: v.firstContentMs, firstToolMs: v.firstToolMs, contentChars: v.contentChars, opaqueChars: v.opaqueChars },
+        stream: { frames: sample.frames, headersMs: sample.headersMs, firstFrameMs: sample.firstFrameMs,
+          lastFrameMs: sample.lastFrameMs, firstContentMs: sample.firstContentMs, firstOpaqueMs: sample.firstOpaqueMs,
+          firstToolMs: sample.firstToolMs, contentChars: sample.contentChars, opaqueChars: sample.opaqueChars },
         output: reader.tags(v.output?.content), outputVersion: v.output?.content?.version };
     });
     const origin = forwarded ? 'forwarded' : last ? 'sdk' : 'projection';
@@ -596,7 +602,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     return { seq: seq(r), queued: r.journalSeq, applied: applied?.journalSeq ?? null,
       appliedSeq: seq(applied), q: visible?.q ?? null, step: visible ? visible.step + 1 : null, labels };
   });
-  const resume = ofKind('session.resume').map(row => ({ seq: seq(row), replayed: row.fields.replayed,
+  const resume = ofKind('session.resume').map(row => ({ seq: seq(row), run: row.runId, replayed: row.fields.replayed,
     externalEffect: row.fields.externalEffect, reason: row.fields.reason }));
   const restores = ofKind('tool.effect').filter(e => e.fields.stage?.startsWith('restore_')).map(e => ({
     seq: seq(e), stage: e.fields.stage, checkpoint: e.fields.checkpoint, version: e.fields.version, force: e.fields.force,
@@ -634,6 +640,10 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       if (v.usageState === 'conflicting') flag('usage_conflict', seq(row));
       if (v.usageState === 'missing' && v.dispatches > 0) flag('missing_usage', seq(row));
     }
+  }
+  for (const q of requests) for (const attempt of q.tries) {
+    if (attempt.end == null && resume.some(r => r.seq > attempt.seq && eq(r.run, q.run)))
+      flag('interrupted_attempt', attempt.lastObservation ?? attempt.dispatches.at(-1)?.header ?? attempt.seq, [q.seq, attempt.seq]);
   }
   for (const q of requests) for (const attempt of q.tries) for (const d of attempt.dispatches) {
     const f = d.forwarding;

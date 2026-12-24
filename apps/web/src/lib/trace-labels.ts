@@ -12,7 +12,7 @@ const kinds: Record<TraceKind, string> = {
   'context.sources': '指令来源', 'context.budget': '预算检查', 'context.compaction': '选择压缩范围', 'context.segment': '分段处理',
   'model.requested': '构造请求', 'provider.attempted': '调用适配器', 'transport.dispatched': '派发请求',
   'transport.forwarded': '转交受控传输', 'transport.headers': '收到响应头', 'transport.failure': '传输异常', 'usage.observed': '收到用量',
-  'provider.finished': '请求结束', 'tool.decision': '工具决策', 'tool.executing': '进入执行器',
+  'provider.progress': '流片段快照', 'provider.finished': '请求结束', 'tool.decision': '工具决策', 'tool.executing': '进入执行器',
   'tool.returned': '执行器返回', 'tool.effect': '文件检查点', 'journal.link': '业务记录',
   'control.changed': '控制事件', 'hook.finished': 'Hook 结束', 'memory.updated': '记忆更新', 'capture.gap': '采集缺口',
 };
@@ -26,6 +26,7 @@ const labels: Record<string, string> = {
   failed: '失败', interrupted: '中断', completed: '已完成', running: '进行中', cancelled: '已取消', awaiting_approval: '等待审批',
   delivery: '回执入库', permission: '权限', prepare: '准备参数', pre_hook: '执行前 Hook', approval: '审批',
   changed: '观察到变更', before: '变更前', restore_conflict: '恢复冲突', restore_applied: '已恢复', uncaptured: '未捕获',
+  first_content: '首次正文', first_tool: '首次工具片段', first_opaque: '首个非正文片段', sample: '进度抽样',
   summary_output: '摘要候选', shrink_check: '压缩前后估算', missing_arguments: '工具参数缺失',
   workspace_normalized: '临时路径已替换', unchanged: '原样转发',
   render: '裁剪与拼接', segment: '摘要输入', submit: '提交', goal: '目标修订', question: '提问', sse: '事件连接',
@@ -50,6 +51,7 @@ export function rowSummary(row: TraceRow) {
       case 'transport.forwarded': return [v['bytes'] != null ? String(v['bytes']) + ' B' : '', v['transform']];
       case 'transport.dispatched': return [v['bytes'] != null ? String(v['bytes']) + ' B' : '', v['retryOf'] ? '重发' : ''];
       case 'transport.headers': return ['HTTP ' + String(v['status']), ms(v['elapsedMs'])];
+      case 'provider.progress': return [v['stage'], ms(v['elapsedMs']), v['frames'] ? String(v['frames']) + ' 帧' : ''];
       case 'provider.finished': return [v['issue'] ?? v['finish'], v['usageState'], ms(v['elapsedMs'])];
       case 'tool.executing': return [v['tool'], v['batch'] ? '并行' : ''];
       case 'tool.returned': return [v['tool'], v['outcome'], ms(v['elapsedMs'])];

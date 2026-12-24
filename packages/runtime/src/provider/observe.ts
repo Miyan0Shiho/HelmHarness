@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { TraceFields, TracePurpose } from '@helmharness/contracts';
-import { observe, type DiagnosticPort, type ProtocolIssue, type TraceScope, type TransportObserver } from '../diagnostics.js';
+import { observe, type DiagnosticPort, type EvidenceEncoder, type ProtocolIssue, type TraceScope, type TransportObserver } from '../diagnostics.js';
 import { assistant, describeRequest, describeWire } from '../context/diagnostics.js';
 import { assertAssistantMessage } from '../domain/assistant-turn.js';
 import { ProviderError } from '../domain/errors.js';
@@ -92,6 +92,10 @@ async function* stream(
   let firstFrameMs: number | null = null;
   let lastFrameMs: number | null = null;
   let firstContentMs: number | null = null;
+  let firstOpaqueMs: number | null = null;
+  let lastProgressFrame = 0;
+  let lastProgressAt = 0;
+  let samples = 0;
   let firstToolMs: number | null = null;
   let contentChars = 0;
   let opaqueChars = 0;
@@ -145,6 +149,28 @@ async function* stream(
     finish(reason) { finish = finishNames.includes(reason) ? reason : 'unknown'; },
     issue(stage) { issue = stage; },
   };
+  function streamState(e: EvidenceEncoder) {
+    return {
+      headersMs, frames, firstFrameMs, lastFrameMs, firstContentMs, firstOpaqueMs,
+      firstToolMs, contentChars, opaqueChars,
+      slots: Array.from(slots, ([index, slot]) => ({
+        index, argumentChars: slot.chars, parts: slot.parts,
+        tool: slot.name ? e.tool(slot.name) : null,
+        call: slot.id ? e.ref(slot.id) : null,
+        offered: slot.name ? request.tools.some(tool => tool.name === slot.name) : null,
+      })), slotsTruncated,
+    };
+  }
+  // A process can die before the usage frame or the finaliser. Persist the first
+  // sign of each channel, plus bounded samples for long streams. Never store deltas.
+  function progress(stage: 'first_content' | 'first_opaque' | 'first_tool' | 'sample') {
+    lastProgressAt = elapsed();
+    lastProgressFrame = frames;
+    if (stage === 'sample') samples++;
+    observe(port, dispatch, 'provider.progress', e => ({
+      ...streamState(e), stage, elapsedMs: lastProgressAt, samples,
+    }));
+  }
   function noteUsage(report: TokenUsage, source: 'stream' | 'terminal') {
     const observed = usageFields(report);
     reportCount += 1;
@@ -159,21 +185,24 @@ async function* stream(
       }
       if (!conflicting) usage = merged;
     }
-    observe(port, dispatch, 'usage.observed', () => ({
+    observe(port, dispatch, 'usage.observed', e => ({
       source, ordinal: reportCount, usage: observed, conflicting, elapsedMs: elapsed(),
+      ...(source === 'stream' && reportCount === 1 ? { snapshot: streamState(e), observedFinish: finish } : {}),
     }));
   }
   try {
     for await (const event of provider.stream(request, { signal, observer: transport })) {
       switch (event.type) {
         case 'content':
-          if (event.delta.length > 0) firstContentMs ??= elapsed();
           contentChars += event.delta.length;
+          if (contentChars && firstContentMs === null) { firstContentMs = elapsed(); progress('first_content'); }
           break;
         case 'reasoning':
           opaqueChars += event.delta.length;
+          if (opaqueChars && firstOpaqueMs === null) { firstOpaqueMs = elapsed(); progress('first_opaque'); }
           break;
-        case 'tool_call_delta':
+        case 'tool_call_delta': {
+          const first = firstToolMs === null;
           firstToolMs ??= elapsed();
           if (slots.size < 128 || slots.has(event.index)) {
             const slot = slots.get(event.index) ?? { name: null, id: null, parts: 0, chars: 0 };
@@ -183,7 +212,9 @@ async function* stream(
             slot.parts++;
             slots.set(event.index, slot);
           } else slotsTruncated = true;
+          if (first) progress('first_tool');
           break;
+        }
         case 'usage':
           noteUsage(event.usage, 'stream');
           break;
@@ -199,6 +230,8 @@ async function* stream(
           }
           break;
       }
+      if (samples < 32 && frames - lastProgressFrame >= 256 &&
+          (frames - lastProgressFrame >= 4096 || (lastFrameMs ?? 0) - lastProgressAt >= 2000)) progress('sample');
       yield event;
     }
     exhausted = true;
@@ -221,14 +254,7 @@ async function* stream(
     observe(port, dispatch, 'provider.finished', (e) => ({
       validTerminal, finish, issue, errorCode, retriable,
       route, dispatchedAt, model: e.model(request.model),
-      exhausted, dispatches, status, headersMs, frames, firstFrameMs, lastFrameMs, firstContentMs,
-      firstToolMs, contentChars, opaqueChars, elapsedMs,
-      slots: Array.from(slots, ([index, slot]) => ({
-        index, argumentChars: slot.chars, parts: slot.parts,
-        tool: slot.name ? e.tool(slot.name) : null,
-        call: slot.id ? e.ref(slot.id) : null,
-        offered: slot.name ? request.tools.some(tool => tool.name === slot.name) : null,
-      })), slotsTruncated,
+      exhausted, dispatches, status, ...streamState(e), elapsedMs,
       usageState, reports: reportCount, usage: conflicting ? null : usage,
       reserve: reserve ?? null,
       output: validTerminal && terminal ? assistant(e, terminal, purpose === 'answer' ? 'assistant' : purpose) : null,

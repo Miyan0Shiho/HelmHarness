@@ -13,7 +13,7 @@ import { createHarnessService } from '../../src/service.ts';
 import { SettingsStore } from '../../src/settings.ts';
 import { openHarnessStore } from '../../src/storage/index.ts';
 
-export const faultModes = ['before_write', 'after_write', 'usage', 'approval', 'after_checkpoint'] as const;
+export const faultModes = ['before_write', 'after_write', 'headers', 'tool_fragment', 'usage', 'approval', 'after_checkpoint'] as const;
 type Mode = typeof faultModes[number] | 'throw_and_restore';
 interface Setup {
   sessionId: string; requestId: string; workspace: string; dataDir: string; mode: Mode;
@@ -36,6 +36,8 @@ async function execute(setup: Setup) {
   const manager = new CheckpointManager({ dataDir, diagnostics: traces });
   const diagnostics: DiagnosticPort = { record(scope, kind, fields) {
     traces.record(scope, kind, fields);
+    if (mode === 'headers' && kind === 'transport.headers') process.exit(86);
+    if (mode === 'tool_fragment' && kind === 'provider.progress') process.exit(86);
     if (mode === 'usage' && kind === 'usage.observed') process.exit(86);
     if (mode === 'after_checkpoint' && kind === 'tool.returned') process.exit(86);
   } };
@@ -54,7 +56,7 @@ async function execute(setup: Setup) {
         const end = n > 1;
         const delta = end ? { content: 'done' } : { tool_calls: [{
           index: 0, id: randomUUID(), type: 'function', function: { name: 'write_file',
-            arguments: JSON.stringify({ path: name, content: n === 0 ? marker : overwritten }) },
+            arguments: mode === 'tool_fragment' ? '{"path":' : JSON.stringify({ path: name, content: n === 0 ? marker : overwritten }) },
         }] };
         const response = [
           { choices: [{ index: 0, delta, finish_reason: null }] },

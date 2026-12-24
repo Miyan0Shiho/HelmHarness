@@ -93,6 +93,29 @@ describe('per-attempt trace contract', () => {
     expect(JSON.stringify(cap.rows)).not.toContain('PRIVATE-');
   });
 
+  it('keeps a bounded record of fragments and counters with no raw streamed values', async () => {
+    const cap = await run(fake(async () => response(...half)));
+    const rows = cap.select('provider.progress');
+    expect(rows.map(r => r.fields['stage'])).toEqual(['first_opaque', 'first_tool']);
+    expect(rows[1]?.fields).toMatchObject({ slots: [{ tool: mask('write_file'), argumentChars: 18 }] });
+    expect(rows[0]?.scope.dispatchId).toBe(rows[1]?.scope.dispatchId);
+    expect(cap.select('usage.observed')[0]?.fields).toMatchObject({ observedFinish: 'length',
+      snapshot: { slots: [{ tool: mask('write_file'), argumentChars: 18 }] } });
+    expect(JSON.stringify(cap.rows)).not.toContain('PRIVATE-');
+
+    const chatty = await run({
+      id: 'synthetic', async *stream(_req, opts) {
+        for (let i = 0; i < 40; i++) {
+          for (let j = 0; j < 4096; j++) opts.observer?.frame();
+          yield { type: 'content', delta: 'PRIVATE-DELTA' };
+        }
+      },
+    });
+    expect(chatty.select('provider.progress')).toHaveLength(33);
+    expect(chatty.last()).toMatchObject({ frames: 163840, contentChars: 520 });
+    expect(JSON.stringify(chatty.rows)).not.toContain('PRIVATE-');
+  });
+
   it('keeps a partial tool out of durable history even when usage arrived', async () => {
     const cap = capture();
     const tools = new ScriptedTools();

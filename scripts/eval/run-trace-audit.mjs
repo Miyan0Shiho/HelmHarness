@@ -65,7 +65,7 @@ const verdict = JSON.parse(readFileSync(checks));
 const labels = [
   'stream-stop', 'stream-length', 'stream-partial-tool', 'stream-empty-tool', 'stream-no-finish',
   'rolling-ok', 'rolling-cut', 'runtime', 'memory', 'retention-long', 'retention-other',
-  ...['before_write', 'after_write', 'after_checkpoint', 'approval', 'usage', 'throw_and_restore'].map(n => 'effect-' + n),
+  ...['before_write', 'after_write', 'after_checkpoint', 'approval', 'headers', 'tool_fragment', 'usage', 'throw_and_restore'].map(n => 'effect-' + n),
   ...['first-2000-codes', 'first-2000-count', 'last-2000-codes', 'last-2000-count', 'last-4000-codes']
     .flatMap(n => ['long-' + n, 'fork-' + n]),
   ...[-1, 0, 1, 2].flatMap(n => ['mixed-' + n + '-approve', 'mixed-' + n + '-deny']),
