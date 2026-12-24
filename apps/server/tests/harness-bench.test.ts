@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { ApprovalRequest } from '@helmharness/runtime';
 import { toolsFor, type Exercise } from '../../../scripts/eval/cases.ts';
 import { matchesOutput } from '../../../scripts/eval/grade.ts';
 import { checkReserve, tasksFor } from '../../../scripts/eval/harness-bench.ts';
@@ -30,7 +29,10 @@ test('workflow approval is scoped to declared artifact names and text, excluding
   const task: Exercise = { id: 'fixture', files: { 'input.json': '{}' }, prompt: 'p', answer: '', replay: [],
     outputs: ['output.csv', 'input.json', 'notes.md', 'refs.out.bib', 'output.exe'] };
   const approval = (path: string, toolName = 'write_file', content = 'ok') =>
-    matchesOutput(task, { toolName, input: { path, content } } as ApprovalRequest);
+    matchesOutput(task, {
+      approvalId: 'a', sessionId: 's', runId: 'r', toolCallId: 'c', createdAt: 0,
+      toolName, input: { path, content },
+    });
   assert.deepEqual(toolsFor(task), ['list', 'glob', 'read_file', 'write_file']);
   for (const p of ['output.csv', './notes.md', 'refs.out.bib']) assert.ok(approval(p));
   for (const p of ['input.json', 'output.exe', 'other.md', 'C:/output.csv', '..\\output.csv', 'x/../notes.md']) {
