@@ -8,6 +8,29 @@ const DEFAULT_MAX_SUMMARY_CHUNKS = 64;
 const CONTINUATION_MARKER = '\n[... message continues in the next summary segment ...]\n';
 const SUMMARY_OMIT_MARKER = '\n[... part of the earlier summary omitted to fit the context budget ...]\n';
 
+type Ranges = readonly (readonly [number, number])[];
+interface BoundedText {
+  readonly text: string;
+  readonly kept: Ranges;
+  readonly omitted: Ranges;
+}
+
+export interface SummarySegment {
+  readonly segment: number;
+  readonly measured: number;
+  readonly prior: string;
+  readonly rolling: BoundedText;
+  readonly rollingBudget: number;
+  readonly spans: readonly SegmentSpan[];
+}
+interface SegmentSpan {
+  readonly index: number;
+  readonly start: number;
+  readonly end: number;
+  readonly target: number;
+  readonly continues: boolean;
+}
+
 export interface BoundedSummaryOptions {
   readonly prefix: readonly HistoryMessage[];
   readonly priorSummary: string | null;
@@ -15,7 +38,9 @@ export interface BoundedSummaryOptions {
   /** contextWindow - reservedOutput - safetyMargin, measured with estimateTokens. */
   readonly maxInputTokens: number;
   readonly signal: AbortSignal;
-  readonly summarize: (messages: readonly ModelMessage[]) => Promise<string>;
+  readonly summarize: (messages: readonly ModelMessage[], segment: SummarySegment) => Promise<string>;
+  /** Optional diagnostics at the exact boundary, before the first segment. */
+  readonly onRender?: (units: readonly string[]) => void;
   readonly maxChunks?: number;
 }
 
@@ -40,6 +65,7 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
   const units = options.prefix.map((message) =>
     renderSummaryMessage(message, options.config.maxToolResultChars),
   );
+  options.onRender?.(units);
   let rolling = options.priorSummary ?? '';
   let unitIndex = 0;
   let pending = '';
@@ -60,7 +86,8 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     // current segment. The final provider output is validated by the caller;
     // this bound only applies to request construction.
     const rollingBudget = Math.max(1, Math.floor(options.maxInputTokens / 3));
-    const rollingForRequest = boundText(rolling, rollingBudget);
+    const bounded = boundText(rolling, rollingBudget);
+    const rollingForRequest = bounded.text;
     const continuation = pending !== '';
     const header = continuation
       ? `Existing summary (may be bounded):\n${rollingForRequest}\n\nConversation segment ${chunkIndex + 1} (continues a prior message):\n`
@@ -78,6 +105,13 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
 
     let body = '';
     let bodyTokens = 0;
+    const spans: SegmentSpan[] = [];
+    function consumed(text: string, continues: boolean): void {
+      const index = unitIndex - 1;
+      const start = (units[index]?.length ?? 0) - pending.length;
+      spans.push({ index, start, end: start + text.length,
+        target: header.length + body.length + (body ? 2 : 0), continues });
+    }
     while (bodyTokens < maxBodyTokens) {
       if (pending === '') {
         if (unitIndex >= units.length) break;
@@ -90,6 +124,7 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
       const separatorTokens = body === '' ? 0 : estimateTokens('\n\n');
       const unitTokens = estimateTokens(pending);
       if (unitTokens + separatorTokens <= remaining) {
+        consumed(pending, false);
         body += (body === '' ? '' : '\n\n') + pending;
         bodyTokens = estimateTokens(body);
         pending = '';
@@ -101,6 +136,7 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
       if (splitBudget <= 0) break;
       const split = takePrefixByTokens(pending, splitBudget);
       if (split.head === '') break;
+      consumed(split.head, true);
       body += (body === '' ? '' : '\n\n') + split.head + CONTINUATION_MARKER;
       bodyTokens = estimateTokens(body);
       pending = split.tail;
@@ -126,7 +162,9 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     if (options.signal.aborted) {
       throw new RuntimeError('INTERNAL', 'Summary cancelled');
     }
-    const next = await options.summarize([{ role: 'user', content }]);
+    const next = await options.summarize([{ role: 'user', content }], {
+      segment: chunkIndex, prior: rolling, rolling: bounded, rollingBudget, spans, measured,
+    });
     if (options.signal.aborted) {
       throw new RuntimeError('INTERNAL', 'Summary cancelled');
     }
@@ -154,8 +192,16 @@ function summaryBudgetError(reason: string, details: Record<string, number | str
   );
 }
 
-function boundText(text: string, maxTokens: number): string {
-  if (text === '' || estimateTokens(text) <= maxTokens) return text;
+function boundText(text: string, maxTokens: number): BoundedText {
+  if (text === '' || estimateTokens(text) <= maxTokens) {
+    return { text, kept: text ? [[0, text.length]] : [], omitted: [] };
+  }
+  function selected(head: string, tail: string, marker: string): BoundedText {
+    const end = text.length - tail.length;
+    const kept: [number, number][] = [[0, head.length]];
+    if (tail) kept.push([end, text.length]);
+    return { text: head + marker + tail, kept, omitted: head.length < end ? [[head.length, end]] : [] };
+  }
   const markerTokens = estimateTokens(SUMMARY_OMIT_MARKER);
   if (maxTokens <= markerTokens + 2) {
     throw summaryBudgetError('summary_input_budget', {
@@ -169,11 +215,11 @@ function boundText(text: string, maxTokens: number): string {
   const head = takePrefixByTokens(text, headBudget).head;
   const tail = tailBudget === 0 ? '' : takeSuffixByTokens(text, tailBudget);
   if (head.length + tail.length >= text.length) {
-    return takePrefixByTokens(text, maxTokens).head;
+    return selected(takePrefixByTokens(text, maxTokens).head, '', '');
   }
   const bounded = `${head}${SUMMARY_OMIT_MARKER}${tail}`;
-  if (estimateTokens(bounded) <= maxTokens) return bounded;
-  return `${takePrefixByTokens(text, Math.max(1, maxTokens - markerTokens)).head}${SUMMARY_OMIT_MARKER}`;
+  if (estimateTokens(bounded) <= maxTokens) return selected(head, tail, SUMMARY_OMIT_MARKER);
+  return selected(takePrefixByTokens(text, Math.max(1, maxTokens - markerTokens)).head, '', SUMMARY_OMIT_MARKER);
 }
 
 function takePrefixByTokens(text: string, maxTokens: number): { head: string; tail: string } {

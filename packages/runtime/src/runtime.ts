@@ -31,7 +31,7 @@ import type { SessionSnapshot, Store } from './ports/store.js';
 import type { Provider, ProviderRequest } from './ports/provider.js';
 import { providerImageTokensPerImage } from './ports/provider.js';
 import type { ToolDefinition, ToolRegistry, PreparedToolCall, ToolResult } from './ports/tools.js';
-import type { InstructionSource } from './ports/instructions.js';
+import type { InstructionPart, InstructionSource } from './ports/instructions.js';
 import type { LifecycleHookPort, PostToolHookDecision } from './ports/hooks.js';
 import type { PermissionGatePort } from './ports/permissions.js';
 import type { Clock, IdFactory } from './ports/clock.js';
@@ -40,10 +40,11 @@ import {
   DEFAULT_COMPACTION_CONFIG,
   SHORT_SUMMARY_INSTRUCTIONS,
   planCompaction,
-  type CompactionConfig,
+  type CompactionConfig, type CompactionPlanSuccess,
 } from './context/compaction.js';
 import { buildModelMessages } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
+import { noteBudget, notePlan, noteRender, noteSegment, noteSources, type StepInput } from './context/provenance.js';
 import {
   estimateMessagesTokens,
   estimateTokens,
@@ -754,8 +755,10 @@ export class AgentRuntime {
       await this.applySteering(run, history);
       // Take one snapshot for both the hard budget and this request. A skill
       // activated by the preceding tool is visible immediately on the next step.
+      const sources: InstructionPart[] = [];
       const additional = await this.instructions?.load({
-        sessionId: run.sessionId, runId: run.runId, signal: run.abort.signal,
+        sessionId: run.sessionId, runId: run.runId, signal: run.abort.signal, step,
+        report: part => { sources.push(part); },
       });
       if (run.stopRequested) {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
@@ -768,13 +771,15 @@ export class AgentRuntime {
       const instructions = extraParts.length > 0
         ? `${this.config.systemPrompt}\n\n${extraParts.join('\n\n')}`
         : this.config.systemPrompt;
-      checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools, instructions);
+      // Capture exactly one snapshot of dynamic instruction and hook inputs.
+      const tail: ModelMessage[] = run.toolHookContexts.length > 0
+        ? [{ role: 'system', content: `[Hook context]\n${run.toolHookContexts.join('\n')}` }] : [];
+      const input: StepInput = { base: this.config.systemPrompt, instructions, promptHook: promptHookBlock, sources, tail };
+      noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
+      checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools, input);
       const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
       const baseMessages = buildModelMessages(history, checkpoint);
-      // Keep mid-run dynamic hook notes at the tail so the stable system + history KV prefix stays cached.
-      const messages: ModelMessage[] = run.toolHookContexts.length > 0
-        ? [...baseMessages, { role: 'system', content: `[Hook context]\n${run.toolHookContexts.join('\n')}` }]
-        : baseMessages;
+      const messages = tail.length ? [...baseMessages, ...tail] : baseMessages;
       const turn = await this.consumeProvider(
         run,
         {
@@ -824,9 +829,15 @@ export class AgentRuntime {
     history: readonly HistoryMessage[],
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
-    instructions: string,
+    input: StepInput,
   ): Promise<CompactionCheckpoint | null> {
+    const { instructions, tail } = input;
+    const scope = { sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null, purpose: 'answer' as const };
+    const settings = {
+      includeAllReasoning: tools.length > 0, imageTokensPerImage: this.imageTokensPerImage(), countedTail: false,
+    };
     const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
+    noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings);
     if (budget.inputTokens <= budget.availableInputTokens) return checkpoint;
 
     const availableProjectionTokens =
@@ -847,6 +858,7 @@ export class AgentRuntime {
       maxRetainedTokens,
     );
     const after = this.measureContextBudget(history, next, tools, instructions);
+    noteBudget(this.diagnostics, scope, 'after', after, history, next, tail, settings);
     if (after.inputTokens > after.availableInputTokens) {
       throw this.budgetError('still_over', after, {
         previousInputTokens: budget.inputTokens,
@@ -915,6 +927,7 @@ export class AgentRuntime {
       imageTokensPerImage: this.imageTokensPerImage(),
     });
 
+    notePlan(this.diagnostics, this.summaryScope(state), plan, checkpoint, history.length, maxRetainedTokens);
     if (!plan.ok) {
       await this.emitCompactionEvent(state, {
         ...this.compactionEventBase(state),
@@ -977,11 +990,7 @@ export class AgentRuntime {
 
     let summary: string;
     try {
-      summary = await this.summarizeForCompaction(
-        state,
-        plan.prefix,
-        plan.priorSummary,
-      );
+      summary = await this.summarizeForCompaction(state, plan);
     } catch (error) {
       if (run.stopRequested) {
         await this.emitAutoCompactionCancelled(state);
@@ -1853,6 +1862,7 @@ export class AgentRuntime {
       const plan = planCompaction(snapshot.messages, snapshot.checkpoint, this.config.compaction, {
         imageTokensPerImage: this.imageTokensPerImage(),
       });
+      notePlan(this.diagnostics, this.summaryScope(state), plan, snapshot.checkpoint, snapshot.messages.length, null);
       if (!plan.ok) {
         await this.emitCompactionEvent(state, {
           ...this.compactionEventBase(state),
@@ -1908,11 +1918,7 @@ export class AgentRuntime {
         trigger: 'manual',
       });
 
-      const summary = await this.summarizeForCompaction(
-        state,
-        plan.prefix,
-        plan.priorSummary,
-      );
+      const summary = await this.summarizeForCompaction(state, plan);
 
       if (state.abort.signal.aborted) {
         await this.finishCompactionCancelled(state);
@@ -2007,37 +2013,42 @@ export class AgentRuntime {
     );
   }
 
-  private async summarizeForCompaction(
-    state: CompactionEventState,
-    prefix: readonly HistoryMessage[],
-    priorSummary: string | null,
-  ): Promise<string> {
-    let segment = 0;
-    const signal = state.abort.signal;
-    const scope: TraceScope = {
+  private summaryScope(state: CompactionEventState): TraceScope {
+    return {
       sessionId: state.sessionId, runId: state.triggerRunId ?? null,
-      step: state.triggerStep ?? null, compactionId: state.compactionId,
+      step: state.triggerStep ?? null, compactionId: state.compactionId, purpose: 'summary',
     };
+  }
+
+  private async summarizeForCompaction(state: CompactionEventState, plan: CompactionPlanSuccess): Promise<string> {
+    const signal = state.abort.signal;
+    const scope = this.summaryScope(state);
     return summarizeBounded({
-      prefix,
-      priorSummary,
+      prefix: plan.prefix, priorSummary: plan.priorSummary,
       config: this.config.compaction,
       maxInputTokens: this.summaryInputBudget(),
       signal,
-      summarize: (messages) => this.summarizeOne(signal, messages, scope, segment++),
+      onRender: (units) => {
+        if (this.diagnostics) noteRender(this.diagnostics, scope, plan, units, this.config.compaction.maxToolResultChars);
+      },
+      summarize: (messages, part) => {
+        const call = { ...scope, modelCallId: randomUUID() };
+        noteSegment(this.diagnostics, call, part, plan.cutIndex - plan.prefix.length);
+        return this.summarizeOne(signal, messages, call, part.segment);
+      },
     });
   }
 
   private async summarizeOne(
     signal: AbortSignal,
     messages: readonly ModelMessage[],
-    scope: TraceScope,
+    scope: TraceScope & { readonly modelCallId: string },
     segment: number,
   ): Promise<string> {
     let terminal: AssistantMessage | null = null;
     for await (const event of observeModel(
       this.diagnostics, {
-        ...scope, purpose: 'summary', modelCallId: randomUUID(), segment, reserve: this.summaryInputBudget(),
+        ...scope, purpose: 'summary', segment, reserve: this.summaryInputBudget(),
       }, this.provider,
       {
         model: this.config.compactionModel ?? this.config.model,

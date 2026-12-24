@@ -334,11 +334,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           const notice = unavailable.length === 0 ? ''
             : 'Previously activated skills are unavailable in the current configuration: '
               + unavailable.map(skill => skill.name).join(', ') + '. Their instructions are not loaded.';
-          const memoryBlock = memory.instructionForSession({
+          const injected = memory.instructionForSession({
             sessionId: id,
             runId: context.runId,
             cwd: record.cwd,
-          })?.text ?? '';
+          });
+          const memoryBlock = injected?.text ?? '';
           const uploadedFiles = files.listFiles(id);
           const filesBlock = uploadedFiles.length === 0
             ? ''
@@ -350,6 +351,18 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
                 ),
                 '</session_files>',
               ].join('\n');
+          context.report?.({
+            kind: 'skill_notice', text: notice,
+            items: unavailable.map(skill => ({ id: skill.name })),
+          });
+          context.report?.({
+            kind: 'files', text: filesBlock,
+            items: uploadedFiles.map(file => ({ id: file.fileId, bytes: file.sizeBytes })),
+          });
+          context.report?.({
+            kind: 'memory', text: memoryBlock, selection: injected ? 'included' : 'absent',
+            items: injected ? [{ id: injected.summaryHash, bytes: injected.bytes }] : [],
+          });
           return [text, notice, filesBlock, memoryBlock].filter(Boolean).join('\n\n');
         } },
       };

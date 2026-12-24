@@ -4,6 +4,8 @@
  * A deterministic reducer copies every visible reference. No model is graded.
  */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { fixtureReview, saveTrace } from './trace-fixtures.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -39,7 +41,7 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
       const requests: { role: string; step: number; refs: string[]; clipped: number; observedSteers: number[] }[] = [];
       const proposalEvidence: { afterStep: number; report: string; uniqueToProposal: string[] }[] = [];
       let step = 0;
-      let sessionId: string;
+      const sessionId = randomUUID();
       const provider: Provider = {
         id: 'offline-copy-visible',
         async *stream(request) {
@@ -95,13 +97,17 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
         settings: new SettingsStore({ dataDir, environment: {
           HELMHARNESS_CONTEXT_WINDOW: '5120', HELMHARNESS_MAX_OUTPUT_TOKENS: '512',
         } }),
+        trace: fixtureReview(sessionId, [
+          ...Array.from({ length: steps }, (_, n) => tag(n + 1)), ...steering.map(n => 'REVISION_' + n),
+          ...writes.map(outputName),
+        ], [prompt]),
         providerFactory: () => provider, toolAllowlist: ['read_file', 'write_file'],
         runtimeConfig: { maxSteps: steps + 1, maxProviderRetries: 0,
           ...(maxResult ? { compaction: { maxToolResultChars: maxResult } } : {}) },
         memory: { initialConfig: { enabled: false, use: false, generate: false }, modelFactory: () => null, environment: {} },
       });
       try {
-        sessionId = (await service.createSession({ title: 'Visible references' })).sessionId;
+        await service.createSession({ sessionId, title: 'Visible references' });
         const submit = { sessionId, requestId: 'one-request', text: prompt };
         const first = await service.submit(submit);
         const until = Date.now() + 30_000;
@@ -187,6 +193,14 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
           parentCompactions: view.totals.compactionCount, childCompactions: child.totals.compactionCount,
         };
         assert.equal(fork.additionalRequests, 0);
+        const scenario = [placement, maxResult ?? 2000, reportRefs ? 'codes' : 'count'].join('-');
+        saveTrace('long-' + scenario, await service.exportTrace({ sessionId }), {
+          placement, reportRefs, requests, reports, proposalEvidence, approvals, steering,
+          successfulReads: successes.length, rejectedPath: outputName(30), duplicateCalls: requests.length - count,
+        });
+        saveTrace('fork-' + scenario, await service.exportTrace({ sessionId: branch.sessionId }), {
+          additionalRequests: requests.length - count, checkpointCount: childFiles.length,
+        });
         return {
           placement, reportRefs, maxToolResultChars: maxResult ?? DEFAULT_COMPACTION_CONFIG.maxToolResultChars, steps: step, requests: requests.length,
           summaryRequests: summaries.length, clippedOccurrences: summaries.reduce((n, x) => n + x.clipped, 0),

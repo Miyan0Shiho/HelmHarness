@@ -147,6 +147,8 @@ node scripts/eval/audit-observability.ts
 node scripts/eval/audit-long-session.ts
 ```
 
+可给两条脚本分别追加同一个全新的 `--trace-dir=output/trace-run`。脚本将应用导出的 JSON 放在 `evidence`，文件名使用随机 ID。独立测试记录放在 `controls`，两组资料分开读取。重复使用目录会追加样本，比较两轮时请指定不同目录。
+
 两条诊断命令没有真实模式，无需密钥。它们禁用默认 fetch，使用合成材料、隔离临时工作区和独立 SQLite，退出时清理本次临时目录。结果以 JSON 输出到标准输出。不要把模拟用量和项目真实 API 开销相加。
 
 - `audit-observability.ts` 用本地 SSE 对照终态和已观察用量，还会检查分段压缩、重试、并行工具耗时、Hook 上下文、记忆分摊、保留上限和单运行查询返回的事件数。时间值受机器负载影响。

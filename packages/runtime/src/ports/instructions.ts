@@ -1,9 +1,25 @@
+/** An exact part of the current step's instruction snapshot. A source may
+ * be present in the candidate list yet unavailable for this request. */
+export interface InstructionPart {
+  readonly kind: 'rules' | 'catalog' | 'skills' | 'skill_notice' | 'files' | 'memory';
+  readonly text: string;
+  readonly selection?: 'included' | 'absent' | 'unavailable' | 'disabled';
+  readonly items?: readonly {
+    readonly id: string;
+    readonly content?: string;
+    readonly truncated?: boolean;
+    readonly bytes?: number;
+  }[];
+}
+
 /** Current project rules and activated skills, supplied by the host at each model step. */
 export interface InstructionSource {
   /** Return additional instructions without changing durable conversation history. */
   load(context: {
     readonly sessionId: string;
     readonly runId: string;
+    readonly step?: number;
+    readonly report?: (part: InstructionPart) => void;
     readonly signal: AbortSignal;
   }): Promise<string>;
 }

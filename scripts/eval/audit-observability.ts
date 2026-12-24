@@ -11,6 +11,8 @@ import {
   estimateToolDefinitionsTokens, ProviderError, type AssistantMessage, type Provider,
   type ToolCall,
 } from '../../packages/runtime/dist/index.js';
+import { fixtureReview, saveTrace } from './trace-fixtures.ts';
+import { TraceStore } from '../../apps/server/src/observability/trace-store.ts';
 import { createHttpServer } from '../../apps/server/src/http.ts';
 import { HooksStore } from '../../apps/server/src/hooks/store.ts';
 import { providerMemoryModel } from '../../apps/server/src/memory/model.ts';
@@ -33,8 +35,8 @@ async function isolated<T>(work: (dir: Dir) => Promise<T>): Promise<T> {
   try { return await work(dir); } finally { dir.dispose(); }
 }
 
-async function exercise(service: Host['service']) {
-  const { sessionId } = await service.createSession({ title: 'Audit' });
+async function exercise(service: Host['service'], id = randomUUID()) {
+  const { sessionId } = await service.createSession({ sessionId: id, title: 'Audit' });
   await service.submit({ sessionId, requestId: randomUUID(), text: sample.prompt });
   const end = Date.now() + 10_000;
   while ((await service.getSession({ sessionId })).activity.kind !== 'idle') {
@@ -44,7 +46,7 @@ async function exercise(service: Host['service']) {
   const events = await service.events({ sessionId, afterSeq: 0, limit: 500 });
   const view = await service.getObservability({ sessionId });
   assert.equal(view.runs.length, 1);
-  return { events, run: view.runs[0]!, totals: view.totals };
+  return { sessionId, events, run: view.runs[0]!, totals: view.totals };
 }
 
 function turn(toolCalls: ToolCall[] = []): AssistantMessage {
@@ -85,7 +87,11 @@ async function streamEnd(kind: 'stop' | 'length' | 'partial-tool' | 'no-finish')
       },
     }, sample, 2);
     try {
-      const { events, run, totals } = await exercise(host.service);
+      const { sessionId, events, run, totals } = await exercise(host.service);
+      saveTrace('stream-' + kind, await host.service.exportTrace({ sessionId }), {
+        requests, fixtureTokens: usage.total_tokens, adapterSignals: observed,
+        toolStarts: events.filter(x => x.event.type === 'tool.started').length, status: run.status,
+      });
       assert.equal(requests, 1);
       assert(observed.includes('content'));
       if (kind === 'stop') assert.equal(run.status, 'completed');
@@ -102,12 +108,15 @@ async function streamEnd(kind: 'stop' | 'length' | 'partial-tool' | 'no-finish')
 
 async function runtimeProbe(dir: Dir) {
   const db = await openHarnessStore({ dataDir: dir.dataDir });
+  const traces = new TraceStore(dir.dataDir);
   try {
     const { sessionId } = await db.store.createSession({ cwd: dir.workspace });
     const measured: number[] = [];
     const elapsed = new Map<string, number>();
     let attempts = 0;
+    traces.record({ sessionId }, 'session.opened', () => ({ origin: 'fixture' }));
     const runtime = createRuntime({
+      diagnostics: traces,
       store: db.store,
       config: {
         model: 'deepseek-flash', maxSteps: 3, maxProviderRetries: 1, systemPrompt: 'Test',
@@ -148,6 +157,9 @@ async function runtimeProbe(dir: Dir) {
     const events = await db.store.listEvents({ sessionId, afterSeq: 0, limit: 500 });
     const view = buildSessionObservability({ sessionId, events, memoryAudit: null, lastPipelineReport: null, hooks: [] });
     assert.equal(elapsed.size, 2);
+    saveTrace('runtime', traces.export({ sessionId }, await db.store.lastEventSeq(sessionId)), {
+      attempts, measured, elapsed: [...elapsed.values()], status: outcome.status,
+    });
     const budgets = events.flatMap(({ event }) => event.type === 'message.assistant' ? [{
       reportedEstimate: event.budget?.inputTokens, available: event.budget?.availableInputTokens,
     }] : []);
@@ -160,7 +172,7 @@ async function runtimeProbe(dir: Dir) {
         tool: t.toolCallId, executeMs: elapsed.get(t.toolCallId), projectedMs: t.durationMs,
       })),
     };
-  } finally { db.close(); }
+  } finally { traces.close(); db.close(); }
 }
 
 async function memoryProbe(dir: Dir) {
@@ -178,9 +190,11 @@ async function memoryProbe(dir: Dir) {
       } else yield { type: 'turn', message: turn(), usage: null };
     },
   };
-  const host = await openHost(dir, provider, { ...sample, note: marker }, 3);
+  const sessionId = randomUUID();
+  const host = await openHost(dir, provider, { ...sample, note: marker }, 3, false, undefined, fixtureReview(sessionId, [marker]));
   try {
-    const { run, events } = await exercise(host.service);
+    const { run, events } = await exercise(host.service, sessionId);
+    saveTrace('memory', await host.service.exportTrace({ sessionId }), { marker, visible, project });
     const budget = events.flatMap(({ event }) => event.type === 'message.assistant' ? [event.budget] : []);
     assert.equal(visible.length, 2);
     const auxiliary = providerMemoryModel({
@@ -224,6 +238,7 @@ async function hookRetention(dir: Dir) {
 async function rollingSummary(interruptSecond: boolean) {
   return isolated(async dir => {
     const db = await openHarnessStore({ dataDir: dir.dataDir });
+    const traces = new TraceStore(dir.dataDir);
     try {
       const { sessionId } = await db.store.createSession({ cwd: dir.workspace });
       const base = { sessionId, runId: 'source' };
@@ -235,6 +250,7 @@ async function rollingSummary(interruptSecond: boolean) {
         status: 'completed', reason: 'completed', error: null, finishReason: 'stop' });
       let parts = 0;
       const runtime = createRuntime({
+        diagnostics: traces,
         store: db.store,
         config: {
           model: 'offline', contextWindowTokens: 1536, reservedOutputTokens: 256, contextSafetyMarginTokens: 128,
@@ -259,6 +275,9 @@ async function rollingSummary(interruptSecond: boolean) {
       const events = await db.store.listEvents({ sessionId, afterSeq: 0, limit: 500 });
       const view = buildSessionObservability({ sessionId, events, memoryAudit: null, lastPipelineReport: null, hooks: [] });
       assert(parts > 1);
+      saveTrace(interruptSecond ? 'rolling-cut' : 'rolling-ok', traces.export({ sessionId }, await db.store.lastEventSeq(sessionId)), {
+        requests: parts, tokens: parts * 11, checkpoint: snap.checkpoint !== null, status: result.status,
+      });
       assert.equal(snap.messages.length, 2);
       return {
         interruptSecond, status: result.status, requestsForOneCompaction: parts,
@@ -266,7 +285,7 @@ async function rollingSummary(interruptSecond: boolean) {
         providerTokensInView: view.totals.providerTotalTokens,
         events: events.map(x => x.event.type).filter(t => t.startsWith('compaction.')),
       };
-    } finally { db.close(); }
+    } finally { traces.close(); db.close(); }
   });
 }
 

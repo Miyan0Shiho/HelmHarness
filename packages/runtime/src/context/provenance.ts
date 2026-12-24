@@ -1,0 +1,133 @@
+import type { TraceFields } from '@helmharness/contracts';
+import { observe, type DiagnosticPort, type TraceScope } from '../diagnostics.js';
+import type { CompactionCheckpoint } from '../domain/compaction.js';
+import type { ContextBudgetSnapshot } from '../domain/events.js';
+import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
+import { estimateMessagesTokens, estimateTokens } from '../internal/estimate.js';
+import type { InstructionPart } from '../ports/instructions.js';
+import type { CompactionPlan, CompactionPlanSuccess } from './compaction.js';
+import { describeMessage } from './diagnostics.js';
+import type { SummarySegment } from './summary-budget.js';
+
+export interface StepInput {
+  readonly base: string;
+  readonly instructions: string;
+  readonly promptHook: string;
+  readonly sources: readonly InstructionPart[];
+  readonly tail: readonly ModelMessage[];
+}
+
+export function noteSources(port: DiagnosticPort | undefined, scope: TraceScope, input: StepInput): void {
+  observe(port, scope, 'context.sources', (e) => {
+    let offset = input.base.length;
+    const sources = input.sources.map(part => {
+      const start = part.text ? input.instructions.indexOf(part.text, offset) : -1;
+      if (start !== -1) offset = start + part.text.length;
+      return {
+        kind: part.kind,
+        selection: start === -1 ? (part.text ? 'not_found' : part.selection ?? 'absent') : 'included',
+        range: start === -1 ? null : [start, offset], estimatedTokens: estimateTokens(part.text),
+        text: e.text(part.kind === 'memory' ? 'memory' : 'instructions', part.text),
+        items: (part.items ?? []).map(item => ({
+          id: e.ref(item.id), truncated: item.truncated ?? false, bytes: item.bytes ?? null,
+          ...(item.content === undefined ? {} : { version: e.ref(item.content) }),
+        })),
+      };
+    });
+    return {
+      stage: 'instructions', unit: 'utf16_code_unit', sources,
+      base: e.text('instructions', input.base),
+      rendered: e.text('instructions', input.instructions),
+      promptHook: e.text('hook', input.promptHook),
+      hookTail: input.tail.map(m => e.text('hook', m.content)),
+    };
+  });
+}
+
+export function noteBudget(
+  port: DiagnosticPort | undefined, scope: TraceScope, stage: 'before' | 'after', budget: ContextBudgetSnapshot,
+  history: readonly HistoryMessage[], checkpoint: CompactionCheckpoint | null, tail: readonly ModelMessage[],
+  settings: { includeAllReasoning: boolean; imageTokensPerImage: number; countedTail: boolean },
+) {
+  observe(port, scope, 'context.budget', (e) => {
+    const cut = checkpoint?.cutIndex ?? 0;
+    const values = history.slice(cut);
+    let opaqueEstimate = 0;
+    for (const m of values) {
+      if (m.role === 'assistant' && (settings.includeAllReasoning || m.toolCalls.length)) opaqueEstimate += estimateTokens(m.reasoning);
+    }
+    const tailTokens = estimateMessagesTokens(tail);
+    const projectedInput = budget.inputTokens + (settings.countedTail ? 0 : tailTokens);
+    const headroom = budget.availableInputTokens - budget.inputTokens;
+    const fixed = budget.instructionTokens + budget.toolTokens + (settings.countedTail ? tailTokens : 0);
+    const action = headroom >= 0 ? 'fits' : stage === 'after' || fixed >= budget.availableInputTokens ? 'reject' : 'compact';
+    return {
+      ...budget, stage, action, estimator: 'ascii4-wide-v1', headroom, opaqueEstimate,
+      tailTokens, tailCounted: settings.countedTail, projectedInput,
+      includeAllReasoning: settings.includeAllReasoning, imageTokensPerImage: settings.imageTokensPerImage,
+      historyRange: [cut, history.length], covered: [0, cut],
+      historyCandidates: history.length, countProjected: values.length + (checkpoint ? 1 : 0) + tail.length,
+      checkpoint: checkpoint ? e.ref(checkpoint.checkpointId) : null,
+      summary: checkpoint ? e.text('summary', checkpoint.summary) : null,
+    };
+  });
+}
+
+export function notePlan(
+  port: DiagnosticPort | undefined, scope: TraceScope, plan: CompactionPlan, previous: CompactionCheckpoint | null,
+  durableCount: number, maxRetained: number | null,
+): void {
+  observe(port, scope, 'context.compaction', e => ({
+    trigger: scope.runId ? 'auto_budget' : 'manual',
+    priorCheckpoint: previous ? e.ref(previous.checkpointId) : null,
+    priorCut: previous?.cutIndex ?? 0, durableCount, maxRetained, planned: plan.ok,
+    ...(plan.ok ? {
+      prefix: [plan.cutIndex - plan.prefix.length, plan.cutIndex], retained: [plan.cutIndex, durableCount],
+      estimatedBefore: plan.estimatedTokensBefore, suffixTokens: plan.estimatedSuffixTokens,
+      priorSummary: plan.priorSummary ? e.text('summary', plan.priorSummary) : null,
+    } : { reason: plan.reason }),
+  }));
+}
+
+/** Map each input unit to its durable source before any model sees a summary request. */
+export function noteRender(
+  port: DiagnosticPort | undefined, scope: TraceScope, plan: CompactionPlanSuccess,
+  units: readonly string[], maxToolResultChars: number,
+): void {
+  const from = plan.cutIndex - plan.prefix.length;
+  // Bound each batch even if a manual compression covers thousands of short messages.
+  for (let first = 0; first < units.length; first += 32) {
+    observe(port, scope, 'context.segment', e => ({
+      stage: 'render', unit: 'utf16_code_unit', maxToolResultChars,
+      sources: plan.prefix.slice(first, first + 32).map((message, j): TraceFields => {
+        const index = first + j;
+        const content = message.content;
+        const rendered = units[index] ?? '';
+        const limited = message.role === 'tool' && content.length > maxToolResultChars;
+        const end = limited ? Math.max(0, maxToolResultChars) : content.length;
+        return {
+          historyIndex: from + index, index, ...describeMessage(e, message),
+          rendered: e.text('summary', rendered), reason: limited ? 'maxToolResultChars' : null,
+          included: [[0, end]], omitted: limited ? [[end, content.length]] : [],
+          ...(message.role === 'assistant' ? { toolArgumentsIncluded: true, opaqueIncluded: false } : {}),
+          ...(message.role !== 'assistant' && message.contentBlocks?.length ? { blocksIncluded: false } : {}),
+        };
+      }),
+    }));
+  }
+}
+
+export function noteSegment(
+  port: DiagnosticPort | undefined, scope: TraceScope, segment: SummarySegment, from: number,
+): void {
+  observe(port, scope, 'context.segment', (e) => ({
+    stage: 'segment', segment: segment.segment, unit: 'utf16_code_unit', measured: segment.measured,
+    rollingBudget: segment.rollingBudget, prior: e.text('summary', segment.prior),
+    bounded: e.text('summary', segment.rolling.text), included: segment.rolling.kept, omitted: segment.rolling.omitted,
+    reason: segment.rolling.omitted.length ? 'rolling_budget' : null,
+    spans: segment.spans.map(span => ({
+      index: span.index, historyIndex: from + span.index, from: [span.start, span.end],
+      to: [span.target, span.target + span.end - span.start], continues: span.continues,
+    })),
+  }));
+}

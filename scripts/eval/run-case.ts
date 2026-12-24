@@ -40,12 +40,13 @@ export function fixture(task: Exercise) {
 }
 
 export async function openHost(dir: ReturnType<typeof fixture>, provider: Provider, task: Exercise,
-    maxSteps: number, full = false, outputTokens: number = limits.outputTokens) {
+    maxSteps: number, full = false, outputTokens: number = limits.outputTokens,
+    trace?: import('../../apps/server/src/observability/trace-store.ts').TraceOptions) {
   const { workspace, dataDir } = dir;
   const db = await openHarnessStore({ dataDir });
   try {
     const service = createHarnessService({
-      store: db.store, dataDir, defaultWorkspace: workspace,
+      store: db.store, dataDir, defaultWorkspace: workspace, ...(trace ? { trace } : {}),
       settings: new SettingsStore({ dataDir, environment: {
         HELMHARNESS_MAX_OUTPUT_TOKENS: String(outputTokens),
       } }),
