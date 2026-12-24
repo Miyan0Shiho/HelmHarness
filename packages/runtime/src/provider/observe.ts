@@ -84,6 +84,8 @@ async function* stream(
   const elapsed = () => Math.round((performance.now() - started) * 100) / 100;
   let dispatch = attempt;
   let dispatches = 0;
+  let dispatchedAt: number | null = null;
+  let route: string = 'unknown';
   let status: number | null = null;
   let headersMs: number | null = null;
   let frames = 0;
@@ -105,14 +107,16 @@ async function* stream(
   let conflicting = false;
   let usage: TraceFields | null = null;
   const transport: TransportObserver = {
-    dispatch(body) {
+    dispatch(body, source) {
+      dispatchedAt = Date.now();
+      route = source ?? 'unknown';
       const retryOf = dispatch.dispatchId ?? null;
       dispatch = { ...attempt, dispatchId: randomUUID() };
       dispatches += 1;
       status = null;
       headersMs = null;
       observe(port, dispatch, 'transport.dispatched', (e) => ({
-        ...describeWire(e, body), dispatchIndex: dispatches - 1, retryOf, elapsedMs: elapsed(),
+        ...describeWire(e, body), route, dispatchedAt, dispatchIndex: dispatches - 1, retryOf, elapsedMs: elapsed(),
       }));
     },
     headers(code) {
@@ -201,6 +205,7 @@ async function* stream(
     const elapsedMs = elapsed();
     observe(port, dispatch, 'provider.finished', (e) => ({
       validTerminal, finish, issue, errorCode, retriable,
+      route, dispatchedAt, model: e.model(request.model),
       exhausted, dispatches, status, headersMs, frames, firstFrameMs, lastFrameMs, firstContentMs,
       firstToolMs, contentChars, opaqueChars, elapsedMs,
       slots: Array.from(slots, ([index, argumentChars]) => ({ index, argumentChars })),

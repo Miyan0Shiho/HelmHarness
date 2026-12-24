@@ -36,7 +36,7 @@ export function observe(port: DiagnosticPort | undefined, scope: TraceScope, kin
 
 /** Scoped to one stream invocation. Never attach to a serializable ProviderRequest. */
 export interface TransportObserver {
-  dispatch(body: unknown): void;
+  dispatch(body: unknown, route?: 'official' | 'official_injected' | 'custom'): void;
   headers(status: number): void;
   failed(aborted: boolean): void;
   frame(): void;

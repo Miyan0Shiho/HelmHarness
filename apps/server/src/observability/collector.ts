@@ -16,7 +16,8 @@ function computeCallCost(model: string | null, usage: TokenUsage | null): {
 } {
   if (usage === null) return { estimatedCostUsd: null, estimatedCostCny: null, cacheSavingsUsd: null };
   const spec = model ? findDeepSeekModelSpec(model) : undefined;
-  const pricing = spec?.pricingUsdPerMillion ?? { inputMiss: 0.27, inputCacheHit: 0.07, output: 1.1 };
+  const pricing = spec?.pricingUsdPerMillion;
+  if (!pricing) return { estimatedCostUsd: null, estimatedCostCny: null, cacheSavingsUsd: null };
   const cached = Math.max(0, Math.min(usage.promptTokens, usage.cachedPromptTokens ?? 0));
   const miss = Math.max(0, usage.promptTokens - cached);
   const usd =

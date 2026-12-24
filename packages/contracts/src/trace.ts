@@ -58,6 +58,11 @@ export interface TraceMeter {
   readonly inputOverReserve: number;
   readonly durationMs: number;
   readonly nonStopFinishes: number;
+  /** Only priced, settled attempts. No conversion from USD. */
+  readonly priced: number;
+  readonly injectedPrices: number;
+  readonly priceMinNanoCny: number;
+  readonly priceMaxNanoCny: number;
 }
 
 export type TraceGap = 'disabled' | 'unavailable' | 'legacy' | 'journal_ahead' | 'interrupted'

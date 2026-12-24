@@ -5,6 +5,7 @@ import type {
 import type { DiagnosticPort, TraceFieldsFactory, TraceScope } from '@helmharness/runtime';
 import { cleanGrant, checkFields, encoderFor, fingerprint, publicId, scopeKey, type TraceReviewGrant } from './trace-policy.ts';
 import { day, enforceCapacity, expire, openTraceDatabase, type TraceDatabase, type TraceRetention } from './trace-database.ts';
+import { priceSnapshot } from './trace-price.ts';
 import { meterPayload } from './trace-meter.ts';
 import { attribution, bundle, overview, page } from './trace-reader.ts';
 
@@ -49,7 +50,7 @@ function shrink(kind: TraceKind, fields: TraceFields): TraceFields {
   const kept: Record<string, TraceFields[string]> = { manifestOmitted: true };
   for (const name of ['model', 'segment', 'reserve', 'bytes', 'retryOf', 'retryOfIndex', 'dispatchIndex',
     'dispatches', 'status', 'issue', 'usageState', 'usage', 'finish', 'errorCode', 'validTerminal', 'elapsedMs',
-    'type', 'tool', 'call', 'error', 'outcome', 'stage', 'decision', 'replaced', 'terminal']) {
+    'price', 'route', 'dispatchedAt', 'type', 'tool', 'call', 'error', 'outcome', 'stage', 'decision', 'replaced', 'terminal']) {
     if (fields[name] !== undefined) kept[name] = fields[name];
   }
   if (kind === 'model.requested' && Array.isArray(fields['messages'])) kept.messageCount = fields['messages'].length;
@@ -123,7 +124,8 @@ export class TraceStore implements DiagnosticPort {
       const key = scopeKey(this.#key, scope.sessionId);
       const evidence = new Map<string, TraceEvidence>();
       const versions = new Set<string>();
-      const data = fields(encoderFor(key, grant, evidence));
+      const input = fields(encoderFor(key, grant, evidence));
+      const data = kind === 'provider.finished' ? { ...input, price: priceSnapshot(input) } : input;
       checkFields(data, versions);
       const row = {
         schemaVersion: 1 as const, traceId, eventId: randomUUID(), processInstanceId: this.#owner, recordedAt,

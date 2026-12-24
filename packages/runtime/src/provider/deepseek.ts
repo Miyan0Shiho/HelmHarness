@@ -213,7 +213,8 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
         const transport = parsedConfig.fetch ?? globalThis.fetch;
         const scopedClient = !observer ? client : client.withOptions({
           fetch: async (input, init) => {
-            observer.dispatch(init?.body);
+            const official = /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/iu.test(parsedConfig.baseURL);
+            observer.dispatch(init?.body, official ? (parsedConfig.fetch ? 'official_injected' : 'official') : 'custom');
             try {
               const response = await transport(input, init);
               observer.headers(response.status);

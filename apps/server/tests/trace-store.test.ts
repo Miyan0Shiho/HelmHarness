@@ -228,3 +228,42 @@ test('disabled capture creates no database, reopens historical data for erasure 
   assert.equal(again.overview(s, 0).rows, 0);
   again.close();
 });
+
+test('public rate snapshots retain cache and holiday uncertainty, without pricing unconfirmed use', () => {
+  const store = new TraceStore(sandbox());
+  start(store);
+  const emit = (time: string, split: TraceFields, state = 'settled', route = 'official', model = 'deepseek-flash') => {
+    const scope = { ...run, attemptId: randomUUID(), purpose: 'answer' as const };
+    store.record(scope, 'provider.attempted', () => ({}));
+    store.record(scope, 'provider.finished', () => ({
+      dispatches: 1, usageState: state, validTerminal: state === 'settled', finish: 'stop',
+      model, route, dispatchedAt: Date.parse(time + '+08:00'),
+      usage: { promptTokens: 1000, completionTokens: 5, totalTokens: 1005, ...split },
+    }));
+  };
+  try {
+    emit('2026-12-25T08:59', { cachedPromptTokens: 200 });
+    emit('2026-12-25T09:00', {});
+    emit('2026-12-25T12:00', { cacheMissPromptTokens: 800 }, 'settled', 'official_injected');
+    emit('2026-12-26T10:00', { cachedPromptTokens: 1000 }, 'settled', 'official', 'deepseek-v4-pro');
+    emit('2026-12-25T11:00', {}, 'provisional');
+    emit('2026-12-25T11:00', {}, 'settled', 'custom');
+    emit('2026-12-25T11:00', {}, 'settled', 'official', 'unknown');
+    const { overview, events } = store.export(s, 0);
+    const prices = events.filter(x => x.kind === 'provider.finished').map(x => x.fields['price'] as TraceFields | null);
+    assert.equal(prices[0]?.['min'], 824000);
+    assert.equal(prices[1]?.['max'], 2040000);
+    assert.equal(prices[1]?.['min'], 40000);
+    assert.equal(prices[2]?.['max'], 824000);
+    assert.equal(prices[3]?.['max'], 217500);
+    assert.equal(prices[4]?.['min'], undefined);
+    assert.equal(prices[5], null);
+    assert.equal(prices[6], null);
+    assert.equal(overview.overall.settled, 6);
+    assert.equal(overview.overall.priced, 4);
+    assert.equal(overview.overall.injectedPrices, 1);
+    assert.equal(overview.overall.priceMinNanoCny, 1905500);
+    assert.equal(overview.overall.priceMaxNanoCny, 3905500);
+    assert.equal(overview.purposes.answer.priceMaxNanoCny, 3905500);
+  } finally { store.close(); }
+});

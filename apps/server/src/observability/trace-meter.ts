@@ -5,6 +5,7 @@ const empty = (): Mutable => ({
   modelCalls: 0, attempts: 0, dispatches: 0, terminals: 0, retries: 0, sdkRetries: 0,
   unresolvedDispatches: 0, settled: 0, provisional: 0, missing: 0, conflicting: 0, pending: 0,
   notDispatched: 0, unobservedTransports: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0,
+  priced: 0, injectedPrices: 0, priceMinNanoCny: 0, priceMaxNanoCny: 0,
   provisionalTokens: 0, cachedPromptTokens: 0, reasoningTokens: 0, knownCacheCalls: 0,
   knownReasoningCalls: 0, inputOverReserve: 0, durationMs: 0, nonStopFinishes: 0,
 });
@@ -20,6 +21,7 @@ export function meterPayload(kind: TraceKind, fields: TraceFields): TraceFields 
     case 'provider.finished': return {
       terminal: fields['validTerminal'] === true, finish: fields['finish'] ?? null, usage: fields['usage'] ?? null,
       state: fields['usageState'] ?? null, reserve: fields['reserve'] ?? null,
+      price: fields['price'] ?? null,
       duration: fields['elapsedMs'] ?? null, dispatches: fields['dispatches'] ?? null,
     };
     default: return null;
@@ -70,6 +72,15 @@ class Counter {
           case 'notDispatched': this.total.notDispatched++; break;
           case 'settled': {
             this.total.settled++;
+            const price = (fields['price'] ?? {}) as TraceFields;
+            const low = price['min'], high = price['max'];
+            if (typeof low === 'number' && typeof high === 'number' && low >= 0 && high >= low
+              && Number.isSafeInteger(this.total.priceMinNanoCny + low) && Number.isSafeInteger(this.total.priceMaxNanoCny + high)) {
+              this.total.priced++;
+              if (price['injected']) this.total.injectedPrices++;
+              this.total.priceMinNanoCny += low;
+              this.total.priceMaxNanoCny += high;
+            }
             this.total.promptTokens += n(usage['promptTokens']);
             this.total.completionTokens += n(usage['completionTokens']);
             this.total.totalTokens += n(usage['totalTokens']);
