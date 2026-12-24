@@ -12,11 +12,13 @@ globalThis.fetch = async () => { throw new Error('No ambient network in verifica
 async function main() {
   const args = process.argv.slice(2);
   const offline = args.includes('--offline');
-  const suites = args.filter(arg => arg.startsWith('--suite='));
-  const suite = suites[0]?.slice('--suite='.length) ?? 'core';
-  if (args.length !== Number(offline) + suites.length || suites.length > 1
-      || (suite !== 'core' && suite !== 'pilot' && suite !== 'baseline')) {
-    console.error('Usage: verify-real-api.ts [--offline] [--suite=core|pilot|baseline]');
+  const selectors = args.filter(arg => arg !== '--offline');
+  const arg = selectors[0] ?? '--suite=core';
+  const suite = arg.startsWith('--recheck=') ? { recheck: arg.slice('--recheck='.length).split(',') }
+    : arg.startsWith('--suite=') ? arg.slice('--suite='.length) : 'invalid';
+  if (args.length !== Number(offline) + selectors.length || selectors.length > 1
+      || (typeof suite === 'string' && suite !== 'core' && suite !== 'pilot' && suite !== 'baseline')) {
+    console.error('Usage: verify-real-api.ts [--offline] [--suite=core|pilot|baseline | --recheck=id1,id2]');
     process.exitCode = 1;
     return;
   }

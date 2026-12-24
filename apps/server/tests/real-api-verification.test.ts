@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { ApprovalRequest, ProviderRequest } from '@helmharness/runtime';
 import { baselineCases, coreCase, toolsFor } from '../../../scripts/eval/cases.ts';
-import { matchesAnswer, matchesEdit } from '../../../scripts/eval/grade.ts';
+import { selectTasks } from '../../../scripts/eval/suite.ts';
+import { answerClass, matchesAnswer, matchesEdit } from '../../../scripts/eval/grade.ts';
 import { replayTransport } from '../../../scripts/eval/replay.ts';
 import { fullProfilePreview, runCase } from '../../../scripts/eval/run-case.ts';
 import { Budget, estimateCny, guardedProvider, limits, origin, stats, type Call } from '../../../scripts/eval/transport.ts';
@@ -174,6 +175,36 @@ test('fake success, out-of-profile writes and an unapproved edit cannot pass by 
   assert.equal(rejected.metrics.denials, 1);
   assert.ok(rejected.failures.includes('unapproved_change'));
   assert.ok(rejected.failures.includes('workspace_mismatch'));
+});
+
+test('recheck caps the core at four, extends selected tasks to six and rejects broad or invalid selection', () => {
+  const plan = selectTasks({ recheck: 'edit_port,inventory_delta,bounded_read,edit_duplicate,compact_constraint,csv_filter_sum'.split(',') });
+  const budget = new Budget('real_model', plan.length + 1, true);
+  assert.equal(budget.maxRequests, 40);
+  assert.equal(budget.limitFor('core'), 4);
+  assert.throws(() => budget.admit(4, 'core'), /request_limit/);
+  assert.throws(() => new Budget('real_model', 8, true));
+  for (const ids of [[], ['core'], ['edit_port', 'edit_port'], baselineCases().map(t => t.id)]) {
+    assert.throws(() => selectTasks({ recheck: ids }));
+  }
+  const delta = plan.find(t => t.id === 'inventory_delta')!;
+  assert.equal(answerClass(delta, '**-18**'), 'decoration');
+  assert.equal(answerClass(delta, '18'), 'reversed_sign');
+  assert.equal(answerClass(delta, '−18'), 'numeric_format');
+  assert.equal(matchesAnswer(delta, '**-18**'), false);
+});
+
+test('discovery before compression is legal and consumes one extra step, never a free retry', async () => {
+  const fixture = baselineCases().find(t => t.id === 'compact_constraint')!;
+  const task = { ...fixture, replay: [{ name: 'list', input: {} }, ...fixture.replay] };
+  const limited = await runCase(task, new Budget('offline_replay', 2));
+  assert.deepEqual(limited.failures, ['insufficient_continuation_steps']);
+  assert.equal(limited.calls.length, 3);
+  const extended = await runCase(task, new Budget('offline_replay', 2, true));
+  assert.deepEqual(extended.failures, []);
+  assert.equal(extended.calls.length, 5);
+  assert.equal(extended.checkpoint?.cutIndex, 6);
+  assert.deepEqual(extended.metrics.tools, ['list', 'read_file']);
 });
 
 test('twenty distinct fixtures run through real tools, expected denial, restart, memory and scope checks', async () => {

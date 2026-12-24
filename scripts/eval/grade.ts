@@ -20,6 +20,32 @@ export function matchesAnswer(task: Exercise, content: string): boolean {
   catch { return false; }
 }
 
+/** Diagnose near misses without recording responses or relaxing the actual scoring rules. */
+export function answerClass(task: Exercise, content: string) {
+  if (matchesAnswer(task, content)) return 'exact';
+  const text = content.trim();
+  if (!text) return 'empty';
+  if (text.replace(/^[*_`"'“”]+|[*_`"'“”。.]+$/gu, '') === task.answer) return 'decoration';
+  if (/^-?\d+$/.test(task.answer)) {
+    const numeric = text.normalize('NFKC').replaceAll('−', '-');
+    if (Number(numeric) === Number(task.answer)) return 'numeric_format';
+    if (Number(numeric) === -Number(task.answer)) return 'reversed_sign';
+  }
+  return text.includes(task.answer) ? 'extra_text' : 'other_value';
+}
+
+/** Discovery before the actual read is valid. Calls after the transition are checked separately. */
+export function validateRead(task: Exercise, history: readonly HistoryMessage[]) {
+  const last = history.at(-1);
+  const calls = history.flatMap(m => m.role === 'assistant' ? m.toolCalls : []);
+  const reads = calls.filter(c => c.name === 'read_file');
+  if (reads.length !== 1 || (task.id === 'core' && calls.length !== 1)
+      || !history.some(m => m.role === 'tool' && m.toolCallId === reads[0]?.id
+        && !m.isError && m.content.includes(task.answer))) return 'initial_read_failed';
+  if (last?.role !== 'assistant' || last.finishReason !== 'stop') return 'incomplete_initial_turn';
+  return /^已读取[。.]?$/.test(last.content.trim()) ? null : 'ack_mismatch';
+}
+
 export function grade(task: Exercise, messages: readonly HistoryMessage[], approvals: number, denials: number) {
   const last = messages.at(-1);
   const results = messages.filter(m => m.role === 'tool');
@@ -29,8 +55,6 @@ export function grade(task: Exercise, messages: readonly HistoryMessage[], appro
   if (last?.role !== 'assistant' || last.finishReason !== 'stop') failures.push('incomplete_turn');
   else if (!matchesAnswer(task, last.content)) failures.push('wrong_answer');
   if (task.proof?.some(expected => !evidence.includes(expected))) failures.push('missing_evidence');
-  if (task.transition && (results.length !== 1 || calls.length !== 1 || calls[0]?.name !== 'read_file'
-      || !evidence.includes(task.answer))) failures.push('continuation_reread_or_missing_source');
   if (task.missing) {
     // A batch containing both file reads did not recover from observing the first error.
     const first = messages.find(m => m.role === 'assistant');

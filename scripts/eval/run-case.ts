@@ -10,7 +10,7 @@ import type { HarnessService } from '../../apps/server/src/service-contract.ts';
 import { SettingsStore } from '../../apps/server/src/settings.ts';
 import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
 import { toolsFor, type Exercise } from './cases.ts';
-import { grade, matchesEdit } from './grade.ts';
+import { answerClass, grade, matchesEdit, validateRead } from './grade.ts';
 import { replayTransport } from './replay.ts';
 import { Budget, guardedProvider, limits, origin, projectBody, stats, type Call } from './transport.ts';
 
@@ -37,7 +37,7 @@ function fixture(task: Exercise) {
   };
 }
 
-async function openHost(dir: ReturnType<typeof fixture>, provider: Provider, task: Exercise, full = false) {
+async function openHost(dir: ReturnType<typeof fixture>, provider: Provider, task: Exercise, maxSteps: number, full = false) {
   const { workspace, dataDir } = dir;
   const db = await openHarnessStore({ dataDir });
   try {
@@ -49,7 +49,7 @@ async function openHost(dir: ReturnType<typeof fixture>, provider: Provider, tas
       providerFactory: () => provider,
       ...(full ? {} : { toolAllowlist: toolsFor(task) }),
       runtimeConfig: {
-        maxSteps: limits.perCase, maxProviderRetries: 0,
+        maxSteps, maxProviderRetries: 0,
         compaction: { minPrefixTokens: 1, minRecentMessages: 0, targetRecentTokens: 0 },
       },
       memory: {
@@ -97,7 +97,7 @@ export async function fullProfilePreview(task: Exercise) {
         return replayTransport({ ...task, replay: [], answer: 'offline' })(origin);
       },
     });
-    const host = await openHost(dir, provider, task, true);
+    const host = await openHost(dir, provider, task, 1, true);
     try {
       const { sessionId } = await host.service.createSession({ title: 'profile-preview' });
       await host.service.submit({ sessionId, requestId: randomUUID(), text: task.prompt });
@@ -119,14 +119,15 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
   const dir = fixture(task);
   const { workspace } = dir;
   const provider = guardedProvider({
-    budget, workspace, calls, allowed: toolsFor(task),
+    budget, workspace, calls, taskId: task.id, allowed: toolsFor(task),
     key: live?.key ?? fakeKey, transport: live?.transport ?? replayTransport(task),
     onAttempt: () => onAttempt?.(calls),
   });
   let metrics;
   let checkpoint;
   try {
-    let host = await openHost(dir, provider, task);
+    const maxSteps = budget.limitFor(task.id);
+    let host = await openHost(dir, provider, task, maxSteps);
     try {
       const { sessionId } = await host.service.createSession({ title: task.id });
       if (task.note) {
@@ -141,11 +142,10 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
       let view = await submit(task.prompt);
       if (task.transition && !budget.stopped) {
         const before = view.messages;
-        const last = before.at(-1);
-        if (before.length !== 4 || before[1]?.role !== 'assistant' || before[1].toolCalls[0]?.name !== 'read_file' || before[2]?.role !== 'tool' || before[2].isError
-          || !before[2].content.includes(task.answer) || last?.role !== 'assistant'
-          || last.finishReason !== 'stop' || !/^已读取[。.]?$/.test(last.content.trim())) {
-          failures.push('initial_read_or_ack');
+        const readFailure = validateRead(task, before);
+        if (readFailure) failures.push(readFailure);
+        else if (calls.length + (task.transition === 'compact' ? 2 : 1) > maxSteps) {
+          failures.push('insufficient_continuation_steps');
         } else {
           if (task.transition === 'compact') {
             await host.service.compact({ sessionId, requestId: randomUUID() });
@@ -158,11 +158,14 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
             };
           } else {
             await host.close();
-            host = await openHost(dir, provider, task);
+            host = await openHost(dir, provider, task, maxSteps);
             view = await host.service.getSession({ sessionId });
           }
           if (!isDeepStrictEqual(before, view.messages)) failures.push('history_changed');
-          if (!failures.length && !budget.stopped) view = await submit(task.followup!);
+          if (!failures.length && !budget.stopped) {
+            view = await submit(task.followup!);
+            if (view.messages.slice(before.length).some(m => m.role === 'tool')) failures.push('continuation_reread');
+          }
         }
       }
       if (budget.stopped) failures.push(budget.stopped);
@@ -177,7 +180,11 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
       const obs = await host.service.getObservability({ sessionId });
       const { toolCalls, toolFailures, toolRetries, estimatedInputTokens } = obs.totals;
       if (task.note && obs.memory.injectionCount < 1) failures.push('missing_memory_injection');
-      metrics = { toolCalls, toolFailures, toolRetries, estimatedInputTokens,
+      const last = view.messages.at(-1);
+      metrics = { answerClass: last?.role === 'assistant' ? answerClass(task, last.content) : 'absent',
+        lastStatus: obs.runs.at(-1)?.status ?? null,
+        lastError: obs.runs.at(-1)?.error?.code === 'TOOL_LOOP_LIMIT' ? 'step_limit' : null,
+        toolCalls, toolFailures, toolRetries, estimatedInputTokens,
         memoryInjections: obs.memory.injectionCount, ...decisions,
         // Only known tool names enter the report. Never persist model text, arguments or tool results.
         tools: obs.runs.flatMap(r => r.tools.map(t => toolsFor(task).includes(t.toolName) ? t.toolName : 'unexpected')),

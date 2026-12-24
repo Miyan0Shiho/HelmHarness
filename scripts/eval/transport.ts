@@ -31,21 +31,27 @@ type Transport = typeof globalThis.fetch;
 export class Budget {
   readonly mode: Mode;
   readonly maxRequests: number;
+  readonly taskLimit: number;
   attempts = 0;
   estimatedPeakCny = 0;
   stopped: string | null = null;
 
-  constructor(mode: Mode, cases: number) {
+  constructor(mode: Mode, cases: number, recheck = false) {
     if (!Number.isInteger(cases) || cases < 1 || cases > limits.maxCases) throw new Error('Invalid case count');
     this.mode = mode;
-    this.maxRequests = cases * limits.perCase;
+    if (recheck && (cases < 2 || cases > 7)) throw new Error('Recheck requires one to six tasks');
+    this.taskLimit = recheck ? 6 : limits.perCase;
+    this.maxRequests = limits.perCase + (cases - 1) * this.taskLimit;
   }
   stop(reason: string): never {
     this.stopped ??= reason;
     throw new Error(this.stopped);
   }
-  admit(caseCalls: number) {
-    if (this.stopped || caseCalls >= limits.perCase || this.attempts >= this.maxRequests) {
+  limitFor(id: string) {
+    return id === 'core' ? limits.perCase : this.taskLimit;
+  }
+  admit(caseCalls: number, id = 'core') {
+    if (this.stopped || caseCalls >= this.limitFor(id) || this.attempts >= this.maxRequests) {
       this.stop('request_limit');
     }
     this.attempts++;
@@ -101,7 +107,7 @@ export function projectBody(body: string, workspace: string) {
 }
 
 export function guardedProvider(options: {
-  budget: Budget; calls: Call[]; allowed: readonly string[]; workspace: string;
+  budget: Budget; calls: Call[]; taskId?: string; allowed: readonly string[]; workspace: string;
   transport: Transport; key: string; onAttempt?: () => void;
 }): Provider {
   const { budget, calls, allowed, workspace, key, transport } = options;
@@ -119,7 +125,7 @@ export function guardedProvider(options: {
     if (Buffer.byteLength(body) > limits.bytes) budget.stop('body_limit');
     const { names, sizes } = stats(body);
     if (names.some(name => !allowed.includes(name))) budget.stop('unexpected_tool');
-    budget.admit(calls.length);
+    budget.admit(calls.length, options.taskId);
     const call: Call = { ...sizes, status: null, elapsedMs: 0, usage: null, estimatedPeakCny: null };
     calls.push(call);
     options.onAttempt?.();

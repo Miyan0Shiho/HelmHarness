@@ -3,15 +3,26 @@ import { reportFile, revision, saveReport } from './evidence.ts';
 import { fullProfilePreview, runCase, type LiveInput } from './run-case.ts';
 import { Budget, limits, model, origin, pricing, type Call } from './transport.ts';
 
-export type Suite = 'core' | 'pilot' | 'baseline';
+export type Suite = 'core' | 'pilot' | 'baseline' | { recheck: readonly string[] };
+
+export function selectTasks(suite: Suite) {
+  const all = baselineCases();
+  if (typeof suite === 'string') return all.slice(0, { core: 0, pilot: 3, baseline: 20 }[suite]);
+  const ids = new Set(suite.recheck);
+  const selected = all.filter(task => ids.has(task.id));
+  if (!ids.size || ids.size > 6 || ids.size !== suite.recheck.length || selected.length !== ids.size) {
+    throw new Error('Choose one to six distinct baseline task IDs');
+  }
+  return selected;
+}
 
 export async function runSuite(suite: Suite, live?: LiveInput) {
   const mode = live ? 'real_model' : 'offline_replay';
   const core = coreCase();
-  const tasks = [core, ...baselineCases().slice(0, { core: 0, pilot: 3, baseline: 20 }[suite])];
-  const budget = new Budget(mode, tasks.length);
+  const tasks = [core, ...selectTasks(suite)];
+  const budget = new Budget(mode, tasks.length, typeof suite !== 'string');
   const rev = revision();
-  const path = reportFile(mode + '-' + suite, rev);
+  const path = reportFile(mode + '-' + (typeof suite === 'string' ? suite : 'recheck'), rev);
   const startedAt = new Date().toISOString();
   const results: Awaited<ReturnType<typeof runCase>>[] = [];
   const preview = await fullProfilePreview(core);
@@ -34,7 +45,7 @@ export async function runSuite(suite: Suite, live?: LiveInput) {
     };
     saveReport(path, {
       schemaVersion: 1, ...rev, startedAt, updatedAt: new Date().toISOString(), mode, suite,
-      origin, model, reasoningEffort: 'low', limits: { ...limits, maxRequests: budget.maxRequests },
+      origin, model, reasoningEffort: 'low', limits: { ...limits, perCase: budget.taskLimit, coreRequests: limits.perCase, maxRequests: budget.maxRequests },
       pricing, offlineFullProfile: preview, summary, current, results,
     });
     return summary;
