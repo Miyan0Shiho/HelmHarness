@@ -57,6 +57,9 @@ export function cleanGrant(grant: TraceReviewGrant | undefined, now: number, ttl
  * Repeated manifests contain opaque references. The optional dictionary is separately expirable. */
 export function encoderFor(key: Buffer, grant: TraceReviewGrant | undefined, evidence: Map<string, TraceEvidence>): EvidenceEncoder {
   const ref = (value: string) => fingerprint(key, value);
+  // A policy revision or lease extension must not reuse prior evidence.
+  // The catalog proves exactly which labels were searched, even on a miss.
+  let catalog: string | undefined;
   return {
     ref,
     tool(name) { return knownTools.has(name) ? name : ref(name); },
@@ -67,6 +70,15 @@ export function encoderFor(key: Buffer, grant: TraceReviewGrant | undefined, evi
       if (!grant || value.length === 0 || category === 'error' || category === 'attachment') {
         return { ...base, state: 'not_captured' };
       }
+      if (!catalog) {
+        catalog = ref('catalog\0' + JSON.stringify(grant));
+        evidence.set(catalog, {
+          version: catalog, expiresAt: grant.expiresAt, tags: [], clipped: false,
+          markers: (grant.markers ?? []).map(({ label, literal }) => ({
+            label, chars: literal.length, literalId: ref('literal\0' + literal),
+          })),
+        });
+      }
       const publicText = publicClasses.has(category) && grant.publicText?.includes(value) ? value : undefined;
       const tags = [];
       let clipped = false;
@@ -75,19 +87,18 @@ export function encoderFor(key: Buffer, grant: TraceReviewGrant | undefined, evi
         while ((start = value.indexOf(literal, start)) !== -1) {
           if (tags.length >= 256) { clipped = true; break; }
           tags.push({ label, start, end: start + literal.length });
-          start += literal.length;
+          start += 1; // Include overlapping occurrences in half-open UTF-16 ranges.
         }
         if (clipped) break;
       }
-      if (!tags.length && publicText === undefined) return { ...base, state: 'redacted' };
-      const previous = evidence.get(version);
-      if (!previous || publicText !== undefined) {
-        evidence.set(version, {
-          version, expiresAt: grant.expiresAt, tags, clipped,
-          ...(publicText !== undefined ? { publicText } : {}),
-        });
-      }
-      return { ...base, state: clipped ? 'truncated' : publicText !== undefined ? 'reviewed' : 'positions' };
+      if (!tags.length && publicText === undefined) return { ...base, catalog, state: 'redacted' };
+      // The same text could also occur in a category ineligible for public text.
+      const detail = ref(catalog + ':' + version + (publicText === undefined ? ':tags' : ':text'));
+      if (!evidence.has(detail)) evidence.set(detail, {
+        version: detail, contentVersion: version, expiresAt: grant.expiresAt, tags, clipped,
+        ...(publicText !== undefined ? { publicText } : {}),
+      });
+      return { ...base, catalog, detail, state: clipped ? 'truncated' : publicText !== undefined ? 'reviewed' : 'positions' };
     },
   };
 }
@@ -105,8 +116,9 @@ export function checkFields(value: TraceField, versions: Set<string>, depth = 0)
   }
   if (typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) throw new Error('Invalid trace value');
   const data = value as TraceFields;
+  if (versionPattern.test(String(data['catalog']))) versions.add(String(data['catalog']));
   if (['positions', 'reviewed', 'truncated'].includes(String(data['state'])) && versionPattern.test(String(data['version']))) {
-    versions.add(String(data['version']));
+    versions.add(String(data['detail'] ?? data['version'])); // v1 before scoped references
   }
   for (const [name, field] of Object.entries(data)) {
     if (forbidden.test(name) || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) throw new Error('Unsafe trace key');

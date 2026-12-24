@@ -8,10 +8,10 @@ const option = process.argv.find(arg => arg.startsWith('--trace-dir='));
 const root = option ? resolve(option.slice('--trace-dir='.length)) : null;
 
 /** Explicitly allow only synthetic positions for the selected fixture session. */
-export function fixtureReview(sessionId: string, markers: readonly string[], publicText: readonly string[] = []): TraceOptions {
+export function fixtureReview(sessionId: string, markers: readonly (string | { readonly label: string; readonly literal: string })[], publicText: readonly string[] = []): TraceOptions {
   return { review: {
     sessionId, expiresAt: Date.now() + 60 * 60 * 1000,
-    markers: markers.map(literal => ({ label: literal, literal })), publicText,
+    markers: markers.map(item => typeof item === 'string' ? { label: item, literal: item } : item), publicText,
   } };
 }
 

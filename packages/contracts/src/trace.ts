@@ -106,7 +106,10 @@ export interface TracePage {
 
 /** Only host-preapproved literal excerpts and label locations. Never executable. */
 export interface TraceEvidence {
+  /** Storage reference scoped to a consent lease. contentVersion ties back to a redacted descriptor. */
   readonly version: string;
+  readonly contentVersion?: string;
+  readonly markers?: readonly { readonly label: string; readonly chars: number; readonly literalId: string }[];
   readonly tags: readonly { readonly label: string; readonly start: number; readonly end: number }[];
   readonly publicText?: string;
   readonly expiresAt: number;

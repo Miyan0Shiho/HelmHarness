@@ -194,7 +194,7 @@ async function memoryProbe(dir: Dir) {
     },
   };
   const sessionId = randomUUID();
-  const host = await openHost(dir, provider, { ...sample, note: marker }, 3, false, undefined, fixtureReview(sessionId, [marker]));
+  const host = await openHost(dir, provider, { ...sample, note: marker }, 3, false, undefined, fixtureReview(sessionId, [marker, { label: 'PROJECT-RULE', literal: 'Read the example file carefully.' }]));
   try {
     const { run, events } = await exercise(host.service, sessionId);
     saveTrace('memory', await host.service.exportTrace({ sessionId }), { marker, visible, project });

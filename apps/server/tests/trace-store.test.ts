@@ -98,7 +98,8 @@ test('review requires predeclared literals, task scope and a live lease, with in
       }));
     }
     const data = store.export(s, 0);
-    assert.equal(data.evidence.length, 2);
+    assert.equal(data.evidence.filter(x => !x.markers).length, 2);
+    assert.deepEqual(data.evidence.flatMap(x => (x.markers ?? []).map(m => m.label)), ['REF_006']);
     assert.equal(data.evidence.find(t => t.publicText)?.publicText, 'public facts');
     assert.deepEqual(data.evidence.flatMap(t => t.tags), [{ label: 'REF_006', start: 2707, end: 2714 }]);
     for (const forbidden of [secret, privatePath, 'private memory']) assert.ok(!JSON.stringify(data).includes(forbidden));
@@ -113,6 +114,37 @@ test('review requires predeclared literals, task scope and a live lease, with in
     assert.equal(store.export(s, 0).events.length, 0);
     assert.equal(store.export(other, 0).events.length, 1);
   } finally { store.close(); }
+});
+
+test('a later review does not inherit text, markers or expiration from a different consent lease', () => {
+  const dir = sandbox();
+  const content = 'aaaa public';
+  let now = 50_000;
+  const record = (store: TraceStore) => store.record(s, 'model.requested', e => ({
+    content: e.text('user', content), instructions: e.text('instructions', content),
+  }));
+  const first = new TraceStore(dir, { now: () => now, review: { ...s, expiresAt: 60_000,
+    markers: [{ label: 'A', literal: 'aaa' }], publicText: [content] } });
+  start(first);
+  record(first);
+  const a = first.export(s, 0);
+  assert.equal(a.evidence.filter(x => x.publicText).length, 1);
+  assert.deepEqual(a.evidence.find(x => x.publicText)?.tags.map(t => t.start), [0, 1]);
+  first.close();
+  const second = new TraceStore(dir, { now: () => now, review: { ...s, expiresAt: 70_000,
+    markers: [{ label: 'B', literal: 'bbb' }] } });
+  try {
+    record(second);
+    const b = second.page({ ...s, after: a.manifest.through }, 0);
+    assert.equal(b.evidence.length, 1);
+    assert.deepEqual(b.evidence[0]!.markers?.map(m => m.label), ['B']);
+    assert.equal((b.events[0]!.fields['content'] as TraceFields)['state'], 'redacted');
+    now = 65_000;
+    const retained = second.export(s, 0);
+    assert.equal(retained.evidence.length, 1);
+    assert.ok(!JSON.stringify(retained).includes(content));
+    assert.ok(retained.overview.gaps.includes('expired'));
+  } finally { second.close(); }
 });
 
 test('fixed high water pages isolate concurrent runs, retain order, and export a verifiable projection', () => {
