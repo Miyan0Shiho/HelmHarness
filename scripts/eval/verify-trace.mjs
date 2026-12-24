@@ -14,7 +14,7 @@ const index = json(join(sealed, 'index.json'));
 const result = { indexHash, restricted: index.restricted, checks: 0, errors: [], cases: [] };
 const refs = tags => tags.filter(k => /^REF_\d{3}$/.test(k)).sort();
 const sorted = list => [...list].sort((a, b) => a - b);
-function compareCase(id, label, d, c) {
+function compareCase(id, label, d, c, bundle) {
   const start = result.checks, errors = result.errors.length;
   const check = (key, actual, expected = true) => {
     result.checks++;
@@ -97,6 +97,69 @@ function compareCase(id, label, d, c) {
       check('removed position ' + clip.history, clip.removed.filter(t => t.label.startsWith('REF_')).map(t => t.start),
         received && received.offset >= c.maxResult ? [received.offset] : []);
     }
+  } else if (label.startsWith('handover-')) {
+    check('receipt waterline', d.gaps.filter(g => g !== 'position_limit'), []);
+    check('transports', t.dispatches, c.wire.length);
+    check('retry false positives', c.retries, 0);
+    check('turns', t.terminals, c.wire.filter(x => x.confirmed).length);
+    check('confirmed', t.totalTokens, c.wire.reduce((n, w) => n + (w.confirmed ? w.tokens : 0), 0));
+    check('provisional', t.provisionalTokens, c.wire.reduce((n, w) => n + (!w.confirmed ? w.tokens : 0), 0));
+    check('no extra requests', d.duplicate[0]?.laterStartsInRun, c.duplicate);
+    check('approval count', n.approvals, c.approvals.length);
+    check('committed file count', n.effects, c.expectedWrites);
+    check('every tool accounted', n.receipts, n.proposed);
+    const closed = d.boundaries.find(b => b.stage === 'closed');
+    const resumed = d.boundaries.find(b => b.stage === 'open' && b.seq > closed.seq);
+    check('resume point', [resumed.cursor, resumed.checkpoint], [closed.cursor, closed.checkpoint]);
+    check('separate owner', resumed.process !== closed.process);
+    const detail = new Map(bundle.evidence.map(item => [item.version, item]));
+    const events = new Map(bundle.events.map(e => [e.traceSeq, e]));
+    for (const [i, w] of c.wire.entries()) {
+      const item = q[i], attempt = item.tries[0], sent = attempt.dispatches[0];
+      check('boundary ' + (i + 1), sent.route, 'replay');
+      check('purpose ' + (i + 1), item.purpose, w.purpose);
+      check('bytes ' + (i + 1), sent.bytes, w.bytes);
+      check('roles ' + (i + 1), events.get(item.wire).fields.messages.map(m => m.role), w.roles);
+      check('presence ' + (i + 1), item.visible, w.labels);
+      check('uncertainty ' + (i + 1), item.unavailable, []);
+      check('tokens ' + (i + 1), attempt.tokens, w.tokens);
+      check('confirmation ' + (i + 1), attempt.terminal, w.confirmed);
+    }
+    const writes = actions.filter(a => a.tool === 'write_file');
+    check('write attempts', writes.length, c.approvals.length);
+    for (const [i, decision] of c.approvals.entries()) {
+      const a = writes[i], denied = decision.decision === 'deny';
+      check('approval result ' + i, a.approval, denied ? 'denied' : 'approved');
+      check('prepared target ' + i, a.path, [decision.target]);
+      check('admission ' + i, !!a.entered, !denied);
+      check('change count ' + i, a.changes.length, denied ? 0 : 1);
+      if (!denied) {
+        const change = a.changes[0];
+        const contents = c.stages[decision.stage - 1].paths[decision.target];
+        check('byte length ' + i, change.bytes, Buffer.byteLength(contents));
+        check('same as intended ' + i, change.match);
+        check('reviewed disk observation ' + i, detail.get(change.artifact)?.publicText, contents);
+        check('reviewed decision ' + i, contents, decision.body);
+      } else check('non-invocation ' + i, a.disk, 'no_invocation');
+    }
+    if (c.complete) {
+      check('two compactions', n.storedCompactions, 2);
+      check('archive timeline', d.markers.find(m => m.label === 'VOL-T9Q4').spans.map(s => [s.first, s.transition]),
+        [[1, 'absent'], [3, 'seen'], [8, 'lost'], [12, 'restored'], [15, 'lost'], [18, 'restored']]);
+      check('no candidate', Object.hasOwn(c.stages.at(-1).paths, 'candidate.md'), false);
+      check('actual final', JSON.parse(c.stages.at(-1).paths['final.json']), {
+        ready: ['ATLAS', 'BIRCH', 'COVE', 'EMBER', 'FJORD'], hold: ['DUNE'], archive: 'VOL-T9Q4',
+        desk: 'LAMP-63', candidate_saved: false,
+      });
+    } else {
+      const failure = q.at(-1).tries.at(-1);
+      check('tool fragment', failure.slots[0]?.tool, 'write_file');
+      check('empty arguments', failure.slots[0]?.argumentChars, 0);
+      check('failure', failure.issue, 'missing_arguments');
+      check('no downstream execution', actions.some(a => a.seq > q.at(-1).seq), false);
+      check('only earlier file', Object.keys(c.stages.at(-1).paths), ['matrix.csv']);
+      check('unchanged after denial', c.stages.at(-1).paths['matrix.csv'] === c.stages[0].paths['matrix.csv'], c.denyUpdate);
+    }
   } else if (label.startsWith('fork-')) {
     check('inherited', d.inherited);
     check('no new requests', t.attempts, c.additionalRequests);
@@ -169,7 +232,7 @@ for (const item of index.cases) {
   assert.equal(sha(bytes), item.result);
   assert.equal(item.sourceHash, sha256);
   assert.equal(sha(read(join(batch, 'evidence', item.id))), sha256);
-  compareCase(item.id, label, JSON.parse(bytes), control);
+  compareCase(item.id, label, JSON.parse(bytes), control, json(join(batch, 'evidence', item.id)));
 }
 writeFileSync(destination, JSON.stringify(result, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
 console.log(JSON.stringify({ cases: result.cases.length, checks: result.checks, failed: result.errors.length,
