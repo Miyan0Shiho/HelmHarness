@@ -271,6 +271,49 @@ function compareCase(id, label, d, c, bundle) {
       check('opaque counter', last.usage.reasoningTokens, last.usage.completionTokens);
       check('incomplete business result', d.runs.at(-1).error, 'INCOMPLETE_RESPONSE');
     }
+  } else if (label.startsWith('release-')) {
+    check('two successful runs', d.runs.map(x => x.outcome), ['completed', 'completed']);
+    check('reopened same run', d.runs.map(x => x.run), c.verified.map(x => x.id));
+    check('reopen replay sends', d.duplicate.find(x => x.source === 'stored')?.laterStartsInRun, c.reopenExtra);
+    check('observed window', d.budgets[0].window, c.settings.window);
+    check('no capture gaps', d.gaps, []);
+    check('decision depth', d.runs[0].steps >= 24);
+    check('early user update', d.steering.length, 1);
+    check('first visible update', d.steering[0].q, c.traffic.findIndex(x => x.tags.includes('CHANGE') && x.kind === 'answer') + 1);
+    check('superseded prior read', n.superseded, 1);
+    check('not executed', actions.find(a => a.execution === 'superseded')?.entered, null);
+    check('requests', t.modelCalls, c.traffic.length);
+    check('local transport', d.workload.dispatches.replayed, c.traffic.length);
+    check('no price for custom end point', bundle.overview.overall.priced, 0);
+    check('synthetic units', t.totalTokens, c.traffic.reduce((sum, f) => sum + f.tokens, 0));
+    check('actions', n.proposed, c.traffic.filter(f => f.action).length);
+    check('one decision per write', n.approvals, c.decisions.length);
+    check('no inferred retry', n.denied, 1);
+    check('no denied work', actions.find(a => a.approval === 'denied')?.entered, null);
+    check('changed artifacts', n.effects, c.decisions.filter(e => e.decision === 'approve').length);
+    const inventory = d.files.find(f => f.labels.includes('inventory'));
+    check('each inventory version', inventory.versions.map(v => v.bytes), c.decisions.filter(x => x.path === 'inventory.csv').map(x => x.size));
+    check('same size, different file', inventory.versions[1].sameBytesDifferentVersion);
+    check('same args, different result', d.changedReads.filter(x => x.path.includes('P16')).length, 1);
+    check('no matching write observed', d.changedReads.find(x => x.path.includes('P16')).changedBetween, []);
+    check('covered local edit', d.changedReads.find(x => x.path.includes('inventory')).changedBetween, [inventory.versions.at(-1).seq]);
+    const root = d.markers.find(m => m.label === 'ROOT_FLOOR');
+    const late = q.find(v => v.tries[0]?.output?.includes('GATE')) ?? q.at(-1);
+    check('root in late request', late.visible.includes('ROOT_FLOOR'));
+    check('guard for true loss', root.answers.some(x => x.transition === 'lost'), c.mode === 'pressure');
+    check('recover in main prompt', root.answers.some(x => x.transition === 'restored'), c.mode === 'pressure');
+    check('summary count', n.summary, c.traffic.filter(f => f.kind === 'summary').length);
+    check('controlled compaction', c.mode === 'standard' ? n.storedCompactions === 0 : n.storedCompactions >= 2);
+    check('early fact clip', d.clips.filter(x => x.removed.some(v => v.label === 'ROOT_FLOOR')).length, c.mode === 'pressure' ? 1 : 0);
+    for (const [i, control] of c.traffic.entries()) {
+      const item = q[i], a = item.tries[0], sent = a.dispatches[0];
+      check('purpose ' + i, item.purpose, control.kind);
+      check('run ' + i, item.run, c.verified[control.stage - 1].id);
+      check('request size ' + i, sent.bytes, control.bytes);
+      check('marker projection ' + i, item.visible, control.tags);
+      check('usage ' + i, a.tokens, control.tokens);
+      check('no retry ' + i, [item.tries.length, a.dispatches.length], [1, 1]);
+    }
   } else if (label.startsWith('loss-')) {
     const { mode, short } = c;
     const noCapture = mode === 'disabled';

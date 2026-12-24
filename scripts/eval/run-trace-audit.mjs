@@ -48,7 +48,7 @@ function run(name, args, analyse = false) {
 
 console.log('Offline evidence directory ' + root);
 run('reader', ['--test', join(code, 'reader.test.mjs')]);
-for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission', 'loss']) {
+for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission', 'loss', 'release']) {
   run(script, [join(repo, 'scripts', 'eval', 'audit-' + script + '.ts'), '--trace-dir=' + captures,
     ...(script === 'handover' && packets ? ['--packets=' + resolve(packets)] : [])]);
 }
@@ -63,6 +63,7 @@ console.log('Sealed before checking labels ' + stamp.seal);
 run('compare', [join(repo, 'scripts', 'eval', 'verify-trace.mjs'), captures, sealed, checks, '--seal=' + stamp.seal]);
 const verdict = JSON.parse(readFileSync(checks));
 const labels = [
+  'release-standard', 'release-pressure', 'release-extended',
   ...['full', 'policy_request', 'policy_attempt', 'policy_dispatch', 'policy_finish', 'locked_proposal', 'evicted_prefix',
     'expired_details', 'corrupt_request', 'corrupt_finish', 'oversize_dispatch', 'disabled', 'expired_start', 'retained_usage']
     .map(n => 'loss-' + n),
@@ -81,6 +82,15 @@ const labels = [
 assert.deepEqual(verdict.cases.map(v => v.label).sort(), labels.sort(), 'Fixture coverage changed');
 assert.equal(verdict.errors.length, 0);
 assert.equal(verdict.indexHash, stamp.seal);
+for (const variant of ['standard', 'pressure', 'extended']) {
+  const target = join(source, verdict.cases.find(v => v.label === 'release-' + variant).id);
+  const proof = join(root, 'release-' + variant + '.json');
+  run('proof-' + variant, ['--permission', '--allow-fs-read=' + code, '--allow-fs-read=' + target, '--allow-fs-write=' + proof,
+    join(code, 'check-release.mjs'), target, proof], true);
+  const data = JSON.parse(readFileSync(proof));
+  assert.deepEqual([data.rows, data.exceptions.length, data.revisions.length, data.status], [34, 1, 1, 'RUNTIME_REVIEW']);
+  assert.equal(data.sourceHash, sha(readFileSync(target)));
+}
 if (historical) {
   const target = join(source, verdict.cases.find(v => v.label === 'historical-246').id);
   const proof = join(root, 'packing.json');
