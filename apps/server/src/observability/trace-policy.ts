@@ -85,22 +85,28 @@ export function encoderFor(key: Buffer, grant: TraceReviewGrant | undefined, evi
       const permitted = category === 'artifact' ? grant.publicArtifacts?.includes(value)
         : publicClasses.has(category) && grant.publicText?.includes(value);
       const publicText = permitted ? value : undefined;
-      const tags = [];
+      // Reserve a position for every distinct match first. A repeated early
+      // keyword must not hide the absence or existence of a later label.
+      const first = [];
+      const repeats = [];
       let clipped = false;
       for (const { label, literal } of grant.markers ?? []) {
-        let start = 0;
-        while ((start = value.indexOf(literal, start)) !== -1) {
-          if (tags.length >= 256) { clipped = true; break; }
-          tags.push({ label, start, end: start + literal.length });
-          start += 1; // Include overlapping occurrences in half-open UTF-16 ranges.
+        let start = value.indexOf(literal);
+        if (start < 0) continue;
+        first.push({ label, start, end: start + literal.length });
+        while ((start = value.indexOf(literal, start + 1)) !== -1) {
+          if (first.length + repeats.length >= 256) { clipped = true; break; }
+          repeats.push({ label, start, end: start + literal.length });
         }
-        if (clipped) break;
       }
+      if (first.length + repeats.length > 256) clipped = true;
+      const tags = first.concat(repeats.slice(0, 256 - first.length));
       if (!tags.length && publicText === undefined) return { ...base, catalog, state: 'redacted' };
       // The same text could also occur in a category ineligible for public text.
       const detail = ref(catalog + ':' + version + (publicText === undefined ? ':tags' : ':text'));
       if (!evidence.has(detail)) evidence.set(detail, {
         version: detail, contentVersion: version, expiresAt: grant.expiresAt, tags, clipped,
+        ...(clipped ? { completePresence: true } : {}),
         ...(publicText !== undefined ? { publicText } : {}),
       });
       return { ...base, catalog, detail, state: clipped ? 'truncated' : publicText !== undefined ? 'reviewed' : 'positions' };

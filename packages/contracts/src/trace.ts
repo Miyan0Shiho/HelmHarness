@@ -115,6 +115,8 @@ export interface TraceEvidence {
   readonly publicText?: string;
   readonly expiresAt: number;
   readonly clipped: boolean;
+  /** First occurrence retained for every matching label, despite a cap on repeated positions. */
+  readonly completePresence?: boolean;
 }
 export interface TraceBundle {
   readonly manifest: {

@@ -141,6 +141,21 @@ test('controlled artifacts require a separate exact allowlist, with no disclosur
   } finally { store.close(); }
 });
 
+test('a frequent tag cannot starve a later tag at the position limit', () => {
+  const store = new TraceStore(sandbox(), { review: { ...s, expiresAt: Date.now() + 60_000,
+    markers: [{ label: 'common', literal: 'big' }, { label: 'rare', literal: 'tail' }, { label: 'miss', literal: 'other' }] } });
+  try {
+    start(store);
+    store.record(s, 'model.requested', e => ({ value: e.text('user', 'big'.repeat(600) + 'tail') }));
+    const d = store.export(s, 0).evidence.find(x => x.clipped)!;
+    assert.equal(d.completePresence, true);
+    assert.equal(d.tags.length, 256);
+    assert.deepEqual(d.tags.find(x => x.label === 'rare'), { label: 'rare', start: 1800, end: 1804 });
+    assert.ok(!d.tags.some(x => x.label === 'miss'));
+    assert.equal(d.publicText, undefined);
+  } finally { store.close(); }
+});
+
 test('a later review does not inherit text, markers or expiration from a different consent lease', () => {
   const dir = sandbox();
   const content = 'aaaa public';

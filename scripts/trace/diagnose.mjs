@@ -53,24 +53,29 @@ function evidenceReader(bundle) {
     });
     const complete = catalog && !detail?.clipped && (value.state === 'redacted'
       || (detail && ['reviewed', 'positions'].includes(value.state)));
-    if (detail?.clipped) warnings.add('clipped_tags');
-    return { hits, checked: complete ? catalog : null, empty: false };
+    const allLabels = detail?.clipped && detail.completePresence === true && value.state === 'truncated'
+      && hits.length === detail.tags.length && detail.contentVersion === value.version;
+    if (detail?.clipped) warnings.add(allLabels ? 'position_limit' : 'clipped_tags');
+    return { hits, checked: complete ? catalog : null, membership: (complete || allLabels) ? catalog : null, empty: false };
   }
   const tags = value => uniq(inspect(value).hits.map(t => t.label));
   function scan(parts) {
     const hits = [];
-    let checked = eligible;
+    let checked = eligible, membership = eligible;
     let nonempty = false;
     for (const { content, ...source } of parts) {
       const data = inspect(content);
       if (data.empty) continue;
       nonempty = true;
       for (const tag of data.hits) hits.push({ ...tag, ...source, version: content.version });
+      if (!data.membership) membership = new Set();
+      else if (membership.size && data.membership.size !== dictionary.size)
+        membership = new Set([...membership].filter(label => data.membership.has(label)));
       const scope = data.checked;
       if (!scope) checked = new Set();
       else if (checked.size && scope.size !== dictionary.size) checked = new Set([...checked].filter(label => scope.has(label)));
     }
-    return { visible: uniq(hits.map(t => t.label)), hits, checked: nonempty ? checked : new Set() };
+    return { visible: uniq(hits.map(t => t.label)), hits, checked: nonempty ? checked : new Set(), membership: nonempty ? membership : new Set() };
   }
   return { labels, tags, inspect, scan, warnings };
 }
@@ -105,7 +110,7 @@ function makeRequests(events, reader) {
     const last = forwarded ?? lastDispatch;
     const sent = last && last.fields.format === 'chat_completions' ? reader.scan(messageParts(last)) : null;
     const scan = last ? sent ?? reader.scan([]) : projected;
-    const unavailable = labels.filter(label => !scan.checked.has(label) && !scan.visible.includes(label));
+    const unavailable = labels.filter(label => !scan.membership.has(label) && !scan.visible.includes(label));
     const starts = connected.filter(e => e.kind === 'provider.attempted');
     const tries = starts.map(start => {
       const entries = attempts.get(start.attemptId) ?? [];
@@ -308,7 +313,7 @@ function markerHistory(reader, requests, scans, clips, actions, summaries) {
     for (const r of requests) {
       const scan = scans.get(r.q);
       const matches = scan.hits.filter(t => t.label === label);
-      const status = matches.length ? 'seen' : !scan.checked.has(label) ? 'unknown' : 'absent';
+      const status = matches.length ? 'seen' : !scan.membership.has(label) ? 'unknown' : 'absent';
       const previous = spans.at(-1);
       if (previous?.status === status) { previous.last = r.q; continue; }
       const source = matches.slice(0, 4).map(m => {

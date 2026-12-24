@@ -75,6 +75,18 @@ test('unreviewed, expired, clipped or redefined labels never imply absence', () 
   assert.equal(diagnose(sample([hit], [catalog])).markers[0].spans[0].status, 'unknown');
 });
 
+test('a full presence pass can prove absence while clipped ranges still remain partial', () => {
+  const clipped = { ...hit, state: 'truncated', detail: ref(7) };
+  const index = { ...catalog, markers: [...catalog.markers, { label: 'MISS', chars: 5, literalId: ref(90) }] };
+  const entry = { ...detail, version: ref(7), clipped: true };
+  const a = diagnose(sample([clipped], [index, entry]));
+  const b = diagnose(sample([clipped], [index, { ...entry, completePresence: true }]));
+  assert.deepEqual(a.requests[0].unavailable, ['MISS']);
+  assert.deepEqual(b.requests[0].unavailable, []);
+  assert.ok(b.gaps.includes('position_limit'));
+  assert.equal(b.markers[1].spans[0].status, 'absent');
+});
+
 test('changing tool labels or approval events cannot fabricate an executed change', () => {
   const a = diagnose(sample());
   assert.equal(a.counts.executed, 0);
