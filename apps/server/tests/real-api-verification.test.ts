@@ -29,6 +29,8 @@ test('CLI fails closed before calling fetch for missing opt-in, invalid suite or
     ['', origin, '', 'disabled', 'nonexistent-credential'],
     ['1', origin, '', 'invalid API key', 'package.json'],
     ['1', origin, '--suite=unknown', 'Usage'],
+    ['1', origin, '--babi=4@21', 'Usage'],
+    ['1', origin, '--babi=0', 'Usage'],
     ['1', 'https://another.invalid', '', 'non-official'],
     ['1', origin + '/unknown', '', 'non-official'],
   ] as const) {
@@ -106,6 +108,30 @@ test('429, 5xx, redirect, offline and missing usage each halt after one transpor
     assert.equal(budget.attempts, 1);
     assert.equal(budget.stopped, status === 200 ? 'missing_usage' : status ? 'http_' + status : 'network_error');
     assert.ok(result.calls.every(c => !c.usage));
+  }
+});
+
+test('a 200 stream ending without a valid turn retains diagnostics but never reports a final charge', async () => {
+  for (const withUsage of [true, false]) {
+    const task = coreCase();
+    const budget = new Budget('real_model', 1);
+    const result = await runCase(task, budget, { key, transport: async () => {
+      const chunk = { choices: [{ index: 0, delta: { content: 'untrusted-partial' }, finish_reason: null }] };
+      const stream = new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+      return withUsage ? metered(stream) : stream;
+    } });
+    assert.equal(budget.stopped, 'provider_or_protocol_error');
+    assert.equal(result.calls.length, 1);
+    const call = result.calls[0]!;
+    assert.equal(call.status, 200);
+    assert.equal(call.usage, null);
+    assert.equal(call.estimatedPeakCny, null);
+    assert.equal(call.streamFailure?.code, 'provider_protocol');
+    assert.equal(call.streamFailure?.content, true);
+    assert.equal(call.streamFailure?.lastReportedUsage?.totalTokens, withUsage ? usage.total_tokens : undefined);
+    assert.ok(!JSON.stringify(result).includes('untrusted-partial'));
+    assert.throws(() => budget.admit(0));
   }
 });
 

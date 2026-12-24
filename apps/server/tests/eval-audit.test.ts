@@ -47,13 +47,13 @@ test('answer, fact IDs and JSON compliance are independent, supporting fact orde
 test('a correct answer is insufficient without all source lines and matching tool results', async () => {
   const repeated = { ...files, replay: [files.replay[0]!, files.replay[0]!] };
   const traces: Trace[] = [];
-  const result = await runCase(repeated, new Budget('offline_replay', 'babi'), undefined, undefined, t => traces.push(t));
+  const result = await runCase(repeated, new Budget('offline_replay', { pairs: 20 }), undefined, undefined, t => traces.push(t));
   assert.deepEqual(result.failures, ['incomplete_read']);
   assert.equal(traces[0]?.answerExact, true);
   assert.deepEqual(traces[0]?.babi?.covered, [1, 2]);
   assert.deepEqual(traces[0]?.warnings, ['duplicate_read', 'citation_not_observed']);
   const partial = { ...files, replay: [{ name: 'read_file', input: { path: 'early.txt', limit: 1 } }, files.replay[1]!] };
-  assert.deepEqual((await runCase(partial, new Budget('offline_replay', 'babi'))).failures, ['incomplete_read']);
+  assert.deepEqual((await runCase(partial, new Budget('offline_replay', { pairs: 20 }))).failures, ['incomplete_read']);
   const messages: HistoryMessage[] = [
     { role: 'assistant', content: '', reasoning: '', toolCalls: [
       { id: 'a', name: 'read_file', argumentsJson: '{"path":"early.txt"}' },
@@ -67,13 +67,13 @@ test('a correct answer is insufficient without all source lines and matching too
 test('duplicate reads are diagnosed even on a strict pass, with no change to the basic report', async () => {
   const task = { ...files, replay: [...files.replay, files.replay[0]!] };
   const traces: Trace[] = [];
-  const result = await runCase(task, new Budget('offline_replay', 'babi'), undefined, undefined, t => traces.push(t));
+  const result = await runCase(task, new Budget('offline_replay', { pairs: 20 }), undefined, undefined, t => traces.push(t));
   assert.ok(result.passed);
   assert.ok(!JSON.stringify(result).includes('picked up the cup'));
   assert.deepEqual(traces[0]?.warnings, ['duplicate_read']);
   assert.ok(traces[0]?.observations.includes('last_step'));
   assert.equal(traces[0]?.turns.length, 5);
-  const ref = await runCase(inline, new Budget('offline_replay', 'babi'));
+  const ref = await runCase(inline, new Budget('offline_replay', { pairs: 20 }));
   assert.ok(ref.passed);
   assert.equal(ref.calls[0]?.tools, 0);
   assert.equal(ref.calls.length, 1);
@@ -133,14 +133,18 @@ test('a baseline tail excludes completed cases without changing the original ste
 });
 
 test('paired cost ceiling includes core and inline arms, rejects invalid metering', () => {
-  const budget = new Budget('real_model', 'babi');
+  const budget = new Budget('real_model', { pairs: 20 });
   assert.equal(budget.maxRequests, 104);
+  assert.equal(new Budget('real_model', { pairs: 17 }).maxRequests, 89);
+  assert.throws(() => new Budget('real_model', { pairs: 0 }));
+  assert.throws(() => new Budget('real_model', { pairs: 21 }));
+  assert.throws(() => selectTasks({ babi: 1, fromTask: 21 }), /Invalid first category/);
   assert.equal(budget.limitFor(files.id), 4);
   assert.equal(budget.limitFor('core'), 4);
   assert.throws(() => budget.admit(1, inline.id), /request_limit/);
-  assert.throws(() => new Budget('real_model', 'babi', true));
+  assert.throws(() => new Budget('real_model', { pairs: 20 }, true));
   for (const hit of [-1, NaN, 0.5]) {
-    assert.throws(() => new Budget('real_model', 'babi').charge({} as Call,
+    assert.throws(() => new Budget('real_model', { pairs: 20 }).charge({} as Call,
       { promptTokens: 10, completionTokens: 10, totalTokens: 20, cachedPromptTokens: hit }), /invalid_usage/);
   }
 });

@@ -5,10 +5,14 @@ import { reportFile, revision, saveReport } from './evidence.ts';
 import { fullProfilePreview, runCase, type LiveInput } from './run-case.ts';
 import { Budget, limits, model, origin, pricing, type Call } from './transport.ts';
 
-export type Suite = 'core' | 'pilot' | 'baseline' | { recheck: readonly string[] } | { babi: number } | { baselineFrom: string };
+export type Suite = 'core' | 'pilot' | 'baseline' | { recheck: readonly string[] } | { babi: number; fromTask?: number } | { baselineFrom: string };
 
 export function selectTasks(suite: Suite) {
-  if (typeof suite === 'object' && 'babi' in suite) return babiBlock(suite.babi);
+  if (typeof suite === 'object' && 'babi' in suite) {
+    const first = suite.fromTask ?? 1;
+    if (!Number.isInteger(first) || first < 1 || first > 20) throw new Error('Invalid first category');
+    return babiBlock(suite.babi).slice(2 * (first - 1));
+  }
   const all = baselineCases();
   if (typeof suite === 'string') return all.slice(0, { core: 0, pilot: 3, baseline: 20 }[suite]);
   if ('baselineFrom' in suite) {
@@ -29,7 +33,7 @@ export async function runSuite(suite: Suite, live?: LiveInput, audit = false) {
   const core = coreCase();
   const tasks = [core, ...selectTasks(suite)];
   const paired = typeof suite === 'object' && 'babi' in suite;
-  const budget = new Budget(mode, paired ? 'babi' : tasks.length, typeof suite !== 'string' && 'recheck' in suite);
+  const budget = new Budget(mode, paired ? { pairs: (tasks.length - 1) / 2 } : tasks.length, typeof suite !== 'string' && 'recheck' in suite);
   const rev = revision();
   const label = typeof suite === 'string' ? suite : paired ? 'babi-' + suite.babi
     : 'recheck' in suite ? 'recheck' : 'baseline-tail';
@@ -48,6 +52,8 @@ export async function runSuite(suite: Suite, live?: LiveInput, audit = false) {
       notRun: tasks.slice(results.length).map(t => t.id),
       requests: budget.attempts, externalAttempts: live ? budget.attempts : 0,
       reportedUsage: usages.length,
+      missingUsage: live ? budget.attempts - usages.length : null,
+      meteredPeakCny: live && usages.length ? Number(budget.estimatedPeakCny.toFixed(8)) : null,
       inputTokens: complete ? usages.reduce((sum, u) => sum + u.promptTokens, 0) : null,
       cachedTokens: complete && usages.every(u => u.cachedPromptTokens !== undefined)
         ? usages.reduce((sum, u) => sum + u.cachedPromptTokens!, 0) : null,
@@ -58,7 +64,7 @@ export async function runSuite(suite: Suite, live?: LiveInput, audit = false) {
       schemaVersion: 1, ...rev, startedAt, updatedAt: new Date().toISOString(), mode, suite,
       ...(paired ? { dataset } : {}), ...(audit ? { traces: 'trace-<id>.json' } : {}),
       origin, model, reasoningEffort: 'low', limits: { ...limits, perCase: budget.taskLimit,
-        ...(paired ? { inlineRequests: 1, maxCases: 41 } : {}),
+        ...(paired ? { inlineRequests: 1, maxCases: tasks.length } : {}),
         coreRequests: limits.perCase, maxRequests: budget.maxRequests },
       pricing, offlineFullProfile: preview, summary, current, results,
     });

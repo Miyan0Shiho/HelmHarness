@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import {
-  createDeepSeekProvider, type FinishReason, type Provider, type TokenUsage,
+  createDeepSeekProvider, ProviderError, type ProviderErrorCode, type FinishReason, type Provider, type TokenUsage,
 } from '../../packages/runtime/dist/index.js';
 
 export const origin = 'https://api.deepseek.com';
@@ -26,6 +26,10 @@ export type Call = {
   bodyBytes: number; toolBytes: number; messageBytes: number; tools: number;
   status: number | null; elapsedMs: number; usage: TokenUsage | null; estimatedPeakCny: number | null;
   finishReason?: FinishReason; outputEmpty?: boolean;
+  streamFailure?: {
+    code: ProviderErrorCode | 'unclassified'; content: boolean; reasoning: boolean; tool: boolean;
+    lastReportedUsage: TokenUsage | null;
+  };
 };
 type Transport = typeof globalThis.fetch;
 
@@ -38,13 +42,14 @@ export class Budget {
   stopped: string | null = null;
 
   readonly paired: boolean;
-  constructor(mode: Mode, cases: number | 'babi', recheck = false) {
+  constructor(mode: Mode, cases: number | { pairs: number }, recheck = false) {
     this.mode = mode;
-    this.paired = cases === 'babi';
-    if (cases === 'babi') {
+    this.paired = typeof cases !== 'number';
+    if (typeof cases !== 'number') {
+      if (!Number.isInteger(cases.pairs) || cases.pairs < 1 || cases.pairs > 20) throw new Error('Invalid pair count');
       if (recheck) throw new Error('Recheck is only for baseline tasks');
       this.taskLimit = limits.perCase;
-      this.maxRequests = limits.perCase + 20 * (limits.perCase + 1);
+      this.maxRequests = limits.perCase + cases.pairs * (limits.perCase + 1);
       return;
     }
     if (!Number.isInteger(cases) || cases < 1 || cases > limits.maxCases) throw new Error('Invalid case count');
@@ -166,8 +171,14 @@ export function guardedProvider(options: {
     async *stream(request, opts) {
       const prior = calls.length;
       const start = Date.now();
+      let lastReportedUsage: TokenUsage | null = null;
+      const seen = { content: false, reasoning: false, tool: false };
       try {
         for await (const event of provider.stream(request, opts)) {
+          if (event.type === 'usage') lastReportedUsage = event.usage;
+          if (event.type === 'content') seen.content = true;
+          if (event.type === 'reasoning') seen.reasoning = true;
+          if (event.type === 'tool_call_delta') seen.tool = true;
           if (event.type === 'turn') {
             const call = calls[prior];
             if (!call || calls.length !== prior + 1) return budget.stop('unexpected_attempt_count');
@@ -179,6 +190,13 @@ export function guardedProvider(options: {
           yield event;
         }
       } catch (error) {
+        const call = calls[prior];
+        if (call && !call.finishReason) {
+          // Usage can arrive before a malformed terminal event. It is diagnostic only.
+          call.elapsedMs = Date.now() - start;
+          call.streamFailure = { code: error instanceof ProviderError ? error.code : 'unclassified',
+            ...seen, lastReportedUsage };
+        }
         budget.stopped ??= 'provider_or_protocol_error';
         throw error;
       }

@@ -15,13 +15,14 @@ async function main() {
   const audit = args.includes('--audit');
   const selectors = args.filter(arg => arg !== '--offline' && arg !== '--audit');
   const arg = selectors[0] ?? '--suite=core';
+  const babi = /^--babi=([1-5])(?:@([1-9]|1[0-9]|20))?$/.exec(arg);
   const suite = arg.startsWith('--recheck=') ? { recheck: arg.slice('--recheck='.length).split(',') }
     : arg.startsWith('--baseline-from=') ? { baselineFrom: arg.slice('--baseline-from='.length) }
-    : /^--babi=[1-5]$/.test(arg) ? { babi: Number(arg.at(-1)) }
+    : babi ? { babi: Number(babi[1]), ...(babi[2] ? { fromTask: Number(babi[2]) } : {}) }
     : arg.startsWith('--suite=') ? arg.slice('--suite='.length) : 'invalid';
   if (args.length !== Number(offline) + Number(audit) + selectors.length || selectors.length > 1
       || (typeof suite === 'string' && suite !== 'core' && suite !== 'pilot' && suite !== 'baseline')) {
-    console.error('Usage: verify-real-api.ts [--offline] [--audit] [--suite=core|pilot|baseline | --recheck=id1,id2 | --baseline-from=id | --babi=1..5]');
+    console.error('Usage: verify-real-api.ts [--offline] [--audit] [--suite=core|pilot|baseline | --recheck=id1,id2 | --baseline-from=id | --babi=1..5[@first-category]]');
     process.exitCode = 1;
     return;
   }
