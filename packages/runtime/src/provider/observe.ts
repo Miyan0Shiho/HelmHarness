@@ -95,7 +95,10 @@ async function* stream(
   let firstToolMs: number | null = null;
   let contentChars = 0;
   let opaqueChars = 0;
-  const slots = new Map<number, number>();
+  // Keep identifiers in memory only until the host encoder redacts them.
+  // A slot is a fragment, never an executable proposal.
+  const slots = new Map<number, { name: string | null; id: string | null; parts: number; chars: number }>();
+  let slotsTruncated = false;
   let finish: string | null = null;
   let issue: ProtocolIssue | null = null;
   let errorCode: string | null = null;
@@ -172,8 +175,13 @@ async function* stream(
         case 'tool_call_delta':
           firstToolMs ??= elapsed();
           if (slots.size < 128 || slots.has(event.index)) {
-            slots.set(event.index, (slots.get(event.index) ?? 0) + (event.argumentsDelta?.length ?? 0));
-          }
+            const slot = slots.get(event.index) ?? { name: null, id: null, parts: 0, chars: 0 };
+            slot.name ??= event.name ?? null;
+            slot.id ??= event.id ?? null;
+            slot.chars += event.argumentsDelta?.length ?? 0;
+            slot.parts++;
+            slots.set(event.index, slot);
+          } else slotsTruncated = true;
           break;
         case 'usage':
           noteUsage(event.usage, 'stream');
@@ -214,7 +222,12 @@ async function* stream(
       route, dispatchedAt, model: e.model(request.model),
       exhausted, dispatches, status, headersMs, frames, firstFrameMs, lastFrameMs, firstContentMs,
       firstToolMs, contentChars, opaqueChars, elapsedMs,
-      slots: Array.from(slots, ([index, argumentChars]) => ({ index, argumentChars })),
+      slots: Array.from(slots, ([index, slot]) => ({
+        index, argumentChars: slot.chars, parts: slot.parts,
+        tool: slot.name ? e.tool(slot.name) : null,
+        call: slot.id ? e.ref(slot.id) : null,
+        offered: slot.name ? request.tools.some(tool => tool.name === slot.name) : null,
+      })), slotsTruncated,
       usageState, reports: reportCount, usage: conflicting ? null : usage,
       reserve: reserve ?? null,
       output: validTerminal && terminal ? assistant(e, terminal, purpose === 'answer' ? 'assistant' : purpose) : null,

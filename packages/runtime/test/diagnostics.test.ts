@@ -78,6 +78,21 @@ describe('per-attempt trace contract', () => {
     expect(JSON.stringify(cap.rows)).not.toContain('PRIVATE-');
   });
 
+  it('captures a zero-argument slot and the output cap without trusting a name or call id', async () => {
+    const cap = await run(fake(async () => response(
+      reasoningChunk('PRIVATE-OPAQUE'),
+      toolDeltaChunk(0, { id: 'PRIVATE-ID', name: 'PRIVATE-FUNCTION', arguments: '' }),
+      finishChunk('length'), usageChunk(4967, 2048),
+    )));
+    expect(cap.failed).toBe(true);
+    expect(cap.last()).toMatchObject({
+      validTerminal: false, status: 200, issue: 'missing_arguments', finish: 'length', contentChars: 0,
+      slots: [{ index: 0, argumentChars: 0, parts: 1, tool: mask('PRIVATE-FUNCTION'), call: mask('PRIVATE-ID'), offered: false }],
+      slotsTruncated: false, usageState: 'provisional', usage: { totalTokens: 7015 },
+    });
+    expect(JSON.stringify(cap.rows)).not.toContain('PRIVATE-');
+  });
+
   it('keeps a partial tool out of durable history even when usage arrived', async () => {
     const cap = capture();
     const tools = new ScriptedTools();

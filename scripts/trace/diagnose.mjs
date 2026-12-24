@@ -129,7 +129,10 @@ function makeRequests(events, reader) {
         issue: v.issue ?? null, finish: v.finish ?? null, terminal: v.validTerminal ?? null, state: v.usageState ?? 'pending',
         tokens: v.usage?.totalTokens ?? (!end && !reported.some(x => x.fields.conflicting)
           ? reported.at(-1)?.fields.usage?.totalTokens ?? null : null),
-        usage: v.usage ?? null, slots: v.slots, price: v.price ?? null, durationMs: v.elapsedMs ?? null,
+        usage: v.usage ?? null, slots: v.slots, slotsTruncated: v.slotsTruncated ?? null,
+        price: v.price ?? null, durationMs: v.elapsedMs ?? null, error: v.errorCode ?? null,
+        stream: { frames: v.frames, headersMs: v.headersMs, firstFrameMs: v.firstFrameMs, lastFrameMs: v.lastFrameMs,
+          firstContentMs: v.firstContentMs, firstToolMs: v.firstToolMs, contentChars: v.contentChars, opaqueChars: v.opaqueChars },
         output: reader.tags(v.output?.content), outputVersion: v.output?.content?.version };
     });
     const origin = forwarded ? 'forwarded' : last ? 'sdk' : 'projection';

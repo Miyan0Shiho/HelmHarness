@@ -57,23 +57,37 @@ function turn(toolCalls: ToolCall[] = []): AssistantMessage {
 }
 
 // Same HTTP status and synthetic usage. Change only the stream ending.
-async function streamEnd(kind: 'stop' | 'length' | 'partial-tool' | 'no-finish') {
+const endings = ['stop', 'length', 'partial-tool', 'no-finish', 'empty-tool'] as const;
+async function streamEnd(kind: typeof endings[number]) {
   return isolated(async dir => {
     let requests = 0;
     const observed: string[] = [];
-    const usage = { prompt_tokens: 100, completion_tokens: 23, total_tokens: 123 };
+    // Independent synthetic reconstruction of the failed handover. Only the
+    // public counters and frame shape are reproduced, never provider content.
+    const empty = kind === 'empty-tool';
+    const usage = empty
+      ? { prompt_tokens: 4967, completion_tokens: 2048, total_tokens: 7015,
+          prompt_cache_hit_tokens: 4736, prompt_cache_miss_tokens: 231,
+          completion_tokens_details: { reasoning_tokens: 2030 } }
+      : { prompt_tokens: 100, completion_tokens: 23, total_tokens: 123 };
     const adapter = createDeepSeekProvider({
       baseURL: 'http://127.0.0.1:1/v1', apiKey: 'local-stub', maxRetries: 0,
+      ...(empty ? { maxOutputTokens: 2048 } : {}),
       fetch: async () => {
         requests++;
-        const delta = {
+        const delta = empty ? {
+          tool_calls: [{ index: 0, id: 'unformed', type: 'function', function: { name: 'write_file', arguments: '' } }],
+        } : {
           content: 'synthetic',
           ...(kind === 'partial-tool' ? { tool_calls: [
             { index: 0, id: 'partial', type: 'function', function: { name: 'read_file', arguments: '{"path":' } },
           ] } : {}),
         };
         const finish = kind === 'no-finish' ? null : kind === 'stop' ? 'stop' : 'length';
-        const chunks = [{ choices: [{ index: 0, delta, finish_reason: finish }] }, { choices: [], usage }];
+        const chunks = [
+          ...(empty ? [{ choices: [{ index: 0, delta: { reasoning_content: 'synthetic-hidden' } }] }] : []),
+          { choices: [{ index: 0, delta, finish_reason: finish }] }, { choices: [], usage },
+        ];
         return new Response(chunks.map(c => 'data: ' + JSON.stringify(c) + '\n\n').join('') + 'data: [DONE]\n\n',
           { status: 200, headers: { 'content-type': 'text/event-stream' } });
       },
@@ -85,7 +99,7 @@ async function streamEnd(kind: 'stop' | 'length' | 'partial-tool' | 'no-finish')
           yield event;
         }
       },
-    }, sample, 2);
+    }, sample, 2, empty, empty ? 2048 : undefined);
     try {
       const { sessionId, events, run, totals } = await exercise(host.service);
       saveTrace('stream-' + kind, await host.service.exportTrace({ sessionId }), {
@@ -93,7 +107,7 @@ async function streamEnd(kind: 'stop' | 'length' | 'partial-tool' | 'no-finish')
         toolStarts: events.filter(x => x.event.type === 'tool.started').length, status: run.status,
       });
       assert.equal(requests, 1);
-      assert(observed.includes('content'));
+      assert(observed.includes(empty ? 'tool_call_delta' : 'content'));
       if (kind === 'stop') assert.equal(run.status, 'completed');
       return {
         kind, requests, fixtureTokens: usage.total_tokens, adapterSignals: observed,
@@ -370,7 +384,7 @@ const savedFetch = globalThis.fetch;
 try {
   globalThis.fetch = blocked;
   const streams = [];
-  for (const kind of ['stop', 'length', 'partial-tool', 'no-finish'] as const) streams.push(await streamEnd(kind));
+  for (const kind of endings) streams.push(await streamEnd(kind));
   const observation = {
     source: 'offline-controlled', node: process.version, platform: process.platform, streams,
     rolling: [await rollingSummary(false), await rollingSummary(true)],
