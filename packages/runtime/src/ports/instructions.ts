@@ -4,6 +4,16 @@ export interface InstructionPart {
   readonly kind: 'rules' | 'catalog' | 'skills' | 'skill_notice' | 'files' | 'memory';
   readonly text: string;
   readonly selection?: 'included' | 'absent' | 'unavailable' | 'disabled';
+  /** Source counts are before byte clipping. Never include note text or identifiers. */
+  readonly memory?: {
+    readonly state: 'disabled' | 'session_disabled' | 'absent' | 'empty' | 'current' | 'stale' | 'source_missing';
+    readonly summarySelected: boolean;
+    readonly activeNotes: number;
+    readonly selectedNotes: number;
+    readonly clipped: boolean;
+    readonly originalBytes: number;
+    readonly boundedBytes: number;
+  };
   readonly items?: readonly {
     readonly id: string;
     readonly content?: string;

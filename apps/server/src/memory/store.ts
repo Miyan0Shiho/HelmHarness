@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { observe, type DiagnosticPort } from '@helmharness/runtime';
+import { MEMORY_BACKGROUND } from './model.ts';
 import { chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { createDatabaseHandle, type DatabaseHandle } from '../storage/database.ts';
@@ -138,6 +140,7 @@ CREATE INDEX session_audit_session_idx
 `;
 
 export interface MemoryStoreOptions {
+  readonly diagnostics?: DiagnosticPort;
   readonly dataDir: string;
   readonly filePath?: string;
   readonly now?: () => number;
@@ -259,7 +262,9 @@ export class MemoryStore {
   readonly #now: () => number;
   #closed = false;
 
-  private constructor(db: DatabaseHandle, now: () => number) {
+  readonly #diagnostics: DiagnosticPort | undefined;
+  private constructor(db: DatabaseHandle, now: () => number, diagnostics?: DiagnosticPort) {
+    this.#diagnostics = diagnostics;
     this.#db = db;
     this.#now = now;
   }
@@ -283,7 +288,7 @@ export class MemoryStore {
       }
       chmodSync(filePath, 0o600);
       db.exec('CREATE INDEX IF NOT EXISTS audit_by_run ON session_audit(session_id,run_id,created_at,event_id)');
-      return new MemoryStore(db, options.now ?? Date.now);
+      return new MemoryStore(db, options.now ?? Date.now, options.diagnostics);
     } catch (error) {
       try { db.close(); } catch { /* keep the original error */ }
       throw error;
@@ -654,6 +659,12 @@ export class MemoryStore {
 
   // ---- notes ----------------------------------------------------------------
 
+  #noteControl(action: 'note_added' | 'note_retracted' | 'scope_cleared' | 'all_cleared', id?: string): void {
+    observe(this.#diagnostics, { sessionId: MEMORY_BACKGROUND, purpose: 'memory' }, 'control.changed', e => ({
+      control: 'memory', action, note: id ? e.ref(id) : null,
+    }));
+  }
+
   addNote(input: {
     readonly kind: NoteKind;
     readonly text: string;
@@ -690,6 +701,7 @@ export class MemoryStore {
         this.#markScopeStale(scope);
       }
     })();
+    this.#noteControl('note_added', note.noteId);
     return note;
   }
 
@@ -713,7 +725,7 @@ export class MemoryStore {
   }
 
   retractNote(noteId: string): boolean {
-    return this.#db.transaction(() => {
+    const retracted = this.#db.transaction(() => {
       const row = this.#db.prepare<[string], NoteRow>(
         'SELECT note_id, user_id, agent_id, project_scope, kind, provenance, text, user_quote, session_id, created_at FROM notes WHERE note_id = ? AND retracted_at IS NULL',
       ).get(noteId);
@@ -726,6 +738,8 @@ export class MemoryStore {
       }
       return true;
     })();
+    if (retracted) this.#noteControl('note_retracted', noteId);
+    return retracted;
   }
 
   // ---- phase 2 --------------------------------------------------------------
@@ -917,6 +931,7 @@ export class MemoryStore {
       this.#db.prepare('DELETE FROM phase2_jobs WHERE scope_key = ?').run(key);
       this.#db.prepare('DELETE FROM session_audit WHERE scope_key = ?').run(key);
     })();
+    this.#noteControl(scope ? 'scope_cleared' : 'all_cleared');
   }
 }
 

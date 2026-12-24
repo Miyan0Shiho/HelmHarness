@@ -13,13 +13,34 @@ function identity(meta: MemoryIdentity) {
   };
 }
 
+export type MemoryCause = 'provider' | 'incomplete' | 'invalid_shape' | 'empty' | 'storage' | 'not_committed'
+  | 'inputs_changed' | 'ownership_lost' | 'cleared' | 'stored';
+export function memoryCause(error: unknown, stage: MemoryCause): MemoryCause {
+  return error instanceof MemoryError && error.code === 'MODEL_INCOMPLETE' ? 'incomplete' : stage;
+}
+
+interface MemoryResult {
+  readonly cause: MemoryCause;
+  readonly notes?: readonly string[];
+  readonly report?: string;
+  readonly previous?: boolean;
+  readonly removed?: number;
+  readonly changed?: number;
+  readonly inputsCurrent?: boolean;
+  readonly localOnly?: boolean;
+}
+
 /** Phase two shares a background ledger. Never attribute it to the last active run. */
 export function noteMemory(
-  model: MemoryModel, meta: MemoryIdentity, outcome: 'stored' | 'skipped' | 'failed',
+  model: MemoryModel, meta: MemoryIdentity, outcome: 'stored' | 'skipped' | 'failed', result?: MemoryResult,
 ): void {
   const { sources, ...scope } = identity(meta);
-  observe(model.diagnostics, scope, 'memory.updated', (e) => ({
+  observe(model.diagnostics, result?.localOnly ? { sessionId: scope.sessionId, purpose: scope.purpose } : scope, 'memory.updated', (e) => ({
     phase: meta.phase, outcome, sources: sources.map((id) => e.ref(id)),
+    ...(result ? { cause: result.cause, report: result.report ?? null, inputsCurrent: result.inputsCurrent ?? null,
+      previous: result.previous ?? null, removed: result.removed ?? null, changed: result.changed ?? null,
+      localOnly: result.localOnly ?? false, notes: (result.notes ?? []).slice(0, 512).map(id => e.ref(id)),
+      noteCount: result.notes?.length ?? 0 } : {}),
   }));
 }
 

@@ -28,6 +28,11 @@ export function noteSources(port: DiagnosticPort | undefined, scope: TraceScope,
         selection: start === -1 ? (part.text ? 'not_found' : part.selection ?? 'absent') : 'included',
         range: start === -1 ? null : [start, offset], estimatedTokens: estimateTokens(part.text),
         text: e.text(part.kind === 'memory' ? 'memory' : 'instructions', part.text),
+        ...(part.kind === 'memory' && part.memory ? { memory: {
+          state: part.memory.state, summarySelected: part.memory.summarySelected, activeNotes: part.memory.activeNotes,
+          selectedNotes: part.memory.selectedNotes, clipped: part.memory.clipped, originalBytes: part.memory.originalBytes,
+          boundedBytes: part.memory.boundedBytes,
+        } } : {}),
         items: (part.items ?? []).map(item => ({
           id: e.ref(item.id), truncated: item.truncated ?? false, bytes: item.bytes ?? null,
           ...(item.content === undefined ? {} : { version: e.ref(item.content) }),

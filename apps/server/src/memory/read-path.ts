@@ -1,8 +1,11 @@
+import type { InstructionPart } from '@helmharness/runtime';
 import { hasSubstantiveSummary } from './phase2.ts';
 import { loadPrompt, renderTemplate } from './prompts.ts';
 import { truncateUtf8, utf8Bytes } from './redact.ts';
 import { hashText, type MemoryStore } from './store.ts';
 import type { MemoryConfig, MemoryScope } from './types.ts';
+
+export type MemorySelection = NonNullable<InstructionPart['memory']>;
 
 export interface RenderedMemoryInjection {
   readonly text: string;
@@ -21,13 +24,21 @@ export function buildMemoryInjection(input: {
   readonly config: MemoryConfig;
   readonly sessionId: string;
   readonly scope: MemoryScope;
+  readonly onSelection?: (selection: MemorySelection) => void;
 }): RenderedMemoryInjection | null {
-  if (!input.config.enabled || !input.config.use) return null;
-  if (!input.store.sessionFlags(input.sessionId).use) return null;
+  const report = (state: MemorySelection['state'], summarySelected = false, activeNotes = 0, combined = '', bounded = '') => {
+    try {
+      input.onSelection?.({ state, summarySelected, activeNotes, selectedNotes: Math.min(activeNotes, 20),
+        clipped: combined !== bounded, originalBytes: utf8Bytes(combined), boundedBytes: utf8Bytes(bounded) });
+    } catch { /* A diagnostic listener cannot affect injection. */ }
+  };
+  if (!input.config.enabled || !input.config.use) { report('disabled'); return null; }
+  if (!input.store.sessionFlags(input.sessionId).use) { report('session_disabled'); return null; }
   const stored = input.store.summary(input.scope);
   const hasSummary = stored !== null && hasSubstantiveSummary(stored.text);
   const notes = input.store.activeNotesForScope(input.scope).filter(n => n.kind !== 'forget');
-  if (!hasSummary && notes.length === 0) return null;
+  const state = !stored ? 'absent' : stored.inputSignature.startsWith('stale:') ? 'stale' : hasSummary ? 'current' : 'empty';
+  if (!hasSummary && notes.length === 0) { report(state); return null; }
 
   const sections: string[] = [];
   if (hasSummary && stored !== null) {
@@ -42,6 +53,7 @@ export function buildMemoryInjection(input: {
 
   const combined = sections.join('\n\n');
   const bounded = truncateUtf8(combined, input.config.maxSummaryBytes);
+  report(state, hasSummary, notes.length, combined, bounded);
   const text = renderTemplate(loadPrompt('read-path'), {
     memory_summary: bounded,
   });

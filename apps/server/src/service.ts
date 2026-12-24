@@ -163,6 +163,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   });
   const memory = new MemoryManager({
     dataDir: options.dataDir,
+    ...(diagnostics ? { diagnostics } : {}),
     ...(options.memory?.identity === undefined ? {} : { identity: options.memory.identity }),
     ...(options.memory?.initialConfig === undefined ? {} : { initialConfig: options.memory.initialConfig }),
     ...(options.memory?.environment === undefined ? {} : { environment: options.memory.environment }),
@@ -353,7 +354,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           const notice = unavailable.length === 0 ? ''
             : 'Previously activated skills are unavailable in the current configuration: '
               + unavailable.map(skill => skill.name).join(', ') + '. Their instructions are not loaded.';
+          let selection: import('./memory/read-path.ts').MemorySelection | undefined;
           const injected = memory.instructionForSession({
+            ...(context.report ? { onSelection: value => { selection = value; } } : {}),
             sessionId: id,
             runId: context.runId,
             cwd: record.cwd,
@@ -379,7 +382,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             items: uploadedFiles.map(file => ({ id: file.fileId, bytes: file.sizeBytes })),
           });
           context.report?.({
-            kind: 'memory', text: memoryBlock, selection: injected ? 'included' : 'absent',
+            kind: 'memory', text: memoryBlock, selection: injected ? 'included'
+              : selection?.state === 'disabled' || selection?.state === 'session_disabled' ? 'disabled' : 'absent',
+            ...(selection ? { memory: selection } : {}),
             items: injected ? [{ id: injected.summaryHash, bytes: injected.bytes }] : [],
           });
           return [text, notice, filesBlock, memoryBlock].filter(Boolean).join('\n\n');

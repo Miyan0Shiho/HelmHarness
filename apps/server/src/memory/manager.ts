@@ -2,7 +2,7 @@ import type { ToolRegistry } from '@helmharness/runtime';
 import { applyMemoryCitations } from './citations.ts';
 import { MemoryConfigStore } from './config.ts';
 import { runMemoryPipeline } from './pipeline.ts';
-import { buildMemoryInjection, type RenderedMemoryInjection } from './read-path.ts';
+import { buildMemoryInjection, type MemorySelection, type RenderedMemoryInjection } from './read-path.ts';
 import { redactSecrets } from './redact.ts';
 import { MemoryStore, type StoredSummary } from './store.ts';
 import { createMemoryTools, loadUserQuotes } from './tools.ts';
@@ -81,6 +81,7 @@ export interface MemoryManagementApi {
 }
 
 export interface MemoryManagerOptions {
+  readonly diagnostics?: import('@helmharness/runtime').DiagnosticPort;
   readonly dataDir: string;
   readonly sessions: MemorySessionSource;
   readonly getModel: () => MemoryModel | null;
@@ -115,7 +116,8 @@ export class MemoryManager implements MemoryManagementApi {
 
   constructor(options: MemoryManagerOptions) {
     this.#now = options.now ?? Date.now;
-    this.#store = MemoryStore.open({ dataDir: options.dataDir, now: this.#now });
+    this.#store = MemoryStore.open({ dataDir: options.dataDir, now: this.#now,
+      ...(options.diagnostics ? { diagnostics: options.diagnostics } : {}) });
     this.#configStore = new MemoryConfigStore({
       dataDir: options.dataDir,
       ...(options.initialConfig === undefined ? {} : { initialConfig: options.initialConfig }),
@@ -288,6 +290,7 @@ export class MemoryManager implements MemoryManagementApi {
     readonly runId: string;
     readonly cwd: string;
     readonly identity?: MemoryIdentity;
+    readonly onSelection?: (selection: MemorySelection) => void;
   }): RenderedMemoryInjection | null {
     if (this.#closed) return null;
     const scope = this.scopeForCwd(input.cwd, input.identity);
@@ -296,6 +299,7 @@ export class MemoryManager implements MemoryManagementApi {
       config: this.#configStore.get(),
       sessionId: input.sessionId,
       scope,
+      ...(input.onSelection ? { onSelection: input.onSelection } : {}),
     });
     if (rendered !== null) {
       const dedupeKey = input.sessionId + ':' + input.runId + ':' + rendered.summaryHash;

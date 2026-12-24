@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { noteMemory } from './model.ts';
+import { noteMemory, memoryCause, type MemoryCause } from './model.ts';
 import { z } from 'zod';
 import { loadPrompt, renderTemplate } from './prompts.ts';
 import { redactSecrets, truncateUtf8 } from './redact.ts';
@@ -87,6 +87,7 @@ async function runJob(deps: Phase1Dependencies, claim: Stage1Claim): Promise<Job
   const { store, config } = deps;
   const diagnostic = { phase: 'extract' as const, operationId: randomUUID(), sources: [claim.session.sessionId] };
   let attempted = false;
+  let stage: MemoryCause = 'provider';
   try {
     if (deps.signal.aborted) {
       store.failStage1(claim, 'Aborted before extraction.', 60);
@@ -109,17 +110,19 @@ async function runJob(deps: Phase1Dependencies, claim: Stage1Claim): Promise<Job
       }),
       signal: deps.signal,
     });
+    stage = 'invalid_shape';
     const parsed = parseStageOne(reply);
+    stage = 'storage';
     if (parsed.summary === '') {
-      store.finishStage1NoOutput(claim);
-      noteMemory(deps.model, diagnostic, 'skipped');
+      const accepted = store.finishStage1NoOutput(claim);
+      noteMemory(deps.model, diagnostic, 'skipped', { cause: accepted ? 'empty' : 'not_committed' });
       return 'no_output';
     }
     const stored = store.finishStage1WithOutput(claim, { slug: parsed.slug, summary: parsed.summary });
-    noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped');
+    noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped', { cause: stored ? 'stored' : 'not_committed' });
     return stored ? 'with_output' : 'no_output';
   } catch (error) {
-    if (attempted) noteMemory(deps.model, diagnostic, 'failed');
+    if (attempted) noteMemory(deps.model, diagnostic, 'failed', { cause: memoryCause(error, stage) });
     store.failStage1(
       claim,
       error instanceof Error ? error.message : String(error),

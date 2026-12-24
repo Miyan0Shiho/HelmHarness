@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { noteMemory } from './model.ts';
+import { noteMemory, memoryCause, type MemoryCause } from './model.ts';
 import { loadPrompt } from './prompts.ts';
 import { redactSecrets, utf8Bytes } from './redact.ts';
 import { MemoryStore, diffItems, hashText, type Phase2Item } from './store.ts';
@@ -30,6 +30,64 @@ export interface Phase2Dependencies {
  */
 export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status> {
   const { store, config, scope } = deps;
+  const { outputs, notes, items, signature } = snapshot(store, scope, config);
+  const current = store.summary(scope);
+
+  if (items.length === 0 && current === null) return 'skipped_no_input';
+  if (current !== null && current.inputSignature === signature) return 'unchanged';
+
+  const owner = store.claimPhase2(scope, config.leaseSeconds);
+  if (owner === null) return 'busy';
+  const diagnostic = { phase: 'consolidate' as const, operationId: randomUUID(), sources: outputs.map((output) => output.sessionId) };
+  let attempted = false;
+  let stage: MemoryCause = 'provider';
+  const context = { notes: notes.map(n => n.noteId), previous: current !== null };
+  try {
+    if (deps.signal.aborted) {
+      store.failPhase2(scope, owner, 'Aborted before consolidation.', 60);
+      return 'failed';
+    }
+    if (items.length === 0) {
+      // Nothing supported remains (everything was deleted or expired): no model needed.
+      const stored = store.finishPhase2Success(scope, owner, { text: MINIMAL_SUMMARY, signature, items });
+      noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped', {
+        ...context, cause: stored ? 'cleared' : 'ownership_lost', report: 'updated', localOnly: true,
+      });
+      return 'updated';
+    }
+    const diff = diffItems(store.baselineItems(scope), items);
+    attempted = true;
+    const reply = await deps.model.complete({
+      ...(deps.model.diagnostics ? { diagnostic } : {}),
+      system: loadPrompt('consolidation'),
+      user: buildPhase2Input({ scope, diff, previous: current?.text ?? null, outputs, notes }),
+      signal: deps.signal,
+    });
+    stage = 'invalid_shape';
+    const text = normalizeSummary(reply);
+    const limitBytes = Math.max(config.maxSummaryBytes + 2_000, 12_000);
+    const problem = validateSummary(text, diff.removed, limitBytes);
+    if (problem !== null) throw new Error('Rejected consolidation: ' + problem);
+    stage = 'storage';
+    const stored = store.finishPhase2Success(scope, owner, { text, signature, items });
+    noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped', {
+      ...context, cause: stored ? 'stored' : 'ownership_lost', report: 'updated',
+      removed: diff.removed.length, changed: diff.changed.length,
+    });
+    return 'updated';
+  } catch (error) {
+    if (attempted) noteMemory(deps.model, diagnostic, 'failed', { ...context, cause: memoryCause(error, stage), report: 'failed' });
+    store.failPhase2(
+      scope,
+      owner,
+      error instanceof Error ? error.message : String(error),
+      deps.signal.aborted ? 60 : config.retryDelaySeconds,
+    );
+    return 'failed';
+  }
+}
+
+function snapshot(store: MemoryStore, scope: MemoryScope, config: MemoryConfig) {
   const outputs = store.selectPhase2Inputs(scope, config.maxSummariesForConsolidation, config.maxUnusedDays);
   const notes = store.activeNotesForScope(scope);
   const items: Phase2Item[] = [
@@ -41,51 +99,7 @@ export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status>
       hash: hashText(note.kind + '\n' + note.projectScope + '\n' + note.text + '\n' + (note.userQuote ?? '')),
     })),
   ];
-  const signature = signatureOf(items);
-  const current = store.summary(scope);
-
-  if (items.length === 0 && current === null) return 'skipped_no_input';
-  if (current !== null && current.inputSignature === signature) return 'unchanged';
-
-  const owner = store.claimPhase2(scope, config.leaseSeconds);
-  if (owner === null) return 'busy';
-  const diagnostic = { phase: 'consolidate' as const, operationId: randomUUID(), sources: outputs.map((output) => output.sessionId) };
-  let attempted = false;
-  try {
-    if (deps.signal.aborted) {
-      store.failPhase2(scope, owner, 'Aborted before consolidation.', 60);
-      return 'failed';
-    }
-    if (items.length === 0) {
-      // Nothing supported remains (everything was deleted or expired): no model needed.
-      store.finishPhase2Success(scope, owner, { text: MINIMAL_SUMMARY, signature, items });
-      return 'updated';
-    }
-    const diff = diffItems(store.baselineItems(scope), items);
-    attempted = true;
-    const reply = await deps.model.complete({
-      ...(deps.model.diagnostics ? { diagnostic } : {}),
-      system: loadPrompt('consolidation'),
-      user: buildPhase2Input({ scope, diff, previous: current?.text ?? null, outputs, notes }),
-      signal: deps.signal,
-    });
-    const text = normalizeSummary(reply);
-    const limitBytes = Math.max(config.maxSummaryBytes + 2_000, 12_000);
-    const problem = validateSummary(text, diff.removed, limitBytes);
-    if (problem !== null) throw new Error('Rejected consolidation: ' + problem);
-    const stored = store.finishPhase2Success(scope, owner, { text, signature, items });
-    noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped');
-    return 'updated';
-  } catch (error) {
-    if (attempted) noteMemory(deps.model, diagnostic, 'failed');
-    store.failPhase2(
-      scope,
-      owner,
-      error instanceof Error ? error.message : String(error),
-      deps.signal.aborted ? 60 : config.retryDelaySeconds,
-    );
-    return 'failed';
-  }
+  return { outputs, notes, items, signature: signatureOf(items) };
 }
 
 function summaryItem(output: Stage1Output): Phase2Item {
