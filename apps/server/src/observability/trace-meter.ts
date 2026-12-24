@@ -64,11 +64,12 @@ class Counter {
         if (fields['replay']) this.total.replayedDispatches++;
         break;
       case 'usage.observed': {
-        const open = this.active.get(id);
-        if (open) {
-          open.conflict ||= fields['conflict'] === true;
-          if (usage['totalTokens'] !== undefined) open.observed = n(usage['totalTokens']);
-        }
+        // Retention or a failed write may remove the start while leaving the
+        // observation. Keep it provisional without inventing another attempt.
+        const open = this.active.get(id) ?? { observed: null, conflict: false };
+        open.conflict ||= fields['conflict'] === true;
+        if (usage['totalTokens'] !== undefined) open.observed = n(usage['totalTokens']);
+        this.active.set(id, open);
         break;
       }
       case 'provider.finished': {

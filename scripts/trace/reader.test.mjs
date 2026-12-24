@@ -292,3 +292,33 @@ test('rejected SDK input proves neither tag delivery nor absence in any model co
   assert.equal(observed.anomalies[0].code, 'local_block');
   assert.equal(diagnose(b, d.traceSeq).requests[0].origin, 'sdk');
 });
+
+test('a retained effect without its proposal stays visible without suggesting approval or intent', () => {
+  const b = sample([miss], []);
+  b.events[0].kind = 'tool.effect';
+  b.events[0].fields = { stage: 'changed', call: ref(71), path: miss, beforeVersion: ref(72), afterVersion: ref(73), bytes: 8 };
+  const d = diagnose(b);
+  assert.equal(d.counts.proposed, 0);
+  assert.equal(d.counts.effects, 1);
+  assert.equal(d.files[0].versions[0].seq, 1);
+  assert.equal(d.files[0].versions[0].matchesProposal, null);
+  assert.equal(d.files[0].versions[0].proposal, undefined);
+  assert.equal(d.anomalies[0].code, 'unlinked_effect');
+});
+
+test('usage without its starting rows stays provisional and cannot imply a logical request', () => {
+  const b = sample([miss], []);
+  const r = b.events[0];
+  r.kind = 'usage.observed';
+  r.attemptId = ref(71);
+  r.fields = { usage: { totalTokens: 58 } };
+  const d = diagnose(b);
+  assert.equal(d.totals.provisionalTokens, 58);
+  assert.equal(d.totals.totalTokens, 0);
+  assert.equal(d.totals.pending, 1);
+  assert.equal(d.requests.length, 0);
+  assert.equal(d.detached[0].tokens, 58);
+  assert.equal(d.detached[0].seq, null);
+  assert.equal(d.detached[0].request, null);
+  assert.equal(d.anomalies[0].code, 'unlinked_attempt');
+});

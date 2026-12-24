@@ -48,7 +48,7 @@ function run(name, args, analyse = false) {
 
 console.log('Offline evidence directory ' + root);
 run('reader', ['--test', join(code, 'reader.test.mjs')]);
-for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission']) {
+for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission', 'loss']) {
   run(script, [join(repo, 'scripts', 'eval', 'audit-' + script + '.ts'), '--trace-dir=' + captures,
     ...(script === 'handover' && packets ? ['--packets=' + resolve(packets)] : [])]);
 }
@@ -63,6 +63,9 @@ console.log('Sealed before checking labels ' + stamp.seal);
 run('compare', [join(repo, 'scripts', 'eval', 'verify-trace.mjs'), captures, sealed, checks, '--seal=' + stamp.seal]);
 const verdict = JSON.parse(readFileSync(checks));
 const labels = [
+  ...['full', 'policy_request', 'policy_attempt', 'policy_dispatch', 'policy_finish', 'locked_proposal', 'evicted_prefix',
+    'expired_details', 'corrupt_request', 'corrupt_finish', 'oversize_dispatch', 'disabled', 'expired_start', 'retained_usage']
+    .map(n => 'loss-' + n),
   ...['31999', '32000', '32001', 'private', 'exhausted', 'preflight', 'network', 'http', 'cancel', 'accounting',
     'shape', 'tool', 'after-usage', 'no-usage', 'conflict', 'sdk-retry', 'duplicate'].map(n => 'transport-' + n),
   'stream-stop', 'stream-length', 'stream-partial-tool', 'stream-empty-tool', 'stream-no-finish',

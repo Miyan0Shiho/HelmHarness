@@ -221,6 +221,53 @@ function originIndex(events) {
   };
 }
 
+// Only restore boundaries explicitly attested by the recorder. A missing
+// manifest supplies no evidence about the input, its tags or its size.
+function boundaryRows(events) {
+  return events.map(row => row.kind === 'capture.gap'
+    && ['model.requested', 'provider.attempted', 'transport.dispatched'].includes(row.fields.lostKind)
+    ? { ...row, kind: row.fields.lostKind, fields: { manifestOmitted: true } } : row);
+}
+
+function attemptDetails(entries, start, row, projected, reader) {
+  const end = entries.find(e => e.kind === 'provider.finished');
+  const v = fields(end);
+  const reported = entries.filter(e => e.kind === 'usage.observed');
+  const progress = entries.filter(e => e.kind === 'provider.progress');
+  const snapshot = entries.findLast(e => e.kind === 'provider.progress' || e.kind === 'usage.observed' && e.fields.snapshot);
+  const sample = end ? v : snapshot?.fields.snapshot ?? fields(snapshot);
+  const dispatches = entries.filter(x => x.kind === 'transport.dispatched').map(d => {
+    const response = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.headers');
+    const effective = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.forwarded');
+    const refusal = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.blocked');
+    const rejected = refusal && !effective && !response;
+    const payload = (effective ?? d).fields;
+    const observed = reader.scan(messageParts(effective ?? d));
+    return { seq: seq(d), id: d.dispatchId, header: seq(response), status: fields(response).status ?? null,
+      sdkBytes: d.fields.bytes ?? null, forwarded: seq(effective),
+      blocked: seq(refusal), reason: fields(refusal).reason ?? null, checkedBytes: fields(refusal).bytes ?? null,
+      bytes: rejected ? null : payload.bytes ?? null, route: rejected ? 'blocked' : payload.route ?? null, retryOf: d.fields.retryOf,
+      effort: payload.effort, maxOutput: payload.maxOutputTokens, visible: rejected ? [] : observed.visible,
+      transform: effective?.fields.transform ?? null,
+      encoding: compareBoundary(row, d, true), forwarding: compareBoundary(d, effective, false),
+      model: payload.model, matchedMarkers: projected && !rejected && payload.format === 'chat_completions'
+        ? JSON.stringify(observed.visible) === JSON.stringify(projected.visible) : null };
+  });
+  return { seq: seq(start), end: seq(end), id: entries[0].attemptId, dispatches,
+    retryOfIndex: fields(start).retryOfIndex, reports: reported.map(e => seq(e)),
+    progress: progress.map(p => ({ seq: seq(p), stage: p.fields.stage, ms: p.fields.elapsedMs, frames: p.fields.frames })),
+    lastObservation: seq(end ?? snapshot), observedFinish: reported.find(p => p.fields.observedFinish)?.fields.observedFinish ?? null,
+    issue: v.issue ?? null, finish: v.finish ?? null, terminal: v.validTerminal ?? null, state: v.usageState ?? 'pending',
+    tokens: v.usage?.totalTokens ?? (!end && !reported.some(x => x.fields.conflicting)
+      ? reported.at(-1)?.fields.usage?.totalTokens ?? null : null),
+    usage: v.usage ?? null, slots: sample.slots, slotsTruncated: sample.slotsTruncated ?? null,
+    price: v.price ?? null, durationMs: v.elapsedMs ?? null, error: v.errorCode ?? null,
+    stream: { frames: sample.frames, headersMs: sample.headersMs, firstFrameMs: sample.firstFrameMs,
+      lastFrameMs: sample.lastFrameMs, firstContentMs: sample.firstContentMs, firstOpaqueMs: sample.firstOpaqueMs,
+      firstToolMs: sample.firstToolMs, contentChars: sample.contentChars, opaqueChars: sample.opaqueChars },
+    output: reader.tags(v.output?.content), outputVersion: v.output?.content?.version };
+}
+
 function makeRequests(events, reader) {
   const origins = originIndex(events);
   const calls = group(events, row => row.modelCallId);
@@ -246,43 +293,8 @@ function makeRequests(events, reader) {
     const unavailable = labels.filter(label => !scan.membership.has(label) && !scan.visible.includes(label));
     const starts = connected.filter(e => e.kind === 'provider.attempted');
     const tries = starts.map(start => {
-      const entries = attempts.get(start.attemptId) ?? [];
-      const end = entries.find(e => e.kind === 'provider.finished');
-      const v = fields(end);
-      const reported = entries.filter(e => e.kind === 'usage.observed');
-      const progress = entries.filter(e => e.kind === 'provider.progress');
-      const snapshot = entries.findLast(e => e.kind === 'provider.progress' || e.kind === 'usage.observed' && e.fields.snapshot);
-      const sample = end ? v : snapshot?.fields.snapshot ?? fields(snapshot);
-      const dispatches = entries.filter(x => x.kind === 'transport.dispatched').map(d => {
-        const response = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.headers');
-        const effective = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.forwarded');
-        const refusal = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.blocked');
-        const rejected = refusal && !effective && !response;
-        const payload = (effective ?? d).fields;
-        const observed = reader.scan(messageParts(effective ?? d));
-        return { seq: seq(d), id: d.dispatchId, header: seq(response), status: fields(response).status ?? null,
-          sdkBytes: d.fields.bytes ?? null, forwarded: seq(effective),
-          blocked: seq(refusal), reason: fields(refusal).reason ?? null, checkedBytes: fields(refusal).bytes ?? null,
-          bytes: rejected ? null : payload.bytes ?? null, route: rejected ? 'blocked' : payload.route ?? null, retryOf: d.fields.retryOf,
-          effort: payload.effort, maxOutput: payload.maxOutputTokens, visible: rejected ? [] : observed.visible,
-          transform: effective?.fields.transform ?? null,
-          encoding: compareBoundary(row, d, true), forwarding: compareBoundary(d, effective, false),
-          model: payload.model, matchedMarkers: !rejected && payload.format === 'chat_completions'
-            ? JSON.stringify(observed.visible) === JSON.stringify(projected.visible) : null };
-      });
-      return { seq: seq(start), end: seq(end), id: start.attemptId, dispatches,
-        retryOfIndex: start.fields.retryOfIndex, reports: reported.map(e => seq(e)),
-        progress: progress.map(p => ({ seq: seq(p), stage: p.fields.stage, ms: p.fields.elapsedMs, frames: p.fields.frames })),
-        lastObservation: seq(end ?? snapshot), observedFinish: reported.find(p => p.fields.observedFinish)?.fields.observedFinish ?? null,
-        issue: v.issue ?? null, finish: v.finish ?? null, terminal: v.validTerminal ?? null, state: v.usageState ?? 'pending',
-        tokens: v.usage?.totalTokens ?? (!end && !reported.some(x => x.fields.conflicting)
-          ? reported.at(-1)?.fields.usage?.totalTokens ?? null : null),
-        usage: v.usage ?? null, slots: sample.slots, slotsTruncated: sample.slotsTruncated ?? null,
-        price: v.price ?? null, durationMs: v.elapsedMs ?? null, error: v.errorCode ?? null,
-        stream: { frames: sample.frames, headersMs: sample.headersMs, firstFrameMs: sample.firstFrameMs,
-          lastFrameMs: sample.lastFrameMs, firstContentMs: sample.firstContentMs, firstOpaqueMs: sample.firstOpaqueMs,
-          firstToolMs: sample.firstToolMs, contentChars: sample.contentChars, opaqueChars: sample.opaqueChars },
-        output: reader.tags(v.output?.content), outputVersion: v.output?.content?.version };
+      const entries = attempts.get(start.attemptId) ?? [start];
+      return attemptDetails(entries, start, row, row.fields.manifestOmitted ? null : projected, reader);
     });
     const origin = blocked ? 'blocked' : forwarded ? 'forwarded' : last ? 'sdk' : 'projection';
     const item = {
@@ -298,7 +310,29 @@ function makeRequests(events, reader) {
     scans.set(q, { ...scan, projected, parts });
     lookup.set(row.modelCallId, item);
   }
-  return { requests: outputs, scans, lookup };
+  // A retained final charge or usage observation can outlive either of
+  // its parents. Do not count a synthetic request or guess a new Q number.
+  const anchored = new Set(outputs.flatMap(q => q.tries.map(a => a.id)));
+  const detached = [];
+  for (const [id, entries] of attempts) {
+    if (anchored.has(id)) continue;
+    const start = entries.find(e => e.kind === 'provider.attempted');
+    const first = entries[0];
+    const known = lookup.get(first.modelCallId);
+    const item = attemptDetails(entries, start, undefined, null, reader);
+    detached.push({ ...item, first: seq(first), purpose: first.purpose, q: known?.q ?? null,
+      request: known?.seq ?? null, events: entries.map(seq) });
+  }
+  return { requests: outputs, scans, lookup, detached };
+}
+
+function changeDetails(r, reader, start) {
+  const v = r.fields;
+  return { seq: seq(r), source: v.source, entry: v.entry, checkpoint: v.checkpoint, path: reader.tags(v.path),
+    pathId: v.path?.version, before: v.beforeVersion, after: v.afterVersion, exists: v.afterExists,
+    bytes: v.bytes, markers: reader.tags(v.observed), artifact: v.observed?.detail ?? null,
+    observedVersion: v.observed?.version ?? null,
+    match: start?.fields.proposedVersion ? eq(v.afterVersion, start.fields.proposedVersion) : null };
 }
 
 function actionsOf(events, reader, requests, scans) {
@@ -328,14 +362,8 @@ function actionsOf(events, reader, requests, scans) {
       changed: r.fields.changed, source: r.fields.source, mode: r.fields.mode, version: r.fields.input?.version }));
     const marks = fields(decisionRows.find(r => r.fields.stage === 'delivery'));
     const replaced = decisions.some(d => d.outcome === 'superseded');
-    const changes = related.filter(r => r.kind === 'tool.effect' && r.fields.stage === 'changed').map(r => {
-      const v = r.fields;
-      return { seq: seq(r), source: v.source, entry: v.entry, checkpoint: v.checkpoint, path: reader.tags(v.path),
-        pathId: v.path?.version, before: v.beforeVersion, after: v.afterVersion, exists: v.afterExists,
-        bytes: v.bytes, markers: reader.tags(v.observed), artifact: v.observed?.detail ?? null,
-        observedVersion: v.observed?.version ?? null,
-        match: start?.fields.proposedVersion ? eq(v.afterVersion, start.fields.proposedVersion) : null };
-    });
+    const changes = related.filter(r => r.kind === 'tool.effect' && r.fields.stage === 'changed')
+      .map(r => changeDetails(r, reader, start));
     const capture = related.filter(r => r.kind === 'tool.effect').map(r => ({ seq: seq(r), stage: r.fields.stage }));
     const notStarted = !start && (replaced || ['denied', 'cancelled'].includes(approval) || marks.started === false);
     const execution = conflict ? 'id_reused' : start
@@ -546,11 +574,11 @@ function runTime(entries) {
     unknownMs: whole ? unknownMs : null, periods, clockIssue };
 }
 
-function workload(requests, actions, repeats, budgets, runs, totals, overview, partial) {
+function workload(requests, detached, actions, repeats, budgets, runs, totals, overview, partial) {
   function sum(values) { return values.reduce((a, b) => a + (b ?? 0), 0); }
   const maxRow = (items, key) => items.filter(i => Number.isFinite(i[key])).reduce((m, v) =>
     !m || m[key] < v[key] ? v : m, null);
-  const attempts = requests.flatMap(q => q.tries.map(t => ({ q: q.q, purpose: q.purpose, ...t })));
+  const attempts = requests.flatMap(q => q.tries.map(t => ({ q: q.q, purpose: q.purpose, ...t }))).concat(detached);
   const sends = attempts.flatMap(t => t.dispatches.map(d => ({ q: t.q, purpose: t.purpose, ...d })));
   const valid = attempts.filter(t => t.state === 'settled' && t.terminal === true && t.usage);
   const reading = actions.filter(a => a.tool === 'read_file' && a.entered && a.observedAt && a.error === false);
@@ -562,7 +590,7 @@ function workload(requests, actions, repeats, budgets, runs, totals, overview, p
     const confirmed = valid.filter(t => t.purpose === purpose);
     const usable = confirmed.filter(t => t.price?.min != null && t.price?.max != null);
     return {
-      purpose, requests: q.length, attempts: local.length, dispatches: sum(local.map(t => t.dispatches.length)),
+      purpose, requests: q.length, attempts: count(local, t => t.seq != null), dispatches: sum(local.map(t => t.dispatches.length)),
       settled: confirmed.length, totalTokens: sum(confirmed.map(t => t.tokens)),
       promptTokens: sum(confirmed.map(t => t.usage.promptTokens)),
       completionTokens: sum(confirmed.map(t => t.usage.completionTokens)),
@@ -577,7 +605,7 @@ function workload(requests, actions, repeats, budgets, runs, totals, overview, p
       sdkBytes: sum(local.flatMap(t => t.dispatches.map(d => d.sdkBytes))),
       observedBytes: sum(local.flatMap(t => t.dispatches.map(d => d.bytes))),
       unresolved: local.filter(t => !['settled', 'notDispatched'].includes(t.state))
-        .map(t => ({ q: t.q, seq: t.end ?? t.seq, state: t.state, tokens: t.tokens })),
+        .map(t => ({ q: t.q, seq: t.end ?? t.lastObservation ?? t.seq ?? t.first, state: t.state, tokens: t.tokens })),
     };
   });
   const mismatches = [];
@@ -618,9 +646,10 @@ function workload(requests, actions, repeats, budgets, runs, totals, overview, p
 
 // Individual writes survive overwrites. A read in between is a path-level
 // observation only. The content may be an excerpt or an externally modified version.
-function fileHistory(actions, restores, requests) {
+function fileHistory(actions, restores, requests, effects) {
   const history = [];
-  for (const [pathId, groupActions] of group(actions.flatMap(a => a.changes), c => c.pathId)) {
+  const owners = group(actions.flatMap(a => a.changes.map(change => ({ action: a, change }))), c => c.change.seq);
+  for (const [pathId, groupActions] of group(effects, c => c.pathId)) {
     let prior;
     const versions = [];
     const ids = new Set(groupActions.map(c => c.entry).filter(Boolean));
@@ -628,13 +657,14 @@ function fileHistory(actions, restores, requests) {
       const reads = prior ? actions.filter(a => a.tool === 'read_file' && a.pathId === pathId
         && a.entered > prior.seq && a.error === false && a.observedAt && a.observedAt < change.seq) : [];
       const matchPrevious = !prior || prior.after == null || change.before == null ? null : prior.after === change.before;
-      const source = actions.find(a => a.changes.includes(change));
+      const candidates = owners.get(change.seq) ?? [];
+      const source = candidates.length === 1 ? candidates[0].action : null;
       versions.push({ seq: change.seq, proposal: source?.seq, approval: source?.resolved, executor: source?.entered,
         receipt: source?.observedAt, before: change.before, after: change.after, bytes: change.bytes,
         sameBytesDifferentVersion: !!prior && prior.bytes != null && prior.bytes === change.bytes && prior.after != null
-          && change.after != null && prior.after !== change.after, continuous: matchPrevious, matchesProposal: change.match,
+          && change.after != null && prior.after !== change.after, continuous: matchPrevious, matchesProposal: source ? candidates[0].change.match : null,
         interveningReads: reads.map(a => ({ receipt: a.observedAt, nextInput: a.nextReceiptQ,
-          beforeProposal: !!a.nextReceiptQ && requests[a.nextReceiptQ - 1]?.seq < source.seq })) });
+          beforeProposal: !!source && !!a.nextReceiptQ && requests[a.nextReceiptQ - 1]?.seq < source.seq })) });
       prior = change;
     }
     history.push({ pathId, labels: uniq(groupActions.flatMap(a => a.path)), versions,
@@ -646,7 +676,7 @@ function fileHistory(actions, restores, requests) {
 function accounting(events, overview, partial) {
   const byAttempt = group(events, r => r.attemptId);
   const end = events.filter(r => r.kind === 'provider.finished');
-  const pending = [...byAttempt.values()].filter(rows => rows.some(r => r.kind === 'provider.attempted')
+  const pending = [...byAttempt.values()].filter(rows => rows.some(r => r.kind === 'provider.attempted' || r.kind === 'usage.observed')
     && !rows.some(r => r.kind === 'provider.finished'));
   const unresolved = pending.flatMap(rows => {
     const reports = rows.filter(r => r.kind === 'usage.observed');
@@ -692,11 +722,12 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const reader = evidenceReader(relevant ? { evidence: bundle.evidence.filter(x => relevant.has(x.version)) } : bundle);
   const ofKind = type => events.filter(e => e.kind === type);
   const business = type => events.filter(e => e.kind === 'journal.link' && e.fields.type === type);
-  const { requests, scans, lookup } = makeRequests(events, reader);
+  const boundariesSeen = boundaryRows(events);
+  const { requests, scans, lookup, detached } = makeRequests(boundariesSeen, reader);
   const actions = actionsOf(events, reader, requests, scans);
   const { summaries, clips, argumentOnly, rolling } = summariesOf(events, reader, requests, scans, lookup, actions);
   const markers = markerHistory(reader, requests, scans, clips, actions, summaries);
-  const totals = accounting(events, bundle.overview, partial);
+  const totals = accounting(boundariesSeen, bundle.overview, partial);
   const budgets = ofKind('context.budget').map(row => {
     const v = row.fields;
     const answer = requests.find(q => q.purpose === 'answer' && eq(q.run, row.runId) && q.step === row.step && q.seq > row.traceSeq);
@@ -758,11 +789,14 @@ export function diagnose(bundle, through = bundle.manifest.through) {
         && s.terminal < a.seq), nextReceiptQ: a.nextReceiptQ });
     priorReads.set(key, a);
   }
-  const load = workload(requests, actions, repeats, budgets, runs, totals, bundle.overview, partial);
-  const files = fileHistory(actions, restores, requests);
+  const load = workload(requests, detached, actions, repeats, budgets, runs, totals, bundle.overview, partial);
+  const effects = ofKind('tool.effect').filter(r => r.fields.stage === 'changed').map(r => changeDetails(r, reader));
+  const files = fileHistory(actions, restores, requests, effects);
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)) });
+  for (const a of detached) flag('unlinked_attempt', a.first, a.events.slice(1));
   for (const file of files) for (const [i, v] of file.versions.entries()) {
+    if (v.proposal == null) flag('unlinked_effect', v.seq);
     if (v.sameBytesDifferentVersion) flag('same_size_new_version', v.seq, [file.versions[i - 1].seq, v.approval]);
     if (v.continuous === false && !file.restores.some(seq => seq > file.versions[i - 1].seq && seq < v.seq))
       flag('version_discontinuity', v.seq, [file.versions[i - 1].seq]);
@@ -822,8 +856,9 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     flag('denied_argument_only', a.seq, [a.proposal, a.decisionSeq, a.segmentSeq]);
   for (const c of clips) if (c.removed.length) flag('removed_before_summary', c.seq, [c.sourceSeq]);
   const gaps = partial ? ['cursor_restricted'] : [...bundle.overview.gaps];
+  if (detached.length || anomalies.some(a => a.code === 'unlinked_effect')) gaps.push('unlinked_records');
   if (reader.warnings.size) gaps.push(...reader.warnings);
-  if (load.mismatches.length || totals.mismatches.length || totals.missingStarts.length || totals.duplicateEnds.length) gaps.push('ledger_inconsistent');
+  if (load.mismatches.length || totals.mismatches.length || totals.duplicateEnds.length) gaps.push('ledger_inconsistent');
   const boundaries = ofKind('control.changed').filter(r => r.fields.control === 'runtime').map(r => ({
     seq: seq(r), process: r.processInstanceId, stage: r.fields.stage, cursor: r.fields.cursor,
     lastPosition: r.fields.lastPosition, checkpoint: r.fields.checkpoint,
@@ -837,7 +872,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
     runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions,
-    requests, actions, clips, rolling, summaries, markers, argumentOnly, restores, repeats,
+    requests, detached, actions, clips, rolling, summaries, markers, argumentOnly, restores, repeats,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',
       ...(reader.labels.length ? [] : ['no_marker_scope']), ...(gaps.length ? ['partial_evidence'] : [])],

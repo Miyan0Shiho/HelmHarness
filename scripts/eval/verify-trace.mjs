@@ -30,14 +30,18 @@ function compareCase(id, label, d, c, bundle) {
     if (!isDeepStrictEqual(actual, expected)) result.errors.push({ label, key, actual, expected });
   };
   check('whole export', d.partial, false);
-  check('meter reconstruction', d.totals.mismatches, []);
-  check('purpose reconstruction', d.workload.mismatches, []);
+  const missingInput = label === 'loss-corrupt_request', missingEnd = label === 'loss-corrupt_finish';
+  check('meter reconstruction', d.totals.mismatches, missingInput ? ['modelCalls'] : missingEnd
+    ? ['pending', 'provisionalTokens', 'settled', 'terminals', 'totalTokens'] : []);
+  check('purpose reconstruction', d.workload.mismatches, missingEnd
+    ? ['answer.settled', 'answer.totalTokens', 'answer.promptTokens', 'answer.completionTokens'] : []);
   for (const r of d.runs) {
     if (r.elapsedMs != null) check('status time ' + r.start, r.activeMs + r.approvalMs + r.unknownMs, r.elapsedMs);
     else if (r.outcome === 'running') check('running duration is unknown', r.activeMs, null);
   }
   check('one end per attempt', d.totals.duplicateEnds, []);
-  check('all starts available', d.totals.missingStarts, []);
+  if (label === 'loss-expired_start' || label === 'loss-retained_usage') check('orphan boundary', d.totals.missingStarts.length, 1);
+  else check('all starts available', d.totals.missingStarts, []);
   const { totals: t, counts: n, actions, requests: q } = d;
   // CompactResult uses "compacted" for an installed checkpoint. The corresponding
   // compaction.finished status is "completed". Verify the installation separately below.
@@ -267,6 +271,44 @@ function compareCase(id, label, d, c, bundle) {
       check('opaque counter', last.usage.reasoningTokens, last.usage.completionTokens);
       check('incomplete business result', d.runs.at(-1).error, 'INCOMPLETE_RESPONSE');
     }
+  } else if (label.startsWith('loss-')) {
+    const { mode, short } = c;
+    const noCapture = mode === 'disabled';
+    const cut = mode === 'evicted_prefix';
+    const unboundFile = cut || mode === 'locked_proposal';
+    const attempt = !short && !cut && !noCapture;
+    const gap = ({
+      evicted_prefix: 'capped', expired_details: 'expired', locked_proposal: 'dropped', oversize_dispatch: 'capped',
+      disabled: 'disabled', expired_start: 'expired', retained_usage: 'pending',
+    })[mode] ?? (missingInput || missingEnd ? 'corrupt' : 'dropped');
+    if (mode !== 'full') check('stated limitation', d.gaps.includes(gap));
+    else check('control clean', d.gaps, []);
+    check('never infer later contents from projection', d.markers.some(m => m.spans.some(s => s.status === 'absent')), false);
+    check('exposes corrupt ledger', d.gaps.includes('ledger_inconsistent'), missingInput || missingEnd);
+    check('model boundaries', t.modelCalls, Number(attempt && !missingInput));
+    check('attempt boundaries', t.attempts, Number(attempt));
+    check('dispatch boundaries', t.dispatches, Number(attempt));
+    check('no guessed links', d.detached.length, Number(short || missingInput));
+    check('detached files', d.anomalies.filter(a => a.code === 'unlinked_effect').length, Number(unboundFile));
+    const pending = missingEnd || mode === 'retained_usage' || mode === 'policy_finish';
+    check('retained charges', t.totalTokens, pending || noCapture || cut ? 0 : 123);
+    check('retained reports', t.provisionalTokens, pending ? 123 : 0);
+    check('pending', t.pending, Number(pending));
+    check('effects', n.effects, Number(!short && !noCapture));
+    check('file histories', d.files.length, n.effects);
+    if (unboundFile) {
+      const v = d.files[0].versions[0];
+      check('lost proposal', v.proposal ?? null, null);
+      check('cannot match intent', v.matchesProposal, null);
+      check('observed bytes', v.bytes, 7);
+    }
+    if (mode === 'oversize_dispatch' || mode === 'policy_dispatch') {
+      check('marker state', d.markers[0].spans[0].status, 'unknown');
+      check('not delivered', q[0].visible, []);
+    }
+    if (mode === 'expired_details') check('erased catalog', d.reviewed, 0);
+    if (mode === 'policy_request' || mode === 'policy_attempt' || mode === 'full')
+      check('retained downstream evidence', q[0].visible, ['CASE-127']);
   } else if (label.startsWith('transport-')) {
     const a = q[0].tries[0], layer = d.workload.dispatches, { overall } = bundle.overview;
     const reason = { shape: 'invalid_shape', accounting: 'accounting_error' }[c.mode] ?? c.blocked;
