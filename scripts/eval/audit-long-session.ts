@@ -99,7 +99,7 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
         } }),
         trace: fixtureReview(sessionId, [
           ...Array.from({ length: steps }, (_, n) => tag(n + 1)), ...steering.map(n => 'REVISION_' + n),
-          ...writes.map(outputName),
+          ...writes.map(outputName), ...Object.keys(files),
         ], [prompt]),
         providerFactory: () => provider, toolAllowlist: ['read_file', 'write_file'],
         runtimeConfig: { maxSteps: steps + 1, maxProviderRetries: 0,
@@ -199,7 +199,11 @@ async function run(placement: 'first' | 'last', maxResult?: number, reportRefs =
         assert.equal(childRun.modelCalls.length, view.totals.modelCalls);
         const scenario = [placement, maxResult ?? 2000, reportRefs ? 'codes' : 'count'].join('-');
         saveTrace('long-' + scenario, await service.exportTrace({ sessionId }), {
-          placement, reportRefs, requests, reports, proposalEvidence, approvals, steering,
+          placement, reportRefs, requests, reports, proposalEvidence, approvals, steering, commands,
+          maxResult: maxResult ?? DEFAULT_COMPACTION_CONFIG.maxToolResultChars,
+          offsets: events.flatMap(({ event, seq }) => event.type === 'tool.finished'
+            && !event.message.isError && event.message.content.includes('REF_')
+            ? [{ journal: seq, length: event.message.content.length, offset: event.message.content.indexOf('REF_') }] : []),
           successfulReads: successes.length, rejectedPath: outputName(30), duplicateCalls: requests.length - count,
         });
         saveTrace('fork-' + scenario, await service.exportTrace({ sessionId: branch.sessionId }), {
