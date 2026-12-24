@@ -44,6 +44,8 @@ export interface DeepSeekProviderConfig {
   /** Chat Completions base URL, for example https://api.deepseek.com or http://127.0.0.1:PORT/v1. */
   readonly baseURL: string;
   readonly maxRetries?: number;
+  /** Per-client transport for isolated hosts and wire-level tests. */
+  readonly fetch?: typeof globalThis.fetch;
   readonly timeoutMs?: number;
   /** Explicit thinking effort; defaults to "low" instead of the provider's "high". */
   readonly reasoningEffort?: DeepSeekReasoningEffort;
@@ -72,6 +74,7 @@ const ConfigSchema = z.object({
   apiKey: z.string().min(1),
   baseURL: z.url(),
   maxRetries: z.number().int().min(0).optional(),
+  fetch: z.custom<typeof globalThis.fetch>(value => typeof value === 'function').optional(),
   timeoutMs: z.number().int().positive().optional(),
   reasoningEffort: ReasoningEffortSchema.optional(),
   maxOutputTokens: z.number().int().positive().max(393_216).optional(),
@@ -165,6 +168,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
     apiKey: parsedConfig.apiKey,
     baseURL: parsedConfig.baseURL,
     maxRetries: parsedConfig.maxRetries ?? 0,
+    ...(parsedConfig.fetch ? { fetch: parsedConfig.fetch } : {}),
     timeout: parsedConfig.timeoutMs ?? 120_000,
   });
   // Snapshot the caller's settings at construction so a later global change

@@ -1,5 +1,9 @@
 # 架构
 
+## v0.6.0 P0 评测边界
+
+[验收入口](scripts/verify-real-api.ts)为独立进程。服务构造参数 `toolAllowlist` 只缩小已有工具集，不提升权限，省略时沿用原注册表。Runtime 的上下文预算、工具校验与实际执行使用同一份工具列表。DeepSeek 适配器可注入单个客户端的 `fetch`，验收层通过该接口切换离线 SSE 和受预算控制的真实传输。请求计数覆盖压缩调用。普通 Web 会话没有新增配置入口。详见[验收协议](docs/work/v0.6.0.md)。
+
 ## v0.5.0 架构级重做（4 包 DAG · DeepSeek 原生 · 权限/时空/IDE 升级）
 
 - **4 包严格有向无环图（DAG）与单一真相源**：引入 `packages/contracts`（`@helmharness/contracts`），将权限模式/规则、审批动作、DeepSeek 模型与定价、DAG 分支与协议 Schema 统一沉淀至共享零框架契约层；`scripts/check-architecture.mjs` 强制执行 `contracts → runtime → server → web` 静态边约束（218 源文件），`packages/runtime` 仍保持零 Web/SQLite/React/OS 进程依赖。

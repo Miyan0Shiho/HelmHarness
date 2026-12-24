@@ -23,9 +23,10 @@
     "demo:showcase": "node scripts/check-runtime.mjs && node scripts/demo-showcase.ts",
     "verify:v040": "node scripts/check-runtime.mjs && node scripts/verification/v040-ui.ts",
     "verify:v050": "node scripts/check-runtime.mjs && node scripts/verification/v050-ui.ts",
+    "verify:offline": "node scripts/check-runtime.mjs && node scripts/verify-real-api.ts --offline --suite=baseline",
     "verify:real": "node scripts/check-runtime.mjs && node scripts/verify-real-api.ts",
     "eval:baseline": "node scripts/check-runtime.mjs && node scripts/eval/run-eval.ts --write-baseline",
-    "eval:run": "node scripts/check-runtime.mjs && node scripts/eval/run-eval.ts --write-final",
+    "eval:run": "node scripts/check-runtime.mjs && node scripts/eval/run-eval.ts",
     "postinstall": "node scripts/prepare-terminal.mjs"
   },
   "devDependencies": {

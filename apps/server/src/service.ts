@@ -65,6 +65,8 @@ export interface CreateServiceOptions {
   readonly demo?: boolean;
   readonly protectedPaths?: readonly string[];
   readonly runtimeConfig?: RuntimeConfigOverrides;
+  /** Optional host restriction. An empty list exposes no tools. Never overrides review or approval policy. */
+  readonly toolAllowlist?: readonly string[];
   readonly executionPolicy?: ExecutionPolicy;
   readonly worktreeRoot?: string;
   readonly browser?: Omit<BrowserSessionManagerOptions, 'artifactsRoot'>;
@@ -92,6 +94,7 @@ export interface CreateServiceOptions {
 /** One runtime owns both runs and compaction in each session. Storage owns durable state. */
 export function createHarnessService(options: CreateServiceOptions): HarnessService {
   const { store, settings } = options;
+  const allowed = options.toolAllowlist === undefined ? null : new Set(options.toolAllowlist);
   const defaultWorkspace = workspacePath(options.defaultWorkspace);
   const entries = new Map<string, RuntimeEntry>();
   // Session extensions outlive a provider/configuration replacement. In
@@ -297,9 +300,19 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             // Runtime calls list once, after reserving a genuinely new run.
             // This publishes only a fully staged local snapshot: no discovery
             // wait before run admission, and no change on duplicate submissions.
-            list() { mcp.publishReadyTurn(id); return selected.list(); },
-            prepare: selected.prepare.bind(selected),
-            execute: selected.execute.bind(selected),
+            list() {
+              mcp.publishReadyTurn(id);
+              const tools = selected.list();
+              return allowed === null ? tools : tools.filter(tool => allowed.has(tool.name));
+            },
+            async prepare(call, input) {
+              if (allowed && !allowed.has(call.name)) throw new Error('Tool unavailable in this session.');
+              return selected.prepare(call, input);
+            },
+            async execute(prepared, context) {
+              if (allowed && !allowed.has(prepared.call.name)) throw new Error('Tool unavailable in this session.');
+              return selected.execute(prepared, context);
+            },
           };
         },
         async close() {

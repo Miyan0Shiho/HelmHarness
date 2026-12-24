@@ -10,6 +10,7 @@ pnpm build           # 构建 @helmharness/contracts、@helmharness/runtime 与 
 pnpm check           # 运行 Runtime + Server 全部单测、四包 typecheck、4 包 DAG 架构门禁与文档链接检查
 pnpm verify:v040     # 真实 Chrome Playwright 28 项核心交互回归（受控 Provider，零付费调用）
 pnpm verify:v050     # 真实 Chrome Playwright 12 项 v0.5.0 全新能力验收（权限/Shadow-Git/DAG/IDE/MCP/Hooks/Memory）
+pnpm verify:offline  # 核心流程与 20 道任务的无网络回放，使用本地合成数据
 pnpm eval:run        # 运行 8 场景 + 4 对照受控评估套件（零付费调用）
 pnpm start           # 启动生产入口（默认 http://127.0.0.1:4317）
 pnpm demo            # 启动显式无网络演示（默认数据目录 .helmharness-demo）
@@ -131,10 +132,9 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 
 模型与origin/key/effort/预算在左下角“设置 → HelmHarness 模型”修改；审批直接在聊天composer卡片批准一次或拒绝，会话顶部可停止或压缩。窗口很窄时可先展开原生侧栏进入设置，或使用原生设置快捷键 Cmd/Ctrl+Alt+,。新建指定工作目录的会话使用顶部“新建会话…”；空目录输入使用默认工作区。
 
-真实API验收单独运行 `HELMHARNESS_ALLOW_REAL_API=1 pnpm verify:real`，没有标记时在加载凭据前非零退出；不属于任何默认检查。本次已获得明确批准并执行4次请求全部通过；记录在工作状态，后续调用沿用适用授权边界。脚本只允许已绑定的官方origin、deepseek-flash/low、最多4个HTTP模型请求、每次JSON体≤16000字节、输出≤512token、SDK不重试、拒绝重定向；用独立临时工作区验证真实read_file、全部旧消息压缩、无重读续行，保存脱敏报告。它不改根.env或用户配置，也不调用余额/计费API。
+## 模型验收与费用
 
-按2026-12-03[官方峰时牌价](https://api-docs.deepseek.com/quick_start/pricing/)（输入未缓存$0.30/百万、输出$1.20/百万），上述小请求方案预算估计低于US$0.03；这是一组请求与token限制，不是远端账户的硬金额闸。实际账单不由本地报告编造，价格变化需重新核对。
-
+先运行 `pnpm verify:offline`，单独验证时可执行 `node --test apps/server/tests/real-api-verification.test.ts`。真实调用必须先确认范围与预算，再显式设置进程开关。默认 `pnpm verify:real` 只做核心验收，扩展套件另加 `--suite=pilot` 或 `--suite=baseline`。三档分别最多 4、16、84 次模型请求。每次 JSON 最多 16,000 字节，输出最多 512 Token，SDK 与 Runtime 都不重试。具体命令、报告路径和停止条件见 [v0.6.0 验收与任务基线](work/v0.6.0.md)。历史真实请求只适用于对应提交。
 
 ## 状态与来源
 

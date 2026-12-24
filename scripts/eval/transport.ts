@@ -1,0 +1,167 @@
+import { homedir } from 'node:os';
+import {
+  createDeepSeekProvider, type Provider, type TokenUsage,
+} from '../../packages/runtime/dist/index.js';
+
+export const origin = 'https://api.deepseek.com';
+export const model = 'deepseek-flash';
+export const limits = {
+  perCase: 4, bytes: 16_000, outputTokens: 512, retries: 0, timeoutMs: 30_000,
+  reserveCny: 0.04, maxCases: 21,
+} as const;
+// Peak tariff, CNY per million tokens. This estimates charges, it cannot cap the provider's bill.
+export const pricing = {
+  input: 2, cached: 0.04, output: 8, checked: '2026-12-24',
+  source: 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/',
+} as const;
+
+export function estimateCny(usage: TokenUsage): number {
+  const hit = usage.cachedPromptTokens ?? 0;
+  return ((usage.promptTokens - hit) * pricing.input + hit * pricing.cached
+    + usage.completionTokens * pricing.output) / 1_000_000;
+}
+
+export type Mode = 'offline_replay' | 'real_model';
+export type Call = {
+  bodyBytes: number; toolBytes: number; messageBytes: number; tools: number;
+  status: number | null; elapsedMs: number; usage: TokenUsage | null; estimatedPeakCny: number | null;
+};
+type Transport = typeof globalThis.fetch;
+
+export class Budget {
+  readonly mode: Mode;
+  readonly maxRequests: number;
+  attempts = 0;
+  estimatedPeakCny = 0;
+  stopped: string | null = null;
+
+  constructor(mode: Mode, cases: number) {
+    if (!Number.isInteger(cases) || cases < 1 || cases > limits.maxCases) throw new Error('Invalid case count');
+    this.mode = mode;
+    this.maxRequests = cases * limits.perCase;
+  }
+  stop(reason: string): never {
+    this.stopped ??= reason;
+    throw new Error(this.stopped);
+  }
+  admit(caseCalls: number) {
+    if (this.stopped || caseCalls >= limits.perCase || this.attempts >= this.maxRequests) {
+      this.stop('request_limit');
+    }
+    this.attempts++;
+  }
+  charge(call: Call, usage: TokenUsage | null) {
+    if (this.mode === 'offline_replay') return;
+    if (!usage) this.stop('missing_usage');
+    const hit = usage.cachedPromptTokens;
+    const miss = usage.cacheMissPromptTokens;
+    if ((usage.reasoningTokens !== undefined && usage.reasoningTokens > usage.completionTokens)
+        || usage.promptTokens + usage.completionTokens !== usage.totalTokens
+        || usage.completionTokens > limits.outputTokens || usage.promptTokens < 1
+        || (hit !== undefined && hit > usage.promptTokens)
+        || (miss !== undefined && miss > usage.promptTokens)
+        || (hit !== undefined && miss !== undefined && hit + miss !== usage.promptTokens)) {
+      this.stop('invalid_usage');
+    }
+    call.usage = usage;
+    call.estimatedPeakCny = estimateCny(usage);
+    this.estimatedPeakCny += call.estimatedPeakCny;
+    if (call.estimatedPeakCny > limits.reserveCny) this.stop('cost_reserve_exceeded');
+  }
+}
+
+function record(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+export function stats(body: string) {
+  const data: unknown = JSON.parse(body);
+  if (!record(data) || !Array.isArray(data.messages) || !data.messages.length
+      || data.model !== model || data.reasoning_effort !== 'low' || data.max_tokens !== limits.outputTokens
+      || data.stream !== true || !record(data.stream_options) || data.stream_options.include_usage !== true
+      || !record(data.thinking) || data.thinking.type !== 'enabled'
+      || !data.messages.every(message => record(message) && (typeof message.content === 'string' || message.content === null))
+      || (data.tools !== undefined && !Array.isArray(data.tools))) throw new Error('Unexpected request shape');
+  const tools: unknown[] = data.tools ?? [];
+  const names = tools.map(tool => {
+    if (!record(tool) || tool.type !== 'function' || !record(tool.function)
+        || typeof tool.function.name !== 'string') throw new Error('Unexpected tool shape');
+    return tool.function.name;
+  });
+  return { names, sizes: {
+    bodyBytes: Buffer.byteLength(body), tools: names.length,
+    toolBytes: tools.length ? Buffer.byteLength(JSON.stringify(tools)) : 0,
+    messageBytes: Buffer.byteLength(JSON.stringify(data.messages)),
+  } };
+}
+
+/** Normalize the synthetic path identically for full and restricted wire-size comparisons. */
+export function projectBody(body: string, workspace: string) {
+  return body.replaceAll(JSON.stringify(workspace).slice(1, -1), '.').replaceAll(workspace.replaceAll('\\', '/'), '.');
+}
+
+export function guardedProvider(options: {
+  budget: Budget; calls: Call[]; allowed: readonly string[]; workspace: string;
+  transport: Transport; key: string; onAttempt?: () => void;
+}): Provider {
+  const { budget, calls, allowed, workspace, key, transport } = options;
+  const fetch: Transport = async (input, init) => {
+    const url = input instanceof Request ? input.url : input.toString();
+    if (url !== origin + '/chat/completions' || init?.method !== 'POST' || typeof init.body !== 'string') {
+      return budget.stop('unexpected_endpoint');
+    }
+    // Temporary directory names can include the account name. Never forward ambient SDK headers.
+    const body = projectBody(init.body, workspace);
+    if (body.includes(key) || body.includes(JSON.stringify(homedir()).slice(1, -1))
+        || body.includes(homedir().replaceAll('\\', '/'))) {
+      budget.stop('private_input');
+    }
+    if (Buffer.byteLength(body) > limits.bytes) budget.stop('body_limit');
+    const { names, sizes } = stats(body);
+    if (names.some(name => !allowed.includes(name))) budget.stop('unexpected_tool');
+    budget.admit(calls.length);
+    const call: Call = { ...sizes, status: null, elapsedMs: 0, usage: null, estimatedPeakCny: null };
+    calls.push(call);
+    options.onAttempt?.();
+    const started = Date.now();
+    try {
+      const response = await transport(url, {
+        method: 'POST', body, redirect: 'error',
+        signal: AbortSignal.any([init.signal ?? new AbortController().signal, AbortSignal.timeout(limits.timeoutMs)]),
+        headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json', accept: 'text/event-stream' },
+      });
+      call.status = response.status;
+      if (!response.ok) budget.stopped = 'http_' + response.status;
+      return response;
+    } catch {
+      return budget.stop('network_error');
+    } finally {
+      call.elapsedMs = Date.now() - started;
+    }
+  };
+  const provider = createDeepSeekProvider({
+    apiKey: 'verification-transport', baseURL: origin, reasoningEffort: 'low', maxRetries: 0,
+    maxOutputTokens: limits.outputTokens, timeoutMs: limits.timeoutMs, fetch,
+  });
+  return {
+    id: provider.id,
+    async *stream(request, opts) {
+      const prior = calls.length;
+      const start = Date.now();
+      try {
+        for await (const event of provider.stream(request, opts)) {
+          if (event.type === 'turn') {
+            const call = calls[prior];
+            if (!call || calls.length !== prior + 1) return budget.stop('unexpected_attempt_count');
+            call.elapsedMs = Date.now() - start;
+            budget.charge(call, event.usage);
+          }
+          yield event;
+        }
+      } catch (error) {
+        budget.stopped ??= 'provider_or_protocol_error';
+        throw error;
+      }
+    },
+  };
+}

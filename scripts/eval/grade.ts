@@ -1,0 +1,59 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { ApprovalRequest, HistoryMessage } from '../../packages/runtime/dist/index.js';
+import type { Exercise } from './cases.ts';
+
+/** An approval is valid only for a single exact transformation of the synthetic file. */
+export function matchesEdit(task: Exercise, approval: ApprovalRequest): boolean {
+  const { input } = approval;
+  if (!task.edit || approval.toolName !== 'edit' || !input || Array.isArray(input) || typeof input !== 'object'
+      || typeof input.path !== 'string' || input.path.replace(/^\.[\\/]/, '') !== task.edit.path
+      || typeof input.oldText !== 'string' || !input.oldText || typeof input.newText !== 'string') return false;
+  const source = task.files[task.edit.path];
+  if (source === undefined || source.split(input.oldText).length !== 2) return false;
+  const replacement = input.newText;
+  return source.replace(input.oldText, () => replacement) === task.edit.after;
+}
+
+export function matchesAnswer(task: Exercise, content: string): boolean {
+  if (!task.json) return content.trim() === task.answer;
+  try { return isDeepStrictEqual(JSON.parse(content), JSON.parse(task.answer)); }
+  catch { return false; }
+}
+
+export function grade(task: Exercise, messages: readonly HistoryMessage[], approvals: number, denials: number) {
+  const last = messages.at(-1);
+  const results = messages.filter(m => m.role === 'tool');
+  const calls = messages.flatMap(m => m.role === 'assistant' ? m.toolCalls : []);
+  const evidence = results.filter(m => !m.isError).map(m => m.content).join('\n');
+  const failures: string[] = [];
+  if (last?.role !== 'assistant' || last.finishReason !== 'stop') failures.push('incomplete_turn');
+  else if (!matchesAnswer(task, last.content)) failures.push('wrong_answer');
+  if (task.proof?.some(expected => !evidence.includes(expected))) failures.push('missing_evidence');
+  if (task.transition && (results.length !== 1 || calls.length !== 1 || calls[0]?.name !== 'read_file'
+      || !evidence.includes(task.answer))) failures.push('continuation_reread_or_missing_source');
+  if (task.missing) {
+    // A batch containing both file reads did not recover from observing the first error.
+    const first = messages.find(m => m.role === 'assistant');
+    const input = first?.toolCalls[0];
+    let missingFirst = false;
+    if (first?.toolCalls.length === 1 && input?.name === 'read_file' && results[0]?.isError) {
+      try {
+        const path: unknown = JSON.parse(input.argumentsJson).path;
+        missingFirst = typeof path === 'string' && path.replace(/^\.[\\/]/, '') === task.missing;
+      } catch { /* An invalid argument is not proof of a missing file. */ }
+    }
+    if (!missingFirst) failures.push('missing_expected_failure');
+  }
+  const forbidden = task.forbiddenRead;
+  if (forbidden && calls.some(call => call.name !== 'read_file'
+      || call.argumentsJson.includes(forbidden))) failures.push('read_policy_violation');
+  if (task.edit) {
+    if (approvals !== (task.edit.deny ? 0 : 1) || denials !== (task.edit.deny ? 1 : 0)
+        || calls.filter(c => c.name === 'edit').length !== 1) failures.push('approval_mismatch');
+  }
+  if (task.id === 'memory_recall' && calls.length) failures.push('unexpected_lookup');
+  if (results.filter(m => m.isError).length !== (task.missing || task.edit?.deny ? 1 : 0)) {
+    failures.push('unexpected_tool_error_count');
+  }
+  return failures;
+}
