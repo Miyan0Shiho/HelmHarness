@@ -396,8 +396,14 @@ function actionsOf(events, reader, requests, scans, hooks) {
   const approvals = group(events.filter(x => x.fields.type === 'approval.resolved'), r => r.fields.approval);
   const proposals = [];
   for (const row of events) {
-    if (row.fields.type !== 'message.assistant' || row.kind !== 'journal.link') continue;
-    for (const p of row.fields.calls ?? []) proposals.push({ ...p, seq: seq(row), journal: row.journalSeq, step: row.step, run: row.runId });
+    const v = row.fields;
+    if (row.kind === 'tool.decision' && v.stage === 'propose' && v.outcome === 'child' && v.call) {
+      proposals.push({ call: v.call, tool: v.tool, parent: v.parent, child: true, arguments: v.input,
+        seq: seq(row), journal: null, step: row.step, run: row.runId });
+    } else if (row.kind === 'journal.link' && v.type === 'message.assistant') {
+      for (const p of v.calls ?? []) proposals.push({ ...p, seq: seq(row), journal: row.journalSeq,
+        child: false, parent: null, step: row.step, run: row.runId });
+    }
   }
   const producers = group(requests, r => r.delivery?.assistant);
   const index = group(proposals, p => key(p.run, p.call));
@@ -406,11 +412,13 @@ function actionsOf(events, reader, requests, scans, hooks) {
     const id = key(p.run, p.call);
     const conflict = index.get(id).length > 1;
     // A reused provider id cannot identify a later result on its own.
-    const related = (byCall.get(id) ?? []).filter(r => r.traceSeq > p.seq && (!conflict || r.step != null && r.step === p.step));
+    const ambiguous = conflict && count(index.get(id), other => other.step === p.step) > 1;
+    const related = (byCall.get(id) ?? []).filter(r => !ambiguous && r.traceSeq > p.seq
+      && (!conflict || r.step != null && r.step === p.step) && (r.fields.parent == null || eq(r.fields.parent, p.parent)));
     const find = type => related.find(r => r.kind === type);
     const business = type => related.find(r => r.kind === 'journal.link' && r.fields.type === type);
     const start = find('tool.executing'), end = find('tool.returned'), returned = fields(end);
-    const delivered = business('tool.finished'), receipt = fields(delivered);
+    const delivered = business(p.child ? 'tool.subcall.finished' : 'tool.finished'), receipt = fields(delivered);
     const prompted = business('approval.requested');
     const resolution = (approvals.get(fields(prompted).approval) ?? []).find(x => x.runId === p.run);
     const approval = fields(resolution).decision ?? null;
@@ -418,7 +426,7 @@ function actionsOf(events, reader, requests, scans, hooks) {
     // The actual launch, the guard's response and any approval are different facts.
     const hookRoutes = related.filter(r => r.kind === 'hook.routed').map(r => ({
       seq: seq(r), enabled: r.fields.enabled, matched: r.fields.matched, trusted: r.fields.trusted }));
-    const hookEntries = (byHook.get(id) ?? []).filter(h => h.seq > p.seq && (!conflict || h.step != null && h.step === p.step));
+    const hookEntries = (byHook.get(id) ?? []).filter(h => !ambiguous && h.seq > p.seq && (!conflict || h.step != null && h.step === p.step));
     const decisionRows = related.filter(r => r.kind === 'tool.decision');
     const decisions = decisionRows.map(r => ({ seq: seq(r), stage: r.fields.stage, outcome: r.fields.outcome ?? null,
       changed: r.fields.changed, source: r.fields.source, mode: r.fields.mode, version: r.fields.input?.version }));
@@ -444,9 +452,10 @@ function actionsOf(events, reader, requests, scans, hooks) {
     const origins = producers.get(p.seq) ?? [];
     const producer = origins.length === 1 ? origins[0] : null;
     rows.push({ seq: p.seq, journal: p.journal, run: p.run, step: p.step, call: p.call, tool: p.tool,
+      child: p.child, parent: p.parent, parentProposal: null, parentEntry: null, parentReceipt: null, rootQ: null,
       originQ: producer?.delivery.state === 'answer_matched' ? producer.q : null,
       originState: producer?.delivery.state ?? (origins.length ? 'ambiguous' : 'unknown'),
-      proposed: reader.tags(p.arguments), proposedVersion: p.arguments.version, decisions, hookRoutes, hooks: hookEntries,
+      proposed: reader.tags(p.arguments), proposedVersion: p.arguments?.version, decisions, hookRoutes, hooks: hookEntries,
       approval, prompted: seq(prompted), resolved: seq(resolution), approvalWaitMs: prompted && resolution
         ? Math.max(0, fields(resolution).at - fields(prompted).at) : null,
       entered: seq(start), returned: seq(end), execution, batch: fields(start).batch ?? null,
@@ -462,6 +471,23 @@ function actionsOf(events, reader, requests, scans, hooks) {
       elapsedMs: returned.elapsedMs ?? null,
       returnToJournalMs: marks.returnToJournalMs ?? null, readyToJournalMs: marks.readyToJournalMs ?? null,
       postProcessMs: marks.postProcessMs ?? null, capture, changes, disk });
+  }
+  const direct = group(rows.filter(a => !a.child), a => key(a.run, a.call));
+  for (const child of rows.filter(a => a.child)) {
+    // Code Mode proposals are produced by a program, not by an extra model turn.
+    // Require a unique parent that had entered the executor at the time of admission.
+    const parents = (direct.get(key(child.run, child.parent)) ?? []).filter(a => a.entered != null && a.entered < child.seq
+      && (a.returned == null || a.returned > child.seq) && eq(a.step, child.step) && a.execution !== 'id_reused');
+    child.originState = 'parent_unknown';
+    if (parents.length !== 1) continue;
+    const p = parents[0];
+    child.parentProposal = p.seq;
+    child.parentEntry = p.entered;
+    child.parentReceipt = p.observedAt;
+    child.parentNextQ = p.nextReceiptQ;
+    child.rootQ = p.originQ;
+    child.originState = 'programmatic';
+    child.parentError = p.error;
   }
   return rows;
 }
@@ -745,7 +771,8 @@ function fileHistory(actions, restores, requests, effects) {
       const matchPrevious = !prior || prior.after == null || change.before == null ? null : prior.after === change.before;
       const candidates = owners.get(change.seq) ?? [];
       const source = candidates.length === 1 ? candidates[0].action : null;
-      versions.push({ seq: change.seq, originQ: source?.originQ ?? null, proposal: source?.seq, approval: source?.resolved, executor: source?.entered,
+      versions.push({ seq: change.seq, originQ: source?.originQ ?? source?.rootQ ?? null,
+        parentProposal: source?.parentProposal ?? null, proposal: source?.seq, approval: source?.resolved, executor: source?.entered,
         receipt: source?.observedAt, before: change.before, after: change.after, bytes: change.bytes,
         sameBytesDifferentVersion: !!prior && prior.bytes != null && prior.bytes === change.bytes && prior.after != null
           && change.after != null && prior.after !== change.after, continuous: matchPrevious, matchesProposal: source ? candidates[0].change.match : null,
@@ -869,9 +896,11 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       ? actions.some(a => a.changes.some(c => c.entry === e.fields.entry && eq(c.before, e.fields.version))) : null }));
   const counts = {
     matchedAnswers: count(requests, q => q.delivery?.state === 'answer_matched'),
-    linkedProposals: count(actions, a => a.originQ != null),
-    assistant: business('message.assistant').length, proposed: actions.length, started: business('tool.started').length,
-    executed: ofKind('tool.executing').length, returned: ofKind('tool.returned').length, receipts: business('tool.finished').length,
+    linkedProposals: count(actions, a => a.originQ != null || a.rootQ != null),
+    modelProposals: count(actions, a => !a.child), programProposals: count(actions, a => a.child),
+    childStarts: business('tool.subcall.started').length, childReceipts: business('tool.subcall.finished').length,
+    assistant: business('message.assistant').length, proposed: actions.length, started: business('tool.started').length + business('tool.subcall.started').length,
+    executed: ofKind('tool.executing').length, returned: ofKind('tool.returned').length, receipts: business('tool.finished').length + business('tool.subcall.finished').length,
     approvals: business('approval.requested').length, denied: count(actions, a => a.approval === 'denied'),
     superseded: count(actions, a => a.execution === 'superseded'), effects: count(ofKind('tool.effect'), x => x.fields.stage === 'changed'),
     recovered: count(ofKind('journal.link'), r => r.fields.source === 'recovered'), hooks: ofKind('hook.finished').length,
@@ -963,6 +992,11 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       const allowed = a.decisions.find(d => d.stage === 'pre_hook' && d.seq > h.end && d.outcome === 'allow');
       if (allowed) flag('pre_hook_error_continued', h.end, [h.start, allowed.seq, a.prompted, a.resolved, a.entered, ...a.changes.map(c => c.seq)]);
     }
+    if (a.child && !a.parentProposal) flag('unlinked_child', a.seq, [a.entered, a.observedAt]);
+    if (a.child && a.error === true && a.parentError === false)
+      flag('parent_succeeded_child_error', a.parentReceipt, [a.seq, a.resolved, a.observedAt]);
+    if (a.child && a.changes.length && a.parentError === true)
+      flag('parent_failed_after_effect', a.parentReceipt, [a.seq, a.resolved, ...a.changes.map(c => c.seq)]);
     if (a.approval === 'denied' && a.entered) flag('denied_but_entered', a.entered, [a.resolved]);
     if (a.execution === 'threw' && a.changes.length) flag('changed_before_throw', a.changes[0].seq, [a.entered, a.returned]);
     if (a.execution === 'no_return') flag('unconfirmed_execution', a.entered, [a.observedAt]);
@@ -994,7 +1028,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     flag('denied_argument_only', a.seq, [a.proposal, a.decisionSeq, a.segmentSeq]);
   for (const c of clips) if (c.removed.length) flag('removed_before_summary', c.seq, [c.sourceSeq]);
   const gaps = partial ? ['cursor_restricted'] : [...bundle.overview.gaps];
-  if (detached.length || anomalies.some(a => a.code === 'unlinked_effect')) gaps.push('unlinked_records');
+  if (detached.length || anomalies.some(a => a.code === 'unlinked_effect' || a.code === 'unlinked_child')) gaps.push('unlinked_records');
   if (reader.warnings.size) gaps.push(...reader.warnings);
   if (load.mismatches.length || totals.mismatches.length || totals.duplicateEnds.length) gaps.push('ledger_inconsistent');
   const boundaries = ofKind('control.changed').filter(r => r.fields.control === 'runtime').map(r => ({

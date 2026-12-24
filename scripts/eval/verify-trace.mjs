@@ -389,6 +389,48 @@ function compareCase(id, label, d, c, bundle) {
     check('last provisional', t.provisionalTokens, streamCut ? 123 : 0);
     check('isolated transports', overall.priced, expectedState === 'settled' && c.guarded ? 1 : 0);
     check('no predicted charge outside controlled route', overall.injectedPrices, overall.priced);
+  } else if (label.startsWith('nested-')) {
+    check('no gaps', d.gaps, []);
+    check('one model proposal', n.modelProposals, 1);
+    check('no extra model request', t.modelCalls, c.calls);
+    check('local only', t.dispatches, 0);
+    check('programmatic proposals', n.programProposals, c.children);
+    check('children that ran', n.childStarts, c.starts);
+    check('all executed', n.executed, c.starts + 1);
+    check('audit only receipts', n.childReceipts, c.children);
+    check('total receipts', n.receipts, c.children + 1);
+    check('child approvals', n.approvals, c.asked);
+    check('denied', n.denied, Number(c.approvals.includes('denied')));
+    check('child decisions', actions.filter(a => a.approval).map(a => a.approval).sort(), c.approvals);
+    check('disk effects', n.effects, Number(c.written));
+    const [parent, ...children] = actions;
+    check('model parent', parent.tool, 'run_code');
+    check('parent result', parent.error, c.parentError);
+    check('only parent visible', parent.nextReceiptQ, 2);
+    check('parent markers', parent.responseTags.slice().sort(), c.visible.map(t => t === '[true,false]' ? 'BITMAP' : t).sort());
+    check('errors returned to program', children.filter(a => a.error).length, c.childErrors);
+    check('no raw subcall disclosure', q[1].visible.some(m => m.startsWith('PART-')), false);
+    for (const a of children) {
+      check('programmatic', a.originState, 'programmatic');
+      check('parent proposal', a.parentProposal, parent.seq);
+      check('parent execution', a.parentEntry, parent.entered);
+      check('request through parent', a.rootQ, 1);
+      check('no direct proposal', a.originQ, null);
+      check('no raw receipt', a.nextReceiptQ, null);
+      if (!a.entered) check('no guessed change', a.disk, 'no_invocation');
+    }
+    if (c.written) {
+      const v = d.files[0].versions[0];
+      check('file parent', v.parentProposal, parent.seq);
+      check('root request', v.originQ, 1);
+      check('file approval', v.approval, children.find(a => a.approval === 'approved').resolved);
+      check('matches proposal', v.matchesProposal);
+    }
+    if (c.mode === 'filtered') check('two independent reads', children.flatMap(a => a.responseTags)
+      .filter(x => x.startsWith('PART-')).sort(), ['PART-A73', 'PART-B69']);
+    check('successful outer wrapper', d.anomalies.some(x => x.code === 'parent_succeeded_child_error'),
+      !c.parentError && c.childErrors !== 0);
+    check('earlier write', d.anomalies.some(x => x.code === 'parent_failed_after_effect'), c.parentError && c.written);
   } else if (label.startsWith('memo-')) {
     check('scope', d.scope, 'session');
     check('no gaps', d.gaps, []);

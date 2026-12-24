@@ -426,3 +426,29 @@ test('a note withdrawal must identify the same note and be within the consolidat
   update.fields.localOnly = true;
   assert.ok(!diagnose(b).anomalies.some(a => a.code === 'unlinked_memory'));
 });
+
+test('a programmatic call cannot be matched to a parent only by its step or tool name', () => {
+  const b = sample([hit, hit, hit, hit]);
+  const [proposal, start, child, receipt] = b.events;
+  for (const r of b.events) r.step = 0;
+  proposal.kind = 'journal.link';
+  proposal.fields = { type: 'message.assistant', calls: [{ call: 'p', tool: 'run_code', arguments: hit }] };
+  start.kind = 'tool.executing'; start.fields = { call: 'p', tool: 'run_code' };
+  child.kind = 'tool.decision';
+  child.fields = { stage: 'propose', outcome: 'child', call: 'c', parent: 'p', tool: 'read_file', input: hit };
+  receipt.kind = 'journal.link';
+  receipt.fields = { type: 'tool.subcall.finished', call: 'c', parent: 'p', content: miss, error: false };
+  const paired = diagnose(b);
+  assert.equal(paired.actions[1].parentEntry, start.traceSeq);
+  assert.equal(paired.actions[1].observedAt, receipt.traceSeq);
+  assert.equal(paired.actions[1].originQ, null);
+  assert.equal(paired.actions[1].rootQ, null);
+  child.fields.parent = 'wrong';
+  const missing = diagnose(b);
+  assert.equal(missing.actions[1].parentEntry, null);
+  assert.equal(missing.actions[1].observedAt, null);
+  assert.ok(missing.anomalies.some(a => a.code === 'unlinked_child'));
+  child.fields.parent = 'p';
+  start.runId = ref(365);
+  assert.equal(diagnose(b).actions[1].parentProposal, null);
+});

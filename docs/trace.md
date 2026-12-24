@@ -36,7 +36,7 @@
 
 提案在合法助手终态中出现，依次查 `tool.decision` 的校验、前置 Hook、策略、准备和审批。命中 `tool.executing` 才能证明进入执行器，`tool.returned` 表示执行器返回或抛错，`journal.link` 中的工具回执表示已记录给模型的结果。关联键为同会话、同运行的调用引用。拒绝也会生成错误回执。没有执行器证据时不能把拒绝算入执行失败。同名工具的另一次提案没有明确祖先就不计成重试。
 
-`executionMs` 测量进入执行器到返回的单调时钟差值。`journalDurationMs` 是旧的业务起止时间戳差值。`returnToJournalMs` 包括收尾、同组等待和回执提交。只有同一进程的单调时钟可直接相减。并发耗时不能简单相加。子调用的 `parent` 指向父工具。只读批次遇到审批先结清前面的动作，每个动作最多执行一次前置检查。
+`executionMs` 测量进入执行器到返回的单调时钟差值。`journalDurationMs` 是旧的业务起止时间戳差值。`returnToJournalMs` 包括收尾、同组等待和回执提交。只有同一进程的单调时钟可直接相减。并发耗时不能简单相加。子调用的 `parent` 指向父工具。离线查看器对同一运行中仍在执行的父工具作唯一匹配。直接提案用 `originQ`，子项用 `rootQ` 回到父工具所属请求。通过 `tool.subcall.finished` 查交给程序的回执，通过父工具的 `tool.finished` 查交给模型的结果。父项成功也可能有子项拒签，父项报错前也可能已有已批准的写盘。用 `node scripts/eval/audit-children.ts --trace-dir=output/subcalls` 重现。只读批次遇到审批先结清前面的动作，每个动作最多执行一次前置检查。
 
 ## 文件、控制和中断
 

@@ -57,6 +57,8 @@ export function mount(frame, analyse) {
     output_limit: '输出达到上限', projected_overflow_blocked: '超预算输入已拦截', projected_overflow_sent: '超预算输入已发送',
     unconfirmed_execution: '执行结果未知', changed_before_throw: '抛错前已改动文件',
     longer_wait_than_execution: '执行后等待较长', usage_conflict: '用量不一致', missing_usage: '缺少用量',
+    unlinked_child: '子调用缺父项', parent_succeeded_child_error: '父工具成功，子调用失败',
+    parent_failed_after_effect: '父工具报错前子项已写盘', parent_unknown: '父项未知', programmatic: '由工具发起',
     'memory.updated': '记忆写回', 'hook.routed': 'Hook 匹配', 'hook.started': 'Hook 启动尝试', 'hook.finished': 'Hook 结束',
     memory_withdrawn_committed: '笔记撤回后仍写回', memory_update_overstated: '未写回却报告成功',
     memory_superseded: '旧结果被丢弃', memory_failure: '记忆处理失败', unlinked_memory: '记忆结果缺请求',
@@ -170,7 +172,7 @@ export function mount(frame, analyse) {
           a?.issue ? 'red' : q.purpose === 'summary' ? 'violet' : '', q,
           [q.purpose, q.tries.map(t => t.issue).join(' '), '#' + q.seq, ...q.visible].join(' '));
       }),
-      a: report.actions.map((a, i) => wrap(i + 1, 'A' + (i + 1), actionName(a), a.tool + '  /  ' + tr(a.execution),
+      a: report.actions.map((a, i) => wrap(i + 1, 'A' + (i + 1), actionName(a), (a.child ? '子调用 · ' : '') + a.tool + '  /  ' + tr(a.execution),
         tone(a.execution), a, [a.execution, a.approval, '#' + a.seq, ...a.proposed].join(' '))),
       m: report.markers.map(m => wrap(m.label, '↳', m.label,
         (m.answers.length ? '主循环 · ' : '') + (m.answers.length ? m.answers : m.spans).map(t => tr(t.transition)).join(' → '),
@@ -330,8 +332,11 @@ export function mount(frame, analyse) {
       h.stored === false ? tag('旧日志写入失败', 'red') : null, h.durationMs != null ? ms(h.durationMs) : null);
   }
   function actionView(a) {
-    const proposal = lookup.get(a.seq)?.fields.calls?.find(c => c.call === a.call);
+    const source = lookup.get(a.seq)?.fields;
+    const args = a.child ? source?.input : source?.calls?.find(c => c.call === a.call)?.arguments;
     const q = a.originQ != null ? report.requests[a.originQ - 1] : null;
+    const parent = a.child ? report.actions.find(p => p.seq === a.parentProposal && p.call === a.parent && p.run === a.run) : null;
+    const children = report.actions.filter(p => p.parentProposal === a.seq && p.parent === a.call && p.run === a.run);
     const state = a.changes.length ? tag('已记录变化', 'green') : flag(a.disk);
     const written = a.changes.map(c => {
       const out = lookup.get(c.seq)?.fields.observed;
@@ -344,12 +349,19 @@ export function mount(frame, analyse) {
     const receipt = lookup.get(a.observedAt)?.fields.content;
     return [
       title('A' + (report.actions.indexOf(a) + 1) + '  /  ' + step(a.step), actionName(a), flag(a.execution), state),
-      row(q ? row(qLink(q.q), link(q.delivery.terminal), flag(a.originState)) : tag('无法核实发起请求'), link(a.seq), tag(a.tool), tag('J' + val(a.journal))),
+      row(q ? row(qLink(q.q), link(q.delivery.terminal), flag(a.originState)) : a.child ? flag(a.originState) : tag('无法核实发起请求'),
+        link(a.seq), tag(a.tool), a.journal != null ? tag('J' + val(a.journal)) : null),
+      parent ? box('由父工具发起', row(actionLink(parent), link(a.parentEntry), a.rootQ ? qLink(a.rootQ) : null),
+        a.parentReceipt ? row('父工具回执', link(a.parentReceipt), a.parentNextQ ? qLink(a.parentNextQ) : null) : null,
+        p('子调用回执交给父工具。下一次请求里有父工具结果，不能证明里面包含原始子调用内容。')) : null,
+      children.length ? box('独立检查每个子调用', ...children.map(c => row(actionLink(c), flag(c.execution),
+        c.approval ? flag(c.approval) : null, ...c.changes.map(v => link(v.seq)))),
+        p('本页文件状态只计本次直接操作，子调用的审批和写入分别计算。')) : null,
       a.hookRoutes.length || a.hooks.length ? box('Hook 执行',
         ...a.hookRoutes.map(r => row(link(r.seq), r.enabled ? '已启用' : '未启用', '匹配 ' + r.matched, '可信 ' + r.trusted)),
         ...a.hooks.map(hookStatus),
         a.hooks.length ? p('允许继续检查权限不代表每条 Hook 都执行成功。实际写入请核对审批与版本变化。') : null) : null,
-      box('提案与决策', proposal ? referenced(proposal.arguments, '原始参数') : null,
+      box('提案与决策', args ? referenced(args, '原始参数') : null,
         ...a.decisions.map(d => line(tr(d.stage), row(link(d.seq), flag(d.outcome), d.changed ? tag('参数有变动', 'amber') : null,
           d.source ? tag(tr(d.source)) : null, d.mode ? tag(tr(d.mode)) : null))),
         a.prompted ? line('人工审批', row(link(a.prompted), flag(a.approval ?? 'pending'), a.resolved ? link(a.resolved) : null,
@@ -439,6 +451,9 @@ export function mount(frame, analyse) {
   function anomalyView(x) {
     const rowData = lookup.get(x.seq);
     const notes = {
+      parent_succeeded_child_error: '父工具正常返回，其中一项子操作却产生错误回执。核对是否被拒签、参数无效，或已进入执行器。',
+      parent_failed_after_effect: '父工具报告错误时，子调用已经造成文件变化。重新运行前先核验该版本。',
+      unlinked_child: '子调用没有可靠的父工具入口。缺明确信息时不猜测由哪个模型请求发起。',
       memory_withdrawn_committed: '同一匿名笔记在整理请求与写回之间撤回，写回记录仍将它列作输入。请核对下一次选取，不能仅由输入判断摘要包含了什么。',
       memory_update_overstated: '任务报告已更新，存储结果没有成功写入。请核对任务归属和输入版本。',
       memory_superseded: '整理期间输入或任务归属有变，旧结果未写回。模型用量单独核算。',
@@ -517,7 +532,8 @@ export function mount(frame, analyse) {
           version.matchesProposal ? 'green' : 'red') : null,
         ...version.interveningReads.map(r => line('其间读取', row(link(r.receipt), r.nextInput ? qLink(r.nextInput) : null,
           r.beforeProposal ? tag('回执先于新提案进入输入') : null))),
-        row(version.originQ ? row('来源', qLink(version.originQ)) : null, '提案', link(version.proposal), version.approval ? row('审批', link(version.approval)) : null,
+        row(version.originQ ? row('来源', qLink(version.originQ)) : null,
+          version.parentProposal ? row('父项', link(version.parentProposal)) : null, '提案', link(version.proposal), version.approval ? row('审批', link(version.approval)) : null,
           '执行', link(version.executor), version.receipt ? row('回执', link(version.receipt)) : null),
         info && detail(info)?.publicText != null ? referenced(info, '该版本内容') : null);
     };
@@ -655,7 +671,7 @@ export function mount(frame, analyse) {
     $('stats').replaceChildren(
       stat('模型请求', t.modelCalls, '主循环 ' + c.answer + '　摘要 ' + c.summary + '　记忆 ' + c.memory),
       stat('已核算 Token', t.totalTokens, '暂报另计 ' + fmt(t.provisionalTokens), t.provisionalTokens ? 'amber' : ''),
-      stat('实际执行', c.executed, '提案 ' + c.proposed + '　拒签 ' + c.denied + '　文件变化 ' + c.effects),
+      stat('实际执行', c.executed, '提案 ' + c.proposed + (c.programProposals ? '（含子项 ' + c.programProposals + '）' : '') + '　拒签 ' + c.denied + '　文件变化 ' + c.effects),
       stat('压缩生效', c.storedCompactions, '重复读回 ' + report.repeats.length + ' 次'),
       stat('异常线索', report.anomalies.length, '逐项核对原始事件', report.anomalies.length ? 'amber' : ''));
     const warning = report.gaps.filter(g => g !== 'cursor_restricted');
