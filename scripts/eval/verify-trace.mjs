@@ -31,6 +31,11 @@ function compareCase(id, label, d, c, bundle) {
   };
   check('whole export', d.partial, false);
   check('meter reconstruction', d.totals.mismatches, []);
+  check('purpose reconstruction', d.workload.mismatches, []);
+  for (const r of d.runs) {
+    if (r.elapsedMs != null) check('status time ' + r.start, r.activeMs + r.approvalMs + r.unknownMs, r.elapsedMs);
+    else if (r.outcome === 'running') check('running duration is unknown', r.activeMs, null);
+  }
   check('one end per attempt', d.totals.duplicateEnds, []);
   check('all starts available', d.totals.missingStarts, []);
   const { totals: t, counts: n, actions, requests: q } = d;
@@ -121,6 +126,21 @@ function compareCase(id, label, d, c, bundle) {
     check('approval count', n.approvals, c.approvals.length);
     check('committed file count', n.effects, c.expectedWrites);
     check('every tool accounted', n.receipts, n.proposed);
+    check('workload bytes', d.workload.purposes.reduce((n, p) => n + p.observedBytes, 0), c.wire.reduce((n, w) => n + w.bytes, 0));
+    check('replay only', d.workload.dispatches.replayed, c.wire.length);
+    const paths = c.approvals.filter(a => a.decision === 'approve').map(a => a.target);
+    check('distinct files changed', d.files.length, new Set(paths).size);
+    for (const path of new Set(paths)) {
+      const versions = d.files.find(f => f.labels.includes(path)).versions;
+      const writes = c.approvals.filter(a => a.decision === 'approve' && a.target === path);
+      check('version count ' + path, versions.length, writes.length);
+      check('continuous ' + path, versions.slice(1).every(v => v.continuous));
+      for (let i = 1; i < writes.length; i++) {
+        const a = writes[i - 1].body, b = writes[i].body;
+        check('same size ' + path + ' ' + i, versions[i].sameBytesDifferentVersion,
+          a !== b && Buffer.byteLength(a) === Buffer.byteLength(b));
+      }
+    }
     const closed = d.boundaries.find(b => b.stage === 'closed');
     const resumed = d.boundaries.find(b => b.stage === 'open' && b.seq > closed.seq);
     check('resume point', [resumed.cursor, resumed.checkpoint], [closed.cursor, closed.checkpoint]);
@@ -199,6 +219,13 @@ function compareCase(id, label, d, c, bundle) {
     check('receipts', n.receipts, c.tools.length);
     check('executions', n.executed, c.tools.length);
     check('changes', n.effects, c.changes.length);
+    check('observed file paths', d.files.length, c.artifacts);
+    if (c.code === '246') {
+      const current = d.files.find(f => f.labels.includes('PACKING_NOTES.md'));
+      check('two versions', current.versions.length, 2);
+      check('continuous file chain', current.versions[1].continuous);
+      check('same-path read reached the next input', current.versions[1].interveningReads[0].beforeProposal);
+    }
     check('distinct outputs', new Set(actions.flatMap(a => a.changes.map(v => v.pathId))).size, c.artifacts);
     for (const [i, p] of c.prior.entries()) {
       const r = q[i], a = r.tries[0];

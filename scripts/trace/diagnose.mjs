@@ -514,6 +514,128 @@ function markerHistory(reader, requests, scans, clips, actions, summaries) {
   return history;
 }
 
+function runTime(entries) {
+  const start = entries[0], end = entries.at(-1);
+  const complete = ['completed', 'failed', 'cancelled', 'interrupted'].includes(end.fields.status);
+  const periods = [];
+  let activeMs = 0, approvalMs = 0, unknownMs = 0;
+  let clockIssue = false;
+  for (let i = 1; i < entries.length; i++) {
+    const from = entries[i - 1], to = entries[i];
+    const ms = to.fields.at - from.fields.at;
+    const status = from.fields.status;
+    const sameProcess = from.processInstanceId === to.processInstanceId;
+    if (!Number.isFinite(ms) || ms < 0) clockIssue = true;
+    else if (!sameProcess) unknownMs += ms;
+    else if (status === 'running') activeMs += ms;
+    else if (status === 'awaiting_approval') approvalMs += ms;
+    else unknownMs += ms;
+    periods.push({ start: seq(from), end: seq(to), sameProcess, status, ms: ms >= 0 ? ms : null });
+  }
+  const whole = complete && start.fields.status === 'running' && periods.length > 0 && !clockIssue
+    && !['approval_granted', 'approval_denied', 'approval_resolved'].includes(start.fields.reason);
+  return { elapsedMs: whole ? end.fields.at - start.fields.at : null,
+    activeMs: whole ? activeMs : null, approvalMs: whole ? approvalMs : null,
+    unknownMs: whole ? unknownMs : null, periods, clockIssue };
+}
+
+function workload(requests, actions, repeats, budgets, runs, totals, overview, partial) {
+  function sum(values) { return values.reduce((a, b) => a + (b ?? 0), 0); }
+  const maxRow = (items, key) => items.filter(i => Number.isFinite(i[key])).reduce((m, v) =>
+    !m || m[key] < v[key] ? v : m, null);
+  const attempts = requests.flatMap(q => q.tries.map(t => ({ q: q.q, purpose: q.purpose, ...t })));
+  const sends = attempts.flatMap(t => t.dispatches.map(d => ({ q: t.q, purpose: t.purpose, ...d })));
+  const valid = attempts.filter(t => t.state === 'settled' && t.terminal === true && t.usage);
+  const reading = actions.filter(a => a.tool === 'read_file' && a.entered && a.observedAt && a.error === false);
+  const timings = runs.filter(r => r.elapsedMs != null);
+  const readsWithKey = reading.filter(a => a.content && a.pathId && a.bytes != null);
+  const purposes = ['answer', 'summary', 'memory'].map(purpose => {
+    const q = requests.filter(q => q.purpose === purpose);
+    const local = attempts.filter(t => t.purpose === purpose);
+    const confirmed = valid.filter(t => t.purpose === purpose);
+    const usable = confirmed.filter(t => t.price?.min != null && t.price?.max != null);
+    return {
+      purpose, requests: q.length, attempts: local.length, dispatches: sum(local.map(t => t.dispatches.length)),
+      settled: confirmed.length, totalTokens: sum(confirmed.map(t => t.tokens)),
+      promptTokens: sum(confirmed.map(t => t.usage.promptTokens)),
+      completionTokens: sum(confirmed.map(t => t.usage.completionTokens)),
+      cachedPromptTokens: sum(confirmed.map(t => t.usage.cachedPromptTokens)),
+      knownCacheCalls: count(confirmed, t => t.usage.cachedPromptTokens != null),
+      reasoningTokens: sum(confirmed.map(t => t.usage.reasoningTokens)),
+      knownReasoningCalls: count(confirmed, t => t.usage.reasoningTokens != null),
+      priced: usable.length, priceMinNanoCny: sum(usable.map(t => t.price.min)), priceMaxNanoCny: sum(usable.map(t => t.price.max)),
+      pricedReplay: count(usable, t => t.dispatches.some(d => d.route === 'replay')),
+      summedMs: Math.round(sum(local.map(t => t.durationMs)) * 100) / 100,
+      measuredAttempts: count(local, t => t.durationMs != null),
+      sdkBytes: sum(local.flatMap(t => t.dispatches.map(d => d.sdkBytes))),
+      observedBytes: sum(local.flatMap(t => t.dispatches.map(d => d.bytes))),
+      unresolved: local.filter(t => !['settled', 'notDispatched'].includes(t.state))
+        .map(t => ({ q: t.q, seq: t.end ?? t.seq, state: t.state, tokens: t.tokens })),
+    };
+  });
+  const mismatches = [];
+  if (!partial) for (const p of purposes) {
+    const expected = overview.purposes?.[p.purpose];
+    if (!expected) continue;
+    for (const k of ['attempts', 'dispatches', 'settled', 'totalTokens', 'promptTokens', 'completionTokens', 'cachedPromptTokens',
+      'knownCacheCalls', 'reasoningTokens', 'knownReasoningCalls', 'priced', 'priceMinNanoCny', 'priceMaxNanoCny']) {
+      if (p[k] !== expected[k]) mismatches.push(p.purpose + '.' + k);
+    }
+  }
+  if (totals.totalTokens !== sum(purposes.map(p => p.totalTokens))) mismatches.push('purposes.totalTokens');
+  const peak = maxRow(sends, 'bytes');
+  const reported = maxRow(valid.map(a => ({ seq: a.end, q: a.q, prompt: a.usage.promptTokens })), 'prompt');
+  const pressure = maxRow(budgets, 'projected');
+  const replayed = count(sends, d => d.route === 'replay');
+  const runStarts = runs.map(r => r.firstAt).filter(Number.isFinite);
+  const runEnds = runs.map(r => r.lastAt).filter(Number.isFinite);
+  const span = timings.length && runs.length === timings.length && runStarts.length === runs.length && runEnds.length === runs.length
+    ? Math.max(...runEnds) - Math.min(...runStarts) : null;
+  const repeatedBytes = sum(repeats.map(r => r.bytes));
+  return {
+    purposes, mismatches,
+    peakBytes: peak ? { q: peak.q, seq: peak.forwarded ?? peak.seq, bytes: peak.bytes } : null,
+    peakSettledPrompt: reported, peakProjection: pressure ? { seq: pressure.seq, projected: pressure.projected,
+      available: pressure.available, action: pressure.action } : null,
+    dispatches: { replayed, forwarded: count(sends, d => d.forwarded != null),
+      measured: count(sends, d => d.bytes != null), sdkRetries: count(sends, d => d.retryOf != null),
+      runtimeRetries: count(attempts, t => t.retryOfIndex != null) },
+    reads: { executions: reading.length, comparable: readsWithKey.length, repeats: repeats.length,
+      returnedBytes: sum(reading.map(a => a.bytes)), uniqueBytes: sum(readsWithKey.map(a => a.bytes)) - repeatedBytes,
+      repeatedBytes, afterCompression: count(repeats, r => r.afterCompression) },
+    runs: { windowMs: span, closed: timings.length, count: runs.length,
+      runningMs: sum(timings.map(r => r.activeMs)), awaitingApprovalMs: sum(timings.map(r => r.approvalMs)),
+      unclassifiedMs: sum(timings.map(r => r.unknownMs)), maxSteps: maxRow(runs, 'steps')?.steps ?? null },
+  };
+}
+
+// Individual writes survive overwrites. A read in between is a path-level
+// observation only. The content may be an excerpt or an externally modified version.
+function fileHistory(actions, restores, requests) {
+  const history = [];
+  for (const [pathId, groupActions] of group(actions.flatMap(a => a.changes), c => c.pathId)) {
+    let prior;
+    const versions = [];
+    const ids = new Set(groupActions.map(c => c.entry).filter(Boolean));
+    for (const change of groupActions.slice().sort((a, b) => a.seq - b.seq)) {
+      const reads = prior ? actions.filter(a => a.tool === 'read_file' && a.pathId === pathId
+        && a.entered > prior.seq && a.error === false && a.observedAt && a.observedAt < change.seq) : [];
+      const matchPrevious = !prior || prior.after == null || change.before == null ? null : prior.after === change.before;
+      const source = actions.find(a => a.changes.includes(change));
+      versions.push({ seq: change.seq, proposal: source?.seq, approval: source?.resolved, executor: source?.entered,
+        receipt: source?.observedAt, before: change.before, after: change.after, bytes: change.bytes,
+        sameBytesDifferentVersion: !!prior && prior.bytes != null && prior.bytes === change.bytes && prior.after != null
+          && change.after != null && prior.after !== change.after, continuous: matchPrevious, matchesProposal: change.match,
+        interveningReads: reads.map(a => ({ receipt: a.observedAt, nextInput: a.nextReceiptQ,
+          beforeProposal: !!a.nextReceiptQ && requests[a.nextReceiptQ - 1]?.seq < source.seq })) });
+      prior = change;
+    }
+    history.push({ pathId, labels: uniq(groupActions.flatMap(a => a.path)), versions,
+      restores: restores.filter(r => r.entry && ids.has(r.entry)).map(r => r.seq) });
+  }
+  return history;
+}
+
 function accounting(events, overview, partial) {
   const byAttempt = group(events, r => r.attemptId);
   const end = events.filter(r => r.kind === 'provider.finished');
@@ -580,7 +702,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     const first = entries[0], last = entries.at(-1);
     const answer = requests.filter(x => x.run === run && x.purpose === 'answer');
     return { run, start: seq(first), end: seq(last), outcome: last.fields.status, reason: last.fields.reason,
-      finish: last.fields.finish, error: last.fields.error, elapsedMs: Math.max(0, last.fields.at - first.fields.at),
+      finish: last.fields.finish, error: last.fields.error, firstAt: first.fields.at, lastAt: last.fields.at, ...runTime(entries),
       firstQ: answer[0]?.q, lastQ: answer.at(-1)?.q, steps: answer.length };
   });
   const final = runs.at(-1);
@@ -605,7 +727,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const resume = ofKind('session.resume').map(row => ({ seq: seq(row), run: row.runId, replayed: row.fields.replayed,
     externalEffect: row.fields.externalEffect, reason: row.fields.reason }));
   const restores = ofKind('tool.effect').filter(e => e.fields.stage?.startsWith('restore_')).map(e => ({
-    seq: seq(e), stage: e.fields.stage, checkpoint: e.fields.checkpoint, version: e.fields.version, force: e.fields.force,
+    seq: seq(e), stage: e.fields.stage, checkpoint: e.fields.checkpoint, entry: e.fields.entry, version: e.fields.version, force: e.fields.force,
     conflicts: e.fields.conflicts?.length ?? 0, matchesOriginal: e.fields.version != null
       ? actions.some(a => a.changes.some(c => c.entry === e.fields.entry && eq(c.before, e.fields.version))) : null }));
   const counts = {
@@ -629,8 +751,16 @@ export function diagnose(bundle, through = bundle.manifest.through) {
         && s.terminal < a.seq), nextReceiptQ: a.nextReceiptQ });
     priorReads.set(key, a);
   }
+  const load = workload(requests, actions, repeats, budgets, runs, totals, bundle.overview, partial);
+  const files = fileHistory(actions, restores, requests);
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)) });
+  for (const file of files) for (const [i, v] of file.versions.entries()) {
+    if (v.sameBytesDifferentVersion) flag('same_size_new_version', v.seq, [file.versions[i - 1].seq, v.approval]);
+    if (v.continuous === false && !file.restores.some(seq => seq > file.versions[i - 1].seq && seq < v.seq))
+      flag('version_discontinuity', v.seq, [file.versions[i - 1].seq]);
+  }
+  for (const run of runs) if (run.clockIssue) flag('clock_regression', run.end, [run.start]);
   for (const row of events) {
     const v = row.fields;
     if (row.kind === 'capture.gap') flag('capture_gap', seq(row));
@@ -685,7 +815,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   for (const c of clips) if (c.removed.length) flag('removed_before_summary', c.seq, [c.sourceSeq]);
   const gaps = partial ? ['cursor_restricted'] : [...bundle.overview.gaps];
   if (reader.warnings.size) gaps.push(...reader.warnings);
-  if (totals.mismatches.length || totals.missingStarts.length || totals.duplicateEnds.length) gaps.push('ledger_inconsistent');
+  if (load.mismatches.length || totals.mismatches.length || totals.missingStarts.length || totals.duplicateEnds.length) gaps.push('ledger_inconsistent');
   const boundaries = ofKind('control.changed').filter(r => r.fields.control === 'runtime').map(r => ({
     seq: seq(r), process: r.processInstanceId, stage: r.fields.stage, cursor: r.fields.cursor,
     lastPosition: r.fields.lastPosition, checkpoint: r.fields.checkpoint,
@@ -698,7 +828,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     version: 1, through, partial, captured: events.length, scope: bundle.manifest.scope, gaps: uniq(gaps),
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
-    runs, totals, counts, resume, boundaries, duplicate, steering, budgets, instructions,
+    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions,
     requests, actions, clips, rolling, summaries, markers, argumentOnly, restores, repeats,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',

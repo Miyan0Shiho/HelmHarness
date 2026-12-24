@@ -50,7 +50,7 @@ try {
     const report = JSON.parse(readFileSync(join(dir, 'report.json')));
     await page.goto(pathToFileURL(join(dir, 'index.html')).href + (hash ?? ''));
     assert.equal(await page.locator('#cursor').textContent(), '#' + report.through);
-    assert.equal(await page.locator('#tabs button').count(), 5);
+    assert.equal(await page.locator('#tabs button').count(), 6);
     return report;
   }
   const focus = page.locator('#focus');
@@ -106,6 +106,11 @@ try {
       await page.locator('#where').fill('Q' + q);
       await page.locator('#where').press('Enter');
       assert.match(await focus.innerText(), /压缩与证据区间/);
+    }
+    await page.locator('#overview').click();
+    for (let i = 0; i < 4; i++) {
+      await page.locator('#list .item').nth(i).click();
+      assert.ok(await focus.locator('h2').isVisible());
     }
     for (const width of [390, 1320]) {
       await page.setViewportSize({ width, height: 912 });

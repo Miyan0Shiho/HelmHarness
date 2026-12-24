@@ -61,7 +61,7 @@ export function page(frame) {
 <body>
 <header><div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true" width="29" height="29"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M7 10h8l3 3h7M7 16h18M7 22h8l3-3h7" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
 <b>HelmHarness</b><span class="divider"></span><span>运行复盘</span></div>
-<div class="toplinks"><span class="local">本地只读</span><button id="scope">来源与限制</button></div></header>
+<div class="toplinks"><span class="local">本地只读</span><button id="overview">全程概览</button><button id="scope">来源与限制</button></div></header>
 <main>
 <div class="heading"><div><h1 id="headline">读取证据</h1><p id="subhead"></p></div>
 <div class="mode"><button id="walk">逐步揭示</button><button id="full">全部记录</button></div></div>

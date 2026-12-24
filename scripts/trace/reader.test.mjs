@@ -229,3 +229,43 @@ test('identical history versions require a matching position and a complete pref
   assert.deepEqual(after.map(i => i.kind), ['ambiguous', 'ambiguous']);
   assert.deepEqual(after.map(i => i.source), [null, null]);
 });
+
+test('approval wall time, restart gaps and unfinished runs cannot be charged as active work', () => {
+  const b = sample([miss, miss, miss, miss], []);
+  const names = ['running', 'awaiting_approval', 'running', 'completed'];
+  for (const [i, event] of b.events.entries()) {
+    event.kind = 'journal.link';
+    event.processInstanceId = i === 3 ? ref(5) : ref(4);
+    event.fields = { type: 'run.status', status: names[i], at: [12, 212, 712, 8712][i] };
+  }
+  const t = diagnose(b).runs[0];
+  assert.deepEqual([t.elapsedMs, t.activeMs, t.approvalMs, t.unknownMs], [8700, 200, 500, 8000]);
+  const prefix = diagnose(b, b.events[2].traceSeq);
+  assert.equal(prefix.runs[0].elapsedMs, null);
+  assert.equal(prefix.workload.runs.windowMs, null);
+  b.events[3].fields.at = 700;
+  const regression = diagnose(b);
+  assert.equal(regression.runs[0].elapsedMs, null);
+  assert.equal(regression.anomalies[0].code, 'clock_regression');
+});
+
+test('two writes of equal size remain distinct even with indistinguishable receipts', () => {
+  const b = sample(Array(6).fill(miss), []);
+  for (let i = 0; i < 2; i++) {
+    const call = ref(72 + i);
+    const [p, e, c] = b.events.slice(i * 3, i * 3 + 3);
+    p.kind = 'journal.link';
+    p.fields = { type: 'message.assistant', calls: [{ tool: 'write_file', call, arguments: miss }] };
+    e.kind = 'tool.executing';
+    e.fields = { tool: 'write_file', call, proposedVersion: ref(i + 91), path: miss };
+    c.kind = 'tool.effect';
+    c.fields = { stage: 'changed', call, path: miss, bytes: 207, beforeVersion: ref(i + 90), afterVersion: ref(i + 91) };
+  }
+  const d = diagnose(b);
+  assert.equal(d.files.length, 1);
+  const [v1, v2] = d.files[0].versions;
+  assert.equal(v1.sameBytesDifferentVersion, false);
+  assert.ok(v2.continuous && v2.matchesProposal && v2.sameBytesDifferentVersion);
+  assert.deepEqual(d.anomalies.find(a => a.code === 'same_size_new_version').evidence, [v1.seq]);
+  assert.equal(diagnose(b, v2.proposal).files[0].versions.length, 1);
+});

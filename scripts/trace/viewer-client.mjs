@@ -58,6 +58,8 @@ export function mount(frame, analyse) {
     journal_ahead: '业务记录领先', capped: '超出保留上限', not_started: '未开始', disabled: '停采',
     'model.requested': '构造请求', 'provider.attempted': '进入适配器', 'provider.finished': '适配器收口',
     'transport.dispatched': 'SDK 派发', 'transport.forwarded': '守卫转发', 'transport.headers': '收到响应头',
+    same_size_new_version: '大小相同的不同文件版本', version_discontinuity: '写入前版本不连续',
+    clock_regression: '时钟顺序异常', awaiting_approval: '等待审批',
     'provider.progress': '流片段快照', first_content: '首次正文', first_tool: '首次工具片段', first_opaque: '首个非正文片段',
     interrupted_attempt: '中断时请求未收口', sample: '进度抽样',
     'usage.observed': '收到用量', 'tool.decision': '工具决策', 'tool.executing': '开始执行', 'tool.returned': '执行返回',
@@ -85,8 +87,8 @@ export function mount(frame, analyse) {
     ? 'red' : ['completed', 'returned', 'approved', 'settled', 'seen', 'restored', 'matching_change'].includes(v)
       ? 'green' : ['unknown', 'pending', 'provisional', 'missing', 'conflicting'].includes(v) ? 'amber' : '';
   const flag = key => tag(tr(key), tone(key));
-  const ids = ['q', 'a', 'm', 'x', 's'];
-  const tabs = ['模型请求', '工具动作', '证据标记', '异常线索', '全部事件'];
+  const ids = ['q', 'a', 'm', 'x', 's', 'w'];
+  const tabs = ['模型请求', '工具动作', '证据标记', '异常线索', '全部事件', '全程概览'];
   const { data, restricted } = frame;
   const all = data.events;
   const dict = new Map(data.evidence.map(d => [d.version, d]));
@@ -133,6 +135,12 @@ export function mount(frame, analyse) {
       search: [label, title, hint, query].join(' ').toLowerCase(),
     });
     return {
+      w: [
+        wrap(1, '01', '时间与负荷', '运行 · 审批 · 输入峰值', '', runOverview),
+        wrap(2, '02', '文件版本', '变更 · 重读 · 回执', '', fileOverview),
+        wrap(3, '03', '控制与恢复', '插话 · 重启 · 去重', '', controlsView),
+        wrap(4, '04', '分项用量', '派发 · Token · 未决项', '', meterOverview),
+      ],
       q: report.requests.map(q => {
         const a = q.tries.at(-1);
         const origin = a?.dispatches.at(-1)?.route === 'replay' ? '离线回放' : tr(q.origin);
@@ -366,6 +374,8 @@ export function mount(frame, analyse) {
   function anomalyView(x) {
     const rowData = lookup.get(x.seq);
     const notes = {
+      same_size_new_version: '两次写入返回的字节数相同，但文件版本不同。不能仅用成功回执里的大小判断版本。',
+      version_discontinuity: '写入前版本与上次记录的写入后版本不同。请核查恢复、外部修改与采集缺口。',
       forwarded_input_changed: '同一派发在 SDK 和转发层的可比字段发生变化。旧导出没有记录转换原因，请分别检查两条输入。',
       forwarding_conflict: '转发层声明与实际观测的差异不相符。',
       output_limit: '结束原因是 length。请核对用量、工具参数和是否产生了有效回复。',
@@ -383,7 +393,110 @@ export function mount(frame, analyse) {
       row(link(x.seq), ...x.evidence.map(link)), rowData ? associations(rowData) : null, raw(x),
       rowData ? box('触发事件', e('pre', 'raw', JSON.stringify(rowData.fields, null, 2))) : null];
   }
-  const viewers = { q: requestView, a: actionView, m: markerView, x: anomalyView, s: eventView };
+  function runOverview() {
+    const w = report.workload, r = w.runs;
+    const peaks = [
+      w.peakBytes && line('最大传输', row(qLink(w.peakBytes.q), link(w.peakBytes.seq), bytes(w.peakBytes.bytes))),
+      w.peakSettledPrompt && line('已核算峰值', row(qLink(w.peakSettledPrompt.q), link(w.peakSettledPrompt.seq),
+        fmt(w.peakSettledPrompt.prompt) + ' 输入 Token')),
+      w.peakProjection && line('最高估算', row(link(w.peakProjection.seq),
+        fmt(w.peakProjection.projected) + ' / ' + fmt(w.peakProjection.available) + ' Token', flag(w.peakProjection.action))),
+    ];
+    return [
+      title('全程概览  /  时间与负荷', '任务经历了什么', flag(report.partial ? 'cursor_restricted' : report.outcome)),
+      p('统计只覆盖当前可查的事件。工作时间含模型和工具等待。独立手动压缩或两轮之间的停顿可能在运行区间之外。'),
+      fields([['运行首尾跨度', ms(r.windowMs)], ['已结束运行', fmt(r.closed) + ' / ' + fmt(r.count)],
+        ['最长单轮', r.maxSteps == null ? null : fmt(r.maxSteps) + ' 个主请求'],
+        ['运行中', ms(r.runningMs)], ['等待审批', ms(r.awaitingApprovalMs)], ['跨进程等未分类', ms(r.unclassifiedMs)]]),
+      box('分轮核对', ...report.runs.map((t, i) => details(
+        row(e('b', '', '第 ' + (i + 1) + ' 轮'), flag(t.outcome), tag(t.steps + ' 步'), ms(t.elapsedMs)),
+        row('状态', link(t.start), '→', link(t.end), t.firstQ ? qLink(t.firstQ) : null,
+          t.lastQ !== t.firstQ ? qLink(t.lastQ) : null), ...t.periods.map(period =>
+          line(tr(period.status), row(link(period.start), link(period.end), ms(period.ms), !period.sameProcess ? tag('跨进程') : null))))),
+        p('按运行状态时间戳求差。截断、未结束或时钟倒退时不计算整轮用时。不同运行区间可能重叠。')),
+      box('请求压力', ...peaks,
+        row(btn('查看用量及派发', () => go('w', 4), 'link'), btn('查看文件版本', () => go('w', 2), 'link'))),
+      box('上下文替换', ...report.summaries.map(s => row(link(s.seq), flag(s.result), ...s.requests.map(qLink),
+        s.terminal ? link(s.terminal) : null, s.size ? tag(fmt(s.size.before) + ' → ' + fmt(s.size.after)) : null)),
+        !report.summaries.length ? p('没有记录到压缩计划。') : null),
+      raw(w),
+    ];
+  }
+  function fileOverview() {
+    const measured = report.workload.reads;
+    const write = version => {
+      const info = lookup.get(version.seq)?.fields.observed;
+      return e('div', 'band ' + (version.continuous === false ? 'red' : 'green'),
+        row(link(version.seq), e('b', '', bytes(version.bytes)), tag(short(version.before)), '→', tag(short(version.after))),
+        version.sameBytesDifferentVersion ? tag('字节数没变，内容版本变了', 'amber') : null,
+        version.continuous === false ? tag('与上一版不连续', 'amber') : null,
+        version.matchesProposal != null ? tag(version.matchesProposal ? '与拟写版本相同' : '与拟写版本不同',
+          version.matchesProposal ? 'green' : 'red') : null,
+        ...version.interveningReads.map(r => line('其间读取', row(link(r.receipt), r.nextInput ? qLink(r.nextInput) : null,
+          r.beforeProposal ? tag('回执先于新提案进入输入') : null))),
+        row('提案', link(version.proposal), version.approval ? row('审批', link(version.approval)) : null,
+          '执行', link(version.executor), version.receipt ? row('回执', link(version.receipt)) : null),
+        info && detail(info)?.publicText != null ? referenced(info, '该版本内容') : null);
+    };
+    return [
+      title('全程概览  /  文件', '读回与覆盖', tag(report.files.length + ' 个变更路径')),
+      p('每一版都保留实际观测的位置。两次写入同一路径之间的读取可能只读到片段，外部改动也可能没有记录。'),
+      ...report.files.map(f => box(f.labels.join(' / ') || short(f.pathId),
+        ...f.versions.map(write), f.restores.length ? line('恢复相关', row(f.restores.map(link))) : null)),
+      box('读文件回执', fields([['成功读取', fmt(measured.executions)], ['可比较', fmt(measured.comparable)],
+        ['其中重复', fmt(measured.repeats)], ['总回执', bytes(measured.returnedBytes)], ['可比去重后', bytes(measured.uniqueBytes)],
+        ['重复部分', bytes(measured.repeatedBytes)]]),
+        ...report.repeats.map(r => line(r.path.join(' / ') || '相同回执',
+          row(link(r.previous), '→', link(r.seq), tag(bytes(r.bytes)), r.afterCompression ? tag('其间发生压缩') : null,
+            r.nextReceiptQ ? qLink(r.nextReceiptQ) : null))),
+        p('按相同路径和回执版本比较。计数包含工具包装，不能直接当作文件大小或多余开销。')),
+    ];
+  }
+  function controlsView() {
+    const changes = current.filter(r => r.kind === 'control.changed');
+    return [
+      title('全程概览  /  控制', '恢复、去重与修订'),
+      box('进程与检查点', ...report.boundaries.map(b => row(link(b.seq), tag(b.stage), tag(short(b.process)),
+        '业务游标 ' + val(b.cursor), b.checkpoint ? tag(short(b.checkpoint)) : null)),
+        ...report.resume.map(r => row(link(r.seq), tag(tr(r.reason)), '外部副作用', flag(r.externalEffect))),
+        ...report.duplicate.map(r => row(link(r.seq), tag('重复提交'), '其后同轮新增模型或工具入口 ' + r.laterStartsInRun)),
+        p('同轮后续动作可能来自原有执行。仅凭时间先后无法将动作归因给重复提交。')),
+      box('中途插话', ...report.steering.map(r => row(link(r.seq), '→',
+        r.appliedSeq ? link(r.appliedSeq) : tag('未见应用'), r.q ? qLink(r.q) : tag('未定位后续输入'), ...r.labels.map(marker))),
+        !report.steering.length ? p('未见排队记录。') : null),
+      box('控制状态', ...changes.slice(0, 100).map(r =>
+        row(link(r.traceSeq), tag(r.fields.control), tag(val(r.fields.stage ?? r.fields.action)),
+          r.fields.reason != null ? tag(tr(r.fields.reason)) : null)),
+        changes.length > 100 ? p('这里显示前 100 条，全部事件中可继续查。') : null),
+    ];
+  }
+  function meterOverview() {
+    const w = report.workload;
+    const unknowns = w.purposes.flatMap(p => p.unresolved);
+    const money = n => '¥' + (n / 1e9).toFixed(9).replace(/0+$/, '').replace(/\.$/, '');
+    return [
+      title('全程概览  /  计量', '每笔用量从哪里来'),
+      p('已核算、暂报与未确认传输分开。报价只覆盖可计价的有效终态，不能确认账单。'),
+      w.dispatches.replayed ? e('div', 'attention', '包含 ' + fmt(w.dispatches.replayed) +
+        ' 次本地回放。样本用量和相应报价只作对照，不产生真实费用。') : null,
+      fields([['逻辑请求', fmt(report.totals.modelCalls)], ['适配器尝试', fmt(report.totals.attempts)],
+        ['SDK 派发', fmt(report.totals.dispatches)], ['转发层记录', fmt(w.dispatches.forwarded)],
+        ['运行时重试', fmt(w.dispatches.runtimeRetries)], ['SDK 重发', fmt(w.dispatches.sdkRetries)]]),
+      unknowns.length ? box('未核销的尝试', ...unknowns.map(t => row(qLink(t.q), link(t.seq), flag(t.state),
+        t.tokens == null ? '用量未知' : fmt(t.tokens) + ' Token'))) : null,
+      ...w.purposes.filter(t => t.requests || t.attempts).map(t => box(tr(t.purpose) + ' · ' + fmt(t.totalTokens) + ' Token',
+        fields([['请求 / 尝试', t.requests + ' / ' + t.attempts], ['已核算', fmt(t.settled)], ['累计用时', ms(t.summedMs)],
+          ['输入', fmt(t.promptTokens)], ['输出', fmt(t.completionTokens)], ['已知推理计数', t.knownReasoningCalls ? fmt(t.reasoningTokens) : null],
+          ['已知缓存命中', t.knownCacheCalls ? fmt(t.cachedPromptTokens) : null], ['SDK 字节', bytes(t.sdkBytes)],
+          ['最后观测字节', bytes(t.observedBytes)]]),
+        t.priced ? p((t.pricedReplay ? '样本参考价 ' : '公开价估算 ') + money(t.priceMinNanoCny) +
+          (t.priceMinNanoCny !== t.priceMaxNanoCny ? ' – ' + money(t.priceMaxNanoCny) : '') + '　覆盖 ' +
+          t.priced + ' / ' + t.settled + ' 次核算') : p('没有可计价的记录。'),
+        row(...report.requests.filter(item => item.purpose === t.purpose).map(item => qLink(item.q))))),
+      p('多次尝试的用时累加，可能包含等待或跨请求重叠。传输不可见时，不将零条观测当作零次发送。'),
+    ];
+  }
+  const viewers = { w: render => render(), q: requestView, a: actionView, m: markerView, x: anomalyView, s: eventView };
   function refreshList(centre) {
     const tab = selected.tab;
     const query = $('find').value.toLowerCase().trim();
@@ -489,7 +602,7 @@ export function mount(frame, analyse) {
     $('where').setCustomValidity('');
   }
   function showAll() {
-    const match = /^#([qamxs])([A-Za-z0-9_.-]{1,64})$/.exec(location.hash);
+    const match = /^#([qamxsw])([A-Za-z0-9_.-]{1,64})$/.exec(location.hash);
     const last = all.findLast(r => r.kind === 'model.requested');
     const q = all.filter(r => r.kind === 'model.requested').length;
     reveal(all.length, match ? { tab: match[1], key: match[2] } : last ? { tab: 'q', key: q } : null, false);
@@ -536,6 +649,7 @@ export function mount(frame, analyse) {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 3000);
   };
+  $('overview').onclick = () => go('w', 1);
   $('scope').onclick = () => $('help').showModal();
   $('close').onclick = () => $('help').close();
   addEventListener('hashchange', () => { if (location.hash) showAll(); });
