@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { homedir } from 'node:os';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import type { HistoryMessage } from '@helmharness/runtime';
 import { babiBlock, exercise, scoreBabi } from '../../../scripts/eval/babi.ts';
 import { baselineCases, coreCase, toolsFor } from '../../../scripts/eval/cases.ts';
 import { grade, matchesAnswer, validateRead } from '../../../scripts/eval/grade.ts';
 import { runCase } from '../../../scripts/eval/run-case.ts';
+import { auditTrace, scoreReports } from '../../../scripts/eval/score-audit.ts';
 import { selectTasks } from '../../../scripts/eval/suite.ts';
 import { buildTrace, cleanText, type Trace } from '../../../scripts/eval/trace.ts';
 import { Budget, type Call } from '../../../scripts/eval/transport.ts';
@@ -120,6 +123,49 @@ test('separate recovery via a fallback file from a repeated failed request', asy
   }
   assert.deepEqual(traces[0]?.observations, ['changed_args_after_error']);
   assert.ok(traces[1]?.observations.includes('same_args_retry'));
+});
+
+test('offline audit checks actual file contents, visible output and historical grade separately', async () => {
+  const traces: Trace[] = [];
+  const result = await runCase(files, new Budget('offline_replay', { pairs: 1 }), undefined, undefined, t => traces.push(t));
+  const trace = traces[0]!;
+  const read = trace.turns[1]!;
+  assert.equal(read.kind, 'assistant');
+  assert.ok(auditTrace(files, trace, result).passed);
+  assert.throws(() => auditTrace(files, { ...trace, final: '{}' }, result), /Inconsistent result/);
+  assert.throws(() => auditTrace(files, trace, { ...result, passed: false }), /Inconsistent result/);
+  read.content = "I'll read both files.";
+  const withPreface = auditTrace(files, trace, result);
+  assert.ok(withPreface.passed && withPreface.preamble);
+  read.actions[0]!.output = 'early.txt';
+  assert.throws(() => auditTrace(files, trace, result), /Recorded evidence/);
+});
+
+test('offline score collection preserves failed checks and rejects duplicate runs and mismatched traces', async t => {
+  const temp = mkdtempSync(join(tmpdir(), 'helm-score-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const traceFile = join(temp, 'trace-core.json');
+  const reportFile = join(temp, 'report.json');
+  const run = { mode: 'offline_replay', startedAt: '2026-01-01T00:00:00Z', gitCommit: 'a'.repeat(40), schemaVersion: 1 };
+  const core = coreCase();
+  core.replay = [];
+  const result = await runCase(core, new Budget('offline_replay', 1), undefined, undefined,
+    trace => writeFileSync(traceFile, JSON.stringify({ ...run, ...trace })));
+  assert.equal(result.passed, false);
+  const report = { ...run, traces: 'trace-<id>.json', suite: 'core', current: null, dirty: false,
+    model: 'mock', reasoningEffort: 'low', origin: 'fixture', pricing: {}, limits: { perCase: 4, outputTokens: 512, bytes: 16000, retries: 0 },
+    summary: { status: 'failed', passed: 0, failed: 1, planned: 1, completed: 1, requests: result.calls.length,
+      notRun: [], externalAttempts: 0, reportedUsage: 0 }, results: [result] };
+  writeFileSync(reportFile, JSON.stringify(report));
+  const scores = scoreReports([reportFile]);
+  assert.equal(scores.totals.core?.strict, 0);
+  assert.equal(scores.totals.core?.cases, 1);
+  assert.equal(scores.cost, null);
+  assert.throws(() => scoreReports([reportFile, reportFile], true), /Duplicate run/);
+  writeFileSync(reportFile, JSON.stringify({ ...report, gitCommit: 'b'.repeat(40) }));
+  assert.throws(() => scoreReports([reportFile]), /Wrong trace/);
+  writeFileSync(reportFile, JSON.stringify({ ...report, current: { id: 'core' } }));
+  assert.throws(() => scoreReports([reportFile]), /Incomplete/);
 });
 
 test('a baseline tail excludes completed cases without changing the original step limits', () => {
