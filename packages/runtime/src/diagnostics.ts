@@ -37,6 +37,8 @@ export function observe(port: DiagnosticPort | undefined, scope: TraceScope, kin
 /** Scoped to one stream invocation. Never attach to a serializable ProviderRequest. */
 export interface TransportObserver {
   dispatch(body: unknown, route?: 'official' | 'official_injected' | 'custom'): void;
+  /** Optional last-mile observation after a trusted wrapper rewrites the SDK body. */
+  forwarded?(body: string, route: 'guarded' | 'replay'): void;
   headers(status: number): void;
   failed(aborted: boolean): void;
   frame(): void;

@@ -389,6 +389,17 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
     return extensions;
   }
+  function noteBoundary(sessionId: string, stage: 'open' | 'closed' | 'duplicate' | 'replacement') {
+    diagnostics?.record({ sessionId }, 'control.changed', e => {
+      const point = store.diagnosticAnchor(sessionId);
+      if (!point) throw new Error('Missing anchor');
+      return {
+        control: 'runtime', stage, cursor: point.cursor, lastPosition: point.position,
+        checkpoint: point.checkpoint ? e.ref(point.checkpoint) : null,
+      };
+    });
+  }
+
   async function runtimeFor(id: string): Promise<RuntimeEntry> {
     const record = await session(id);
     const existing = entries.get(id);
@@ -441,6 +452,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         contextSafetyMarginTokens: CONTEXT_SAFETY_MARGIN_TOKENS,
       },
     });
+    noteBoundary(id, existing ? 'replacement' : 'open');
+    diagnostics?.record({ sessionId: id }, 'control.changed', e => ({
+      control: 'settings', revision, model: e.model(view.provider.model),
+      auxiliary: view.provider.fastModel ? e.model(view.provider.fastModel) : null,
+      effort: view.provider.reasoningEffort, window: view.provider.contextWindow,
+      maxOutput: view.provider.maxOutputTokens, customProvider: !!options.providerFactory,
+      mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on',
+      toolsRestricted: allowed !== null, profile: isReview ? 'review' : 'standard',
+    }));
     const entry: RuntimeEntry = {
       runtime, revision, compaction: null,
       unsubscribe: runtime.subscribe(runtimeRecord => {
@@ -855,6 +875,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         });
         const run = await store.getRun(handle.runId);
         if (run === null) throw new ServiceFailure('RUN_NOT_FOUND', 'Reserved run was not persisted.', 500);
+        if (handle.duplicate) noteBoundary(input.sessionId, 'duplicate');
         return { run, duplicate: handle.duplicate };
       }));
     },
@@ -1155,6 +1176,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         .filter(s => entries.has(s.sessionId) || resources.has(s.sessionId))
         .map(s => hooks.fireSessionEnd({ sessionId: s.sessionId, cwd: s.cwd })));
       const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close(), hooks.close()]);
+      for (const id of entries.keys()) noteBoundary(id, 'closed');
       traces.close();
       files.close();
       checkpoints.close();

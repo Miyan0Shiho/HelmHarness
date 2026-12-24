@@ -961,6 +961,16 @@ export class SqliteStore implements Store {
     };
   }
 
+  /** One statement, three indexed lookups. Never deserialize old history for the diagnostic observer. */
+  diagnosticAnchor(sessionId: string) {
+    this.#assertOpen();
+    return this.#db.prepare<[string, string, string], { cursor: number; position: number | null; checkpoint: string | null }>(`
+      SELECT (SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?) AS cursor,
+             (SELECT MAX(position) FROM messages WHERE session_id=?) AS position,
+             latest_checkpoint_id AS checkpoint FROM sessions WHERE session_id=?
+    `).get(sessionId, sessionId, sessionId);
+  }
+
   async lastEventSeq(sessionId: string): Promise<number> {
     const id = parseInput(IdSchema, 'lastEventSeq', sessionId);
     this.#assertOpen();

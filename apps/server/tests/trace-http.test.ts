@@ -210,6 +210,42 @@ test('revisions, prompt resolution, attachments and a fork stay distinct from lo
   });
 });
 
+test('a clean restart exposes stable journal anchors around a duplicate with no new work', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'helm-reopen-'));
+  const dataDir = join(root, 'state'), workspace = join(root, 'workspace');
+  mkdirSync(workspace);
+  let hits = 0;
+  const sessionId = randomUUID();
+  const submit = { sessionId, requestId: randomUUID(), text: 'same request' };
+  try {
+    for (const second of [false, true]) {
+      const db = await openHarnessStore({ dataDir });
+      const service = createHarnessService({ dataDir, defaultWorkspace: workspace, store: db.store,
+        providerFactory: () => createDeepSeekProvider({ apiKey: sensitive, baseURL: 'https://example.invalid',
+          fetch: async () => { hits++; return stream('stop'); } }),
+        settings: new SettingsStore({ dataDir, environment: {} }), toolAllowlist: [],
+        memory: { initialConfig: { enabled: false }, environment: {}, modelFactory: () => null },
+      });
+      try {
+        if (!second) await service.createSession({ sessionId, title: 'first' });
+        assert.equal((await service.submit(submit)).duplicate, second);
+        await idle(service, sessionId);
+        if (!second) continue;
+        const bundle = await service.exportTrace({ sessionId });
+        assert.deepEqual(bundle.overview.gaps, []);
+        const anchors = bundle.events.filter(r => r.fields['control'] === 'runtime');
+        assert.deepEqual(anchors.map(a => a.fields['stage']), ['open', 'closed', 'open', 'duplicate']);
+        assert.notEqual(anchors[1]!.processInstanceId, anchors[2]!.processInstanceId);
+        for (const field of ['cursor', 'lastPosition', 'checkpoint']) {
+          assert.equal(new Set(anchors.slice(1).map(r => r.fields[field])).size, 1);
+        }
+        assert.ok(Number(anchors[1]!.fields['cursor']) > 0);
+        assert.equal(hits, 1);
+      } finally { await service.close(); db.close(); }
+    }
+  } finally { rmSync(root, { recursive: true, force: true, maxRetries: 4 }); }
+});
+
 test('SSE cursors are scoped per connection and socket writes never imply client acknowledgement', async () => {
   await testService(async (service, _request, hits, _mode, app) => {
     const { sessionId } = await service.createSession({ title: 'test' });

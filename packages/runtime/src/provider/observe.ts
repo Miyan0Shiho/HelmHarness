@@ -119,6 +119,12 @@ async function* stream(
         ...describeWire(e, body), route, dispatchedAt, dispatchIndex: dispatches - 1, retryOf, elapsedMs: elapsed(),
       }));
     },
+    forwarded(body, source) {
+      if (!dispatch.dispatchId) return;
+      observe(port, dispatch, 'transport.forwarded', e => ({
+        ...describeWire(e, body), route: source, elapsedMs: elapsed(),
+      }));
+    },
     headers(code) {
       status = code;
       headersMs = elapsed();

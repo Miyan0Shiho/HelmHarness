@@ -115,7 +115,8 @@ export async function fullProfilePreview(task: Exercise) {
 
 export type LiveInput = { key: string; transport: typeof fetch };
 export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
-    onAttempt?: (calls: Call[]) => void, onTrace?: (trace: Trace) => void) {
+    onAttempt?: (calls: Call[]) => void, onTrace?: (trace: Trace) => void,
+    onExport?: (bundle: import('../../packages/contracts/dist/index.js').TraceBundle) => void) {
   if (budget.stopped || (budget.mode === 'real_model') !== !!live) throw new Error('Invalid run mode');
   const started = Date.now();
   const calls: Call[] = [];
@@ -199,6 +200,7 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
         failures.push('workspace_mismatch');
       }
       const obs = await host.service.getObservability({ sessionId });
+      if (onExport) onExport(await host.service.exportTrace({ sessionId }));
       const { toolCalls, toolFailures, toolRetries, estimatedInputTokens } = obs.totals;
       if (task.note && obs.memory.injectionCount < 1) failures.push('missing_memory_injection');
       if (onTrace) {

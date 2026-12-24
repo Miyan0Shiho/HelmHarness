@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import {
-  createDeepSeekProvider, ProviderError, type ProviderErrorCode, type FinishReason, type Provider, type TokenUsage,
+  createDeepSeekProvider, ProviderError, type ProviderErrorCode, type FinishReason, type Provider, type TokenUsage, type TransportObserver,
 } from '../../packages/runtime/dist/index.js';
 
 export const origin = 'https://api.deepseek.com';
@@ -142,7 +143,7 @@ export function guardedProvider(options: {
   transport: Transport; key: string; onAttempt?: () => void;
 }): Provider {
   const { budget, calls, allowed, workspace, key, transport } = options;
-  const fetch: Transport = async (input, init) => {
+  const transportFor = (observer?: TransportObserver): Transport => async (input, init) => {
     const url = input instanceof Request ? input.url : input.toString();
     if (url !== origin + '/chat/completions' || init?.method !== 'POST' || typeof init.body !== 'string') {
       return budget.stop('unexpected_endpoint');
@@ -162,6 +163,8 @@ export function guardedProvider(options: {
     options.onAttempt?.();
     const started = Date.now();
     try {
+      try { observer?.forwarded?.(body, budget.mode === 'real_model' ? 'guarded' : 'replay'); }
+      catch { /* a diagnostic failure must not change the budget guard */ }
       const response = await transport(url, {
         method: 'POST', body, redirect: 'error',
         signal: AbortSignal.any([init.signal ?? new AbortController().signal, AbortSignal.timeout(limits.timeoutMs)]),
@@ -176,20 +179,28 @@ export function guardedProvider(options: {
       call.elapsedMs = Date.now() - started;
     }
   };
-  const provider = createDeepSeekProvider({
-    apiKey: 'verification-transport', baseURL: origin, reasoningEffort: 'low', maxRetries: 0,
-    maxOutputTokens: budget.profile.outputTokens, timeoutMs: limits.timeoutMs, fetch,
-  });
   return {
-    id: provider.id,
+    id: 'deepseek-chat-completions',
     async *stream(request, opts) {
+      const provider = createDeepSeekProvider({
+        apiKey: 'verification-transport', baseURL: origin, reasoningEffort: 'low', maxRetries: 0,
+        maxOutputTokens: budget.profile.outputTokens, timeoutMs: limits.timeoutMs, fetch: transportFor(opts.observer),
+      });
       const prior = calls.length;
       const start = Date.now();
       let lastReportedUsage: TokenUsage | null = null;
       const seen = { content: false, reasoning: false, tool: false };
       try {
         for await (const event of provider.stream(request, opts)) {
-          if (event.type === 'usage') lastReportedUsage = event.usage;
+          if (event.type === 'usage' || event.type === 'turn') {
+            if (lastReportedUsage && !isDeepStrictEqual(lastReportedUsage, event.usage)) {
+              budget.stopped ??= 'conflicting_usage';
+              // The second report is evidence, never a second charge or a valid turn.
+              if (event.type === 'usage') yield event;
+              budget.stop('conflicting_usage');
+            }
+            if (event.type === 'usage') lastReportedUsage = event.usage;
+          }
           if (event.type === 'content') seen.content = true;
           if (event.type === 'reasoning') seen.reasoning = true;
           if (event.type === 'tool_call_delta') seen.tool = true;

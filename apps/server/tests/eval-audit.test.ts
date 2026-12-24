@@ -21,6 +21,42 @@ const row = {
 const files = exercise(row, 'files');
 const inline = exercise(row, 'inline');
 
+test('the final sanitized body is tied to one SDK dispatch and conflicting mock reports stop the guard', async () => {
+  let checked = false;
+  const core = coreCase();
+  const outcome = await runCase(core, new Budget('offline_replay', 1), undefined, undefined, undefined, bundle => {
+    const sent = bundle.events.filter(r => r.kind === 'transport.dispatched');
+    const projected = bundle.events.filter(r => r.kind === 'transport.forwarded');
+    assert.equal(projected.length, sent.length);
+    assert.equal(bundle.overview.overall.dispatches, sent.length);
+    assert.ok(sent.length);
+    for (const [i, event] of projected.entries()) {
+      assert.equal(event.dispatchId, sent[i]!.dispatchId);
+      assert.equal(event.fields['route'], 'replay');
+      assert.ok(Number(event.fields['bytes']) <= Number(sent[i]!.fields['bytes']));
+    }
+    checked = true;
+  });
+  assert.ok(outcome.passed && checked);
+  const guard = new Budget('real_model', 1);
+  let requests = 0;
+  const stopped = await runCase(core, guard, { key: 'local-fixture', transport: async () => {
+    requests++;
+    const parts = [
+      { choices: [{ index: 0, delta: { content: 'local' }, finish_reason: 'stop' }] },
+      ...[23, 24].map(n => ({ choices: [], usage: { prompt_tokens: 100, completion_tokens: n, total_tokens: 100 + n } })),
+    ];
+    return new Response(parts.map(x => 'data: ' + JSON.stringify(x)).join('\n\n') + '\n\ndata: [DONE]\n\n',
+      { headers: { 'content-type': 'text/event-stream' } });
+  } }, undefined, undefined, bundle => {
+    assert.equal(bundle.overview.overall.conflicting, 1);
+    assert.equal(bundle.overview.overall.totalTokens, 0);
+  });
+  assert.equal(guard.stopped, 'conflicting_usage');
+  assert.equal(requests, 1);
+  assert.equal(stopped.calls[0]?.usage, null);
+});
+
 test('paired arms expose the same facts only at the intended stage and fix the test split', () => {
   assert.deepEqual(toolsFor(inline), []);
   assert.deepEqual(toolsFor(files), ['read_file']);

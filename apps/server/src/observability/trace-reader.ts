@@ -136,7 +136,7 @@ interface BodyEntry { body: string }
 const pageLimit = 2 * 1024 * 1024;
 
 const sections: Record<NonNullable<TraceQuery['section']>, readonly TraceKind[]> = {
-  model: ['model.requested', 'provider.attempted', 'transport.dispatched', 'transport.headers', 'transport.failure',
+  model: ['model.requested', 'provider.attempted', 'transport.dispatched', 'transport.forwarded', 'transport.headers', 'transport.failure',
     'usage.observed', 'provider.finished'],
   context: ['context.sources', 'context.budget', 'context.compaction', 'context.segment', 'memory.updated'],
   action: ['tool.decision', 'tool.executing', 'tool.returned', 'tool.effect', 'hook.finished'],

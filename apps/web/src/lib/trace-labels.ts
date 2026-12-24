@@ -11,7 +11,7 @@ const kinds: Record<TraceKind, string> = {
   'session.opened': '创建会话', 'session.forked': '复制历史', 'session.resume': '启动恢复', 'request.duplicate': '重复请求',
   'context.sources': '指令来源', 'context.budget': '预算检查', 'context.compaction': '选择压缩范围', 'context.segment': '分段处理',
   'model.requested': '构造请求', 'provider.attempted': '调用适配器', 'transport.dispatched': '派发请求',
-  'transport.headers': '收到响应头', 'transport.failure': '传输异常', 'usage.observed': '收到用量',
+  'transport.forwarded': '转交受控传输', 'transport.headers': '收到响应头', 'transport.failure': '传输异常', 'usage.observed': '收到用量',
   'provider.finished': '请求结束', 'tool.decision': '工具决策', 'tool.executing': '进入执行器',
   'tool.returned': '执行器返回', 'tool.effect': '文件检查点', 'journal.link': '业务记录',
   'control.changed': '控制事件', 'hook.finished': 'Hook 结束', 'memory.updated': '记忆更新', 'capture.gap': '采集缺口',
@@ -45,6 +45,7 @@ export function rowSummary(row: TraceRow) {
   const ms = (n: unknown) => typeof n === 'number' ? numberText(n) + ' ms' : '';
   const brief = (() => {
     switch (row.kind) {
+      case 'transport.forwarded':
       case 'transport.dispatched': return [v['bytes'] != null ? String(v['bytes']) + ' B' : '', v['retryOf'] ? '重发' : ''];
       case 'transport.headers': return ['HTTP ' + String(v['status']), ms(v['elapsedMs'])];
       case 'provider.finished': return [v['issue'] ?? v['finish'], v['usageState'], ms(v['elapsedMs'])];
