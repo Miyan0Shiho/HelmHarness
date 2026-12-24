@@ -327,12 +327,18 @@ function summariesOf(events, reader, requests, scans, lookup, actions) {
         beforeTokens: v.generatedTokens, afterTokens: v.candidateTokens, claims };
     });
     const final = calls.at(-1);
+    const evaluation = entries.find(e => e.kind === 'context.segment' && e.fields.stage === 'shrink_check');
+    const ev = fields(evaluation);
+    const size = evaluation ? { seq: seq(evaluation), before: ev.before, after: ev.after,
+      candidate: ev.body, system: ev.projectedSummary, suffix: ev.suffix, shrinks: ev.shrinks, envelope: ev.envelope?.version,
+      checks: ev.before === input.estimatedBefore && ev.after === ev.projectedSummary + ev.suffix
+        && ev.shrinks === (ev.after < ev.before) && (!output.replaced || ev.shrinks && ev.after === output.after) } : null;
     summaries.push({ id, seq: seq(plan) ?? seq(entries[0]), run: plan?.runId ?? entries[0].runId,
       trigger: input.trigger, prefix: input.prefix, retained: input.retained, priorCut: input.priorCut,
       previous: input.priorCheckpoint, segments: pieces.length, requests: calls.map(x => x.q), finish: final?.tries.at(-1)?.finish,
       result: output.type?.replace('compaction.', '') ?? 'unknown', replaced: output.replaced ?? null,
       terminal: seq(terminal), checkpoint: output.checkpoint, installed: reader.tags(output.summary),
-      summaryVersion: output.summary?.version, outputs, error: output.error });
+      summaryVersion: output.summary?.version, outputs, size, error: output.error, reason: output.reason });
   }
   return { summaries, clips, argumentOnly, rolling };
 }
@@ -512,6 +518,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
         flag('repeated_' + stage, choices[1].seq, choices.map(d => d.seq));
     }
   }
+  for (const s of summaries) if (s.size && !s.size.checks) flag('summary_size_inconsistent', s.size.seq, [s.terminal]);
   for (const summary of summaries) for (const out of summary.outputs) {
     if (!out.detected) continue;
     flag('summary_transcript_syntax', out.seq);

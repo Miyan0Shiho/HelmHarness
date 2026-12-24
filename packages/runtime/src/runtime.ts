@@ -42,7 +42,7 @@ import {
   planCompaction,
   type CompactionConfig, type CompactionPlanSuccess,
 } from './context/compaction.js';
-import { buildModelMessages } from './context/projection.js';
+import { buildModelMessages, summaryMessage } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
 import { noteSummaryOutput, quoteTranscript } from './context/summary-evidence.js';
 import { noteBudget, notePlan, noteRender, noteSegment, noteSources, type StepInput } from './context/provenance.js';
@@ -1040,7 +1040,7 @@ export class AgentRuntime {
       throw this.budgetError('empty_summary', budget, { compactionId });
     }
 
-    const estimatedTokensAfter = estimateTokens(summary) + plan.estimatedSuffixTokens + 8;
+    const estimatedTokensAfter = this.measureCompaction(state, plan, summary);
     if (estimatedTokensAfter >= plan.estimatedTokensBefore) {
       await this.emitCompactionEvent(state, {
         ...this.compactionEventBase(state),
@@ -1800,6 +1800,7 @@ export class AgentRuntime {
   ): Promise<void> {
     try {
       const plan = planCompaction(snapshot.messages, snapshot.checkpoint, this.config.compaction, {
+        includeAllReasoning: this.tools.list().length > 0,
         imageTokensPerImage: this.imageTokensPerImage(),
       });
       notePlan(this.diagnostics, this.summaryScope(state), plan, snapshot.checkpoint, snapshot.messages.length, null);
@@ -1870,8 +1871,7 @@ export class AgentRuntime {
         return;
       }
 
-      const estimatedTokensAfter =
-        estimateTokens(summary) + plan.estimatedSuffixTokens + 8;
+      const estimatedTokensAfter = this.measureCompaction(state, plan, summary);
       if (estimatedTokensAfter >= plan.estimatedTokensBefore) {
         await this.skipCompaction(state, 'no_shrink');
         return;
@@ -1943,6 +1943,18 @@ export class AgentRuntime {
         this.activeCompactionBySession.delete(state.sessionId);
       }
     }
+  }
+
+  private measureCompaction(state: CompactionEventState, plan: CompactionPlanSuccess, summary: string): number {
+    const envelope = summaryMessage(summary);
+    const projectedSummary = estimateMessagesTokens([envelope]);
+    const after = projectedSummary + plan.estimatedSuffixTokens;
+    observe(this.diagnostics, this.summaryScope(state), 'context.segment', e => ({
+      stage: 'shrink_check', before: plan.estimatedTokensBefore, after, projectedSummary,
+      body: estimateTokens(summary), suffix: plan.estimatedSuffixTokens,
+      shrinks: after < plan.estimatedTokensBefore, envelope: e.text('schema', envelope.content),
+    }));
+    return after;
   }
 
   private summaryInputBudget(): number {

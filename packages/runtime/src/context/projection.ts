@@ -5,6 +5,11 @@ import { quoteTranscript } from './summary-evidence.js';
 export const SUMMARY_PREAMBLE =
   'Earlier conversation summary provided by HelmHarness. It replaces older turns in the model-visible history; the full transcript remains stored locally.';
 
+/** The shrink check must include exactly the system envelope used on the next turn. */
+export function summaryMessage(summary: string): SystemMessage {
+  return { role: 'system', content: SUMMARY_PREAMBLE + '\n\n' + quoteTranscript(summary) };
+}
+
 /**
  * The only place that turns durable history into provider-visible messages.
  * A checkpoint contributes one synthetic system message; the durable history
@@ -17,11 +22,7 @@ export function buildModelMessages(
   const cut = checkpoint === null ? 0 : clampCut(checkpoint.cutIndex, history.length);
   const messages: ModelMessage[] = [];
   if (checkpoint !== null && checkpoint.summary.trim() !== '') {
-    const system: SystemMessage = {
-      role: 'system',
-      content: `${SUMMARY_PREAMBLE}\n\n${quoteTranscript(checkpoint.summary)}`,
-    };
-    messages.push(system);
+    messages.push(summaryMessage(checkpoint.summary));
   }
   for (let index = cut; index < history.length; index += 1) {
     const message = history[index];

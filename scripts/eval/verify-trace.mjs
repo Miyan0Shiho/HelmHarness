@@ -28,6 +28,10 @@ function compareCase(id, label, d, c, bundle) {
   // CompactResult uses "compacted" for an installed checkpoint. The corresponding
   // compaction.finished status is "completed". Verify the installation separately below.
   if (c.status) check('outcome', d.outcome, c.status === 'compacted' ? 'completed' : c.status);
+  for (const s of d.summaries) {
+    if (s.size) check('projection accounting ' + s.seq, s.size.checks);
+    if (s.replaced) check('shrunk checkpoint ' + s.seq, s.size?.shrinks);
+  }
   if (label.startsWith('stream-')) {
     check('sent', t.dispatches, c.requests);
     check('status 200', q[0].tries[0].dispatches[0].status, 200);

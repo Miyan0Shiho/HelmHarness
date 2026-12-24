@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { buildModelMessages } from '../src/context/projection.js';
+import { estimateMessagesTokens } from '../src/internal/estimate.js';
 import type { HistoryMessage } from '../src/domain/messages.js';
 import { ProviderError } from '../src/domain/errors.js';
 import { DEFAULT_COMPACTION_CONFIG } from '../src/context/compaction.js';
@@ -110,6 +112,19 @@ describe('context compaction', () => {
     expect(provider.requests[0]!.instructions).toBe('Use the custom policy.');
   });
 
+  it('refuses to install a short answer when its system wrapper grows the projection', async () => {
+    const { store, provider, runtime } = setup();
+    store.seed('tiny', [
+      { role: 'user', content: 'a'.repeat(48) },
+      { role: 'assistant', content: 'ok', finishReason: 'stop', reasoning: '', toolCalls: [] },
+      ...conversation.slice(-2),
+    ]);
+    provider.enqueueEvents(textEvents('ok'));
+    const result = await (await runtime.compact({ sessionId: 'tiny', requestId: 'compact' })).done;
+    expect(result).toMatchObject({ status: 'skipped', reason: 'no_shrink' });
+    expect(store.checkpointOf('tiny')).toBeNull();
+  });
+
   it('checkpoints old history at a closed tool boundary, keeps everything durable, and continues with summary plus recent turns', async () => {
     const { store, provider, runtime } = setup();
     store.seed('s1', conversation);
@@ -122,6 +137,9 @@ describe('context compaction', () => {
     expect(outcome.status).toBe('compacted');
     if (outcome.status !== 'compacted') return;
 
+    expect(outcome.checkpoint.estimatedTokensAfter).toBe(
+      estimateMessagesTokens(buildModelMessages(conversation, outcome.checkpoint)),
+    );
     expect(outcome.checkpoint.cutIndex).toBe(4);
     expect(outcome.checkpoint.coveredMessages).toBe(4);
     expect(outcome.checkpoint.estimatedTokensAfter).toBeLessThan(
