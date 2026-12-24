@@ -1,0 +1,122 @@
+#!/usr/bin/env node
+/** Compile a checked export to self-contained offline HTML. No server, CDN or remote UI assets. */
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { asLines, readExport, sha, verify } from './format.mjs';
+import { diagnose } from './diagnose.mjs';
+import { mount } from './viewer-client.mjs';
+
+function referenceSet(rows) {
+  const ids = new Set();
+  const pending = rows.map(r => r.fields);
+  while (pending.length) {
+    const v = pending.pop();
+    if (!v || typeof v !== 'object') continue;
+    if (v.catalog) ids.add(v.catalog);
+    if (v.detail) ids.add(v.detail);
+    else if (v.version && ['positions', 'reviewed', 'truncated'].includes(v.state)) ids.add(v.version);
+    for (const child of Object.values(v)) if (child && typeof child === 'object') pending.push(child);
+  }
+  return ids;
+}
+
+// Physical slicing is a publishing boundary. A partial HTML must not contain
+// later events, unused evidence, final state, global totals or names of sources.
+export function snapshot(bundle, limit) {
+  verify(bundle);
+  const full = bundle.manifest.through;
+  const through = limit ?? full;
+  if (!Number.isSafeInteger(through) || through < 0 || through > full) throw new Error('INVALID_CURSOR');
+  const restricted = through < full;
+  const rows = bundle.events.filter(r => r.traceSeq <= through);
+  const ids = referenceSet(rows);
+  return { through, restricted, data: {
+    // A single sentinel keeps the analyser in prefix mode without disclosing the future waterline.
+    manifest: { through: restricted ? through + 1 : full, scope: bundle.manifest.scope },
+    overview: restricted ? {} : bundle.overview,
+    events: rows, evidence: bundle.evidence.filter(item => ids.has(item.version)),
+  } };
+}
+
+function hash(text) { return createHash('sha256').update(text).digest('base64'); }
+function source(file) { return readFileSync(new URL(file, import.meta.url), 'utf8').replaceAll('\r\n', '\n'); }
+export function page(frame) {
+  const engine = source('./diagnose.mjs').replace('export function diagnose(', 'function diagnose(');
+  if (/^\s*(import|export)\s/m.test(engine)) throw new Error('ANALYSER_NOT_STANDALONE');
+  const js = '"use strict";\n' + engine + '\n(' + mount.toString().replaceAll('\r\n', '\n') +
+    ')(JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(document.getElementById("packet").textContent),c=>c.charCodeAt(0)))),diagnose);\n';
+  const css = source('./viewer.css');
+  if (/<\/script/i.test(js) || /<\/style/i.test(css)) throw new Error('INVALID_LOCAL_UI_SOURCE');
+  const encoded = Buffer.from(JSON.stringify(frame)).toString('base64');
+  return `<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-${hash(js)}'; style-src 'sha256-${hash(css)}'; form-action 'none'; base-uri 'none'; connect-src 'none'; object-src 'none'; worker-src 'none'; frame-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HelmHarness · 运行复盘</title>
+<style>${css}</style></head>
+<body>
+<header><div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true" width="29" height="29"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M7 10h8l3 3h7M7 16h18M7 22h8l3-3h7" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<b>HelmHarness</b><span class="divider"></span><span>运行复盘</span></div>
+<div class="toplinks"><span class="local">本地只读</span><button id="scope">来源与限制</button></div></header>
+<main>
+<div class="heading"><div><h1 id="headline">读取证据</h1><p id="subhead"></p></div>
+<div class="mode"><button id="walk">逐步揭示</button><button id="full">全部记录</button></div></div>
+<div id="stats"></div>
+<div id="scrub">
+  <div class="row"><button id="prev" aria-label="上一条">←</button><button id="next" aria-label="下一条">→</button>
+    <button id="nextq">到下次请求</button><span id="cursor"></span></div>
+  <input type="range" id="slider" step="1" min="0" aria-label="已揭示事件数">
+  <form id="jump"><input id="where" placeholder="Q8 或 #195" aria-label="跳转到请求或事件" maxlength="22"><button>定位</button></form>
+</div>
+<p id="boundary"></p>
+<section class="board">
+ <nav id="tabs" aria-label="复盘角度"></nav>
+ <aside><div class="filter"><input id="find" type="search" placeholder="筛选已揭示的记录" aria-label="筛选已揭示记录"><span id="matches"></span></div>
+ <div id="list" aria-label="记录列表"></div></aside>
+ <article id="focus" tabindex="-1"></article>
+</section>
+<details class="memo"><summary>复盘笔记 <small>只保留在当前页面内存中</small></summary>
+  <p>写下此时能证明的结论、证据号和仍缺的事实。继续揭示后可再核对。关闭页面前请下载笔记。</p>
+  <textarea id="note" aria-label="复盘笔记" placeholder="当前证据支持哪些结论？怎样证伪？"></textarea>
+  <div class="row"><button id="remember">记下当前判断</button><button id="save">下载笔记</button><span id="saved"></span></div>
+  <div id="notes"></div>
+</details>
+<footer>HH TRACE / 01　·　正文和参数均视为不可信数据。复盘不会重放工具或发起模型请求。</footer>
+</main>
+<dialog id="help"><button id="close">关闭</button><h2>来源与限制</h2><div id="limitations"></div></dialog>
+<noscript>请在本地浏览器中启用 JavaScript，或用同目录中的 JSON 复核。</noscript>
+<script id="packet" type="application/octet-stream">${encoded}</script>
+<script>${js}</script></body></html>`;
+}
+
+export function build(input, dest, cursor) {
+  const { bundle, sourceHash } = readExport(input);
+  const frame = snapshot(bundle, cursor);
+  const result = diagnose(frame.data, frame.through);
+  const html = page(frame);
+  const output = resolve(dest);
+  mkdirSync(output, { mode: 0o700 });
+  const files = {};
+  const write = (file, text) => {
+    writeFileSync(join(output, file), text, { flag: 'wx', mode: 0o600 });
+    files[file] = sha(text);
+  };
+  write('index.html', html);
+  write('report.json', JSON.stringify(result, null, 2) + '\n');
+  if (!frame.restricted) write('events.jsonl', asLines(bundle));
+  // A blind reviewer should not be able to identify the full answer by looking up a known hash.
+  const identity = frame.restricted ? { prefixHash: sha(JSON.stringify(frame)) } : { sourceHash };
+  write('files.json', JSON.stringify({ ...identity, through: frame.through, restricted: frame.restricted, files }, null, 2) + '\n');
+  return { rows: frame.data.events.length, restricted: frame.restricted, through: frame.through, files };
+}
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const [input, output, cursor] = process.argv.slice(2);
+  if (!input || !output || process.argv.length > 5 || cursor != null && !/^\d{1,16}$/.test(cursor)) {
+    throw new Error('Usage: node scripts/trace/view.mjs INPUT NEW_DIRECTORY [through]');
+  }
+  console.log(JSON.stringify(build(input, output, cursor == null ? undefined : Number(cursor))));
+}

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { asLines, readExport, sha, verify } from './format.mjs';
 import { diagnose } from './diagnose.mjs';
+import { build, snapshot, page } from './view.mjs';
 
 const ref = n => 'h_' + n.toString(16).padStart(32, '0');
 const catalog = { version: ref(1), markers: [{ label: 'CHECK', chars: 5, literalId: ref(2) }], tags: [] };
@@ -121,4 +122,60 @@ test('an exact receipt match needs no plaintext or markers and never crosses a c
   assert.equal(a.pathSource, 'prepared');
   assert.equal(a.disk, 'unknown');
   assert.equal(diagnose(b, wrong.traceSeq).actions[0].nextReceiptQ, null);
+});
+
+test('prefix files physically omit outcomes, full identifiers, later labels, future excerpts and unrelated records', () => {
+  const future = { version: ref(61), catalog: ref(62), chars: 11, detail: ref(63), state: 'reviewed' };
+  const items = [catalog, detail,
+    { version: ref(62), markers: [{ label: 'AFTER', chars: 5, literalId: ref(64) }], tags: [] },
+    { version: ref(63), contentVersion: ref(61), tags: [], publicText: 'AFTER VALUE' },
+    { version: ref(65), contentVersion: ref(66), tags: [], publicText: 'UNUSED' },
+  ];
+  const b = sample([hit, miss, future], items);
+  const dir = mkdtempSync(join(tmpdir(), 'hh-cut-'));
+  try {
+    const file = join(dir, 'input.json');
+    const partial = join(dir, 'early');
+    const full = join(dir, 'full');
+    const src = JSON.stringify(b);
+    writeFileSync(file, src);
+    build(file, partial, 4);
+    build(file, full);
+    assert.deepEqual(readdirSync(partial).sort(), ['files.json', 'index.html', 'report.json']);
+    assert.deepEqual(readExport(join(full, 'events.jsonl')).bundle, b);
+    const get = (folder, name) => readFileSync(join(folder, name), 'utf8');
+    const frame = folder => JSON.parse(Buffer.from(get(folder, 'index.html')
+      .match(/<script id="packet"[^>]*>([^<]+)<\/script>/)[1], 'base64').toString());
+    assert.equal(frame(full).data.evidence.length, 4);
+    assert.equal(frame(partial).data.evidence.length, 2);
+    assert.deepEqual(frame(partial).data.overview, {});
+    assert.deepEqual(JSON.parse(get(partial, 'report.json')), JSON.parse(JSON.stringify(diagnose(b, 4))));
+    for (const text of [get(partial, 'files.json'), get(partial, 'report.json'), JSON.stringify(frame(partial))]) {
+      for (const hidden of ['AFTER', 'UNUSED', ref(61), ref(65), b.events[2].eventId, sha(src), b.manifest.sha256])
+        assert.equal(text.includes(hidden), false);
+    }
+    // Replacing only the last answer must not change *any* byte of the partial result.
+    const other = sample([hit, miss, miss], items.slice(0, 2));
+    writeFileSync(file, JSON.stringify(other));
+    const second = join(dir, 'other');
+    build(file, second, 4);
+    for (const name of readdirSync(partial)) assert.equal(get(partial, name), get(second, name));
+    assert.throws(() => build(file, partial), /EEXIST/);
+    assert.throws(() => snapshot(b, -1), /INVALID_CURSOR/);
+    assert.throws(() => snapshot(b, 100), /INVALID_CURSOR/);
+    assert.equal(snapshot(b, 0).data.evidence.length, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('HTML compiles untrusted content as inert data and authorises only the local script and style by hash', () => {
+  const payload = '</script><img src=https://invalid.example/ onerror=alert(0)>';
+  const b = sample([hit], [catalog, { ...detail, publicText: payload }]);
+  const html = page(snapshot(b));
+  assert.ok(html.includes("connect-src 'none'"));
+  assert.ok(!html.includes(payload));
+  assert.ok(!html.includes('unsafe-inline'));
+  const hash = text => Buffer.from(sha(text), 'hex').toString('base64');
+  for (const m of html.matchAll(/<(script|style)>([\s\S]*?)<\/\1>/g))
+    assert.ok(html.includes(m[1] + "-src 'sha256-" + hash(m[2]) + "'"));
+  assert.equal((html.match(/<script/g) ?? []).length, 2);
 });
