@@ -215,6 +215,7 @@ function actionsOf(events, reader, requests, scans) {
       path: reader.tags(path), pathId: path?.version, pathSource: fields(start).path ? 'executor' : prepared ? 'prepared' : null,
       effective: fields(start).effective?.version,
       prepared: fields(start).prepared?.version, initialFile: target?.version,
+      intendedFile: fields(start).proposedVersion ?? fields(prepared).proposedVersion ?? null,
       observedAt: seq(delivered), journalResult: delivered?.journalSeq, receipt: receipt.source,
       error: receipt.error ?? null, responseTags: reader.tags(receipt.content), content: receipt.content?.version,
       bytes: receipt.content?.bytes, rawBytes: returned.rawResult?.bytes,
@@ -293,13 +294,45 @@ function summariesOf(events, reader, requests, scans, lookup, actions) {
         });
       }
     }
+    const before = events.filter(r => r.kind === 'journal.link' && r.traceSeq < seq(plan)
+      && ['message.user', 'message.assistant', 'tool.finished'].includes(r.fields.type));
+    const positions = before.length === input.durableCount
+      ? new Map(before.map((r, index) => [r.traceSeq, index])) : new Map();
+    const outputs = entries.filter(e => e.kind === 'context.segment' && e.fields.stage === 'summary_output').map(row => {
+      const v = row.fields;
+      const claims = (v.claims ?? []).map(item => {
+        if (item.form === 'result') return { form: item.form, range: item.range, inInput: item.inInput,
+          firstLineInInput: item.firstLineInInput, outcome: item.outcome };
+        const matching = actions.filter(a => a.seq < row.traceSeq && a.tool === item.tool &&
+          (eq(a.proposedVersion, item.argumentsId) || (eq(a.intendedFile, item.fileVersion) && eq(a.pathId, item.path?.version))));
+        const links = matching.map(a => {
+          const index = positions.get(a.seq);
+          const zone = index == null ? 'unresolved' : index >= input.retained?.[0] ? 'retained'
+            : index >= input.prefix?.[0] ? 'prefix' : 'earlier';
+          const changes = a.changes.filter(c => c.seq < row.traceSeq && eq(c.pathId, item.path?.version)
+            && eq(c.after, item.fileVersion));
+          return { proposal: a.seq, index, zone, approval: a.resolved < row.traceSeq ? a.approval : null,
+            resolved: a.resolved < row.traceSeq ? a.resolved : null, entered: a.entered < row.traceSeq ? a.entered : null,
+            changes: changes.map(c => c.seq), sameArguments: eq(a.proposedVersion, item.argumentsId) };
+        });
+        const effect = links.some(l => l.changes.length);
+        const denied = item.adjacentResult === 'ok' && links.length && links.every(l => l.approval === 'denied' && l.entered == null);
+        return { form: item.form, tool: item.tool, range: item.range, inInput: item.inInput, path: reader.tags(item.path),
+          adjacentResult: item.adjacentResult, bytes: item.bytes, fileVersion: item.fileVersion, links,
+          observation: effect ? 'matching_change' : denied ? 'denial_conflict' : 'unknown' };
+      });
+      return { seq: seq(row), q: lookup.get(row.modelCallId)?.q, segment: v.segment, quoted: v.quoted,
+        detected: v.transcriptSyntax, limited: v.truncated, generated: v.generated?.version, candidate: v.candidate?.version,
+        installed: output.replaced === true && eq(v.candidate?.version, output.summary?.version),
+        beforeTokens: v.generatedTokens, afterTokens: v.candidateTokens, claims };
+    });
     const final = calls.at(-1);
     summaries.push({ id, seq: seq(plan) ?? seq(entries[0]), run: plan?.runId ?? entries[0].runId,
       trigger: input.trigger, prefix: input.prefix, retained: input.retained, priorCut: input.priorCut,
       previous: input.priorCheckpoint, segments: pieces.length, requests: calls.map(x => x.q), finish: final?.tries.at(-1)?.finish,
       result: output.type?.replace('compaction.', '') ?? 'unknown', replaced: output.replaced ?? null,
       terminal: seq(terminal), checkpoint: output.checkpoint, installed: reader.tags(output.summary),
-      summaryVersion: output.summary?.version, error: output.error });
+      summaryVersion: output.summary?.version, outputs, error: output.error });
   }
   return { summaries, clips, argumentOnly, rolling };
 }
@@ -477,6 +510,16 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     for (const [stage, choices] of group(a.decisions, d => d.stage)) {
       if (['pre_hook', 'permission', 'prepare'].includes(stage) && choices.length > 1)
         flag('repeated_' + stage, choices[1].seq, choices.map(d => d.seq));
+    }
+  }
+  for (const summary of summaries) for (const out of summary.outputs) {
+    if (!out.detected) continue;
+    flag('summary_transcript_syntax', out.seq);
+    for (const item of out.claims) {
+      if (item.form !== 'call') continue;
+      if (item.inInput === false) flag('summary_new_tool_line', out.seq, item.links.map(l => l.proposal));
+      if (item.observation === 'denial_conflict')
+        flag('summary_conflicts_with_denial', out.seq, item.links.flatMap(l => [l.proposal, l.resolved]));
     }
   }
   for (const a of argumentOnly) if (a.decision === 'denied')

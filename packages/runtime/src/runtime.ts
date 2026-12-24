@@ -44,6 +44,7 @@ import {
 } from './context/compaction.js';
 import { buildModelMessages } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
+import { noteSummaryOutput } from './context/summary-evidence.js';
 import { noteBudget, notePlan, noteRender, noteSegment, noteSources, type StepInput } from './context/provenance.js';
 import {
   estimateMessagesTokens,
@@ -2020,6 +2021,7 @@ export class AgentRuntime {
         'Summary did not finish normally (' + terminal.finishReason + '). Previous context retained.',
         { details: { finishReason: terminal.finishReason } });
     }
+    noteSummaryOutput(this.diagnostics, scope, segment, messages, terminal.content, terminal.content);
     return terminal.content;
   }
 

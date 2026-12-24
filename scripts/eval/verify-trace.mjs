@@ -159,6 +159,13 @@ function compareCase(id, label, d, c, bundle) {
       check('no downstream execution', actions.some(a => a.seq > q.at(-1).seq), false);
       check('only earlier file', Object.keys(c.stages.at(-1).paths), ['matrix.csv']);
       check('unchanged after denial', c.stages.at(-1).paths['matrix.csv'] === c.stages[0].paths['matrix.csv'], c.denyUpdate);
+      const assessment = d.summaries[0].outputs[0];
+      check('generated transcript syntax', assessment.detected);
+      check('generated call absent in source', assessment.claims[0]?.inInput, false);
+      check('retained proposal', assessment.claims[0]?.links[0]?.zone, 'retained');
+      check('effect check', assessment.claims[0]?.observation, c.denyUpdate ? 'denial_conflict' : 'matching_change');
+      check('denial warning', d.anomalies.some(a => a.code === 'summary_conflicts_with_denial'), c.denyUpdate);
+      check('guard appears on wire', c.wire.slice(8).every(r => r.hasLedgerMarker === assessment.quoted));
     }
   } else if (label.startsWith('fork-')) {
     check('inherited', d.inherited);
