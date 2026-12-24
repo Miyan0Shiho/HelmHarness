@@ -6,6 +6,7 @@ import { babiBlock, exercise, scoreBabi } from '../../../scripts/eval/babi.ts';
 import { baselineCases, coreCase, toolsFor } from '../../../scripts/eval/cases.ts';
 import { grade, matchesAnswer } from '../../../scripts/eval/grade.ts';
 import { runCase } from '../../../scripts/eval/run-case.ts';
+import { selectTasks } from '../../../scripts/eval/suite.ts';
 import { buildTrace, cleanText, type Trace } from '../../../scripts/eval/trace.ts';
 import { Budget, type Call } from '../../../scripts/eval/transport.ts';
 
@@ -119,6 +120,16 @@ test('separate recovery via a fallback file from a repeated failed request', asy
   }
   assert.deepEqual(traces[0]?.observations, ['changed_args_after_error']);
   assert.ok(traces[1]?.observations.includes('same_args_retry'));
+});
+
+test('a baseline tail excludes completed cases without changing the original step limits', () => {
+  const remaining = selectTasks({ baselineFrom: 'memory_and_file' });
+  assert.deepEqual(remaining.map(t => t.id), baselineCases().slice(15).map(t => t.id));
+  const budget = new Budget('real_model', 1 + remaining.length);
+  assert.equal(budget.maxRequests, 24);
+  assert.ok(remaining.every(t => budget.limitFor(t.id) === 4));
+  assert.throws(() => selectTasks({ baselineFrom: 'core' }));
+  assert.throws(() => selectTasks({ baselineFrom: '../other' }));
 });
 
 test('paired cost ceiling includes core and inline arms, rejects invalid metering', () => {

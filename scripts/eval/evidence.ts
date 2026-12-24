@@ -23,5 +23,16 @@ export function reportFile(kind: string, rev: ReturnType<typeof revision>) {
 
 export function saveReport(path: string, report: unknown): void {
   writeFileSync(path + '.tmp', JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
-  renameSync(path + '.tmp', path);
+  // Windows readers may temporarily deny replacement. Retry only the local rename.
+  // Keep both snapshots intact if the lock persists. Never rerun an API request.
+  for (let i = 0; ; i++) {
+    try {
+      renameSync(path + '.tmp', path);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || i >= 10) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(200, 20 * (i + 1)));
+    }
+  }
 }

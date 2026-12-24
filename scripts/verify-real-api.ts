@@ -16,11 +16,12 @@ async function main() {
   const selectors = args.filter(arg => arg !== '--offline' && arg !== '--audit');
   const arg = selectors[0] ?? '--suite=core';
   const suite = arg.startsWith('--recheck=') ? { recheck: arg.slice('--recheck='.length).split(',') }
+    : arg.startsWith('--baseline-from=') ? { baselineFrom: arg.slice('--baseline-from='.length) }
     : /^--babi=[1-5]$/.test(arg) ? { babi: Number(arg.at(-1)) }
     : arg.startsWith('--suite=') ? arg.slice('--suite='.length) : 'invalid';
   if (args.length !== Number(offline) + Number(audit) + selectors.length || selectors.length > 1
       || (typeof suite === 'string' && suite !== 'core' && suite !== 'pilot' && suite !== 'baseline')) {
-    console.error('Usage: verify-real-api.ts [--offline] [--audit] [--suite=core|pilot|baseline | --recheck=id1,id2 | --babi=1..5]');
+    console.error('Usage: verify-real-api.ts [--offline] [--audit] [--suite=core|pilot|baseline | --recheck=id1,id2 | --baseline-from=id | --babi=1..5]');
     process.exitCode = 1;
     return;
   }

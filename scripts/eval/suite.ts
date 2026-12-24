@@ -5,12 +5,17 @@ import { reportFile, revision, saveReport } from './evidence.ts';
 import { fullProfilePreview, runCase, type LiveInput } from './run-case.ts';
 import { Budget, limits, model, origin, pricing, type Call } from './transport.ts';
 
-export type Suite = 'core' | 'pilot' | 'baseline' | { recheck: readonly string[] } | { babi: number };
+export type Suite = 'core' | 'pilot' | 'baseline' | { recheck: readonly string[] } | { babi: number } | { baselineFrom: string };
 
 export function selectTasks(suite: Suite) {
   if (typeof suite === 'object' && 'babi' in suite) return babiBlock(suite.babi);
   const all = baselineCases();
   if (typeof suite === 'string') return all.slice(0, { core: 0, pilot: 3, baseline: 20 }[suite]);
+  if ('baselineFrom' in suite) {
+    const from = all.findIndex(t => t.id === suite.baselineFrom);
+    if (from < 0) throw new Error('Unknown baseline starting task');
+    return all.slice(from);
+  }
   const ids = new Set(suite.recheck);
   const selected = all.filter(task => ids.has(task.id));
   if (!ids.size || ids.size > 6 || ids.size !== suite.recheck.length || selected.length !== ids.size) {
@@ -24,9 +29,11 @@ export async function runSuite(suite: Suite, live?: LiveInput, audit = false) {
   const core = coreCase();
   const tasks = [core, ...selectTasks(suite)];
   const paired = typeof suite === 'object' && 'babi' in suite;
-  const budget = new Budget(mode, paired ? 'babi' : tasks.length, typeof suite !== 'string' && !paired);
+  const budget = new Budget(mode, paired ? 'babi' : tasks.length, typeof suite !== 'string' && 'recheck' in suite);
   const rev = revision();
-  const path = reportFile(mode + '-' + (typeof suite === 'string' ? suite : paired ? 'babi-' + suite.babi : 'recheck'), rev);
+  const label = typeof suite === 'string' ? suite : paired ? 'babi-' + suite.babi
+    : 'recheck' in suite ? 'recheck' : 'baseline-tail';
+  const path = reportFile(mode + '-' + label, rev);
   const startedAt = new Date().toISOString();
   const results: Awaited<ReturnType<typeof runCase>>[] = [];
   const preview = await fullProfilePreview(core);
