@@ -85,6 +85,15 @@ async function scenario(mode: typeof modes[number]) {
       await ask('second');
       assert.equal(inputs.length, 2);
       const cached = mem.getSummary(scope);
+      const view = mem.sessionView(sessionId, workspace);
+      assert.equal(view.summaryState === 'stale', mode === 'withdraw' || mode === 'retained');
+      if (view.summaryState === 'stale') assert.equal(view.summary, null);
+      assert.equal(inputs[0]?.tag, !['during', 'erase'].includes(mode));
+      assert.equal(inputs[1]?.tag, !['during', 'erase', 'withdraw', 'retained'].includes(mode));
+      assert.equal(inputs[1]?.keep, ['retained', 'change'].includes(mode));
+      assert.equal(report.scopesUpdated, Number(cached !== null));
+      assert.equal(report.phase2, ['during', 'erase'].includes(mode) ? 'superseded' :
+        ['length', 'invalid'].includes(mode) ? 'failed' : 'updated');
       const control = { mode, inputs, merges, report: report.phase2, updates: report.scopesUpdated,
         cached: cached !== null, stale: cached?.inputSignature.startsWith('stale:') ?? false,
         support: mem.listNotes(scope).some(n => n.text.includes(tag)), intervention: updated };

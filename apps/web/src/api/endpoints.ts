@@ -472,6 +472,7 @@ export const triggerMemoryConsolidation = (forceIdle = true) =>
     failed: number;
     phase2: string;
     scopesUpdated: number;
+    scopeReports?: Readonly<Record<string, string>>;
   }>('/api/memory/consolidate', { method: 'POST', body: { forceIdle } });
 export const deleteAllMemory = () => apiRequest<{ ok: boolean }>('/api/memory', { method: 'DELETE' });
 export const fetchSessionMemory = (sessionId: string, signal?: AbortSignal) =>

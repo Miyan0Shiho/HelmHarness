@@ -879,9 +879,16 @@ export function MemorySection() {
     try {
       const report = await triggerMemoryConsolidation(true);
       if (report.skipped) {
-        toast.info(`跳过整理：${report.skipped}`);
+        toast.info(`跳过整理（${report.skipped}）`);
       } else {
-        toast.success(`整理完成：提取 ${report.withOutput} 条，更新 ${report.scopesUpdated} 个作用域`);
+        const outcomes = Object.values(report.scopeReports ?? {});
+        const superseded = outcomes.filter(o => o === 'superseded').length || Number(report.phase2 === 'superseded');
+        const failed = outcomes.filter(o => o === 'failed').length || Number(report.phase2 === 'failed');
+        const summary = `提取 ${report.withOutput} 条，更新 ${report.scopesUpdated} 个作用域`;
+        const reasons = [superseded ? `${superseded} 个作用域的来源或任务归属已变，旧结果未写回` : '',
+          report.failed ? `${report.failed} 次提取失败` : '', failed ? `${failed} 个作用域整理失败` : ''].filter(Boolean);
+        if (reasons.length) toast.info([summary, ...reasons].join('。'));
+        else toast.success(summary);
       }
       await load();
     } catch (err) {
@@ -1038,7 +1045,11 @@ export function MemorySection() {
                   <span>本会话参与提取</span>
                 </label>
               </div>
-              {sessionMem.summary ? (
+              {sessionMem.summaryState === 'stale' || sessionMem.summaryState === 'source_missing' ? (
+                <div className="text-[12px] text-[var(--hh-text-secondary)]">
+                  来源已变化，暂停使用旧摘要。仍有效的笔记可单独使用，重新整理后检查新摘要。
+                </div>
+              ) : sessionMem.summary ? (
                 <div className="p-4 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] max-h-64 overflow-y-auto">
                   <MarkdownView content={sessionMem.summary.text} />
                 </div>

@@ -135,6 +135,7 @@ function aggregatePhase2Status(statuses: readonly Phase2Status[]): Phase2Status 
   if (statuses.length === 0) return 'skipped_no_input';
   if (statuses.includes('updated')) return 'updated';
   if (statuses.includes('failed')) return 'failed';
+  if (statuses.includes('superseded')) return 'superseded';
   if (statuses.includes('busy')) return 'busy';
   if (statuses.includes('unchanged')) return 'unchanged';
   return 'skipped_no_input';

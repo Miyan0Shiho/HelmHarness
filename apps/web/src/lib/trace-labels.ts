@@ -18,6 +18,8 @@ const kinds: Record<TraceKind, string> = {
   'control.changed': '控制事件', 'hook.routed': 'Hook 匹配', 'hook.started': 'Hook 启动', 'hook.finished': 'Hook 结束', 'memory.updated': '记忆更新', 'capture.gap': '采集缺口',
 };
 const labels: Record<string, string> = {
+  inputs_changed: '输入来源已改变', ownership_lost: '任务归属已变', extract: '提取', consolidate: '整理',
+  note_added: '新增笔记', note_retracted: '撤回笔记', stored: '已写回', incomplete: '回复不完整',
   spawn_missing: '启动目标或工作目录不存在', spawn_denied: '启动被拒绝', process_error: '进程错误', nonzero_exit: '非零退出',
   no_exit_code: '未取得退出码', untrusted_skipped: '未获信任，跳过', sync: '同步', async: '异步', timeout: '超时', error: '错误',
   request_limit: '请求次数用尽', private_input: '隐私保护', body_limit: '请求体超限', guard_blocked: '本地拦截',
@@ -59,6 +61,7 @@ export function rowSummary(row: TraceRow) {
       case 'transport.headers': return ['HTTP ' + String(v['status']), ms(v['elapsedMs'])];
       case 'provider.progress': return [v['stage'], ms(v['elapsedMs']), v['frames'] ? String(v['frames']) + ' 帧' : ''];
       case 'provider.finished': return [v['issue'] ?? v['finish'], v['usageState'], ms(v['elapsedMs'])];
+      case 'memory.updated': return [v['phase'], v['outcome'], v['cause'] === v['outcome'] ? '' : v['cause']];
       case 'hook.routed': return [v['event'], v['enabled'] ? '匹配 ' + v['matched'] + '，可信 ' + v['trusted'] : '未启用'];
       case 'hook.started': return [v['event'], v['mode'], v['canBlock'] ? '可拦截' : '仅观察'];
       case 'hook.finished': return [v['event'], v['outcome'], v['errorClass'], v['blocked'] ? '已拦截' : '未拦截'];
@@ -78,7 +81,8 @@ export function rowSummary(row: TraceRow) {
       default: return [v['stage'], v['outcome'] ?? v['status'] ?? v['reason']];
     }
   })();
-  const alert = row.kind === 'hook.finished' && (v['hasError'] === true || v['blocked'] === true || v['stored'] === false)
+  const alert = row.kind === 'memory.updated' && (v['outcome'] === 'failed' || v['report'] === 'superseded')
+    || row.kind === 'hook.finished' && (v['hasError'] === true || v['blocked'] === true || v['stored'] === false)
     || !!v['issue'] || v['finish'] === 'length' || v['error'] === true || v['decision'] === 'denied'
     || ['failed', 'interrupted'].includes(String(v['status'])) || v['outcome'] === 'threw' || v['stage'] === 'restore_conflict'
     || ['provisional', 'conflicting', 'missing'].includes(String(v['usageState'])) || row.kind === 'capture.gap'

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { observe, observeModel, type DiagnosticPort, type Provider } from '@helmharness/runtime';
-import { MemoryError, type MemoryModel, type MemoryModelRequest } from './types.ts';
+import { MemoryError, type MemoryModel, type MemoryModelRequest, type Phase2Status } from './types.ts';
 
 type MemoryIdentity = NonNullable<MemoryModelRequest['diagnostic']>;
 // Exceeds the user session id limit so no user session can claim the shared ledger.
@@ -22,7 +22,7 @@ export function memoryCause(error: unknown, stage: MemoryCause): MemoryCause {
 interface MemoryResult {
   readonly cause: MemoryCause;
   readonly notes?: readonly string[];
-  readonly report?: string;
+  readonly report?: Phase2Status;
   readonly previous?: boolean;
   readonly removed?: number;
   readonly changed?: number;

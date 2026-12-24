@@ -2,10 +2,16 @@ import type { InstructionPart } from '@helmharness/runtime';
 import { hasSubstantiveSummary } from './phase2.ts';
 import { loadPrompt, renderTemplate } from './prompts.ts';
 import { truncateUtf8, utf8Bytes } from './redact.ts';
-import { hashText, type MemoryStore } from './store.ts';
+import { hashText, type MemoryStore, type StoredSummary } from './store.ts';
 import type { MemoryConfig, MemoryScope } from './types.ts';
 
 export type MemorySelection = NonNullable<InstructionPart['memory']>;
+
+export function summaryState(store: MemoryStore, stored: StoredSummary | null) {
+  return !stored ? 'absent' : stored.inputSignature.startsWith('stale:') ? 'stale'
+    : !hasSubstantiveSummary(stored.text) ? 'empty'
+    : store.missingSummarySource(stored.scope) ? 'source_missing' : 'current';
+}
 
 export interface RenderedMemoryInjection {
   readonly text: string;
@@ -35,9 +41,9 @@ export function buildMemoryInjection(input: {
   if (!input.config.enabled || !input.config.use) { report('disabled'); return null; }
   if (!input.store.sessionFlags(input.sessionId).use) { report('session_disabled'); return null; }
   const stored = input.store.summary(input.scope);
-  const hasSummary = stored !== null && hasSubstantiveSummary(stored.text);
+  const state = summaryState(input.store, stored);
+  const hasSummary = state === 'current';
   const notes = input.store.activeNotesForScope(input.scope).filter(n => n.kind !== 'forget');
-  const state = !stored ? 'absent' : stored.inputSignature.startsWith('stale:') ? 'stale' : hasSummary ? 'current' : 'empty';
   if (!hasSummary && notes.length === 0) { report(state); return null; }
 
   const sections: string[] = [];
@@ -62,6 +68,6 @@ export function buildMemoryInjection(input: {
     text,
     summaryHash: hashText(bounded),
     bytes: utf8Bytes(text),
-    generatedAt: Math.max(stored?.generatedAt ?? 0, latestNoteAt),
+    generatedAt: Math.max(hasSummary ? stored?.generatedAt ?? 0 : 0, latestNoteAt),
   };
 }

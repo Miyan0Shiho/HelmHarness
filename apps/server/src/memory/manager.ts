@@ -2,7 +2,7 @@ import type { ToolRegistry } from '@helmharness/runtime';
 import { applyMemoryCitations } from './citations.ts';
 import { MemoryConfigStore } from './config.ts';
 import { runMemoryPipeline } from './pipeline.ts';
-import { buildMemoryInjection, type MemorySelection, type RenderedMemoryInjection } from './read-path.ts';
+import { buildMemoryInjection, summaryState, type MemorySelection, type RenderedMemoryInjection } from './read-path.ts';
 import { redactSecrets } from './redact.ts';
 import { MemoryStore, type StoredSummary } from './store.ts';
 import { createMemoryTools, loadUserQuotes } from './tools.ts';
@@ -49,6 +49,7 @@ export interface SessionMemoryView {
   readonly scope: MemoryScope;
   readonly flags: { readonly use: boolean; readonly generate: boolean };
   readonly summary: StoredSummary | null;
+  readonly summaryState?: ReturnType<typeof summaryState>;
   readonly audit: SessionMemoryAudit;
 }
 
@@ -265,11 +266,14 @@ export class MemoryManager implements MemoryManagementApi {
       searches: entries.filter(e => e.kind === 'search'),
       notes: entries.filter(e => e.kind === 'note'),
     };
+    const summary = this.#store.summary(scope);
+    const state = summaryState(this.#store, summary);
     return {
       sessionId,
       scope,
       flags: this.#store.sessionFlags(sessionId),
-      summary: this.#store.summary(scope),
+      summary: state === 'stale' || state === 'source_missing' ? null : summary,
+      summaryState: state,
       audit,
     };
   }

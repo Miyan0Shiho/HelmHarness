@@ -836,6 +836,7 @@ export interface SessionMemoryView {
   readonly scope: MemoryScope;
   readonly flags: { readonly use: boolean; readonly generate: boolean };
   readonly summary: { readonly text: string; readonly generatedAt: number; readonly scopeKey: string } | null;
+  readonly summaryState?: 'absent' | 'stale' | 'empty' | 'source_missing' | 'current';
   readonly audit: {
     readonly injections: readonly { readonly eventId: string; readonly createdAt: number; readonly detail: Record<string, unknown> }[];
     readonly reads: readonly { readonly eventId: string; readonly createdAt: number; readonly targetId: string | null }[];

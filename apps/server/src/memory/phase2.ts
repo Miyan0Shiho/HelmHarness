@@ -41,7 +41,21 @@ export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status>
   const diagnostic = { phase: 'consolidate' as const, operationId: randomUUID(), sources: outputs.map((output) => output.sessionId) };
   let attempted = false;
   let stage: MemoryCause = 'provider';
-  const context = { notes: notes.map(n => n.noteId), previous: current !== null };
+  const context = { notes: notes.map(n => n.noteId), previous: false };
+  const commit = (text: string, localOnly: boolean, removed = 0, changed = 0): Phase2Status => {
+    let inputsCurrent: boolean | undefined;
+    const stored = store.finishPhase2Success(scope, owner, { text, signature, items }, () => {
+      inputsCurrent = snapshot(store, scope, config).signature === signature;
+      return inputsCurrent;
+    });
+    const report = stored ? 'updated' : 'superseded';
+    noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped', {
+      ...context, removed, changed, localOnly, report,
+      cause: stored ? localOnly ? 'cleared' : 'stored' : inputsCurrent === false ? 'inputs_changed' : 'ownership_lost',
+      ...(inputsCurrent !== undefined ? { inputsCurrent } : {}),
+    });
+    return report;
+  };
   try {
     if (deps.signal.aborted) {
       store.failPhase2(scope, owner, 'Aborted before consolidation.', 60);
@@ -49,18 +63,19 @@ export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status>
     }
     if (items.length === 0) {
       // Nothing supported remains (everything was deleted or expired): no model needed.
-      const stored = store.finishPhase2Success(scope, owner, { text: MINIMAL_SUMMARY, signature, items });
-      noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped', {
-        ...context, cause: stored ? 'cleared' : 'ownership_lost', report: 'updated', localOnly: true,
-      });
-      return 'updated';
+      return commit(MINIMAL_SUMMARY, true);
     }
     const diff = diffItems(store.baselineItems(scope), items);
+    // A removed source can leave unsupported prose outside pointer lines.
+    // Rebuild from the surviving sources, without sending the old prose again.
+    const previous = current && !current.inputSignature.startsWith('stale:') && !diff.removed.length && !diff.changed.length
+      ? current.text : null;
+    context.previous = previous !== null;
     attempted = true;
     const reply = await deps.model.complete({
       ...(deps.model.diagnostics ? { diagnostic } : {}),
       system: loadPrompt('consolidation'),
-      user: buildPhase2Input({ scope, diff, previous: current?.text ?? null, outputs, notes }),
+      user: buildPhase2Input({ scope, diff, previous, outputs, notes }),
       signal: deps.signal,
     });
     stage = 'invalid_shape';
@@ -69,12 +84,7 @@ export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status>
     const problem = validateSummary(text, diff.removed, limitBytes);
     if (problem !== null) throw new Error('Rejected consolidation: ' + problem);
     stage = 'storage';
-    const stored = store.finishPhase2Success(scope, owner, { text, signature, items });
-    noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped', {
-      ...context, cause: stored ? 'stored' : 'ownership_lost', report: 'updated',
-      removed: diff.removed.length, changed: diff.changed.length,
-    });
-    return 'updated';
+    return commit(text, false, diff.removed.length, diff.changed.length);
   } catch (error) {
     if (attempted) noteMemory(deps.model, diagnostic, 'failed', { ...context, cause: memoryCause(error, stage), report: 'failed' });
     store.failPhase2(
@@ -133,7 +143,8 @@ export function buildPhase2Input(input: {
     '# TARGET SCOPE',
     'user_id=' + input.scope.userId + '\nagent_id=' + input.scope.agentId + '\nproject_scope=' + input.scope.projectScope,
     '# CHANGES since the previous consolidation',
-    input.previous === null ? '(first consolidation: everything below is new)' : changes || '(no source changes)',
+    input.previous === null && !input.diff.changed.length && !input.diff.removed.length
+      ? '(build from the current sources below)' : changes || '(no source changes)',
     '# PREVIOUS memory_summary.md',
     input.previous ?? '(none)',
     '# ROLLOUT SUMMARIES',

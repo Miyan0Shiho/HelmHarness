@@ -165,7 +165,7 @@ export interface SessionMemoryAudit {
   readonly notes: readonly MemoryAuditEntry[];
 }
 
-export type Phase2Status = 'skipped_no_input' | 'unchanged' | 'updated' | 'busy' | 'failed' | 'not_run';
+export type Phase2Status = 'skipped_no_input' | 'superseded' | 'unchanged' | 'updated' | 'busy' | 'failed' | 'not_run';
 
 export interface PipelineReport {
   readonly skipped?: 'disabled' | 'no_model' | 'aborted';
