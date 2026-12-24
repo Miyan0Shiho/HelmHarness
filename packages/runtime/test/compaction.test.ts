@@ -177,6 +177,45 @@ describe('context compaction', () => {
     expect(store.messagesOf('s1')).toHaveLength(conversation.length);
   });
 
+  it.each(['length', 'content_filter', 'unknown'] as const)(
+    'rejects a nonempty but unfinished %s summary and keeps the previous checkpoint',
+    async finishReason => {
+      const { store, provider, runtime } = setup();
+      const old = {
+        checkpointId: 'keep', sessionId: 's1', summary: 'Original fact.', cutIndex: 2,
+        coveredMessages: 2, createdAt: 1, estimatedTokensBefore: 80, estimatedTokensAfter: 12,
+      };
+      const history = [...conversation.slice(-2), ...conversation];
+      store.seed('s1', history, old);
+      provider.enqueueEvents(textEvents('The deadline is', { finishReason }));
+      const outcome = await (await runtime.compact({ sessionId: 's1', requestId: 'partial' })).done;
+      expect(outcome).toMatchObject({
+        status: 'failed', error: { code: 'provider_protocol', details: { finishReason } },
+      });
+      expect(provider.requests).toHaveLength(1);
+      expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
+      expect(store.checkpointOf('s1')).toEqual(old);
+      expect(store.messagesOf('s1')).toEqual(history);
+    },
+  );
+
+  it('stops automatic compaction at a reasoning-only length limit without requesting the next chunk', async () => {
+    const { store, provider, runtime } = setup({
+      contextWindowTokens: 512, reservedOutputTokens: 64, contextSafetyMarginTokens: 16,
+    });
+    const history: HistoryMessage[] = [{ role: 'user', content: 'Long task. '.repeat(900) }, ...conversation];
+    store.seed('s1', history);
+    provider.enqueueEvents(textEvents('', { finishReason: 'length', reasoning: 'budget exhausted' }));
+    const outcome = await (await runtime.submit({ sessionId: 's1', requestId: 'r1', text: 'Continue.' })).done;
+    expect(outcome).toMatchObject({
+      status: 'failed', error: { code: 'CONTEXT_BUDGET_EXCEEDED', details: { reason: 'summary_failed', summaryCode: 'provider_protocol' } },
+    });
+    expect(provider.requests).toHaveLength(1);
+    expect(store.checkpointOf('s1')).toBeNull();
+    expect(store.messagesOf('s1').slice(0, history.length)).toEqual(history);
+    expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
+  });
+
   it('keeps the original history when the summary provider fails', async () => {
     const { store, provider, runtime } = setup();
     store.seed('s1', conversation);

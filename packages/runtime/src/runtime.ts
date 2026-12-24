@@ -2009,6 +2009,13 @@ export class AgentRuntime {
     if (terminal.toolCalls.length > 0) {
       throw new ProviderError('provider_protocol', 'Summary provider returned tool calls');
     }
+    // Even a nonempty fragment can end mid-fact. Never roll it into the next
+    // segment or let it replace a previously verified checkpoint.
+    if (terminal.finishReason !== 'stop') {
+      throw new ProviderError('provider_protocol',
+        'Summary did not finish normally (' + terminal.finishReason + '). Previous context retained.',
+        { details: { finishReason: terminal.finishReason } });
+    }
     return terminal.content;
   }
 
