@@ -56,6 +56,7 @@ export async function createApplication(options: ApplicationOptions) {
       dataDir,
       defaultWorkspace: resolve(options.workspace),
       demo: options.demo ?? false,
+      trace: { enabled: (options.environment ?? process.env).HELMHARNESS_TRACE !== 'off' },
       worktreeRoot:
         options.worktreeRoot ??
         join(

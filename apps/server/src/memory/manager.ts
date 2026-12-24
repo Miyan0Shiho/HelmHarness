@@ -252,10 +252,10 @@ export class MemoryManager implements MemoryManagementApi {
     this.#store.deleteAll(scope);
   }
 
-  sessionView(sessionId: string, cwd: string, identity?: MemoryIdentity): SessionMemoryView {
+  sessionView(sessionId: string, cwd: string, identity?: MemoryIdentity, runId?: string): SessionMemoryView {
     this.#assertOpen();
     const scope = this.scopeForCwd(cwd, identity);
-    const entries = this.#store.listAudit(sessionId);
+    const entries = this.#store.listAudit(sessionId, runId);
     const audit: SessionMemoryAudit = {
       injections: entries.filter(e => e.kind === 'injected'),
       reads: entries.filter(e => e.kind === 'read'),

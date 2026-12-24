@@ -38,6 +38,8 @@ export interface TraceMeter {
   readonly dispatches: number;
   readonly terminals: number;
   readonly retries: number;
+  readonly sdkRetries: number;
+  readonly unresolvedDispatches: number;
   readonly settled: number;
   readonly provisional: number;
   readonly missing: number;
@@ -55,6 +57,7 @@ export interface TraceMeter {
   readonly knownReasoningCalls: number;
   readonly inputOverReserve: number;
   readonly durationMs: number;
+  readonly nonStopFinishes: number;
 }
 
 export type TraceGap = 'disabled' | 'unavailable' | 'legacy' | 'journal_ahead' | 'interrupted'
@@ -72,6 +75,15 @@ export interface TraceOverview {
   readonly dropped: number;
   readonly removed: number;
   readonly inherited: boolean;
+  readonly runId: string | null;
+  readonly coverage: 'recorded' | 'partial' | 'none';
+  readonly disclosure: {
+    readonly metadataDays: number;
+    readonly detailDays: number;
+    readonly grantActive: boolean;
+    readonly reviewedItems: number;
+    readonly protectedReasoning: true;
+  };
   readonly overall: TraceMeter;
   readonly purposes: Readonly<Record<TracePurpose, TraceMeter>>;
 }
@@ -82,6 +94,34 @@ export interface TracePage {
   readonly next: number | null;
   readonly gaps: readonly TraceGap[];
   readonly events: readonly TraceRow[];
+  readonly evidence: readonly TraceEvidence[];
+}
+
+/** Only host-preapproved literal excerpts and label locations. Never executable. */
+export interface TraceEvidence {
+  readonly version: string;
+  readonly tags: readonly { readonly label: string; readonly start: number; readonly end: number }[];
+  readonly publicText?: string;
+  readonly expiresAt: number;
+  readonly clipped: boolean;
+}
+export interface TraceBundle {
+  readonly manifest: {
+    readonly schemaVersion: 1;
+    readonly format: 'helmharness-trace';
+    readonly exportedAt: number;
+    readonly through: number;
+    readonly scope: 'session' | 'run' | 'memory';
+    readonly sha256: string;
+    readonly size: number;
+    readonly completeness: 'facts_only' | 'selected_evidence';
+    readonly includesRawProtocol: false;
+    readonly untrustedData: true;
+    readonly limitations: readonly string[];
+  };
+  readonly overview: TraceOverview;
+  readonly events: readonly TraceRow[];
+  readonly evidence: readonly TraceEvidence[];
 }
 export interface TraceQuery {
   readonly sessionId: string;

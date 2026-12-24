@@ -282,6 +282,7 @@ export class MemoryStore {
         throw new MemoryError('MEMORY_SCHEMA', 'Unsupported memory database schema version ' + String(version) + '.');
       }
       chmodSync(filePath, 0o600);
+      db.exec('CREATE INDEX IF NOT EXISTS audit_by_run ON session_audit(session_id,run_id,created_at,event_id)');
       return new MemoryStore(db, options.now ?? Date.now);
     } catch (error) {
       try { db.close(); } catch { /* keep the original error */ }
@@ -876,10 +877,12 @@ export class MemoryStore {
     return entry;
   }
 
-  listAudit(sessionId: string): MemoryAuditEntry[] {
-    return this.#db.prepare<[string], AuditRow>(
-      'SELECT event_id, session_id, run_id, scope_key, kind, target_id, detail_json, created_at FROM session_audit WHERE session_id = ? ORDER BY created_at ASC, event_id ASC',
-    ).all(sessionId).map(row => ({
+  listAudit(sessionId: string, runId?: string): MemoryAuditEntry[] {
+    const filter = runId === undefined ? '' : ' AND run_id = ?';
+    return this.#db.prepare<unknown[], AuditRow>(
+      'SELECT event_id, session_id, run_id, scope_key, kind, target_id, detail_json, created_at FROM session_audit' +
+      ' WHERE session_id = ?' + filter + ' ORDER BY created_at ASC, event_id ASC',
+    ).all(sessionId, ...(runId === undefined ? [] : [runId])).map(row => ({
       eventId: row.event_id,
       sessionId: row.session_id,
       runId: row.run_id,

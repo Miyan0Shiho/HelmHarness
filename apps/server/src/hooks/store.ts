@@ -82,6 +82,7 @@ export class HooksStore {
       );
       CREATE INDEX IF NOT EXISTS idx_hook_logs_session ON hook_logs(session_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_hook_logs_started ON hook_logs(started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_hook_logs_run ON hook_logs(session_id,run_id,started_at DESC);
     `);
   }
 

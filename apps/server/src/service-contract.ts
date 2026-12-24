@@ -1,3 +1,4 @@
+import type { TraceBundle, TraceOverview, TracePage, TraceQuery } from '@helmharness/contracts';
 import type {
   ApprovalResolutionAction,
   PermissionMode,
@@ -238,7 +239,12 @@ export interface HarnessService {
   }): Promise<ProcessTaskView>;
   startReview(input: { readonly sessionId: string; readonly target: ReviewTarget }): Promise<{ readonly session: SessionRecord; readonly run: RunRecord }>;
   getWorkflow(input: { readonly sessionId: string }): Promise<{ readonly profile: WorkflowProfile; readonly lineage: unknown; readonly execution: { readonly mode: string; readonly network: string } }>;
-  getObservability(input: { readonly sessionId: string }): Promise<SessionObservabilityView>;
+  getObservability(input: { readonly sessionId: string; readonly runId?: string }): Promise<SessionObservabilityView>;
+  getTrace(input: TraceQuery): Promise<TraceOverview>;
+  listTraceEvents(input: TraceQuery): Promise<TracePage>;
+  exportTrace(input: TraceQuery): Promise<TraceBundle>;
+  getBackgroundTrace(): Promise<TraceOverview>;
+  exportBackgroundTrace(): Promise<TraceBundle>;
   /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
   cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;
   approve(input: {

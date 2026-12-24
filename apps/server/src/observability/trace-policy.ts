@@ -1,0 +1,115 @@
+import { createHmac } from 'node:crypto';
+import type { TraceEvidence, TraceField, TraceFields } from '@helmharness/contracts';
+import type { EvidenceClass, EvidenceEncoder } from '@helmharness/runtime';
+
+/** Host-only, exact consent. There is deliberately no HTTP setter for this. */
+export interface TraceReviewGrant {
+  readonly sessionId: string;
+  readonly expiresAt: number;
+  /** Only positions of these predeclared literals may be disclosed, including in instructions. */
+  readonly markers?: readonly { readonly label: string; readonly literal: string }[];
+  /** Exact public texts verified before execution. No implicit consent for similar text or files. */
+  readonly publicText?: readonly string[];
+}
+
+const knownTools = new Set((
+  'read_file write_file edit glob list apply_patch grep shell read_image ask_user skill artifact_publish ' +
+  'task_list task_start task_stop task_input task_read task_wait task_resize doc_generate doc_edit doc_inspect ' +
+  'doc_read list_session_files latex_compile run_code web_fetch web_search memory_search memory_read memory_note ' +
+  'get_goal update_goal create_goal lsp_definition lsp_hover lsp_implementation lsp_references get_mcp_prompt ' +
+  'list_mcp_prompts list_mcp_resource_templates list_mcp_resources read_mcp_resource ' +
+  'browser_click browser_cookies browser_download_read browser_downloads browser_fill browser_history browser_locate ' +
+  'browser_navigate browser_observe browser_press browser_screenshot browser_scroll browser_tab_close browser_tab_open ' +
+  'browser_tab_select browser_tabs browser_wait desktop_activate desktop_click desktop_control desktop_control_status ' +
+  'desktop_drag desktop_get_app desktop_invoke desktop_key desktop_list_actions desktop_list_apps desktop_list_windows ' +
+  'desktop_observe desktop_perform_action desktop_permissions desktop_screenshot desktop_scroll desktop_select_text ' +
+  'desktop_set_value desktop_type'
+).split(' '));
+const publicClasses = new Set<EvidenceClass>(['user', 'assistant', 'result', 'summary', 'path', 'arguments']);
+const sensitive = /(?:sk-[\w-]{10,}|(?:gh[pousr]|github_pat)_[\w-]+|bearer\s+|authorization|api[_ -]?key|password|secret|private[_ -]?key|[\\/]users[\\/]|[\\/]home[\\/]|[a-z]:[\\/]|\.env\b|token(?:\.txt|["'\s]*[:=])|cookie|reasoning_content|-----BEGIN|data:.*;base64,|[a-z0-9+/]{72,}={0,2}|https?:\/\/|[^\s@]+@[^\s@]+\.\w+|\u0000)/iu;
+const generated = /^(?:(?:run|cmp|apr|ckp|evt)_)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const versionPattern = /^h_[a-f0-9]{32}$/;
+export function fingerprint(key: Buffer, input: string): string {
+  return 'h_' + createHmac('sha256', key).update(input).digest('hex').slice(0, 32);
+}
+export function scopeKey(key: Buffer, sessionId: string): Buffer {
+  return createHmac('sha256', key).update('trace-key\0').update(sessionId).digest();
+}
+export function publicId(key: Buffer, value: string | null | undefined) {
+  return value ? generated.test(value) ? value : fingerprint(key, value) : null;
+}
+export function cleanGrant(grant: TraceReviewGrant | undefined, now: number, ttl: number): TraceReviewGrant | undefined {
+  if (!grant || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= now) return;
+  const labels = new Set<string>();
+  const markers = [];
+  for (const { label, literal } of grant.markers?.slice(0, 256) ?? []) {
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(label) || labels.has(label)
+      || literal.length < 3 || literal.length > 128 || sensitive.test(label) || sensitive.test(literal)) continue;
+    labels.add(label);
+    markers.push({ label, literal });
+  }
+  const publicText = (grant.publicText ?? []).slice(0, 128)
+    .filter(t => typeof t === 'string' && t.length > 0 && t.length <= 4096 && !sensitive.test(t));
+  return { sessionId: grant.sessionId, expiresAt: Math.min(grant.expiresAt, now + ttl), markers, publicText };
+}
+
+/** The short-lived encoder is scoped to one event. It does not retain the values used as input.
+ * Repeated manifests contain opaque references. The optional dictionary is separately expirable. */
+export function encoderFor(key: Buffer, grant: TraceReviewGrant | undefined, evidence: Map<string, TraceEvidence>): EvidenceEncoder {
+  const ref = (value: string) => fingerprint(key, value);
+  return {
+    ref,
+    tool(name) { return knownTools.has(name) ? name : ref(name); },
+    model(name) { return /^(?:deepseek-(?:flash|pro|chat|reasoner|v4-(?:flash|pro)))$/.test(name) ? name : ref(name); },
+    text(category, value) {
+      const version = ref(value);
+      const base = { version, chars: value.length, bytes: Buffer.byteLength(value) };
+      if (!grant || value.length === 0 || category === 'error' || category === 'attachment') {
+        return { ...base, state: 'not_captured' };
+      }
+      const publicText = publicClasses.has(category) && grant.publicText?.includes(value) ? value : undefined;
+      const tags = [];
+      let clipped = false;
+      for (const { label, literal } of grant.markers ?? []) {
+        let start = 0;
+        while ((start = value.indexOf(literal, start)) !== -1) {
+          if (tags.length >= 256) { clipped = true; break; }
+          tags.push({ label, start, end: start + literal.length });
+          start += literal.length;
+        }
+        if (clipped) break;
+      }
+      if (!tags.length && publicText === undefined) return { ...base, state: 'redacted' };
+      const previous = evidence.get(version);
+      if (!previous || publicText !== undefined) {
+        evidence.set(version, {
+          version, expiresAt: grant.expiresAt, tags, clipped,
+          ...(publicText !== undefined ? { publicText } : {}),
+        });
+      }
+      return { ...base, state: clipped ? 'truncated' : publicText !== undefined ? 'reviewed' : 'positions' };
+    },
+  };
+}
+
+const forbidden = /^(?:__proto__|constructor|prototype|authorization|headers|api[_-]?key|reasoning(?:_content)?|password|secret|environment|raw|token|cookie|base64)$/i;
+/** A final deny gate on typed fields. Never serialize an error object or a generic SDK object. */
+export function checkFields(value: TraceField, versions: Set<string>, depth = 0): void {
+  if (depth > 16) throw new Error('Trace depth exceeded');
+  if (value === null || typeof value === 'boolean') return;
+  if (typeof value === 'number' && Number.isFinite(value)) return;
+  if (typeof value === 'string' && value.length <= 140 && /^[a-zA-Z0-9._/-]*$/u.test(value) && !sensitive.test(value)) return;
+  if (Array.isArray(value)) {
+    for (const item of value) checkFields(item, versions, depth + 1);
+    return;
+  }
+  if (typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) throw new Error('Invalid trace value');
+  const data = value as TraceFields;
+  if (['positions', 'reviewed', 'truncated'].includes(String(data['state'])) && versionPattern.test(String(data['version']))) {
+    versions.add(String(data['version']));
+  }
+  for (const [name, field] of Object.entries(data)) {
+    if (forbidden.test(name) || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) throw new Error('Unsafe trace key');
+    checkFields(field, versions, depth + 1);
+  }
+}

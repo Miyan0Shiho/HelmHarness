@@ -168,6 +168,7 @@ export function openDatabase(filePath: string): DatabaseHandle {
     migrate(db);
     // Composite index eliminates full-table delta scans on observability & startup recovery.
     db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_type ON events (session_id, type, seq);');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_run ON events (session_id, run_id, seq);');
     // Conversation and tool output data is private to the local user.
     chmodSync(filePath, 0o600);
     return db;

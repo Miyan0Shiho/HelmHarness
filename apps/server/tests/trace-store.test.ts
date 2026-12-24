@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, test } from 'node:test';
+import Database from 'better-sqlite3';
+import type { TraceFields } from '@helmharness/contracts';
+import { TraceStore } from '../src/observability/trace-store.ts';
+
+const dirs: string[] = [];
+function sandbox() {
+  const root = mkdtempSync(join(tmpdir(), 'helm-trace-'));
+  dirs.push(root);
+  return root;
+}
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+});
+const s = { sessionId: 'EXAMPLE-PERSONAL-SESSION' };
+const other = { sessionId: 's2' };
+const run = { ...s, runId: 'run_' + randomUUID() };
+const secret = 'sk-' + 'dummy'.repeat(8);
+const privatePath = 'C:\\Users\\example\\local.txt';
+function start(store: TraceStore) { store.record(s, 'session.opened', e => ({ id: e.ref(s.sessionId) })); }
+
+test('metadata is per session and private on disk, including sensitive low entropy inputs and errors', () => {
+  const dir = sandbox();
+  const store = new TraceStore(dir);
+  try {
+    start(store);
+    store.record(other, 'session.opened', e => ({ id: e.ref(s.sessionId) }));
+    store.record(run, 'tool.returned', e => ({
+      result: e.text('result', secret), path: e.text('path', privatePath),
+      input: e.text('arguments', JSON.stringify({ sub: { password: secret } })),
+      tool: e.tool('private_extension_data'), call: e.ref('private_call_id'),
+    }));
+    store.record(s, 'tool.returned', () => ({ error: 'PRIVATE' + ' MESSAGE' }));
+    store.record(s, 'tool.returned', () => ({ headers: { authorization: secret } }));
+    const first = store.export(s, 0);
+    const second = store.export(other, 0);
+    assert.notEqual(first.events[0]?.fields['id'], second.events[0]?.fields['id']);
+    assert.equal(first.evidence.length, 0);
+    assert.equal(first.overview.dropped, 2);
+    assert.ok(first.overview.gaps.includes('dropped'));
+    assert.equal(first.overview.coverage, 'partial');
+    for (const sample of [JSON.stringify(first), ...readdirSync(dir).map(p => readFileSync(join(dir, p)).toString())]) {
+      for (const forbidden of [secret, privatePath, s.sessionId, 'private_extension_data', 'private_call_id', 'PRIVATE MESSAGE']) {
+        assert.ok(!sample.includes(forbidden), 'private value in trace');
+      }
+    }
+  } finally { store.close(); }
+  const reopened = new TraceStore(dir);
+  try { assert.equal(reopened.overview(s, 0).dropped, 2); } finally { reopened.close(); }
+});
+
+test('review requires predeclared literals, task scope and a live lease, with independent expiry and erasure', () => {
+  let now = 10_000;
+  const dir = sandbox();
+  const store = new TraceStore(dir, { now: () => now, review: {
+    ...s, expiresAt: 100_000, markers: [
+      { label: 'REF_006', literal: 'REF_006' }, { label: 'BAD', literal: secret },
+    ], publicText: ['public facts', privatePath, secret, 'private memory'],
+  } });
+  try {
+    start(store);
+    for (const session of [s, other]) {
+      store.record(session, 'context.sources', e => ({
+        input: e.text('user', 'public facts'), memory: e.text('memory', 'private memory'),
+        result: e.text('result', 'x'.repeat(2707) + 'REF_006' + secret),
+        path: e.text('path', privatePath), value: e.text('assistant', secret),
+      }));
+    }
+    const data = store.export(s, 0);
+    assert.equal(data.evidence.length, 2);
+    assert.equal(data.evidence.find(t => t.publicText)?.publicText, 'public facts');
+    assert.deepEqual(data.evidence.flatMap(t => t.tags), [{ label: 'REF_006', start: 2707, end: 2714 }]);
+    for (const forbidden of [secret, privatePath, 'private memory']) assert.ok(!JSON.stringify(data).includes(forbidden));
+    assert.deepEqual(store.export(other, 0).evidence, []);
+    now = 100_001;
+    const expired = store.export(s, 0);
+    assert.equal(expired.overview.mode, 'metadata');
+    assert.equal(expired.events.length, 2);
+    assert.deepEqual(expired.evidence, []);
+    assert.ok(expired.overview.gaps.includes('expired'));
+    assert.equal(store.deleteSession(s.sessionId), true);
+    assert.equal(store.export(s, 0).events.length, 0);
+    assert.equal(store.export(other, 0).events.length, 1);
+  } finally { store.close(); }
+});
+
+test('fixed high water pages isolate concurrent runs, retain order, and export a verifiable projection', () => {
+  const dir = sandbox();
+  const store = new TraceStore(dir);
+  try {
+    start(store);
+    const sibling = { ...s, runId: 'run_' + randomUUID() };
+    for (let i = 0; i < 70; i++) {
+      store.record(run, 'control.changed', () => ({ index: i }));
+      store.record(sibling, 'control.changed', () => ({ index: 2000 + i }));
+    }
+    const head = store.page({ ...run, limit: 7 }, 0);
+    assert.ok(head.next);
+    store.record(run, 'control.changed', () => ({ index: 999 }));
+    const rest = store.page({ ...run, limit: 200, after: head.next, through: head.through }, 0);
+    assert.equal(rest.next, null);
+    const combined = [...head.events, ...rest.events];
+    assert.deepEqual(combined.map(r => r.fields['index']), Array.from({ length: 70 }, (_, i) => i));
+    const { manifest, ...content } = store.export({ ...run, through: head.through }, 0);
+    assert.deepEqual(content.events, combined);
+    assert.equal(manifest.sha256, createHash('sha256').update(JSON.stringify(content)).digest('hex'));
+    assert.equal(manifest.size, Buffer.byteLength(JSON.stringify(content)));
+    assert.equal(store.overview(run, 0).rows, 71);
+    assert.equal(store.overview(s, 0).rows, 142);
+    assert.equal(store.export({ ...other, runId: run.runId }, 0).events.length, 0);
+  } finally { store.close(); }
+  const reader = new TraceStore(dir);
+  try {
+    assert.equal(reader.overview(run, 0).rows, 71);
+    assert.deepEqual(reader.overview(run, 0).gaps, []);
+    assert.ok(reader.overview(run, 91).gaps.includes('journal_ahead'));
+  } finally { reader.close(); }
+});
+
+test('an unclosed writer, unconfirmed usage, duplicate journal links and inherited sessions remain explicit', () => {
+  const dir = sandbox();
+  const store = new TraceStore(dir);
+  const call = { ...run, modelCallId: randomUUID(), purpose: 'answer' as const };
+  const attempt = { ...call, attemptId: randomUUID() };
+  start(store);
+  store.record(call, 'model.requested', () => ({}));
+  store.record(attempt, 'provider.attempted', () => ({ retryOfIndex: null }));
+  store.record(attempt, 'usage.observed', () => ({ usage: { totalTokens: 19 } }));
+  const observer = new TraceStore(dir);
+  try {
+    const snapshot = observer.overview(s, 0);
+    assert.ok(snapshot.gaps.includes('pending') && snapshot.gaps.includes('interrupted'));
+    assert.equal(snapshot.overall.provisionalTokens, 19);
+    assert.equal(snapshot.overall.totalTokens, 0);
+    for (let i = 0; i < 2; i++) {
+      observer.record({ ...run, journalSeq: 3 }, 'journal.link', () => ({ type: 'run.status', status: 'interrupted' }));
+    }
+    assert.equal(observer.overview(s, 3).rows, 5);
+    observer.record({ ...other, journalSeq: 15 }, 'session.forked', () => ({ parentTraceId: store.traceId(s.sessionId) }));
+    const child = observer.overview(other, 15);
+    assert.equal(child.overall.attempts, 0);
+    assert.deepEqual(child.gaps, ['inherited']);
+  } finally { observer.close(); store.close(); }
+});
+
+test('SQL writer contention and unavailable files degrade observability only', () => {
+  const dir = sandbox();
+  const store = new TraceStore(dir);
+  const db = new Database(join(dir, 'diagnostics.sqlite'));
+  try {
+    start(store);
+    db.exec('BEGIN IMMEDIATE');
+    store.record(run, 'tool.executing', () => ({ tool: 'write_file' }));
+    assert.equal(store.overview(s, 0).dropped, 1);
+    db.exec('ROLLBACK');
+    store.record(run, 'tool.returned', () => ({ tool: 'write_file' }));
+    const after = store.export(s, 0);
+    assert.equal(after.overview.dropped, 1);
+    assert.equal(after.events.length, 2);
+    assert.equal(after.events[1]?.kind, 'tool.returned');
+  } finally { db.close(); store.close(); }
+  const blocked = join(dir, 'occupied');
+  writeFileSync(blocked, 'private');
+  const fallback = new TraceStore(blocked);
+  assert.equal(fallback.port, undefined);
+  assert.deepEqual(fallback.overview(s, 33).gaps, ['unavailable']);
+  fallback.close();
+});
+
+test('capacity and time limits evict old rows, explicitly marking incomplete coverage', () => {
+  let now = 200;
+  const dir = sandbox();
+  const store = new TraceStore(dir, { now: () => now, retention: { perSession: 3200, total: 4800, metadataDays: 1 } });
+  try {
+    start(store);
+    for (let i = 0; i < 20; i++) store.record(s, 'context.sources', () => ({ index: i }));
+    const before = store.export(s, 0);
+    assert.ok(before.overview.removed > 0);
+    assert.ok(before.overview.gaps.includes('capped'));
+    assert.equal(before.events.at(-1)?.fields['index'], 19);
+    assert.equal(before.overview.removed + before.events.length, 21);
+    for (let i = 0; i < 20; i++) store.record(other, 'context.sources', () => ({ index: i }));
+    assert.ok(store.overview(other, 0).removed > 0);
+    assert.ok(store.overview(s, 0).removed > before.overview.removed);
+    now += 86_400_001;
+    assert.equal(store.overview(s, 0).rows, 0);
+    assert.equal(store.overview(other, 0).rows, 0);
+  } finally { store.close(); }
+});
+
+test('oversized manifests drop optional detail without losing the terminal charge or claiming completeness', () => {
+  const store = new TraceStore(sandbox());
+  try {
+    start(store);
+    const scope = { ...run, purpose: 'summary' as const, attemptId: randomUUID() };
+    store.record(scope, 'provider.attempted', () => ({}));
+    store.record(scope, 'provider.finished', (): TraceFields => ({
+      validTerminal: true, finish: 'stop', usageState: 'settled', dispatches: 0,
+      usage: { totalTokens: 23, promptTokens: 20, completionTokens: 3 },
+      chunks: new Array(6000).fill('order-'.repeat(17)),
+    }));
+    const data = store.export(s, 0);
+    assert.equal(data.overview.purposes.summary.totalTokens, 23);
+    assert.ok(data.overview.gaps.includes('capped'));
+    assert.equal(data.events.at(-1)?.fields['manifestOmitted'], true);
+    assert.equal(data.overview.overall.unobservedTransports, 1);
+  } finally { store.close(); }
+});
+
+test('disabled capture creates no database, reopens historical data for erasure and reports legacy sessions', () => {
+  const dir = sandbox();
+  const disabled = new TraceStore(dir, { enabled: false });
+  assert.equal(disabled.port, undefined);
+  assert.deepEqual(disabled.overview(s, 0).gaps, ['disabled']);
+  assert.equal(readdirSync(dir).length, 0);
+  disabled.close();
+  const enabled = new TraceStore(dir);
+  assert.deepEqual(enabled.overview(s, 9).gaps, ['legacy']);
+  start(enabled);
+  enabled.close();
+  const again = new TraceStore(dir, { enabled: false });
+  assert.equal(again.deleteSession(s.sessionId), true);
+  assert.equal(again.overview(s, 0).rows, 0);
+  again.close();
+});

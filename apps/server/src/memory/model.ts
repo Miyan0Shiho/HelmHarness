@@ -3,7 +3,8 @@ import { observe, observeModel, type DiagnosticPort, type Provider } from '@helm
 import { MemoryError, type MemoryModel, type MemoryModelRequest } from './types.ts';
 
 type MemoryIdentity = NonNullable<MemoryModelRequest['diagnostic']>;
-export const MEMORY_BACKGROUND = '@memory/consolidation';
+// Exceeds the user session id limit so no user session can claim the shared ledger.
+export const MEMORY_BACKGROUND = '@memory/consolidation'.padEnd(257, '.');
 
 function identity(meta: MemoryIdentity) {
   return {

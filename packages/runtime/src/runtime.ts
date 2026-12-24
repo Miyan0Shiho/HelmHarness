@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { DiagnosticPort, TraceScope } from './diagnostics.js';
+import { linkJournal } from './journal-diagnostics.js';
+import { observe, type DiagnosticPort, type TraceScope } from './diagnostics.js';
 import { observeModel } from './provider/observe.js';
 import type {
   ApprovalDecision,
@@ -189,6 +190,7 @@ interface PendingApproval {
 
 interface ActiveRun {
   currentStep?: number;
+  currentCallId?: string | undefined;
   readonly runId: string;
   readonly sessionId: string;
   readonly requestId: string;
@@ -336,7 +338,10 @@ export class AgentRuntime {
       const indexed = this.requestIndex.get(key);
       if (indexed !== undefined) {
         const existing = this.runs.get(indexed);
-        if (existing !== undefined) return this.handleFor(existing, true);
+        if (existing !== undefined) {
+          this.noteDuplicate(sessionId, existing.runId, requestId, 'local');
+          return this.handleFor(existing, true);
+        }
       }
 
       const busy = this.activeBySession.get(sessionId);
@@ -362,6 +367,7 @@ export class AgentRuntime {
       const storeActive = snapshot.activeRun;
       if (storeActive !== null && !isTerminalStatus(storeActive.status)) {
         if (storeActive.requestId === requestId) {
+          this.noteDuplicate(sessionId, storeActive.runId, requestId, 'active');
           return {
             runId: storeActive.runId,
             sessionId,
@@ -398,6 +404,7 @@ export class AgentRuntime {
       }
 
       if (reservation.kind === 'existing') {
+        this.noteDuplicate(sessionId, reservation.run.runId, requestId, 'stored');
         const local = this.runs.get(reservation.run.runId);
         if (local !== undefined) return this.handleFor(local, true);
         return {
@@ -438,6 +445,7 @@ export class AgentRuntime {
       const previous = run.steeringIds.get(input.requestId);
       if (previous !== undefined) {
         if (previous !== input.text) throw new RuntimeError('INVALID_INPUT', 'Steering requestId already has different text.');
+        this.noteDuplicate(run.sessionId, run.runId, input.requestId, 'steering');
         return { runId: run.runId, duplicate: true };
       }
       if (run.steering.length >= 32) throw new RuntimeError('INVALID_INPUT', 'Too many pending steering messages.');
@@ -737,6 +745,7 @@ export class AgentRuntime {
 
     for (let step = 0; step < this.config.maxSteps; step += 1) {
       run.currentStep = step;
+      run.currentCallId = undefined;
       if (run.stopRequested) {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
         return;
@@ -1115,6 +1124,7 @@ export class AgentRuntime {
     telemetry: { readonly step: number; readonly budget: ContextBudget },
   ): Promise<{ readonly message: AssistantMessage }> {
     const modelCallId = randomUUID();
+    run.currentCallId = modelCallId;
     for (let attempt = 0; ; attempt += 1) {
       const startedAt = this.clock.now();
       let terminal: AssistantMessage | null = null;
@@ -2149,17 +2159,27 @@ export class AgentRuntime {
     };
   }
 
+  private noteDuplicate(sessionId: string, runId: string, requestId: string, source: string): void {
+    observe(this.diagnostics, { sessionId, runId }, 'request.duplicate', (e) => ({
+      request: e.ref(requestId), source, executed: false,
+    }));
+  }
+
   private async appendRunEvent(run: ActiveRun, event: RuntimeEvent): Promise<void> {
     if (run.terminal) return;
-    await this.appendAndPublish(event);
+    await this.appendAndPublish(event, {
+      step: run.currentStep ?? null, ...(run.currentCallId ? { modelCallId: run.currentCallId } : {}),
+    });
   }
 
   private async emitCompactionEvent(state: CompactionEventState, event: RuntimeEvent): Promise<void> {
     if (state.terminal) return;
-    await this.appendAndPublish(event);
+    await this.appendAndPublish(event, { runId: state.triggerRunId ?? null, step: state.triggerStep ?? null });
   }
 
-  private async appendAndPublish(event: RuntimeEvent): Promise<void> {
+  private async appendAndPublish(
+    event: RuntimeEvent, ownership: Pick<TraceScope, 'runId' | 'step' | 'modelCallId'>,
+  ): Promise<void> {
     let stored: StoredRuntimeEvent;
     try {
       stored = await this.store.appendEvent(event);
@@ -2169,6 +2189,7 @@ export class AgentRuntime {
         `Failed to persist ${event.type}: ${messageOf(error)}`,
       );
     }
+    linkJournal(this.diagnostics, stored, ownership);
     for (const listener of [...this.listeners]) {
       try {
         listener(stored);
@@ -2246,6 +2267,9 @@ export class AgentRuntime {
         error,
         finishReason,
       });
+      linkJournal(this.diagnostics, stored, {
+        step: run.currentStep ?? null, ...(run.currentCallId ? { modelCallId: run.currentCallId } : {}),
+      });
       for (const listener of [...this.listeners]) {
         try {
           listener(stored);
@@ -2254,6 +2278,9 @@ export class AgentRuntime {
         }
       }
     } catch (cause) {
+      observe(this.diagnostics, { sessionId: run.sessionId, runId: run.runId }, 'capture.gap', () => ({
+        reason: 'terminal_persistence', intended: status,
+      }));
       // In-memory ownership is already released above, but the terminal state
       // is not durable. Never report a persisted completion. The store still
       // owns the unfinished run and its adapter must recover it; the outcome

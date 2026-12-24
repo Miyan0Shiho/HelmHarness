@@ -183,7 +183,12 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     },
   });
   registerObservabilityRoutes(app, {
-    getSessionObservability: sessionId => service.getObservability({ sessionId }),
+    getSessionObservability: (sessionId, runId) => service.getObservability({ sessionId, ...(runId ? { runId } : {}) }),
+    getTrace: query => service.getTrace(query),
+    listTraceEvents: query => service.listTraceEvents(query),
+    exportTrace: query => service.exportTrace(query),
+    getBackgroundTrace: () => service.getBackgroundTrace(),
+    exportBackgroundTrace: () => service.exportBackgroundTrace(),
   });
   registerHooksRoutes(app, {
     manager: service.hooks,

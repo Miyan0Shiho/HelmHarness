@@ -171,3 +171,4 @@ export type {
   TraceFieldsFactory, TransportObserver, ProtocolIssue,
 } from './diagnostics.js';
 export { observeModel } from './provider/observe.js';
+export { linkJournal } from './journal-diagnostics.js';

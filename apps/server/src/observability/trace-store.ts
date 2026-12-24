@@ -1,0 +1,268 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import type {
+  TraceBundle, TraceEvidence, TraceFields, TraceGap, TraceKind, TraceMode, TraceOverview, TracePage, TraceQuery, TraceRow,
+} from '@helmharness/contracts';
+import type { DiagnosticPort, TraceFieldsFactory, TraceScope } from '@helmharness/runtime';
+import { cleanGrant, checkFields, encoderFor, fingerprint, publicId, scopeKey, type TraceReviewGrant } from './trace-policy.ts';
+import { day, enforceCapacity, expire, openTraceDatabase, type TraceDatabase, type TraceRetention } from './trace-database.ts';
+import { meterPayload } from './trace-meter.ts';
+import { bundle, overview, page } from './trace-reader.ts';
+
+export interface TraceOptions {
+  readonly enabled?: boolean;
+  readonly review?: TraceReviewGrant;
+  readonly retention?: Partial<TraceRetention>;
+  readonly now?: () => number;
+}
+
+interface Change {
+  readonly row: Omit<TraceRow, 'traceSeq'>;
+  readonly payload: string;
+  readonly bytes: number;
+  readonly meter: string | null;
+  readonly refs: string | null;
+  readonly evidence: Map<string, TraceEvidence>;
+  readonly capped: boolean;
+}
+
+const MiB = 1024 * 1024;
+const defaultRetention = { perSession: 64 * MiB, total: 1024 * MiB, metadataDays: 30, detailDays: 7 } as const;
+const maxRowBytes = 512 * 1024;
+const maxExportBytes = 72 * MiB;
+const boundaries = new Set<TraceKind>([
+  'model.requested', 'transport.dispatched', 'usage.observed', 'provider.finished', 'tool.executing', 'tool.returned',
+  'tool.effect', 'session.opened', 'session.forked', 'memory.updated', 'capture.gap',
+]);
+
+function limits(input: Partial<TraceRetention> | undefined): TraceRetention {
+  const limit = (n: number | undefined, otherwise: number) => n !== undefined && Number.isSafeInteger(n) && n > 0 ? n : otherwise;
+  const metadataDays = limit(input?.metadataDays, defaultRetention.metadataDays);
+  return {
+    perSession: limit(input?.perSession, defaultRetention.perSession),
+    total: limit(input?.total, defaultRetention.total),
+    metadataDays, detailDays: Math.min(metadataDays, limit(input?.detailDays, defaultRetention.detailDays)),
+  };
+}
+
+function shrink(kind: TraceKind, fields: TraceFields): TraceFields {
+  // Keep metering when a manifest is too large. Never slice JSON or a raw tool argument.
+  const kept: Record<string, TraceFields[string]> = { manifestOmitted: true };
+  for (const name of ['model', 'segment', 'reserve', 'bytes', 'retryOf', 'retryOfIndex', 'dispatchIndex',
+    'dispatches', 'status', 'issue', 'usageState', 'usage', 'finish', 'errorCode', 'validTerminal', 'elapsedMs',
+    'type', 'tool', 'call', 'error', 'outcome', 'stage', 'decision', 'replaced', 'terminal']) {
+    if (fields[name] !== undefined) kept[name] = fields[name];
+  }
+  if (kind === 'model.requested' && Array.isArray(fields['messages'])) kept.messageCount = fields['messages'].length;
+  return kept;
+}
+
+/** One short transaction per boundary or small batch. No IO in the primary
+ * Store transaction, no retries of application work, no per-token writes. */
+export class TraceStore implements DiagnosticPort {
+  readonly #owner = randomUUID();
+  readonly #enabled: boolean;
+  readonly #now: () => number;
+  readonly #retention: TraceRetention;
+  readonly #review: TraceReviewGrant | undefined;
+  readonly #pending: Change[] = [];
+  readonly #lost = new Map<string, number>();
+  readonly #touched = new Set<string>();
+  readonly #deleted = new Set<string>();
+  #db: TraceDatabase | undefined;
+  #key = Buffer.from(randomBytes(32));
+  #closed = false;
+  #fault: TraceGap | undefined;
+  #nextExpiry = 0;
+  #bytes = 0;
+
+  constructor(dataDir: string, options: TraceOptions = {}) {
+    this.#enabled = options.enabled !== false;
+    this.#now = options.now ?? Date.now;
+    this.#retention = limits(options.retention);
+    try {
+      this.#review = cleanGrant(options.review, this.#now(), this.#retention.detailDays * day);
+      this.#db = openTraceDatabase(dataDir, !this.#enabled);
+      if (this.#db) {
+        const identity = this.#db.prepare<[], { secret: Buffer }>('SELECT secret FROM identity WHERE id=1').get();
+        if (!identity || identity.secret.length !== 32) throw new Error('Invalid diagnostic identity');
+        this.#key = Buffer.from(identity.secret);
+        this.#expire(true);
+      }
+    } catch (error) {
+      this.#fault = error instanceof Error && error.message === 'Unsupported diagnostic schema' ? 'unsupported' : 'unavailable';
+      try { this.#db?.close(); } catch { /* optional database */ }
+      this.#db = undefined;
+    }
+  }
+
+  get port(): DiagnosticPort | undefined { return this.#enabled && this.#db && !this.#closed ? this : undefined; }
+  traceId(sessionId: string): string { return fingerprint(this.#key, 'trace-id\0' + sessionId); }
+  #grant(sessionId: string, at: number) {
+    return this.#review?.sessionId === sessionId && at < this.#review.expiresAt ? this.#review : undefined;
+  }
+  #drop(trace: string) {
+    this.#lost.set(trace, (this.#lost.get(trace) ?? 0) + 1);
+  }
+  #expire(force = false): void {
+    const now = this.#now();
+    if (!this.#db || (!force && now < this.#nextExpiry)) return;
+    this.#db.transaction(() => expire(this.#db!, now, this.#retention))();
+    this.#nextExpiry = now + 60_000;
+  }
+
+  record(scope: TraceScope, kind: TraceKind, fields: TraceFieldsFactory): void {
+    if (!this.port) return;
+    const traceId = this.traceId(scope.sessionId);
+    if (this.#deleted.has(traceId)) {
+      if (kind !== 'session.opened') return;
+      this.#deleted.delete(traceId);
+    }
+    try {
+      const recordedAt = this.#now();
+      const grant = this.#grant(scope.sessionId, recordedAt);
+      const key = scopeKey(this.#key, scope.sessionId);
+      const evidence = new Map<string, TraceEvidence>();
+      const versions = new Set<string>();
+      const data = fields(encoderFor(key, grant, evidence));
+      checkFields(data, versions);
+      const row = {
+        schemaVersion: 1 as const, traceId, eventId: randomUUID(), processInstanceId: this.#owner, recordedAt,
+        captureMode: grant ? 'review' as const : 'metadata' as const, kind,
+        runId: publicId(key, scope.runId), step: scope.step ?? null, purpose: scope.purpose ?? null,
+        compactionId: publicId(key, scope.compactionId), modelCallId: publicId(key, scope.modelCallId),
+        attemptId: publicId(key, scope.attemptId), dispatchId: publicId(key, scope.dispatchId),
+        journalSeq: scope.journalSeq ?? null, fields: data,
+      };
+      let payload = JSON.stringify(row);
+      const capped = Buffer.byteLength(payload) > maxRowBytes;
+      if (capped) {
+        row.fields = shrink(kind, data);
+        payload = JSON.stringify(row);
+        versions.clear();
+        evidence.clear();
+      }
+      const bytes = Buffer.byteLength(payload);
+      if (bytes > maxRowBytes) throw new Error('Diagnostic row too large');
+      const meter = meterPayload(kind, row.fields);
+      this.#pending.push({
+        row, payload, bytes, evidence, capped, meter: meter ? JSON.stringify(meter) : null,
+        refs: versions.size ? JSON.stringify([...versions]) : null,
+      });
+      this.#bytes += bytes;
+      if (!this.#touched.has(traceId) || this.#pending.length >= 16 || this.#bytes >= 128 * 1024 ||
+        boundaries.has(kind) || kind === 'journal.link' && (data['type'] === 'run.status' ||
+          String(data['type']).startsWith('compaction.'))) this.#flush();
+    } catch { this.#drop(traceId); }
+  }
+
+  #flush(): void {
+    const db = this.#db;
+    if (!db || !this.#pending.length) return;
+    const batch = this.#pending.splice(0);
+    this.#bytes = 0;
+    const touched = new Set<string>();
+    try {
+      this.#expire();
+      db.transaction(() => {
+        for (const item of batch) {
+          const { row } = item;
+          const trace = row.traceId;
+          const dropped = this.#lost.get(trace) ?? 0;
+          if (!touched.has(trace)) {
+            db.prepare(`INSERT INTO sessions(trace,owner,inherited,legacy,dropped)
+              VALUES(?,?,?,?,?) ON CONFLICT(trace) DO UPDATE SET
+                interrupted=MAX(interrupted, CASE WHEN owner IS NOT NULL AND owner<>excluded.owner THEN 1 ELSE 0 END),
+                owner=excluded.owner,dropped=dropped+excluded.dropped`).run(
+              trace, this.#owner, Number(row.kind === 'session.forked'),
+              Number(!['session.opened', 'session.forked'].includes(row.kind) && row.purpose !== 'memory'), dropped,
+            );
+            touched.add(trace);
+          }
+          const result = db.prepare(`INSERT OR IGNORE INTO observations
+            (trace,id,run,attempt,purpose,kind,at,journal,payload,meter,refs,bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+            .run(trace, row.eventId, row.runId, row.attemptId, row.purpose, row.kind, row.recordedAt,
+              row.journalSeq, item.payload, item.meter, item.refs, item.bytes);
+          if (!result.changes) continue;
+          if (item.capped) db.prepare('UPDATE sessions SET capped=1 WHERE trace=?').run(trace);
+          if (row.kind === 'capture.gap') db.prepare('UPDATE sessions SET dropped=dropped+1 WHERE trace=?').run(trace);
+          for (const detail of item.evidence.values()) {
+            const body = JSON.stringify(detail);
+            db.prepare(`INSERT INTO evidence(trace,version,expires,body,last_seq,bytes)
+              VALUES(?,?,?,?,?,?) ON CONFLICT(trace,version) DO UPDATE SET last_seq=excluded.last_seq`)
+              .run(trace, detail.version, detail.expiresAt, body, result.lastInsertRowid, Buffer.byteLength(body));
+          }
+        }
+        for (const trace of touched) enforceCapacity(db, trace, this.#retention);
+      })();
+      for (const trace of touched) { this.#lost.delete(trace); this.#touched.add(trace); }
+    } catch {
+      for (const item of batch) this.#drop(item.row.traceId);
+    }
+  }
+
+  #bounds(query: TraceQuery, journalThrough: number, fault?: TraceGap) {
+    const now = this.#now();
+    const trace = this.traceId(query.sessionId);
+    const mode: TraceMode = !this.#enabled ? 'off' : this.#grant(query.sessionId, now) ? 'review' : 'metadata';
+    const gap = fault ?? this.#fault;
+    return {
+      db: fault ? undefined : this.#db, trace, owner: this.#owner, mode, journalThrough, now, retention: this.#retention,
+      run: publicId(scopeKey(this.#key, query.sessionId), query.runId),
+      lost: this.#lost.get(trace) ?? 0, ...(gap ? { fault: gap } : {}),
+      ...(query.through === undefined ? {} : { through: query.through }),
+    };
+  }
+
+  #read<T>(query: TraceQuery, journal: number, input: (b: Parameters<typeof overview>[0]) => T): T {
+    this.#flush();
+    try {
+      this.#expire();
+      const bounds = this.#bounds(query, journal);
+      return this.#db ? this.#db.transaction(() => input(bounds)).deferred() : input(bounds);
+    } catch (error) {
+      if (error instanceof RangeError) throw error;
+      return input(this.#bounds(query, journal, 'unavailable'));
+    }
+  }
+
+  overview(query: TraceQuery, journal: number): TraceOverview {
+    return this.#read(query, journal, overview);
+  }
+  page(query: TraceQuery, journal: number): TracePage {
+    return this.#read(query, journal, (bounds) => page(bounds, query.after ?? 0, query.limit ?? 100));
+  }
+  export(query: TraceQuery, journal: number, memory = false): TraceBundle {
+    return this.#read(query, journal, (bounds) =>
+      bundle(bounds, memory ? 'memory' : query.runId ? 'run' : 'session', maxExportBytes));
+  }
+
+  deleteSession(sessionId: string): boolean {
+    this.#flush();
+    const trace = this.traceId(sessionId);
+    this.#deleted.add(trace);
+    this.#lost.delete(trace);
+    this.#touched.delete(trace);
+    try {
+      this.#db?.prepare('DELETE FROM sessions WHERE trace=?').run(trace);
+      return this.#fault === undefined;
+    } catch { this.#fault = 'unavailable'; return false; }
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#flush();
+    this.#closed = true;
+    const db = this.#db;
+    this.#db = undefined;
+    if (!db) return;
+    try {
+      db.transaction(() => {
+        for (const [trace, lost] of this.#lost) {
+          db.prepare('UPDATE sessions SET dropped=dropped+? WHERE trace=?').run(lost, trace);
+        }
+        db.prepare('UPDATE sessions SET owner=NULL WHERE owner=?').run(this.#owner);
+      })();
+    } catch { /* An unclean owner is visible on the next read. */ }
+    finally { try { db.close(); } catch { /* diagnostics cannot veto shutdown */ } }
+  }
+}

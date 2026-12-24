@@ -72,6 +72,7 @@ export interface ListSessionsOptions {
 }
 
 export interface ListEventsOptions {
+  readonly runId?: string;
   readonly sessionId: string;
   readonly afterSeq?: number;
   readonly limit?: number;
@@ -173,6 +174,7 @@ const ReserveRunSchema = z.object({
   at: z.number().int().nonnegative(),
 }).strict();
 const ListEventsSchema = z.object({
+  runId: IdSchema.optional(),
   sessionId: IdSchema,
   afterSeq: z.number().int().nonnegative().default(0),
   limit: z.number().int().min(1).max(10_000).default(1000),
@@ -971,19 +973,13 @@ export class SqliteStore implements Store {
   async listEvents(options: ListEventsOptions): Promise<StoredRuntimeEvent[]> {
     const parsed = parseInput(ListEventsSchema, 'listEvents', options);
     this.#assertOpen();
-    if (parsed.excludeTypes && parsed.excludeTypes.length > 0) {
-      const placeholders = parsed.excludeTypes.map(() => '?').join(', ');
-      const rows = this.#db.prepare<unknown[], EventRow>(
-        `SELECT event_id, session_id, run_id, seq, type, at, payload_json
-         FROM events
-         WHERE session_id = ? AND seq > ? AND type NOT IN (${placeholders})
-         ORDER BY seq ASC LIMIT ?`,
-      ).all(parsed.sessionId, parsed.afterSeq, ...parsed.excludeTypes, parsed.limit);
-      return rows.map(row => ({ event: storedEvent(row.payload_json), seq: row.seq }));
-    }
-    const rows = this.#db.prepare<[string, number, number], EventRow>(
-      'SELECT event_id, session_id, run_id, seq, type, at, payload_json FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?',
-    ).all(parsed.sessionId, parsed.afterSeq, parsed.limit);
+    const exclude = parsed.excludeTypes ?? [];
+    const scope = parsed.runId === undefined ? '' : ' AND run_id = ?';
+    const exclusions = exclude.length ? ' AND type NOT IN (' + exclude.map(() => '?').join(', ') + ')' : '';
+    const rows = this.#db.prepare<unknown[], EventRow>(
+      'SELECT event_id, session_id, run_id, seq, type, at, payload_json FROM events' +
+      ' WHERE session_id = ? AND seq > ?' + scope + exclusions + ' ORDER BY seq ASC LIMIT ?',
+    ).all(parsed.sessionId, parsed.afterSeq, ...(parsed.runId === undefined ? [] : [parsed.runId]), ...exclude, parsed.limit);
     return rows.map(row => ({ event: storedEvent(row.payload_json), seq: row.seq }));
   }
 

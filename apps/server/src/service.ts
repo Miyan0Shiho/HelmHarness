@@ -25,6 +25,8 @@ import {
   type MemoryModel,
 } from './memory/index.ts';
 import { buildSessionObservability } from './observability/index.ts';
+import { TraceStore, type TraceOptions } from './observability/trace-store.ts';
+import { MEMORY_BACKGROUND } from './memory/model.ts';
 import { HookManager, type HooksConfig } from './hooks/index.ts';
 import { FileArtifactManager, createFileTools } from './files/index.ts';
 import { CheckpointManager, wrapToolsWithCheckpoints } from './checkpoints/index.ts';
@@ -59,6 +61,7 @@ interface SessionResources {
 
 export interface CreateServiceOptions {
   readonly store: SqliteStore;
+  readonly trace?: TraceOptions;
   readonly settings: SettingsStore;
   readonly dataDir: string;
   readonly defaultWorkspace: string;
@@ -102,6 +105,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const resources = new Map<string, SessionResources>();
   const locks = new Map<string, Promise<void>>();
   const listeners = new Set<(notification: ServiceNotification) => void>();
+  const traces = new TraceStore(options.dataDir, options.trace);
+  const diagnostics = traces.port;
   const goals = GoalStore.open({ dataDir: options.dataDir });
   const profiles = new WorkflowProfiles(join(options.dataDir, 'workflow-profiles'));
   const worktrees = new ManagedWorktrees({ root: options.worktreeRoot ?? resolve(options.dataDir) + '-worktrees' });
@@ -174,7 +179,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const memoryModel = view.provider.fastModel || view.provider.model;
       if (options.providerFactory !== undefined) {
         const apiKey = view.hasApiKey ? settings.credentials().apiKey : undefined;
-        return providerMemoryModel(options.providerFactory({ provider: view.provider, apiKey }), memoryModel);
+        return providerMemoryModel(options.providerFactory({ provider: view.provider, apiKey }), memoryModel, diagnostics);
       }
       if (!view.hasApiKey) return null;
       const credentials = settings.credentials();
@@ -184,7 +189,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         reasoningEffort: credentials.provider.reasoningEffort,
         maxOutputTokens: Math.min(credentials.provider.maxOutputTokens, 4096),
         maxRetries: 0,
-      }), credentials.provider.fastModel || credentials.provider.model);
+      }), credentials.provider.fastModel || credentials.provider.model, diagnostics);
     },
   });
 
@@ -378,6 +383,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const extensions = await resourcesFor(record);
     const isReview = profiles.get(id).kind === 'review';
     const runtime = createRuntime({
+      ...(diagnostics ? { diagnostics } : {}),
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
       ...(isReview ? {} : { hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }) }),
       permissions: permissions.createRuntimeGate(id),
@@ -456,6 +462,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const record = await store.createSession({
         ...input, cwd: workspacePath(input.cwd ?? defaultWorkspace),
       });
+      diagnostics?.record({ sessionId: record.sessionId }, 'session.opened', (e) => ({
+        workspace: e.ref(record.cwd), origin: options.demo ? 'demo' : 'local',
+      }));
       notify({ kind: 'session-created', session: record });
       void hooks.fireSessionStart({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
       return record;
@@ -511,7 +520,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         await mcp.closeSession(sessionId).catch(() => {});
         void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
         await store.deleteSession(sessionId);
+        const purged = traces.deleteSession(sessionId);
         notify({ kind: 'session-deleted', sessionId });
+        if (!purged) throw new ServiceFailure('TRACE_PURGE_FAILED',
+          'The session was deleted. Removal of its diagnostic data could not be confirmed.', 500);
       }));
     },
     async listSessions(listOptions) { ensureOpen(); return store.listSessions(listOptions); },
@@ -804,14 +816,41 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       return { profile: profiles.get(sessionId), lineage: await store.getSessionLineage(sessionId),
         execution: { mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on' } };
     },
-    async getObservability({ sessionId }) {
+    async getTrace(query) {
+      ensureOpen();
+      await session(query.sessionId);
+      return traces.overview(query, await store.lastEventSeq(query.sessionId));
+    },
+    async listTraceEvents(query) {
+      ensureOpen();
+      await session(query.sessionId);
+      return traces.page(query, await store.lastEventSeq(query.sessionId));
+    },
+    async exportTrace(query) {
+      ensureOpen();
+      await session(query.sessionId);
+      try { return traces.export(query, await store.lastEventSeq(query.sessionId)); }
+      catch (error) {
+        if (error instanceof RangeError) throw new ServiceFailure('TRACE_TOO_LARGE', 'Export one run at a time.', 413);
+        throw error;
+      }
+    },
+    async getBackgroundTrace() {
+      ensureOpen();
+      return traces.overview({ sessionId: MEMORY_BACKGROUND }, 0);
+    },
+    async exportBackgroundTrace() {
+      ensureOpen();
+      return traces.export({ sessionId: MEMORY_BACKGROUND }, 0, true);
+    },
+    async getObservability({ sessionId, runId }) {
       ensureOpen();
       const record = await session(sessionId);
       const allEvents: import('@helmharness/runtime').StoredRuntimeEvent[] = [];
       let cursor = 0;
       for (;;) {
         const batch = await store.listEvents({
-          sessionId,
+          sessionId, ...(runId === undefined ? {} : { runId }),
           afterSeq: cursor,
           limit: 500,
           excludeTypes: ['assistant.delta', 'tool.progress', 'tool.call.delta'],
@@ -822,14 +861,19 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         if (last === undefined || batch.length < 500) break;
         cursor = last.seq;
       }
-      const memView = memory.sessionView(sessionId, record.cwd);
-      return buildSessionObservability({
+      const memView = memory.sessionView(sessionId, record.cwd, undefined, runId);
+      const view = buildSessionObservability({
         sessionId,
         events: allEvents,
         memoryAudit: memView.audit,
         lastPipelineReport: memory.status().lastReport,
-        hooks: hooks.observationsForSession(sessionId),
+        hooks: hooks.observationsForSession(sessionId, runId),
       });
+      const summary = traces.overview({ sessionId, ...(runId === undefined ? {} : { runId }) },
+        await store.lastEventSeq(sessionId));
+      return { ...view, diagnostics: summary,
+        ...(runId ? { runs: view.runs.map(run => ({ ...run, diagnostics: summary })) } : {}),
+      };
     },
     async forkSession(input) {
       return admitted(() => locked(input.sessionId, async () => {
@@ -846,6 +890,13 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             cwd: worktree?.path ?? source.cwd,
             ...(input.title === undefined ? {} : { title: input.title }),
             ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) });
+          if (diagnostics) {
+            const copyThrough = await store.lastEventSeq(fork.sessionId).catch(() => 0);
+            diagnostics.record({ sessionId: fork.sessionId, journalSeq: copyThrough }, 'session.forked', () => ({
+              parentTraceId: traces.traceId(source.sessionId), copyThrough,
+              messageCount: input.messageCount ?? null, inheritedUsage: 'excluded',
+            }));
+          }
           notify({ kind: 'session-created', session: fork });
           return fork;
         } catch (error) {
@@ -1034,6 +1085,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         .filter(s => entries.has(s.sessionId) || resources.has(s.sessionId))
         .map(s => hooks.fireSessionEnd({ sessionId: s.sessionId, cwd: s.cwd })));
       const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close(), hooks.close()]);
+      traces.close();
       files.close();
       checkpoints.close();
       questions.close();

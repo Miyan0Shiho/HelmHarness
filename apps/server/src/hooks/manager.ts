@@ -80,8 +80,8 @@ export class HookManager implements HookManagementApi {
     });
   }
 
-  observationsForSession(sessionId: string): HookObservationEntry[] {
-    return this.#store.listLogs({ sessionId, limit: 500 }).map(log => ({
+  observationsForSession(sessionId: string, runId?: string): HookObservationEntry[] {
+    return this.#store.listLogs({ sessionId, ...(runId ? { runId } : {}), limit: 500 }).map(log => ({
       executionId: log.executionId,
       hookId: log.hookId,
       event: log.event,

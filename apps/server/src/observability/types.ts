@@ -155,6 +155,7 @@ export interface RunObservabilityTotals {
 }
 
 export interface RunObservabilityTrace {
+  readonly diagnostics?: import('@helmharness/contracts').TraceOverview;
   readonly runId: string;
   readonly sessionId: string;
   readonly requestId: string | null;
@@ -174,6 +175,8 @@ export interface RunObservabilityTrace {
 }
 
 export interface SessionObservabilityView {
+  /** Independent of the legacy assistant-turn totals. */
+  readonly diagnostics?: import('@helmharness/contracts').TraceOverview;
   readonly sessionId: string;
   readonly generatedAt: number;
   readonly totals: RunObservabilityTotals;

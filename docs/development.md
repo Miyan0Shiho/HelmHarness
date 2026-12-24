@@ -132,6 +132,10 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 
 模型与origin/key/effort/预算在左下角“设置 → HelmHarness 模型”修改；审批直接在聊天composer卡片批准一次或拒绝，会话顶部可停止或压缩。窗口很窄时可先展开原生侧栏进入设置，或使用原生设置快捷键 Cmd/Ctrl+Alt+,。新建指定工作目录的会话使用顶部“新建会话…”；空目录输入使用默认工作区。
 
+## 诊断记录与单运行查询
+
+见[诊断记录](trace.md)了解默认采集、保留期限、只读接口和导出边界。执行下文的两个包构建后，使用 `pnpm --filter @helmharness/runtime check` 和 `node --test apps/server/tests/trace-store.test.ts apps/server/tests/trace-http.test.ts apps/server/tests/observability.test.ts` 回归本地协议、数据库和 HTTP 接口。
+
 ## 长流程与观测边界的离线核对
 
 已安装依赖时从仓库根目录运行以下命令。先构建两个包，确保服务端加载当前源码对应的产物。
