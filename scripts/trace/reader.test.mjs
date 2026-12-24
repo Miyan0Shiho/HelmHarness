@@ -90,3 +90,23 @@ test('changing tool labels or approval events cannot fabricate an executed chang
   assert.equal(report.actions[0].disk, 'unknown');
   assert.ok(report.gaps.includes('ledger_inconsistent'));
 });
+
+test('an exact receipt match needs no plaintext or markers and never crosses a call ID', () => {
+  const receipt = { version: ref(41), state: 'not_captured', chars: 30, bytes: 30 };
+  const b = sample([miss, miss, miss, miss, miss], []);
+  const [proposal, prepare, result, wrong, correct] = b.events;
+  for (const event of [proposal, result]) event.kind = 'journal.link';
+  proposal.fields = { type: 'message.assistant', calls: [{ call: ref(40), tool: 'read_file', arguments: miss }] };
+  prepare.kind = 'tool.decision';
+  prepare.fields = { stage: 'prepare', path: miss, call: ref(40) };
+  result.fields = { type: 'tool.finished', role: 'tool', call: ref(40), error: false, content: receipt };
+  wrong.fields.messages = [{ role: 'tool', call: ref(42), content: receipt }];
+  correct.fields.messages = [{ role: 'tool', call: ref(40), content: receipt }];
+  const a = diagnose(b).actions[0];
+  assert.equal(a.nextReceiptQ, 2);
+  assert.equal(a.nextReceiptBoundary, 'projection');
+  assert.equal(a.nextMatchedMarkerQ, null);
+  assert.equal(a.pathSource, 'prepared');
+  assert.equal(a.disk, 'unknown');
+  assert.equal(diagnose(b, wrong.traceSeq).actions[0].nextReceiptQ, null);
+});

@@ -144,7 +144,9 @@ function makeRequests(events, reader) {
       output: tries.at(-1)?.output ?? [], outputVersion: tries.at(-1)?.outputVersion ?? null,
     };
     outputs.push(item);
-    scans.set(q, { ...scan, projected });
+    // Version matches remain useful without opt-in text or labels.
+    const parts = (last && !sent ? [] : messageParts(last ?? row)).filter(p => p.content?.version);
+    scans.set(q, { ...scan, projected, parts });
     lookup.set(row.modelCallId, item);
   }
   return { requests: outputs, scans, lookup };
@@ -181,7 +183,8 @@ function actionsOf(events, reader, requests, scans) {
       const v = r.fields;
       return { seq: seq(r), source: v.source, entry: v.entry, checkpoint: v.checkpoint, path: reader.tags(v.path),
         pathId: v.path?.version, before: v.beforeVersion, after: v.afterVersion, exists: v.afterExists,
-        bytes: v.bytes, markers: reader.tags(v.observed),
+        bytes: v.bytes, markers: reader.tags(v.observed), artifact: v.observed?.detail ?? null,
+        observedVersion: v.observed?.version ?? null,
         match: start?.fields.proposedVersion ? eq(v.afterVersion, start.fields.proposedVersion) : null };
     });
     const capture = related.filter(r => r.kind === 'tool.effect').map(r => ({ seq: seq(r), stage: r.fields.stage }));
@@ -191,7 +194,10 @@ function actionsOf(events, reader, requests, scans) {
       : replaced ? 'superseded' : notStarted ? approval ?? 'not_started' : 'unknown';
     const next = delivered && requests.find(r => r.seq > seq(delivered) &&
       scans.get(r.q).hits.some(hit => eq(hit.call, p.call) && eq(hit.version, receipt.content?.version)));
-    const path = fields(start).path;
+    const prepared = decisionRows.findLast(d => d.fields.stage === 'prepare' && d.fields.path);
+    const path = fields(start).path ?? fields(prepared).path;
+    const exact = delivered && !conflict ? requests.find(r => r.seq > seq(delivered) && scans.get(r.q).parts
+      .some(m => m.role === 'tool' && eq(m.call, p.call) && eq(m.content.version, receipt.content?.version))) : null;
     const previousStage = related.find(e => e.fields.stage === 'before');
     const target = previousStage?.fields.targets?.find(t => eq(t.path?.version, path?.version));
     const disk = changes.length ? 'change_observed' : notStarted ? 'no_invocation'
@@ -201,13 +207,15 @@ function actionsOf(events, reader, requests, scans) {
       approval, prompted: seq(prompted), resolved: seq(resolution), approvalWaitMs: prompted && resolution
         ? Math.max(0, fields(resolution).at - fields(prompted).at) : null,
       entered: seq(start), returned: seq(end), execution, batch: fields(start).batch ?? null,
-      path: reader.tags(path), pathId: path?.version, effective: fields(start).effective?.version,
+      path: reader.tags(path), pathId: path?.version, pathSource: fields(start).path ? 'executor' : prepared ? 'prepared' : null,
+      effective: fields(start).effective?.version,
       prepared: fields(start).prepared?.version, initialFile: target?.version,
       observedAt: seq(delivered), journalResult: delivered?.journalSeq, receipt: receipt.source,
       error: receipt.error ?? null, responseTags: reader.tags(receipt.content), content: receipt.content?.version,
       bytes: receipt.content?.bytes, rawBytes: returned.rawResult?.bytes,
       rawEqualsReceipt: returned.rawResult && receipt.content ? eq(returned.rawResult.version, receipt.content.version) : null,
-      nextMatchedMarkerQ: next?.q ?? null, elapsedMs: returned.elapsedMs ?? null,
+      nextMatchedMarkerQ: next?.q ?? null, nextReceiptQ: exact?.q ?? null, nextReceiptBoundary: exact?.origin ?? null,
+      elapsedMs: returned.elapsedMs ?? null,
       returnToJournalMs: marks.returnToJournalMs ?? null, readyToJournalMs: marks.readyToJournalMs ?? null,
       postProcessMs: marks.postProcessMs ?? null, capture, changes, disk });
   }
@@ -428,6 +436,17 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     answer: count(requests, r => r.purpose === 'answer'), summary: count(requests, r => r.purpose === 'summary'),
     memory: count(requests, r => r.purpose === 'memory'), storedCompactions: count(summaries, c => c.replaced === true),
   };
+  const repeats = [];
+  const priorReads = new Map();
+  for (const a of actions) {
+    if (a.tool !== 'read_file' || !a.pathId || !a.content || !a.entered || a.error !== false) continue;
+    const key = a.pathId + '/' + a.content;
+    const prior = priorReads.get(key);
+    if (prior) repeats.push({ seq: a.observedAt, previous: prior.observedAt, path: a.path, bytes: a.bytes,
+      version: a.content, afterCompression: summaries.some(s => s.replaced && s.terminal > prior.observedAt
+        && s.terminal < a.seq), nextReceiptQ: a.nextReceiptQ });
+    priorReads.set(key, a);
+  }
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)) });
   for (const row of events) {
@@ -474,7 +493,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
     runs, totals, counts, resume, boundaries, duplicate, steering, budgets, instructions,
-    requests, actions, clips, rolling, summaries, markers, argumentOnly, restores,
+    requests, actions, clips, rolling, summaries, markers, argumentOnly, restores, repeats,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',
       ...(reader.labels.length ? [] : ['no_marker_scope']), ...(gaps.length ? ['partial_evidence'] : [])],

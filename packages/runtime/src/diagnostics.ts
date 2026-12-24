@@ -14,7 +14,7 @@ export interface TraceScope {
 }
 
 export type EvidenceClass = 'user' | 'assistant' | 'arguments' | 'result' | 'summary' | 'path'
-  | 'instructions' | 'memory' | 'attachment' | 'schema' | 'error' | 'hook';
+  | 'instructions' | 'memory' | 'attachment' | 'schema' | 'error' | 'hook' | 'artifact';
 
 /** Called synchronously. Do not keep the raw text or callback alive after record returns. */
 export interface EvidenceEncoder {

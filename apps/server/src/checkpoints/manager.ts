@@ -149,7 +149,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       afterVersion: entry.afterSha256 ? e.ref(entry.afterSha256) : null,
       bytes: data?.length ?? null,
       ...(data && data.length <= 262144 && !looksBinary(data)
-        ? { observed: e.text('schema', data.toString('utf8')) } : {}),
+        ? { observed: e.text('artifact', data.toString('utf8')) } : {}),
     }));
   }
 

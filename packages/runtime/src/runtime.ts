@@ -1497,7 +1497,7 @@ export class AgentRuntime {
         if (prepared.call.id !== item.call.id || prepared.call.name !== item.call.name) {
           throw new Error('ToolRegistry.prepare returned a different tool call');
         }
-        timing.decision(item.call, 'prepare', 'ready');
+        timing.decision(item.call, 'prepare', 'ready', { input: prepared.input });
         if (superseded()) return cancelled(item);
         return { item, effectiveInput, prepared, ask: permission.kind === 'ask' };
       } catch (error) {
@@ -1636,7 +1636,7 @@ export class AgentRuntime {
     try {
       prepared = await this.tools.prepare(call, effectiveInput);
       if (prepared.call.id !== call.id || prepared.call.name !== name) throw new Error('Prepared tool identity changed.');
-      timing.decision(call, 'prepare', 'ready');
+      timing.decision(call, 'prepare', 'ready', { input: prepared.input });
     } catch (error) {
       timing.decision(call, 'prepare', 'rejected');
       return finish({ content: `Tool call rejected: ${messageOf(error)}`, isError: true });

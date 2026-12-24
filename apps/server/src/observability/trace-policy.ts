@@ -10,6 +10,8 @@ export interface TraceReviewGrant {
   readonly markers?: readonly { readonly label: string; readonly literal: string }[];
   /** Exact public texts verified before execution. No implicit consent for similar text or files. */
   readonly publicText?: readonly string[];
+  /** Independent consent to exact contents already inspected for a controlled artifact. */
+  readonly publicArtifacts?: readonly string[];
 }
 
 const knownTools = new Set((
@@ -48,9 +50,10 @@ export function cleanGrant(grant: TraceReviewGrant | undefined, now: number, ttl
     labels.add(label);
     markers.push({ label, literal });
   }
-  const publicText = (grant.publicText ?? []).slice(0, 128)
+  const reviewed = (values?: readonly string[]) => (values ?? []).slice(0, 128)
     .filter(t => typeof t === 'string' && t.length > 0 && t.length <= 4096 && !sensitive.test(t));
-  return { sessionId: grant.sessionId, expiresAt: Math.min(grant.expiresAt, now + ttl), markers, publicText };
+  return { sessionId: grant.sessionId, expiresAt: Math.min(grant.expiresAt, now + ttl), markers,
+    publicText: reviewed(grant.publicText), publicArtifacts: reviewed(grant.publicArtifacts) };
 }
 
 /** The short-lived encoder is scoped to one event. It does not retain the values used as input.
@@ -79,7 +82,9 @@ export function encoderFor(key: Buffer, grant: TraceReviewGrant | undefined, evi
           })),
         });
       }
-      const publicText = publicClasses.has(category) && grant.publicText?.includes(value) ? value : undefined;
+      const permitted = category === 'artifact' ? grant.publicArtifacts?.includes(value)
+        : publicClasses.has(category) && grant.publicText?.includes(value);
+      const publicText = permitted ? value : undefined;
       const tags = [];
       let clipped = false;
       for (const { label, literal } of grant.markers ?? []) {

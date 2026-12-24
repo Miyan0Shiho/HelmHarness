@@ -67,7 +67,10 @@ export class ToolObservation {
       ...(detail.changed !== undefined ? { changed: detail.changed } : {}),
       ...(detail.feedback !== undefined ? { feedback: detail.feedback } : {}),
       ...(detail.extraChars !== undefined ? { extraChars: detail.extraChars } : {}),
-      ...(detail.input !== undefined ? { input: e.text('arguments', JSON.stringify(detail.input)) } : {}),
+      ...(detail.input !== undefined ? {
+        input: e.text('arguments', JSON.stringify(detail.input)),
+        ...(stage === 'prepare' ? fileInput(e, call.name, detail.input) : {}),
+      } : {}),
     }));
   }
 

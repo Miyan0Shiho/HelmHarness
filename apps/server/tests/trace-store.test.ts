@@ -116,6 +116,31 @@ test('review requires predeclared literals, task scope and a live lease, with in
   } finally { store.close(); }
 });
 
+test('controlled artifacts require a separate exact allowlist, with no disclosure to instruction or user fields', () => {
+  const store = new TraceStore(sandbox(), { review: { ...s, expiresAt: Date.now() + 60_000,
+    publicText: ['only a public message'], publicArtifacts: ['only a controlled file', privatePath, secret] } });
+  try {
+    start(store);
+    store.record(s, 'tool.effect', e => ({
+      artifact: e.text('artifact', 'only a controlled file'),
+      notExact: e.text('artifact', 'only a controlled file followed by private facts'),
+      ordinary: e.text('artifact', 'only a public message'),
+      user: e.text('user', 'only a controlled file'),
+      instruction: e.text('instructions', 'only a controlled file'),
+      untrusted: e.text('artifact', privatePath), sensitive: e.text('artifact', secret),
+    }));
+    const bundle = store.export(s, 0);
+    const fields = bundle.events.at(-1)!.fields;
+    assert.deepEqual(bundle.evidence.flatMap(e => e.publicText ?? []), ['only a controlled file']);
+    for (const key of Object.keys(fields)) {
+      assert.equal((fields[key] as TraceFields)['state'], key === 'artifact' ? 'reviewed' : 'redacted');
+    }
+    for (const forbidden of [privatePath, secret, 'followed by private', 'only a public message']) {
+      assert.ok(!JSON.stringify(bundle).includes(forbidden));
+    }
+  } finally { store.close(); }
+});
+
 test('a later review does not inherit text, markers or expiration from a different consent lease', () => {
   const dir = sandbox();
   const content = 'aaaa public';
