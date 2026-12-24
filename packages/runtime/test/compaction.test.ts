@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HistoryMessage } from '../src/domain/messages.js';
 import { ProviderError } from '../src/domain/errors.js';
+import { DEFAULT_COMPACTION_CONFIG } from '../src/context/compaction.js';
 import { createRuntime, type RuntimeConfigOverrides } from '../src/runtime.js';
 import { MemoryStore } from './support/memory-store.js';
 import { ScriptedProvider, textEvents } from './support/scripted-provider.js';
@@ -83,6 +84,32 @@ const conversation: HistoryMessage[] = [
 ];
 
 describe('context compaction', () => {
+  it.each([0, 256, 512, 513, 8192])('selects summary guidance using %i reserved output tokens', async reservedOutputTokens => {
+    const { store, provider, runtime } = setup({ reservedOutputTokens });
+    store.seed('short', conversation);
+    provider.enqueueEvents(textEvents('Project BLUE-WHALE, saved.'));
+    const outcome = await (await runtime.compact({ sessionId: 'short', requestId: 'c' })).done;
+    expect(outcome.status).toBe('compacted');
+    const prompt = provider.requests[0]!.instructions;
+    if (reservedOutputTokens > 0 && reservedOutputTokens <= 512) {
+      expect(prompt).toContain('1-3 short lines');
+      expect(prompt).toContain('exact');
+      expect(prompt.length).toBeLessThanOrEqual(DEFAULT_COMPACTION_CONFIG.summaryInstructions.length);
+    } else {
+      expect(prompt).toBe(DEFAULT_COMPACTION_CONFIG.summaryInstructions);
+    }
+  });
+
+  it('keeps an explicit summary policy even for small output budgets', async () => {
+    const { store, provider, runtime } = setup({
+      reservedOutputTokens: 512, compaction: { ...SMALL_COMPACTION, summaryInstructions: 'Use the custom policy.' },
+    });
+    store.seed('short', conversation);
+    provider.enqueueEvents(textEvents('Project BLUE-WHALE.'));
+    await (await runtime.compact({ sessionId: 'short', requestId: 'c' })).done;
+    expect(provider.requests[0]!.instructions).toBe('Use the custom policy.');
+  });
+
   it('checkpoints old history at a closed tool boundary, keeps everything durable, and continues with summary plus recent turns', async () => {
     const { store, provider, runtime } = setup();
     store.seed('s1', conversation);

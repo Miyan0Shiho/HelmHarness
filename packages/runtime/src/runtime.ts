@@ -34,6 +34,7 @@ import type { Clock, IdFactory } from './ports/clock.js';
 import { systemClock, systemIds } from './ports/clock.js';
 import {
   DEFAULT_COMPACTION_CONFIG,
+  SHORT_SUMMARY_INSTRUCTIONS,
   planCompaction,
   type CompactionConfig,
 } from './context/compaction.js';
@@ -257,6 +258,7 @@ export class AgentRuntime {
     this.clock = deps.clock ?? systemClock;
     this.ids = deps.ids ?? systemIds;
     const overrides = deps.config ?? {};
+    const reservedOutputTokens = overrides.reservedOutputTokens ?? DEFAULT_RUNTIME_CONFIG.reservedOutputTokens;
     this.config = {
       model: overrides.model ?? DEFAULT_RUNTIME_CONFIG.model,
       ...(overrides.compactionModel === undefined ? {} : { compactionModel: overrides.compactionModel }),
@@ -266,11 +268,15 @@ export class AgentRuntime {
       cancelTimeoutMs: overrides.cancelTimeoutMs ?? DEFAULT_RUNTIME_CONFIG.cancelTimeoutMs,
       contextWindowTokens:
         overrides.contextWindowTokens ?? DEFAULT_RUNTIME_CONFIG.contextWindowTokens,
-      reservedOutputTokens:
-        overrides.reservedOutputTokens ?? DEFAULT_RUNTIME_CONFIG.reservedOutputTokens,
+      reservedOutputTokens,
       contextSafetyMarginTokens:
         overrides.contextSafetyMarginTokens ?? DEFAULT_RUNTIME_CONFIG.contextSafetyMarginTokens,
-      compaction: { ...DEFAULT_COMPACTION_CONFIG, ...overrides.compaction },
+      compaction: {
+        ...DEFAULT_COMPACTION_CONFIG,
+        ...(reservedOutputTokens > 0 && reservedOutputTokens <= 512
+          ? { summaryInstructions: SHORT_SUMMARY_INSTRUCTIONS } : {}),
+        ...overrides.compaction,
+      },
     };
     validateRuntimeConfig(this.config);
   }
