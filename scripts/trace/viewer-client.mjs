@@ -57,6 +57,14 @@ export function mount(frame, analyse) {
     output_limit: '输出达到上限', projected_overflow_blocked: '超预算输入已拦截', projected_overflow_sent: '超预算输入已发送',
     unconfirmed_execution: '执行结果未知', changed_before_throw: '抛错前已改动文件',
     longer_wait_than_execution: '执行后等待较长', usage_conflict: '用量不一致', missing_usage: '缺少用量',
+    'memory.updated': '记忆写回', 'hook.routed': 'Hook 匹配', 'hook.started': 'Hook 启动尝试', 'hook.finished': 'Hook 结束',
+    memory_withdrawn_committed: '笔记撤回后仍写回', memory_update_overstated: '未写回却报告成功',
+    memory_superseded: '旧结果被丢弃', memory_failure: '记忆处理失败', unlinked_memory: '记忆结果缺请求',
+    stale_memory_selected: '选入了失效摘要', stale_memory_withheld: '暂停使用失效摘要',
+    inputs_changed: '输入来源已改变', ownership_lost: '写回时任务归属已变', source_missing: '来源已缺失',
+    stale: '已失效', current: '当前有效', note_added: '新增笔记', note_retracted: '撤回笔记', all_cleared: '清空全部',
+    scope_cleared: '清空作用域', updated: '已更新', stored: '已存储', not_committed: '未写回', cleared: '内容清空',
+    extract: '提取', consolidate: '整理', session_disabled: '本会话停用',
     pre_hook_error_continued: '同步 Hook 失败后继续', hook_unconfirmed: 'Hook 未见结束',
     hook_store_failure: 'Hook 旧日志写入失败', hook_async_observation: '异步 Hook 异常或请求拦截',
     spawn_missing: '启动时目标或工作目录不存在', spawn_denied: '操作系统拒绝启动', nonzero_exit: '非零退出',
@@ -252,11 +260,22 @@ export function mount(frame, analyse) {
     if (content?.chars) info.push(referenced(content, '对外回复'));
     return box('尝试 ' + (i + 1), ...info);
   }
+  function memoryJob(job) {
+    const cause = job.cause === 'incomplete' ? '回复不完整' : tr(job.cause);
+    return el(row(link(job.seq), tag(tr(job.phase)), flag(job.outcome), job.cause ? tag(cause) : null,
+      job.localOnly ? tag('仅本地处理') : job.q ? qLink(job.q) : tag('缺少请求')),
+      row(job.report ? tag(job.report === 'superseded' ? '旧结果未采用' : '任务报告 · ' + tr(job.report)) : null,
+        job.usageState ? flag(job.usageState) : null, job.tokens != null ? tag(fmt(job.tokens) + ' Token') : null,
+        job.inputsCurrent != null ? tag(job.inputsCurrent ? '来源核对通过' : '来源已变化') : null),
+      row('来源会话 ' + val(job.sources), '笔记 ' + val(job.noteCount), job.limited ? tag('仅有部分标识') : null,
+        job.withdrawnDuring.length ? row('整理期间撤回', ...job.withdrawnDuring.map(link)) : null));
+  }
   function requestView(q) {
     const run = report.runs.find(r => r.run === q.run);
     const related = report.actions.filter(a => a.originQ === q.q);
     const budget = report.budgets.filter(b => b.q === q.q);
     const source = report.instructions.findLast(s => s.run === q.run && s.step === q.step && s.seq < q.seq);
+    const selection = source?.parts.find(v => v.kind === 'memory')?.memory;
     const messages = lookup.get(q.wire ?? q.seq)?.fields.messages ?? [];
     const detailsOfMessages = [];
     for (const [i, m] of messages.entries()) {
@@ -283,6 +302,12 @@ export function mount(frame, analyse) {
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
         fields([['窗口', fmt(b.window)], ['预留输出', fmt(b.output)], ['剩余', fmt(b.headroom)],
           ['记忆', fmt(b.memory)], ['后置输入', fmt(b.tail)], ['不透明部分', fmt(b.opaque)]])))) : null,
+      ...report.memoryJobs.filter(j => j.q === q.q).map(j => box('后台记忆的实际结果', memoryJob(j))),
+      selection && selection.state !== 'disabled' ? box('本步记忆来源', row(link(source.seq), tag(tr(selection.state)),
+        tag(selection.summarySelected ? '选入摘要' : '未选摘要'), selection.clipped ? tag('存在字节裁剪') : null),
+        fields([['有效直接笔记', val(selection.activeNotes)], ['候选笔记', val(selection.selectedNotes)],
+          ['裁剪前', bytes(selection.originalBytes)], ['裁剪后', bytes(selection.boundedBytes)]]),
+        p('候选数量先于字节裁剪。是否在输入中仍可见，请核对下方标记。')) : null,
       source ? box('指令来源', row(link(source.seq), ...source.parts.filter(v => v.tokens || v.truncated).map(v =>
         tag(v.kind + ' · ' + fmt(v.tokens) + (v.truncated ? ' · 有截断' : ''))))) : null,
       box('当前输入 · ' + messages.length + ' 条消息',
@@ -414,6 +439,12 @@ export function mount(frame, analyse) {
   function anomalyView(x) {
     const rowData = lookup.get(x.seq);
     const notes = {
+      memory_withdrawn_committed: '同一匿名笔记在整理请求与写回之间撤回，写回记录仍将它列作输入。请核对下一次选取，不能仅由输入判断摘要包含了什么。',
+      memory_update_overstated: '任务报告已更新，存储结果没有成功写入。请核对任务归属和输入版本。',
+      memory_superseded: '整理期间输入或任务归属有变，旧结果未写回。模型用量单独核算。',
+      stale_memory_selected: '已失效的摘要仍被选入候选。请核查本次实际投影中的标记和有效笔记数。',
+      stale_memory_withheld: '本次暂停使用失效的旧摘要。有效的直接笔记仍可进入候选。',
+      memory_failure: '模型回复是否计量与能否形成可用记忆分别判断。请检查结束原因、结构校验和写回阶段。',
       pre_hook_error_continued: '同步前置 Hook 发生错误或超时。流程仍进入后续检查。请分别确认权限、审批、执行器和文件效果。',
       hook_async_observation: '该规则异步执行。其异常或拦截请求仅供观察，不能据此判断工具已被阻止。',
       hook_store_failure: 'Hook 执行历史没有成功落库。此处为独立诊断记录。',
@@ -522,10 +553,11 @@ export function mount(frame, analyse) {
       box('中途插话', ...report.steering.map(r => row(link(r.seq), '→',
         r.appliedSeq ? link(r.appliedSeq) : tag('未见应用'), r.q ? qLink(r.q) : tag('未定位后续输入'), ...r.labels.map(marker))),
         !report.steering.length ? p('未见排队记录。') : null),
+      report.memoryJobs.length ? box('后台整理与提取', ...report.memoryJobs.slice(0, 100).map(memoryJob)) : null,
       report.hooks.length ? box('Hook 活动', ...report.hooks.slice(0, 100).map(hookStatus),
         report.hooks.length > 100 ? p('这里显示前 100 条，全部事件中可继续查。') : null) : null,
       box('控制状态', ...changes.slice(0, 100).map(r =>
-        row(link(r.traceSeq), tag(r.fields.control), tag(val(r.fields.stage ?? r.fields.action)),
+        row(link(r.traceSeq), tag(r.fields.control), tag(tr(r.fields.stage ?? r.fields.action)),
           r.fields.reason != null ? tag(tr(r.fields.reason)) : null)),
         changes.length > 100 ? p('这里显示前 100 条，全部事件中可继续查。') : null),
     ];

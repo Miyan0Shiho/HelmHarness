@@ -834,8 +834,20 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const instructions = ofKind('context.sources').map(row => ({
     seq: seq(row), run: row.runId, step: row.step, markers: reader.tags(row.fields.rendered),
     parts: (row.fields.sources ?? []).map(s => ({ kind: s.kind, tokens: s.estimatedTokens, status: s.selection,
-      range: s.range, markers: reader.tags(s.text), truncated: count(s.items ?? [], x => x.truncated) })),
+      range: s.range, markers: reader.tags(s.text), memory: s.memory, truncated: count(s.items ?? [], x => x.truncated) })),
   }));
+  const noteControls = ofKind('control.changed').filter(r => r.fields.control === 'memory');
+  const withdrawals = group(noteControls.filter(r => r.fields.action === 'note_retracted'), r => r.fields.note);
+  const memoryJobs = ofKind('memory.updated').map(row => {
+    const v = row.fields, request = lookup.get(row.modelCallId);
+    const q = request?.purpose === 'memory' && request.seq < seq(row) && !v.localOnly ? request : null;
+    const withdrawnDuring = q ? (v.notes ?? []).flatMap(id => (withdrawals.get(id) ?? [])
+      .filter(e => seq(e) > q.seq && seq(e) < seq(row)).map(seq)) : [];
+    return { seq: seq(row), q: q?.q ?? null, requested: q?.seq ?? null, phase: v.phase, outcome: v.outcome, report: v.report,
+      cause: v.cause, previous: v.previous, removed: v.removed, changed: v.changed, sources: v.sources?.length ?? null,
+      noteCount: v.noteCount, limited: v.noteCount > (v.notes?.length ?? 0), withdrawnDuring,
+      localOnly: v.localOnly, inputsCurrent: v.inputsCurrent, usageState: q?.tries.at(-1)?.state, tokens: q?.tries.at(-1)?.tokens };
+  });
   const duplicate = ofKind('request.duplicate').map(row => ({
     seq: seq(row), run: row.runId, source: row.fields.source,
     laterStartsInRun: count(events, x => x.traceSeq > row.traceSeq && x.runId === row.runId
@@ -893,6 +905,18 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const files = fileHistory(actions, restores, requests, effects);
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)) });
+  for (const job of memoryJobs) {
+    if (job.withdrawnDuring.length && job.outcome === 'stored')
+      flag('memory_withdrawn_committed', job.seq, [job.requested, ...job.withdrawnDuring]);
+    if (job.report === 'updated' && job.outcome !== 'stored') flag('memory_update_overstated', job.seq, [job.requested]);
+    if (job.report === 'superseded') flag('memory_superseded', job.seq, [job.requested, ...job.withdrawnDuring]);
+    if (job.outcome === 'failed') flag('memory_failure', job.seq, [job.requested]);
+    if (!job.localOnly && !job.q) flag('unlinked_memory', job.seq);
+  }
+  for (const snapshot of instructions) for (const part of snapshot.parts) {
+    if (!part.memory || !['stale', 'source_missing'].includes(part.memory.state)) continue;
+    flag(part.memory.summarySelected ? 'stale_memory_selected' : 'stale_memory_withheld', snapshot.seq);
+  }
   for (const r of changedReads) flag(r.changedBetween.length ? 'read_after_change' : 'changed_receipt', r.seq,
     [r.previous, ...r.changedBetween]);
   for (const q of requests) if (q.delivery?.state === 'answer_differs')
@@ -986,7 +1010,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
     runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions,
-    requests, detached, actions, hooks, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
+    requests, detached, actions, hooks, memoryJobs, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',
       ...(reader.labels.length ? [] : ['no_marker_scope']), ...(gaps.length ? ['partial_evidence'] : [])],

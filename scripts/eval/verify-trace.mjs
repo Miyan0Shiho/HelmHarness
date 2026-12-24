@@ -389,6 +389,52 @@ function compareCase(id, label, d, c, bundle) {
     check('last provisional', t.provisionalTokens, streamCut ? 123 : 0);
     check('isolated transports', overall.priced, expectedState === 'settled' && c.guarded ? 1 : 0);
     check('no predicted charge outside controlled route', overall.injectedPrices, overall.priced);
+  } else if (label.startsWith('memo-')) {
+    check('scope', d.scope, 'session');
+    check('no gaps', d.gaps, []);
+    check('no background usage', n.memory, 0);
+    check('no remote transport', t.dispatches, 0);
+    check('separate user requests', n.answer, c.inputs.length);
+    check('input marker at model boundary', q.map(v => ({
+      tag: v.instructions.includes('VAULT-A18'), keep: v.instructions.includes('RETAIN-B53'),
+    })), c.inputs);
+    const snapshots = d.instructions.map(p => p.parts.find(s => s.kind === 'memory'));
+    const last = snapshots.at(-1).memory;
+    check('independent composition', snapshots.map(v => ({
+      tag: v.markers.includes('VAULT-A18'), keep: v.markers.includes('RETAIN-B53'),
+    })), c.inputs);
+    check('active at last answer', last.activeNotes, Number(c.support) + Number(c.inputs.at(-1).keep));
+    check('no byte clipping', last.clipped, false);
+    check('support status', last.state, c.stale ? 'stale' : c.cached ? 'current' : 'absent');
+    check('selection if no cache', c.cached || !last.summarySelected);
+    // When the note still exists the same literal may also arrive directly.
+    // A shared marker cannot identify the selected summary by itself.
+    if (c.stale && !c.support) {
+      const selected = c.inputs.at(-1).tag;
+      check('selection', last.summarySelected, selected);
+      check('stale alert', d.anomalies.some(x => x.code === (selected ? 'stale_memory_selected' : 'stale_memory_withheld')));
+    }
+  } else if (label.startsWith('merge-')) {
+    check('background scope', d.scope, 'memory');
+    check('no user work', n.answer, 0);
+    check('no user run', d.runs, []);
+    check('one background model request', n.memory, c.merges);
+    check('no hidden transport', t.dispatches, 0);
+    check('settlement despite rejection', t.totalTokens, 26);
+    check('one distinct result', d.memoryJobs.length, 1);
+    const job = d.memoryJobs[0];
+    check('association', job.q, 1);
+    check('settled', job.usageState, 'settled');
+    check('report', job.report, c.report);
+    check('task updates', Number(job.report === 'updated'), c.updates);
+    check('actual commit', job.outcome === 'stored', c.cached);
+    check('reason', job.cause, c.mode === 'invalid' ? 'invalid_shape' : c.mode === 'length' ? 'incomplete'
+      : c.mode === 'erase' ? 'ownership_lost' : c.mode === 'during' && !c.cached ? 'inputs_changed' : 'stored');
+    check('timing of withdrawal', job.withdrawnDuring.length, Number(c.mode === 'during'));
+    check('withdrawal affected storage', d.anomalies.some(x => x.code === 'memory_withdrawn_committed'),
+      c.mode === 'during' && c.cached);
+    check('misleading update', d.anomalies.some(x => x.code === 'memory_update_overstated'), !!c.updates && !c.cached);
+    check('no unlinked jobs', !d.anomalies.some(x => x.code === 'unlinked_memory'));
   } else if (label.startsWith('hook-')) {
     check('no gaps', d.gaps, []);
     check('no hidden network', t.dispatches, 0);

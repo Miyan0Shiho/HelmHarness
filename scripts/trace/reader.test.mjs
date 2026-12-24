@@ -401,3 +401,28 @@ test('a hook start alone cannot imply permission, and a different guard cannot f
   assert.deepEqual(diagnose(b).anomalies.map(a => a.code), ['hook_unconfirmed', 'hook_store_failure']);
   assert.equal(diagnose(b).hooks.length, 2);
 });
+
+test('a note withdrawal must identify the same note and be within the consolidation interval', () => {
+  const b = sample([hit, miss, hit]);
+  const [request, control, update] = b.events;
+  request.purpose = 'memory';
+  control.kind = 'control.changed';
+  control.fields = { control: 'memory', action: 'note_retracted', note: 'removed' };
+  update.kind = 'memory.updated';
+  update.modelCallId = request.modelCallId;
+  update.fields = { phase: 'consolidate', outcome: 'stored', report: 'updated', notes: ['removed'], noteCount: 1 };
+  assert.equal(diagnose(b, control.traceSeq).memoryJobs.length, 0);
+  const report = diagnose(b);
+  assert.deepEqual(report.memoryJobs[0].withdrawnDuring, [control.traceSeq]);
+  assert.ok(report.anomalies.some(a => a.code === 'memory_withdrawn_committed'));
+  control.fields.note = 'still active';
+  assert.deepEqual(diagnose(b).memoryJobs[0].withdrawnDuring, []);
+  update.modelCallId = 'unrelated';
+  control.fields.note = 'removed';
+  const missing = diagnose(b);
+  assert.equal(missing.memoryJobs[0].q, null);
+  assert.deepEqual(missing.memoryJobs[0].withdrawnDuring, []);
+  assert.ok(missing.anomalies.some(a => a.code === 'unlinked_memory'));
+  update.fields.localOnly = true;
+  assert.ok(!diagnose(b).anomalies.some(a => a.code === 'unlinked_memory'));
+});
