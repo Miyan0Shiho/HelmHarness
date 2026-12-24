@@ -156,6 +156,8 @@ async function runtimeProbe(dir: Dir) {
     const outcome = await Promise.race([handle.done, limit]).finally(() => guard.abort());
     const events = await db.store.listEvents({ sessionId, afterSeq: 0, limit: 500 });
     const view = buildSessionObservability({ sessionId, events, memoryAudit: null, lastPipelineReport: null, hooks: [] });
+    const traced = buildSessionObservability({ sessionId, events, memoryAudit: null, lastPipelineReport: null,
+      hooks: [], attribution: traces.attribution({ sessionId }) });
     assert.equal(elapsed.size, 2);
     saveTrace('runtime', traces.export({ sessionId }, await db.store.lastEventSeq(sessionId)), {
       attempts, measured, elapsed: [...elapsed.values()], status: outcome.status,
@@ -168,8 +170,9 @@ async function runtimeProbe(dir: Dir) {
       retriesInJournal: events.filter(x => x.event.type === 'provider.retrying').length,
       modelCalls: view.totals.modelCalls,
       budgets: measured.map((providerEstimate, i) => ({ ...budgets[i], providerEstimate })),
-      tools: view.runs[0]!.tools.map(t => ({
+      tools: traced.runs[0]!.tools.map(t => ({
         tool: t.toolCallId, executeMs: elapsed.get(t.toolCallId), projectedMs: t.durationMs,
+        journalMs: t.journalDurationMs, returnToJournalMs: t.returnToJournalMs,
       })),
     };
   } finally { traces.close(); db.close(); }

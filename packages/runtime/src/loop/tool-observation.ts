@@ -1,0 +1,99 @@
+import { observe, type DiagnosticPort, type TraceScope } from '../diagnostics.js';
+import type { JsonValue } from '../domain/json.js';
+import type { ToolCall } from '../domain/messages.js';
+import type { PreparedToolCall, ToolResult } from '../ports/tools.js';
+
+interface ClockMarks {
+  start: number;
+  returned?: number;
+  ready?: number;
+  elapsedMs?: number;
+  batch?: string;
+}
+interface Details {
+  readonly input?: JsonValue;
+  readonly source?: string;
+  readonly approvalId?: string | null;
+  readonly durationMs?: number;
+  readonly batch?: string;
+  readonly changed?: boolean;
+  readonly feedback?: boolean;
+  readonly extraChars?: number;
+}
+
+export function mono(n = performance.now()) { return Math.round(n * 100) / 100; }
+
+/** Lives for one tool group only. The returned clock marks precede post-processing,
+ * child joins, the ordered group barrier and the business journal commit. */
+export class ToolObservation {
+  readonly #marks = new Map<string, ClockMarks>();
+  readonly #port: DiagnosticPort | undefined;
+  readonly #scope: TraceScope;
+  readonly #parent: string | null;
+
+  constructor(port: DiagnosticPort | undefined, scope: TraceScope, parent: string | null = null) {
+    this.#port = port;
+    this.#scope = scope;
+    this.#parent = parent;
+  }
+
+  decision(call: ToolCall, stage: string, outcome: string, detail: Details = {}): void {
+    observe(this.#port, this.#scope, 'tool.decision', e => ({
+      call: e.ref(call.id), tool: e.tool(call.name), parent: this.#parent ? e.ref(this.#parent) : null,
+      stage, outcome, monoMs: mono(), source: detail.source ?? null, batch: detail.batch ?? null,
+      ...(detail.approvalId ? { approval: e.ref(detail.approvalId) } : {}),
+      ...(detail.durationMs !== undefined ? { elapsedMs: mono(detail.durationMs) } : {}),
+      ...(detail.changed !== undefined ? { changed: detail.changed } : {}),
+      ...(detail.feedback !== undefined ? { feedback: detail.feedback } : {}),
+      ...(detail.extraChars !== undefined ? { extraChars: detail.extraChars } : {}),
+      ...(detail.input !== undefined ? { input: e.text('arguments', JSON.stringify(detail.input)) } : {}),
+    }));
+  }
+
+  start(prepared: PreparedToolCall, input: JsonValue, approval: string | null, batch?: string): void {
+    if (!this.#port) return;
+    const { call } = prepared;
+    observe(this.#port, this.#scope, 'tool.executing', e => ({
+      call: e.ref(call.id), tool: e.tool(call.name), parent: this.#parent ? e.ref(this.#parent) : null,
+      batch: batch ?? null, approval: approval ? e.ref(approval) : null,
+      effective: e.text('arguments', JSON.stringify(input)),
+      prepared: e.text('arguments', JSON.stringify(prepared.input)), monoMs: mono(),
+    }));
+    this.#marks.set(call.id, { start: performance.now(), ...(batch ? { batch } : {}) });
+  }
+
+  returned(call: ToolCall, result: ToolResult | null, aborted: boolean): void {
+    const mark = this.#marks.get(call.id);
+    if (!mark || mark.returned !== undefined) return;
+    mark.returned = performance.now();
+    mark.elapsedMs = mono(mark.returned - mark.start);
+    observe(this.#port, this.#scope, 'tool.returned', e => ({
+      call: e.ref(call.id), tool: e.tool(call.name), parent: this.#parent ? e.ref(this.#parent) : null,
+      batch: mark.batch ?? null,
+      startMs: mono(mark.start), endMs: mono(mark.returned), elapsedMs: mark.elapsedMs ?? null,
+      aborted, outcome: result === null ? 'threw' : result.isError ? 'error' : 'returned',
+      rawResult: result ? e.text('result', result.content) : null,
+      blocks: result?.contentBlocks?.length ?? 0, structured: result?.structuredContent !== undefined,
+      externalEffect: 'unknown',
+    }));
+  }
+
+  ready(call: ToolCall): void {
+    const mark = this.#marks.get(call.id);
+    if (mark) mark.ready = performance.now();
+  }
+
+  delivered(call: ToolCall, seq: number | undefined): void {
+    if (!this.#port || seq === undefined) return;
+    const at = performance.now();
+    const mark = this.#marks.get(call.id);
+    observe(this.#port, { ...this.#scope, journalSeq: seq }, 'tool.decision', e => ({
+      stage: 'delivery', call: e.ref(call.id), tool: e.tool(call.name),
+      parent: this.#parent ? e.ref(this.#parent) : null, started: !!mark, batch: mark?.batch ?? null,
+      elapsedMs: mark?.elapsedMs ?? null, monoMs: mono(at),
+      postProcessMs: mark?.ready !== undefined && mark.returned !== undefined ? mono(mark.ready - mark.returned) : null,
+      readyToJournalMs: mark?.ready !== undefined ? mono(at - mark.ready) : null,
+      returnToJournalMs: mark?.returned !== undefined ? mono(at - mark.returned) : null,
+    }));
+  }
+}

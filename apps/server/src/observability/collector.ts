@@ -74,6 +74,8 @@ interface MutableTool {
   approvalDecision: ApprovalDecision | null;
   isError: boolean;
   outputChars: number;
+  executionMs?: number | null;
+  returnToJournalMs?: number | null;
 }
 
 interface MutableCompaction {
@@ -190,35 +192,37 @@ function buildBreakdown(
 }
 
 function finalizeTools(run: MutableRun): ToolCallTrace[] {
-  const lastFailedByTool = new Map<string, string>();
+  const inherited = run.stopReason === 'fork_history_snapshot';
   const result: ToolCallTrace[] = [];
   for (const id of run.toolOrder) {
     const item = run.toolsById.get(id);
     if (item === undefined) continue;
-    const retryOf = lastFailedByTool.get(item.toolName) ?? null;
-    const isRetry = retryOf !== null;
-    if (item.isError) {
-      lastFailedByTool.set(item.toolName, item.toolCallId);
-    } else {
-      lastFailedByTool.delete(item.toolName);
-    }
     const approvalDecision = item.approvalId !== null
       ? (run.approvals.get(item.approvalId) ?? item.approvalDecision)
       : null;
+    const journalDurationMs = item.startedAt !== null && item.finishedAt !== null
+      ? Math.max(0, item.finishedAt - item.startedAt) : null;
+    const execution: ToolCallTrace['execution'] = inherited ? 'inherited'
+      : approvalDecision === 'denied' ? 'denied' : approvalDecision === 'cancelled' ? 'cancelled'
+        : run.status === 'interrupted' && item.executionMs == null ? 'unknown'
+          : item.startedAt === null ? 'not_started' : item.finishedAt === null ? 'pending'
+            : item.isError ? 'execution_error' : 'returned';
     result.push({
       toolCallId: item.toolCallId,
       parentToolCallId: item.parentToolCallId,
       toolName: item.toolName,
       startedAt: item.startedAt,
       finishedAt: item.finishedAt,
-      durationMs: item.startedAt !== null && item.finishedAt !== null
-        ? Math.max(0, item.finishedAt - item.startedAt)
-        : null,
+      execution, executionMs: item.executionMs ?? null,
+      returnToJournalMs: item.returnToJournalMs ?? null, journalDurationMs,
+      durationMs: item.executionMs ?? journalDurationMs,
       approvalId: item.approvalId,
       approvalDecision,
       isError: item.isError,
-      isRetry,
-      retryOfToolCallId: retryOf,
+      // No current executor emits explicit retry ancestry for a tool invocation.
+      // A second proposal with the same tool name need not even address the same resource.
+      isRetry: false,
+      retryOfToolCallId: null,
       outputChars: item.outputChars,
     });
   }
@@ -310,7 +314,7 @@ function computeTotals(
   let toolRetries = 0;
   for (const tool of tools) {
     if (tool.parentToolCallId !== null) subcalls += 1;
-    if (tool.isError) toolFailures += 1;
+    if (tool.execution === 'execution_error') toolFailures += 1;
     if (tool.isRetry) toolRetries += 1;
   }
 
@@ -345,6 +349,8 @@ function computeTotals(
     toolCalls: tools.length,
     subcalls,
     toolFailures,
+    toolsNotStarted: tools.filter(t => ['denied', 'cancelled', 'not_started'].includes(t.execution)).length,
+    toolDenials: tools.filter(t => t.execution === 'denied').length,
     toolRetries,
     compactionCount: compactions.length,
     hookCalls: hooks.length,
@@ -511,6 +517,8 @@ export function buildSessionObservability(input: {
             tool.isError = ev.message.isError;
             tool.outputChars = ev.message.content.length;
           }
+          const delivery = input.attribution?.delivery.get(record.seq);
+          if (delivery) Object.assign(tool, delivery);
         }
         break;
       case 'compaction.started': {
@@ -622,6 +630,7 @@ export function buildSessionObservability(input: {
       requestId: run.requestId,
       status: run.status,
       stopReason: run.stopReason,
+      inherited: run.stopReason === 'fork_history_snapshot',
       finishReason: run.finishReason,
       error: run.error,
       startedAt: run.startedAt,

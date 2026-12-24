@@ -59,6 +59,10 @@ export interface ToolCallTrace {
   readonly toolCallId: string;
   readonly parentToolCallId: string | null;
   readonly toolName: string;
+  readonly execution: 'returned' | 'execution_error' | 'denied' | 'cancelled' | 'not_started' | 'pending' | 'inherited' | 'unknown';
+  readonly executionMs: number | null;
+  readonly returnToJournalMs: number | null;
+  readonly journalDurationMs: number | null;
   readonly startedAt: number | null;
   readonly finishedAt: number | null;
   readonly durationMs: number | null;
@@ -149,6 +153,8 @@ export interface RunObservabilityTotals {
   readonly toolCalls: number;
   readonly subcalls: number;
   readonly toolFailures: number;
+  readonly toolsNotStarted: number;
+  readonly toolDenials: number;
   readonly toolRetries: number;
   readonly compactionCount: number;
   readonly hookCalls: number;
@@ -163,6 +169,7 @@ export interface RunObservabilityTrace {
   readonly requestId: string | null;
   readonly status: RunStatus | 'unknown';
   readonly stopReason: string | null;
+  readonly inherited: boolean;
   readonly finishReason: FinishReason | null;
   readonly error: SerializedError | null;
   readonly startedAt: number;

@@ -96,14 +96,16 @@ export interface TraceAttribution {
   readonly steps: Map<string, Map<number, { memoryTokens: number; tailTokens: number }>>;
   readonly compactions: Map<string, string>;
   readonly related: Map<number, string>;
+  readonly delivery: Map<number, { executionMs: number | null; returnToJournalMs: number | null }>;
 }
 
 export function attribution(b: Bounds): TraceAttribution {
-  const result: TraceAttribution = { steps: new Map(), compactions: new Map(), related: new Map() };
+  const result: TraceAttribution = { steps: new Map(), compactions: new Map(), related: new Map(), delivery: new Map() };
   const { where, args } = filter(b, anchor(b).through);
   const entries = b.db?.prepare<unknown[], { payload: string }>(
     `SELECT payload FROM observations WHERE ${where} AND run IS NOT NULL
-       AND (kind='context.budget' OR (purpose='summary' AND kind IN ('journal.link','context.compaction'))) ORDER BY seq`
+       AND (kind='context.budget' OR (kind='tool.decision' AND journal IS NOT NULL)
+            OR (purpose='summary' AND kind IN ('journal.link','context.compaction'))) ORDER BY seq`
   ).iterate(...args);
   if (!entries) return result;
   for (const { payload } of entries) {
@@ -115,6 +117,11 @@ export function attribution(b: Bounds): TraceAttribution {
         memoryTokens: fields['memoryTokens'], tailTokens: typeof fields['tailTokens'] === 'number' ? fields['tailTokens'] : 0,
       });
       result.steps.set(runId, map);
+    } else if (kind === 'tool.decision' && journalSeq !== null && fields['stage'] === 'delivery') {
+      result.delivery.set(journalSeq, {
+        executionMs: typeof fields['elapsedMs'] === 'number' ? fields['elapsedMs'] : null,
+        returnToJournalMs: typeof fields['returnToJournalMs'] === 'number' ? fields['returnToJournalMs'] : null,
+      });
     } else if (compactionId) {
       result.compactions.set(compactionId, runId);
       if (journalSeq !== null && kind === 'journal.link') result.related.set(journalSeq, compactionId);

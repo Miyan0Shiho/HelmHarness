@@ -145,13 +145,15 @@ pnpm --filter @helmharness/contracts build
 pnpm --filter @helmharness/runtime build
 node scripts/eval/audit-observability.ts
 node scripts/eval/audit-long-session.ts
+node scripts/eval/audit-tool-boundaries.ts
 ```
 
-可给两条脚本分别追加同一个全新的 `--trace-dir=output/trace-run`。脚本将应用导出的 JSON 放在 `evidence`，文件名使用随机 ID。独立测试记录放在 `controls`，两组资料分开读取。重复使用目录会追加样本，比较两轮时请指定不同目录。
+可给三条脚本分别追加同一个全新的 `--trace-dir=output/trace-run`。脚本将应用导出的 JSON 放在 `evidence`，文件名使用随机 ID。独立测试记录放在 `controls`，两组资料分开读取。重复使用目录会追加样本，比较两轮时请指定不同目录。
 
-两条诊断命令没有真实模式，无需密钥。它们禁用默认 fetch，使用合成材料、隔离临时工作区和独立 SQLite，退出时清理本次临时目录。结果以 JSON 输出到标准输出。不要把模拟用量和项目真实 API 开销相加。
+三条诊断命令没有真实模式，无需密钥。它们禁用默认 fetch，使用合成材料、隔离临时工作区和独立 SQLite，退出时清理本次临时目录。结果以 JSON 输出到标准输出。不要把模拟用量和项目真实 API 开销相加。
 
 - `audit-observability.ts` 用本地 SSE 对照终态和已观察用量，还会检查分段压缩、重试、并行工具耗时、Hook 上下文、记忆分摊、保留上限和单运行查询返回的事件数。时间值受机器负载影响。
+- `audit-tool-boundaries.ts` 分别在三次只读操作的不同位置要求审批，并设置无需审批对照，核对每个前置 Hook、策略和准备动作的次数。
 - `audit-long-session.ts` 各组在同一次运行中做 64 个主步骤，用固定复制规则检查不同位置的证据能否到达末次请求。包含插话、拒签、不同写入、自动压缩、重复提交和完整分叉的用量核对。不要把复制规则解读为真实模型能力。
 
 脚本对输入刺激和关键执行条件做断言，报告观察值，不把旧缺陷固化成必须通过的测试。变更采集或运行行为时先保存旧版结果，在同一平台重跑，并为预期的新行为另加回归用例。

@@ -31,7 +31,7 @@ async function waitForIdle(service: ReturnType<typeof createHarnessService>, ses
   throw new Error('Timed out waiting for idle session');
 }
 
-test('M5 observability: tracks provider actual vs estimated vs missing usage, cache hits, tool failure/retry, auto-compaction, and memory hits vs injection vs citation', async () => {
+test('M5 observability: tracks provider actual vs estimated vs missing usage, cache hits, independent tool targets, auto-compaction, and memory hits vs injection vs citation', async () => {
   const root = makeTempDir('helm-obs-');
   const workspace = join(root, 'workspace');
   const dataDir = join(root, 'data');
@@ -191,15 +191,18 @@ test('M5 observability: tracks provider actual vs estimated vs missing usage, ca
     assert.ok(run.modelCalls[0].contextBreakdown.toolTokens > 0);
     assert.ok(run.modelCalls[0].contextBreakdown.memoryTokens > 0);
 
-    // Tool failure & retry detection
+    // The two proposals address different files and have no retry link.
     assert.equal(run.totals.toolCalls, 2);
     assert.equal(run.totals.toolFailures, 1);
-    assert.equal(run.totals.toolRetries, 1);
+    assert.equal(run.totals.toolRetries, 0);
     assert.equal(run.tools[0].isError, true);
     assert.equal(run.tools[0].isRetry, false);
     assert.equal(run.tools[1].isError, false);
-    assert.equal(run.tools[1].isRetry, true);
-    assert.equal(run.tools[1].retryOfToolCallId, 'tc-fail');
+    assert.equal(run.tools[1].isRetry, false);
+    assert.equal(run.tools[1].retryOfToolCallId, null);
+    assert.equal(run.tools[1].execution, 'returned');
+    assert.equal(typeof run.tools[1].executionMs, 'number');
+    assert.equal(typeof run.tools[1].returnToJournalMs, 'number');
 
     // Memory distinction: injected >= 1, citation == 0 (never conflates injection with model adoption)
     assert.equal(run.memory.injectionCount, 1);
@@ -303,4 +306,6 @@ test('M5: link refused or cancelled approvals even when no tool execution starte
   assert.deepEqual(tools.map(t => t.approvalDecision), ['denied', 'cancelled']);
   assert.ok(tools.every(t => t.isError && t.startedAt === null && t.durationMs === null));
   assert.equal(tools[1]?.parentToolCallId, 'parent');
+  assert.deepEqual(tools.map(t => t.execution), ['denied', 'cancelled']);
+  assert.ok(tools.every(t => !t.isRetry && t.retryOfToolCallId === null));
 });
