@@ -60,6 +60,7 @@ interface MutableRun {
   toolsById: Map<string, MutableTool>;
   toolOrder: string[];
   approvals: Map<string, ApprovalDecision>;
+  approvalByCall: Map<string, string>;
   compactions: Map<string, MutableCompaction>;
 }
 
@@ -379,6 +380,7 @@ export function buildSessionObservability(input: {
         toolsById: new Map(),
         toolOrder: [],
         approvals: new Map(),
+        approvalByCall: new Map(),
         compactions: new Map(),
       };
       runsById.set(runId, run);
@@ -459,6 +461,10 @@ export function buildSessionObservability(input: {
           });
         }
         break;
+      case 'approval.requested':
+        // Denials emit tool.finished without tool.started. Keep the link, not the input.
+        if (run !== null) run.approvalByCall.set(ev.toolCallId, ev.approvalId);
+        break;
       case 'approval.resolved':
         if (run !== null) {
           run.approvals.set(ev.approvalId, ev.decision);
@@ -496,7 +502,7 @@ export function buildSessionObservability(input: {
               toolName: ev.toolName,
               startedAt: null,
               finishedAt: ev.at,
-              approvalId: null,
+              approvalId: run.approvalByCall.get(ev.message.toolCallId) ?? null,
               approvalDecision: null,
               isError: ev.message.isError,
               outputChars: ev.message.content.length,
