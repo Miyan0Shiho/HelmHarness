@@ -1,5 +1,5 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "types": ["node"] },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "../../scripts/eval/**/*.ts", "../../scripts/verify-real-api.ts", "../../scripts/verify-release.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts", "../../scripts/eval/**/*.ts", "../../scripts/verify-real-api.ts", "../../scripts/verification/compaction-ui.ts", "../../scripts/verify-release.ts"]
 }

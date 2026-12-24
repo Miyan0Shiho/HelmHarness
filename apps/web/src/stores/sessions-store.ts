@@ -1020,9 +1020,15 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     },
 
     async triggerCompaction() {
-      const id = get().activeSessionId;
+      const { activeSessionId: id, lastSeq } = get();
       if (!id) return;
+      const generation = loadGeneration;
       const res = await compactSession(id, crypto.randomUUID());
+      // The event stream can finish before this POST resolves. A late acknowledgement
+      // must not revive a finished operation, even if the banner has been dismissed.
+      const current = get();
+      if (generation !== loadGeneration || current.activeSessionId !== id
+        || current.lastSeq !== lastSeq || current.activity.kind !== 'idle') return;
       expectedCompactionId = res.compactionId;
       set({
         activity: { kind: 'compaction', compactionId: res.compactionId },
