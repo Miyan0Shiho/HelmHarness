@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { ApprovalRequest, HistoryMessage } from '../../packages/runtime/dist/index.js';
 import type { Exercise } from './cases.ts';
+import { coverage, scoreBabi } from './babi.ts';
 
 /** An approval is valid only for a single exact transformation of the synthetic file. */
 export function matchesEdit(task: Exercise, approval: ApprovalRequest): boolean {
@@ -15,6 +16,10 @@ export function matchesEdit(task: Exercise, approval: ApprovalRequest): boolean 
 }
 
 export function matchesAnswer(task: Exercise, content: string): boolean {
+  if (task.babi) {
+    const score = scoreBabi(task.babi, content);
+    return score.formatOk && score.answerExact && score.supportExact;
+  }
   if (!task.json) return content.trim() === task.answer;
   try { return isDeepStrictEqual(JSON.parse(content), JSON.parse(task.answer)); }
   catch { return false; }
@@ -53,7 +58,17 @@ export function grade(task: Exercise, messages: readonly HistoryMessage[], appro
   const evidence = results.filter(m => !m.isError).map(m => m.content).join('\n');
   const failures: string[] = [];
   if (last?.role !== 'assistant' || last.finishReason !== 'stop') failures.push('incomplete_turn');
-  else if (!matchesAnswer(task, last.content)) failures.push('wrong_answer');
+  else if (task.babi) {
+    const score = scoreBabi(task.babi, last.content);
+    if (!score.formatOk) failures.push('invalid_format');
+    if (!score.answerExact) failures.push('wrong_answer');
+    if (!score.supportExact) failures.push('support_mismatch');
+    if (score.unknown.length) failures.push('nonexistent_citation');
+  } else if (!matchesAnswer(task, last.content)) failures.push('wrong_answer');
+  if (task.babi?.arm === 'files' && coverage(task, messages).size !== task.babi.facts.length) {
+    failures.push('incomplete_read');
+  }
+  if (task.babi?.arm === 'inline' && calls.length) failures.push('unexpected_lookup');
   if (task.proof?.some(expected => !evidence.includes(expected))) failures.push('missing_evidence');
   if (task.missing) {
     // A batch containing both file reads did not recover from observing the first error.

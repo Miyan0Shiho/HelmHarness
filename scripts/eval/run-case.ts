@@ -12,6 +12,7 @@ import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
 import { toolsFor, type Exercise } from './cases.ts';
 import { answerClass, grade, matchesEdit, validateRead } from './grade.ts';
 import { replayTransport } from './replay.ts';
+import { buildTrace, type Trace } from './trace.ts';
 import { Budget, guardedProvider, limits, origin, projectBody, stats, type Call } from './transport.ts';
 
 const fakeKey = 'offline-key-never-transmit';
@@ -110,7 +111,7 @@ export async function fullProfilePreview(task: Exercise) {
 
 export type LiveInput = { key: string; transport: typeof fetch };
 export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
-    onAttempt?: (calls: Call[]) => void) {
+    onAttempt?: (calls: Call[]) => void, onTrace?: (trace: Trace) => void) {
   if (budget.stopped || (budget.mode === 'real_model') !== !!live) throw new Error('Invalid run mode');
   const started = Date.now();
   const calls: Call[] = [];
@@ -125,6 +126,7 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
   });
   let metrics;
   let checkpoint;
+  let transitionAt: number | undefined;
   try {
     const maxSteps = budget.limitFor(task.id);
     let host = await openHost(dir, provider, task, maxSteps);
@@ -148,6 +150,7 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
         else if (calls.length + (task.transition === 'compact' ? 2 : 1) > maxSteps) {
           failures.push('insufficient_continuation_steps');
         } else {
+          transitionAt = calls.length;
           if (task.transition === 'compact') {
             phase = 'summary';
             const summaryStart = calls.length;
@@ -194,6 +197,16 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
       const obs = await host.service.getObservability({ sessionId });
       const { toolCalls, toolFailures, toolRetries, estimatedInputTokens } = obs.totals;
       if (task.note && obs.memory.injectionCount < 1) failures.push('missing_memory_injection');
+      if (onTrace) {
+        const editPath = task.edit && join(workspace, task.edit.path);
+        onTrace(buildTrace({
+          task, workspace, key: live?.key ?? fakeKey, history: view.messages,
+          calls, tools: obs.runs.flatMap(run => run.tools), phase, summary: view.checkpoint?.summary,
+          editAfter: editPath && readdirSync(workspace).includes(task.edit!.path)
+            ? readFileSync(editPath, 'utf8') : undefined,
+          limit: maxSteps, transitionAt,
+        }));
+      }
       const last = view.messages.at(-1);
       metrics = { phase,
         answerClass: phase === 'summary' ? 'not_applicable'
@@ -202,7 +215,7 @@ export async function runCase(task: Exercise, budget: Budget, live?: LiveInput,
         lastError: obs.runs.at(-1)?.error?.code === 'TOOL_LOOP_LIMIT' ? 'step_limit' : null,
         toolCalls, toolFailures, toolRetries, estimatedInputTokens,
         memoryInjections: obs.memory.injectionCount, ...decisions,
-        // Only known tool names enter the report. Never persist model text, arguments or tool results.
+        // Only known tool names enter report.json. Explicit fixture traces are separate files.
         tools: obs.runs.flatMap(r => r.tools.map(t => toolsFor(task).includes(t.toolName) ? t.toolName : 'unexpected')),
       };
     } finally { await host.close(); }

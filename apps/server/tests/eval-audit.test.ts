@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import { homedir } from 'node:os';
+import { test } from 'node:test';
+import type { HistoryMessage } from '@helmharness/runtime';
+import { babiBlock, exercise, scoreBabi } from '../../../scripts/eval/babi.ts';
+import { baselineCases, coreCase, toolsFor } from '../../../scripts/eval/cases.ts';
+import { grade, matchesAnswer } from '../../../scripts/eval/grade.ts';
+import { runCase } from '../../../scripts/eval/run-case.ts';
+import { buildTrace, cleanText, type Trace } from '../../../scripts/eval/trace.ts';
+import { Budget, type Call } from '../../../scripts/eval/transport.ts';
+
+const row = {
+  task: 2, index: 2, line: 5, question: 'Where is the cup?',
+  facts: [[1, 'Pat picked up the cup.'], [2, 'Jo went north.'], [4, 'Pat went home.']] as [number, string][],
+  answer: 'home', support: [1, 4],
+};
+const files = exercise(row, 'files');
+const inline = exercise(row, 'inline');
+
+test('paired arms expose the same facts only at the intended stage and fix the test split', () => {
+  assert.deepEqual(toolsFor(inline), []);
+  assert.deepEqual(toolsFor(files), ['read_file']);
+  assert.deepEqual(inline.files, {});
+  assert.ok(!files.prompt.includes('home'));
+  assert.ok(inline.prompt.includes(Object.values(files.files).join('\n')));
+  assert.ok(!inline.prompt.includes('"home"') && !inline.prompt.includes('[1,4]'));
+  assert.throws(() => babiBlock(1, Buffer.from(JSON.stringify([row]))), /Unexpected/);
+  assert.throws(() => babiBlock(6, Buffer.from('[]')), /Invalid/);
+});
+
+test('answer, fact IDs and JSON compliance are independent, supporting fact order is immaterial', () => {
+  assert.ok(matchesAnswer(files, '{"support":[4,1],"answer":"home"}'));
+  assert.equal(scoreBabi(files.babi!, '{"answer":"home"}').answerExact, true);
+  assert.ok(!matchesAnswer(files, '{"support":[1,4,4],"answer":"home"}'));
+  assert.ok(!matchesAnswer(files, '{"support":[1,4],"answer":"home","other":1}'));
+  assert.ok(!matchesAnswer(files, '{"support":["1",4],"answer":"home"}'));
+  assert.equal(scoreBabi(files.babi!, '{"answer":"wrong","support":[1,4]}').supportExact, true);
+  assert.ok(!matchesAnswer(files, 'not JSON'));
+  const guessed = scoreBabi(files.babi!, '{"support":[4,3],"answer":"home"}');
+  assert.ok(guessed.answerExact && !guessed.supportExact);
+  assert.deepEqual(guessed.unknown, [3]);
+  assert.deepEqual(guessed.missing, [1]);
+  assert.deepEqual(guessed.extra, [3]);
+});
+
+test('a correct answer is insufficient without all source lines and matching tool results', async () => {
+  const repeated = { ...files, replay: [files.replay[0]!, files.replay[0]!] };
+  const traces: Trace[] = [];
+  const result = await runCase(repeated, new Budget('offline_replay', 'babi'), undefined, undefined, t => traces.push(t));
+  assert.deepEqual(result.failures, ['incomplete_read']);
+  assert.equal(traces[0]?.answerExact, true);
+  assert.deepEqual(traces[0]?.babi?.covered, [1, 2]);
+  assert.deepEqual(traces[0]?.warnings, ['duplicate_read', 'citation_not_observed']);
+  const partial = { ...files, replay: [{ name: 'read_file', input: { path: 'early.txt', limit: 1 } }, files.replay[1]!] };
+  assert.deepEqual((await runCase(partial, new Budget('offline_replay', 'babi'))).failures, ['incomplete_read']);
+  const messages: HistoryMessage[] = [
+    { role: 'assistant', content: '', reasoning: '', toolCalls: [
+      { id: 'a', name: 'read_file', argumentsJson: '{"path":"early.txt"}' },
+    ], finishReason: 'tool_calls' },
+    { role: 'tool', toolCallId: 'b', isError: false, content: Object.values(files.files).join('\n') },
+    { role: 'assistant', content: '{"answer":"home","support":[1,3]}', reasoning: '', toolCalls: [], finishReason: 'stop' },
+  ];
+  assert.deepEqual(grade(files, messages, 0, 0), ['support_mismatch', 'nonexistent_citation', 'incomplete_read']);
+});
+
+test('duplicate reads are diagnosed even on a strict pass, with no change to the basic report', async () => {
+  const task = { ...files, replay: [...files.replay, files.replay[0]!] };
+  const traces: Trace[] = [];
+  const result = await runCase(task, new Budget('offline_replay', 'babi'), undefined, undefined, t => traces.push(t));
+  assert.ok(result.passed);
+  assert.ok(!JSON.stringify(result).includes('picked up the cup'));
+  assert.deepEqual(traces[0]?.warnings, ['duplicate_read']);
+  assert.ok(traces[0]?.observations.includes('last_step'));
+  assert.equal(traces[0]?.turns.length, 5);
+  const ref = await runCase(inline, new Budget('offline_replay', 'babi'));
+  assert.ok(ref.passed);
+  assert.equal(ref.calls[0]?.tools, 0);
+  assert.equal(ref.calls.length, 1);
+});
+
+test('traces retain approval outcome and post-edit state; valid verification reads differ from duplicates', async () => {
+  for (const id of ['edit_port', 'approval_denied']) {
+    const task = baselineCases().find(t => t.id === id)!;
+    if (id === 'edit_port') task.replay.push(task.replay[0]!);
+    const traces: Trace[] = [];
+    const result = await runCase(task, new Budget('offline_replay', 1), undefined, undefined, t => traces.push(t));
+    assert.deepEqual(result.failures, []);
+    const trace = traces[0]!;
+    assert.equal(trace.edit?.expected, trace.edit?.actual);
+    assert.deepEqual(trace.warnings, []);
+    if (id === 'edit_port') assert.ok(trace.observations.includes('post_edit_read'));
+    const step = trace.turns[2]!;
+    assert.equal(step.kind, 'assistant');
+    assert.equal(step.actions[0]?.approval, id === 'edit_port' ? 'approved' : 'denied');
+  }
+});
+
+test('audit excludes credentials, home paths and provider reasoning, and preserves visible output', () => {
+  const key = 'fixture-secret';
+  const workspace = homedir() + '/helm-eval-test/workspace';
+  const text = [key, workspace, homedir(), 'Bearer example', 'sk-abcdefghij'].join(' ');
+  const cleaned = cleanText(text, workspace, key);
+  assert.ok(![key, 'helm-eval-', homedir(), 'example', 'abcdefghij'].some(x => cleaned.includes(x)));
+  const history: HistoryMessage[] = [
+    { role: 'assistant', content: text, reasoning: 'hidden-sentinel', toolCalls: [], finishReason: 'length' },
+  ];
+  const trace = buildTrace({ task: coreCase(), workspace, key, history, calls: [], tools: [], phase: 'continuation',
+    summary: undefined, editAfter: undefined, limit: 4, transitionAt: 2 });
+  assert.equal(trace.final, cleaned);
+  assert.ok(!JSON.stringify(trace).includes('hidden-sentinel'));
+  assert.ok(!JSON.stringify(trace).includes(key));
+});
+
+test('separate recovery via a fallback file from a repeated failed request', async () => {
+  const task = baselineCases().find(t => t.id === 'missing_primary')!;
+  const traces: Trace[] = [];
+  for (const replay of [task.replay, [task.replay[0]!, ...task.replay]]) {
+    await runCase({ ...task, replay }, new Budget('offline_replay', 1), undefined, undefined, t => traces.push(t));
+  }
+  assert.deepEqual(traces[0]?.observations, ['changed_args_after_error']);
+  assert.ok(traces[1]?.observations.includes('same_args_retry'));
+});
+
+test('paired cost ceiling includes core and inline arms, rejects invalid metering', () => {
+  const budget = new Budget('real_model', 'babi');
+  assert.equal(budget.maxRequests, 104);
+  assert.equal(budget.limitFor(files.id), 4);
+  assert.equal(budget.limitFor('core'), 4);
+  assert.throws(() => budget.admit(1, inline.id), /request_limit/);
+  assert.throws(() => new Budget('real_model', 'babi', true));
+  for (const hit of [-1, NaN, 0.5]) {
+    assert.throws(() => new Budget('real_model', 'babi').charge({} as Call,
+      { promptTokens: 10, completionTokens: 10, totalTokens: 20, cachedPromptTokens: hit }), /invalid_usage/);
+  }
+});

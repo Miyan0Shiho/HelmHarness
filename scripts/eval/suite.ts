@@ -1,11 +1,14 @@
+import { dirname, join } from 'node:path';
 import { baselineCases, coreCase } from './cases.ts';
+import { babiBlock, dataset } from './babi.ts';
 import { reportFile, revision, saveReport } from './evidence.ts';
 import { fullProfilePreview, runCase, type LiveInput } from './run-case.ts';
 import { Budget, limits, model, origin, pricing, type Call } from './transport.ts';
 
-export type Suite = 'core' | 'pilot' | 'baseline' | { recheck: readonly string[] };
+export type Suite = 'core' | 'pilot' | 'baseline' | { recheck: readonly string[] } | { babi: number };
 
 export function selectTasks(suite: Suite) {
+  if (typeof suite === 'object' && 'babi' in suite) return babiBlock(suite.babi);
   const all = baselineCases();
   if (typeof suite === 'string') return all.slice(0, { core: 0, pilot: 3, baseline: 20 }[suite]);
   const ids = new Set(suite.recheck);
@@ -16,13 +19,14 @@ export function selectTasks(suite: Suite) {
   return selected;
 }
 
-export async function runSuite(suite: Suite, live?: LiveInput) {
+export async function runSuite(suite: Suite, live?: LiveInput, audit = false) {
   const mode = live ? 'real_model' : 'offline_replay';
   const core = coreCase();
   const tasks = [core, ...selectTasks(suite)];
-  const budget = new Budget(mode, tasks.length, typeof suite !== 'string');
+  const paired = typeof suite === 'object' && 'babi' in suite;
+  const budget = new Budget(mode, paired ? 'babi' : tasks.length, typeof suite !== 'string' && !paired);
   const rev = revision();
-  const path = reportFile(mode + '-' + (typeof suite === 'string' ? suite : 'recheck'), rev);
+  const path = reportFile(mode + '-' + (typeof suite === 'string' ? suite : paired ? 'babi-' + suite.babi : 'recheck'), rev);
   const startedAt = new Date().toISOString();
   const results: Awaited<ReturnType<typeof runCase>>[] = [];
   const preview = await fullProfilePreview(core);
@@ -45,7 +49,10 @@ export async function runSuite(suite: Suite, live?: LiveInput) {
     };
     saveReport(path, {
       schemaVersion: 1, ...rev, startedAt, updatedAt: new Date().toISOString(), mode, suite,
-      origin, model, reasoningEffort: 'low', limits: { ...limits, perCase: budget.taskLimit, coreRequests: limits.perCase, maxRequests: budget.maxRequests },
+      ...(paired ? { dataset } : {}), ...(audit ? { traces: 'trace-<id>.json' } : {}),
+      origin, model, reasoningEffort: 'low', limits: { ...limits, perCase: budget.taskLimit,
+        ...(paired ? { inlineRequests: 1, maxCases: 41 } : {}),
+        coreRequests: limits.perCase, maxRequests: budget.maxRequests },
       pricing, offlineFullProfile: preview, summary, current, results,
     });
     return summary;
@@ -58,7 +65,11 @@ export async function runSuite(suite: Suite, live?: LiveInput) {
         current = { id: task.id, calls };
         // Save the reservation before dispatch. Interrupted runs never masquerade as zero-cost.
         snapshot('running');
-      });
+      }, audit ? trace => {
+        if (!/^[a-z0-9_-]+$/.test(task.id)) throw new Error('Invalid fixture ID');
+        saveReport(join(dirname(path), 'trace-' + task.id + '.json'),
+          { schemaVersion: 1, gitCommit: rev.gitCommit, mode, startedAt, ...trace });
+      } : undefined);
       results.push(result);
       current = null;
       if (!result.passed && task.id === 'core') budget.stopped ??= 'core_failed';

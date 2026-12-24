@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { Babi } from './babi.ts';
 
 export type Step = { name: string; input: Record<string, unknown> };
 export type Exercise = {
@@ -16,6 +17,7 @@ export type Exercise = {
   proof?: string[];
   onlyRead?: string;
   json?: boolean;
+  babi?: Babi;
 };
 const read = (path: string): Step => ({ name: 'read_file', input: { path } });
 const edit = (path: string, oldText: string, newText: string): Step => ({
@@ -168,6 +170,7 @@ export function baselineCases(): Exercise[] {
 }
 
 export function toolsFor(task: Exercise): string[] {
+  if (task.babi) return task.babi.arm === 'files' ? ['read_file'] : [];
   if (task.id === 'core') return ['read_file'];
   return ['list', 'read_file', 'glob', 'grep', ...(task.edit ? ['edit'] : [])];
 }

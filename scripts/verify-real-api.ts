@@ -12,19 +12,21 @@ globalThis.fetch = async () => { throw new Error('No ambient network in verifica
 async function main() {
   const args = process.argv.slice(2);
   const offline = args.includes('--offline');
-  const selectors = args.filter(arg => arg !== '--offline');
+  const audit = args.includes('--audit');
+  const selectors = args.filter(arg => arg !== '--offline' && arg !== '--audit');
   const arg = selectors[0] ?? '--suite=core';
   const suite = arg.startsWith('--recheck=') ? { recheck: arg.slice('--recheck='.length).split(',') }
+    : /^--babi=[1-5]$/.test(arg) ? { babi: Number(arg.at(-1)) }
     : arg.startsWith('--suite=') ? arg.slice('--suite='.length) : 'invalid';
-  if (args.length !== Number(offline) + selectors.length || selectors.length > 1
+  if (args.length !== Number(offline) + Number(audit) + selectors.length || selectors.length > 1
       || (typeof suite === 'string' && suite !== 'core' && suite !== 'pilot' && suite !== 'baseline')) {
-    console.error('Usage: verify-real-api.ts [--offline] [--suite=core|pilot|baseline | --recheck=id1,id2]');
+    console.error('Usage: verify-real-api.ts [--offline] [--audit] [--suite=core|pilot|baseline | --recheck=id1,id2 | --babi=1..5]');
     process.exitCode = 1;
     return;
   }
   if (offline) {
     const { runSuite } = await import('./eval/suite.ts');
-    if ((await runSuite(suite)).summary.status !== 'passed') process.exitCode = 1;
+    if ((await runSuite(suite, undefined, audit)).summary.status !== 'passed') process.exitCode = 1;
     return;
   }
   if (process.env.HELMHARNESS_ALLOW_REAL_API !== '1') {
@@ -47,7 +49,7 @@ async function main() {
     return;
   }
   const { runSuite } = await import('./eval/suite.ts');
-  const { summary } = await runSuite(suite, { key, transport: network });
+  const { summary } = await runSuite(suite, { key, transport: network }, audit);
   if (summary.status !== 'passed') process.exitCode = 1;
 }
 

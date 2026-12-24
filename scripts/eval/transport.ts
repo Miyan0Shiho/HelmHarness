@@ -37,9 +37,17 @@ export class Budget {
   estimatedPeakCny = 0;
   stopped: string | null = null;
 
-  constructor(mode: Mode, cases: number, recheck = false) {
-    if (!Number.isInteger(cases) || cases < 1 || cases > limits.maxCases) throw new Error('Invalid case count');
+  readonly paired: boolean;
+  constructor(mode: Mode, cases: number | 'babi', recheck = false) {
     this.mode = mode;
+    this.paired = cases === 'babi';
+    if (cases === 'babi') {
+      if (recheck) throw new Error('Recheck is only for baseline tasks');
+      this.taskLimit = limits.perCase;
+      this.maxRequests = limits.perCase + 20 * (limits.perCase + 1);
+      return;
+    }
+    if (!Number.isInteger(cases) || cases < 1 || cases > limits.maxCases) throw new Error('Invalid case count');
     if (recheck && (cases < 2 || cases > 7)) throw new Error('Recheck requires one to six tasks');
     this.taskLimit = recheck ? 6 : limits.perCase;
     this.maxRequests = limits.perCase + (cases - 1) * this.taskLimit;
@@ -49,6 +57,7 @@ export class Budget {
     throw new Error(this.stopped);
   }
   limitFor(id: string) {
+    if (this.paired && id.endsWith('-inline')) return 1;
     return id === 'core' ? limits.perCase : this.taskLimit;
   }
   admit(caseCalls: number, id = 'core') {
@@ -62,7 +71,9 @@ export class Budget {
     if (!usage) this.stop('missing_usage');
     const hit = usage.cachedPromptTokens;
     const miss = usage.cacheMissPromptTokens;
-    if ((usage.reasoningTokens !== undefined && usage.reasoningTokens > usage.completionTokens)
+    if ([usage.promptTokens, usage.completionTokens, usage.totalTokens, usage.reasoningTokens, hit, miss]
+          .some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 0))
+        || (usage.reasoningTokens !== undefined && usage.reasoningTokens > usage.completionTokens)
         || usage.promptTokens + usage.completionTokens !== usage.totalTokens
         || usage.completionTokens > limits.outputTokens || usage.promptTokens < 1
         || (hit !== undefined && hit > usage.promptTokens)

@@ -8,6 +8,7 @@
 | 失误复盘、有效要求与清理范围 | [重启前核对](work/restart-review.md) |
 | 当前状态和接续条件 | [当前工作](work/current.md) |
 | 核心验证、API 预算与试题判分 | [v0.6.0 P0 验收与任务基线](work/v0.6.0.md) |
+| 公开题对照、计分与逐题日志 | [bAbI 与执行复核](work/v0.6.0-evidence.md) |
 | v0.4.0 自研前端重构规格与迁移计划 | [v0.4.0 前端重构](work/v0.4.0.md) / [产品化打磨与产品语言](work/v0.4.0-design-polish.md) |
 | 执行沙箱、PTY、steer、分叉、审查与 JavaScript 编排 | [执行与开发工作流](work/execution-workflows.md) |
 | v0.3.0 需求与长期记忆 M1 范围 | [v0.3.0 开发](work/v0.3.0.md) / [长期记忆调研](research/long-term-memory/README.md) |
