@@ -36,7 +36,10 @@ export function mount(frame, analyse) {
     completed: '已完成', failed: '失败', interrupted: '中断', cancelled: '已取消', running: '执行中', waiting_approval: '等待审批',
     answer: '主循环', summary: '压缩摘要', memory: '后台记忆', unknown: '证据不足', skipped: '已跳过',
     pending: '待收口', missing: '用量缺失', conflicting: '用量冲突', settled: '已核算', provisional: '暂报',
-    notDispatched: '未派发', approved: '已批准', denied: '已拒绝', superseded: '被插话替代',
+    blocked: '本地拦截', guard_blocked: '转交前拦截', local_block: '转交前拦截', conflicting_block: '拦截与传输记录矛盾',
+    private_input: '隐私保护', request_limit: '请求次数用尽', body_limit: '请求体超限', unexpected_endpoint: '地址不符',
+    unexpected_tool: '不允许的工具', invalid_shape: '请求结构不符', accounting_error: '登记失败', preflight: '发送前校验',
+    notDispatched: '未发出', approved: '已批准', denied: '已拒绝', superseded: '被插话替代',
     entered: '已进入执行器', returned: '已返回', threw: '执行抛错', no_return: '未见返回', error: '出错',
     change_observed: '观测到变更', no_invocation: '未调用', no_change_recorded: '无变更记录',
     seen: '可见', absent: '确认未见', lost: '离开输入', restored: '重新可见',
@@ -57,6 +60,7 @@ export function mount(frame, analyse) {
     expired: '详情过期', inherited: '继承历史', legacy: '旧会话', dropped: '存在丢行', corrupt: '记录损坏',
     journal_ahead: '业务记录领先', capped: '超出保留上限', not_started: '未开始', disabled: '停采',
     'model.requested': '构造请求', 'provider.attempted': '进入适配器', 'provider.finished': '适配器收口',
+    'transport.blocked': '本地拦截', 'transport.failure': '传输异常',
     'transport.dispatched': 'SDK 派发', 'transport.forwarded': '守卫转发', 'transport.headers': '收到响应头',
     same_size_new_version: '大小相同的不同文件版本', version_discontinuity: '写入前版本不连续',
     clock_regression: '时钟顺序异常', awaiting_approval: '等待审批',
@@ -216,6 +220,8 @@ export function mount(frame, analyse) {
         d.forwarded ? row('→', link(d.forwarded), bytes(d.bytes)) : null, flag(d.route))),
         line('请求参数', row(tag(val(d.model)), tag(val(d.effort, '强度未知')), '输出上限 ' + fmt(d.maxOutput))),
         line('响应头', d.header ? row(link(d.header), 'HTTP ' + val(d.status)) : p('当前没有可核对的响应头。')));
+      if (d.blocked) info.push(line('守卫拦截', row(link(d.blocked), flag(d.reason), d.checkedBytes != null ? bytes(d.checkedBytes) : null)),
+        p(d.header || d.forwarded ? '存在冲突证据。请检查是否实际转发。' : '该次派发停在本地，SDK 中的内容没有转交给下游。'));
       if (d.route === 'replay') info.push(p('这里的响应由本地样本提供。时延反映本机运行，Token 是随样本回放的计数。'));
       info.push(boundaryView(d.encoding, '投影到 SDK'), boundaryView(d.forwarding, 'SDK 到转发', d.transform));
       if (d.matchedMarkers === false) info.push(p('运行时投影与传输中的标记集合不同，请对照两条事件。'));
@@ -378,6 +384,8 @@ export function mount(frame, analyse) {
       version_discontinuity: '写入前版本与上次记录的写入后版本不同。请核查恢复、外部修改与采集缺口。',
       forwarded_input_changed: '同一派发在 SDK 和转发层的可比字段发生变化。旧导出没有记录转换原因，请分别检查两条输入。',
       forwarding_conflict: '转发层声明与实际观测的差异不相符。',
+      local_block: '本地守卫拒绝转交本次 SDK 派发。请在事件中核对判定原因。其他派发独立核算。',
+      conflicting_block: '同一条派发同时记录了拦截和下游响应或转发，无法仅凭拦截断言没有调用。',
       output_limit: '结束原因是 length。请核对用量、工具参数和是否产生了有效回复。',
       provider_missing_arguments: '收到工具片段但没有参数，需继续核对是否生成可执行提案。',
       removed_before_summary: '原始结果中的已审标记落在裁剪区间内。核对摘要的实际输入，其他来源可能仍包含相同内容。',
@@ -480,7 +488,7 @@ export function mount(frame, analyse) {
       w.dispatches.replayed ? e('div', 'attention', '包含 ' + fmt(w.dispatches.replayed) +
         ' 次本地回放。样本用量和相应报价只作对照，不产生真实费用。') : null,
       fields([['逻辑请求', fmt(report.totals.modelCalls)], ['适配器尝试', fmt(report.totals.attempts)],
-        ['SDK 派发', fmt(report.totals.dispatches)], ['转发层记录', fmt(w.dispatches.forwarded)],
+        ['SDK 派发', fmt(report.totals.dispatches)], ['转交前拦截', fmt(w.dispatches.blocked)], ['转发层记录', fmt(w.dispatches.forwarded)],
         ['运行时重试', fmt(w.dispatches.runtimeRetries)], ['SDK 重发', fmt(w.dispatches.sdkRetries)]]),
       unknowns.length ? box('未核销的尝试', ...unknowns.map(t => row(qLink(t.q), link(t.seq), flag(t.state),
         t.tokens == null ? '用量未知' : fmt(t.tokens) + ' Token'))) : null,

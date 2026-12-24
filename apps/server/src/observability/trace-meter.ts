@@ -2,7 +2,8 @@ import type { TraceFields, TraceKind, TraceMeter, TracePurpose, TraceRow } from 
 
 type Mutable = { -readonly [P in keyof TraceMeter]: TraceMeter[P] };
 const empty = (): Mutable => ({
-  modelCalls: 0, attempts: 0, dispatches: 0, terminals: 0, retries: 0, sdkRetries: 0,
+  modelCalls: 0, attempts: 0, dispatches: 0, blockedDispatches: 0, forwardedDispatches: 0,
+  replayedDispatches: 0, terminals: 0, retries: 0, sdkRetries: 0,
   unresolvedDispatches: 0, settled: 0, provisional: 0, missing: 0, conflicting: 0, pending: 0,
   notDispatched: 0, unobservedTransports: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0,
   priced: 0, injectedPrices: 0, priceMinNanoCny: 0, priceMaxNanoCny: 0,
@@ -18,9 +19,12 @@ export function meterPayload(kind: TraceKind, fields: TraceFields): TraceFields 
     case 'model.requested': return {};
     case 'provider.attempted': return { retry: fields['retryOfIndex'] != null };
     case 'transport.dispatched': return { retry: fields['retryOf'] != null };
+    case 'transport.blocked': return {};
+    case 'transport.forwarded': return { replay: fields['route'] === 'replay' };
     case 'usage.observed': return { usage: fields['usage'] ?? null, conflict: fields['conflicting'] === true };
     case 'provider.finished': return {
       terminal: fields['validTerminal'] === true, finish: fields['finish'] ?? null, usage: fields['usage'] ?? null,
+      blocks: fields['blocks'] ?? 0, lastBlocked: fields['lastBlocked'] === true,
       state: fields['usageState'] ?? null, reserve: fields['reserve'] ?? null,
       price: fields['price'] ?? null,
       duration: fields['elapsedMs'] ?? null, dispatches: fields['dispatches'] ?? null,
@@ -54,6 +58,11 @@ class Counter {
         this.total.dispatches++;
         if (fields['retry']) this.total.sdkRetries++;
         break;
+      case 'transport.blocked': this.total.blockedDispatches++; break;
+      case 'transport.forwarded':
+        this.total.forwardedDispatches++;
+        if (fields['replay']) this.total.replayedDispatches++;
+        break;
       case 'usage.observed': {
         const open = this.active.get(id);
         if (open) {
@@ -71,7 +80,8 @@ class Counter {
         this.total.durationMs += n(fields['duration']);
         if (fields['dispatches'] === 0 && fields['state'] !== 'notDispatched') this.total.unobservedTransports++;
         // An SDK resend does not settle the earlier HTTP attempt.
-        this.total.unresolvedDispatches += Math.max(0, n(fields['dispatches']) - 1);
+        const earlierBlocks = Math.max(0, n(fields['blocks']) - Number(fields['lastBlocked'] === true));
+        this.total.unresolvedDispatches += Math.max(0, n(fields['dispatches']) - 1 - earlierBlocks);
         switch (fields['state']) {
           case 'notDispatched': this.total.notDispatched++; break;
           case 'settled': {

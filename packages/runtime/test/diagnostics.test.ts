@@ -148,6 +148,52 @@ describe('per-attempt trace contract', () => {
     expect(JSON.stringify([net.rows, http.rows, cancelled.rows])).not.toContain('PRIVATE-');
   });
 
+  it('links a block to one SDK dispatch and leaves prior unknown calls unresolved', async () => {
+    for (const prior of ['none', 'network', 'rejection']) {
+      const cap = await run({
+        id: 'wrapped',
+        async *stream(_req, { observer: o }) {
+          if (prior !== 'none') {
+            o?.dispatch('one');
+            if (prior === 'rejection') o?.blocked?.('body_limit');
+            o?.failed(false);
+          }
+          o?.dispatch('two');
+          o?.blocked?.('request_limit', 100);
+          o?.blocked?.('request_limit', 100);
+          o?.failed(false);
+          o?.issue('network');
+          yield* [];
+          throw new ProviderError('provider_network', 'PRIVATE-ERROR');
+        },
+      });
+      expect(cap.last()).toMatchObject({ issue: 'guard_blocked', blocks: prior === 'rejection' ? 2 : 1,
+        usageState: prior === 'network' ? 'missing' : 'notDispatched' });
+      expect(cap.select('transport.failure')).toHaveLength(Number(prior === 'network'));
+      expect(cap.select('transport.blocked')).toHaveLength(prior === 'rejection' ? 2 : 1);
+      expect(JSON.stringify(cap.rows)).not.toContain('PRIVATE-');
+    }
+  });
+
+  it('does not accept a retrospective block after forwarding and never records arbitrary guard text', async () => {
+    const cap = await run({
+      id: 'wrapped',
+      async *stream(_req, { observer: o }) {
+        o?.dispatch('one');
+        o?.blocked?.('PRIVATE-CONTENT' as 'request_limit');
+        o?.forwarded?.('body', 'replay');
+        o?.blocked?.('private_input');
+        o?.failed(false);
+        yield* [];
+        throw new ProviderError('provider_network', 'PRIVATE-ERROR');
+      },
+    });
+    expect(cap.last()).toMatchObject({ issue: 'network', blocks: 0, usageState: 'missing' });
+    expect(cap.select('transport.blocked')).toHaveLength(0);
+    expect(cap.select('transport.failure')).toHaveLength(1);
+    expect(JSON.stringify(cap.rows)).not.toContain('PRIVATE-');
+  });
+
   it('closes an attempt after usage followed by a broken SSE stream', async () => {
     let count = 0;
     const cap = await run(fake(async () => new Response(new ReadableStream({

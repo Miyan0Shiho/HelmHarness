@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { TraceFields, TracePurpose } from '@helmharness/contracts';
-import { observe, type DiagnosticPort, type EvidenceEncoder, type ProtocolIssue, type TraceScope, type TransportObserver } from '../diagnostics.js';
+import { observe, transportBlockReasons, type DiagnosticPort, type EvidenceEncoder, type ProtocolIssue, type TraceScope, type TransportObserver } from '../diagnostics.js';
 import { assistant, describeRequest, describeWire } from '../context/diagnostics.js';
 import { assertAssistantMessage } from '../domain/assistant-turn.js';
 import { ProviderError } from '../domain/errors.js';
@@ -41,7 +41,7 @@ function usageStatus(
 ): string {
   if (conflicting) return 'conflicting';
   if (usage) return valid ? 'settled' : 'provisional';
-  return issue === 'preflight' && dispatches === 0 ? 'notDispatched' : 'missing';
+  return (issue === 'preflight' || issue === 'guard_blocked') && dispatches === 0 ? 'notDispatched' : 'missing';
 }
 
 const finishNames = ['stop', 'tool_calls', 'length', 'content_filter', 'unknown'];
@@ -84,6 +84,9 @@ async function* stream(
   const elapsed = () => Math.round((performance.now() - started) * 100) / 100;
   let dispatch = attempt;
   let dispatches = 0;
+  let blocks = 0;
+  let blocked = false;
+  let forwarded = false;
   let dispatchedAt: number | null = null;
   let route: string = 'unknown';
   let status: number | null = null;
@@ -120,6 +123,7 @@ async function* stream(
       const retryOf = dispatch.dispatchId ?? null;
       dispatch = { ...attempt, dispatchId: randomUUID() };
       dispatches += 1;
+      blocked = forwarded = false;
       status = null;
       headersMs = null;
       observe(port, dispatch, 'transport.dispatched', (e) => ({
@@ -127,18 +131,30 @@ async function* stream(
       }));
     },
     forwarded(body, source, transform) {
-      if (!dispatch.dispatchId) return;
+      if (!dispatch.dispatchId || forwarded || blocked || status !== null) return;
+      forwarded = true;
       observe(port, dispatch, 'transport.forwarded', e => ({
         ...describeWire(e, body), route: source, elapsedMs: elapsed(),
         transform: transform === 'unchanged' || transform === 'workspace_normalized' ? transform : null,
       }));
     },
+    blocked(reason, bytes) {
+      if (!dispatch.dispatchId || forwarded || blocked || status !== null || !transportBlockReasons.includes(reason)) return;
+      blocked = true;
+      blocks++;
+      observe(port, dispatch, 'transport.blocked', () => ({
+        reason, bytes: bytes != null && Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null, elapsedMs: elapsed(),
+      }));
+    },
     headers(code) {
+      // A contradictory observation invalidates the prior negative assertion.
+      if (blocked) { blocked = false; blocks--; }
       status = code;
       headersMs = elapsed();
       observe(port, dispatch, 'transport.headers', () => ({ status, elapsedMs: headersMs }));
     },
     failed(aborted) {
+      if (blocked) return;
       observe(port, dispatch, 'transport.failure', () => ({ aborted, elapsedMs: elapsed(), remoteAccepted: null }));
     },
     frame() {
@@ -248,13 +264,14 @@ async function* stream(
   } finally {
     if (signal.aborted) issue = 'cancelled';
     if (!exhausted && !issue) issue = 'stream';
+    if (blocked && !terminal && frames === 0 && !usage) issue = 'guard_blocked';
     const validTerminal = exhausted && issue === null && terminal !== null && terminals === 1;
-    const usageState = usageStatus(conflicting, usage, validTerminal, issue, dispatches);
+    const usageState = usageStatus(conflicting, usage, validTerminal, issue, dispatches - blocks);
     const elapsedMs = elapsed();
     observe(port, dispatch, 'provider.finished', (e) => ({
       validTerminal, finish, issue, errorCode, retriable,
       route, dispatchedAt, model: e.model(request.model),
-      exhausted, dispatches, status, ...streamState(e), elapsedMs,
+      exhausted, dispatches, blocks, lastBlocked: blocked, status, ...streamState(e), elapsedMs,
       usageState, reports: reportCount, usage: conflicting ? null : usage,
       reserve: reserve ?? null,
       output: validTerminal && terminal ? assistant(e, terminal, purpose === 'answer' ? 'assistant' : purpose) : null,

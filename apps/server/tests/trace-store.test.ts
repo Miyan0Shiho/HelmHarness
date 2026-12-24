@@ -380,3 +380,27 @@ test('public rate snapshots retain cache and holiday uncertainty, without pricin
     assert.equal(overview.purposes.answer.priceMaxNanoCny, 3905500);
   } finally { store.close(); }
 });
+
+test('a blocked SDK resend cannot clear an earlier attempt of unknown outcome', () => {
+  const store = new TraceStore(sandbox());
+  start(store);
+  try {
+    for (const [i, lastBlocked] of [true, false].entries()) {
+      const scope = { ...run, attemptId: randomUUID(), purpose: 'answer' as const };
+      store.record(scope, 'provider.attempted', () => ({}));
+      for (const j of [0, 1]) {
+        const current = { ...scope, dispatchId: randomUUID() };
+        store.record(current, 'transport.dispatched', () => ({ retryOf: j === 0 ? null : 'prior' }));
+        store.record(current, (j === 1) === lastBlocked ? 'transport.blocked' : 'transport.failure', () => ({}));
+      }
+      store.record(scope, 'provider.finished', () => ({
+        usageState: 'missing', dispatches: 2, blocks: 1, lastBlocked, validTerminal: false, issue: lastBlocked ? 'guard_blocked' : 'network',
+      }));
+      const m = store.overview(s, 0).overall;
+      assert.equal(m.unresolvedDispatches, 1);
+      assert.equal(m.blockedDispatches, i + 1);
+      assert.equal(m.missing, i + 1);
+      assert.equal(m.notDispatched, 0);
+    }
+  } finally { store.close(); }
+});

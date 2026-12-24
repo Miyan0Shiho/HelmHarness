@@ -10,13 +10,16 @@ export const sections = { model: '模型', context: '上下文', action: '工具
 const kinds: Record<TraceKind, string> = {
   'session.opened': '创建会话', 'session.forked': '复制历史', 'session.resume': '启动恢复', 'request.duplicate': '重复请求',
   'context.sources': '指令来源', 'context.budget': '预算检查', 'context.compaction': '选择压缩范围', 'context.segment': '分段处理',
-  'model.requested': '构造请求', 'provider.attempted': '调用适配器', 'transport.dispatched': '派发请求',
+  'model.requested': '构造请求', 'provider.attempted': '调用适配器', 'transport.dispatched': 'SDK 派发',
+  'transport.blocked': '转发前拦截',
   'transport.forwarded': '转交受控传输', 'transport.headers': '收到响应头', 'transport.failure': '传输异常', 'usage.observed': '收到用量',
   'provider.progress': '流片段快照', 'provider.finished': '请求结束', 'tool.decision': '工具决策', 'tool.executing': '进入执行器',
   'tool.returned': '执行器返回', 'tool.effect': '文件检查点', 'journal.link': '业务记录',
   'control.changed': '控制事件', 'hook.finished': 'Hook 结束', 'memory.updated': '记忆更新', 'capture.gap': '采集缺口',
 };
 const labels: Record<string, string> = {
+  request_limit: '请求次数用尽', private_input: '隐私保护', body_limit: '请求体超限', guard_blocked: '本地拦截',
+  unexpected_tool: '不允许的工具', invalid_shape: '请求结构不符', unexpected_endpoint: '地址不符', accounting_error: '登记失败',
   notDispatched: '发送前拦截', missing: '用量缺失', settled: '已核算', provisional: '待核销', conflicting: '用量冲突',
   length: '输出达上限', stop: '正常结束', tool_calls: '提议工具', incomplete_arguments: '工具参数残缺', no_finish: '缺结束标记',
   'tool.started': '工具开始', 'tool.finished': '工具回执', 'approval.requested': '等待审批', 'approval.resolved': '审批结束',
@@ -48,6 +51,7 @@ export function rowSummary(row: TraceRow) {
   const ms = (n: unknown) => typeof n === 'number' ? numberText(n) + ' ms' : '';
   const brief = (() => {
     switch (row.kind) {
+      case 'transport.blocked': return [v['reason'], v['bytes'] != null ? String(v['bytes']) + ' B' : ''];
       case 'transport.forwarded': return [v['bytes'] != null ? String(v['bytes']) + ' B' : '', v['transform']];
       case 'transport.dispatched': return [v['bytes'] != null ? String(v['bytes']) + ' B' : '', v['retryOf'] ? '重发' : ''];
       case 'transport.headers': return ['HTTP ' + String(v['status']), ms(v['elapsedMs'])];
@@ -72,7 +76,7 @@ export function rowSummary(row: TraceRow) {
   const alert = !!v['issue'] || v['finish'] === 'length' || v['error'] === true || v['decision'] === 'denied'
     || ['failed', 'interrupted'].includes(String(v['status'])) || v['outcome'] === 'threw' || v['stage'] === 'restore_conflict'
     || ['provisional', 'conflicting', 'missing'].includes(String(v['usageState'])) || row.kind === 'capture.gap'
-    || row.kind === 'transport.failure' || row.kind === 'session.resume' || v['transcriptSyntax'] === true
+    || row.kind === 'transport.blocked' || row.kind === 'transport.failure' || row.kind === 'session.resume' || v['transcriptSyntax'] === true
     || v['stage'] === 'shrink_check' && v['shrinks'] === false;
   return { name: kinds[row.kind] ?? row.kind, brief: brief.map(label).filter(Boolean).join(' · '), alert };
 }

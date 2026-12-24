@@ -269,3 +269,26 @@ test('two writes of equal size remain distinct even with indistinguishable recei
   assert.deepEqual(d.anomalies.find(a => a.code === 'same_size_new_version').evidence, [v1.seq]);
   assert.equal(diagnose(b, v2.proposal).files[0].versions.length, 1);
 });
+
+test('rejected SDK input proves neither tag delivery nor absence in any model context', () => {
+  const b = sample([hit, hit, hit, hit]);
+  const [r, a, d, f] = b.events;
+  for (const e of [a, d, f]) { e.modelCallId = r.modelCallId; e.attemptId = ref(72); }
+  a.kind = 'provider.attempted';
+  d.kind = 'transport.dispatched';
+  d.fields.format = 'chat_completions';
+  d.fields.bytes = 700;
+  d.dispatchId = f.dispatchId = ref(71);
+  f.kind = 'transport.blocked';
+  f.fields = { reason: 'request_limit', bytes: 700 };
+  const observed = diagnose(b);
+  const q = observed.requests[0];
+  assert.equal(q.origin, 'blocked');
+  assert.deepEqual(q.visible, []);
+  assert.deepEqual(q.unavailable, ['CHECK']);
+  assert.equal(q.tries[0].dispatches[0].sdkBytes, 700);
+  assert.equal(q.tries[0].dispatches[0].bytes, null);
+  assert.equal(observed.workload.peakBytes, null);
+  assert.equal(observed.anomalies[0].code, 'local_block');
+  assert.equal(diagnose(b, d.traceSeq).requests[0].origin, 'sdk');
+});

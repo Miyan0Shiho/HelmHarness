@@ -31,7 +31,7 @@ const defaultRetention = { perSession: 64 * MiB, total: 1024 * MiB, metadataDays
 const maxRowBytes = 512 * 1024;
 const maxExportBytes = 72 * MiB;
 const boundaries = new Set<TraceKind>([
-  'model.requested', 'transport.dispatched', 'transport.forwarded', 'transport.headers', 'transport.failure',
+  'model.requested', 'transport.dispatched', 'transport.forwarded', 'transport.blocked', 'transport.headers', 'transport.failure',
   'provider.progress', 'usage.observed', 'provider.finished', 'tool.executing', 'tool.returned',
   'tool.effect', 'session.opened', 'session.forked', 'memory.updated', 'capture.gap',
 ]);
@@ -50,7 +50,7 @@ function shrink(kind: TraceKind, fields: TraceFields): TraceFields {
   // Keep metering when a manifest is too large. Never slice JSON or a raw tool argument.
   const kept: Record<string, TraceFields[string]> = { manifestOmitted: true };
   for (const name of ['model', 'segment', 'reserve', 'bytes', 'retryOf', 'retryOfIndex', 'dispatchIndex',
-    'dispatches', 'status', 'issue', 'usageState', 'usage', 'finish', 'errorCode', 'validTerminal', 'elapsedMs',
+    'dispatches', 'blocks', 'lastBlocked', 'status', 'issue', 'usageState', 'usage', 'finish', 'errorCode', 'validTerminal', 'elapsedMs',
     'price', 'route', 'dispatchedAt', 'type', 'tool', 'call', 'error', 'outcome', 'stage', 'decision', 'replaced', 'terminal']) {
     if (fields[name] !== undefined) kept[name] = fields[name];
   }

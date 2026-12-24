@@ -144,23 +144,41 @@ export function guardedProvider(options: {
 }): Provider {
   const { budget, calls, allowed, workspace, key, transport } = options;
   const transportFor = (observer?: TransportObserver): Transport => async (input, init) => {
+    function block(reason: Parameters<NonNullable<TransportObserver['blocked']>>[0], bytes?: number) {
+      try { observer?.blocked?.(reason, bytes); }
+      catch { /* preserve the original admission error even when diagnostics fail */ }
+    }
     const url = input instanceof Request ? input.url : input.toString();
     if (url !== origin + '/chat/completions' || init?.method !== 'POST' || typeof init.body !== 'string') {
+      block('unexpected_endpoint');
       return budget.stop('unexpected_endpoint');
     }
     // Temporary directory names can include the account name. Never forward ambient SDK headers.
     const body = projectBody(init.body, workspace);
     if (body.includes(key) || body.includes(JSON.stringify(homedir()).slice(1, -1))
         || body.includes(homedir().replaceAll('\\', '/'))) {
+      block('private_input');
       budget.stop('private_input');
     }
-    if (Buffer.byteLength(body) > budget.profile.bytes) budget.stop('body_limit');
-    const { names, sizes } = stats(body, budget.profile.outputTokens);
-    if (names.some(name => !allowed.includes(name))) budget.stop('unexpected_tool');
-    budget.admit(calls.length, options.taskId);
+    const bytes = Buffer.byteLength(body);
+    if (bytes > budget.profile.bytes) {
+      block('body_limit', bytes);
+      budget.stop('body_limit');
+    }
+    let shape;
+    try { shape = stats(body, budget.profile.outputTokens); }
+    catch (error) { block('invalid_shape', bytes); throw error; }
+    const { names, sizes } = shape;
+    if (names.some(name => !allowed.includes(name))) {
+      block('unexpected_tool', bytes);
+      budget.stop('unexpected_tool');
+    }
+    try { budget.admit(calls.length, options.taskId); }
+    catch (error) { block('request_limit', bytes); throw error; }
     const call: Call = { ...sizes, status: null, elapsedMs: 0, usage: null, estimatedPeakCny: null };
     calls.push(call);
-    options.onAttempt?.();
+    try { options.onAttempt?.(); }
+    catch (error) { block('accounting_error', bytes); throw error; }
     const started = Date.now();
     try {
       try {

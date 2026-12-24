@@ -267,6 +267,40 @@ function compareCase(id, label, d, c, bundle) {
       check('opaque counter', last.usage.reasoningTokens, last.usage.completionTokens);
       check('incomplete business result', d.runs.at(-1).error, 'INCOMPLETE_RESPONSE');
     }
+  } else if (label.startsWith('transport-')) {
+    const a = q[0].tries[0], layer = d.workload.dispatches, { overall } = bundle.overview;
+    const reason = { shape: 'invalid_shape', accounting: 'accounting_error' }[c.mode] ?? c.blocked;
+    const denied = c.guarded && !c.attempts.length;
+    const streamCut = c.mode === 'after-usage', conflict = c.mode === 'conflict';
+    const expectedState = !c.attempts.length ? 'notDispatched' : streamCut ? 'provisional' : conflict ? 'conflicting'
+      : c.failed || c.mode === 'no-usage' ? 'missing' : 'settled';
+    check('single request', t.modelCalls, 1);
+    check('single attempt', t.attempts, 1);
+    check('SDK sends', t.dispatches, c.attempts.length + Number(denied));
+    check('SDK retries', layer.sdkRetries, Math.max(0, c.attempts.length - 1));
+    check('blocked by wrapper', layer.blocked, Number(denied));
+    check('indexed refusals', overall.blockedDispatches, layer.blocked);
+    check('forwarded', layer.forwarded, c.guarded ? c.attempts.length : 0);
+    check('injected', layer.replayed, layer.forwarded);
+    check('indexed forwards', overall.forwardedDispatches, layer.forwarded);
+    check('indexed replays', overall.replayedDispatches, layer.replayed);
+    check('unresolved sends', overall.unresolvedDispatches, Math.max(0, c.attempts.length - 1));
+    check('transmitted bytes', a.dispatches.flatMap(x => x.bytes == null ? [] : [x.bytes]), c.attempts);
+    check('HTTP statuses', a.dispatches.flatMap(x => x.status == null ? [] : [x.status]), c.statuses);
+    check('refusal', a.dispatches[0]?.reason ?? null, denied ? reason : null);
+    if (c.mode === '32001') check('guarded size', a.dispatches[0].checkedBytes, 32001);
+    if (!c.attempts.length) {
+      check('no upstream inputs', q[0].origin, 'blocked');
+      check('no remote failure', bundle.events.some(e => e.kind === 'transport.failure'), false);
+      check('refusal stage', a.issue, denied ? 'guard_blocked' : 'preflight');
+    }
+    check('usage state', a.state, expectedState);
+    check('usage count', overall[expectedState], 1);
+    check('terminal', a.terminal, c.signals.includes('turn'));
+    check('settled once', t.totalTokens, expectedState === 'settled' ? 123 : 0);
+    check('last provisional', t.provisionalTokens, streamCut ? 123 : 0);
+    check('isolated transports', overall.priced, expectedState === 'settled' && c.guarded ? 1 : 0);
+    check('no predicted charge outside controlled route', overall.injectedPrices, overall.priced);
   } else if (label.startsWith('fork-')) {
     check('inherited', d.inherited);
     check('no new requests', t.attempts, c.additionalRequests);

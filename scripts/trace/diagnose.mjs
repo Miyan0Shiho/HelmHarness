@@ -236,9 +236,13 @@ function makeRequests(events, reader) {
     const wire = connected.filter(e => e.kind === 'transport.dispatched');
     const lastDispatch = wire.at(-1);
     const forwarded = connected.find(e => e.kind === 'transport.forwarded' && eq(e.dispatchId, lastDispatch?.dispatchId));
+    const blocked = !forwarded && (lastDispatch
+      ? connected.some(e => e.kind === 'transport.blocked' && eq(e.dispatchId, lastDispatch.dispatchId))
+        && !connected.some(e => e.kind === 'transport.headers' && eq(e.dispatchId, lastDispatch.dispatchId))
+      : connected.some(e => e.kind === 'provider.finished' && e.fields.usageState === 'notDispatched'));
     const last = forwarded ?? lastDispatch;
     const sent = last && last.fields.format === 'chat_completions' ? reader.scan(messageParts(last)) : null;
-    const scan = last ? sent ?? reader.scan([]) : projected;
+    const scan = blocked ? reader.scan([]) : last ? sent ?? reader.scan([]) : projected;
     const unavailable = labels.filter(label => !scan.membership.has(label) && !scan.visible.includes(label));
     const starts = connected.filter(e => e.kind === 'provider.attempted');
     const tries = starts.map(start => {
@@ -252,15 +256,18 @@ function makeRequests(events, reader) {
       const dispatches = entries.filter(x => x.kind === 'transport.dispatched').map(d => {
         const response = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.headers');
         const effective = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.forwarded');
+        const refusal = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.blocked');
+        const rejected = refusal && !effective && !response;
         const payload = (effective ?? d).fields;
         const observed = reader.scan(messageParts(effective ?? d));
         return { seq: seq(d), id: d.dispatchId, header: seq(response), status: fields(response).status ?? null,
           sdkBytes: d.fields.bytes ?? null, forwarded: seq(effective),
-          bytes: payload.bytes ?? null, route: payload.route ?? null, retryOf: payload.retryOf,
-          effort: payload.effort, maxOutput: payload.maxOutputTokens, visible: observed.visible,
+          blocked: seq(refusal), reason: fields(refusal).reason ?? null, checkedBytes: fields(refusal).bytes ?? null,
+          bytes: rejected ? null : payload.bytes ?? null, route: rejected ? 'blocked' : payload.route ?? null, retryOf: d.fields.retryOf,
+          effort: payload.effort, maxOutput: payload.maxOutputTokens, visible: rejected ? [] : observed.visible,
           transform: effective?.fields.transform ?? null,
           encoding: compareBoundary(row, d, true), forwarding: compareBoundary(d, effective, false),
-          model: payload.model, matchedMarkers: payload.format === 'chat_completions'
+          model: payload.model, matchedMarkers: !rejected && payload.format === 'chat_completions'
             ? JSON.stringify(observed.visible) === JSON.stringify(projected.visible) : null };
       });
       return { seq: seq(start), end: seq(end), id: start.attemptId, dispatches,
@@ -277,7 +284,7 @@ function makeRequests(events, reader) {
           firstToolMs: sample.firstToolMs, contentChars: sample.contentChars, opaqueChars: sample.opaqueChars },
         output: reader.tags(v.output?.content), outputVersion: v.output?.content?.version };
     });
-    const origin = forwarded ? 'forwarded' : last ? 'sdk' : 'projection';
+    const origin = blocked ? 'blocked' : forwarded ? 'forwarded' : last ? 'sdk' : 'projection';
     const item = {
       q, seq: seq(row), run: row.runId, step: row.step, purpose: row.purpose,
       compaction: row.compactionId, segment: row.fields.segment ?? null, origin, messages: row.fields.messages?.length ?? null,
@@ -287,7 +294,7 @@ function makeRequests(events, reader) {
     };
     outputs.push(item);
     // Version matches remain useful without opt-in text or labels.
-    const parts = (last && !sent ? [] : messageParts(last ?? row)).filter(p => p.content?.version);
+    const parts = (blocked || last && !sent ? [] : messageParts(last ?? row)).filter(p => p.content?.version);
     scans.set(q, { ...scan, projected, parts });
     lookup.set(row.modelCallId, item);
   }
@@ -427,7 +434,7 @@ function summariesOf(events, reader, requests, scans, lookup, actions) {
         if (a && candidates.every(item => item === a)) argumentOnly.push({
           label, call: a.call, proposal: a.seq, decision: a.approval, decisionSeq: a.resolved, entered: a.entered,
           disposition: a.execution, q: request.q, seq: request.seq, segmentSeq: seq(row), positions: hits.map(h => h.start),
-          projectionOnly: request.origin === 'projection',
+          projectionOnly: request.origin === 'projection' || request.origin === 'blocked',
         });
       }
     }
@@ -597,7 +604,7 @@ function workload(requests, actions, repeats, budgets, runs, totals, overview, p
     peakBytes: peak ? { q: peak.q, seq: peak.forwarded ?? peak.seq, bytes: peak.bytes } : null,
     peakSettledPrompt: reported, peakProjection: pressure ? { seq: pressure.seq, projected: pressure.projected,
       available: pressure.available, action: pressure.action } : null,
-    dispatches: { replayed, forwarded: count(sends, d => d.forwarded != null),
+    dispatches: { replayed, blocked: count(sends, d => d.blocked != null), forwarded: count(sends, d => d.forwarded != null),
       measured: count(sends, d => d.bytes != null), sdkRetries: count(sends, d => d.retryOf != null),
       runtimeRetries: count(attempts, t => t.retryOfIndex != null) },
     reads: { executions: reading.length, comparable: readsWithKey.length, repeats: repeats.length,
@@ -765,7 +772,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     const v = row.fields;
     if (row.kind === 'capture.gap') flag('capture_gap', seq(row));
     if (row.kind === 'provider.finished') {
-      if (v.issue) flag('provider_' + v.issue, seq(row));
+      if (v.issue && v.issue !== 'guard_blocked') flag('provider_' + v.issue, seq(row));
       if (v.finish === 'length') flag('output_limit', seq(row));
       if (v.usageState === 'conflicting') flag('usage_conflict', seq(row));
       if (v.usageState === 'missing' && v.dispatches > 0) flag('missing_usage', seq(row));
@@ -776,6 +783,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       flag('interrupted_attempt', attempt.lastObservation ?? attempt.dispatches.at(-1)?.header ?? attempt.seq, [q.seq, attempt.seq]);
   }
   for (const q of requests) for (const attempt of q.tries) for (const d of attempt.dispatches) {
+    if (d.blocked) flag(d.forwarded || d.header ? 'conflicting_block' : 'local_block', d.blocked, [d.seq, d.forwarded, d.header]);
     const f = d.forwarding;
     if (f && ['changed', 'count_changed'].includes(f.state)) {
       const expected = d.transform === 'workspace_normalized' && f.state === 'changed'

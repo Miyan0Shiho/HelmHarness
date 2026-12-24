@@ -25,7 +25,7 @@ function Ledger({ view }: { view: TraceOverview }) {
         <div>{numberText(m.promptTokens)} 输入 · {numberText(m.completionTokens)} 输出</div>
       </div>
       <div className="hh-trace-grid">
-        <div className="hh-trace-head"><span>用途</span><span>逻辑</span><span>尝试</span><span>派发</span><span>终态</span><span>核算</span></div>
+        <div className="hh-trace-head"><span>用途</span><span>逻辑</span><span>尝试</span><span>SDK 派发</span><span>终态</span><span>核算</span></div>
         {(Object.keys(purposes) as (keyof typeof purposes)[]).map(key => {
           const a = view.purposes[key];
           return <div key={key} title={numberText(a.totalTokens) + ' Token'}>
@@ -34,6 +34,9 @@ function Ledger({ view }: { view: TraceOverview }) {
           </div>;
         })}
       </div>
+      {(m.forwardedDispatches > 0 || m.blockedDispatches > 0) &&
+        <p>已观测转交 {m.forwardedDispatches} 次，含本地回放 {m.replayedDispatches} 次。转交前拦截 {m.blockedDispatches} 次。</p>}
+      {m.replayedDispatches > 0 && <p className="hh-trace-muted">回放的用量和估价仅供对照，未产生 API 费用。</p>}
       <p>已计价 {m.priced ?? 0} / {m.settled} 次　{comparison(m)}</p>
       {m.priced > 0 && <p className="hh-trace-muted">按派发时段的公开价估算{m.injectedPrices ? '，含自定义传输' : ''}。实际费用以账单为准。</p>}
       {unknown.length > 0 && <p className="hh-trace-warning" role="status">{unknown.join(' · ')}。已知用量无法确定总费用。</p>}

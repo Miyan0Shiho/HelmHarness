@@ -6,7 +6,7 @@ export interface TraceFields { readonly [name: string]: TraceField }
 export type TraceKind =
   | 'session.opened' | 'session.forked' | 'session.resume' | 'request.duplicate'
   | 'context.sources' | 'context.budget' | 'context.compaction' | 'context.segment'
-  | 'model.requested' | 'provider.attempted' | 'transport.dispatched' | 'transport.forwarded' | 'transport.headers'
+  | 'model.requested' | 'provider.attempted' | 'transport.dispatched' | 'transport.forwarded' | 'transport.blocked' | 'transport.headers'
   | 'transport.failure' | 'provider.progress' | 'usage.observed' | 'provider.finished'
   | 'tool.decision' | 'tool.executing' | 'tool.returned' | 'tool.effect'
   | 'journal.link' | 'control.changed' | 'hook.finished' | 'memory.updated' | 'capture.gap';
@@ -37,6 +37,9 @@ export interface TraceMeter {
   readonly modelCalls: number;
   readonly attempts: number;
   readonly dispatches: number;
+  readonly blockedDispatches: number;
+  readonly forwardedDispatches: number;
+  readonly replayedDispatches: number;
   readonly terminals: number;
   readonly retries: number;
   readonly sdkRetries: number;

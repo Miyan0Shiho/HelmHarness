@@ -34,11 +34,17 @@ export function observe(port: DiagnosticPort | undefined, scope: TraceScope, kin
   try { port.record(scope, kind, fields); } catch { /* side channel only */ }
 }
 
+export const transportBlockReasons = [
+  'body_limit', 'private_input', 'unexpected_endpoint', 'unexpected_tool', 'invalid_shape', 'request_limit', 'accounting_error',
+] as const;
+
 /** Scoped to one stream invocation. Never attach to a serializable ProviderRequest. */
 export interface TransportObserver {
   dispatch(body: unknown, route?: 'official' | 'official_injected' | 'custom'): void;
   /** Optional last-mile observation after a trusted wrapper rewrites the SDK body. */
   forwarded?(body: string, route: 'guarded' | 'replay', transform?: 'unchanged' | 'workspace_normalized'): void;
+  /** Only the transport wrapper itself can prove that a dispatch did not reach its upstream. */
+  blocked?(reason: typeof transportBlockReasons[number], bytes?: number): void;
   headers(status: number): void;
   failed(aborted: boolean): void;
   frame(): void;
@@ -46,7 +52,7 @@ export interface TransportObserver {
   issue(stage: ProtocolIssue): void;
 }
 
-export type ProtocolIssue = 'preflight' | 'http' | 'invalid_frame' | 'after_finish'
+export type ProtocolIssue = 'preflight' | 'guard_blocked' | 'http' | 'invalid_frame' | 'after_finish'
   | 'tool_delta' | 'incomplete_arguments' | 'missing_arguments' | 'missing_tool_id'
   | 'missing_tool_name' | 'no_finish' | 'finish_conflict' | 'invalid_terminal' | 'stream'
   | 'missing_terminal' | 'multiple_terminals' | 'invalid_usage' | 'cancelled' | 'timeout' | 'network';
