@@ -47,6 +47,7 @@ export function describeRequest(
   return {
     model: e.model(request.model),
     instructions: e.text('instructions', request.instructions),
+    nonBlankInstructions: request.instructions.trim().length > 0,
     messages: request.messages.map((m) => describeMessage(e, m, internal)),
     tools: request.tools.map((tool) => ({ tool: e.tool(tool.name), schema: e.ref(JSON.stringify(tool)) })),
   };
@@ -85,6 +86,8 @@ export function describeWire(e: EvidenceEncoder, body: unknown): TraceFields {
       const reasoning = str(row.reasoning_content);
       return {
         role,
+        contentKind: row.content === null ? 'null' : typeof row.content === 'string' ? 'text'
+          : Array.isArray(row.content) ? 'parts' : 'missing',
         ...(typeof row.content === 'string'
           ? { content: e.text('schema', row.content) }
           : { parts: list(row.content).map((item) => {

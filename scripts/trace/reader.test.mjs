@@ -179,3 +179,53 @@ test('HTML compiles untrusted content as inert data and authorises only the loca
     assert.ok(html.includes(m[1] + "-src 'sha256-" + hash(m[2]) + "'"));
   assert.equal((html.match(/<script/g) ?? []).length, 2);
 });
+
+test('same marker set with a different first message never becomes a verified forwarding match', () => {
+  const b = sample([hit, hit, hit, hit]);
+  const [r, a, d, f] = b.events;
+  for (const e of [a, d, f]) { e.modelCallId = r.modelCallId; e.attemptId = ref(72); }
+  a.kind = 'provider.attempted';
+  d.kind = 'transport.dispatched';
+  f.kind = 'transport.forwarded';
+  for (const e of [d, f]) {
+    e.fields.format = 'chat_completions';
+    e.dispatchId = ref(71);
+    e.fields.bytes = 700;
+    e.fields.messages.unshift({ role: 'system', content: miss });
+  }
+  r.fields.instructions = miss;
+  f.fields.transform = 'unchanged';
+  f.fields.messages[0] = { role: 'system', content: { ...miss, version: ref(73) } };
+  const observed = diagnose(b);
+  const sent = observed.requests[0].tries[0].dispatches[0];
+  assert.equal(sent.matchedMarkers, true);
+  assert.equal(sent.encoding.state, 'same_observed');
+  assert.deepEqual(sent.forwarding.changes, [{ index: 0, role: 'system', parts: ['content'] }]);
+  assert.equal(observed.anomalies[0].code, 'forwarding_conflict');
+  assert.deepEqual(diagnose(b, d.traceSeq).anomalies, []);
+  f.fields.transform = 'workspace_normalized';
+  assert.deepEqual(diagnose(b).anomalies, []);
+  f.fields.messages.pop();
+  assert.equal(diagnose(b).requests[0].tries[0].dispatches[0].forwarding.state, 'count_changed');
+  assert.equal(diagnose(b).anomalies[0].code, 'forwarding_conflict');
+});
+
+test('identical history versions require a matching position and a complete prefix', () => {
+  const b = sample([hit, hit, hit, hit]);
+  const [u, v, budget, r] = b.events;
+  for (const e of [u, v]) {
+    e.kind = 'journal.link';
+    e.fields = { type: 'message.user', role: 'user', content: hit };
+  }
+  budget.kind = 'context.budget';
+  budget.step = r.step;
+  budget.fields = { historyRange: [0, 2], historyCandidates: 2, countProjected: 2 };
+  r.fields.messages.push({ role: 'user', content: hit });
+  const before = diagnose(b).requests[0].inputs;
+  assert.deepEqual(before.map(i => i.kind), ['journal_position', 'journal_position']);
+  assert.deepEqual(before.map(i => i.source), [1, 4]);
+  budget.fields.historyCandidates = 3;
+  const after = diagnose(b).requests[0].inputs;
+  assert.deepEqual(after.map(i => i.kind), ['ambiguous', 'ambiguous']);
+  assert.deepEqual(after.map(i => i.source), [null, null]);
+});

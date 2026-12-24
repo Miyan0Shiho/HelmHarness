@@ -130,6 +130,14 @@ function compareCase(id, label, d, c, bundle) {
     for (const [i, w] of c.wire.entries()) {
       const item = q[i], attempt = item.tries[0], sent = attempt.dispatches[0];
       check('boundary ' + (i + 1), sent.route, 'replay');
+      check('projection ordered ' + item.q, ['same_observed', 'normalized'].includes(sent.encoding.state));
+      check('specific source ' + item.q, item.inputs.every(src =>
+        ['instruction_render', 'request_instructions', 'summary_segment', 'journal_position', 'summary_envelope'].includes(src.kind)));
+      check('aligned message count ' + item.q, item.inputs.length, w.roles.length);
+      check('workspace filter ' + item.q, sent.transform, item.purpose === 'answer' ? 'workspace_normalized' : 'unchanged');
+      check('only system prompt changed ' + item.q, sent.forwarding.changes, item.purpose === 'answer'
+        ? [{ index: 0, role: 'system', parts: ['content'] }] : []);
+      check('tool versions ' + item.q, sent.forwarding.toolsMatch);
       check('purpose ' + (i + 1), item.purpose, w.purpose);
       check('bytes ' + (i + 1), sent.bytes, w.bytes);
       check('roles ' + (i + 1), events.get(item.wire).fields.messages.map(m => m.role), w.roles);

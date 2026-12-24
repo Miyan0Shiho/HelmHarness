@@ -26,6 +26,8 @@ const labels: Record<string, string> = {
   failed: '失败', interrupted: '中断', completed: '已完成', running: '进行中', cancelled: '已取消', awaiting_approval: '等待审批',
   delivery: '回执入库', permission: '权限', prepare: '准备参数', pre_hook: '执行前 Hook', approval: '审批',
   changed: '观察到变更', before: '变更前', restore_conflict: '恢复冲突', restore_applied: '已恢复', uncaptured: '未捕获',
+  summary_output: '摘要候选', shrink_check: '压缩前后估算', missing_arguments: '工具参数缺失',
+  workspace_normalized: '临时路径已替换', unchanged: '原样转发',
   render: '裁剪与拼接', segment: '摘要输入', submit: '提交', goal: '目标修订', question: '提问', sse: '事件连接',
 };
 function label(v: unknown) {
@@ -45,13 +47,19 @@ export function rowSummary(row: TraceRow) {
   const ms = (n: unknown) => typeof n === 'number' ? numberText(n) + ' ms' : '';
   const brief = (() => {
     switch (row.kind) {
-      case 'transport.forwarded':
+      case 'transport.forwarded': return [v['bytes'] != null ? String(v['bytes']) + ' B' : '', v['transform']];
       case 'transport.dispatched': return [v['bytes'] != null ? String(v['bytes']) + ' B' : '', v['retryOf'] ? '重发' : ''];
       case 'transport.headers': return ['HTTP ' + String(v['status']), ms(v['elapsedMs'])];
       case 'provider.finished': return [v['issue'] ?? v['finish'], v['usageState'], ms(v['elapsedMs'])];
       case 'tool.executing': return [v['tool'], v['batch'] ? '并行' : ''];
       case 'tool.returned': return [v['tool'], v['outcome'], ms(v['elapsedMs'])];
       case 'tool.decision': return [v['stage'], v['outcome'], v['returnToJournalMs'] != null ? '返回后 ' + ms(v['returnToJournalMs']) : ''];
+      case 'context.segment':
+        if (v['stage'] === 'shrink_check') return [v['stage'], String(v['before']) + ' → ' + String(v['after']),
+          v['shrinks'] === false ? '未缩小' : ''];
+        if (v['stage'] === 'summary_output') return [v['stage'],
+          v['transcriptSyntax'] ? '疑似仿写工具记录' : '', v['quoted'] ? '已转述' : ''];
+        return [v['stage'], v['reason']];
       case 'context.budget': return [v['action'], v['projectedInput'] != null
         ? String(v['projectedInput']) + ' / ' + String(v['availableInputTokens']) : ''];
       case 'control.changed': return [v['control'], v['action'] ?? v['stage'], v['reason']];
@@ -62,6 +70,7 @@ export function rowSummary(row: TraceRow) {
   const alert = !!v['issue'] || v['finish'] === 'length' || v['error'] === true || v['decision'] === 'denied'
     || ['failed', 'interrupted'].includes(String(v['status'])) || v['outcome'] === 'threw' || v['stage'] === 'restore_conflict'
     || ['provisional', 'conflicting', 'missing'].includes(String(v['usageState'])) || row.kind === 'capture.gap'
-    || row.kind === 'transport.failure' || row.kind === 'session.resume';
+    || row.kind === 'transport.failure' || row.kind === 'session.resume' || v['transcriptSyntax'] === true
+    || v['stage'] === 'shrink_check' && v['shrinks'] === false;
   return { name: kinds[row.kind] ?? row.kind, brief: brief.map(label).filter(Boolean).join(' · '), alert };
 }

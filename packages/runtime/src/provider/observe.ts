@@ -122,10 +122,11 @@ async function* stream(
         ...describeWire(e, body), route, dispatchedAt, dispatchIndex: dispatches - 1, retryOf, elapsedMs: elapsed(),
       }));
     },
-    forwarded(body, source) {
+    forwarded(body, source, transform) {
       if (!dispatch.dispatchId) return;
       observe(port, dispatch, 'transport.forwarded', e => ({
         ...describeWire(e, body), route: source, elapsedMs: elapsed(),
+        transform: transform === 'unchanged' || transform === 'workspace_normalized' ? transform : null,
       }));
     },
     headers(code) {

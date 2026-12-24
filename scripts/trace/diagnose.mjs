@@ -93,7 +93,136 @@ function messageParts(row) {
   return parts;
 }
 
+// Compare observable structure position by position. Identical marker sets can
+// hide a replacement, reordering or different tool argument. No text reconstruction.
+function structureChange(a, b) {
+  const changes = [];
+  if (a.role !== b.role) changes.push('role');
+  if (a.call !== b.call) changes.push('call');
+  if (a.content && b.content) {
+    if (!eq(a.content.version, b.content.version)) changes.push('content');
+  } else if (a.role === 'assistant' && a.content?.chars === 0 && b.contentKind === 'null') {
+    changes.push('empty_to_null');
+  } else if (a.content || b.content || a.blocks || b.blocks || a.contentKind !== b.contentKind) {
+    // Older versions did not distinguish null, absent or an empty list.
+    changes.push(a.role === 'assistant' && a.content?.chars === 0 && !b.contentKind && b.parts?.length === 0
+      ? 'empty_encoding_unknown' : 'shape');
+  } else {
+    const parts = m => (m.parts ?? []).map(p => [p.type, p.version ?? p.text?.version]);
+    if (JSON.stringify(parts(a)) !== JSON.stringify(parts(b))) changes.push('parts');
+  }
+  const calls = m => (m.calls ?? []).map(c => [c.tool, c.call, c.arguments?.version]);
+  if (JSON.stringify(calls(a)) !== JSON.stringify(calls(b))) changes.push('proposals');
+  if ((a.opaqueChars ?? 0) !== (b.opaqueChars ?? 0)) changes.push('opaque_length');
+  return changes;
+}
+function projectedMessages(row) {
+  const v = fields(row);
+  if (!Array.isArray(v.messages)) return null;
+  const include = v.nonBlankInstructions ?? (v.instructions?.chars > 0);
+  return include ? [{ role: 'system', content: v.instructions }, ...v.messages] : v.messages;
+}
+function compareBoundary(left, right, sdk) {
+  if (!left || !right) return null;
+  const a = sdk ? projectedMessages(left) : left.fields.messages;
+  const b = right.fields.messages;
+  const before = seq(left), after = seq(right);
+  if (!Array.isArray(a) || !Array.isArray(b)) return { before, after, state: 'unknown', changes: [] };
+  const tools = r => (r.fields.tools ?? []).map(t => sdk ? t.tool : [t.tool, t.version]);
+  const toolsMatch = !Array.isArray(left.fields.tools) || !Array.isArray(right.fields.tools)
+    ? null : JSON.stringify(tools(left)) === JSON.stringify(tools(right));
+  const changes = [];
+  const aligns = a.length === b.length;
+  if (aligns) for (let index = 0; index < a.length; index++) {
+    const parts = structureChange(a[index], b[index]);
+    if (parts.length) changes.push({ index, role: a[index].role, parts });
+  }
+  const alters = changes.some(item => item.parts.some(c => !['empty_to_null', 'empty_encoding_unknown'].includes(c)));
+  const state = !aligns ? 'count_changed' : alters || toolsMatch === false ? 'changed'
+    : changes.some(c => c.parts.includes('empty_encoding_unknown')) ? 'incomplete'
+      : changes.length ? 'normalized' : 'same_observed';
+  return { before, after, state, from: a.length, to: b.length, toolsMatch, changes };
+}
+
+function historyKey(m) {
+  if (!m.content?.version || !m.role) return null;
+  return JSON.stringify([m.role, m.content.version, m.call, (m.calls ?? []).map(c => [c.tool, c.call, c.arguments?.version]),
+    (m.blocks ?? []).map(b => [b.type, b.version])]);
+}
+// The history index is reliable only with a complete journal prefix of the declared
+// length and an exact observable match. A unique matching version is weaker evidence.
+function inputSources(row, index) {
+  const v = fields(row);
+  const msgs = projectedMessages(row);
+  if (!msgs) return [];
+  const answer = row.purpose === 'answer';
+  const sameStep = e => e.traceSeq < row.traceSeq && e.runId === row.runId && e.step === row.step;
+  const b = answer ? index.budgets.findLast(sameStep) : null;
+  const budget = fields(b);
+  const start = budget.historyRange?.[0];
+  const historyCount = budget.historyCandidates;
+  const instructions = index.instructions.findLast(sameStep);
+  const hookTail = fields(instructions).hookTail ?? [];
+  const prefix = msgs.length - v.messages.length;
+  const historySize = historyCount - start;
+  const summarySlot = budget.checkpoint && budget.summary?.chars ? 1 : 0;
+  const projected = budget.countProjected === v.messages.length &&
+    prefix + summarySlot + historySize + hookTail.length === msgs.length;
+  const exists = (s, m) => s && eq(s.version, m.content?.version);
+  return msgs.map((m, position) => {
+    const item = { position, role: m.role, version: m.content?.version, call: m.call };
+    const point = (kind, entry, extra = {}) => ({ ...item, kind, source: seq(entry), journal: entry?.journalSeq ?? null, ...extra });
+    const offset = position - prefix;
+    if (offset < 0) return exists(fields(instructions).rendered, m)
+      ? point('instruction_render', instructions) : point('request_instructions', row);
+    if (row.purpose === 'summary') {
+      const segment = index.segments.get(row.modelCallId);
+      return segment && segment.traceSeq < row.traceSeq ? point('summary_segment', segment) : point('unknown');
+    }
+    if (!answer) return point('unknown');
+    if (projected && offset === 0 && summarySlot && m.role === 'system') {
+      const installation = index.checkpoints.get(budget.checkpoint);
+      const envelope = installation && index.envelopes.get(installation.compactionId);
+      if (installation && installation.traceSeq < row.traceSeq && envelope && envelope.traceSeq < row.traceSeq
+        && exists(envelope.fields.envelope, m) && eq(installation.fields.summary?.version, budget.summary.version))
+        return point('summary_envelope', installation, { envelope: seq(envelope), budget: seq(b) });
+      return point('summary_slot', b);
+    }
+    const relative = offset - summarySlot;
+    if (projected && relative >= historySize) {
+      return exists(hookTail[relative - historySize], m) ? point('hook_tail', instructions) : point('unknown');
+    }
+    const key = historyKey(m);
+    const candidates = index.byVersion.get(key) ?? [];
+    if (projected && relative >= 0 && relative < historySize &&
+        index.history[historyCount - 1]?.traceSeq < row.traceSeq && !(index.history[historyCount]?.traceSeq < row.traceSeq)) {
+      const slot = start + relative;
+      const expected = index.history[slot];
+      if (key && expected && historyKey(expected.fields) === key)
+        return point('journal_position', expected, { history: slot, budget: seq(b) });
+    }
+    const prior = candidates.filter(c => c.traceSeq < row.traceSeq);
+    return prior.length === 1 ? point('unique_version', prior[0])
+      : point(prior.length ? 'ambiguous' : 'unknown', undefined, { candidates: prior.length });
+  });
+}
+function originIndex(events) {
+  const history = events.filter(r => r.kind === 'journal.link'
+    && ['message.user', 'message.assistant', 'tool.finished'].includes(r.fields.type));
+  const stage = type => events.filter(e => e.kind === 'context.segment' && e.fields.stage === type);
+  return {
+    history, byVersion: group(history, r => historyKey(r.fields)),
+    budgets: events.filter(e => e.kind === 'context.budget'),
+    instructions: events.filter(e => e.kind === 'context.sources'),
+    segments: new Map(stage('segment').map(e => [e.modelCallId, e])),
+    envelopes: new Map(stage('shrink_check').map(e => [e.compactionId, e])),
+    checkpoints: new Map(events.filter(e => e.kind === 'journal.link' && e.fields.type === 'compaction.completed')
+      .map(e => [e.fields.checkpoint, e])),
+  };
+}
+
 function makeRequests(events, reader) {
+  const origins = originIndex(events);
   const calls = group(events, row => row.modelCallId);
   const attempts = group(events, row => row.attemptId);
   const outputs = [], scans = new Map(), lookup = new Map();
@@ -126,7 +255,9 @@ function makeRequests(events, reader) {
           sdkBytes: d.fields.bytes ?? null, forwarded: seq(effective),
           bytes: payload.bytes ?? null, route: payload.route ?? null, retryOf: payload.retryOf,
           effort: payload.effort, maxOutput: payload.maxOutputTokens, visible: observed.visible,
-          model: payload.model, matchedProjection: payload.format === 'chat_completions'
+          transform: effective?.fields.transform ?? null,
+          encoding: compareBoundary(row, d, true), forwarding: compareBoundary(d, effective, false),
+          model: payload.model, matchedMarkers: payload.format === 'chat_completions'
             ? JSON.stringify(observed.visible) === JSON.stringify(projected.visible) : null };
       });
       return { seq: seq(start), end: seq(end), id: start.attemptId, dispatches,
@@ -144,7 +275,7 @@ function makeRequests(events, reader) {
     const item = {
       q, seq: seq(row), run: row.runId, step: row.step, purpose: row.purpose,
       compaction: row.compactionId, segment: row.fields.segment ?? null, origin, messages: row.fields.messages?.length ?? null,
-      tries, visible: scan.visible, unavailable, instructions: reader.tags(row.fields.instructions),
+      inputs: inputSources(row, origins), tries, visible: scan.visible, unavailable, instructions: reader.tags(row.fields.instructions),
       wire: seq(last), userInput: (row.fields.messages ?? []).filter(x => x.role === 'user').map(x => x.content?.version),
       output: tries.at(-1)?.output ?? [], outputVersion: tries.at(-1)?.outputVersion ?? null,
     };
@@ -359,7 +490,8 @@ function markerHistory(reader, requests, scans, clips, actions, summaries) {
         const prior = (receipts.get(m.call) ?? []).filter(a => a.observedAt && a.observedAt < r.seq &&
           (a.content === m.version || a.proposedVersion === m.version));
         const from = prior.length === 1 ? prior[0] : null;
-        const summary = summaries.find(s => s.terminal < r.seq && eq(s.summaryVersion, m.version));
+        const summary = m.role !== 'system' ? undefined : summaries.find(s => s.replaced && s.terminal < r.seq
+          && eq(s.size?.envelope, m.version));
         return { role: m.role, index: m.index, at: m.start, fromSeq: from
           ? m.role === 'arguments' ? from.seq : from.observedAt : summary?.terminal ?? null,
           journal: from ? m.role === 'arguments' ? from.journal : from.journalResult : null };
@@ -502,6 +634,15 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       if (v.usageState === 'conflicting') flag('usage_conflict', seq(row));
       if (v.usageState === 'missing' && v.dispatches > 0) flag('missing_usage', seq(row));
     }
+  }
+  for (const q of requests) for (const attempt of q.tries) for (const d of attempt.dispatches) {
+    const f = d.forwarding;
+    if (f && ['changed', 'count_changed'].includes(f.state)) {
+      const expected = d.transform === 'workspace_normalized' && f.state === 'changed'
+        && f.changes.every(c => c.parts.every(p => ['content', 'parts', 'proposals', 'opaque_length'].includes(p)));
+      if (!expected) flag(d.transform != null ? 'forwarding_conflict' : 'forwarded_input_changed', f.after, [f.before]);
+    }
+    if (d.encoding?.state === 'count_changed') flag('sdk_message_count_changed', d.seq, [q.seq]);
   }
   for (const b of budgets) if (b.projected > b.available) {
     if (b.stage === 'before' && b.action === 'compact') continue;

@@ -34,6 +34,8 @@ test('the final sanitized body is tied to one SDK dispatch and conflicting mock 
       assert.equal(event.dispatchId, sent[i]!.dispatchId);
       assert.equal(event.fields['route'], 'replay');
       assert.ok(Number(event.fields['bytes']) <= Number(sent[i]!.fields['bytes']));
+      assert.equal(event.fields['transform'], Number(event.fields['bytes']) === Number(sent[i]!.fields['bytes'])
+        ? 'unchanged' : 'workspace_normalized');
     }
     checked = true;
   });

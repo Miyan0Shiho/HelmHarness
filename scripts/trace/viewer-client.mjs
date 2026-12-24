@@ -62,6 +62,15 @@ export function mount(frame, analyse) {
     'tool.effect': '文件与检查点', 'context.sources': '输入来源', 'context.budget': '预算评估',
     'context.compaction': '压缩计划', 'context.segment': '摘要分段', 'journal.link': '业务记录',
     'session.opened': '会话开始', 'session.resume': '重启恢复', 'request.duplicate': '重复提交', 'control.changed': '控制状态',
+    forwarded_input_changed: '转发输入变化，原因未记录', forwarding_conflict: '转发声明与实测不符',
+    sdk_message_count_changed: 'SDK 消息条数变化', instruction_render: '运行指令', request_instructions: '请求指令',
+    summary_segment: '摘要分段', journal_position: '历史位置和版本一致', summary_slot: '仅知摘要位置',
+    summary_envelope: '已安装摘要与封装版本一致', hook_tail: 'Hook 附加', unique_version: '唯一匹配版本',
+    ambiguous: '多个匹配版本', same_observed: '可比字段相符', normalized: '空白格式转换',
+    incomplete: '编码方式未记录', count_changed: '条数不同', workspace_normalized: '替换临时工作区路径',
+    unchanged: '守卫确认原样转发', empty_to_null: '空串转 null', empty_encoding_unknown: '空正文的编码未知',
+    role: '角色', content: '正文', proposals: '工具提案', call: '回执调用', parts: '内容块', shape: '格式',
+    opaque_length: '不透明部分长度', user: '用户', assistant: '助手', tool: '工具', system: '系统',
     before: '执行前', after: '执行后', fits: '足够', compact: '需压缩', changed: '变化',
     runtime: '运行时', capture_gap: '采集缺口', ledger_inconsistent: '统计对账不符', detail_unavailable: '详情不可用',
     catalog_unavailable: '字典不可用', tag_outside_scope: '范围外标记', redefined_marker: '标记含义冲突',
@@ -171,6 +180,15 @@ export function mount(frame, analyse) {
     }
     return box('压缩与证据区间', ...blocks);
   }
+  function boundaryView(d, name, transform) {
+    if (!d) return null;
+    const info = [row(link(d.before), '→', link(d.after), tag(tr(d.state), ['changed', 'count_changed'].includes(d.state) ? 'amber' : ''),
+      d.toolsMatch === false ? tag('工具清单不同', 'amber') : null, transform ? tag(tr(transform)) : null)];
+    if (d.state === 'count_changed') info.push(p('记录从 ' + d.from + ' 条变为 ' + d.to + ' 条，无法按位置直接比较。'));
+    for (const t of d.changes) info.push(line('消息 ' + (t.index + 1), row(tag(tr(t.role)), t.parts.map(x => tag(tr(x))))));
+    info.push(p('逐位置核对可比版本、角色、提案和长度。SDK 编码比较工具名称，转发再比较定义版本。标记相同不能证明内容完全相同。'));
+    return details(name + ' · ' + tr(d.state) + (transform ? ' · ' + tr(transform) : ''), ...info);
+  }
   function attemptView(a, i) {
     const v = a.usage;
     const s = a.stream;
@@ -189,7 +207,8 @@ export function mount(frame, analyse) {
         line('请求参数', row(tag(val(d.model)), tag(val(d.effort, '强度未知')), '输出上限 ' + fmt(d.maxOutput))),
         line('响应头', d.header ? row(link(d.header), 'HTTP ' + val(d.status)) : p('当前没有可核对的响应头。')));
       if (d.route === 'replay') info.push(p('这里的响应由本地样本提供。时延反映本机运行，Token 是随样本回放的计数。'));
-      if (d.matchedProjection === false) info.push(p('运行时投影与传输中的标记集合不同，请对照两条事件。'));
+      info.push(boundaryView(d.encoding, '投影到 SDK'), boundaryView(d.forwarding, 'SDK 到转发', d.transform));
+      if (d.matchedMarkers === false) info.push(p('运行时投影与传输中的标记集合不同，请对照两条事件。'));
     }
     if (s.frames != null) info.push(fields([['响应头耗时', ms(s.headersMs)], ['首帧', ms(s.firstFrameMs)],
       ['首个正文', ms(s.firstContentMs)], ['首个工具片段', ms(s.firstToolMs)], ['末帧', ms(s.lastFrameMs)],
@@ -234,7 +253,12 @@ export function mount(frame, analyse) {
         markers(q.visible, report.reviewed ? '本次未匹配标记。' : '未授权标记，无法判定具体内容。'),
         q.unavailable.length ? details('有 ' + q.unavailable.length + ' 个标记无法判定', markers(q.unavailable)) : null,
         p('这里只显示已审标记与已授权摘录。标记出现不能证明模型采纳了它。'),
-        details('按发送顺序看描述符与摘录', ...detailsOfMessages)),
+        details('逐条追溯投影来源', ...q.inputs.map(m =>
+          line('消息 ' + (m.position + 1), row(tag(tr(m.role)), tr(m.kind), m.source ? link(m.source) : null,
+            m.journal ? tag('J' + m.journal) : null, m.envelope ? row('系统消息', link(m.envelope)) : null,
+            m.budget ? row('预算', link(m.budget)) : null))),
+          p('历史位置匹配要求消息角色、正文、调用和内容块版本一致。唯一版本仅为候选。私有推理未参与版本比较。')),
+        details('按记录顺序看描述符与摘录', ...detailsOfMessages)),
       raw(q),
     ];
   }
@@ -335,6 +359,8 @@ export function mount(frame, analyse) {
   function anomalyView(x) {
     const rowData = lookup.get(x.seq);
     const notes = {
+      forwarded_input_changed: '同一派发在 SDK 和转发层的可比字段发生变化。旧导出没有记录转换原因，请分别检查两条输入。',
+      forwarding_conflict: '转发层声明与实际观测的差异不相符。',
       output_limit: '结束原因是 length。请核对用量、工具参数和是否产生了有效回复。',
       provider_missing_arguments: '收到工具片段但没有参数，需继续核对是否生成可执行提案。',
       removed_before_summary: '原始结果中的已审标记落在裁剪区间内。核对摘要的实际输入，其他来源可能仍包含相同内容。',

@@ -38,7 +38,7 @@ export function observe(port: DiagnosticPort | undefined, scope: TraceScope, kin
 export interface TransportObserver {
   dispatch(body: unknown, route?: 'official' | 'official_injected' | 'custom'): void;
   /** Optional last-mile observation after a trusted wrapper rewrites the SDK body. */
-  forwarded?(body: string, route: 'guarded' | 'replay'): void;
+  forwarded?(body: string, route: 'guarded' | 'replay', transform?: 'unchanged' | 'workspace_normalized'): void;
   headers(status: number): void;
   failed(aborted: boolean): void;
   frame(): void;

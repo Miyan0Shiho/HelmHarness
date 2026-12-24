@@ -163,7 +163,10 @@ export function guardedProvider(options: {
     options.onAttempt?.();
     const started = Date.now();
     try {
-      try { observer?.forwarded?.(body, budget.mode === 'real_model' ? 'guarded' : 'replay'); }
+      try {
+        observer?.forwarded?.(body, budget.mode === 'real_model' ? 'guarded' : 'replay',
+          body === init.body ? 'unchanged' : 'workspace_normalized');
+      }
       catch { /* a diagnostic failure must not change the budget guard */ }
       const response = await transport(url, {
         method: 'POST', body, redirect: 'error',
