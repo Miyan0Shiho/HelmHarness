@@ -340,6 +340,9 @@ export function mount(frame, analyse) {
       ...report.summaries.filter(s => s.requests.includes(q.q)).map(summaryView),
       budget.length ? box('输入预算 · 本地估算', ...budget.map(b => el(
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
+        b.correction ? line('历史估算修正', row(b.previousQ ? qLink(b.previousQ) : tag('缺少上次请求'),
+          '上次估计 ' + fmt(b.previousRaw) + '，实报 ' + fmt(b.previousActual) +
+          '。本次原估 ' + fmt(b.rawInput) + '，补入 ' + fmt(b.correction) + ' Token。')) : null,
         fields([['窗口', fmt(b.window)], ['预留输出', fmt(b.output)], ['剩余', fmt(b.headroom)],
           ['记忆', fmt(b.memory)], ['后置输入', fmt(b.tail)], ['不透明部分', fmt(b.opaque)]])))) : null,
       ...report.memoryJobs.filter(j => j.q === q.q).map(j => box('后台记忆的实际结果', memoryJob(j))),

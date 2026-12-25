@@ -146,7 +146,10 @@ export async function runStudy(plan, directory, gate) {
         toolInputAllowed: (name, args) => permittedTarget(name, args, paths, plan.outputs),
         trace: { review: grant(sessionId, expiresAt, plan) },
         runtimeConfig: { maxSteps: plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
-          ...(plan.systemPrompt ? { systemPrompt: plan.systemPrompt } : {}) },
+          ...(plan.calibrateInputTokens == null ? {} : { calibrateInputTokens: plan.calibrateInputTokens }),
+          ...(plan.systemPrompt ? { systemPrompt: plan.systemPrompt.replace(
+            /^Active workspace directory: \.$/m, () => 'Active workspace directory: ' + workspace,
+          ) } : {}) },
         memory: { initialConfig: { enabled: !!plan.note, use: !!plan.note, generate: false },
           environment: {}, modelFactory: () => null },
       });

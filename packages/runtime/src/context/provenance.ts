@@ -7,6 +7,7 @@ import { estimateMessagesTokens, estimateTokens } from '../internal/estimate.js'
 import type { InstructionPart } from '../ports/instructions.js';
 import type { CompactionPlan, CompactionPlanSuccess, RenderRanges } from './compaction.js';
 import { describeMessage } from './diagnostics.js';
+import type { Calibration } from './input-calibration.js';
 import type { SummarySegment } from './summary-budget.js';
 
 export interface StepInput {
@@ -53,6 +54,7 @@ export function noteBudget(
   port: DiagnosticPort | undefined, scope: TraceScope, stage: 'before' | 'after', budget: ContextBudgetSnapshot,
   history: readonly HistoryMessage[], checkpoint: CompactionCheckpoint | null, tail: readonly ModelMessage[],
   settings: { includeAllReasoning: boolean; imageTokensPerImage: number; memoryTokens: number },
+  calibration?: Calibration | null,
 ) {
   observe(port, scope, 'context.budget', (e) => {
     const cut = checkpoint?.cutIndex ?? 0;
@@ -68,6 +70,8 @@ export function noteBudget(
     const action = headroom >= 0 ? 'fits' : stage === 'after' || fixed >= budget.availableInputTokens ? 'reject' : 'compact';
     return {
       ...budget, stage, action, estimator: 'ascii4-wide-v1', headroom, opaqueEstimate,
+      ...(calibration ? { calibration: { ...calibration,
+        rawInput: projectedInput - calibration.correction, rawProjection: budget.projectionTokens - calibration.correction } } : {}),
       tailTokens, tailCounted: true, projectedInput, memoryTokens: settings.memoryTokens,
       includeAllReasoning: settings.includeAllReasoning, imageTokensPerImage: settings.imageTokensPerImage,
       historyRange: [cut, history.length], covered: [0, cut],

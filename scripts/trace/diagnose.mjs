@@ -970,6 +970,9 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     return { seq: seq(row), run: row.runId, step: row.step, stage: v.stage, action: v.action, input: v.inputTokens,
       available: v.availableInputTokens, projected: v.projectedInput, tail: v.tailTokens, opaque: v.opaqueEstimate, history: v.historyRange,
       tailCounted: v.tailCounted, memory: v.memoryTokens, headroom: v.headroom, q: answer?.q ?? null,
+      ...(v.calibration ? { correction: v.calibration.correction, rawInput: v.calibration.rawInput,
+        previousActual: v.calibration.previousActual, previousRaw: v.calibration.previousRaw,
+        previousQ: lookup.get(v.calibration.previousCallId)?.q ?? null } : {}),
       prior: v.checkpoint, window: v.contextWindowTokens, output: v.reservedOutputTokens };
   });
   const runs = [...group(business('run.status'), r => r.runId)].map(([run, entries]) => {

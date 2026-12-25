@@ -45,6 +45,7 @@ import {
 import { buildModelMessages, summaryMessage } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
 import { noteSummaryOutput, quoteTranscript } from './context/summary-evidence.js';
+import { InputCalibration, inputIdentity, promptReportsAgree, usablePromptCount } from './context/input-calibration.js';
 import { noteBudget, notePlan, noteRender, noteSegment, noteSources, type StepInput } from './context/provenance.js';
 import {
   estimateMessagesTokens,
@@ -87,6 +88,8 @@ export interface RuntimeConfigOverrides {
   readonly contextWindowTokens?: number;
   readonly reservedOutputTokens?: number;
   readonly contextSafetyMarginTokens?: number;
+  /** Use a previous prompt measurement on a matching, growing history (default for DeepSeek). */
+  readonly calibrateInputTokens?: boolean;
   readonly compaction?: Partial<CompactionConfig>;
 }
 
@@ -249,7 +252,7 @@ export class AgentRuntime {
   private readonly ids: IdFactory;
   private readonly config: RuntimeConfig;
   private readonly fitShortTails: boolean;
-  private tokenCalibration = 1;
+  private readonly calibration: InputCalibration | undefined;
 
   private readonly runs = new Map<string, ActiveRun>();
   private readonly activeBySession = new Map<string, ActiveRun>();
@@ -274,6 +277,8 @@ export class AgentRuntime {
     this.ids = deps.ids ?? systemIds;
     const overrides = deps.config ?? {};
     this.fitShortTails = overrides.compaction?.maxToolResultChars === undefined;
+    this.calibration = (overrides.calibrateInputTokens ?? (this.provider.id === 'deepseek-chat-completions'))
+      ? new InputCalibration() : undefined;
     const reservedOutputTokens = overrides.reservedOutputTokens ?? DEFAULT_RUNTIME_CONFIG.reservedOutputTokens;
     this.config = {
       model: overrides.model ?? DEFAULT_RUNTIME_CONFIG.model,
@@ -799,6 +804,8 @@ export class AgentRuntime {
         },
         { step, budget },
       );
+      this.calibration?.record(run.sessionId, checked.identity, history.length, turn.message, turn.callId,
+        checked.raw, checked.tailTokens, turn.actual);
       history.push(turn.message);
 
       if (turn.message.toolCalls.length === 0) {
@@ -839,7 +846,8 @@ export class AgentRuntime {
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
     input: StepInput,
-  ): Promise<{ checkpoint: CompactionCheckpoint | null; budget: ContextBudget }> {
+  ): Promise<{ checkpoint: CompactionCheckpoint | null; budget: ContextBudget; raw: ContextBudget;
+    identity: string; tailTokens: number }> {
     const { instructions, tail } = input;
     const tailTokens = estimateMessagesTokens(tail);
     const scope = { sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null, purpose: 'answer' as const };
@@ -848,9 +856,15 @@ export class AgentRuntime {
       memoryTokens: input.sources.reduce((total, part) =>
         part.kind === 'memory' && part.text && instructions.includes(part.text) ? total + estimateTokens(part.text) : total, 0),
     };
-    const budget = this.measureContextBudget(history, checkpoint, tools, instructions, tailTokens);
-    noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings);
-    if (budget.inputTokens <= budget.availableInputTokens) return { checkpoint, budget };
+    const layout = (c: CompactionCheckpoint | null) => this.calibration
+      ? inputIdentity(this.config.model, c?.checkpointId ?? null, instructions, tools, tail) : '';
+    const identity = layout(checkpoint);
+    const raw = this.measureContextBudget(history, checkpoint, tools, instructions, tailTokens);
+    const correction = this.calibration?.take(run.sessionId, identity, history, raw, tailTokens);
+    const budget = correction ? { ...raw, projectionTokens: raw.projectionTokens + correction.correction,
+      inputTokens: raw.inputTokens + correction.correction } : raw;
+    noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings, correction);
+    if (budget.inputTokens <= budget.availableInputTokens) return { checkpoint, budget, raw, identity, tailTokens };
 
     const availableProjectionTokens =
       budget.availableInputTokens - budget.instructionTokens - budget.toolTokens - tailTokens;
@@ -876,7 +890,7 @@ export class AgentRuntime {
         previousInputTokens: budget.inputTokens,
       });
     }
-    return { checkpoint: next, budget: after };
+    return { checkpoint: next, budget: after, raw: after, identity: layout(next), tailTokens };
   }
 
   /** Zero unless the provider declares image input for the selected model. */
@@ -1145,13 +1159,14 @@ export class AgentRuntime {
     run: ActiveRun,
     request: ProviderRequest,
     telemetry: { readonly step: number; readonly budget: ContextBudget },
-  ): Promise<{ readonly message: AssistantMessage }> {
+  ): Promise<{ readonly message: AssistantMessage; readonly callId: string; readonly actual: number | null }> {
     const modelCallId = randomUUID();
     run.currentCallId = modelCallId;
     for (let attempt = 0; ; attempt += 1) {
       const startedAt = this.clock.now();
       let terminal: AssistantMessage | null = null;
       let usage: import('./domain/messages.js').TokenUsage | null = null;
+      let inconsistent = false;
       let emittedOutput = false;
       const iterator = observeModel(this.diagnostics, {
         sessionId: run.sessionId, runId: run.runId, step: telemetry.step, purpose: 'answer',
@@ -1194,6 +1209,7 @@ export class AgentRuntime {
               emittedOutput = true;
               break;
             case 'usage':
+              if (usage && !promptReportsAgree(usage, event.usage)) inconsistent = true;
               usage = event.usage;
               break;
             case 'turn':
@@ -1201,7 +1217,10 @@ export class AgentRuntime {
                 throw new ProviderError('provider_protocol', 'Provider emitted more than one terminal turn');
               }
               terminal = assertAssistantMessage(event.message);
-              if (event.usage !== null) usage = event.usage;
+              if (event.usage !== null) {
+                if (usage && !promptReportsAgree(usage, event.usage)) inconsistent = true;
+                usage = event.usage;
+              }
               break;
           }
         }
@@ -1239,14 +1258,6 @@ export class AgentRuntime {
         throw new ProviderError('provider_protocol', 'Provider stream ended without a terminal turn');
       }
 
-      // Online calibration from provider-reported prompt tokens
-      if (usage !== null && usage.promptTokens > 0 && telemetry.budget.inputTokens > 0) {
-        const ratio = usage.promptTokens / telemetry.budget.inputTokens;
-        if (Number.isFinite(ratio) && ratio > 0.2 && ratio < 4) {
-          this.tokenCalibration = Math.max(0.85, Math.min(2.0, this.tokenCalibration * 0.7 + ratio * 0.3));
-        }
-      }
-
       const latencyMs = Math.max(0, this.clock.now() - startedAt);
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
@@ -1259,7 +1270,7 @@ export class AgentRuntime {
         message: terminal,
         usage,
       });
-      return { message: terminal };
+      return { message: terminal, callId: modelCallId, actual: inconsistent ? null : usablePromptCount(usage) };
     }
   }
 

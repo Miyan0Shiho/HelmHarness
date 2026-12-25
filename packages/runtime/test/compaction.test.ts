@@ -86,6 +86,23 @@ const conversation: HistoryMessage[] = [
 ];
 
 describe('context compaction', () => {
+  it.each([true, false])('applies measured pressure before sending the second request (calibration %s)', async enabled => {
+    const { runtime, provider } = setup({ systemPrompt: 's', contextWindowTokens: 1000, reservedOutputTokens: 260,
+      contextSafetyMarginTokens: 40, calibrateInputTokens: enabled,
+      compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 1 } });
+    const usage = { promptTokens: 640, completionTokens: 5, totalTokens: 645 };
+    provider.enqueueEvents([{ type: 'usage', usage }, ...textEvents('done')]);
+    if (enabled) provider.enqueueEvents(textEvents('Summary of the earlier task.'));
+    provider.enqueueEvents(textEvents('end'));
+    for (const [requestId, text] of [['a', 'A'.repeat(1600)], ['b', 'B'.repeat(360)]] as const) {
+      const result = await (await runtime.submit({ sessionId: 'cal', requestId, text })).done;
+      expect(result.status).toBe('completed');
+    }
+    expect(provider.requests).toHaveLength(enabled ? 3 : 2);
+    expect(provider.requests.at(-1)?.messages.at(-1)?.content).toBe('B'.repeat(360));
+    expect(provider.requests.at(-1)?.messages[0]?.role).toBe(enabled ? 'system' : 'user');
+  });
+
   it.each([0, 256, 512, 513, 8192])('selects summary guidance using %i reserved output tokens', async reservedOutputTokens => {
     const { store, provider, runtime } = setup({ reservedOutputTokens });
     store.seed('short', conversation);
