@@ -2,6 +2,10 @@ import { z } from 'zod';
 import type { HistoryMessage } from '@helmharness/runtime';
 import { SkillError, type SkillLibrary } from './instructions/index.ts';
 
+/** Keep file references traceable to an actual tool receipt, even in a relocated workspace. */
+export const reportPathsInstruction =
+  '- Report saved files using the exact paths from successful tool results. Preserve relative paths. Never invent a workspace prefix.';
+
 const SkillActivation = z.object({
   name: z.string().min(1).max(64),
   source: z.enum(['user', 'project', 'custom']).optional(),

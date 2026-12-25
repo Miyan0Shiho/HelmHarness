@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { observeModel } from '../../packages/runtime/dist/index.js';
 import { TraceStore } from '../../apps/server/src/observability/trace-store.ts';
 import { createHarnessService } from '../../apps/server/src/service.ts';
+import { reportPathsInstruction } from '../../apps/server/src/session-instructions.ts';
 import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
 import { SettingsStore } from '../../apps/server/src/settings.ts';
 import { localOutputs } from '../trace/local-output.mjs';
@@ -228,16 +229,30 @@ export async function runStudy(plan, directory, gate) {
 }
 
 /** Use an already reviewed synthetic request. No tools or approval handlers run on this arm. */
-export async function compareRequest(plan, directory, gate, input) {
+export async function compareRequest(plan, directory, gate, input, change = 'output_cap') {
   const sessionId = randomUUID(), expiresAt = Date.now() + 600_000;
-  const { request, meta, body } = input;
-  assert.ok(meta.fingerprint === sameInput(JSON.stringify(body)) && body.max_tokens !== plan.outputTokens);
+  const { request, meta, body } = structuredClone(input);
+  assert.equal(meta.fingerprint, sameInput(JSON.stringify(body)));
+  if (change === 'receipt_paths') {
+    assert.equal(body.max_tokens, plan.outputTokens);
+    const anchor = '- Keep responses clear, well-structured, and concise.';
+    assert.equal(meta.purpose, 'answer');
+    assert.equal(body.messages[0].role, 'system');
+    assert.equal(request.instructions, body.messages[0].content);
+    assert.ok(!request.instructions.includes(reportPathsInstruction) && request.instructions.includes(anchor));
+    request.instructions = request.instructions.replace(anchor, reportPathsInstruction + '\n' + anchor);
+    body.messages[0].content = request.instructions;
+  } else {
+    assert.equal(change, 'output_cap');
+    assert.notEqual(body.max_tokens, plan.outputTokens);
+  }
+  const expectedInput = sameInput(JSON.stringify(body));
   assert.equal(request.model, 'deepseek-flash');
   const dir = fixture({ files: {} });
   let trace;
   try {
     trace = new TraceStore(dir.dataDir, { review: grant(sessionId, expiresAt, plan) });
-    const study = startStudy({ ...plan, maxRequests: 1, expectedInput: meta.fingerprint }, directory, gate, dir.workspace,
+    const study = startStudy({ ...plan, maxRequests: 1, expectedInput }, directory, gate, dir.workspace,
       sessionId, expiresAt);
     study.enter(meta.phase);
     try {
@@ -245,7 +260,7 @@ export async function compareRequest(plan, directory, gate, input) {
         sessionId, purpose: meta.purpose, modelCallId: randomUUID(),
       }, study.provider, request, new AbortController().signal)) { /* intentionally detached */ }
     } finally {
-      study.finish(trace.export({ sessionId }, 0), { pairedWith: meta.fingerprint, toolsExecuted: 0 });
+      study.finish(trace.export({ sessionId }, 0), { pairedWith: meta.fingerprint, change, toolsExecuted: 0 });
     }
     assert.equal(study.calls.length, 1);
     return study.calls[0];

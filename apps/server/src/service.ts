@@ -36,7 +36,7 @@ import { BrowserSessionManager, type BrowserSessionManagerOptions } from './brow
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
-import { restoreSessionSkills } from './session-instructions.ts';
+import { reportPathsInstruction, restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
 import {
@@ -452,6 +452,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           '- When the user attaches or pastes files/images, inspect them directly (images are provided visually when supported, and all uploaded files are listed under <session_files> or via list_session_files / doc_inspect / doc_read).',
           '- When producing deliverable documents, charts, PDFs, reports, or images in the workspace, publish them with artifact_publish (or doc_generate/doc_edit/latex_compile) so the user can preview and export them cleanly.',
           '- When requirements are ambiguous and multiple choices exist, use ask_user to clarify concisely instead of guessing.',
+          reportPathsInstruction,
           '- Keep responses clear, well-structured, and concise.',
           '- Honor exact output constraints. Return only the requested value, acknowledgement or format, without extra labels or commentary.',
           '- All assistant text is user-visible, including preambles and notes. Context compaction runs separately. Never append an internal handoff or repeat data the user asks you to withhold.',
