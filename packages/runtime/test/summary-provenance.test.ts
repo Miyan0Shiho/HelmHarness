@@ -56,3 +56,55 @@ describe('summary input provenance', () => {
     expect(final.startsWith('result ' + (count - 1))).toBe(true);
   });
 });
+
+describe('fitting complete tool receipts in a single summary', () => {
+  const input = (content: string): HistoryMessage => ({ role: 'tool', isError: false, content, toolCallId: 'read' });
+  async function trial(contents: string[], budget: number, fitShortTails: boolean, priorSummary?: string) {
+    const sent: string[] = [];
+    let limit = -1;
+    await summarizeBounded({
+      prefix: contents.map(input), config: DEFAULT_COMPACTION_CONFIG, maxInputTokens: budget, fitShortTails,
+      signal: new AbortController().signal, priorSummary: priorSummary ?? null,
+      onRender(units, ranges, cap) {
+        limit = cap;
+        for (const [i, unit] of units.entries()) {
+          const body = unit.slice(...ranges[i]!.contentRange);
+          expect(body).toBe(contents[i]!.slice(0, body.length));
+          expect(body).not.toMatch(/[\uD800-\uDFFF]/u);
+        }
+      },
+      async summarize(messages, segment) {
+        expect(segment.measured).toBeLessThanOrEqual(budget);
+        sent.push(messages[0]!.content);
+        return 'ok';
+      },
+    });
+    return { sent, limit };
+  }
+
+  it('preserves the whole receipt when a near-tail ID fits, while explicit caps remain hard', async () => {
+    const receipt = 'x'.repeat(2707) + 'VOL-T9Q4\n';
+    const before = await trial([receipt], 6144, false);
+    const after = await trial([receipt], 6144, true);
+    expect(before.sent).toHaveLength(1);
+    expect(before.sent[0]).not.toContain('VOL-T9Q4');
+    expect(after.sent).toHaveLength(1);
+    expect(after.limit).toBe(2716);
+    expect(after.sent[0]).toContain(receipt);
+    expect(after.sent[0]).not.toContain('[result truncated]');
+  });
+  it('accounts for current instructions, prior notes and all receipts without introducing a second request', async () => {
+    const results = ['a'.repeat(2400), 'b'.repeat(2400)];
+    expect((await trial(results, 1600, true)).limit).toBe(2400);
+    const constrained = await trial(results, 1200, true);
+    expect(constrained.limit).toBe(2000);
+    expect(constrained.sent).toHaveLength(1);
+    expect((await trial(results, 1600, true, '存'.repeat(450))).limit).toBe(2000);
+    expect((await trial(['y'.repeat(3500), 'z'.repeat(3000)], 9000, true)).limit).toBe(2000);
+  });
+  it('uses full Unicode scalars at a hard clipping boundary', async () => {
+    const output = await trial(['a'.repeat(1999) + '🌿Z'], 1200, false);
+    expect(output.sent[0]).toContain('aa\n[result truncated]');
+    expect(output.sent[0]).not.toContain('🌿');
+  });
+});

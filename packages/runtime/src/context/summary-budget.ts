@@ -40,8 +40,38 @@ export interface BoundedSummaryOptions {
   readonly signal: AbortSignal;
   readonly summarize: (messages: readonly ModelMessage[], segment: SummarySegment) => Promise<string>;
   /** Optional diagnostics at the exact boundary, before the first segment. */
-  readonly onRender?: (units: readonly string[], ranges: readonly RenderRanges[]) => void;
+  readonly onRender?: (units: readonly string[], ranges: readonly RenderRanges[], effectiveLimit: number) => void;
+  /** Only set by the runtime when the host did not supply a hard per-result limit. */
+  readonly fitShortTails?: boolean;
   readonly maxChunks?: number;
+}
+
+function headerFor(rolling: string, segment: number, continuation: boolean) {
+  const suffix = continuation ? ' (continues a prior message)' : '';
+  return 'Existing summary (may be bounded):\n' + rolling + '\n\nConversation segment ' + segment + suffix + ':\n';
+}
+
+// Restore near-boundary receipts as a group, without trading one omitted tail for another.
+// At most one extra default result across the entire prefix, and no additional summary call.
+function fitReceipts(options: BoundedSummaryOptions, instructionTokens: number) {
+  const base = options.config.maxToolResultChars;
+  if (!options.fitShortTails) return base;
+  let additional = 0, largest = base;
+  for (const message of options.prefix) {
+    if (message.role !== 'tool' || message.content.length <= base) continue;
+    additional += message.content.length - base;
+    if (additional > base) return base;
+    largest = Math.max(largest, message.content.length);
+  }
+  const rolling = options.priorSummary ?? '';
+  if (!additional || estimateTokens(rolling) > Math.floor(options.maxInputTokens / 3)) return base;
+  let remaining = options.maxInputTokens - instructionTokens - estimateTokens(headerFor(rolling, 1, false)) - 8;
+  for (const [index, message] of options.prefix.entries()) {
+    // The separate estimates round up. The normal loop below also checks the complete request.
+    remaining -= estimateTokens(renderSummaryUnit(message, largest).text) + (index ? estimateTokens('\n\n') : 0);
+    if (remaining < 0) return base;
+  }
+  return largest;
 }
 
 /**
@@ -62,9 +92,10 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     });
   }
 
-  const formatted = options.prefix.map(message => renderSummaryUnit(message, options.config.maxToolResultChars));
+  const effectiveLimit = fitReceipts(options, instructionTokens);
+  const formatted = options.prefix.map(message => renderSummaryUnit(message, effectiveLimit));
   const units = formatted.map(item => item.text);
-  options.onRender?.(units, formatted);
+  options.onRender?.(units, formatted, effectiveLimit);
   let rolling = options.priorSummary ?? '';
   let unitIndex = 0;
   let pending = '';
@@ -86,11 +117,7 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     // this bound only applies to request construction.
     const rollingBudget = Math.max(1, Math.floor(options.maxInputTokens / 3));
     const bounded = boundText(rolling, rollingBudget);
-    const rollingForRequest = bounded.text;
-    const continuation = pending !== '';
-    const header = continuation
-      ? `Existing summary (may be bounded):\n${rollingForRequest}\n\nConversation segment ${chunkIndex + 1} (continues a prior message):\n`
-      : `Existing summary (may be bounded):\n${rollingForRequest}\n\nConversation segment ${chunkIndex + 1}:\n`;
+    const header = headerFor(bounded.text, chunkIndex + 1, pending !== '');
     const headerTokens = estimateTokens(header) + 4; // message envelope
     // Keep a small margin for ASCII/wide-character rounding between pieces.
     const maxBodyTokens = options.maxInputTokens - instructionTokens - headerTokens - 4;

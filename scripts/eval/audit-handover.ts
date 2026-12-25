@@ -86,7 +86,7 @@ interface WireControl {
 }
 interface Decision { stage: number; target: string; decision: string; body: string }
 interface Checkpoint { stage: number; paths: Record<string, string>; cut: number | null }
-async function exercise(packet: PublicSample, name: string, denyUpdate: boolean) {
+async function exercise(packet: PublicSample, name: string, denyUpdate: boolean, fit = false) {
   const dir = fixture(task);
   const { workspace, dataDir } = dir;
   const complete = packet.fixture === 'complete';
@@ -116,7 +116,9 @@ async function exercise(packet: PublicSample, name: string, denyUpdate: boolean)
       } }),
       instructions: { userSkillDirectories: [], userInstructionFiles: [] },
       executionPolicy: { network: 'off', mode: 'full-access' }, toolAllowlist: toolNames,
-      trace: { review }, runtimeConfig: { maxSteps: 8, maxProviderRetries: 0 },
+      // Historical packets were generated with a hard prefix cap. Preserve that experiment.
+      trace: { review }, runtimeConfig: { maxSteps: 8, maxProviderRetries: 0,
+        ...(!fit ? { compaction: { maxToolResultChars: 2000 } } : {}) },
       memory: { initialConfig: { enabled: true, use: true, generate: false }, environment: {}, modelFactory: () => null },
       providerFactory: () => ({ id: 'deepseek-chat-completions', stream(req, options) { return phase.stream(req, options); } }),
     });
@@ -221,11 +223,13 @@ async function exercise(packet: PublicSample, name: string, denyUpdate: boolean)
     const view = await host.service.getObservability({ sessionId });
     const retries = view.runs.flatMap(r => r.tools).filter(t => t.isRetry).length;
     const state = view.runs.at(-1)!.status;
-    const control = { status: state, complete, denyUpdate, wire: usageControl, budgetInput, approvals, stages, duplicate, retries,
+    const control = { status: state, complete, denyUpdate, fit, wire: usageControl, budgetInput, approvals, stages, duplicate, retries,
       expectedWrites: approvals.filter(a => a.decision === 'approve').length };
     const bundle = await host.service.exportTrace({ sessionId });
     saveTrace('handover-' + name, bundle, control);
-    return { name, state, steps: budgetInput.length, sendsToStub: index, duplicate, approvals: approvals.length, retries,
+    const summaryInputs = usageControl.flatMap((v, i) => v.purpose === 'summary'
+      ? [{ q: i + 1, bytes: v.bytes, archive: v.labels.includes('VOL-T9Q4') }] : []);
+    return { name, state, summaryInputs, steps: budgetInput.length, sendsToStub: index, duplicate, approvals: approvals.length, retries,
       saved: Object.keys(stages.at(-1)!.paths), cut: stages.map(v => v.cut), rows: bundle.events.length, gaps: bundle.overview.gaps };
   } finally { try { await host?.close(); } finally { dir.dispose(); } }
 }
@@ -239,5 +243,13 @@ try {
     await exercise(short, 'denied', true),
     ...(archive ? [await exercise(load('complete'), 'complete', false)] : []),
   ];
+  if (process.argv.includes('--compare-receipts')) {
+    const fit = await exercise(short, 'fit', false, true);
+    assert.equal(fit.sendsToStub, examples[0]!.sendsToStub);
+    assert.equal(examples[0]!.summaryInputs[0]?.archive, false);
+    assert.equal(fit.summaryInputs[0]?.archive, true);
+    examples.push(fit);
+    if (archive) examples.push(await exercise(load('complete'), 'fit-complete', false, true));
+  }
   console.log(JSON.stringify({ mode: 'offline-only', archivedPublicOutputs: !!archive, examples }, null, 2));
 } finally { globalThis.fetch = prior; }

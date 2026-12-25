@@ -97,19 +97,21 @@ export function notePlan(
 /** Map each input unit to its durable source before any model sees a summary request. */
 export function noteRender(
   port: DiagnosticPort | undefined, scope: TraceScope, plan: CompactionPlanSuccess,
-  units: readonly string[], ranges: readonly RenderRanges[], maxToolResultChars: number,
+  units: readonly string[], ranges: readonly RenderRanges[], maxToolResultChars: number, baseLimit: number,
 ): void {
   const from = plan.cutIndex - plan.prefix.length;
   // Bound each batch even if a manual compression covers thousands of short messages.
   for (let first = 0; first < units.length; first += 32) {
     observe(port, scope, 'context.segment', e => ({
       stage: 'render', unit: 'utf16_code_unit', maxToolResultChars,
+      ...(maxToolResultChars > baseLimit ? { expandedFrom: baseLimit, reason: 'fits_single_segment' } : {}),
       sources: plan.prefix.slice(first, first + 32).map((message, j): TraceFields => {
         const index = first + j;
         const content = message.content;
         const rendered = units[index] ?? '';
-        const limited = message.role === 'tool' && content.length > maxToolResultChars;
-        const end = limited ? Math.max(0, maxToolResultChars) : content.length;
+        const [start, stop] = ranges[index]!.contentRange;
+        const end = stop - start;
+        const limited = end < content.length;
         return {
           historyIndex: from + index, index, ...describeMessage(e, message),
           contentRange: ranges[index]!.contentRange, argumentRanges: ranges[index]!.argumentRanges,

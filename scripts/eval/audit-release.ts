@@ -98,7 +98,7 @@ async function run(mode: Variant) {
         { HELMHARNESS_CONTEXT_WINDOW: String(settings.window) } }),
       instructions: { userSkillDirectories: [], userInstructionFiles: [] },
       executionPolicy: { network: 'off', mode: 'full-access' }, toolAllowlist: ['read_file', 'write_file'],
-      trace: { review }, runtimeConfig: mode === 'extended' ? { compaction: { maxToolResultChars: settings.result } } : {},
+      trace: { review }, runtimeConfig: { compaction: { maxToolResultChars: settings.result } },
       memory: { initialConfig: { enabled: false, use: false, generate: false }, environment: {}, modelFactory: () => null },
       providerFactory: () => provider,
     });

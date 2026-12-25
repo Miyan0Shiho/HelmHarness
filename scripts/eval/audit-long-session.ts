@@ -123,7 +123,8 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
         ], [prompt]),
         providerFactory: () => provider, toolAllowlist: ['read_file', 'write_file'],
         runtimeConfig: { maxSteps: steps + 1, maxProviderRetries: 0,
-          ...(maxResult ? { compaction: { maxToolResultChars: maxResult } } : {}) },
+          // These controlled placements compare hard 2k and 4k limits, independent of runtime defaults.
+          compaction: { maxToolResultChars: maxResult ?? DEFAULT_COMPACTION_CONFIG.maxToolResultChars } },
         memory: { initialConfig: { enabled: false, use: false, generate: false }, modelFactory: () => null, environment: {} },
       });
       try {

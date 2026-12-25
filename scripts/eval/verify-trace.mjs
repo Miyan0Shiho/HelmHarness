@@ -190,10 +190,19 @@ function compareCase(id, label, d, c, bundle) {
         check('reviewed decision ' + i, contents, decision.body);
       } else check('non-invocation ' + i, a.disk, 'no_invocation');
     }
+    if (c.fit !== undefined) {
+      const expectedInputs = c.complete ? [8, 15] : [8];
+      check('summary boundaries', q.filter(v => v.purpose === 'summary').map(v => v.q), expectedInputs);
+      for (const index of expectedInputs) check('archive available in Q' + index, q[index - 1].visible.includes('VOL-T9Q4'), c.fit);
+      const changes = bundle.events.filter(row => row.kind === 'context.segment' && row.fields.expandedFrom === 2000);
+      check('whole receipt expansions', changes.length, c.fit ? expectedInputs.length : 0);
+      for (const v of changes) check('effective cap ' + v.traceSeq, v.fields.maxToolResultChars, 2716);
+    }
     if (c.complete) {
       check('two compactions', n.storedCompactions, 2);
       check('archive timeline', d.markers.find(m => m.label === 'VOL-T9Q4').spans.map(s => [s.first, s.transition]),
-        [[1, 'absent'], [3, 'seen'], [8, 'lost'], [12, 'restored'], [15, 'lost'], [18, 'restored']]);
+        // Outputs are frozen. Only the handoff into the two summary requests changes.
+        [[1, 'absent'], [3, 'seen'], [c.fit ? 9 : 8, 'lost'], [12, 'restored'], [c.fit ? 16 : 15, 'lost'], [18, 'restored']]);
       check('no candidate', Object.hasOwn(c.stages.at(-1).paths, 'candidate.md'), false);
       check('actual final', JSON.parse(c.stages.at(-1).paths['final.json']), {
         ready: ['ATLAS', 'BIRCH', 'COVE', 'EMBER', 'FJORD'], hold: ['DUNE'], archive: 'VOL-T9Q4',

@@ -220,7 +220,11 @@ export function renderSummaryUnit(message: HistoryMessage, maxToolResultChars: n
   const header = message.role === 'user' ? 'USER:\n' : message.role === 'assistant' ? 'ASSISTANT:\n'
     : 'TOOL RESULT (' + (message.isError ? 'error' : 'ok') + '):\n';
   const limited = message.role === 'tool' && message.content.length > maxToolResultChars;
-  const content = limited ? message.content.slice(0, maxToolResultChars) : message.content;
+  let end = limited ? Math.max(0, maxToolResultChars) : message.content.length;
+  // Never leave half of a Unicode scalar in the summary or its provenance.
+  if (limited && end > 0 && /[\uD800-\uDBFF]/.test(message.content[end - 1]!)
+      && /[\uDC00-\uDFFF]/.test(message.content[end]!)) end--;
+  const content = limited ? message.content.slice(0, end) : message.content;
   let text = header + content;
   const contentRange: [number, number] = [header.length, text.length];
   const argumentRanges: [number, number][] = [];

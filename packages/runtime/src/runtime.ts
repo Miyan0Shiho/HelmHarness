@@ -248,6 +248,7 @@ export class AgentRuntime {
   private readonly clock: Clock;
   private readonly ids: IdFactory;
   private readonly config: RuntimeConfig;
+  private readonly fitShortTails: boolean;
   private tokenCalibration = 1;
 
   private readonly runs = new Map<string, ActiveRun>();
@@ -272,6 +273,7 @@ export class AgentRuntime {
     this.clock = deps.clock ?? systemClock;
     this.ids = deps.ids ?? systemIds;
     const overrides = deps.config ?? {};
+    this.fitShortTails = overrides.compaction?.maxToolResultChars === undefined;
     const reservedOutputTokens = overrides.reservedOutputTokens ?? DEFAULT_RUNTIME_CONFIG.reservedOutputTokens;
     this.config = {
       model: overrides.model ?? DEFAULT_RUNTIME_CONFIG.model,
@@ -1983,8 +1985,10 @@ export class AgentRuntime {
       config: this.config.compaction,
       maxInputTokens: this.summaryInputBudget(),
       signal,
-      onRender: (units, ranges) => {
-        if (this.diagnostics) noteRender(this.diagnostics, scope, plan, units, ranges, this.config.compaction.maxToolResultChars);
+      fitShortTails: this.fitShortTails,
+      onRender: (units, ranges, limit) => {
+        if (this.diagnostics) noteRender(this.diagnostics, scope, plan, units, ranges, limit,
+          this.config.compaction.maxToolResultChars);
       },
       summarize: (messages, part) => {
         const call = { ...scope, modelCallId: randomUUID() };
