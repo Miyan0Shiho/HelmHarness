@@ -751,15 +751,23 @@ export function mount(frame, analyse, matchLocal) {
         changes.length > 100 ? p('这里显示前 100 条，全部事件中可继续查。') : null),
     ];
   }
+  const routeTitle = { guarded: '受控转发', official: '官方直连', replay: '离线回放', unattributed: '来源待核对' };
   function meterOverview() {
     const w = report.workload;
     const unknowns = w.purposes.flatMap(p => p.unresolved);
     const money = n => '¥' + (n / 1e9).toFixed(9).replace(/0+$/, '').replace(/\.$/, '');
+    const priced = group => group.priced ? (group.source === 'replay' ? '样本参考价 ' : '公开价估算 ')
+      + money(group.priceMinNanoCny) + (group.priceMinNanoCny !== group.priceMaxNanoCny
+        ? ' – ' + money(group.priceMaxNanoCny) : '') + '，覆盖 ' + group.priced + ' / ' + group.settled + ' 次' : '无报价';
+    const groupRow = group => row(tag(routeTitle[group.source]), fmt(group.settled) + ' 次',
+      fmt(group.totalTokens) + ' Token', priced(group));
     return [
       title('全程概览  /  计量', '每笔用量从哪里来'),
       p('已核算、暂报与未确认传输分开。报价只覆盖可计价的有效终态，不能确认账单。'),
       w.dispatches.replayed ? e('div', 'attention', '包含 ' + fmt(w.dispatches.replayed) +
         ' 次本地回放。样本用量和相应报价只作对照，不产生真实费用。') : null,
+      w.bySource.length ? box('按有效终态的来源拆分', ...w.bySource.map(groupRow),
+        p('仅按可关联的最后一次派发归类。转发记录不证明平台扣款，来源待核对项与之前未核销的重发需另查。')) : null,
       fields([['逻辑请求', fmt(report.totals.modelCalls)], ['适配器尝试', fmt(report.totals.attempts)],
         ['SDK 派发', fmt(report.totals.dispatches)], ['转交前拦截', fmt(w.dispatches.blocked)], ['转发层记录', fmt(w.dispatches.forwarded)],
         ['运行时重试', fmt(w.dispatches.runtimeRetries)], ['SDK 重发', fmt(w.dispatches.sdkRetries)]]),
@@ -776,9 +784,7 @@ export function mount(frame, analyse, matchLocal) {
           ['输入', fmt(t.promptTokens)], ['输出', fmt(t.completionTokens)], ['已知推理计数', t.knownReasoningCalls ? fmt(t.reasoningTokens) : null],
           ['已知缓存命中', t.knownCacheCalls ? fmt(t.cachedPromptTokens) : null], ['SDK 字节', bytes(t.sdkBytes)],
           ['最后观测字节', bytes(t.observedBytes)]]),
-        t.priced ? p((t.pricedReplay ? '样本参考价 ' : '公开价估算 ') + money(t.priceMinNanoCny) +
-          (t.priceMinNanoCny !== t.priceMaxNanoCny ? ' – ' + money(t.priceMaxNanoCny) : '') + '　覆盖 ' +
-          t.priced + ' / ' + t.settled + ' 次核算') : p('没有可计价的记录。'),
+        ...t.bySource.map(groupRow),
         row(...report.requests.filter(item => item.purpose === t.purpose).map(item => qLink(item.q))))),
       p('多次尝试的用时累加，可能包含等待或跨请求重叠。传输不可见时，不将零条观测当作零次发送。'),
     ];
@@ -836,15 +842,18 @@ export function mount(frame, analyse, matchLocal) {
     const t = report.totals, c = report.counts;
     const stat = (name, number, hint, style = '') => e('div', 'stat ' + style, e('span', '', name),
       e('strong', '', fmt(number)), e('small', '', hint));
-    const isReplay = report.requests.some(q => q.tries.some(a => a.dispatches.some(d => d.route === 'replay')));
-    const kind = isReplay ? '离线回放' : report.scope === 'run' ? '运行' : '会话';
+    const replayed = report.workload.dispatches.replayed;
+    const kind = !replayed ? (report.scope === 'run' ? '运行' : '会话')
+      : replayed === t.dispatches ? '离线回放' : '混合记录';
+    const split = report.workload.bySource.map(g => routeTitle[g.source] + ' ' + fmt(g.totalTokens));
     const label = report.goals.length ? '末轮' + tr(report.outcome) + (report.goals.length === 1 ? ' · ' + goalStatus(report.goals[0]) : '') : tr(report.outcome);
     $('headline').textContent = kind + ' · ' + (report.partial ? '逐步复盘' : label);
     $('subhead').textContent = fmt(report.runs.length) + ' 段运行　/　' + fmt(report.captured) + ' 条诊断事件　/　' +
       fmt(report.reviewed) + ' 个已审标记' + (report.inherited ? '　/　有继承历史' : '');
     $('stats').replaceChildren(
       stat('模型请求', t.modelCalls, '主循环 ' + c.answer + '　摘要 ' + c.summary + '　记忆 ' + c.memory),
-      stat('已核算 Token', t.totalTokens, '暂报另计 ' + fmt(t.provisionalTokens), t.provisionalTokens ? 'amber' : ''),
+      stat(replayed ? '已核算 Token（含回放）' : '已核算 Token', t.totalTokens,
+        [...(replayed ? split : []), '暂报另计 ' + fmt(t.provisionalTokens)].join('　'), t.provisionalTokens ? 'amber' : ''),
       stat('实际执行', c.executed, '提案 ' + c.proposed + (c.programProposals ? '（含子项 ' + c.programProposals + '）' : '') + '　拒签 ' + c.denied + '　文件变化 ' + c.effects),
       stat('压缩生效', c.storedCompactions, '重复读回 ' + report.repeats.length + ' 次'),
       stat('异常线索', report.anomalies.length, '逐项核对原始事件', report.anomalies.length ? 'amber' : ''));

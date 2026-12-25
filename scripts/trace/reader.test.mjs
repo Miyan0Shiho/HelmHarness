@@ -665,6 +665,41 @@ test('bounded inspection pages cover every item once and never reveal a later ev
   assert.deepEqual(items.map(i => i.q), Array.from({ length: 500 }, (_, i) => i + 1));
 });
 
+test('a replay prefix, paid comparison and orphaned confirmation have separate denominators', () => {
+  const b = sample([hit]), events = [];
+  for (const [i, route] of ['replay', 'guarded', 'official', 'missing', 'guarded'].entries()) {
+    const modelCallId = ref(100 + i), attemptId = ref(200 + i), dispatchId = ref(300 + i);
+    const add = (kind, fields, identity) => events.push({ ...b.events[0], step: i, modelCallId,
+      traceSeq: events.length + 1, eventId: ref(600 + events.length), kind, fields, ...identity });
+    const n = 10 ** i;
+    const usage = { promptTokens: n, completionTokens: n, totalTokens: 2 * n };
+    add('model.requested', b.events[0].fields);
+    add('provider.attempted', { attemptIndex: 0 }, { attemptId });
+    if (route !== 'missing') {
+      const wire = { format: 'chat_completions', messages: [], model: 'trial' };
+      add('transport.dispatched', { ...wire, route: route === 'official' ? 'official' : 'official_injected' },
+        { attemptId, dispatchId });
+      if (route !== 'official') add('transport.forwarded', { ...wire, route }, { attemptId, dispatchId });
+    }
+    add('provider.finished', { validTerminal: i !== 4, usage, usageState: i === 4 ? 'provisional' : 'settled',
+      price: { min: n, max: 2 * n } }, { attemptId, dispatchId });
+  }
+  const view = (through = events.length) => diagnose({ ...b, events, manifest: { ...b.manifest, through: events.length } }, through);
+  const measured = view();
+  const sources = measured.workload.bySource;
+  assert.deepEqual(sources.map(g => [g.source, g.totalTokens, g.priceMaxNanoCny]), [
+    ['guarded', 20, 20], ['official', 200, 200], ['replay', 2, 2], ['unattributed', 2000, 2000],
+  ]);
+  assert.deepEqual(sources, measured.workload.purposes[0].bySource);
+  assert.equal(measured.totals.totalTokens, 2222);
+  assert.equal(measured.totals.provisionalTokens, 20000);
+  assert.equal(measured.workload.purposes[0].pricedReplay, 1);
+  assert.deepEqual(view(4).workload.bySource, []);
+  assert.deepEqual(view(5).workload.bySource.map(g => g.source), ['replay']);
+  events[4].dispatchId = ref(999);
+  assert.equal(view(5).workload.bySource[0].source, 'unattributed');
+});
+
 test('estimate gaps use the admitted budget, not a pre-compaction trigger, and stop at the visible end', async () => {
   const { inspect } = await import('./inspect.mjs');
   const b = sample([hit]);

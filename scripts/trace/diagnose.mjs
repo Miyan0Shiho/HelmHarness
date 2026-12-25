@@ -253,7 +253,16 @@ function attemptDetails(entries, start, row, projected, reader) {
       model: payload.model, matchedMarkers: projected && !rejected && payload.format === 'chat_completions'
         ? JSON.stringify(observed.visible) === JSON.stringify(projected.visible) : null };
   });
-  return { seq: seq(start), end: seq(end), id: entries[0].attemptId, dispatches,
+  // Attribute usage to the terminal dispatch only. A resend can have a different
+  // route. A lost or ambiguous boundary cannot be promoted to a paid request.
+  const last = dispatches.at(-1);
+  const unique = last && eq(last.id, end?.dispatchId) && !last.blocked && last.seq < seq(end)
+    && dispatches.filter(d => d.id === last.id).length === 1
+    && entries.filter(e => e.kind === 'transport.forwarded' && eq(e.dispatchId, last.id)).length <= 1;
+  const source = !unique ? 'unattributed' : last.forwarded != null && last.forwarded < seq(end)
+    && ['replay', 'guarded'].includes(last.route) ? last.route
+    : !last.forwarded && last.route === 'official' ? 'official' : 'unattributed';
+  return { seq: seq(start), end: seq(end), id: entries[0].attemptId, dispatches, source,
     retryOfIndex: fields(start).retryOfIndex, reports: reported.map(e => seq(e)),
     progress: progress.map(p => ({ seq: seq(p), stage: p.fields.stage, ms: p.fields.elapsedMs, frames: p.fields.frames })),
     lastObservation: seq(end ?? snapshot), observedFinish: reported.find(p => p.fields.observedFinish)?.fields.observedFinish ?? null,
@@ -712,6 +721,18 @@ function workload(requests, detached, actions, repeats, budgets, runs, totals, o
   const attempts = requests.flatMap(q => q.tries.map(t => ({ q: q.q, purpose: q.purpose, ...t }))).concat(detached);
   const sends = attempts.flatMap(t => t.dispatches.map(d => ({ q: t.q, purpose: t.purpose, ...d })));
   const valid = attempts.filter(t => t.state === 'settled' && t.terminal === true && t.usage);
+  function bySource(confirmed) {
+    return ['guarded', 'official', 'replay', 'unattributed'].flatMap(source => {
+      const rows = confirmed.filter(a => a.source === source);
+      if (!rows.length) return [];
+      const priced = rows.filter(t => t.price?.min != null && t.price?.max != null);
+      return [{ source, settled: rows.length, totalTokens: sum(rows.map(t => t.tokens)),
+        promptTokens: sum(rows.map(t => t.usage.promptTokens)),
+        completionTokens: sum(rows.map(t => t.usage.completionTokens)),
+        priced: priced.length, priceMinNanoCny: sum(priced.map(t => t.price.min)),
+        priceMaxNanoCny: sum(priced.map(t => t.price.max)) }];
+    });
+  }
   const reading = actions.filter(a => a.tool === 'read_file' && a.entered && a.observedAt && a.error === false);
   const timings = runs.filter(r => r.elapsedMs != null);
   const readsWithKey = reading.filter(a => a.content && a.pathId && a.bytes != null);
@@ -730,7 +751,7 @@ function workload(requests, detached, actions, repeats, budgets, runs, totals, o
       reasoningTokens: sum(confirmed.map(t => t.usage.reasoningTokens)),
       knownReasoningCalls: count(confirmed, t => t.usage.reasoningTokens != null),
       priced: usable.length, priceMinNanoCny: sum(usable.map(t => t.price.min)), priceMaxNanoCny: sum(usable.map(t => t.price.max)),
-      pricedReplay: count(usable, t => t.dispatches.some(d => d.route === 'replay')),
+      pricedReplay: count(usable, t => t.source === 'replay'), bySource: bySource(confirmed),
       summedMs: Math.round(sum(local.map(t => t.durationMs)) * 100) / 100,
       measuredAttempts: count(local, t => t.durationMs != null),
       sdkBytes: sum(local.flatMap(t => t.dispatches.map(d => d.sdkBytes))),
@@ -759,7 +780,7 @@ function workload(requests, detached, actions, repeats, budgets, runs, totals, o
     ? Math.max(...runEnds) - Math.min(...runStarts) : null;
   const repeatedBytes = sum(repeats.map(r => r.bytes));
   return {
-    purposes, mismatches,
+    purposes, mismatches, bySource: bySource(valid),
     peakBytes: peak ? { q: peak.q, seq: peak.forwarded ?? peak.seq, bytes: peak.bytes } : null,
     peakSettledPrompt: reported, peakProjection: pressure ? { seq: pressure.seq, projected: pressure.projected,
       available: pressure.available, action: pressure.action } : null,
