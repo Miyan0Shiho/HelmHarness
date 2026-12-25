@@ -1,0 +1,263 @@
+/** Host for a synthetic, isolated DeepSeek study. Only the caller can supply a transport.
+ * Never point the local output directory at the document root or a shared export. */
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { homedir } from 'node:os';
+import { observeModel } from '../../packages/runtime/dist/index.js';
+import { TraceStore } from '../../apps/server/src/observability/trace-store.ts';
+import { createHarnessService } from '../../apps/server/src/service.ts';
+import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
+import { SettingsStore } from '../../apps/server/src/settings.ts';
+import { localOutputs } from '../trace/local-output.mjs';
+import { writeLocalPage } from '../trace/local-view.mjs';
+import { fixture } from './run-case.ts';
+import { matchesOutput } from './grade.ts';
+import { Budget, guardedProvider, projectBody } from './transport.ts';
+
+export function digest(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
+export function save(path, value) {
+  writeFileSync(path, JSON.stringify(value), { flag: 'wx', mode: 0o600, flush: true });
+}
+export function sameInput(body) {
+  const { max_tokens, ...input } = JSON.parse(body);
+  return digest(JSON.stringify(input));
+}
+export function safeInput(text) {
+  if (typeof text !== 'string') return !text || typeof text !== 'object' || Object.values(text).every(safeInput);
+  return !text.includes(homedir()) && !text.includes(JSON.stringify(homedir()).slice(1, -1)) && !text.includes(homedir().replaceAll('\\', '/'))
+    && !/(?:\b[a-z]:[\\/]|[\\/](?:users|home|appdata)[\\/]|(?:\bsk-[\w-]{10,}|bearer\s+[\w.-]{10,}|-----BEGIN [\w ]*PRIVATE KEY|token\.txt|\.env\b))/iu.test(text);
+}
+
+function validateCalls(message, allowed, paths) {
+  for (const tool of message.toolCalls) {
+    if (!allowed.includes(tool.name)) return false;
+    const args = JSON.parse(tool.argumentsJson);
+    if (tool.name === 'list') {
+      if (!['', '.', './', '.\\'].includes(args.path ?? '.')) return false;
+    } else {
+      if (!['read_file', 'write_file'].includes(tool.name) || typeof args.path !== 'string') return false;
+      const target = args.path.replace(/^\.[\\/]/, '');
+      if (!paths.has(target)) return false;
+    }
+  }
+  return true;
+}
+
+function startStudy(plan, directory, gate, workspace, paths, sessionId, expiresAt) {
+  const { outputTokens, allowed } = plan;
+  assert.ok(allowed.length && allowed.every(k => ['list', 'read_file', 'write_file'].includes(k)));
+  assert.ok(!gate.live || (typeof gate.reserve === 'function' && typeof gate.settle === 'function'));
+  mkdirSync(directory, { mode: 0o700 });
+  const outputs = join(directory, 'local-only');
+  const budget = new Budget(gate.live ? 'real_model' : 'offline_replay', { review: outputTokens });
+  const calls = [];
+  const wrap = localOutputs({ directory: outputs, sessionId, expiresAt,
+    onError() { budget.stopped ??= 'local_capture_error'; } });
+  let phase = 0;
+  const provider = {
+    id: 'deepseek-chat-completions',
+    async *stream(request, options) {
+      if (budget.stopped || Date.now() >= expiresAt) budget.stop('study_stopped');
+      const q = calls.length + 1;
+      if (q > plan.maxRequests) budget.stop('study_limit');
+      const invocation = options.observer?.localAttempt?.(sessionId);
+      if (!invocation) budget.stop('missing_attempt');
+      const attempt = { ...invocation, q, phase, cap: outputTokens, study: plan.id };
+      let sent = false;
+      const provider = guardedProvider({
+        budget, calls, allowed, workspace, taskId: plan.id,
+        // The real transport binds its own key after the offline input checks.
+        key: 'inert-evaluation-transport',
+        transport: async (url, init) => {
+          if (sent) budget.stop('unexpected_resend');
+          const input = projectBody(JSON.stringify(request), workspace);
+          const body = JSON.parse(init.body);
+          if (!safeInput(JSON.parse(input)) || !safeInput(body)) budget.stop('input_rejected');
+          const fingerprint = sameInput(init.body);
+          if (plan.expectedInput && fingerprint !== plan.expectedInput) budget.stop('mismatched_pair');
+          if (body.max_tokens !== outputTokens) budget.stop('wrong_cap');
+          const meta = { ...attempt, fingerprint, bytes: Buffer.byteLength(init.body),
+            system: digest(body.messages[0]?.content ?? ''), tools: digest(JSON.stringify(body.tools ?? [])) };
+          // All messages in this study are synthetic. Prior DeepSeek fields are private.
+          save(join(outputs, 'input-' + q + '.json'), { meta, request: JSON.parse(input), body });
+          gate.reserve?.(meta);
+          sent = true;
+          return gate.send(url, init, meta);
+        },
+      });
+      try {
+        for await (const event of wrap(provider).stream(request, options)) {
+          if (event.type === 'turn' && !validateCalls(event.message, allowed, paths)) budget.stop('unapproved_target');
+          yield event;
+        }
+      } finally {
+        if (sent) gate.settle?.(attempt, calls[q - 1], budget.stopped);
+      }
+    },
+  };
+  return {
+    provider, budget, calls,
+    enter(value) { phase = value; },
+    finish(bundle, summary) {
+      const trace = join(directory, 'trace.json');
+      save(trace, bundle);
+      save(join(outputs, 'result.json'), { ...summary, calls, stopped: budget.stopped });
+      const count = writeLocalPage(trace, outputs, join(directory, 'local.html'));
+      assert.equal(count, calls.length);
+    },
+  };
+}
+
+function grant(sessionId, expiresAt, plan) {
+  return { sessionId, expiresAt, markers: plan.markers.map(label => ({ label, literal: label })),
+    publicText: [...plan.stages.map(s => s.text), ...Object.keys(plan.files), ...Object.values(plan.files),
+      ...plan.stages.flatMap(s => Object.values(s.add ?? {}))] };
+}
+
+/** A real tool loop with approval, restart, source immutability and no network tools. */
+export async function runStudy(plan, directory, gate) {
+  const dir = fixture(plan);
+  const { workspace, dataDir } = dir;
+  const sessionId = randomUUID(), expiresAt = Date.now() + 3600_000;
+  let host, study;
+  const original = new Map(Object.entries(plan.files));
+  const paths = new Set([...original.keys(), ...plan.outputs]);
+  const approvals = [], phases = [];
+  let duplicate = null;
+  const open = async () => {
+    const db = await openHarnessStore({ dataDir });
+    try {
+      const service = createHarnessService({
+        dataDir, store: db.store, defaultWorkspace: workspace,
+        settings: new SettingsStore({ dataDir, environment: {
+          HELMHARNESS_CONTEXT_WINDOW: String(plan.inputBudget + plan.outputTokens + 512),
+          HELMHARNESS_MAX_OUTPUT_TOKENS: String(plan.outputTokens),
+        } }),
+        instructions: { userSkillDirectories: [], userInstructionFiles: [] },
+        executionPolicy: { network: 'off', mode: 'full-access' },
+        providerFactory: () => study.provider, toolAllowlist: plan.allowed,
+        trace: { review: grant(sessionId, expiresAt, plan) },
+        runtimeConfig: { maxSteps: plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {} },
+        memory: { initialConfig: { enabled: !!plan.note, use: !!plan.note, generate: false },
+          environment: {}, modelFactory: () => null },
+      });
+      return { service, async close() { try { await service.close(); } finally { db.close(); } } };
+    } catch (e) { db.close(); throw e; }
+  };
+  function checkDisk() {
+    const actual = {};
+    for (const name of readdirSync(workspace)) {
+      const data = readFileSync(join(workspace, name), 'utf8');
+      if (original.has(name)) {
+        if (original.get(name) !== data) study.budget.stop('source_changed');
+      } else {
+        if (!plan.outputs.includes(name)) study.budget.stop('unexpected_output');
+        actual[name] = data;
+      }
+    }
+    if (readdirSync(workspace).length !== original.size + Object.keys(actual).length) study.budget.stop('missing_source');
+    return actual;
+  }
+  async function wait(stage, number) {
+    for (;;) {
+      if (Date.now() >= expiresAt) study.budget.stop('study_timeout');
+      const view = await host.service.getSession({ sessionId });
+      if (view.activity.kind === 'idle') return view;
+      for (const approval of view.approvals) {
+        const path = approval.input?.path?.replace?.(/^\.[\\/]/, '');
+        const valid = !study.budget.stopped && matchesOutput({ files: plan.files, outputs: stage.writes }, approval);
+        const decision = valid && !plan.deny?.includes(path) ? 'approve' : 'deny';
+        approvals.push({ phase: number, path, decision, call: approval.toolCallId, at: Date.now() });
+        await host.service.approve({ approvalId: approval.approvalId, decision });
+      }
+      await delay(30);
+    }
+  }
+  try {
+    study = startStudy(plan, directory, gate, workspace, paths, sessionId, expiresAt);
+    host = await open();
+    await host.service.createSession({ sessionId, title: 'Synthetic handoff review' });
+    if (plan.note) host.service.memory.addNote({ kind: 'remember', text: plan.note,
+      scope: host.service.memory.scopeForCwd(workspace) });
+    for (const [i, stage] of plan.stages.entries()) {
+      const number = i + 1;
+      study.enter(number);
+      for (const [name, content] of Object.entries(stage.add ?? {})) {
+        assert.ok(/^[\w-]+\.[a-z]+$/.test(name));
+        writeFileSync(join(workspace, name), content, { flag: 'wx', mode: 0o600 });
+        original.set(name, content);
+        paths.add(name);
+      }
+      const input = { sessionId, requestId: randomUUID(), text: stage.text };
+      const response = await host.service.submit(input);
+      let view = await wait(stage, number);
+      const result = (await host.service.getObservability({ sessionId })).runs.at(-1);
+      const files = checkDisk();
+      const record = { phase: number, status: result.status, error: result.error?.code, files,
+        q: study.calls.length, summaryInstalled: null, finalText: view.messages.at(-1)?.role === 'assistant'
+          ? view.messages.at(-1).content : null };
+      phases.push(record);
+      if (result.status !== 'completed' || study.budget.stopped) break;
+      if (stage.compact) {
+        const before = view.checkpoint?.cutIndex ?? 0;
+        await host.service.compact({ sessionId, requestId: randomUUID() });
+        view = await wait(stage, number);
+        record.summaryInstalled = (view.checkpoint?.cutIndex ?? 0) > before;
+        if (study.budget.stopped || !record.summaryInstalled) break;
+        if (stage.reopen) {
+          const n = study.calls.length;
+          await host.close(); host = null;
+          host = await open();
+          const again = await host.service.submit(input);
+          const reopened = await host.service.getSession({ sessionId });
+          duplicate = again.duplicate && response.run.runId === again.run.runId
+            && view.lastSeq === reopened.lastSeq && n === study.calls.length;
+          assert.ok(duplicate);
+          assert.deepEqual(view.checkpoint, reopened.checkpoint);
+          assert.deepEqual(checkDisk(), files);
+        }
+      }
+    }
+    return { phases, approvals, duplicate, calls: study.calls.length, stopped: study.budget.stopped };
+  } finally {
+    try {
+      if (host) {
+        try {
+          const bundle = await host.service.exportTrace({ sessionId });
+          study.finish(bundle, { phases, approvals, duplicate });
+        } finally { await host.close(); }
+      }
+    } finally { dir.dispose(); }
+  }
+}
+
+/** Use an already reviewed synthetic request. No tools or approval handlers run on this arm. */
+export async function compareRequest(plan, directory, gate, input) {
+  const sessionId = randomUUID(), expiresAt = Date.now() + 600_000;
+  const { request, meta, body } = input;
+  assert.ok(meta.fingerprint === sameInput(JSON.stringify(body)) && body.max_tokens !== plan.outputTokens);
+  assert.equal(request.model, 'deepseek-flash');
+  const dir = fixture({ files: {} });
+  let trace;
+  try {
+    trace = new TraceStore(dir.dataDir, { review: grant(sessionId, expiresAt, plan) });
+    const paths = new Set([...Object.keys(plan.files), ...plan.stages.flatMap(v => Object.keys(v.add ?? {})), ...plan.outputs]);
+    const study = startStudy({ ...plan, maxRequests: 1, expectedInput: meta.fingerprint }, directory, gate, dir.workspace,
+      paths, sessionId, expiresAt);
+    study.enter(meta.phase);
+    try {
+      for await (const _event of observeModel(trace.port, {
+        sessionId, purpose: meta.purpose, modelCallId: randomUUID(),
+      }, study.provider, request, new AbortController().signal)) { /* intentionally detached */ }
+    } finally {
+      study.finish(trace.export({ sessionId }, 0), { pairedWith: meta.fingerprint, toolsExecuted: 0 });
+    }
+    assert.equal(study.calls.length, 1);
+    return study.calls[0];
+  } finally {
+    try { trace?.close(); } finally { dir.dispose(); }
+  }
+}

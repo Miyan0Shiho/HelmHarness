@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { join } from 'node:path';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { cataloguePlan, corePlan, custodyPlan } from './review-plans.mjs';
+import { offlineGate } from './review-offline.mjs';
+import { runStudy, compareRequest, safeInput } from './review-session.mjs';
+import { ledger } from './review-ledger.mjs';
+import { Budget } from './transport.ts';
+import { compareSSE, observeSSE } from './review-wire.mjs';
+
+function temp(t) {
+  const path = mkdtempSync(join(tmpdir(), 'hh-study-'));
+  t.after(() => rmSync(path, { force: true, recursive: true }));
+  return path;
+}
+const meta = { attemptId: 'a', cap: 8192, bytes: 64000 };
+const usage = { promptTokens: 20, completionTokens: 10, totalTokens: 30, cachedPromptTokens: 10 };
+const finished = { finishReason: 'stop', usage };
+test('the two existing evaluation profiles stay fixed, true comparison reserves are shared and fail closed', t => {
+  assert.equal(new Budget('real_model', 1).profile.outputTokens, 512);
+  assert.equal(new Budget('real_model', { workflows: 4 }).profile.bytes, 32000);
+  assert.throws(() => new Budget('real_model', { review: 2049 }));
+  assert.equal(new Budget('real_model', { review: 8192 }).profile.retries, 0);
+  const root = temp(t);
+  const meter = ledger(root, 1.5, 10);
+  assert.throws(() => meter.reserve({ ...meta, bytes: 64001 }));
+  meter.reserve(meta);
+  assert.throws(() => ledger(root, 1.5, 10).reserve(meta));
+  assert.throws(() => meter.settle({ attemptId: 'wrong' }, finished));
+  const paid = meter.settle(meta, finished);
+  assert.equal(paid.cost, 0.0001004);
+  assert.equal(paid.bound, 1.5001004);
+  assert.throws(() => ledger(root, 0, 10).status());
+  const low = { ...meta, cap: 2048, attemptId: 'b' };
+  meter.reserve(low);
+  const stopped = meter.settle(low, { streamFailure: { lastReportedUsage: usage } });
+  assert.equal(stopped.bound, 1.7101004);
+  assert.equal(stopped.known, 1);
+  assert.throws(() => ledger(root, 1.5, 10).reserve(meta));
+  assert.throws(() => ledger(temp(t), 9.791, 10).reserve(meta));
+});
+test('hard request limit, inconsistent or excessive counts and a stopped account survive relaunch', t => {
+  const meter = ledger(temp(t), 0, 10);
+  for (let i = 0; i < 60; i++) {
+    const m = { ...meta, attemptId: String(i) };
+    meter.reserve(m);
+    meter.settle(m, finished);
+  }
+  assert.throws(() => meter.reserve(meta));
+  for (const bad of [{ completionTokens: 8193, totalTokens: 8213 }, { totalTokens: 31 }, { reasoningTokens: 11 }]) {
+    const next = ledger(temp(t), 0, 10);
+    next.reserve(meta);
+    assert.equal(next.settle(meta, { ...finished, usage: { ...usage, ...bad } }).held, 0.21);
+    assert.throws(() => next.reserve(meta));
+  }
+  for (const input of ['C:\\Users\\fake', 'bearer abcdefghijklmnop', 'a token.txt', '/home/example/path']) {
+    assert.equal(safeInput(input), false);
+  }
+});
+
+for (const planOf of [corePlan, cataloguePlan, custodyPlan]) {
+  test('offline service and private source isolation - ' + planOf.name, async t => {
+    const root = temp(t), dir = join(root, 'study');
+    const plan = planOf();
+    const gate = offlineGate(plan);
+    const recorded = [];
+    const result = await runStudy(plan, dir, {
+      ...gate, async send(...args) {
+        const parts = observeSSE(await gate.send(...args));
+        recorded.push(parts);
+        return parts.response;
+      },
+    });
+    assert.equal(result.stopped, null);
+    assert.deepEqual(result.phases.map(v => v.status), plan.stages.map(() => 'completed'));
+    assert.equal(result.calls, gate.seen.length);
+    const trace = readFileSync(join(dir, 'trace.json'), 'utf8');
+    assert.ok(!trace.includes('LOCAL_ONLY_RESPONSE_'));
+    const filtered = JSON.parse(trace).events.filter(v => v.kind === 'provider.finished');
+    assert.equal(filtered.length, result.calls);
+    assert.ok(recorded.every((value, index) => compareSSE(join(dir, 'local-only'), filtered[index], value.result())));
+    assert.ok(!compareSSE(join(dir, 'local-only'), filtered[0], recorded[1].result()));
+    assert.deepEqual(filtered.map(e => e.attemptId), gate.seen.map(e => e.attemptId));
+    assert.ok(readdirSync(join(dir, 'local-only')).filter(f => f.endsWith('.jsonl')).length === result.calls);
+    if (plan.id === 'core') {
+      assert.equal(result.calls, 4);
+      assert.ok(result.phases[0].summaryInstalled);
+      assert.equal(result.phases.at(-1).finalText, plan.answer);
+    } else if (plan.id === 'custody') {
+      assert.equal(gate.seen.filter(x => x.purpose === 'answer').length, 26);
+      assert.equal(result.approvals.length, 3);
+    } else {
+      assert.ok(result.duplicate);
+      assert.deepEqual(result.approvals.filter(d => d.decision === 'deny').map(d => d.path), ['candidate.md']);
+      const source = q => JSON.parse(readFileSync(join(dir, 'local-only', 'input-' + q + '.json'), 'utf8'));
+      const summary = source(gate.seen.find(i => i.purpose === 'summary').q);
+      assert.ok(JSON.stringify(summary.body.messages).includes('VOL-T9Q4'));
+      assert.ok(!JSON.stringify(summary.body.messages).includes('LOCAL_ONLY_RESPONSE_'));
+      const input = source(3);
+      const compare = { ...plan, outputTokens: 2048 };
+      const secondary = offlineGate(plan);
+      await compareRequest(compare, join(root, 'pair'), secondary, input);
+      assert.equal(secondary.seen.length, 1);
+      assert.equal(secondary.seen[0].fingerprint, input.meta.fingerprint);
+      const after = JSON.parse(readFileSync(join(root, 'pair', 'local-only', 'input-1.json'), 'utf8')).body;
+      assert.deepEqual(after, { ...input.body, max_tokens: 2048 });
+      input.request.messages[0].content += ' altered';
+      await assert.rejects(compareRequest(compare, join(root, 'reject'), secondary, input));
+      assert.equal(secondary.seen.length, 1);
+    }
+  });
+}

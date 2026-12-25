@@ -13,6 +13,10 @@ export const limits = {
 export const workflowLimits = {
   ...limits, perCase: 8, bytes: 32_000, outputTokens: 2_048, reserveCny: 0.09, maxCases: 5,
 } as const;
+// The comparison runner also enforces one cross-arm ledger. Legacy evaluation profiles stay unchanged.
+export const reviewLimits = {
+  ...workflowLimits, bytes: 64_000, perCase: 60, timeoutMs: 120_000, reserveCny: 0.21, maxCases: 1,
+} as const;
 // Peak tariff, CNY per million tokens. This estimates charges, it cannot cap the provider's bill.
 export const pricing = {
   input: 2, cached: 0.04, output: 8, checked: '2026-12-24',
@@ -46,10 +50,16 @@ export class Budget {
   stopped: string | null = null;
 
   readonly paired: boolean;
-  readonly profile: typeof limits | typeof workflowLimits;
-  constructor(mode: Mode, cases: number | { pairs: number } | { workflows: number }, recheck = false) {
+  readonly profile: typeof limits | typeof workflowLimits | (Omit<typeof reviewLimits, 'outputTokens'> & { outputTokens: 2048 | 8192 });
+  constructor(mode: Mode, cases: number | { pairs: number } | { workflows: number } | { review: 2048 | 8192 }, recheck = false) {
     this.mode = mode;
     this.paired = typeof cases !== 'number' && 'pairs' in cases;
+    if (typeof cases !== 'number' && 'review' in cases) {
+      if (recheck || ![2048, 8192].includes(cases.review)) throw new Error('Invalid review cap');
+      this.profile = { ...reviewLimits, outputTokens: cases.review };
+      this.maxRequests = this.taskLimit = reviewLimits.perCase;
+      return;
+    }
     if (typeof cases !== 'number' && 'workflows' in cases) {
       if (recheck || !Number.isInteger(cases.workflows) || cases.workflows < 1 || cases.workflows > 4) {
         throw new Error('Invalid workflow count');
@@ -188,7 +198,7 @@ export function guardedProvider(options: {
       catch { /* a diagnostic failure must not change the budget guard */ }
       const response = await transport(url, {
         method: 'POST', body, redirect: 'error',
-        signal: AbortSignal.any([init.signal ?? new AbortController().signal, AbortSignal.timeout(limits.timeoutMs)]),
+        signal: AbortSignal.any([init.signal ?? new AbortController().signal, AbortSignal.timeout(budget.profile.timeoutMs)]),
         headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json', accept: 'text/event-stream' },
       });
       call.status = response.status;
@@ -205,7 +215,7 @@ export function guardedProvider(options: {
     async *stream(request, opts) {
       const provider = createDeepSeekProvider({
         apiKey: 'verification-transport', baseURL: origin, reasoningEffort: 'low', maxRetries: 0,
-        maxOutputTokens: budget.profile.outputTokens, timeoutMs: limits.timeoutMs, fetch: transportFor(opts.observer),
+        maxOutputTokens: budget.profile.outputTokens, timeoutMs: budget.profile.timeoutMs, fetch: transportFor(opts.observer),
       });
       const prior = calls.length;
       const start = Date.now();
