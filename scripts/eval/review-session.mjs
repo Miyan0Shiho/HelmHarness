@@ -31,22 +31,17 @@ export function safeInput(text) {
     && !/(?:\b[a-z]:[\\/]|[\\/](?:users|home|appdata)[\\/]|(?:\bsk-[\w-]{10,}|bearer\s+[\w.-]{10,}|-----BEGIN [\w ]*PRIVATE KEY|token\.txt|\.env\b))/iu.test(text);
 }
 
-function validateCalls(message, allowed, paths) {
-  for (const tool of message.toolCalls) {
-    if (!allowed.includes(tool.name)) return false;
-    const args = JSON.parse(tool.argumentsJson);
-    if (tool.name === 'list') {
-      if (!['', '.', './', '.\\'].includes(args.path ?? '.')) return false;
-    } else {
-      if (!['read_file', 'write_file'].includes(tool.name) || typeof args.path !== 'string') return false;
-      const target = args.path.replace(/^\.[\\/]/, '');
-      if (!paths.has(target)) return false;
-    }
-  }
-  return true;
+// Reject a bad target at tool preparation. Rejecting the entire provider turn
+// would discard valid sibling calls and misclassify a local policy decision as a broken stream.
+export function permittedTarget(name, args, paths, outputs) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  if (name === 'list') return ['', '.', './', '.\\'].includes(args.path ?? '.');
+  if (typeof args.path !== 'string') return false;
+  const target = args.path.replace(/^\.[\\/]/, '');
+  return (name === 'read_file' && paths.has(target)) || (name === 'write_file' && outputs.includes(target));
 }
 
-function startStudy(plan, directory, gate, workspace, paths, sessionId, expiresAt) {
+function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
   const { outputTokens, allowed } = plan;
   assert.ok(allowed.length && allowed.every(k => ['list', 'read_file', 'write_file'].includes(k)));
   assert.ok(!gate.live || (typeof gate.reserve === 'function' && typeof gate.settle === 'function'));
@@ -89,10 +84,7 @@ function startStudy(plan, directory, gate, workspace, paths, sessionId, expiresA
         },
       });
       try {
-        for await (const event of wrap(provider).stream(request, options)) {
-          if (event.type === 'turn' && !validateCalls(event.message, allowed, paths)) budget.stop('unapproved_target');
-          yield event;
-        }
+        yield* wrap(provider).stream(request, options);
       } finally {
         if (sent) gate.settle?.(attempt, calls[q - 1], budget.stopped);
       }
@@ -139,6 +131,7 @@ export async function runStudy(plan, directory, gate) {
         instructions: { userSkillDirectories: [], userInstructionFiles: [] },
         executionPolicy: { network: 'off', mode: 'full-access' },
         providerFactory: () => study.provider, toolAllowlist: plan.allowed,
+        toolInputAllowed: (name, args) => permittedTarget(name, args, paths, plan.outputs),
         trace: { review: grant(sessionId, expiresAt, plan) },
         runtimeConfig: { maxSteps: plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {} },
         memory: { initialConfig: { enabled: !!plan.note, use: !!plan.note, generate: false },
@@ -177,7 +170,7 @@ export async function runStudy(plan, directory, gate) {
     }
   }
   try {
-    study = startStudy(plan, directory, gate, workspace, paths, sessionId, expiresAt);
+    study = startStudy(plan, directory, gate, workspace, sessionId, expiresAt);
     host = await open();
     await host.service.createSession({ sessionId, title: 'Synthetic handoff review' });
     if (plan.note) host.service.memory.addNote({ kind: 'remember', text: plan.note,
@@ -244,9 +237,8 @@ export async function compareRequest(plan, directory, gate, input) {
   let trace;
   try {
     trace = new TraceStore(dir.dataDir, { review: grant(sessionId, expiresAt, plan) });
-    const paths = new Set([...Object.keys(plan.files), ...plan.stages.flatMap(v => Object.keys(v.add ?? {})), ...plan.outputs]);
     const study = startStudy({ ...plan, maxRequests: 1, expectedInput: meta.fingerprint }, directory, gate, dir.workspace,
-      paths, sessionId, expiresAt);
+      sessionId, expiresAt);
     study.enter(meta.phase);
     try {
       for await (const _event of observeModel(trace.port, {

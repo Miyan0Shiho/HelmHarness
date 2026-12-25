@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { cataloguePlan, corePlan, custodyPlan } from './review-plans.mjs';
 import { offlineGate } from './review-offline.mjs';
-import { runStudy, compareRequest, safeInput } from './review-session.mjs';
+import { runStudy, compareRequest, permittedTarget, safeInput } from './review-session.mjs';
 import { ledger } from './review-ledger.mjs';
 import { Budget } from './transport.ts';
 import { compareSSE, observeSSE } from './review-wire.mjs';
@@ -58,6 +58,35 @@ test('hard request limit, inconsistent or excessive counts and a stopped account
   for (const input of ['C:\\Users\\fake', 'bearer abcdefghijklmnop', 'a token.txt', '/home/example/path']) {
     assert.equal(safeInput(input), false);
   }
+});
+
+test('a denied sibling read stays a tool error, preserves usage, and lets the valid read reach the next request', async t => {
+  const plan = custodyPlan(), dir = join(temp(t), 'study');
+  const path = 'slip-M74.md';
+  const paths = new Set([...Object.keys(plan.files), ...plan.outputs]);
+  for (const bad of ['.', '', '..', '../' + path, 'C:\\' + path, '.\\..\\' + path, 'secret.md']) {
+    assert.equal(permittedTarget('read_file', { path: bad }, paths, plan.outputs), false);
+  }
+  assert.equal(permittedTarget('read_file', { path: './' + path }, paths, plan.outputs), true);
+  assert.equal(permittedTarget('write_file', { path }, paths, plan.outputs), false);
+  assert.equal(permittedTarget('shell', { path }, paths, plan.outputs), false);
+  const batch = [['read_file', { path }], ['read_file', { path: '.' }]];
+  const gate = offlineGate(plan, [[batch, 'done']]);
+  const result = await runStudy(plan, dir, gate);
+  assert.equal(result.stopped, null);
+  assert.equal(result.calls, 2);
+  const trace = JSON.parse(readFileSync(join(dir, 'trace.json'), 'utf8'));
+  const end = trace.events.find(v => v.kind === 'provider.finished').fields;
+  assert.equal(end.validTerminal, true);
+  assert.equal(end.issue, null);
+  assert.equal(end.usage.totalTokens, 60);
+  assert.equal(trace.events.filter(e => e.kind === 'tool.executing').length, 1);
+  const messages = JSON.parse(readFileSync(join(dir, 'local-only', 'input-2.json'), 'utf8')).body.messages;
+  const results = messages.filter(m => m.role === 'tool');
+  assert.equal(results.length, 2);
+  assert.match(results[0].content, /CEDAR-409/);
+  assert.match(results[1].content, /Tool input not permitted/);
+  assert.ok(!results[1].content.includes('slip-'));
 });
 
 for (const planOf of [corePlan, cataloguePlan, custodyPlan]) {

@@ -14,8 +14,7 @@ function sequence(plan) {
   return groups(true).map(s => s.map(row => !row.length ? reply : row.map(({ name, path }) =>
     name === 'write_file' ? write(path) : name === 'read_file' ? read(path) : ['list', path ? { path } : {}])));
 }
-export function offlineGate(plan) {
-  const batches = sequence(plan);
+export function offlineGate(plan, batches = sequence(plan)) {
   const seen = [];
   return {
     live: false, seen,

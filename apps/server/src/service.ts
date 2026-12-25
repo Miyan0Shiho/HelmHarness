@@ -70,6 +70,8 @@ export interface CreateServiceOptions {
   readonly runtimeConfig?: RuntimeConfigOverrides;
   /** Optional host restriction. An empty list exposes no tools. Never overrides review or approval policy. */
   readonly toolAllowlist?: readonly string[];
+  /** Optional host restriction on effective arguments. Pure, synchronous and deny-only. */
+  readonly toolInputAllowed?: (name: string, input: unknown) => boolean;
   readonly executionPolicy?: ExecutionPolicy;
   readonly worktreeRoot?: string;
   readonly browser?: Omit<BrowserSessionManagerOptions, 'artifactsRoot'>;
@@ -98,6 +100,12 @@ export interface CreateServiceOptions {
 export function createHarnessService(options: CreateServiceOptions): HarnessService {
   const { store, settings } = options;
   const allowed = options.toolAllowlist === undefined ? null : new Set(options.toolAllowlist);
+  const checkTool = (name: string, input: unknown) => {
+    if (allowed && !allowed.has(name)) throw new Error('Tool unavailable in this session.');
+    if (options.toolInputAllowed && options.toolInputAllowed(name, input) !== true) {
+      throw new Error('Tool input not permitted in this session.');
+    }
+  };
   const defaultWorkspace = workspacePath(options.defaultWorkspace);
   const entries = new Map<string, RuntimeEntry>();
   // Session extensions outlive a provider/configuration replacement. In
@@ -331,11 +339,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
               return allowed === null ? tools : tools.filter(tool => allowed.has(tool.name));
             },
             async prepare(call, input) {
-              if (allowed && !allowed.has(call.name)) throw new Error('Tool unavailable in this session.');
+              checkTool(call.name, input);
               return selected.prepare(call, input);
             },
             async execute(prepared, context) {
-              if (allowed && !allowed.has(prepared.call.name)) throw new Error('Tool unavailable in this session.');
+              checkTool(prepared.call.name, prepared.input);
               return selected.execute(prepared, context);
             },
           };
@@ -464,7 +472,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       effort: view.provider.reasoningEffort, window: view.provider.contextWindow,
       maxOutput: view.provider.maxOutputTokens, customProvider: !!options.providerFactory,
       mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on',
-      toolsRestricted: allowed !== null, profile: isReview ? 'review' : 'standard',
+      toolsRestricted: allowed !== null || !!options.toolInputAllowed, profile: isReview ? 'review' : 'standard',
     }));
     const entry: RuntimeEntry = {
       runtime, revision, compaction: null,
