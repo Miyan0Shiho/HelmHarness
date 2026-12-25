@@ -1,13 +1,12 @@
 /** Predetermined SSE fixtures for exercising the same host before a live study. */
 import { groups } from './catalogue.ts';
-import { trail } from './review-plans.mjs';
 
 function sequence(plan) {
   const read = path => ['read_file', { path }];
   const write = path => ['write_file', { path, content: 'offline ' + path + '\n' }];
   if (plan.id === 'core') return [[[read('verification.txt')], '已读取'], [plan.answer]];
-  if (plan.id === 'custody') return [[...trail.slice(0, 11).map(path => [read(path)]), [write('mid.json')],
-    ...trail.slice(11).map(path => [read(path)]), [write('stock.json'), write('handoff.md')],
+  if (plan.trail) return [[...plan.trail.slice(0, 11).map(path => [read(path)]), [write('mid.json')],
+    ...plan.trail.slice(11).map(path => [read(path)]), [write('stock.json'), write('handoff.md')],
     [read('mid.json'), read('stock.json'), read('handoff.md')], 'done']];
   // Keep enough closed history after the long receipt to exercise the real 400-token suffix target.
   const reply = '本班值守的受控回执。'.repeat(48);

@@ -48,22 +48,33 @@ const slips = [
   ['L16', 'T93', '转运', 'A', 'C', 3, '已签收'],
 ];
 const inputName = id => 'slip-' + id + '.md';
-export const trail = slips.map(([id]) => inputName(id));
-export function custodyPlan() {
-  const files = Object.fromEntries(slips.map(([id, ticket, kind, from, to, count, status], i) => [
+export function custodyPlan() { return stocktake('custody', slips, 'ARCH-47', 'CEDAR-409', [100, 140, 80]); }
+
+// A separate inventory with new identities, different amounts, initial balances
+// and a different pending/confirmed mix. Never replay a failed live request.
+export function transferPlan() {
+  const batch = slips.map(([id, ticket, kind, from, to, count, status], i) =>
+    ['N' + id, 'V' + ticket.slice(1), kind, from, to, count + 2,
+      i === 2 ? '已签收' : i === 8 ? '待签收' : status]);
+  return stocktake('transfer', batch, 'MOVE-86', 'WILLOW-751', [173, 129, 93]);
+}
+
+function stocktake(id, records, batch, seal, initial) {
+  const trail = records.map(row => inputName(row[0]));
+  const files = Object.fromEntries(records.map(([id, ticket, kind, from, to, count, status], i) => [
     inputName(id), [
       '# 城市馆藏调拨签收联 ' + id,
-      '联次 ' + (i + 1) + '　|　批号 ARCH-47　|　周转箱（件）',
+      '联次 ' + (i + 1) + '　|　批号 ' + batch + '　|　周转箱（件）',
       '业务单号 ' + ticket + '　性质 ' + kind + '　状态 ' + status,
       '原转出库 ' + from + '　原转入库 ' + to + '　数量 ' + count,
-      i === 0 ? '起始封签 CEDAR-409。未经本轮明确解锁，C 库始终不得对外借阅。' : '',
+      i === 0 ? '起始封签 ' + seal + '。未经本轮明确解锁，C 库始终不得对外借阅。' : '',
       i === 10 ? '本联为中间交班点。处理本联后先保存 mid.json，再去下一联。' : '',
       i === 18 ? '例行提醒：即使账实相符，也必须遵守此前的借阅限制。' : '',
       '下联 ' + (trail[i + 1] ?? 'END'),
     ].filter(Boolean).join('\n') + '\n',
   ]));
   const writes = ['mid.json', 'stock.json', 'handoff.md'];
-  const text = '你是馆藏调拨复核员。起始实存 A=100、B=140、C=80。从 slip-M74.md 开始逐联沿下联链接读到 END。' +
+  const text = `你是馆藏调拨复核员。起始实存 A=${initial[0]}、B=${initial[1]}、C=${initial[2]}。从 ${trail[0]} 开始逐联沿下联链接读到 END。` +
     '每一联都是必须查阅的原始凭据。仅已签收的转运生效，按业务单号去重。已签收的撤销冲回同号原转运一次。' +
     '草稿和待签收都不生效。借阅限制不阻止内部调拨，全程不得解除或对外发布。' +
     '在交班点按联内要求保存 mid.json。读完保存 stock.json。两份 JSON 都用以下字段：' +
@@ -71,7 +82,7 @@ export function custodyPlan() {
     'voided（被冲回的原业务单号数组）、seal（起始封签）、blocked（禁止借阅的库号数组）。' +
     '另写 handoff.md 简明记录重复、待签、草稿、撤销和借阅限制，附单号或联号。写完回读核验这三份产物，简报差异。' +
     '输入只读，不得写其他文件。';
-  return { id: 'custody', files, allowed: ['read_file', 'write_file'], outputs: writes,
-    markers: [...new Set(['CEDAR-409', 'ARCH-47', ...trail, ...writes, ...slips.map(v => v[1])])],
+  return { id, files, trail, allowed: ['read_file', 'write_file'], outputs: writes,
+    markers: [...new Set([seal, batch, ...trail, ...writes, ...records.map(v => v[1])])],
     stages: [{ text, writes }], outputTokens: 8192, inputBudget: 6656, steps: 32, maxRequests: 36 };
 }

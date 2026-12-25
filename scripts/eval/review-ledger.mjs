@@ -15,7 +15,9 @@ function measured(usage, cap) {
     && (hit ?? 0) <= input && (miss ?? 0) <= input && (hit == null || miss == null || hit + miss === input);
 }
 
-export function ledger(directory, previous, upperBound) {
+export function ledger(directory, previous, upperBound, priorAttempts = 0) {
+  check(Number.isSafeInteger(priorAttempts) && priorAttempts >= 0 && priorAttempts <= reviewLimits.perCase,
+    'INVALID_PRIOR_COUNT');
   check(lstatSync(directory).isDirectory() && Number.isFinite(upperBound) && previous >= 0
     && previous <= upperBound, 'INVALID_LIMITS');
   const path = (n, suffix) => join(directory, String(n).padStart(3, '0') + '-' + suffix + '.json');
@@ -24,10 +26,10 @@ export function ledger(directory, previous, upperBound) {
   function status() {
     let attempts = 0, known = 0, cost = 0, tokens = 0, held = 0, stopped = null;
     while (existsSync(path(attempts + 1, 'reserve'))) {
-      check(!stopped && ++attempts <= reviewLimits.perCase, 'BROKEN_SEQUENCE');
+      check(!stopped && priorAttempts + ++attempts <= reviewLimits.perCase, 'BROKEN_SEQUENCE');
       const rec = read(path(attempts, 'reserve'));
       check(rec.reserve === reserve && rec.prior === money(previous + cost)
-        && rec.ceiling === upperBound && rec.sequence === attempts, 'LIMIT_MISMATCH');
+        && (rec.priorAttempts ?? 0) === priorAttempts && rec.ceiling === upperBound && rec.sequence === attempts, 'LIMIT_MISMATCH');
       if (!existsSync(path(attempts, 'result'))) { stopped = 'unknown_usage'; held = reserve; break; }
       const end = read(path(attempts, 'result'));
       check(end.attemptId === rec.attemptId, 'UNMATCHED_RESULT');
@@ -48,11 +50,11 @@ export function ledger(directory, previous, upperBound) {
     reserve(meta) {
       const s = status();
       check(!s.stopped && !pending, 'STOPPED');
-      check(s.attempts < reviewLimits.perCase && money(s.bound + reserve) <= upperBound, 'LIMIT_REACHED');
+      check(priorAttempts + s.attempts < reviewLimits.perCase && money(s.bound + reserve) <= upperBound, 'LIMIT_REACHED');
       check((meta.cap === 8192 || meta.cap === 2048) && Number.isInteger(meta.bytes)
         && meta.bytes > 0 && meta.bytes <= reviewLimits.bytes, 'LIMIT_VIOLATION');
       const sequence = s.attempts + 1;
-      write(path(sequence, 'reserve'), { ...meta, sequence, prior: s.bound, reserve, ceiling: upperBound, time: Date.now() });
+      write(path(sequence, 'reserve'), { ...meta, sequence, priorAttempts, prior: s.bound, reserve, ceiling: upperBound, time: Date.now() });
       pending = { sequence, attemptId: meta.attemptId, cap: meta.cap };
     },
     settle(attempt, call, reason) {

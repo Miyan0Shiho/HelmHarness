@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { join } from 'node:path';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { cataloguePlan, corePlan, custodyPlan } from './review-plans.mjs';
+import { cataloguePlan, corePlan, custodyPlan, transferPlan } from './review-plans.mjs';
 import { offlineGate } from './review-offline.mjs';
 import { runStudy, compareRequest, permittedTarget, safeInput, sameInput } from './review-session.mjs';
 import { reportPathsInstruction } from '../../apps/server/src/session-instructions.ts';
@@ -61,6 +61,20 @@ test('hard request limit, inconsistent or excessive counts and a stopped account
   }
 });
 
+test('an additional study keeps the earlier request count and plan identity distinct', t => {
+  const first = custodyPlan(), next = transferPlan();
+  assert.notDeepEqual(next.stages, first.stages);
+  assert.ok(next.trail.every(name => !Object.hasOwn(first.files, name)));
+  assert.equal(next.trail.length, 22);
+  const dir = temp(t);
+  assert.throws(() => ledger(dir, 1.6, 10, -1));
+  const remaining = ledger(dir, 1.6, 10, 59);
+  remaining.reserve(meta);
+  remaining.settle(meta, finished);
+  assert.throws(() => remaining.reserve(meta));
+  assert.throws(() => ledger(dir, 1.6, 10).status());
+});
+
 test('a denied sibling read stays a tool error, preserves usage, and lets the valid read reach the next request', async t => {
   const plan = custodyPlan(), dir = join(temp(t), 'study');
   const path = 'slip-M74.md';
@@ -90,7 +104,7 @@ test('a denied sibling read stays a tool error, preserves usage, and lets the va
   assert.ok(!results[1].content.includes('slip-'));
 });
 
-for (const planOf of [corePlan, cataloguePlan, custodyPlan]) {
+for (const planOf of [corePlan, cataloguePlan, custodyPlan, transferPlan]) {
   test('offline service and private source isolation - ' + planOf.name, async t => {
     const root = temp(t), dir = join(root, 'study');
     const plan = planOf();
@@ -118,7 +132,7 @@ for (const planOf of [corePlan, cataloguePlan, custodyPlan]) {
       assert.equal(result.calls, 4);
       assert.ok(result.phases[0].summaryInstalled);
       assert.equal(result.phases.at(-1).finalText, plan.answer);
-    } else if (plan.id === 'custody') {
+    } else if (plan.trail) {
       assert.equal(gate.seen.filter(x => x.purpose === 'answer').length, 26);
       assert.equal(result.approvals.length, 3);
     } else {
