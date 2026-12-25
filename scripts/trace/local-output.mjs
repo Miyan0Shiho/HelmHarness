@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { localInput } from './local-input.mjs';
 
 const uuid = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
 const format = 'helmharness-local-deepseek-1';
@@ -10,9 +11,9 @@ function requireTrue(ok) { if (!ok) throw Error('INVALID_LOCAL_OUTPUT'); }
 
 // Create once; the caller can reuse the wrapper factory when reopening the same session.
 // No auto-discovery, global setting, command line credential or fallback to the standard log.
-export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved }) {
+export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved, includeInputs = false }) {
   requireTrue(typeof sessionId === 'string' && sessionId.length && Number.isSafeInteger(expiresAt)
-    && expiresAt > Date.now() && typeof onError === 'function');
+    && expiresAt > Date.now() && typeof onError === 'function' && typeof includeInputs === 'boolean');
   mkdirSync(directory, { mode: 0o700 });
   return provider => {
     requireTrue(provider.id === 'deepseek-chat-completions');
@@ -20,8 +21,7 @@ export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved
       id: provider.id, capabilities: provider.capabilities,
       async *stream(request, options) {
         const key = options.observer?.localAttempt?.(sessionId);
-        const input = provider.stream(request, options);
-        if (!key || Date.now() >= expiresAt) { yield* input; return; }
+        if (!key || Date.now() >= expiresAt) { yield* provider.stream(request, options); return; }
         let fd, size = 0, buffer = [], fragments = 0, state = 'interrupted';
         const hash = createHash('sha256');
         function fail(reason) {
@@ -45,10 +45,27 @@ export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved
         try {
           requireTrue(uuid.test(key.attemptId) && ['answer', 'summary'].includes(key.purpose));
           fd = openSync(join(directory, key.attemptId + '.jsonl'), 'wx', 0o600);
-          write({ format, attemptId: key.attemptId, purpose: key.purpose });
+          write({ format, attemptId: key.attemptId, purpose: key.purpose, ...(includeInputs ? { inputs: true } : {}) });
         } catch { fail('open'); }
+        // Keep the SDK observer attached to its original invocation. Never mutate
+        // the user's observer, inspect fetch options or replace the actual request.
+        let remaining = 2 * 1024 * 1024;
+        const original = options.observer;
+        const observer = !includeInputs ? original : {
+          ...original,
+          dispatch(body, source) {
+            original.dispatch(body, source);
+            if (fd === undefined) return;
+            try {
+              if (Date.now() >= expiresAt) return fail('expired');
+              const input = localInput(body, remaining);
+              if (input.body) remaining -= Buffer.byteLength(input.body);
+              write({ input });
+            } catch { fail('input'); }
+          },
+        };
         try {
-          for await (const event of input) {
+          for await (const event of provider.stream(request, includeInputs ? { ...options, observer } : options)) {
             if (fd !== undefined) {
               try {
                 if (Date.now() >= expiresAt) fail('expired');
@@ -102,10 +119,16 @@ export function readLocalOutput(directory, end) {
     && last.sha256 === createHash('sha256').update(lines.join('\n') + '\n').digest('hex'));
   const key = JSON.parse(lines.shift());
   requireTrue(key.format === format && key.attemptId === attemptId && key.purpose === end.purpose);
-  const tools = new Map();
+  const tools = new Map(), inputs = [];
   let reasoning = '', content = '';
   for (const line of lines) {
-    for (const part of JSON.parse(line).fragments) {
+    const row = JSON.parse(line);
+    if (row.input) {
+      requireTrue(key.inputs === true && !row.fragments);
+      inputs.push(row.input);
+      continue;
+    }
+    for (const part of row.fragments) {
       requireTrue(Array.isArray(part));
       const [kind, v, name, arg] = part;
       if (kind === 'tool') {
@@ -128,5 +151,7 @@ export function readLocalOutput(directory, end) {
     requireTrue(saved && saved.arguments.length === slot.argumentChars
       && (!slot.tool || slot.tool.startsWith('h_') || slot.tool === saved.name));
   }
-  return { state: last.state, reasoning_content: reasoning, content, tools: [...tools.values()] };
+  if (key.inputs) requireTrue(inputs.length === f.dispatches);
+  return { state: last.state, reasoning_content: reasoning, content, tools: [...tools.values()],
+    ...(inputs.length ? { inputs } : {}) };
 }

@@ -195,6 +195,7 @@ export function TracePanel({ sessionId, overview, runs, hookPreview }: PanelProp
           <summary>如何在本机保留 DeepSeek 返回的推理原文</summary>
           <p>普通诊断导出只含推理计数和长度。若要记录本会话的新请求，先停止当前服务，在项目目录用相同的数据目录和工作区重新启动。</p>
           <code>pnpm trace:record --session {sessionId} --minutes 60</code>
+          <p>若还需逐步核对请求中的指令、旧消息和工具回执，可在末尾加 <code>--include-inputs</code>。仅限纯文本请求，可能包含录制开始前的历史内容。</p>
           <p>终端会显示私人报告的路径。报告含明文和工具参数，可能涉及文件内容，请勿分享。到期停止采集，文件需自行保管或删除。以前未采集的内容无法补录。</p>
         </details>}
       {!filter.runId && base.hookRecords > hookPreview && <p className="hh-trace-warning">

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
+import { reviewFrame } from './review-page.mjs';
+import { localMatches } from '../trace/local-search.mjs';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { cataloguePlan, corePlan, custodyPlan, transferPlan } from './review-plans.mjs';
@@ -132,6 +134,14 @@ test('a denied sibling read stays a tool error, preserves usage, and lets the va
   assert.match(results[0].content, /CEDAR-409/);
   assert.match(results[1].content, /Tool input not permitted/);
   assert.ok(!results[1].content.includes('slip-'));
+  const frame = reviewFrame(dir);
+  const [proposal, receipt] = Object.values(frame.local);
+  assert.equal(receipt.inputs[0].source, 'forwarded');
+  assert.equal(localMatches(proposal, 'CEDAR-409').input.state, 'absent');
+  const resultHit = localMatches(receipt, 'CEDAR-409').input;
+  assert.equal(resultHit.state, 'found');
+  assert.ok(resultHit.samples.some(x => x.label.endsWith('工具回执')));
+  assert.equal(localMatches(receipt, 'Tool input not permitted').input.state, 'found');
 });
 
 for (const planOf of [corePlan, cataloguePlan, custodyPlan, transferPlan]) {

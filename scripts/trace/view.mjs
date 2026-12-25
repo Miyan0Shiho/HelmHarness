@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { asLines, portableFormat, readExport, sha, verify } from './format.mjs';
 import { diagnose } from './diagnose.mjs';
 import { chooseFile, mount } from './viewer-client.mjs';
+import { localMatches } from './local-search.mjs';
 
 function referenceSet(rows) {
   const ids = new Set();
@@ -61,9 +62,9 @@ export function page(frame) {
   const engine = source('./diagnose.mjs').replace('export function diagnose(', 'function diagnose(');
   if (/^\s*(import|export)\s/m.test(engine)) throw new Error('ANALYSER_NOT_STANDALONE');
   const picker = frame == null;
-  const js = ('"use strict";\n' + engine + '\n' + mount.toString() + '\n' + (picker
+  const js = ('"use strict";\n' + engine + '\n' + (frame?.local ? localMatches.toString() + '\n' : '') + mount.toString() + '\n' + (picker
     ? portableFormat.toString() + '\n' + chooseFile.toString() + '\nchooseFile(mount,diagnose,portableFormat());\n'
-    : 'mount(JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(document.getElementById("packet").textContent),c=>c.charCodeAt(0)))),diagnose);\n'
+    : 'mount(JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(document.getElementById("packet").textContent),c=>c.charCodeAt(0)))),diagnose,typeof localMatches === "function" ? localMatches : null);\n'
   )).replaceAll('\r\n', '\n');
   const css = source('./viewer.css');
   if (/<\/script/i.test(js) || /<\/style/i.test(css)) throw new Error('INVALID_LOCAL_UI_SOURCE');
@@ -83,7 +84,7 @@ ${picker ? chooser : ''}
 <b>HelmHarness</b><span class="divider"></span><span>运行复盘</span></div>
 <div class="toplinks"><span class="local">本地只读</span>${picker ? '<button id="new-file">换文件</button>' : ''}<button id="overview">全程概览</button><button id="scope">来源与限制</button></div></header>
 <main>
-${frame?.local ? '<aside class="private-banner">仅限本机阅读　·　此页含 DeepSeek 返回的原文及工具参数。请勿转发。</aside>' : ''}
+${frame?.local ? '<aside class="private-banner">仅限本机阅读　·　此页含模型原文、工具参数及另行授权的输入。请勿转发。</aside>' : ''}
 <div class="heading"><div><h1 tabindex="-1" id="headline">读取证据</h1><p id="subhead"></p></div>
 <div class="mode"><button id="report" title="只含当前已揭示部分的分析，可能包含获准标记">保存分析</button><button id="walk">逐步揭示</button><button id="full">全部记录</button></div></div>
 <div id="stats"></div>
@@ -94,6 +95,15 @@ ${frame?.local ? '<aside class="private-banner">仅限本机阅读　·　此页
   <form id="jump"><input id="where" placeholder="Q8 或 #195" aria-label="跳转到请求或事件" maxlength="22"><button>定位</button></form>
 </div>
 <p id="boundary"></p>
+${frame?.local ? `<details id="follow" class="expand">
+  <summary>追踪原文中的一个词　·　输入、推理、正文和工具</summary>
+  <form id="locate" autocomplete="off">
+    <input id="literal" type="search" maxlength="256" aria-label="原文关键词" placeholder="输入编号、路径或原句" required autocomplete="off" spellcheck="false">
+    <button>逐次查找</button><button type="reset">清除</button>
+  </form>
+  <p>区分大小写。仅检索已揭示的消息文本、工具定义、参数及模型返回。每类来源仅列首处命中。旧消息和回执可能重复携带同一个词。未录与未命中分开显示。</p>
+  <div id="local-count" role="status"></div><div id="local-rows"></div>
+</details>` : ''}
 <section class="board">
  <nav id="tabs" aria-label="复盘角度"></nav>
  <aside><div class="filter"><input id="find" type="search" placeholder="筛选已揭示的记录" aria-label="筛选已揭示记录"><span id="matches"></span></div>

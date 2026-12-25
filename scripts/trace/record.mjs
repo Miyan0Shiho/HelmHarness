@@ -10,9 +10,9 @@ import { localOutputs } from './local-output.mjs';
 import { localFrame } from './local-view.mjs';
 import { page } from './view.mjs';
 
-export function recording({ sessionId, minutes = 60, log = console.error }) {
+export function recording({ sessionId, minutes = 60, log = console.error, includeInputs = false }) {
   if (!/^[a-z0-9][a-z0-9_.:-]{0,199}$/i.test(sessionId ?? '') || typeof sessionId !== 'string'
-    || !Number.isInteger(minutes) || minutes < 1 || minutes > 240) throw Error('INVALID_LOCAL_RECORDING');
+    || typeof includeInputs !== 'boolean' || !Number.isInteger(minutes) || minutes < 1 || minutes > 240) throw Error('INVALID_LOCAL_RECORDING');
   const captured = new Set();
   let directory, latest, expiresAt;
   return {
@@ -28,11 +28,12 @@ export function recording({ sessionId, minutes = 60, log = console.error }) {
       expiresAt = Date.now() + minutes * 60_000;
       directory = join(parent, 'private-review-' + randomUUID());
       latest = join(directory, 'private.html');
-      const wrap = localOutputs({ directory, sessionId, expiresAt,
+      const wrap = localOutputs({ directory, sessionId, expiresAt, includeInputs,
         onSaved: id => captured.add(id),
         onError: reason => log('本机采集未完成，原有应用继续运行。原因 ' + reason),
       });
       log('仅此会话的 DeepSeek 返回原文和工具参数将以明文保存在本机，可能含私人文件内容。请勿分享。');
+      if (includeInputs) log('另存新请求的完整纯文本输入，包括系统指令、回执、工具定义与本次携带的历史内容，可能早于录制开始。');
       log('采集截止 ' + new Date(expiresAt).toISOString() + '。到期停止采集，文件不会自动删除。');
       log('任务结束后打开 ' + latest);
       return { sessionId, wrap };
@@ -75,7 +76,7 @@ export function recording({ sessionId, minutes = 60, log = console.error }) {
 
 export function parseRecording(args) {
   const argv = [];
-  let sessionId, minutes;
+  let sessionId, minutes, includeInputs = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--session') {
       if (sessionId !== undefined) throw Error('DUPLICATE_SESSION');
@@ -83,14 +84,17 @@ export function parseRecording(args) {
     } else if (args[i] === '--minutes') {
       if (minutes !== undefined) throw Error('DUPLICATE_DURATION');
       minutes = Number(args[++i]);
+    } else if (args[i] === '--include-inputs') {
+      if (includeInputs) throw Error('DUPLICATE_INPUTS');
+      includeInputs = true;
     } else argv.push(args[i]);
   }
-  return { argv, recorder: recording({ sessionId, minutes }) };
+  return { argv, recorder: recording({ sessionId, minutes, includeInputs }) };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const args = process.argv.slice(2);
-  const help = 'pnpm trace:record --session <session-id> [--minutes 60] [--workspace <path>] [--data-dir <path>] [--port <port>]';
+  const help = 'pnpm trace:record --session <session-id> [--minutes 60] [--include-inputs] [--workspace <path>] [--data-dir <path>] [--port <port>]';
   if (args.includes('--help') || args.includes('-h')) console.log(help);
   else {
     try {

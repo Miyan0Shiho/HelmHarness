@@ -1,5 +1,5 @@
 /** Compiled into the offline reader as a single function. No imports or dynamic evaluation. */
-export function mount(frame, analyse) {
+export function mount(frame, analyse, matchLocal) {
   'use strict';
   const $ = id => document.getElementById(id);
   const fmt = x => typeof x === 'number' ? x.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '未知';
@@ -231,6 +231,65 @@ export function mount(frame, analyse) {
     info.push(p('逐位置核对可比版本、角色、提案和长度。SDK 编码比较工具名称，转发再比较定义版本。标记相同不能证明内容完全相同。'));
     return details(name + ' · ' + tr(d.state) + (transform ? ' · ' + tr(transform) : ''), ...info);
   }
+  let literal = '';
+  function showLiteral() {
+    if (!frame.local || typeof matchLocal !== 'function') return;
+    const list = $('local-rows'), label = $('local-count');
+    list.replaceChildren();
+    label.textContent = '';
+    if (!literal) return;
+    let total = 0, matches = 0, attached = 0;
+    const columns = [['input', '输入'], ['reasoning', '推理'], ['content', '正文'], ['tools', '工具']];
+    const words = { unknown: '未录', absent: '未命中', found: '有', empty: '无文字', partial: '不完整' };
+    for (const q of report.requests) {
+      if (!['answer', 'summary'].includes(q.purpose)) continue;
+      for (const [i, a] of q.tries.entries()) {
+        const end = lookup.get(a.end);
+        // A later request may repeat previously hidden text. Do not search even
+        // the input copy until the corresponding end row has been revealed.
+        const saved = end?.kind === 'provider.finished' ? frame.local[end.traceSeq] : null;
+        total++;
+        if (saved) attached++;
+        const result = matchLocal(saved, literal, !a.terminal || a.finish === 'length');
+        const samples = Object.values(result).flatMap(r => r.samples);
+        if (samples.length) matches++;
+        const open = btn('Q' + q.q + (q.tries.length > 1 ? ' / ' + (i + 1) : ''), () => {
+          go('q', q.q);
+          $('focus').focus({ preventScroll: true });
+          $('tabs').scrollIntoView({ block: 'start' });
+        }, 'link');
+        const line = e('div', 'match-line', row(open, tr(q.purpose)),
+          columns.map(([key, title]) => {
+            const state = result[key].state;
+            return tag(title + ' · ' + words[state], state === 'found' ? 'green' :
+              state === 'unknown' || state === 'partial' ? 'amber' : '');
+          }));
+        const excerpt = samples.length ? details('核对原句 · ' + samples.length + ' 处',
+          ...samples.map(s => el(e('b', '', s.label),
+            e('pre', 'excerpt', s.before, e('mark', '', literal), s.after)))) : null;
+        list.append(e('div', 'match-row', line, excerpt));
+      }
+    }
+    list.scrollTop = 0;
+    label.textContent = '命中 ' + matches + ' 次　·　已附原文 ' + attached + ' / ' + total + ' 次尝试　·　仅统计答复和压缩';
+  }
+  if (frame.local) {
+    $('locate').onsubmit = event => { event.preventDefault(); literal = $('literal').value; showLiteral(); };
+    $('locate').onreset = () => { literal = ''; showLiteral(); };
+    $('literal').oninput = () => { if (literal) { literal = ''; showLiteral(); } };
+  }
+  function localInputView(input) {
+    const why = { nontext: '含图片或非文本块', size: '超过录制限额', format: '格式无法核对' };
+    const label = (input.source === 'forwarded' ? '转交输入' : 'SDK 派发输入') + '　#' + input.seq;
+    if (!input.body) return p(label + '　未录入，' + val(why[input.skipped]));
+    const request = JSON.parse(input.body);
+    const receipts = request.messages.filter(m => m.role === 'tool');
+    return details(label + '　·　' + fmt(request.messages.length) + ' 条消息，' + receipts.length + ' 个回执',
+      p('下列回执来自本次已有的历史。确认本轮提案是否实际执行，请核对工具动作和后续请求。'),
+      ...receipts.map(m => details('工具回执　' + m.tool_call_id, pre(m.content))),
+      details('完整请求体 · 按字段排版', pre(JSON.stringify(request, null, 2))),
+      details('原始 JSON 字符串', pre(input.body)));
+  }
   function localOutput(a) {
     // Only an observed end row may reveal its output, including while scrubbing backwards.
     const end = lookup.get(a.end);
@@ -245,6 +304,7 @@ export function mount(frame, analyse) {
     return e('section', 'model-output',
       partial ? p('本次输出不完整。这里只展示已经收到的片段。') : null,
       transcript,
+      ...(saved.inputs ?? []).map(localInputView),
       saved.content ? el(h('对外正文'), pre(saved.content)) : p('本次没有对外正文。'),
       ...saved.tools.map(slot => el(h('工具槽 ' + slot.index + '　·　' + val(slot.name, '名称未收到')),
         slot.arguments ? pre(slot.arguments) : p('未收到参数。'))),
@@ -797,7 +857,7 @@ export function mount(frame, analyse) {
         : '本页只使用附带的脱敏导出。事件序号跨会话递增。Q 和 A 是当前导出内的请求与动作编号。'),
       p('工具提案、批准、实际进入执行器、返回、文件变化和回执是不同事实。缺失事件不能当作操作没有发生。'),
       p('显式转发或 SDK 派发只说明观测到相应边界。未证明远端一定执行。用量依据响应，无账单确认。'),
-      p(frame.local ? '保存分析只保存诊断结果。整页 HTML 已含原文，请勿分享。'
+      p(frame.local ? 'SDK 派发和下游转交可能不同。输入包含这次重带的历史。保存分析只保留诊断结果，原文检索在页面内完成。整页 HTML 含原文，请勿分享。'
         : '标记只覆盖已授权文本和参数。未采集原始协议或私有推理。版本标识仅在对应范围内可比较。'),
       p('完整页面包含当前导出中的所有事件。逐步模式可以回退，笔记保留在内存。做盲审时应另外生成物理截断页。'),
       box('当前可用的统计', fields([['派发', t.dispatches], ['有效结束', t.terminals], ['已核算', t.settled],
@@ -823,6 +883,7 @@ export function mount(frame, analyse) {
     $('walk').setAttribute('aria-pressed', String(walk));
     $('full').setAttribute('aria-pressed', String(!walk));
     screen();
+    showLiteral();
     if (target && groups[target.tab]?.some(r => r.key === String(target.key))) go(target.tab, target.key);
     else if (current.length) go('s', current.at(-1).traceSeq);
     else go('s', '');

@@ -124,6 +124,54 @@ try {
   const full = JSON.parse(readFileSync(await (await fullFile).path()));
   assert.deepEqual(full, JSON.parse(readFileSync(join(sandbox, 'test-1', 'report.json'))));
   assert.equal(await page.locator('img').count(), 0);
+  // Local material follows the revealed end event. It must not survive moving
+  // the cursor backwards or show up in the ordinary report download.
+  assert.equal(await page.locator('#follow').count(), 0);
+  const secret = 'LOCAL-SOURCE-' + payload;
+  const entry = { ...events[0], attemptId: ref(85), dispatchId: ref(86) };
+  const rows = [events[0],
+    { ...entry, traceSeq: 2, kind: 'provider.attempted', fields: { attemptIndex: 0 } },
+    { ...entry, traceSeq: 3, kind: 'transport.dispatched', fields: { route: 'custom', messages: [] } },
+    { ...entry, traceSeq: 4, kind: 'provider.finished', fields: { validTerminal: true, finish: 'stop', usageState: 'missing',
+      contentChars: 5, opaqueChars: secret.length, slots: [] } }];
+  const privateFile = join(sandbox, 'private.html');
+  writeFileSync(privateFile, render({
+    through: 4, restricted: false, data: { manifest: { scope: 'session', through: 4 }, events: rows, overview: { ...overview,
+      rows: 4, through: 4, overall: { ...overview.overall, modelCalls: 1, attempts: 1, dispatches: 1, terminals: 1 } }, evidence },
+    local: { 4: { state: 'ended', reasoning_content: secret, content: 'other', tools: [],
+      inputs: [{ seq: 3, source: 'sdk', body: JSON.stringify({ messages: [
+        { role: 'tool', content: secret, tool_call_id: 'sample' },
+      ] }) }] } },
+  }));
+  await page.goto(pathToFileURL(privateFile).href);
+  count++;
+  assert.deepEqual(errors, []);
+  assert.equal(await page.locator('.model-output').count(), 1, await focus.innerText());
+  assert.equal(await page.locator('.model-output details[open] pre').first().textContent(), secret);
+  await page.locator('#follow > summary').click();
+  await page.locator('#literal').fill('LOCAL-SOURCE-');
+  await page.locator('#literal').press('Enter');
+  assert.match(await page.locator('#local-count').innerText(), /命中 1 次/);
+  assert.match(await page.locator('#local-rows').innerText(), /正文 · 未命中/);
+  await page.locator('.match-row summary').click();
+  assert.equal(await page.locator('.match-row mark').count(), 2);
+  assert.match(await page.locator('.match-row').innerText(), /工具回执/);
+  assert.equal(await page.locator('img').count(), 0);
+  const savedFile = page.waitForEvent('download');
+  await page.locator('#report').click();
+  assert.ok(!readFileSync(await (await savedFile).path(), 'utf8').includes('LOCAL-SOURCE'));
+  await page.locator('#prev').click();
+  assert.match(await page.locator('#local-count').innerText(), /命中 0 次/);
+  assert.equal(await page.locator('body').evaluate(b => b.querySelector('#reader').textContent.includes('LOCAL-SOURCE')), false);
+  await page.locator('#next').click();
+  assert.match(await page.locator('#local-count').innerText(), /命中 1 次/);
+  await page.locator('.match-row button').click();
+  assert.equal(await page.locator('.model-output').count(), 1);
+  await page.setViewportSize({ width: 390, height: 912 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+  await page.locator('#locate button[type="reset"]').click();
+  assert.equal(await page.locator('.match-row').count(), 0);
+  await page.setViewportSize({ width: 1340, height: 960 });
   for (const input of process.argv.slice(2)) {
     const report = await visit(input);
     const lists = [report.requests, report.actions, report.markers, report.anomalies];

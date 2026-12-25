@@ -21,12 +21,13 @@ function unpack(path) {
 
 test('the private launcher requires an exact session and a bounded window outside the static directory', t => {
   for (const args of [[], ['--session', '*'], ['--session', 'a/b'], ['--session', 'a', '--session', 'b'],
-    ['--session', 's', '--minutes', '0'], ['--session', 's', '--minutes', '241']]) {
+    ['--session', 's', '--minutes', '0'], ['--session', 's', '--minutes', '241'],
+    ['--session', 's', '--include-inputs', '--include-inputs']]) {
     assert.throws(() => parseRecording(args));
   }
   const root = sandbox(t);
   mkdirSync(join(root, 'dist'));
-  const parsed = parseRecording(['--session', 'work-01', '--minutes', '30', '--port', '0']);
+  const parsed = parseRecording(['--session', 'work-01', '--minutes', '30', '--include-inputs', '--port', '0']);
   assert.deepEqual(parsed.argv, ['--port', '0']);
   assert.throws(() => parsed.recorder.open(join(root, 'dist', 'store'), root), /PUBLIC_DIRECTORY/);
 });
@@ -85,6 +86,7 @@ test('the real Web host records only future attempts in one session and keeps it
       assert.equal(Object.values(unpack(host.output).local).at(-1).reasoning_content, marker);
     }
     assert.deepEqual(Object.values(unpack(host.output).local).map(r => r.reasoning_content), ['ACTIVE_ONE', 'ACTIVE_TWO']);
+    assert.ok(Object.values(unpack(host.output).local).every(r => r.inputs === undefined));
     const all = JSON.stringify(unpack(host.output));
     for (const s of [authToken, 'local-fixture-key', 'SIBLING_SOURCE', 'PRIOR_TO_OPT_IN']) assert.ok(!all.includes(s));
     assert.equal(readdirSync(dirname(host.output)).length, 3);
@@ -94,4 +96,25 @@ test('the real Web host records only future attempts in one session and keeps it
     assert.doesNotMatch(response.body, /ACTIVE_ONE|ACTIVE_TWO|SIBLING_SOURCE|PRIOR_TO_OPT_IN/);
     assert.doesNotMatch(logs.join(' '), /ACTIVE_|SIBLING|PRIOR_TO/);
   } finally { await stop(); await app.close(); }
+
+  // New SDK payloads can carry older messages. Input capture is a second explicit grant.
+  const second = recording({ sessionId, includeInputs: true, log: msg => logs.push(msg) });
+  const app2 = await createApplication({ ...options, localRecording: second.open(dataDir, root) });
+  const finish = second.watch(app2.service);
+  try {
+    marker = 'ACTIVE_THREE';
+    await send(app2.service, sessionId);
+    await finish();
+    const saved = Object.values(unpack(second.output).local);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].reasoning_content, marker);
+    assert.ok(saved[0].inputs[0].body.includes('exercise'));
+    assert.equal(saved[0].inputs[0].source, 'sdk');
+    for (const s of [authToken, 'local-fixture-key', 'SIBLING_SOURCE']) {
+      assert.ok(!JSON.stringify(saved).includes(s));
+    }
+    const trace = await app2.service.exportTrace({ sessionId });
+    assert.doesNotMatch(JSON.stringify(trace), /ACTIVE_ONE|ACTIVE_TWO|SIBLING_SOURCE|PRIOR_TO_OPT_IN|ACTIVE_THREE/);
+    assert.ok(logs.some(s => s.includes('历史内容')));
+  } finally { await app2.close(); }
 });

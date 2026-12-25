@@ -5,12 +5,19 @@ import { pathToFileURL } from 'node:url';
 import { readExport } from './format.mjs';
 import { page, snapshot } from './view.mjs';
 import { readLocalOutput } from './local-output.mjs';
+import { bindLocalInputs } from './local-input.mjs';
 
 export function localFrame(bundle, directory, captured) {
   const base = snapshot(bundle);
   if (!lstatSync(directory).isDirectory()) throw Error('LOCAL_DIRECTORY_REQUIRED');
   const local = Object.create(null);
   const seen = new Set();
+  const dispatched = new Map();
+  for (const row of base.data.events) {
+    if (row.kind !== 'transport.dispatched') continue;
+    if (!dispatched.has(row.attemptId)) dispatched.set(row.attemptId, []);
+    dispatched.get(row.attemptId).push(row);
+  }
   let size = 0;
   for (const row of base.data.events) {
     if (row.kind !== 'provider.finished' || !['answer', 'summary'].includes(row.purpose)) continue;
@@ -20,6 +27,7 @@ export function localFrame(bundle, directory, captured) {
     if (seen.has(row.attemptId)) throw Error('AMBIGUOUS_ATTEMPT');
     seen.add(row.attemptId);
     const output = readLocalOutput(directory, row);
+    if (output.inputs) output.inputs = bindLocalInputs(dispatched.get(row.attemptId) ?? [], output.inputs);
     size += Buffer.byteLength(JSON.stringify(output));
     if (size > 32 * 1024 * 1024) throw Error('LOCAL_OUTPUT_TOO_LARGE');
     local[row.traceSeq] = output;

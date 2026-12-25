@@ -13,7 +13,7 @@ import { reportPathsInstruction } from '../../apps/server/src/session-instructio
 import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
 import { SettingsStore } from '../../apps/server/src/settings.ts';
 import { localOutputs } from '../trace/local-output.mjs';
-import { writeLocalPage } from '../trace/local-view.mjs';
+import { writeReviewPage } from './review-page.mjs';
 import { fixture } from './run-case.ts';
 import { assessReview } from './review-assessment.mjs';
 import { matchesOutput } from './grade.ts';
@@ -109,7 +109,7 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
       save(trace, bundle);
       save(join(outputs, 'assessment.json'), assessReview(bundle, outputs, plan));
       save(join(outputs, 'result.json'), { ...summary, calls, stopped: budget.stopped });
-      const count = writeLocalPage(trace, outputs, join(directory, 'local.html'));
+      const count = writeReviewPage(directory, join(directory, 'local.html'));
       assert.equal(count, calls.length);
     },
   };
