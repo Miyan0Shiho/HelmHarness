@@ -18,6 +18,9 @@ const SCHEMA = `
     payload TEXT NOT NULL, meter TEXT, refs TEXT, bytes INTEGER NOT NULL,
     FOREIGN KEY(trace) REFERENCES sessions(trace) ON DELETE CASCADE
   );
+  CREATE TABLE IF NOT EXISTS packed_observations (
+    seq INTEGER PRIMARY KEY REFERENCES observations(seq) ON DELETE CASCADE, expanded INTEGER NOT NULL, body BLOB NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS idx_trace_seq ON observations(trace, seq);
   CREATE INDEX IF NOT EXISTS idx_trace_run ON observations(trace, run, seq);
   CREATE INDEX IF NOT EXISTS idx_trace_step ON observations(trace, run, ${stepExpression}, seq);
@@ -102,7 +105,7 @@ export interface TraceSession {
 }
 
 export interface TraceRetention {
-  /** Limits apply to serialized event and evidence bytes, not SQLite page or WAL overhead. */
+  /** Limits apply to stored event (including packed bodies) and evidence bytes, not SQLite page or WAL overhead. */
   readonly perSession: number;
   readonly total: number;
   readonly metadataDays: number;
@@ -128,6 +131,7 @@ export function prepareWrites(db: TraceDatabase) {
         owner=excluded.owner,dropped=dropped+excluded.dropped`),
     append: db.prepare(`INSERT OR IGNORE INTO observations
       (trace,id,run,attempt,purpose,kind,at,journal,payload,meter,refs,bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`),
+    packed: db.prepare('INSERT INTO packed_observations(seq, expanded, body) VALUES(?,?,?)'),
     detail: db.prepare(`INSERT INTO evidence(trace,version,expires,body,last_seq,bytes)
       VALUES(?,?,?,?,?,?) ON CONFLICT(trace,version) DO UPDATE SET last_seq=excluded.last_seq`),
     size: db.prepare<[string], { own: number; total: number }>(

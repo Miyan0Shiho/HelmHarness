@@ -3,6 +3,7 @@ import type {
   TraceBundle, TraceEvidence, TraceGap, TraceKind, TraceMode, TraceOverview, TracePage, TracePurpose, TraceQuery, TraceRow,
 } from '@helmharness/contracts';
 import { checkFields } from './trace-policy.ts';
+import { decodeRow } from './trace-compression.ts';
 import { tally } from './trace-meter.ts';
 import { stepExpression, type TraceDatabase, type TraceRetention, type TraceSession } from './trace-database.ts';
 
@@ -157,6 +158,7 @@ export function page(b: Bounds, after: number, limit: number, query: Pick<TraceQ
     SELECT seq, payload, bytes FROM observations
       WHERE ${where}${byStep}${byKind} AND seq>? ORDER BY seq LIMIT ?
   `).iterate(...values, after, size + 1);
+  const getBody = db?.prepare<[number], { body: Buffer }>('SELECT body FROM packed_observations WHERE seq=?');
   const events: TraceRow[] = [];
   const versions = new Set<string>();
   let next: number | null = null;
@@ -168,8 +170,15 @@ export function page(b: Bounds, after: number, limit: number, query: Pick<TraceQ
       next = last;
       break;
     }
+    let cost = entry.bytes;
     try {
-      const value = JSON.parse(entry.payload) as TraceRow;
+      const { row: value, expanded } = decodeRow(entry.payload, entry.bytes, () => getBody?.get(entry.seq)?.body);
+      // Bound the response by logical size, never by compressed size.
+      if (consumed > 0 && bytes + expanded > pageLimit) {
+        next = last;
+        break;
+      }
+      cost = expanded;
       if (value.schemaVersion !== 1) gaps.add('unsupported');
       else if (value.traceId !== trace || (b.run !== null && b.run !== value.runId)) gaps.add('corrupt');
       else {
@@ -179,7 +188,7 @@ export function page(b: Bounds, after: number, limit: number, query: Pick<TraceQ
     } catch { gaps.add('corrupt'); }
     consumed++;
     last = entry.seq;
-    bytes += entry.bytes;
+    bytes += cost;
   }
 
   const evidence: TraceEvidence[] = [];

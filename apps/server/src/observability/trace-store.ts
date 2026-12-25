@@ -5,6 +5,7 @@ import type {
 import type { DiagnosticPort, TraceFieldsFactory, TraceScope } from '@helmharness/runtime';
 import { cleanGrant, checkFields, encoderFor, fingerprint, publicId, scopeKey, type TraceReviewGrant } from './trace-policy.ts';
 import { day, enforceCapacity, expire, openTraceDatabase, prepareWrites, type TraceDatabase, type TraceRetention } from './trace-database.ts';
+import { maxRowBytes, packRow } from './trace-compression.ts';
 import { priceSnapshot } from './trace-price.ts';
 import { meterPayload } from './trace-meter.ts';
 import { attribution, bundle, overview, page } from './trace-reader.ts';
@@ -19,6 +20,8 @@ export interface TraceOptions {
 interface Change {
   readonly row: Omit<TraceRow, 'traceSeq'>;
   readonly payload: string;
+  readonly packed: Buffer | null;
+  readonly expanded: number;
   readonly bytes: number;
   readonly meter: string | null;
   readonly refs: string | null;
@@ -28,7 +31,6 @@ interface Change {
 
 const MiB = 1024 * 1024;
 const defaultRetention = { perSession: 64 * MiB, total: 1024 * MiB, metadataDays: 30, detailDays: 7 } as const;
-const maxRowBytes = 512 * 1024;
 const maxExportBytes = 72 * MiB;
 const boundaries = new Set<TraceKind>([
   'model.requested', 'transport.dispatched', 'transport.forwarded', 'transport.blocked', 'transport.headers', 'transport.failure',
@@ -191,7 +193,7 @@ export class TraceStore implements DiagnosticPort {
       if (bytes > maxRowBytes) throw new Error('Diagnostic row too large');
       const meter = meterPayload(kind, row.fields);
       this.#pending.push({
-        row, payload, bytes, evidence, capped, meter: meter ? JSON.stringify(meter) : null,
+        row, expanded: bytes, ...packRow(kind, row.step, payload, bytes), evidence, capped, meter: meter ? JSON.stringify(meter) : null,
         refs: versions.size ? JSON.stringify([...versions]) : null,
       });
       this.#bytes += bytes;
@@ -233,6 +235,7 @@ export class TraceStore implements DiagnosticPort {
           const result = writes.append.run(trace, row.eventId, row.runId, row.attemptId, row.purpose, row.kind, row.recordedAt,
             row.journalSeq, item.payload, item.meter, item.refs, item.bytes);
           if (!result.changes) continue;
+          if (item.packed) writes.packed.run(result.lastInsertRowid, item.expanded, item.packed);
           if (item.capped) db.prepare('UPDATE sessions SET capped=1 WHERE trace=?').run(trace);
           if (row.kind === 'session.resume') db.prepare('UPDATE sessions SET interrupted=1 WHERE trace=?').run(trace);
           if (row.kind === 'capture.gap') db.prepare('UPDATE sessions SET dropped=dropped+1 WHERE trace=?').run(trace);

@@ -141,6 +141,49 @@ test('controlled artifacts require a separate exact allowlist, with no disclosur
   } finally { store.close(); }
 });
 
+test('large metadata manifests remain independently readable by step and charge compressed storage only', () => {
+  const dir = sandbox();
+  let store = new TraceStore(dir, { retention: { perSession: 64 * 1024 } });
+  const items = Array.from({ length: 3600 }, () => ({ role: 'user', content: 'msg.'.repeat(18) }));
+  try {
+    start(store);
+    const events = ['model.requested', 'transport.dispatched', 'transport.forwarded'] as const;
+    for (let step = 0; step < 3; step++) {
+      for (const kind of events) store.record({ ...run, step }, kind, e => ({
+        messages: items, instructions: e.text('instructions', secret), index: step,
+      }));
+    }
+    store.close();
+    store = new TraceStore(dir);
+    const bundle = store.export(run, 0);
+    assert.equal(bundle.overview.removed, 0);
+    assert.deepEqual(bundle.overview.gaps, []);
+    assert.equal(bundle.events.length, 9);
+    assert.ok(bundle.manifest.size > 2 * 1024 * 1024);
+    assert.ok(!JSON.stringify(bundle).includes(secret));
+    for (const row of bundle.events) assert.deepEqual(row.fields['messages'], items);
+    const first = store.page(run, 0);
+    assert.ok(first.next);
+    const next = store.page({ ...run, after: first.next }, 0);
+    assert.equal(next.next, null);
+    assert.deepEqual([...first.events, ...next.events], bundle.events);
+    assert.deepEqual(store.page({ ...run, step: 1 }, 0).events.map(e => e.kind), events);
+    assert.deepEqual(store.page({ ...run, step: 2 }, 0).events.map(e => e.fields['index']), [2, 2, 2]);
+    const db = new Database(join(dir, 'diagnostics.sqlite'));
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) FROM packed_observations').pluck().get(), 9);
+      db.prepare('UPDATE packed_observations SET body=zeroblob(length(body)) WHERE seq=?').run(first.events[0]!.traceSeq);
+      db.prepare('DELETE FROM packed_observations WHERE seq=?').run(first.events[1]!.traceSeq);
+      const broken = store.export(run, 0);
+      assert.ok(broken.overview.gaps.includes('corrupt'));
+      assert.deepEqual(broken.events, bundle.events.slice(2));
+      assert.equal(store.deleteSession(s.sessionId), true);
+      assert.equal(db.prepare('SELECT COUNT(*) FROM packed_observations').pluck().get(), 0);
+      assert.equal(db.prepare('SELECT bytes FROM capacity').pluck().get(), 0);
+    } finally { db.close(); }
+  } finally { store.close(); }
+});
+
 test('opening a populated diagnostic database preserves the page layout, evidence and cursors', () => {
   for (const pageSize of [2048, 4096]) {
     const dir = sandbox();
