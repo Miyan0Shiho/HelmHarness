@@ -75,7 +75,7 @@ async function* stream(
       ...(scope.sources ? { sources: scope.sources.map((id) => e.ref(id)) } : {}),
     }));
   }
-  const attempt: TraceScope = { ...call, attemptId: randomUUID() };
+  const attempt = { ...call, attemptId: randomUUID() };
   observe(port, attempt, 'provider.attempted', (e) => ({
     provider: provider.id === 'deepseek-chat-completions' ? 'deepseek-chat-completions' : e.ref(provider.id),
     attemptIndex, retryOfIndex: attemptIndex ? attemptIndex - 1 : null,
@@ -117,6 +117,10 @@ async function* stream(
   let conflicting = false;
   let usage: TraceFields | null = null;
   const transport: TransportObserver = {
+    localAttempt(id) {
+      if (id !== sessionId || (purpose !== 'answer' && purpose !== 'summary')) return;
+      return { attemptId: attempt.attemptId, purpose };
+    },
     dispatch(body, source) {
       dispatchedAt = Date.now();
       route = source ?? 'unknown';

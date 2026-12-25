@@ -230,6 +230,25 @@ export function mount(frame, analyse) {
     info.push(p('逐位置核对可比版本、角色、提案和长度。SDK 编码比较工具名称，转发再比较定义版本。标记相同不能证明内容完全相同。'));
     return details(name + ' · ' + tr(d.state) + (transform ? ' · ' + tr(transform) : ''), ...info);
   }
+  function localOutput(a) {
+    // Only an observed end row may reveal its output, including while scrubbing backwards.
+    const end = lookup.get(a.end);
+    if (end?.kind !== 'provider.finished') return null;
+    const saved = frame.local?.[end.traceSeq];
+    if (!saved) return null;
+    const partial = !end.fields.validTerminal || end.fields.finish === 'length';
+    const thought = saved.reasoning_content;
+    const transcript = details('DeepSeek 思考原文　·　' + fmt(thought.length) + ' 字符',
+      thought ? pre(thought) : p('本次未收到 reasoning_content 文本片段。'));
+    transcript.open = !!thought;
+    return e('section', 'model-output',
+      partial ? p('本次输出不完整。这里只展示已经收到的片段。') : null,
+      transcript,
+      saved.content ? el(h('对外正文'), pre(saved.content)) : p('本次没有对外正文。'),
+      ...saved.tools.map(slot => el(h('工具槽 ' + slot.index + '　·　' + val(slot.name, '名称未收到')),
+        slot.arguments ? pre(slot.arguments) : p('未收到参数。'))),
+      saved.tools.length ? p('工具槽只反映接口输出。实际审批、执行与文件变化请核对动作记录。') : null);
+  }
   function attemptView(a, i) {
     const v = a.usage;
     const s = a.stream;
@@ -240,6 +259,9 @@ export function mount(frame, analyse) {
         ['输入 Token', fmt(v?.promptTokens)], ['输出 Token', fmt(v?.completionTokens)],
         ['其中推理计数', fmt(v?.reasoningTokens)], ['合计 Token', fmt(a.tokens)], ['输入缓存命中', fmt(v?.cachedPromptTokens)]]),
     ];
+    const local = localOutput(a);
+    if (local) info.push(local);
+    else if (a.end && s.opaqueChars > 0) info.push(p('本次导出只含推理计数与长度，没有附带模型返回的思考原文。'));
     if (a.reports.length) info.push(line('用量上报', row(a.reports.map(link), '同一次尝试只结算一次')));
     if (a.state !== 'settled' && a.state !== 'notDispatched') info.push(p('本次没有计入已核算合计。暂报的用量可能发生变化。'));
     for (const d of a.dispatches) {
@@ -757,10 +779,12 @@ export function mount(frame, analyse) {
       ? '逐步模式只控制显示。对外盲审请用带截止序号的导出。' : '按事件先后复盘。序号可能跨会话跳号。') +
       (warning.length ? '　证据限制　' + warning.map(tr).join('、') : '');
     $('limitations').replaceChildren(
-      p('本页只使用附带的脱敏导出。事件序号跨会话递增。Q 和 A 是当前导出内的请求与动作编号。'),
+      p(frame.local ? '本页含单独授权的 DeepSeek 返回字段。思考原文、正文和工具参数来自同一次尝试的已接收片段，不能代替执行证据。'
+        : '本页只使用附带的脱敏导出。事件序号跨会话递增。Q 和 A 是当前导出内的请求与动作编号。'),
       p('工具提案、批准、实际进入执行器、返回、文件变化和回执是不同事实。缺失事件不能当作操作没有发生。'),
       p('显式转发或 SDK 派发只说明观测到相应边界。未证明远端一定执行。用量依据响应，无账单确认。'),
-      p('标记只覆盖已授权文本和参数。未采集原始协议或私有推理。版本标识仅在对应范围内可比较。'),
+      p(frame.local ? '保存分析只保存诊断结果。整页 HTML 已含原文，请勿分享。'
+        : '标记只覆盖已授权文本和参数。未采集原始协议或私有推理。版本标识仅在对应范围内可比较。'),
       p('完整页面包含当前导出中的所有事件。逐步模式可以回退，笔记保留在内存。做盲审时应另外生成物理截断页。'),
       box('当前可用的统计', fields([['派发', t.dispatches], ['有效结束', t.terminals], ['已核算', t.settled],
         ['未收口', t.pending], ['进程段数', report.processes.length], ['重复提交', report.duplicate.length]])),

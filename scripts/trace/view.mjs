@@ -83,6 +83,7 @@ ${picker ? chooser : ''}
 <b>HelmHarness</b><span class="divider"></span><span>运行复盘</span></div>
 <div class="toplinks"><span class="local">本地只读</span>${picker ? '<button id="new-file">换文件</button>' : ''}<button id="overview">全程概览</button><button id="scope">来源与限制</button></div></header>
 <main>
+${frame?.local ? '<aside class="private-banner">仅限本机阅读　·　此页含 DeepSeek 返回的原文及工具参数。请勿转发。</aside>' : ''}
 <div class="heading"><div><h1 tabindex="-1" id="headline">读取证据</h1><p id="subhead"></p></div>
 <div class="mode"><button id="report" title="只含当前已揭示部分的分析，可能包含获准标记">保存分析</button><button id="walk">逐步揭示</button><button id="full">全部记录</button></div></div>
 <div id="stats"></div>

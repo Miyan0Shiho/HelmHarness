@@ -104,6 +104,11 @@ summary .row { display: inline-flex }
 pre { padding: 14px; white-space: pre-wrap; overflow: auto; font: 13px/1.65 ui-monospace, Menlo, Consolas, monospace; border-radius: 7px; tab-size: 2; max-height: 410px }
 .raw { color: #cde2ec; background: #172e43 }
 .excerpt { background: #f3f6f7; margin-block: 8px }
+.private-banner { background: #fff4d7; color: #724409; padding: 11px 15px; border-left: 4px solid #ba7816; margin-bottom: 18px; font-weight: 600 }
+.model-output .expand { background: #f2f8f6; border-color: #bbdcd4; font-size: 14px }
+.model-output summary { color: #065a51; font-weight: 650 }
+.model-output .excerpt { white-space: pre-wrap; line-height: 1.75; overflow-wrap: anywhere; font: inherit; max-height: 28rem; color: #142e3a; background: #fff; tab-size: 4 }
+.model-output > p { font-size: 13px; color: #62543d }
 .memo { margin-top: 14px; padding: 15px 20px }
 .memo small { display: inline; font-weight: 400; margin-left: 8px }
 .memo p, textarea, #notes > div { margin-top: 12px }

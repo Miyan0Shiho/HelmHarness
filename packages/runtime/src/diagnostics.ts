@@ -44,6 +44,8 @@ export const transportBlockReasons = [
 
 /** Scoped to one stream invocation. Never attach to a serializable ProviderRequest. */
 export interface TransportObserver {
+  /** For an explicitly scoped, local provider wrapper. Never sent over the wire. */
+  localAttempt?(sessionId: string): { attemptId: string; purpose: 'answer' | 'summary' } | undefined;
   dispatch(body: unknown, route?: 'official' | 'official_injected' | 'custom'): void;
   /** Optional last-mile observation after a trusted wrapper rewrites the SDK body. */
   forwarded?(body: string, route: 'guarded' | 'replay', transform?: 'unchanged' | 'workspace_normalized'): void;
