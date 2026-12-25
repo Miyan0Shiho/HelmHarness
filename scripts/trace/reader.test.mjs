@@ -584,3 +584,32 @@ test('same path alone cannot verify the last file, reveal a later change or turn
   end.fields.read.returnedChars = 10;
   assert.equal(checks()[0].coverage, 'unknown');
 });
+
+test('bounded inspection pages cover every item once and never reveal a later event or label', async () => {
+  const { inspect } = await import('./inspect.mjs');
+  const b = sample();
+  const original = inspect(b, ['summary', '--through=1']);
+  b.events[2].fields.future = 'answer not yet visible';
+  assert.deepEqual(inspect(b, ['summary', '--through=1']), original);
+  assert.equal(original.partial, true);
+  assert.ok(!JSON.stringify(inspect(b, ['q1', '--through=1'])).includes('answer not yet'));
+  assert.throws(() => inspect(b, ['q2', '--through=1']), /NOT_AVAILABLE/);
+  assert.throws(() => inspect(b, ['s7', '--through=4']), /NOT_AVAILABLE/);
+  assert.equal(inspect(b, ['s7']).blocks[0].value.event.fields.future, 'answer not yet visible');
+  assert.equal(inspect(b, ['mCHECK']).blocks[0].value.label, 'CHECK');
+  for (const args of [['--through=9'], ['--page=0'], ['--page=-1'], ['--page=2', '--page=1'],
+    ['q5'], ['s2'], ['q0'], ['__proto__'], ['--page=99']]) assert.throws(() => inspect(b, args));
+  const long = sample(Array(500).fill(miss), []);
+  const items = [];
+  let page = 1;
+  while (page) {
+    const result = inspect(long, ['requests', '--page=' + page]);
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) < 16384);
+    for (const block of result.blocks) {
+      assert.equal(block.start, items.length);
+      items.push(...block.value);
+    }
+    page = result.next;
+  }
+  assert.deepEqual(items.map(i => i.q), Array.from({ length: 500 }, (_, i) => i + 1));
+});
