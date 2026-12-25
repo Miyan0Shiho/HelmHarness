@@ -190,6 +190,13 @@ export function TracePanel({ sessionId, overview, runs, hookPreview }: PanelProp
         <span className="hh-trace-muted">{base.mode === 'off' ? '停采' : base.mode === 'review' ? '指定材料' : '元数据'} · {numberText(view?.rows ?? 0)} 条</span>
       </div>
       {view && <Ledger view={view} />}
+      {base.mode !== 'off' && /^[a-z0-9][a-z0-9_.:-]{0,199}$/i.test(sessionId) &&
+        <details className="hh-trace-recording">
+          <summary>如何在本机保留 DeepSeek 返回的推理原文</summary>
+          <p>普通诊断导出只含推理计数和长度。若要记录本会话的新请求，先停止当前服务，在项目目录用相同的数据目录和工作区重新启动。</p>
+          <code>pnpm trace:record --session {sessionId} --minutes 60</code>
+          <p>终端会显示私人报告的路径。报告含明文和工具参数，可能涉及文件内容，请勿分享。到期停止采集，文件需自行保管或删除。以前未采集的内容无法补录。</p>
+        </details>}
       {!filter.runId && base.hookRecords > hookPreview && <p className="hh-trace-warning">
         Hook 记录 {base.hookRecords} 条，旧列表仅返回 {hookPreview} 条
       </p>}

@@ -28,6 +28,27 @@ function sample(inputs = [hit, miss, hit], evidence = [catalog, detail]) {
     includesRawProtocol: false, untrustedData: true, size: Buffer.byteLength(text), sha256: sha(text) }, overview, events, evidence };
 }
 
+test('a paid length finish can be all reasoning, or an unusable partial summary, even with valid usage', () => {
+  const b = sample([hit, hit]);
+  const row = b.events[1];
+  row.kind = 'provider.finished';
+  row.purpose = 'summary';
+  row.fields = { validTerminal: true, finish: 'length', usageState: 'settled',
+    usage: { promptTokens: 123, completionTokens: 2048, totalTokens: 2171, reasoningTokens: 2048 },
+    contentChars: 0, slots: [] };
+  const codes = cursor => diagnose(b, cursor).anomalies.map(a => a.code);
+  assert.deepEqual(codes(1), []);
+  assert.deepEqual(codes(), ['output_limit', 'reasoning_only_limit', 'incomplete_summary']);
+  row.fields.contentChars = 42;
+  row.fields.usage.reasoningTokens = 1117;
+  assert.deepEqual(codes(), ['output_limit', 'incomplete_summary']);
+  row.fields.contentChars = 0;
+  row.fields.usage.reasoningTokens = 2048;
+  row.fields.usageState = 'provisional';
+  row.purpose = 'answer';
+  assert.deepEqual(codes(), ['output_limit']);
+});
+
 test('JSONL round trip preserves the original digest, missing pages and tampered fields fail closed', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hh-reader-'));
   try {

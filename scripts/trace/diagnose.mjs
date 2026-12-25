@@ -1108,7 +1108,13 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     if (row.kind === 'capture.gap') flag('capture_gap', seq(row));
     if (row.kind === 'provider.finished') {
       if (v.issue && v.issue !== 'guard_blocked') flag('provider_' + v.issue, seq(row));
-      if (v.finish === 'length') flag('output_limit', seq(row));
+      if (v.finish === 'length') {
+        flag('output_limit', seq(row));
+        if (v.validTerminal === true && v.usageState === 'settled' && v.contentChars === 0
+          && v.slots?.length === 0 && v.usage?.completionTokens > 0
+          && v.usage.reasoningTokens === v.usage.completionTokens) flag('reasoning_only_limit', seq(row));
+        if (row.purpose === 'summary') flag('incomplete_summary', seq(row));
+      }
       if (v.usageState === 'conflicting') flag('usage_conflict', seq(row));
       if (v.usageState === 'missing' && v.dispatches > 0) flag('missing_usage', seq(row));
     }

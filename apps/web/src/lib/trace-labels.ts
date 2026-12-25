@@ -60,7 +60,17 @@ export function rowSummary(row: TraceRow) {
       case 'transport.dispatched': return [v['bytes'] != null ? String(v['bytes']) + ' B' : '', v['retryOf'] ? '重发' : ''];
       case 'transport.headers': return ['HTTP ' + String(v['status']), ms(v['elapsedMs'])];
       case 'provider.progress': return [v['stage'], ms(v['elapsedMs']), v['frames'] ? String(v['frames']) + ' 帧' : ''];
-      case 'provider.finished': return [v['issue'] ?? v['finish'], v['usageState'], ms(v['elapsedMs'])];
+      case 'provider.finished': {
+        const usage = v['usage'];
+        const reasonOnly = v['validTerminal'] === true && v['usageState'] === 'settled'
+          && v['finish'] === 'length' && v['contentChars'] === 0 && Array.isArray(v['slots']) && !v['slots'].length
+          && usage && typeof usage === 'object' && 'completionTokens' in usage && 'reasoningTokens' in usage
+          && typeof usage['completionTokens'] === 'number' && usage['completionTokens'] > 0
+          && usage['completionTokens'] === usage['reasoningTokens'];
+        const outcome = reasonOnly ? '额度全用于推理，正文为空'
+          : row.purpose === 'summary' && v['finish'] === 'length' ? '摘要截断，不能写入' : v['issue'] ?? v['finish'];
+        return [outcome, v['usageState'], ms(v['elapsedMs'])];
+      }
       case 'memory.updated': return [v['phase'], v['outcome'], v['cause'] === v['outcome'] ? '' : v['cause']];
       case 'hook.routed': return [v['event'], v['enabled'] ? '匹配 ' + v['matched'] + '，可信 ' + v['trusted'] : '未启用'];
       case 'hook.started': return [v['event'], v['mode'], v['canBlock'] ? '可拦截' : '仅观察'];

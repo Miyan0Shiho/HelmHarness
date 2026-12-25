@@ -54,6 +54,7 @@ export function mount(frame, analyse) {
     summary_new_tool_line: '摘要新增工具样式行', summary_transcript_syntax: '摘要仿写了对话记录',
     summary_conflicts_with_denial: '摘要成功提示与拒签冲突', summary_size_inconsistent: '压缩估算不符',
     provider_missing_arguments: '工具流没有参数', provider_incomplete_arguments: '工具参数残缺',
+    reasoning_only_limit: '输出额度全部用于推理', incomplete_summary: '摘要生成中断',
     output_limit: '输出达到上限', projected_overflow_blocked: '超预算输入已拦截', projected_overflow_sent: '超预算输入已发送',
     unconfirmed_execution: '执行结果未知', changed_before_throw: '抛错前已改动文件',
     longer_wait_than_execution: '执行后等待较长', usage_conflict: '用量不一致', missing_usage: '缺少用量',
@@ -259,6 +260,14 @@ export function mount(frame, analyse) {
         ['输入 Token', fmt(v?.promptTokens)], ['输出 Token', fmt(v?.completionTokens)],
         ['其中推理计数', fmt(v?.reasoningTokens)], ['合计 Token', fmt(a.tokens)], ['输入缓存命中', fmt(v?.cachedPromptTokens)]]),
     ];
+    if (a.finish === 'length') {
+      const end = lookup.get(a.end);
+      if (v?.completionTokens > 0 && v.completionTokens === v.reasoningTokens
+        && end?.fields.contentChars === 0 && end.fields.slots?.length === 0 && a.state === 'settled') {
+        info.push(p('这次的 ' + fmt(v.completionTokens) + ' 个输出 Token 全部计为推理。没有正文，也没有工具调用。'));
+      }
+      if (end?.purpose === 'summary') info.push(p('摘要已截断，无法用作新检查点。'));
+    }
     const local = localOutput(a);
     if (local) info.push(local);
     else if (a.end && s.opaqueChars > 0) info.push(p('本次导出只含推理计数与长度，没有附带模型返回的思考原文。'));
@@ -521,6 +530,8 @@ export function mount(frame, analyse) {
       local_block: '本地守卫拒绝转交本次 SDK 派发。请在事件中核对判定原因。其他派发独立核算。',
       conflicting_block: '同一条派发同时记录了拦截和下游响应或转发，无法仅凭拦截断言没有调用。',
       output_limit: '结束原因是 length。请核对用量、工具参数和是否产生了有效回复。',
+      reasoning_only_limit: '接口报告全部输出 Token 用于推理，没有收到正文或工具槽。本次用量可以结算，但没有可交付的答复。',
+      incomplete_summary: '摘要达到输出上限。请核对压缩失败事件和旧检查点。即使已有部分文字，运行时也不会将截断的摘要写入检查点。',
       provider_missing_arguments: '收到工具片段但没有参数，需继续核对是否生成可执行提案。',
       removed_before_summary: '原始结果中的已审标记落在裁剪区间内。核对摘要的实际输入，其他来源可能仍包含相同内容。',
       summary_new_tool_line: '生成的摘要含原输入没有的工具调用整行。该行不能作为实际执行的证据。',

@@ -10,7 +10,7 @@ import { createApplication } from '../../apps/server/src/application.ts';
 import { createDeepSeekProvider } from '../../packages/runtime/dist/index.js';
 import { fixture } from '../eval/run-case.ts';
 
-const root = resolve('output/v06/ui');
+const root = resolve(process.argv[2] ?? 'output/v06/ui');
 mkdirSync(root, { recursive: true });
 const dir = fixture({ id: 'audit', files: {}, prompt: 'fixture', replay: [], answer: '' });
 const sentinel = 'PRIVATE-SYNTHETIC-4c2';
@@ -69,6 +69,12 @@ try {
     const panel = page.locator('[data-trace-panel]');
     await panel.getByText(/123 Token 待核销/).waitFor();
     assert.match(await panel.innerText(), /246/);
+    const record = panel.locator('details.hh-trace-recording');
+    await record.locator('summary').click();
+    assert.equal(await record.locator('code').innerText(), 'pnpm trace:record --session ' + sessionId + ' --minutes 60');
+    await record.getByText(/文件需自行保管/).waitFor();
+    await record.screenshot({ path: join(root, 'single-session.png') });
+    await record.locator('summary').click();
     await panel.getByRole('button', { name: '展开时间线' }).click();
     const first = panel.locator('[data-cursor]').first();
     const initial = await first.getAttribute('data-cursor');
@@ -114,7 +120,8 @@ try {
     assert.equal(part.manifest.range.next, null);
     assert.deepEqual(part.events, body.events);
     assert.equal(tail.parts, 1);
-    for (const width of [1180, 1520]) {
+    await record.locator('summary').click();
+    for (const width of [1024, 1180, 1520]) {
       await page.setViewportSize({ width, height: 840 });
       assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     }
