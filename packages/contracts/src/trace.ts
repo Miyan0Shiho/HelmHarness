@@ -70,7 +70,7 @@ export interface TraceMeter {
 }
 
 export type TraceGap = 'disabled' | 'unavailable' | 'legacy' | 'journal_ahead' | 'interrupted'
-  | 'dropped' | 'expired' | 'corrupt' | 'capped' | 'inherited' | 'pending' | 'unsupported';
+  | 'dropped' | 'expired' | 'corrupt' | 'capped' | 'inherited' | 'pending' | 'unsupported' | 'window';
 
 export interface TraceOverview {
   readonly schemaVersion: 1;
@@ -79,6 +79,8 @@ export interface TraceOverview {
   readonly through: number;
   readonly firstSeq: number | null;
   readonly rows: number;
+  /** Uncompressed event payload bytes before transport wrappers. Older exports lack this measurement. */
+  readonly eventBytes?: number;
   readonly journalThrough: number;
   /** Independent of the 500-row recent Hook preview. */
   readonly hookRecords: number;
@@ -126,6 +128,8 @@ export interface TraceBundle {
     readonly schemaVersion: 1;
     readonly format: 'helmharness-trace';
     readonly exportedAt: number;
+    /** Cursor page of a larger export. Interval (after, through], target fixed across all parts. */
+    readonly range?: { readonly after: number; readonly target: number; readonly next: number | null };
     readonly through: number;
     readonly scope: 'session' | 'run' | 'memory';
     readonly sha256: string;
@@ -142,9 +146,10 @@ export interface TraceBundle {
 export interface TraceQuery {
   readonly sessionId: string;
   readonly runId?: string;
-  /** Only events pages accept these two filters. Exports always cover the chosen session or run. */
+  /** Only events pages accept these two filters. */
   readonly step?: number;
   readonly section?: 'model' | 'context' | 'action' | 'control' | 'journal';
+  /** On /export an explicit after (including zero) requests a bounded archive part. */
   readonly after?: number;
   readonly limit?: number;
   readonly through?: number;

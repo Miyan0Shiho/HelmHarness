@@ -44,23 +44,26 @@ function anchor(b: Bounds): Anchored {
   return { state, gaps, through: Math.max(0, Math.min(high, b.through ?? high)) };
 }
 
-interface CountRow { first: number | null; count: number; details: number; hooks: number | null }
+interface CountRow { total: number | null; first: number | null; count: number; details: number; hooks: number | null }
 interface MeterEntry { kind: TraceKind; purpose: TracePurpose | null; attempt: string | null; meter: string }
 
-function filter(b: Bounds, through: number) {
+function filter(b: Bounds, through: number, after?: number) {
+  const args = b.run === null ? [b.trace, through] : [b.trace, b.run, through];
+  if (after !== undefined) args.push(after);
   return {
-    where: 'trace=?' + (b.run === null ? '' : ' AND run=?') + ' AND seq<=?',
-    args: b.run === null ? [b.trace, through] : [b.trace, b.run, through],
+    where: 'trace=?' + (b.run === null ? '' : ' AND run=?') + ' AND seq<=?' + (after === undefined ? '' : ' AND seq>?'),
+    args,
   };
 }
 
-export function overview(b: Bounds): TraceOverview {
+export function overview(b: Bounds, after?: number): TraceOverview {
   const { db, trace } = b;
   const { state, gaps, through } = anchor(b);
-  const { where, args } = filter(b, through);
+  const { where, args } = filter(b, through, after);
   const counts = db?.prepare<unknown[], CountRow>(`
-    SELECT MIN(seq) AS first, COUNT(*) AS count, COUNT(refs) AS details, SUM(kind='hook.finished') AS hooks
-      FROM observations WHERE ${where}
+    SELECT MIN(seq) AS first, COUNT(*) AS count, COUNT(refs) AS details, SUM(kind='hook.finished') AS hooks,
+           SUM(COALESCE(expanded,bytes)) AS total
+      FROM observations LEFT JOIN packed_observations USING(seq) WHERE ${where}
   `).get(...args);
   const events = db?.prepare<unknown[], MeterEntry>(`
     SELECT kind,purpose,attempt,meter FROM observations
@@ -81,7 +84,7 @@ export function overview(b: Bounds): TraceOverview {
   const rows = counts?.count ?? 0;
   return {
     schemaVersion: 1, traceId: trace, runId: b.run, mode: b.mode,
-    through, firstSeq: counts?.first ?? null, rows, journalThrough: b.journalThrough, gaps: [...gaps],
+    through, firstSeq: counts?.first ?? null, rows, eventBytes: counts?.total ?? 0, journalThrough: b.journalThrough, gaps: [...gaps],
     hookRecords: counts?.hooks ?? 0,
     dropped: (state?.dropped ?? 0) + b.lost, removed: state?.removed ?? 0, inherited: !!state?.inherited,
     coverage: !rows ? 'none' : gaps.size ? 'partial' : 'recorded',
@@ -208,14 +211,56 @@ export function page(b: Bounds, after: number, limit: number, query: Pick<TraceQ
   return { schemaVersion: 1, traceId: trace, through, next, gaps: [...gaps], events, evidence };
 }
 
+// Keep runs intact when possible. A long single run may cross a volume
+// boundary. Each part declares that gap and meters only its own interval.
+function chooseRange(b: Bounds, after: number, target: number, maxBytes: number) {
+  const { where, args } = filter(b, target, after);
+  const entries = b.db?.prepare<unknown[], { seq: number; run: string | null; weight: number }>(
+    `SELECT seq, run, COALESCE(expanded,bytes) AS weight FROM observations
+      LEFT JOIN packed_observations USING(seq) WHERE ${where} ORDER BY seq`
+  ).iterate(...args);
+  let bytes = 0, last = after, boundary = after;
+  let run: string | null = null;
+  if (entries) for (const row of entries) {
+    if (row.run && run && row.run !== run) boundary = last;
+    if (row.run) run = row.run;
+    if (last > after && bytes + row.weight > maxBytes) return boundary > after ? boundary : last;
+    last = row.seq;
+    bytes += row.weight;
+  }
+  return target;
+}
+
 export function bundle(
-  b: Bounds, scope: TraceBundle['manifest']['scope'], maxBytes: number,
+  b: Bounds, scope: TraceBundle['manifest']['scope'], maxBytes: number, from?: number,
 ): TraceBundle {
-  const summary = overview(b);
+  if (from === undefined) return exportInterval(b, scope, maxBytes);
+  const target = anchor(b).through;
+  let limit = 24 * 1024 * 1024;
+  for (;;) {
+    const through = chooseRange(b, from, target, limit);
+    try {
+      return exportInterval({ ...b, through }, scope, maxBytes, { after: from, target, next: through < target ? through : null });
+    } catch (e) {
+      // Reviewed evidence is shared by reference and not in the row estimate.
+      if (!(e instanceof RangeError) || limit <= 1) throw e;
+      limit = Math.floor(limit / 2);
+    }
+  }
+}
+
+function exportInterval(
+  b: Bounds, scope: TraceBundle['manifest']['scope'], maxBytes: number, range?: TraceBundle['manifest']['range'],
+): TraceBundle {
+  const summary = overview(b, range?.after);
+  if (summary.eventBytes !== undefined && summary.eventBytes > maxBytes) {
+    throw new RangeError('Trace exceeds export limit. Select a run or request parts.');
+  }
   const events: TraceRow[] = [];
   const evidence = new Map<string, TraceEvidence>();
   const gaps = new Set(summary.gaps);
-  let after: number | null = 0;
+  if (range && (range.after > 0 || range.next !== null)) gaps.add('window');
+  let after: number | null = range?.after ?? 0;
   let bytes = 0;
   do {
     const chunk: TracePage = page({ ...b, through: summary.through }, after, 200);
@@ -237,7 +282,7 @@ export function bundle(
   const serialized = JSON.stringify(content);
   return {
     manifest: {
-      schemaVersion: 1, format: 'helmharness-trace', exportedAt: b.now, through: summary.through, scope,
+      schemaVersion: 1, format: 'helmharness-trace', exportedAt: b.now, through: summary.through, scope, ...(range ? { range } : {}),
       sha256: createHash('sha256').update(serialized).digest('hex'), size: Buffer.byteLength(serialized),
       completeness: evidence.size ? 'selected_evidence' : 'facts_only', includesRawProtocol: false,
       untrustedData: true,

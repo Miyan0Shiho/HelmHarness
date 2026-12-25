@@ -75,7 +75,7 @@ export function registerObservabilityRoutes(
   app.get('/api/sessions/:id/trace/export', async (request, reply) => {
     privateRead(reply, true);
     const { id } = SessionParams.parse(request.params);
-    return options.exportTrace(traceQuery(id, Filter.parse(request.query)));
+    return options.exportTrace(traceQuery(id, Filter.extend({ after: Cursor.optional() }).parse(request.query)));
   });
   app.get('/api/diagnostics/background', async (_request, reply) => {
     privateRead(reply);

@@ -289,7 +289,7 @@ export class TraceStore implements DiagnosticPort {
   }
   export(query: TraceQuery, journal: number, memory = false): TraceBundle {
     return this.#read(query, journal, (bounds) =>
-      bundle(bounds, memory ? 'memory' : query.runId ? 'run' : 'session', maxExportBytes));
+      bundle(bounds, memory ? 'memory' : query.runId ? 'run' : 'session', maxExportBytes, query.after));
   }
 
   deleteSession(sessionId: string): boolean {

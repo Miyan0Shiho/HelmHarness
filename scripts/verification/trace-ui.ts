@@ -1,5 +1,6 @@
 /** Local UI regression with an injected stream. No paid transport, third-party content or user data. */
 import assert from 'node:assert/strict';
+import { gunzipSync } from 'node:zlib';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -101,6 +102,18 @@ try {
     assert.ok(body.events.some((row: { kind: string }) => row.kind === 'journal.link'));
     assert.equal(manifest.sha256, createHash('sha256').update(JSON.stringify(body)).digest('hex'));
     assert.ok(!raw.includes(sentinel));
+    const archived = page.waitForEvent('download');
+    await panel.getByRole('button', { name: '本轮分卷' }).click();
+    const volume = await archived;
+    assert.ok(volume.suggestedFilename().endsWith('.jsonl.gz'));
+    const text = gunzipSync(readFileSync((await volume.path())!)).toString('utf8');
+    assert.ok(!text.includes(sentinel));
+    const [header, part, tail] = text.trimEnd().split('\n').map(line => JSON.parse(line));
+    assert.equal(header.overview.rows, body.events.length);
+    assert.equal(part.manifest.range.after, 0);
+    assert.equal(part.manifest.range.next, null);
+    assert.deepEqual(part.events, body.events);
+    assert.equal(tail.parts, 1);
     for (const width of [1180, 1520]) {
       await page.setViewportSize({ width, height: 840 });
       assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));

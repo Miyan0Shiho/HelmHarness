@@ -82,6 +82,8 @@ test('session and run reads expose incomplete streams, no raw values, no duplica
     assert.equal((await request(prefix + '/events?step=-1')).statusCode, 400);
     assert.equal((await request(prefix + '/events?section=unknown')).statusCode, 400);
     assert.equal((await request(prefix + '/export?section=action')).statusCode, 400);
+    assert.equal((await request(prefix + '/export?after=-1')).statusCode, 400);
+    assert.equal((await request(prefix + '/export?after=0', false)).statusCode, 401);
     const other = await service.createSession({ title: 'sibling' });
     let calls = 0;
     for (const [testCase, state, status, issue] of [
@@ -116,6 +118,17 @@ test('session and run reads expose incomplete streams, no raw values, no duplica
       assert.equal(manifest.sha256, createHash('sha256').update(JSON.stringify(body)).digest('hex'));
       assert.ok(!JSON.stringify(body).includes(sensitive));
       assert.equal(body.overview.overall[state], 1);
+      assert.ok((body.overview.eventBytes ?? 0) > 0);
+      const rangeUrl = prefix + '/export?runId=' + run.runId + '&through=' + view.through;
+      const initial = (await request(rangeUrl + '&after=0')).json() as TraceBundle;
+      assert.deepEqual(initial.manifest.range, { after: 0, target: view.through, next: null });
+      assert.deepEqual(initial.events, body.events);
+      const after = body.events.find(r => r.kind === 'model.requested')!.traceSeq;
+      const tail = (await request(rangeUrl + '&after=' + after)).json() as TraceBundle;
+      assert.ok(tail.overview.gaps.includes('window'));
+      assert.equal(tail.overview.coverage, 'partial');
+      assert.equal(tail.overview.overall.modelCalls, 0);
+      assert.deepEqual(tail.events, body.events.filter(r => r.traceSeq > after));
       assert.equal(body.events.filter(e => e.kind === 'request.duplicate').length, 1);
       assert.equal(body.events.filter(e => e.kind === 'tool.executing').length, 0);
       const last = body.events.find(e => e.kind === 'provider.finished');

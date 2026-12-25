@@ -5,6 +5,7 @@ import { describeError } from '../../api/client.ts';
 import { fetchTraceBundle, fetchTraceOverview, fetchTracePage } from '../../api/endpoints.ts';
 import type { RunObservabilityTrace } from '../../api/types.ts';
 import { comparison, gapLabel, numberText, purposes, rowSummary, sections } from '../../lib/trace-labels.ts';
+import { collectTraceArchive } from '../../lib/trace-archive.ts';
 import './TracePanel.css';
 
 type Selection = { runId: string; step: string; section: NonNullable<TraceQuery['section']> | '' };
@@ -159,20 +160,23 @@ export function TracePanel({ sessionId, overview, runs, hookPreview }: PanelProp
     return () => abort.abort();
   }, [sessionId, frozen, filter, after]);
 
-  async function save() {
+  const large = (view?.eventBytes ?? 0) > 48 * 1024 ** 2;
+  async function save(parts: boolean) {
+    if (!view || !view.rows || saving) return;
     setSaving(true);
     setError('');
     const abort = new AbortController();
     download.current = abort;
     try {
-      const bundle = await fetchTraceBundle({
-        sessionId, through: base.through, ...(filter.runId ? { runId: filter.runId } : {}),
-      }, abort.signal);
+      const scope = { sessionId, through: base.through, ...(filter.runId ? { runId: filter.runId } : {}) };
+      const blob = parts
+        ? await collectTraceArchive(view, after => fetchTraceBundle({ ...scope, after }, abort.signal), abort.signal)
+        : new Blob([JSON.stringify(await fetchTraceBundle(scope, abort.signal))], { type: 'application/json' });
       if (abort.signal.aborted) return;
-      const url = URL.createObjectURL(new Blob([JSON.stringify(bundle)], { type: 'application/json' }));
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'helmharness-' + bundle.manifest.scope + '-' + bundle.manifest.through + '.json';
+      a.download = 'helmharness-' + (filter.runId ? 'run' : 'session') + '-' + scope.through + (parts ? '.jsonl.gz' : '.json');
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
     } catch (reason) { if (!abort.signal.aborted) setError(describeError(reason)); }
@@ -195,10 +199,16 @@ export function TracePanel({ sessionId, overview, runs, hookPreview }: PanelProp
             onClick={() => reset(frozen ? null : overview)}>
             <ScanLine size={14} />{frozen ? '收起时间线' : '展开时间线'}
           </button>
-          <button type="button" disabled={saving || !view || !view.rows} onClick={() => { void save(); }}>
-            <Download size={13} />{saving ? '导出中…' : filter.runId ? '导出本轮 JSON' : '导出会话 JSON'}
+          {!large && <button type="button" disabled={saving || !view?.rows} onClick={() => { void save(false); }}>
+            <Download size={13} />{filter.runId ? '导出本轮 JSON' : '导出会话 JSON'}
+          </button>}
+          <button type="button" disabled={saving || !view?.rows} onClick={() => { void save(true); }}
+            title="压缩为单个 .jsonl.gz 文件，使用 scripts/trace/unpack.mjs 拆分查看">
+            <Download size={13} />{filter.runId ? '本轮分卷' : '会话分卷'}
           </button>
+          {saving && <span role="status">导出中…</span>}
         </div>
+        {large && <p className="hh-trace-muted">长记录将压缩为一个文件。用 scripts/trace/unpack.mjs 校验并拆开各卷。</p>}
         <p className="hh-trace-muted">仅在本机查看。导出含所选范围内的全部事件{base.disclosure.reviewedItems ? '及获准材料' : ''}，另存文件需自行保管。</p>
       </>}
       {error && <div role="alert" className="hh-trace-danger">{error}</div>}

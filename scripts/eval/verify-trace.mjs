@@ -16,7 +16,7 @@ assert.ok(Array.isArray(index.cases) && index.cases.length > 0, 'Empty seal');
 if (argument != null) {
   assert.equal(argument, '--seal=' + indexHash, 'Pinned seal mismatch');
   assert.equal(index.restricted, true, 'Blind run must use filesystem isolation');
-  for (const file of ['format.mjs', 'diagnose.mjs', 'reconstruct.mjs']) {
+  for (const file of ['format.mjs', 'unpack.mjs', 'diagnose.mjs', 'reconstruct.mjs']) {
     assert.equal(index.modules[file], sha(readFileSync(new URL('../trace/' + file, import.meta.url))), 'Wrong reader ' + file);
   }
 }

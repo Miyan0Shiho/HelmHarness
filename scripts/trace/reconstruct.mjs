@@ -5,7 +5,8 @@
 import { lstatSync, mkdirSync, readdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readExport, sha } from './format.mjs';
+import { sha } from './format.mjs';
+import { readTimeline } from './unpack.mjs';
 import { diagnose } from './diagnose.mjs';
 
 function write(path, data) {
@@ -18,13 +19,13 @@ if (!source || !dest || cursor && !/^\d{1,16}$/.test(cursor)) throw new Error('U
 const step = cursor == null ? null : Number(cursor);
 const input = resolve(source), output = resolve(dest);
 const selection = lstatSync(input).isDirectory()
-  ? readdirSync(input).filter(name => /\.jsonl?$/.test(name)).sort().map(name => join(input, name))
+  ? readdirSync(input).filter(name => /\.json(?:l(?:\.gz)?)?$/.test(name)).sort().map(name => join(input, name))
   : [input];
 if (!selection.length || input === output || selection.length > 10000) throw new Error('INVALID_SELECTION');
 if (step != null && (!Number.isSafeInteger(step) || selection.length !== 1)) throw new Error('CURSOR_NEEDS_ONE_FILE');
 mkdirSync(output, { recursive: false, mode: 0o700 });
 const directory = dirname(fileURLToPath(import.meta.url));
-const modules = Object.fromEntries(['format.mjs', 'diagnose.mjs', 'reconstruct.mjs'].map(name => [name, sha(readFileSync(join(directory, name)))]));
+const modules = Object.fromEntries(['format.mjs', 'unpack.mjs', 'diagnose.mjs', 'reconstruct.mjs'].map(name => [name, sha(readFileSync(join(directory, name)))]));
 const cases = [];
 const restricted = !!process.permission && !process.permission.has('fs.read', join(dirname(input), 'controls'));
 let passed = 0;
@@ -32,7 +33,7 @@ for (const path of selection) {
   const id = basename(path);
   let sourceHash;
   try {
-    const read = readExport(path);
+    const read = await readTimeline(path);
     sourceHash = read.sourceHash;
     const report = diagnose(read.bundle, step == null ? undefined : Math.min(read.bundle.manifest.through, step));
     const result = write(join(output, sourceHash + '.json'), report);

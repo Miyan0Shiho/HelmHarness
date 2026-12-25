@@ -339,7 +339,7 @@ export const fetchTraceOverview = (input: Pick<TraceQuery, 'sessionId' | 'runId'
   apiRequest<TraceOverview>(traceUrl(input), { signal });
 export const fetchTracePage = (input: TraceQuery, signal?: AbortSignal) =>
   apiRequest<TracePage>(traceUrl(input, '/events'), { signal });
-export const fetchTraceBundle = (input: Pick<TraceQuery, 'sessionId' | 'runId' | 'through'>, signal?: AbortSignal) =>
+export const fetchTraceBundle = (input: Pick<TraceQuery, 'sessionId' | 'runId' | 'through' | 'after'>, signal?: AbortSignal) =>
   apiRequest<TraceBundle>(traceUrl(input, '/export'), { signal });
 
 // Browser

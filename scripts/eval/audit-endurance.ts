@@ -10,6 +10,7 @@ import { createDeepSeekProvider, estimateTokens, type Provider, type RunRecord }
 import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
 import { createHarnessService } from '../../apps/server/src/service.ts';
 import { SettingsStore } from '../../apps/server/src/settings.ts';
+import { collectTraceArchive } from '../../apps/web/src/lib/trace-archive.ts';
 import { fixture } from './run-case.ts';
 import { lockDigest } from './release-workflow.ts';
 
@@ -68,7 +69,7 @@ const args = process.argv.slice(2);
 const selected = args.find(s => s.startsWith('--out='))?.slice(6);
 const sheets = Number(args.find(s => s.startsWith('--sheets='))?.slice(9) ?? pins.length / size);
 assert.ok(selected && Number.isSafeInteger(sheets) && sheets >= 1 && sheets <= pins.length / size);
-assert.ok(args.every(s => /^(?:--out=.+|--sheets=\d+)$/.test(s)));
+assert.ok(args.every(s => /^(?:--out=.+|--sheets=\d+|--archive)$/.test(s)));
 const out = resolve(selected);
 mkdirSync(out, { recursive: false, mode: 0o700 });
 const write = (file: string, data: unknown) => {
@@ -199,6 +200,25 @@ try {
     sqliteBytes: statSync(join(dataDir, 'diagnostics.sqlite')).size, snapshots, slices };
   write('result.json', summary);
   write('traffic.json', observed);
+  if (args.includes('--archive')) {
+    const started = performance.now();
+    const service = app.service;
+    const top = await service.getTrace(scope);
+    assert.equal(top.overall.modelCalls, observed.length);
+    assert.equal(top.overall.totalTokens, summary.fixtureUnits);
+    assert.equal(top.removed, 0);
+    assert.deepEqual(top.gaps, []);
+    if ((top.eventBytes ?? 0) > 72 * 1024 ** 2) {
+      await assert.rejects(service.exportTrace(scope), { code: 'TRACE_TOO_LARGE' });
+    }
+    const archive = await collectTraceArchive(top, after => service.exportTrace({ ...scope, through: top.through, after }));
+    const bytes = Buffer.from(await archive.arrayBuffer());
+    writeFileSync(join(out, 'archive.jsonl.gz'), bytes, { flag: 'wx', mode: 0o600 });
+    const result = { archive: archive.size, eventBytes: top.eventBytes, elapsedMs: performance.now() - started,
+      sha256: createHash('sha256').update(bytes).digest('hex') };
+    write('archive-meta.json', result);
+    console.log(JSON.stringify(result));
+  }
 } finally {
   try { await app?.close(); } finally { dir.dispose(); }
 }

@@ -502,3 +502,55 @@ test('question submissions, actual answers, orphaned replies and missing legacy 
   assert.equal(controlRows([end]).questions[0].state, 'unlinked');
   assert.equal(controlRows([asked, end, end]).questions[0].state, 'conflict');
 });
+
+test('archive cursor and seal span nonconsecutive sequences and reject incomplete, reordered or replaced volumes', async () => {
+  const { collectTraceArchive } = await import('../../apps/web/src/lib/trace-archive.ts');
+  const { readTimeline, unpack } = await import('./unpack.mjs');
+  const { gunzipSync, gzipSync } = await import('node:zlib');
+  const dir = mkdtempSync(join(tmpdir(), 'trace-volumes-'));
+  try {
+    const data = sample();
+    data.overview.firstSeq = 1;
+    function part(after) {
+      const events = after ? data.events.slice(1) : data.events.slice(0, 1);
+      const through = events.at(-1).traceSeq;
+      const overview = { ...data.overview, through, rows: events.length, firstSeq: events[0].traceSeq,
+        overall: { ...data.overview.overall, modelCalls: events.length }, gaps: ['window'] };
+      const content = { overview, events, evidence: data.evidence };
+      const bytes = JSON.stringify(content);
+      return { manifest: { ...data.manifest, through, sha256: sha(bytes), size: Buffer.byteLength(bytes),
+        range: { after, target: 7, next: after ? null : 1 } }, ...content };
+    }
+    const blob = await collectTraceArchive(data.overview, part);
+    const input = join(dir, 'test.jsonl.gz'), out = join(dir, 'opened');
+    const original = Buffer.from(await blob.arrayBuffer());
+    writeFileSync(input, original);
+    const report = await unpack(input, out);
+    assert.equal(report.observed.modelCalls, 3);
+    assert.equal(report.sourceHash, sha(original));
+    const whole = await readTimeline(input);
+    assert.deepEqual(whole.bundle.events, data.events);
+    assert.equal(whole.sourceHash, sha(original));
+    assert.deepEqual(diagnose(whole.bundle), diagnose(data));
+    assert.deepEqual(diagnose(whole.bundle, 1), diagnose(data, 1));
+    assert.deepEqual(report.mismatches, []);
+    assert.deepEqual(report.parts.map(p => p.requests), [[1, 1], [2, 3]]);
+    assert.deepEqual(readExport(join(out, 'evidence', 'part-0002.json')).bundle.events, data.events.slice(1));
+    await assert.rejects(unpack(input, out), /DESTINATION_EXISTS/);
+    const lines = gunzipSync(original).toString('utf8').trimEnd().split('\n');
+    const [h, a, b, f] = lines;
+    for (const variant of [[h, b, a, f], [h, a, f], [h, a, b], [h, a, a, f],
+      [h, a, b.replace('positions', 'missing'), f], [h, a, b, f, f],
+      [h.replace('"rows":3', '"rows":9'), a, b, f], [h, a, b, f.replace(/[a-f0-9]{64}/, '0'.repeat(64))]]) {
+      writeFileSync(input, gzipSync(variant.join('\n') + '\n'));
+      await assert.rejects(unpack(input, join(dir, 'invalid')));
+      assert.deepEqual(readdirSync(dir).sort(), ['opened', 'test.jsonl.gz']);
+    }
+    writeFileSync(input, original.subarray(0, original.length - 5));
+    await assert.rejects(unpack(input));
+    await assert.rejects(readTimeline(input));
+    await assert.rejects(collectTraceArchive(data.overview, () => part(0)));
+    await assert.rejects(collectTraceArchive({ ...data.overview, rows: 5 }, part));
+    await assert.rejects(collectTraceArchive(data.overview, part, AbortSignal.abort()));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

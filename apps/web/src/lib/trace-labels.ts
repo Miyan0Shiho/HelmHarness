@@ -3,7 +3,7 @@ import type { TraceGap, TraceKind, TraceMeter, TraceRow } from '@helmharness/con
 export const gapLabel: Record<TraceGap, string> = {
   disabled: '已停采', unavailable: '诊断库不可用', legacy: '早期记录未采集', journal_ahead: '业务进度领先',
   interrupted: '曾中断', dropped: '写入缺失', expired: '部分已过期', corrupt: '记录损坏', capped: '达到容量限制',
-  inherited: '含继承历史', pending: '请求未结束', unsupported: '版本不兼容',
+  inherited: '含继承历史', pending: '请求未结束', unsupported: '版本不兼容', window: '当前只展示一卷',
 };
 export const purposes = { answer: '主循环', summary: '压缩', memory: '记忆' } as const;
 export const sections = { model: '模型', context: '上下文', action: '工具与 Hook', control: '控制', journal: '业务回执' } as const;
