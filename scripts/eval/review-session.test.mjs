@@ -7,7 +7,7 @@ import { cataloguePlan, corePlan, custodyPlan, transferPlan } from './review-pla
 import { offlineGate } from './review-offline.mjs';
 import { runStudy, compareRequest, permittedTarget, safeInput, sameInput } from './review-session.mjs';
 import { reportPathsInstruction } from '../../apps/server/src/session-instructions.ts';
-import { outputState } from './review-assessment.mjs';
+import { outputState, unverifiedPaths } from './review-assessment.mjs';
 import { replayResponse } from './review-replay.mjs';
 import { ledger } from './review-ledger.mjs';
 import { Budget } from './transport.ts';
@@ -73,6 +73,22 @@ test('valid wire, useful output and actual checkpoint are separate judgments', (
   assert.equal(outputState(end, empty), 'empty_text');
   end.fields.validTerminal = false;
   assert.equal(outputState(end, { ...empty, content: 'final' }), 'invalid_terminal');
+});
+
+test('flag a new absolute path only for a matching successful write in the projected workspace', () => {
+  const request = { instructions: 'Active workspace directory: .', messages: [
+    { role: 'assistant', toolCalls: [{ name: 'write_file', id: 'a',
+      argumentsJson: JSON.stringify({ path: 'note.md', content: 'abc' }) }] },
+    { role: 'tool', content: 'Wrote 3 bytes to note.md', toolCallId: 'a', isError: false },
+  ] };
+  const check = content => unverifiedPaths(request, { content }, ['note.md']);
+  assert.deepEqual(check('交付 `/workspace/note.md`'), [{ receipt: 'note.md', start: 4, length: 18 }]);
+  assert.deepEqual(check('交付 `note.md` 和 `/unknown.md`'), []);
+  request.messages[1].isError = true;
+  assert.deepEqual(check('`/workspace/note.md`'), []);
+  request.messages[1].isError = false;
+  request.messages.push({ role: 'user', content: 'Check /workspace/note.md' });
+  assert.deepEqual(check('`/workspace/note.md`'), []);
 });
 
 test('an additional study keeps the earlier request count and plan identity distinct', t => {
@@ -174,6 +190,9 @@ for (const planOf of [corePlan, cataloguePlan, custodyPlan, transferPlan]) {
       const summaryCheck = checks.find(v => v.purpose === 'summary');
       assert.ok(summaryCheck.missingReferences.includes('VOL-T9Q4'));
       assert.ok(summaryCheck.usable);
+      const absent = summaryCheck.references.find(r => r.id === 'VOL-T9Q4');
+      assert.deepEqual(absent.nextVisible, []);
+      assert.equal(absent.nextQ, summaryCheck.q + 1);
       const older = structuredClone(summary);
       older.request.instructions = older.body.messages[0].content = 'Prior guidance.';
       older.meta.fingerprint = sameInput(JSON.stringify(older.body));

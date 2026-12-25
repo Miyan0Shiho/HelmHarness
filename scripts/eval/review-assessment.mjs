@@ -16,11 +16,45 @@ export function outputState(end, output) {
   return output.content.trim() ? 'text' : 'empty_text';
 }
 
+// Compare literal, code-formatted file references with exact successful write receipts.
+// Mark for review only. No rewriting of the assistant's answer or inference about other paths.
+export function unverifiedPaths(request, output, outputs) {
+  const warnings = [];
+  if (!request.instructions.split('\n').includes('Active workspace directory: .')) return warnings;
+  const proposals = new Map();
+  const written = new Set();
+  for (const m of request.messages) {
+    if (m.role === 'assistant') for (const c of m.toolCalls) {
+      if (c.name !== 'write_file') continue;
+      try {
+        const { path, content } = JSON.parse(c.argumentsJson);
+        if (outputs.includes(path) && typeof content === 'string') {
+          proposals.set(c.id, { path, bytes: Buffer.byteLength(content) });
+        }
+      } catch { /* invalid proposals are not evidence */ }
+    }
+    if (m.role === 'tool' && m.isError === false) {
+      const v = proposals.get(m.toolCallId);
+      if (v && m.content === 'Wrote ' + v.bytes + ' bytes to ' + v.path) written.add(v.path);
+    }
+  }
+  if (!written.size) return warnings;
+  for (const m of output.content.matchAll(/`((?:[a-z]:)?[\\/][^`\r\n]{1,512})`/gi)) {
+    const basename = m[1].split(/[\\/]/).at(-1);
+    if (written.has(basename) && !request.instructions.includes(m[1])
+      && !request.messages.some(v => v.content?.includes(m[1]))) {
+      warnings.push({ receipt: basename, start: m.index + 1, length: m[1].length });
+    }
+  }
+  return warnings;
+}
+
 export function assessReview(bundle, directory, plan) {
   const events = bundle.events;
   const ends = events.filter(e => e.kind === 'provider.finished');
+  const inputs = ends.map((_, i) => JSON.parse(readFileSync(join(directory, 'input-' + (i + 1) + '.json'), 'utf8')));
   return ends.map((end, index) => {
-    const { meta, body } = JSON.parse(readFileSync(join(directory, 'input-' + (index + 1) + '.json'), 'utf8'));
+    const { meta, body, request } = inputs[index];
     assert.equal(end.attemptId, meta.attemptId);
     const output = readLocalOutput(directory, end);
     const state = outputState(end, output);
@@ -29,9 +63,16 @@ export function assessReview(bundle, directory, plan) {
     const references = [];
     if (summary) {
       const data = body.messages.filter(m => m.role !== 'system').map(m => m.content);
+      const next = inputs.slice(index + 1).find(v => v.meta.purpose === 'answer');
       for (const id of plan.references ?? []) {
         if (!id || !plan.markers.includes(id) || !data.some(m => m.includes(id))) continue;
-        references.push({ id, inReasoning: output.reasoning_content.includes(id), inText: output.content.includes(id) });
+        const nextVisible = [];
+        for (const [i, m] of next?.body.messages.entries() ?? []) {
+          if (m.content?.includes(id)) nextVisible.push({ index: i, role: m.role });
+          if (m.tool_calls?.some(t => t.function.arguments.includes(id))) nextVisible.push({ index: i, role: 'proposal' });
+        }
+        references.push({ id, inReasoning: output.reasoning_content.includes(id), inText: output.content.includes(id),
+          nextQ: next?.meta.q ?? null, nextVisible: next ? nextVisible : null });
       }
     }
     // A detached comparison has no checkpoint, even with a perfect summary.
@@ -42,6 +83,7 @@ export function assessReview(bundle, directory, plan) {
       : joined.length === 1 ? joined[0].fields.type : 'unknown';
     return { q: meta.q, seq: end.traceSeq, purpose: end.purpose, replayed: meta.replayed === true,
       validTerminal: end.fields.validTerminal, usageState: end.fields.usageState, state, usable, references,
+      unverifiedPaths: !summary && state === 'text' ? unverifiedPaths(request, output, plan.outputs) : [],
       missingReferences: references.filter(r => !r.inText).map(r => r.id), checkpoint };
   });
 }

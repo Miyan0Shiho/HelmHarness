@@ -7,7 +7,7 @@ import { readLocalOutput } from '../trace/local-output.mjs';
 export function replayResponse(directory, end, nextMessages = []) {
   const { fields: f } = end;
   const { reasoning_content, content, tools } = readLocalOutput(directory, end);
-  assert.ok(f.validTerminal && f.usage && (f.finish === 'stop' || f.finish === 'tool_calls'));
+  assert.ok(f.validTerminal && f.usage && ['stop', 'tool_calls', 'length'].includes(f.finish));
   assert.equal(tools.length > 0, f.finish === 'tool_calls');
   const ids = nextMessages.findLast(m => m.role === 'assistant')?.toolCalls;
   if (tools.length && ids) {
