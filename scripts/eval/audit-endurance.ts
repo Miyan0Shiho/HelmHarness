@@ -69,7 +69,10 @@ const args = process.argv.slice(2);
 const selected = args.find(s => s.startsWith('--out='))?.slice(6);
 const sheets = Number(args.find(s => s.startsWith('--sheets='))?.slice(9) ?? pins.length / size);
 assert.ok(selected && Number.isSafeInteger(sheets) && sheets >= 1 && sheets <= pins.length / size);
-assert.ok(args.every(s => /^(?:--out=.+|--sheets=\d+|--archive)$/.test(s)));
+const measure = args.find(s => s.startsWith('--measure='))?.slice(10);
+assert.ok(args.every(s => /^(?:--out=.+|--sheets=\d+|--archive|--measure=(?:off|metadata))$/.test(s)));
+assert.equal(new Set(args.map(a => a.split('=')[0])).size, args.length);
+assert.ok(!measure || !args.includes('--archive'), 'The paired measurement excludes exports');
 const out = resolve(selected);
 mkdirSync(out, { recursive: false, mode: 0o700 });
 const write = (file: string, data: unknown) => {
@@ -125,6 +128,7 @@ async function open() {
     memory: { initialConfig: { enabled: false }, environment: {}, modelFactory: () => null },
     executionPolicy: { network: 'off', mode: 'full-access' }, toolAllowlist: ['read_file', 'write_file'],
     providerFactory: () => provider,
+    ...(measure ? { trace: { enabled: measure === 'metadata' } } : {}),
   });
   return { service, db: db.store, async close() { try { await service.close(); } finally { db.close(); } } };
 }
@@ -170,6 +174,14 @@ try {
     const session = await app.service.getTrace(scope);
     const one = await app.service.getTrace(run);
     const queryMs = performance.now() - query;
+    if (measure) {
+      assert.equal(session.mode, measure);
+      assert.equal(session.overall.modelCalls, measure === 'metadata' ? observed.length : 0);
+      assert.equal(one.overall.modelCalls, measure === 'metadata' ? size + 3 : 0);
+      assert.equal(session.removed, 0);
+      if (measure === 'metadata') assert.deepEqual(session.gaps, []);
+      else assert.equal(session.rows, 0);
+    }
     const entry = { sheet: i + 1, runMs, queryMs, calls: observed.length, messages: observed.at(-1)!.messages,
       retainedCalls: session.overall.modelCalls, retainedTokens: session.overall.totalTokens,
       first: session.firstSeq, through: session.through, rows: session.rows, dropped: session.dropped,
@@ -179,7 +191,7 @@ try {
     console.log(JSON.stringify(entry));
     slices.push(entry);
     assert.equal(session.dropped, 0);
-    if (i === 0 || i === sheets - 1 || i === Math.floor(sheets / 2) - 1) {
+    if (!measure && (i === 0 || i === sheets - 1 || i === Math.floor(sheets / 2) - 1)) {
       const own = await app.service.exportTrace(run);
       const details = write('sheet-' + (i + 1) + '.json', own);
       snapshots.push({ sheet: i + 1, ...details,
@@ -197,7 +209,9 @@ try {
   const summary = { source: 'offline', policy: 'deterministic', lockDigest, sheets, packageRows: sheets * size,
     calls: observed.length, bytes: observed.reduce((n, r) => n + r.bytes, 0),
     fixtureUnits: observed.reduce((n, r) => n + r.tokens, 0), elapsedMs: performance.now() - began,
-    sqliteBytes: statSync(join(dataDir, 'diagnostics.sqlite')).size, snapshots, slices };
+    ...(measure ? { measure } : {}),
+    sqliteBytes: measure === 'off' ? 0 : statSync(join(dataDir, 'diagnostics.sqlite')).size,
+    snapshots, slices };
   write('result.json', summary);
   write('traffic.json', observed);
   if (args.includes('--archive')) {
