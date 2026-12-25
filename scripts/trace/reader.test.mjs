@@ -613,3 +613,53 @@ test('bounded inspection pages cover every item once and never reveal a later ev
   }
   assert.deepEqual(items.map(i => i.q), Array.from({ length: 500 }, (_, i) => i + 1));
 });
+
+test('estimate gaps use the admitted budget, not a pre-compaction trigger, and stop at the visible end', async () => {
+  const { inspect } = await import('./inspect.mjs');
+  const b = sample([hit]);
+  const events = [];
+  function add(kind, fields, extra = {}) {
+    const i = events.length;
+    events.push({ ...b.events[0], traceSeq: i + 1, eventId: ref(500 + i), kind, fields, ...extra });
+  }
+  const attemptId = ref(900), dispatchId = ref(901);
+  const budget = { availableInputTokens: 6144, contextWindowTokens: 8704, reservedOutputTokens: 2048 };
+  add('context.budget', { ...budget, stage: 'before', action: 'compact', projectedInput: 6464 });
+  add('context.budget', { ...budget, stage: 'after', action: 'fits', projectedInput: 5903 });
+  add('model.requested', b.events[0].fields);
+  add('provider.attempted', {}, { attemptId });
+  const wire = { format: 'chat_completions', messages: [], model: 'trial' };
+  add('transport.dispatched', wire, { attemptId, dispatchId });
+  add('transport.forwarded', { ...wire, route: 'replay' }, { attemptId, dispatchId });
+  const usage = { promptTokens: 6641, completionTokens: 381, totalTokens: 7022 };
+  add('usage.observed', { usage }, { attemptId });
+  add('provider.finished', { validTerminal: true, usage, usageState: 'settled' }, { attemptId });
+  function select(n = events.length) {
+    return inspect({ ...b, events, manifest: { ...b.manifest, through: events.length } },
+      ['estimates', '--through=' + n]).blocks[0].value;
+  }
+  assert.equal(select(2).answerRequests, 0);
+  assert.equal(select(7).rows[0].excluded, 'unresolved_usage');
+  assert.ok(!JSON.stringify(select(7)).includes('6641'));
+  const result = select();
+  assert.equal(result.rows[0].budget, 2);
+  assert.equal(result.rows[0].atFullReserve, 15);
+  assert.equal(result.rows[0].margin, -497);
+  assert.equal(result.groups[0].route, 'replay');
+  assert.equal(result.groups[0].delta, 738);
+  assert.deepEqual(result.groups[0].aboveLocalLimit, [1]);
+  events[7].fields = { validTerminal: false, usage, usageState: 'provisional' };
+  assert.equal(select().provisional, 1);
+  assert.equal(select().comparableSettled, 0);
+  assert.equal(select().rows[0].prompt, 6641);
+  events[7].fields.usageState = 'conflicting';
+  assert.equal(select().rows[0].excluded, 'unresolved_usage');
+  events[0].fields.action = 'fits';
+  assert.equal(select().rows[0].excluded, 'uncertain_projection');
+  events[0].fields.action = 'compact';
+  events[5].kind = 'transport.dispatched';
+  events[5].dispatchId = ref(990);
+  assert.equal(select().rows[0].excluded, 'no_unique_dispatch');
+  events[0].kind = events[1].kind = 'context.sources';
+  assert.equal(select().rows[0].excluded, 'missing_budget');
+});

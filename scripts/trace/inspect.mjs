@@ -12,6 +12,60 @@ function integer(s, min) {
   return +s;
 }
 
+// Pair only the final budget admitted for this step with one attributable
+// transport. A pre-compaction estimate is never the size of the next answer.
+// Replayed usage and provider observations are kept in separate groups.
+function estimates(d) {
+  const number = v => Number.isSafeInteger(v) && v >= 0;
+  const rows = [], groups = new Map(), budgets = new Map();
+  for (const b of d.budgets) {
+    if (b.q === null) continue;
+    const list = budgets.get(b.q) ?? [];
+    list.push(b);
+    budgets.set(b.q, list);
+  }
+  for (const q of d.requests) {
+    if (q.purpose !== 'answer') continue;
+    const history = budgets.get(q.q) ?? [];
+    const b = history.at(-1), attempt = q.tries.length === 1 ? q.tries[0] : null;
+    const wire = attempt?.dispatches.length === 1 ? attempt.dispatches[0] : null;
+    const row = { q: q.q, request: q.seq, budget: b?.seq ?? null, end: attempt?.end ?? null,
+      origin: q.origin, route: wire?.route ?? null, transform: wire?.transform ?? null,
+      state: attempt?.state ?? null };
+    const skip = reason => rows.push({ ...row, excluded: reason });
+    if (!b || !number(q.step) || !q.run || !number(b.projected) || !number(b.available)) {
+      skip('missing_budget'); continue;
+    }
+    if (b.action !== 'fits' || history.filter(v => v.action === 'fits').length !== 1
+        || history.some(v => v !== b && (v.stage !== 'before' || v.action !== 'compact'))) {
+      skip('uncertain_projection'); continue;
+    }
+    if (!attempt || !wire || !['sdk', 'forwarded'].includes(q.origin) || wire.blocked
+        || (wire.forwarded ?? wire.seq) !== q.wire) {
+      skip('no_unique_dispatch'); continue;
+    }
+    const prompt = attempt.usage?.promptTokens;
+    if (!number(prompt) || !attempt.end || !['settled', 'provisional'].includes(attempt.state)
+      || attempt.state === 'settled' && attempt.terminal !== true) {
+      skip('unresolved_usage'); continue;
+    }
+    const estimated = b.projected, limit = b.available;
+    rows.push({ ...row, estimated, prompt, delta: prompt - estimated, limit, margin: limit - prompt,
+      atFullReserve: number(b.window) && number(b.output) ? b.window - b.output - prompt : null });
+    if (attempt.state !== 'settled') continue;
+    const group = JSON.stringify([wire.model, wire.route, q.origin, wire.transform]);
+    const g = groups.get(group) ?? { model: wire.model ?? null, route: row.route, origin: q.origin,
+      transform: row.transform, calls: 0, estimated: 0, prompt: 0, delta: 0, aboveLocalLimit: [] };
+    g.calls++; g.estimated += estimated; g.prompt += prompt; g.delta += prompt - estimated;
+    if (prompt > limit) g.aboveLocalLimit.push(q.q);
+    groups.set(group, g);
+  }
+  return { answerRequests: rows.length, comparableSettled: [...groups.values()].reduce((n, g) => n + g.calls, 0),
+    excluded: rows.filter(row => row.excluded).length,
+    provisional: rows.filter(row => !row.excluded && row.state === 'provisional').length,
+    groups: [...groups.values()], rows };
+}
+
 function select(d, bundle, key) {
   const { requests, actions, files, through } = d;
   if (key === 'summary') return {
@@ -19,7 +73,7 @@ function select(d, bundle, key) {
     runs: d.runs.length, files: files.length, issues: d.anomalies.length, tracked: d.markers.map(m => m.label),
     limits: d.limitations,
     queries: ['requests', 'q1', 'actions', 'a1', 'files', 'f1', 'events', 's1', 'mLABEL',
-      'anomalies', 'workload', 'runs', 'controls', 'budgets', 'sources', 'summaries', 'recovery', 'memory', 'hooks'],
+      'anomalies', 'workload', 'runs', 'controls', 'budgets', 'estimates', 'sources', 'summaries', 'recovery', 'memory', 'hooks'],
   };
   if (key === 'requests') return requests.map(q => ({
     q: q.q, seq: q.seq, purpose: q.purpose, step: q.step, origin: q.origin, wire: q.wire, inputs: q.inputs.length,
@@ -35,6 +89,7 @@ function select(d, bundle, key) {
   if (key === 'controls') return { goals: d.goals, questions: d.questions, steering: d.steering };
   if (key === 'recovery') return { processes: d.processes, boundaries: d.boundaries, resume: d.resume,
     duplicate: d.duplicate, restores: d.restores };
+  if (key === 'estimates') return estimates(d);
   if (key === 'sources') return d.instructions;
   if (key === 'memory') return d.memoryJobs;
   if (['anomalies', 'files', 'budgets', 'workload', 'runs', 'summaries', 'hooks', 'clips', 'markers',
