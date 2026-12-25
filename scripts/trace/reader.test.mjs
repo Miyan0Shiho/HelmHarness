@@ -665,6 +665,59 @@ test('bounded inspection pages cover every item once and never reveal a later ev
   assert.deepEqual(items.map(i => i.q), Array.from({ length: 500 }, (_, i) => i + 1));
 });
 
+test('a denied draft survives in exact later arguments and a mapped summary only while both versions agree', () => {
+  const b = sample([hit]), events = [];
+  const call = ref(200), approval = ref(201), tool = 'write_file';
+  const proposal = { call, tool, arguments: { version: ref(202), chars: 6 } };
+  const base = { ...b.events[0], modelCallId: null };
+  const add = (kind, fields, ids = {}) => events.push({ ...base, kind, fields, ...ids,
+    traceSeq: events.length + 1, eventId: ref(500 + events.length) });
+  add('journal.link', { type: 'message.assistant', calls: [proposal] });
+  add('journal.link', { type: 'approval.requested', call, approval, tool });
+  add('journal.link', { type: 'approval.resolved', approval, decision: 'denied' });
+  const past = { role: 'assistant', calls: [proposal] };
+  const first = { modelCallId: ref(203) };
+  add('model.requested', { messages: [past] }, first);
+  add('transport.dispatched', { format: 'chat_completions', messages: [past] }, { ...first, dispatchId: ref(204) });
+  const scope = { compactionId: ref(205), purpose: 'summary' };
+  const second = { ...scope, modelCallId: ref(206) };
+  const src = { ...past, historyIndex: 0, rendered: { chars: 18 }, toolArgumentsIncluded: true,
+    argumentRanges: [[10, 16]] };
+  const span = { historyIndex: 0, from: [5, 18], to: [20, 33] };
+  const packed = { role: 'user', content: { version: ref(207), chars: 33 } };
+  add('context.segment', { stage: 'render', sources: [src] }, scope);
+  add('context.segment', { stage: 'segment', spans: [span] }, second);
+  add('model.requested', { messages: [packed] }, second);
+  add('transport.dispatched', { format: 'chat_completions', messages: [packed] }, { ...second, dispatchId: ref(208) });
+  const forwarded = { format: 'chat_completions', messages: [{ role: 'system' }, packed], route: 'replay' };
+  add('transport.forwarded', forwarded, { ...second, dispatchId: ref(208) });
+  const view = (through = events.length) => diagnose({ ...b, events, manifest: { ...b.manifest, through: events.length } }, through);
+  const copies = n => view(n).actions[0].deniedCopies ?? [];
+  assert.deepEqual(copies(3), []);
+  assert.equal(copies(4)[0].boundary, 'projection');
+  assert.deepEqual(copies(), [
+    { q: 1, seq: 5, boundary: 'sdk', form: 'call', index: 0 },
+    { q: 2, seq: 10, boundary: 'forwarded', form: 'summary', index: 1, segment: 7, range: [25, 31] },
+  ]);
+  assert.ok(view().anomalies.some(x => x.code === 'denied_arguments_retained'));
+  forwarded.messages[1] = { ...packed, content: { ...packed.content, version: ref(999) } };
+  assert.equal(copies().length, 1);
+  forwarded.messages[1] = packed;
+  span.from = [11, 18]; span.to = [26, 33];
+  assert.equal(copies().length, 1);
+  span.from = [5, 18]; span.to = [20, 33];
+  src.argumentRanges = [[10, 14]];
+  assert.equal(copies().length, 1);
+  src.argumentRanges = [[10, 16]];
+  events[4].fields.messages = [{ ...past, calls: [{ ...proposal, call: ref(901) }] }];
+  assert.deepEqual(copies().map(v => v.q), [2]);
+  events[2].fields.decision = 'approved';
+  assert.deepEqual(copies(), []);
+  events[2].fields.decision = 'denied';
+  events[0].fields.calls.push(proposal);
+  assert.deepEqual(copies(), []);
+});
+
 test('a replay prefix, paid comparison and orphaned confirmation have separate denominators', () => {
   const b = sample([hit]), events = [];
   for (const [i, route] of ['replay', 'guarded', 'official', 'missing', 'guarded'].entries()) {

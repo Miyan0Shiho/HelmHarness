@@ -50,6 +50,7 @@ export function mount(frame, analyse, matchLocal) {
     missing_arguments: '工具参数缺失', incomplete_arguments: '参数 JSON 残缺', no_finish: '缺少结束原因',
     auto_budget: '预算触发', manual: '手动', mode: '权限模式', prefix: '压缩前缀', retained: '保留尾部',
     denial_conflict: '与拒签冲突', matching_change: '有对应变更', earlier: '更早历史',
+    denied_arguments_retained: '拒签后参数仍在后续输入中',
     removed_before_summary: '进入摘要前被裁剪', denied_argument_only: '唯一出处为被拒提案',
     summary_new_tool_line: '摘要新增工具样式行', summary_transcript_syntax: '摘要仿写了对话记录',
     summary_conflicts_with_denial: '摘要成功提示与拒签冲突', summary_size_inconsistent: '压缩估算不符',
@@ -452,6 +453,11 @@ export function mount(frame, analyse, matchLocal) {
       title('A' + (report.actions.indexOf(a) + 1) + '  /  ' + step(a.step), actionName(a), flag(a.execution), state),
       row(q ? row(qLink(q.q), link(q.delivery.terminal), flag(a.originState)) : a.child ? flag(a.originState) : tag('无法核实发起请求'),
         link(a.seq), tag(a.tool), a.journal != null ? tag('J' + val(a.journal)) : null),
+      a.deniedCopies?.length ? box('拒签后的参数去向',
+        p('下列位置保留了被拒提案的完整参数。拒绝写入后，已有对话历史仍可进入后续步骤。仅构造时不代表已发送，参数出现也不代表动作执行。'),
+        ...a.deniedCopies.map(c => row(qLink(c.q), link(c.seq), flag(c.boundary),
+          '消息 ' + (c.index + 1), c.form === 'call' ? '历史工具参数' :
+            row('摘要材料', link(c.segment), '正文 [' + c.range.join(', ') + ')')))) : null,
       ...report.goals.flatMap(g => g.operations.filter(o => o.proposal === a.seq && o.call === a.call).map(
         o => box('目标工具的实际结果', goalWrite(o), btn('打开目标与轮次', () => go('w', 3), 'link')))),
       ...report.questions.filter(t => t.proposal === a.seq && t.call === a.call).map(t => box('用户询问', pendingView(t))),
@@ -603,6 +609,7 @@ export function mount(frame, analyse, matchLocal) {
       longer_wait_than_execution: '返回至入账超过 30 ms 且超过执行时间的两倍。可检查同批次工具及后处理。',
       unconfirmed_execution: '已进入执行器，但当前尚无返回记录。中断不代表没有副作用。',
       changed_before_throw: '执行报错前已观察到文件变化。再次执行前应核实文件当前版本。',
+      denied_arguments_retained: '检查工具动作中的后续位置。拒签会阻止执行，原提案仍可能随对话历史或压缩材料继续传递。',
       denied_argument_only: '标记在这次投影中的唯一可核查位置是被拒提案的参数。它不能证明执行过。',
     };
     return [title('线索  /  #' + x.seq, tr(x.code)), p(notes[x.code] ?? '这条规则只用于定位，请结合上下游事件核验。'),

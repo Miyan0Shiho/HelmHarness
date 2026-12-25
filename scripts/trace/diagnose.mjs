@@ -520,6 +520,61 @@ function actionsOf(events, reader, requests, scans, hooks) {
   return rows;
 }
 
+// A denial prevents the operation. Check separately whether its exact argument
+// version was carried by later messages or rendered into a compaction request.
+// Only a complete, unambiguous mapping at the observed boundary is evidence.
+function markDeniedCopies(events, requests, actions) {
+  if (!actions.some(a => a.approval === 'denied')) return;
+  const index = group(actions.filter(a => !a.child), a => a.call);
+  const rows = new Map(events.map(e => [e.traceSeq, e]));
+  const segments = events.filter(e => e.kind === 'context.segment');
+  const renders = group(segments.filter(e => e.fields.stage === 'render'), e => e.compactionId);
+  const pieces = group(segments.filter(e => e.fields.stage === 'segment'), e => e.modelCallId);
+  for (const q of requests) {
+    if (q.origin === 'blocked') continue;
+    const request = rows.get(q.seq), observed = rows.get(q.wire ?? q.seq);
+    if (!request || !observed || (q.wire != null && observed.fields.format !== 'chat_completions')) continue;
+    const messages = observed.fields.messages ?? [];
+    const record = (c, position) => {
+      if (!c.call || !c.arguments?.version) return;
+      const matches = (index.get(c.call) ?? []).filter(a => a.seq < q.seq && a.tool === c.tool
+        && a.proposedVersion === c.arguments.version);
+      const a = matches[0];
+      if (matches.length !== 1 || a.approval !== 'denied' || !a.resolved
+        || a.resolved <= a.seq || a.resolved >= q.seq || a.entered) return;
+      (a.deniedCopies ??= []).push({ q: q.q, seq: seq(observed), boundary: q.origin, ...position });
+    };
+    for (const [i, m] of messages.entries()) if (m.role === 'assistant') {
+      for (const c of m.calls ?? []) record(c, { form: 'call', index: i });
+    }
+    if (q.purpose !== 'summary' || !q.compaction || !request.modelCallId) continue;
+    const matching = pieces.get(request.modelCallId) ?? [];
+    const piece = matching[0];
+    if (matching.length !== 1 || piece.compactionId !== q.compaction || seq(piece) >= q.seq) continue;
+    const original = request.fields.messages, message = original?.[0]?.content;
+    if (original?.length !== 1 || original[0].role !== 'user' || !message?.version) continue;
+    const dest = messages.map((m, i) => m.role === 'user' && eq(m.content?.version, message.version)
+      && m.content.chars === message.chars ? i : -1).filter(i => i >= 0);
+    if (dest.length !== 1) continue;
+    const source = group((renders.get(q.compaction) ?? []).filter(e => seq(e) < seq(piece))
+      .flatMap(e => e.fields.sources ?? []), s => s.historyIndex);
+    for (const span of piece.fields.spans ?? []) {
+      const options = source.get(span.historyIndex) ?? [];
+      const src = options[0];
+      if (options.length !== 1 || src.role !== 'assistant' || !src.toolArgumentsIncluded) continue;
+      const [from, until] = span.from ?? [], [to, limit] = span.to ?? [];
+      if (![from, until, to, limit, message.chars, src.rendered?.chars].every(Number.isSafeInteger)
+        || from < 0 || until > src.rendered.chars || to < 0 || limit > message.chars || until - from !== limit - to) continue;
+      for (const [i, c] of (src.calls ?? []).entries()) {
+        const [a, b] = src.argumentRanges?.[i] ?? [];
+        if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < from || b > until || b <= a
+          || b - a !== c.arguments?.chars) continue;
+        record(c, { form: 'summary', index: dest[0], segment: seq(piece), range: [to + a - from, to + b - from] });
+      }
+    }
+  }
+}
+
 function summariesOf(events, reader, requests, scans, lookup, actions) {
   const groups = group(events, r => r.compactionId);
   const clips = [], argumentOnly = [], rolling = [], summaries = [];
@@ -982,6 +1037,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const { requests, scans, lookup, detached } = makeRequests(boundariesSeen, reader);
   const hooks = hookRuns(events);
   const actions = actionsOf(events, reader, requests, scans, hooks);
+  markDeniedCopies(events, requests, actions);
   const { summaries, clips, argumentOnly, rolling } = summariesOf(events, reader, requests, scans, lookup, actions);
   const markers = markerHistory(reader, requests, scans, clips, actions, summaries);
   const totals = accounting(boundariesSeen, bundle.overview, partial);
@@ -1173,6 +1229,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     if (a.child && a.changes.length && a.parentError === true)
       flag('parent_failed_after_effect', a.parentReceipt, [a.seq, a.resolved, ...a.changes.map(c => c.seq)]);
     if (a.approval === 'denied' && a.entered) flag('denied_but_entered', a.entered, [a.resolved]);
+    if (a.deniedCopies?.length) flag('denied_arguments_retained', a.deniedCopies[0].seq, [a.seq, a.resolved]);
     if (a.execution === 'threw' && a.changes.length) flag('changed_before_throw', a.changes[0].seq, [a.entered, a.returned]);
     if (a.execution === 'no_return') flag('unconfirmed_execution', a.entered, [a.observedAt]);
     if (a.returnToJournalMs > 30 && a.returnToJournalMs > a.elapsedMs * 2)
