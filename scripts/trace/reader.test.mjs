@@ -554,3 +554,33 @@ test('archive cursor and seal span nonconsecutive sequences and reject incomplet
     await assert.rejects(collectTraceArchive(data.overview, part, AbortSignal.abort()));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('same path alone cannot verify the last file, reveal a later change or turn an excerpt into a whole read', () => {
+  const b = sample(Array(5).fill(miss), []);
+  const [change, proposal, start, end, receipt] = b.events;
+  const call = ref(91), tool = 'read_file';
+  change.kind = 'tool.effect';
+  change.fields = { stage: 'changed', path: miss, afterVersion: ref(96), bytes: 10 };
+  proposal.kind = 'journal.link';
+  proposal.fields = { type: 'message.assistant', calls: [{ call, tool, arguments: miss }] };
+  start.kind = 'tool.executing';
+  start.fields = { call, tool, path: miss };
+  end.kind = 'tool.returned';
+  end.fields = { call, tool, outcome: 'returned', rawResult: hit };
+  receipt.kind = 'journal.link';
+  receipt.fields = { type: 'tool.finished', call, content: miss, error: false };
+  const checks = through => diagnose(b, through).files[0].versions[0].readbacks;
+  assert.deepEqual(checks(start.traceSeq), []);
+  assert.equal(checks()[0].same, null);
+  end.fields.read = { path: miss, fileVersion: ref(96), bytes: 10, exactUtf8: true, lines: 3, start: 0, end: 1,
+    selectedChars: 4, returnedChars: 4 };
+  assert.equal(checks()[0].same, true);
+  assert.equal(checks()[0].coverage, 'selection');
+  assert.equal(checks()[0].receiptPreserved, false);
+  end.fields.read.fileVersion = ref(97);
+  assert.equal(checks()[0].same, false);
+  assert.ok(diagnose(b).anomalies.some(a => a.code === 'readback_changed'));
+  assert.ok(!diagnose(b, start.traceSeq).anomalies.some(a => a.code === 'readback_changed'));
+  end.fields.read.returnedChars = 10;
+  assert.equal(checks()[0].coverage, 'unknown');
+});

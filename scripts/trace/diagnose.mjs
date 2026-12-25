@@ -390,6 +390,17 @@ function hookRuns(events) {
   return rows.sort((a, b) => a.seq - b.seq);
 }
 
+function readCoverage(v) {
+  if (!v?.fileVersion || !v.path?.version || typeof v.exactUtf8 !== 'boolean'
+    || ![v.lines, v.start, v.end, v.bytes, v.returnedChars, v.selectedChars].every(x => Number.isSafeInteger(x) && x >= 0)
+    || v.lines < 1 || v.end < v.start || v.end > v.lines || v.selectedChars < v.returnedChars
+    || v.start === v.end && (v.end !== v.lines || v.selectedChars !== 0)) return null;
+  const coverage = v.start === v.lines ? 'past_end' : v.returnedChars < v.selectedChars ? 'clipped'
+    : v.start > 0 || v.end < v.lines ? 'selection' : !v.exactUtf8 ? 'lossy' : 'whole';
+  return { pathId: v.path.version, version: v.fileVersion, coverage, bytes: v.bytes, exactUtf8: v.exactUtf8,
+    lines: v.lines, start: v.start, end: v.end, selectedChars: v.selectedChars, returnedChars: v.returnedChars };
+}
+
 function actionsOf(events, reader, requests, scans, hooks) {
   const byHook = group(hooks, h => h.call ? key(h.run, h.call) : null);
   const byCall = group(events, row => row.fields.call ? key(row.runId, row.fields.call) : null);
@@ -466,6 +477,8 @@ function actionsOf(events, reader, requests, scans, hooks) {
       observedAt: seq(delivered), journalResult: delivered?.journalSeq, receipt: receipt.source,
       error: receipt.error ?? null, responseTags: reader.tags(receipt.content), content: receipt.content?.version,
       bytes: receipt.content?.bytes, rawBytes: returned.rawResult?.bytes,
+      read: p.tool === 'read_file' && !conflict && start && end && seq(start) < seq(end) && returned.outcome === 'returned'
+        ? readCoverage(returned.read) : null,
       rawEqualsReceipt: returned.rawResult && receipt.content ? eq(returned.rawResult.version, receipt.content.version) : null,
       nextMatchedMarkerQ: next?.q ?? null, nextReceiptQ: exact?.q ?? null, nextReceiptBoundary: exact?.origin ?? null,
       elapsedMs: returned.elapsedMs ?? null,
@@ -756,8 +769,8 @@ function workload(requests, detached, actions, repeats, budgets, runs, totals, o
   };
 }
 
-// Individual writes survive overwrites. A read in between is a path-level
-// observation only. The content may be an excerpt or an externally modified version.
+// Link an observation only to an earlier recorded change on the same path.
+// Version equality, visible extent and subsequent input are independent facts.
 function fileHistory(actions, restores, requests, effects) {
   const history = [];
   const owners = group(actions.flatMap(a => a.changes.map(change => ({ action: a, change }))), c => c.change.seq);
@@ -779,6 +792,18 @@ function fileHistory(actions, restores, requests, effects) {
         interveningReads: reads.map(a => ({ receipt: a.observedAt, nextInput: a.nextReceiptQ,
           beforeProposal: !!source && !!a.nextReceiptQ && requests[a.nextReceiptQ - 1]?.seq < source.seq })) });
       prior = change;
+    }
+    for (const [i, v] of versions.entries()) {
+      const upper = versions[i + 1]?.seq ?? Infinity;
+      v.readbacks = actions.filter(a => a.tool === 'read_file' && (a.read?.pathId ?? a.pathId) === pathId
+        && a.entered > v.seq && a.returned && a.returned < upper && a.execution === 'returned').map(a => {
+        const same = a.read?.version && v.after ? a.read.version === v.after : null;
+        const delivered = a.error === false && a.rawEqualsReceipt === true;
+        return { returned: a.returned, receipt: a.observedAt, same, coverage: a.read?.coverage ?? 'unknown',
+          source: a.read?.version ?? null, receiptPreserved: delivered,
+          nextInput: delivered ? a.nextReceiptQ : null, boundary: delivered ? a.nextReceiptBoundary : null,
+          afterRestore: restores.some(r => r.entry && ids.has(r.entry) && r.seq > v.seq && r.seq < a.entered) };
+      });
     }
     history.push({ pathId, labels: uniq(groupActions.flatMap(a => a.path)), versions,
       restores: restores.filter(r => r.entry && ids.has(r.entry)).map(r => r.seq) });
@@ -1025,7 +1050,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const load = workload(requests, detached, actions, repeats, budgets, runs, totals, bundle.overview, partial);
   const files = fileHistory(actions, restores, requests, effects);
   const anomalies = [];
-  const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)) });
+  const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)).sort((a, b) => a - b) });
   for (const goal of goals) {
     for (const item of goal.operations) if (item.code === 'GOAL_REVISION_CONFLICT') {
       flag('goal_revision_conflict', item.seq, [item.submission, item.snapshot, item.proposal, item.receipt]);
@@ -1065,6 +1090,8 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   for (const a of detached) flag('unlinked_attempt', a.first, a.events.slice(1));
   for (const file of files) for (const [i, v] of file.versions.entries()) {
     if (v.proposal == null) flag('unlinked_effect', v.seq);
+    for (const r of v.readbacks) if (r.same === false && !r.afterRestore)
+      flag('readback_changed', r.returned, [v.seq, r.receipt]);
     if (v.sameBytesDifferentVersion) flag('same_size_new_version', v.seq, [file.versions[i - 1].seq, v.approval]);
     if (v.continuous === false && !file.restores.some(seq => seq > file.versions[i - 1].seq && seq < v.seq))
       flag('version_discontinuity', v.seq, [file.versions[i - 1].seq]);

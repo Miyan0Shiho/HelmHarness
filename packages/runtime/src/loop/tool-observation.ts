@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { observe, type DiagnosticPort, type TraceScope } from '../diagnostics.js';
 import type { JsonValue } from '../domain/json.js';
 import type { ToolCall } from '../domain/messages.js';
-import type { PreparedToolCall, ToolResult } from '../ports/tools.js';
+import type { PreparedToolCall, ToolExecutionContext, ToolResult } from '../ports/tools.js';
 
 function fileInput(e: import('../diagnostics.js').EvidenceEncoder, name: string, input: JsonValue) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
@@ -24,8 +24,10 @@ function fileInput(e: import('../diagnostics.js').EvidenceEncoder, name: string,
   };
 }
 
+type ReadSnapshot = Parameters<NonNullable<ToolExecutionContext['onFileRead']>>[0];
 interface ClockMarks {
   start: number;
+  read?: ReadSnapshot | null;
   returned?: number;
   ready?: number;
   elapsedMs?: number;
@@ -87,6 +89,16 @@ export class ToolObservation {
     this.#marks.set(call.id, { start: performance.now(), ...(batch ? { batch } : {}) });
   }
 
+  fileRead(call: ToolCall): ToolExecutionContext['onFileRead'] {
+    if (!this.#port || call.name !== 'read_file') return;
+    return input => {
+      const mark = this.#marks.get(call.id);
+      if (!mark || mark.returned !== undefined) return;
+      // Multiple buffers for the same call cannot prove a unique version.
+      mark.read = mark.read === undefined ? input : null;
+    };
+  }
+
   returned(call: ToolCall, result: ToolResult | null, aborted: boolean): void {
     const mark = this.#marks.get(call.id);
     if (!mark || mark.returned !== undefined) return;
@@ -98,6 +110,12 @@ export class ToolObservation {
       startMs: mono(mark.start), endMs: mono(mark.returned), elapsedMs: mark.elapsedMs ?? null,
       aborted, outcome: result === null ? 'threw' : result.isError ? 'error' : 'returned',
       rawResult: result ? e.text('result', result.content) : null,
+      ...(mark.read && result && !result.isError ? { read: {
+        path: e.text('path', mark.read.relativePath.replaceAll('\\', '/')),
+        fileVersion: e.ref(mark.read.sha256), bytes: mark.read.bytes, exactUtf8: mark.read.exactUtf8,
+        lines: mark.read.lines, start: mark.read.start, end: mark.read.end,
+        selectedChars: mark.read.selectedChars, returnedChars: mark.read.returnedChars,
+      } } : {}),
       blocks: result?.contentBlocks?.length ?? 0, structured: result?.structuredContent !== undefined,
       externalEffect: 'unknown',
     }));

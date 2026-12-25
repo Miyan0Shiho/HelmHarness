@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants, closeSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -865,7 +865,7 @@ export class LocalToolRegistry implements ToolRegistry {
         case 'list':
           return this.#list(this.#recheckSource(state));
         case 'read_file':
-          return this.#read(this.#recheckSource(state), state.offset, state.limit);
+          return this.#read(this.#recheckSource(state), state.offset, state.limit, context.onFileRead);
         case 'write_file':
           return this.#write(this.#recheckSource(state), state.content);
         case 'shell':
@@ -1376,7 +1376,7 @@ export class LocalToolRegistry implements ToolRegistry {
     return { content: lines.join('\n'), isError: false };
   }
 
-  #read(canonical: string, offset: number, limit: number): ToolResult {
+  #read(canonical: string, offset: number, limit: number, onRead: ToolExecutionContext['onFileRead']): ToolResult {
     let buffer: Buffer;
     let descriptor: number | null = null;
     try {
@@ -1405,7 +1405,21 @@ export class LocalToolRegistry implements ToolRegistry {
     }
     const text = buffer.toString('utf8');
     const lines = text.split('\n');
+    // No second filesystem read. Measure exactly the adapter input and how
+    // much of its decoded text made it past line selection and the char cap.
+    const measure = (count: number, chars: number) => {
+      if (!onRead) return;
+      try {
+        const start = Math.min(offset, lines.length);
+        onRead({
+          relativePath: this.#guard.relativePath(canonical), sha256: createHash('sha256').update(buffer).digest('hex'),
+          bytes: buffer.length, exactUtf8: buffer.equals(Buffer.from(text)), lines: lines.length,
+          start, end: start + count, selectedChars: chars, returnedChars: Math.min(chars, MAX_READ_CHARS),
+        });
+      } catch { /* A failed observation must not change the tool result. */ }
+    };
     if (offset >= lines.length) {
+      measure(0, 0);
       return {
         content: this.#guard.relativePath(canonical) + ': offset ' + offset + ' is past the end (' + lines.length + ' lines).',
         isError: false,
@@ -1413,6 +1427,7 @@ export class LocalToolRegistry implements ToolRegistry {
     }
     const selected = lines.slice(offset, offset + limit);
     let body = selected.join('\n');
+    measure(selected.length, body.length);
     if (body.length > MAX_READ_CHARS) {
       body = body.slice(0, MAX_READ_CHARS) + '\n... (output truncated)';
     }

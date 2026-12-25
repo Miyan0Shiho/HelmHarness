@@ -87,7 +87,7 @@ export function mount(frame, analyse) {
     'transport.dispatched': 'SDK 派发', 'transport.forwarded': '守卫转发', 'transport.headers': '收到响应头',
     answer_matched: '终态与业务消息一致', answer_differs: '终态与业务消息不同',
     no_valid_end: '未见有效终态', unconfirmed_answer: '未见对应的有效终态', no_journal_answer: '未见助手消息入库',
-    read_after_change: '写入前后读回不同', changed_receipt: '同一读取参数返回不同内容',
+    readback_changed: '读回版本不同', read_after_change: '写入前后读回不同', changed_receipt: '同一读取参数返回不同内容',
     same_size_new_version: '大小相同的不同文件版本', version_discontinuity: '写入前版本不连续',
     clock_regression: '时钟顺序异常', awaiting_approval: '等待审批',
     'provider.progress': '流片段快照', first_content: '首次正文', first_tool: '首次工具片段', first_opaque: '首个非正文片段',
@@ -384,6 +384,9 @@ export function mount(frame, analyse) {
       box('工具回执', row(a.observedAt ? link(a.observedAt) : tag('待确认'), a.receipt ? tag(tr(a.receipt)) : null,
         a.error == null ? null : tag(a.error ? '错误回执' : '正常回执', a.error ? 'red' : 'green')),
         rawContent ? referenced(rawContent, '原始结果') : null, receipt ? referenced(receipt, '交付结果') : null,
+        a.read ? line('源文件', row(tag(readLabel(a.read.coverage)), bytes(a.read.bytes), '共 ' + fmt(a.read.lines) + ' 行',
+          '选取 [' + a.read.start + ', ' + a.read.end + ') 行，正文返回 ' + fmt(a.read.returnedChars) + ' / ' + fmt(a.read.selectedChars) + ' 字符',
+          !a.read.exactUtf8 ? tag('解码有损', 'amber') : null)) : null,
         a.rawEqualsReceipt == null ? null : p(a.rawEqualsReceipt ? '原始结果和交付版本一致。' : '工具返回和实际交付的版本不同。'),
         a.nextReceiptQ ? line('原样再现', row(qLink(a.nextReceiptQ), flag(a.nextReceiptBoundary))) :
           p('当前未找到调用 ID 与回执版本均一致的后续输入。'),
@@ -487,6 +490,7 @@ export function mount(frame, analyse) {
       forwarding_conflict: '转发层声明与实际观测的差异不相符。',
       answer_differs: '同一请求的终态与入库助手消息存在差异。已停止按时间或步号匹配提案，请对照两条事件。',
       changed_receipt: '两次已执行的读取，准备后的参数与路径相同，工具回执不同。期间没有匹配的文件变更记录。不能据此判断谁改了文件。',
+      readback_changed: '读取到的原始字节版本与最近一次观测到的写入版本不同。仅凭版本无法判定改动人。',
       read_after_change: '同一路径、相同参数在文件变更前后产生了不同的回执。回执可能是节选，不能由此证明全部内容。',
       unlinked_effect: '记录到了文件版本变化，当前证据中缺少唯一对应的提案。请勿据此推断审批、变更原因或操作者。',
       unlinked_attempt: '可核查的请求或适配器入口缺失。保留已有用量、派发或终态，不补造请求次数。',
@@ -540,6 +544,9 @@ export function mount(frame, analyse) {
       raw(w),
     ];
   }
+  function readLabel(scope) {
+    return ({ whole: '全文', selection: '部分行', past_end: '超出末尾', clipped: '字符截断', lossy: '解码有损' })[scope] ?? '读取范围未知';
+  }
   function fileOverview() {
     const measured = report.workload.reads;
     const write = version => {
@@ -551,6 +558,9 @@ export function mount(frame, analyse) {
         version.continuous === false ? tag('与上一版不连续', 'amber') : null,
         version.matchesProposal != null ? tag(version.matchesProposal ? '与拟写版本相同' : '与拟写版本不同',
           version.matchesProposal ? 'green' : 'red') : null,
+        ...(version.readbacks ?? []).map(r => line('写后读取', row(link(r.returned),
+          r.same === null ? tag('版本未知') : tag(r.same ? '与该版本一致' : '版本不同', r.same ? 'green' : 'amber'),
+          tag(readLabel(r.coverage)), r.afterRestore ? tag('中途有恢复') : null, r.nextInput ? qLink(r.nextInput) : null))),
         ...version.interveningReads.map(r => line('其间读取', row(link(r.receipt), r.nextInput ? qLink(r.nextInput) : null,
           r.beforeProposal ? tag('回执先于新提案进入输入') : null))),
         row(version.originQ ? row('来源', qLink(version.originQ)) : null,

@@ -443,6 +443,24 @@ function compareCase(id, label, d, c, bundle) {
         [1, actions[0].seq, actions[0].observedAt, cancelled ? null : 2]);
       check('hidden reply', !JSON.stringify(bundle).includes('WITHHELD_FREE_TEXT_297'));
     }
+  } else if (label === 'readback-version') {
+    check('calls', q.length, c.calls);
+    check('all receipt sizes', actions.map(a => a.rawBytes), c.lengths);
+    const reads = actions.slice(1);
+    check('read scope', reads.map(a => a.read.coverage), ['whole', 'selection', 'selection', 'past_end', 'lossy', 'clipped', 'whole']);
+    check('same partial receipt', reads[1].content, reads[2].content);
+    check('same size', reads[1].read.bytes, c.bytes);
+    check('unchanged size', reads[2].read.bytes, c.bytes);
+    check('different sources', reads[1].read.version !== reads[2].read.version);
+    check('read-back chain', d.files[0].versions[0].readbacks.map(r => r.same), c.same);
+    check('receipts reach input', d.files[0].versions[0].readbacks.map(r => r.nextInput), [3, 4, 5, 6, 9]);
+    check('no invented change actor', d.files[0].versions.length, 1);
+    check('hidden changes', d.anomalies.filter(a => a.code === 'readback_changed').map(a => a.seq), [reads[2].returned, reads[3].returned]);
+    check('line coverage', reads[1].read.end, 1);
+    check('empty range', reads[3].read.returnedChars, 0);
+    check('lossy', reads[4].read.exactUtf8, false);
+    check('character limit', [reads[5].read.returnedChars, reads[5].read.selectedChars], [200000, 200023]);
+    check('hidden line never appears', q.every(r => !r.visible.includes('REGION-A74')));
   } else if (label.startsWith('nested-')) {
     check('no gaps', d.gaps, []);
     check('one model proposal', n.modelProposals, 1);

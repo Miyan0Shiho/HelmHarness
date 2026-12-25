@@ -1348,6 +1348,7 @@ export class AgentRuntime {
           sessionId: run.sessionId,
           toolCallId: item.call.id,
           signal: run.abort.signal,
+          onFileRead: timing.fileRead(item.call),
           onProgress: chunk => {
             if (run.stopRequested || run.terminal || !chunk.text) return;
             void this.appendRunEvent(run, {
@@ -1676,7 +1677,9 @@ export class AgentRuntime {
     let result: ToolResult;
     timing.start(prepared, effectiveInput, approvalId);
     try {
-      result = await this.tools.execute(prepared, { runId: run.runId, sessionId: run.sessionId, toolCallId: call.id, signal });
+      result = await this.tools.execute(prepared, {
+        runId: run.runId, sessionId: run.sessionId, toolCallId: call.id, signal, onFileRead: timing.fileRead(call),
+      });
       timing.returned(call, result, signal.aborted);
       result = normalizeToolResult(name, result);
     } catch (error) {

@@ -48,7 +48,7 @@ function run(name, args, analyse = false) {
 
 console.log('Offline evidence directory ' + root);
 run('reader', ['--test', join(code, 'reader.test.mjs')]);
-for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission', 'loss', 'release', 'hooks', 'memory', 'children', 'interactions']) {
+for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission', 'loss', 'release', 'hooks', 'memory', 'children', 'interactions', 'readback']) {
   run(script, [join(repo, 'scripts', 'eval', 'audit-' + script + '.ts'), '--trace-dir=' + captures,
     ...(script === 'handover' && packets ? ['--packets=' + resolve(packets)] : [])]);
 }
@@ -63,7 +63,7 @@ console.log('Sealed before checking labels ' + stamp.seal);
 run('compare', [join(repo, 'scripts', 'eval', 'verify-trace.mjs'), captures, sealed, checks, '--seal=' + stamp.seal]);
 const verdict = JSON.parse(readFileSync(checks));
 const labels = [
-  'release-standard', 'release-pressure', 'release-extended',
+  'release-standard', 'release-pressure', 'release-extended', 'readback-version',
   ...['advice', 'refresh', 'stale', 'budget', 'pause', 'retry', 'blocked', 'answered', 'partial', 'dismiss', 'cancel', 'invalid']
     .map(n => 'control-' + n),
   ...['filtered', 'mixed', 'failed', 'invalid', 'timeout'].map(n => 'nested-' + n),

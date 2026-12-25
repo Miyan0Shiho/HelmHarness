@@ -34,6 +34,13 @@ export interface ToolExecutionContext {
   readonly signal: AbortSignal;
   /** Optional streaming progress callback for live shell output or long-running tools. */
   readonly onProgress?: ((chunk: ToolProgressChunk) => void) | undefined;
+  /** Optional observation of the exact buffer used by the built-in reader.
+   * The digest stays local to the adapter boundary, outside ToolResult. */
+  readonly onFileRead?: ((snapshot: {
+    readonly relativePath: string; readonly sha256: string; readonly bytes: number;
+    readonly lines: number; readonly start: number; readonly end: number;
+    readonly selectedChars: number; readonly returnedChars: number; readonly exactUtf8: boolean;
+  }) => void) | undefined;
   /** Runtime-owned dispatch for programmatic calls; adapters must never bypass it. */
   readonly invokeTool?: (name: string, input: JsonValue, options?: { readonly signal?: AbortSignal }) => Promise<ToolResult>;
 }
