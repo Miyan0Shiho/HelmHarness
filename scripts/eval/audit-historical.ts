@@ -15,6 +15,7 @@ import { tasksFor } from './harness-bench.ts';
 import { toolsFor } from './cases.ts';
 import { Budget, guardedProvider, type Call } from './transport.ts';
 import { fixture, idle, openHost } from './run-case.ts';
+import { archivedPrompt } from './archived-instructions.ts';
 import { buildTrace } from './trace.ts';
 import { saveTrace } from './trace-fixtures.ts';
 
@@ -119,7 +120,7 @@ async function exercise(task: Task, historical: Guest, contrast: Contrast) {
   const decisions = { approvals: 0, denials: 0, unexpected: 0 };
   let snapshot: TraceBundle | undefined;
   try {
-    const host = await openHost(dir, provider, task, budget.taskLimit, false, budget.profile.outputTokens, { review });
+    const host = await openHost(dir, provider, task, budget.taskLimit, false, budget.profile.outputTokens, { review }, archivedPrompt(dir.workspace));
     try {
       const { service } = host;
       await service.createSession({ sessionId, title: task.id });

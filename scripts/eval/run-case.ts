@@ -41,7 +41,8 @@ export function fixture(task: Exercise) {
 
 export async function openHost(dir: ReturnType<typeof fixture>, provider: Provider, task: Exercise,
     maxSteps: number, full = false, outputTokens: number = limits.outputTokens,
-    trace?: import('../../apps/server/src/observability/trace-store.ts').TraceOptions) {
+    trace?: import('../../apps/server/src/observability/trace-store.ts').TraceOptions,
+    historicalPrompt?: string) {
   const { workspace, dataDir } = dir;
   const db = await openHarnessStore({ dataDir });
   try {
@@ -54,6 +55,7 @@ export async function openHost(dir: ReturnType<typeof fixture>, provider: Provid
       ...(full ? {} : { toolAllowlist: toolsFor(task) }),
       runtimeConfig: {
         maxSteps, maxProviderRetries: 0,
+        ...(historicalPrompt ? { systemPrompt: historicalPrompt, calibrateInputTokens: false } : {}),
         compaction: { minPrefixTokens: 1, minRecentMessages: 0, targetRecentTokens: 0 },
       },
       memory: {

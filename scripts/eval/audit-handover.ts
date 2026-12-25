@@ -4,6 +4,7 @@
  * decisions, summary planning, checkpoints and database reopen are real.
  */
 import assert from 'node:assert/strict';
+import { archivedPrompt, archivedSummary } from './archived-instructions.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -118,7 +119,8 @@ async function exercise(packet: PublicSample, name: string, denyUpdate: boolean,
       executionPolicy: { network: 'off', mode: 'full-access' }, toolAllowlist: toolNames,
       // Historical packets were generated with a hard prefix cap. Preserve that experiment.
       trace: { review }, runtimeConfig: { maxSteps: 8, maxProviderRetries: 0,
-        ...(!fit ? { compaction: { maxToolResultChars: 2000 } } : {}) },
+        systemPrompt: archivedPrompt(workspace), calibrateInputTokens: false,
+        compaction: { summaryInstructions: archivedSummary, ...(!fit ? { maxToolResultChars: 2000 } : {}) } },
       memory: { initialConfig: { enabled: true, use: true, generate: false }, environment: {}, modelFactory: () => null },
       providerFactory: () => ({ id: 'deepseek-chat-completions', stream(req, options) { return phase.stream(req, options); } }),
     });
