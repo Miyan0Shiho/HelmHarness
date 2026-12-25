@@ -48,7 +48,7 @@ function run(name, args, analyse = false) {
 
 console.log('Offline evidence directory ' + root);
 run('reader', ['--test', join(code, 'reader.test.mjs')]);
-for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission', 'loss', 'release', 'hooks', 'memory', 'children']) {
+for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission', 'loss', 'release', 'hooks', 'memory', 'children', 'interactions']) {
   run(script, [join(repo, 'scripts', 'eval', 'audit-' + script + '.ts'), '--trace-dir=' + captures,
     ...(script === 'handover' && packets ? ['--packets=' + resolve(packets)] : [])]);
 }
@@ -64,6 +64,8 @@ run('compare', [join(repo, 'scripts', 'eval', 'verify-trace.mjs'), captures, sea
 const verdict = JSON.parse(readFileSync(checks));
 const labels = [
   'release-standard', 'release-pressure', 'release-extended',
+  ...['advice', 'refresh', 'stale', 'budget', 'pause', 'retry', 'blocked', 'answered', 'partial', 'dismiss', 'cancel', 'invalid']
+    .map(n => 'control-' + n),
   ...['filtered', 'mixed', 'failed', 'invalid', 'timeout'].map(n => 'nested-' + n),
   ...['present', 'withdraw', 'during', 'erase', 'invalid', 'length', 'change', 'retained']
     .flatMap(n => ['merge-' + n, 'memo-' + n]),

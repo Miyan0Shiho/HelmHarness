@@ -452,3 +452,53 @@ test('a programmatic call cannot be matched to a parent only by its step or tool
   start.runId = ref(365);
   assert.equal(diagnose(b).actions[1].parentProposal, null);
 });
+
+function controlRows(rows, limit = rows.length) {
+  const base = sample([hit]);
+  const events = rows.map((fields, i) => ({ traceSeq: i + 1, kind: 'control.changed', runId: ref(10), fields }));
+  return diagnose({ ...base, events, manifest: { ...base.manifest, through: rows.length } }, limit);
+}
+
+test('a visible run finish cannot prove a goal write, and a version conflict is not visible early', () => {
+  const goal = ref(200);
+  const rows = [
+    { control: 'goal', goal, revision: 1, status: 'active', remaining: 1 },
+    { control: 'goal_driver', goal, action: 'continuation-submitted', round: 1, basisRevision: 1, revisionInPrompt: 1 },
+    { control: 'goal', goal, revision: 2, status: 'active', remaining: 0 },
+    { control: 'goal_tool', goal, action: 'complete', expected: 1, revision: 2, code: 'GOAL_REVISION_CONFLICT' },
+    { control: 'goal_driver', goal, action: 'round-finished', status: 'completed', round: 1 },
+    { control: 'goal_driver', goal, action: 'budget-exhausted' },
+  ];
+  const early = controlRows(rows, 3);
+  assert.equal(early.goals[0].operations.length, 0);
+  assert.equal(early.goals[0].rounds[0].end, null);
+  assert.equal(early.anomalies.length, 0);
+  const d = controlRows(rows);
+  assert.equal(d.goals[0].status, 'active');
+  assert.equal(d.goals[0].rounds[0].outcome, 'completed');
+  assert.equal(d.goals[0].operations[0].matchesPromptRevision, true);
+  assert.equal(d.goals[0].operations[0].snapshot, 3);
+  assert.deepEqual(d.anomalies.map(a => a.code), ['goal_revision_conflict', 'goal_budget_exhausted']);
+  const old = controlRows(rows.map(({ revisionInPrompt, ...f }) => f));
+  assert.equal(old.goals[0].operations[0].matchesPromptRevision, null);
+  assert.equal(old.goals[0].rounds[0].promptFormat, 'unknown');
+});
+
+test('question submissions, actual answers, orphaned replies and missing legacy counts stay distinct', () => {
+  const base = { question: ref(1), control: 'question', count: 2, call: ref(2) };
+  const asked = { ...base, stage: 'asked' };
+  const rejected = { ...base, stage: 'rejected', reason: 'unknown_item' };
+  const old = { ...base, stage: 'resolved', answers: 2, action: 'answer' };
+  const end = { ...old, filled: 1, waitMs: 57 };
+  const current = controlRows([asked, rejected, end]);
+  assert.equal(current.questions[0].filled, 1);
+  assert.equal(current.questions[0].waitMs, 57);
+  assert.deepEqual(current.anomalies.map(a => a.code), ['question_reply_rejected', 'question_partly_answered']);
+  const early = controlRows([asked, rejected, end], 2);
+  assert.equal(early.questions[0].state, 'pending');
+  assert.equal(early.questions[0].end, null);
+  assert.equal(early.questions[0].filled, null);
+  assert.equal(controlRows([asked, old]).questions[0].filled, null);
+  assert.equal(controlRows([end]).questions[0].state, 'unlinked');
+  assert.equal(controlRows([asked, end, end]).questions[0].state, 'conflict');
+});

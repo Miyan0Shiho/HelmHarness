@@ -61,6 +61,13 @@ export function mount(frame, analyse) {
     parent_failed_after_effect: '父工具报错前子项已写盘', parent_unknown: '父项未知', programmatic: '由工具发起',
     'memory.updated': '记忆写回', 'hook.routed': 'Hook 匹配', 'hook.started': 'Hook 启动尝试', 'hook.finished': 'Hook 结束',
     memory_withdrawn_committed: '笔记撤回后仍写回', memory_update_overstated: '未写回却报告成功',
+    goal_revision_conflict: '目标版本冲突', goal_budget_exhausted: '目标续行额度用完', goal_retry_scheduled: '续行调度重试',
+    question_reply_rejected: '回复未被接收', question_reply_mismatch: '回复与问题不匹配',
+    question_partly_answered: '部分问题已答', unlinked_question: '问题事件不完整',
+    'budget-exhausted': '续行轮次用尽', 'retry-scheduled': '计划重试', 'continuation-submitted': '自动续行已提交',
+    'round-finished': '本轮结束', automation: '自动提交', paused: '已暂停', armed: '已启用', disarmed: '已停用',
+    dismiss: '已跳过', unlinked: '缺少起始记录', unknown_item: '问题编号不匹配',
+    duplicate_item: '问题编号重复', empty_answer: '答案为空', invalid_choice: '选项不匹配',
     memory_superseded: '旧结果被丢弃', memory_failure: '记忆处理失败', unlinked_memory: '记忆结果缺请求',
     stale_memory_selected: '选入了失效摘要', stale_memory_withheld: '暂停使用失效摘要',
     inputs_changed: '输入来源已改变', ownership_lost: '写回时任务归属已变', source_missing: '来源已缺失',
@@ -351,6 +358,9 @@ export function mount(frame, analyse) {
       title('A' + (report.actions.indexOf(a) + 1) + '  /  ' + step(a.step), actionName(a), flag(a.execution), state),
       row(q ? row(qLink(q.q), link(q.delivery.terminal), flag(a.originState)) : a.child ? flag(a.originState) : tag('无法核实发起请求'),
         link(a.seq), tag(a.tool), a.journal != null ? tag('J' + val(a.journal)) : null),
+      ...report.goals.flatMap(g => g.operations.filter(o => o.proposal === a.seq && o.call === a.call).map(
+        o => box('目标工具的实际结果', goalWrite(o), btn('打开目标与轮次', () => go('w', 3), 'link')))),
+      ...report.questions.filter(t => t.proposal === a.seq && t.call === a.call).map(t => box('用户询问', pendingView(t))),
       parent ? box('由父工具发起', row(actionLink(parent), link(a.parentEntry), a.rootQ ? qLink(a.rootQ) : null),
         a.parentReceipt ? row('父工具回执', link(a.parentReceipt), a.parentNextQ ? qLink(a.parentNextQ) : null) : null,
         p('子调用回执交给父工具。下一次请求里有父工具结果，不能证明里面包含原始子调用内容。')) : null,
@@ -456,6 +466,13 @@ export function mount(frame, analyse) {
       unlinked_child: '子调用没有可靠的父工具入口。缺明确信息时不猜测由哪个模型请求发起。',
       memory_withdrawn_committed: '同一匿名笔记在整理请求与写回之间撤回，写回记录仍将它列作输入。请核对下一次选取，不能仅由输入判断摘要包含了什么。',
       memory_update_overstated: '任务报告已更新，存储结果没有成功写入。请核对任务归属和输入版本。',
+      goal_revision_conflict: '条件写入的预期版本与存储版本不同。回查续行提示和最新 get_goal，先核查已有进度，再决定怎样更新。',
+      goal_budget_exhausted: '控制器已用完这一时点的续行次数。即使这轮运行正常结束，也要另外核查持久目标是否完成。',
+      goal_retry_scheduled: '目标控制器计划重试。只有后续新运行能证明实际续行。它与单个请求的网络重试分开统计。',
+      question_reply_rejected: '回答未被接收，后续仍需检查是否有有效提交、取消或跳过。',
+      question_reply_mismatch: '提交的条目没有唯一对应，或都为空。核对真正交给工具的回答。',
+      question_partly_answered: '提交了部分回答。保留的空项不能作为用户已确认的依据。',
+      unlinked_question: '无法把问答事件唯一配对。不能由零条开始记录推断从未询问。',
       memory_superseded: '整理期间输入或任务归属有变，旧结果未写回。模型用量单独核算。',
       stale_memory_selected: '已失效的摘要仍被选入候选。请核查本次实际投影中的标记和有效笔记数。',
       stale_memory_withheld: '本次暂停使用失效的旧摘要。有效的直接笔记仍可进入候选。',
@@ -501,6 +518,10 @@ export function mount(frame, analyse) {
     ];
     return [
       title('全程概览  /  时间与负荷', '任务经历了什么', flag(report.partial ? 'cursor_restricted' : report.outcome)),
+      ...report.goals.map(g => row(btn(goalStatus(g), () => go('w', 3), 'link'), tag(tr(g.lastSignal)),
+        '已用 ' + val(g.used) + ' / ' + val(g.limit) + ' 轮', link(g.finalSnapshot))),
+      report.questions.length ? row(btn('核对 ' + report.questions.length + ' 次询问', () => go('w', 3), 'link'),
+        tag('等待已包含在运行区间内')) : null,
       p('统计只覆盖当前可查的事件。工作时间含模型和工具等待。独立手动压缩或两轮之间的停顿可能在运行区间之外。'),
       fields([['运行首尾跨度', ms(r.windowMs)], ['已结束运行', fmt(r.closed) + ' / ' + fmt(r.count)],
         ['最长单轮', r.maxSteps == null ? null : fmt(r.maxSteps) + ' 个主请求'],
@@ -557,10 +578,54 @@ export function mount(frame, analyse) {
         p('按相同路径和回执版本比较。计数包含工具包装，不能直接当作文件大小或多余开销。')),
     ];
   }
+  function goalStatus(goal) {
+    const zh = { active: '仍在进行', blocked: '受阻', complete: '已完成', paused: '已暂停', cancelled: '已取消' };
+    return '目标' + (Object.hasOwn(zh, goal.status) ? zh[goal.status] : '状态未知');
+  }
+  function goalWrite(op) {
+    return el(row(link(op.seq), tag(op.action), tag(tr(op.outcome), op.code ? 'red' : ''),
+      op.originQ ? qLink(op.originQ) : null, op.expected != null ? '要求版本 ' + op.expected : null,
+      '返回版本 ' + val(op.actual), op.snapshot ? link(op.snapshot) : null),
+      op.code ? row(tag(op.code, 'red'), op.matchesPromptRevision === true ? '使用了与续行提示相同的版本号' : null) : null,
+      row('工具回执', link(op.receipt), op.nextReceiptQ ? qLink(op.nextReceiptQ) : tag('未见匹配输入')));
+  }
+  function taskView(goal) {
+    return box(goalStatus(goal) + '　/　' + short(goal.goal),
+      row('最后可查修订', link(goal.finalSnapshot), tag('版本 ' + val(goal.revision)), '轮次 ' + val(goal.used) + ' / ' + val(goal.limit),
+        '进度 ' + val(goal.progress) + ' 项', '依据 ' + val(goal.evidence) + ' 项'),
+      row('驱动信号', flag(goal.lastSignal), link(goal.lastSignalAt)),
+      p('目标记录、续行控制和每轮运行分别判断。停止信号不等于之后一直停机，完成标记也不验证实际交付。'),
+      ...goal.rounds.slice(0, 80).map(r => el(
+        row(e('b', '', '续行 ' + val(r.round)), link(r.seq), tag(tr(r.origin)), link(r.user), qLink(r.firstQ),
+          r.promptLinked ? tag('输入已关联') : null, r.end ? link(r.end) : tag('未见轮次收口'), flag(r.outcome)),
+        p('依据版本 ' + val(r.basis) + '。提示中' + (r.promptFormat === 'no_revision' ? '未给出写入版本。'
+          : r.promptFormat === 'numbered' ? '给出版本 ' + r.promptRevision + '。' : '是否包含版本未知。')))),
+      ...goal.operations.slice(0, 80).map(goalWrite),
+      details('按序查看控制与预算', ...goal.driver.map(d =>
+        row(link(d.seq), tag(tr(d.action)), d.round ? '第 ' + d.round + ' 轮' : null,
+          d.reason ? tag(d.reason) : null, d.delayMs != null ? ms(d.delayMs) : null,
+          d.status ? flag(d.status) : null, d.used != null ? d.used + ' / ' + d.limit : null))),
+      details('逐版查看目标', ...goal.history.map(h => row(link(h.seq), '版本 ' + val(h.revision), tag(h.status),
+        '轮次 ' + val(h.used) + ' / ' + val(h.limit), '证据 ' + val(h.evidence), ...h.labels.map(marker)))),
+      goal.rounds.length > 80 || goal.operations.length > 80 ? p('只列前 80 项，完整版本见结构化字段。') : null, raw(goal));
+  }
+  function pendingView(item) {
+    return el(
+      row(link(item.start), tag('共 ' + val(item.count) + ' 问'), '→', link(item.end),
+        item.state === 'answer' ? tag('已作答') : flag(item.state), '等待 ' + ms(item.waitMs)),
+      ...item.declined.map(j => row(link(j.seq), tag('拒收回复', 'red'), tr(j.reason), '仍在等待')),
+      item.state === 'answer' ? row('提交条目 ' + val(item.submitted), '实际有值 ' + val(item.filled),
+        '无匹配 ' + val(item.unmatched), '重复 ' + val(item.duplicate)) : null,
+      row('发起', item.originQ ? qLink(item.originQ) : tag('未知'), '回执', link(item.receipt),
+        item.nextReceiptQ ? qLink(item.nextReceiptQ) : tag('未定位后续输入')), raw(item));
+  }
   function controlsView() {
     const changes = current.filter(r => r.kind === 'control.changed');
     return [
       title('全程概览  /  控制', '恢复、去重与修订'),
+      ...report.goals.map(taskView),
+      report.questions.length ? box('等待用户回答', p('等待时间已包含在工具执行与运行区间中，请勿重复相加。旧条目数不能推出有效回答数。'),
+        ...report.questions.map(pendingView)) : null,
       box('进程与检查点', ...report.boundaries.map(b => row(link(b.seq), tag(b.stage), tag(short(b.process)),
         '业务游标 ' + val(b.cursor), b.checkpoint ? tag(short(b.checkpoint)) : null)),
         ...report.resume.map(r => row(link(r.seq), tag(tr(r.reason)), '外部副作用', flag(r.externalEffect))),
@@ -665,7 +730,8 @@ export function mount(frame, analyse) {
       e('strong', '', fmt(number)), e('small', '', hint));
     const isReplay = report.requests.some(q => q.tries.some(a => a.dispatches.some(d => d.route === 'replay')));
     const kind = isReplay ? '离线回放' : report.scope === 'run' ? '运行' : '会话';
-    $('headline').textContent = kind + ' · ' + (report.partial ? '逐步复盘' : tr(report.outcome));
+    const label = report.goals.length ? '末轮' + tr(report.outcome) + (report.goals.length === 1 ? ' · ' + goalStatus(report.goals[0]) : '') : tr(report.outcome);
+    $('headline').textContent = kind + ' · ' + (report.partial ? '逐步复盘' : label);
     $('subhead').textContent = fmt(report.runs.length) + ' 段运行　/　' + fmt(report.captured) + ' 条诊断事件　/　' +
       fmt(report.reviewed) + ' 个已审标记' + (report.inherited ? '　/　有继承历史' : '');
     $('stats').replaceChildren(

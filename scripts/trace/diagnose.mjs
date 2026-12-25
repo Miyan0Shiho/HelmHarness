@@ -816,6 +816,97 @@ function accounting(events, overview, partial) {
   return { ...seen, duplicateEnds: duplicates, missingStarts: missing, mismatches: uniq(issues) };
 }
 
+// Associate host-side control events by durable identity. An automatic turn
+// can finish while its goal is still active. An answer envelope can carry blanks.
+function interactions(events, actions, runs, requests, reader) {
+  const entered = group(actions.filter(a => a.run && a.call && a.entered), a => key(a.run, a.call));
+  const findAction = r => {
+    const candidates = (entered.get(key(r.runId, r.fields.call)) ?? []).filter(a =>
+      a.entered < seq(r) && (!a.returned || a.returned > seq(r)) && (a.step == null || r.step == null || a.step === r.step));
+    return candidates.length === 1 ? candidates[0] : null;
+  };
+  const controls = events.filter(r => r.kind === 'control.changed');
+  const user = group(events.filter(r => r.kind === 'journal.link' && r.fields.type === 'message.user'), r => r.runId);
+  const byRun = group(runs, r => r.run);
+  const report = [];
+  const allGoals = controls.filter(r => ['goal', 'goal_driver', 'goal_tool'].includes(r.fields.control));
+  for (const [goal, groupRows] of group(allGoals, r => r.fields.goal)) {
+    const history = [], rounds = [], operations = [], driver = [];
+    const entries = new Map();
+    for (const r of groupRows) {
+      const f = r.fields, position = seq(r);
+      if (f.control === 'goal') {
+        history.push({ seq: position, revision: f.revision, status: f.status, used: f.used, limit: f.limit,
+          remaining: f.remaining, objective: f.objective?.version ?? null, labels: reader.tags(f.objective),
+          blockers: f.blockers, progress: f.progress, evidence: f.evidence, completed: f.completed });
+      } else if (f.control === 'goal_driver') {
+        driver.push({ seq: position, action: f.action, run: r.runId, round: f.round, status: f.status,
+          attempt: f.attempt, reason: f.reason, delayMs: f.delayMs, used: f.used, limit: f.limit });
+        if (f.action === 'continuation-submitted') {
+          const record = byRun.get(r.runId);
+          const run = record?.length === 1 ? record[0] : null;
+          const message = user.get(r.runId);
+          const origin = message?.length === 1 ? message[0] : null;
+          const request = requests.find(q => q.q === run?.firstQ);
+          const delivered = origin && request?.inputs.some(i => i.kind === 'journal_position' && i.source === seq(origin));
+          const item = { seq: position, run: r.runId, round: f.round, basis: f.basisRevision ?? null,
+            promptRevision: f.revisionInPrompt ?? null,
+            promptFormat: f.revisionInPrompt === null ? 'no_revision' : f.revisionInPrompt == null ? 'unknown' : 'numbered',
+            user: seq(origin), origin: origin?.fields.origin ?? null, firstQ: run?.firstQ ?? null,
+            lastQ: run?.lastQ ?? null, promptLinked: !!delivered, boundary: delivered ? request.origin : null,
+            end: null, outcome: null, runOutcome: run?.outcome ?? null };
+          rounds.push(item);
+          if (r.runId) entries.set(r.runId, entries.has(r.runId) ? null : item);
+        }
+        if (f.action === 'round-finished') {
+          const round = entries.get(r.runId);
+          if (round && round.round === f.round && !round.end) {
+            round.end = position;
+            round.outcome = f.status;
+          }
+        }
+      } else {
+        const a = findAction(r);
+        const round = entries.get(r.runId);
+        operations.push({ seq: position, run: r.runId, proposal: a?.seq ?? null, call: f.call, tool: a?.tool ?? null,
+          originQ: a?.originQ ?? a?.rootQ ?? null, receipt: a?.observedAt ?? null,
+          nextReceiptQ: a?.nextReceiptQ ?? null, action: f.action, expected: f.expected, actual: f.revision,
+          outcome: f.outcome, code: f.code, submission: round?.seq ?? null,
+          matchesPromptRevision: f.expected == null || round?.promptRevision == null ? null : eq(f.expected, round.promptRevision),
+          snapshot: history.findLast(s => eq(s.revision, f.revision))?.seq ?? null });
+      }
+    }
+    const last = history.at(-1);
+    const control = driver.findLast(x => x.action !== 'round-finished');
+    report.push({ goal, history, driver, rounds, operations, status: last?.status ?? 'unknown',
+      revision: last?.revision ?? null, finalSnapshot: last?.seq ?? null, lastSignal: control?.action ?? null,
+      lastSignalAt: control?.seq ?? null, used: last?.used ?? null, limit: last?.limit ?? null,
+      remaining: last?.remaining ?? null, progress: last?.progress ?? null, evidence: last?.evidence ?? null });
+  }
+  const questions = [];
+  const allQuestions = controls.filter(r => r.fields.control === 'question' && r.fields.question);
+  for (const [question, rows] of group(allQuestions, r => r.fields.question)) {
+    const first = rows[0], ask = rows.filter(r => r.fields.stage === 'asked');
+    const resolved = rows.filter(r => r.fields.stage === 'resolved');
+    const conflict = ask.length > 1 || resolved.length > 1 ||
+      rows.some(r => !eq(r.runId, first.runId) || !eq(r.fields.call, first.fields.call)) ||
+      (ask.length && ask[0] !== first) || (resolved.length && resolved[0] !== rows.at(-1));
+    const start = conflict ? null : ask[0], end = conflict ? null : resolved[0];
+    const action = conflict ? null : findAction(first);
+    const f = fields(end);
+    const total = first.fields.count ?? null;
+    questions.push({ question, run: first.runId, call: first.fields.call, seq: seq(first), start: seq(start), end: seq(end),
+      state: conflict ? 'conflict' : !start ? 'unlinked' : !end ? 'pending' : f.action,
+      count: total, submitted: f.answers ?? null, filled: f.filled ?? null, unmatched: f.unmatched ?? null,
+      duplicate: f.duplicate ?? null, waitMs: f.waitMs ?? null,
+      declined: rows.filter(r => r.fields.stage === 'rejected').map(r => ({ seq: seq(r), reason: r.fields.reason })),
+      proposal: action?.seq ?? null, originQ: action?.originQ ?? action?.rootQ ?? null,
+      receipt: action?.observedAt ?? null, nextReceiptQ: action?.nextReceiptQ ?? null,
+      nextReceiptBoundary: action?.nextReceiptBoundary ?? null });
+  }
+  return { goals: report, questions };
+}
+
 /** Every claim uses only observations up to the chosen cursor, including the version references.
  * A partial view omits later outcomes and the final overview. */
 export function diagnose(bundle, through = bundle.manifest.through) {
@@ -858,6 +949,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       firstQ: answer[0]?.q, lastQ: answer.at(-1)?.q, steps: answer.length };
   });
   const final = runs.at(-1);
+  const { goals, questions } = interactions(events, actions, runs, requests, reader);
   const instructions = ofKind('context.sources').map(row => ({
     seq: seq(row), run: row.runId, step: row.step, markers: reader.tags(row.fields.rendered),
     parts: (row.fields.sources ?? []).map(s => ({ kind: s.kind, tokens: s.estimatedTokens, status: s.selection,
@@ -934,6 +1026,26 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const files = fileHistory(actions, restores, requests, effects);
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)) });
+  for (const goal of goals) {
+    for (const item of goal.operations) if (item.code === 'GOAL_REVISION_CONFLICT') {
+      flag('goal_revision_conflict', item.seq, [item.submission, item.snapshot, item.proposal, item.receipt]);
+    }
+    for (const item of goal.driver) {
+      if (item.action === 'budget-exhausted') flag('goal_budget_exhausted', item.seq, [
+        goal.history.findLast(h => h.seq < item.seq)?.seq,
+        goal.rounds.findLast(r => r.end && r.end < item.seq)?.end,
+      ]);
+      if (item.action === 'retry-scheduled') flag('goal_retry_scheduled', item.seq,
+        [goal.rounds.findLast(r => r.end && r.end < item.seq)?.end]);
+    }
+  }
+  for (const item of questions) {
+    if (item.state === 'conflict' || item.state === 'unlinked') flag('unlinked_question', item.seq);
+    for (const failure of item.declined) flag('question_reply_rejected', failure.seq, [item.start]);
+    if (item.state !== 'answer') continue;
+    if (item.unmatched || item.duplicate || item.filled === 0) flag('question_reply_mismatch', item.end, [item.start, item.receipt]);
+    else if (item.filled != null && item.filled < item.count) flag('question_partly_answered', item.end, [item.start, item.receipt]);
+  }
   for (const job of memoryJobs) {
     if (job.withdrawnDuring.length && job.outcome === 'stored')
       flag('memory_withdrawn_committed', job.seq, [job.requested, ...job.withdrawnDuring]);
@@ -1043,7 +1155,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     version: 1, through, partial, captured: events.length, scope: bundle.manifest.scope, gaps: uniq(gaps),
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
-    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions,
+    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions,
     requests, detached, actions, hooks, memoryJobs, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',

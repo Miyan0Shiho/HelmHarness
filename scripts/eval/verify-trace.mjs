@@ -389,6 +389,60 @@ function compareCase(id, label, d, c, bundle) {
     check('last provisional', t.provisionalTokens, streamCut ? 123 : 0);
     check('isolated transports', overall.priced, expectedState === 'settled' && c.guarded ? 1 : 0);
     check('no predicted charge outside controlled route', overall.injectedPrices, overall.priced);
+  } else if (label.startsWith('control-')) {
+    check('capture gaps', d.gaps, []);
+    check('logical calls', q.length, c.calls);
+    check('runs', d.runs.length, c.used ?? 1);
+    check('goal records', d.goals.length, Number(c.goal !== null));
+    check('human interactions', d.questions.length, Number(c.handled));
+    check('their independent receipts', actions.filter(a => a.nextReceiptQ).map(a => a.tool),
+      c.inputs.flatMap(i => i.tool ? [i.tool] : []));
+    if (c.goal) {
+      const g = d.goals[0];
+      check('goal snapshot', [g.status, g.revision, g.used, g.limit, g.remaining, g.evidence],
+        [c.goal, c.revision, c.used, c.limit, c.limit - c.used, c.written]);
+      check('driver reason', g.lastSignal, c.stop);
+      check('submitted', g.rounds.length, c.used);
+      for (const [i, round] of g.rounds.entries()) {
+        const run = d.runs[i];
+        check('run ' + i, [round.round, round.run, round.firstQ, round.lastQ, round.outcome],
+          [i + 1, run.run, run.firstQ, run.lastQ, run.outcome]);
+        check('prompt origin ' + i, [round.origin, round.promptLinked], ['automation', true]);
+        check('observed guidance ' + i, round.promptRevision, c.inputs[round.firstQ - 1].revision);
+      }
+      const toolResults = c.inputs.filter(i => ['get_goal', 'update_goal'].includes(i.tool));
+      check('goal operations', g.operations.length, toolResults.length);
+      for (const [i, op] of g.operations.entries()) {
+        const response = toolResults[i];
+        check('returned tool ' + i, [op.tool, op.code], [response.tool, response.error]);
+        check('visible next request ' + i, c.inputs[op.nextReceiptQ - 1], response);
+        check('observed version ' + i, g.history.find(h => h.seq === op.snapshot)?.revision, op.actual);
+        check('observed proposal ' + i, actions.some(a => a.originQ === op.originQ && a.seq === op.proposal &&
+          a.observedAt === op.receipt && a.nextReceiptQ === op.nextReceiptQ && a.tool === op.tool));
+      }
+      check('successfully stored', g.operations.filter(o => o.action === 'complete' && o.outcome === 'stored').length, c.written);
+      check('conflict alert', d.anomalies.some(a => a.code === 'goal_revision_conflict'),
+        c.inputs.some(i => i.error === 'GOAL_REVISION_CONFLICT'));
+      check('driver retry', d.anomalies.some(a => a.code === 'goal_retry_scheduled'), c.mode === 'retry');
+      check('independent runtime retry', d.workload.dispatches.runtimeRetries, 0);
+      if (c.raised) {
+        check('budget boundaries', g.driver.filter(i => i.action === 'budget-exhausted').map(i => [i.used, i.limit]), [[1, 1], [2, 2]]);
+        check('re-arm after budget', g.driver.filter(i => i.action === 'armed').length, 2);
+      }
+    }
+    if (c.handled) {
+      const item = d.questions[0], cancelled = ['cancel', 'pause'].includes(c.mode);
+      const replied = !cancelled && c.mode !== 'dismiss';
+      check('question disposition', item.state, cancelled ? 'cancelled' : replied ? 'answer' : 'dismiss');
+      check('answer size', [item.count, item.submitted, item.filled], [2, replied ? 2 : 0, c.inputs.at(-1).filled ?? 0]);
+      check('valid question times', item.start < item.end && item.waitMs >= 20);
+      check('pending rejected', item.declined.length, Number(!!c.rejected));
+      check('question coverage', d.anomalies.some(a => a.code === 'question_partly_answered'), c.inputs.at(-1).filled === 1);
+      check('question mismatch', d.anomalies.some(a => a.code === 'question_reply_mismatch'), c.inputs.at(-1).filled === 0);
+      check('source and receipt', [item.originQ, item.proposal, item.receipt, item.nextReceiptQ],
+        [1, actions[0].seq, actions[0].observedAt, cancelled ? null : 2]);
+      check('hidden reply', !JSON.stringify(bundle).includes('WITHHELD_FREE_TEXT_297'));
+    }
   } else if (label.startsWith('nested-')) {
     check('no gaps', d.gaps, []);
     check('one model proposal', n.modelProposals, 1);
