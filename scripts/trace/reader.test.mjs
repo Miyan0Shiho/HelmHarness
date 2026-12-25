@@ -555,6 +555,36 @@ test('archive cursor and seal span nonconsecutive sequences and reject incomplet
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('capture time requires a matching delivery, never exceeds its parent and does not rewrite old events', () => {
+  const b = sample(Array(5).fill(miss), []);
+  const [proposal, start, end, delivery, late] = b.events;
+  const call = ref(91), tool = 'read_file';
+  proposal.kind = 'journal.link';
+  proposal.fields = { type: 'message.assistant', calls: [{ call, tool, arguments: miss }] };
+  start.kind = 'tool.executing';
+  start.fields = { call, tool };
+  end.kind = 'tool.returned';
+  end.fields = { call, tool, elapsedMs: 2, outcome: 'returned' };
+  delivery.kind = 'tool.decision';
+  delivery.fields = { call, tool, stage: 'delivery', started: true, postProcessMs: 35, returnToJournalMs: 39 };
+  const capture = n => diagnose(b, n).actions[0].returnCaptureMs;
+  assert.equal(capture(), null);
+  for (const bad of [null, -1, 36, '35', Infinity, NaN]) {
+    delivery.fields.returnCaptureMs = bad;
+    assert.equal(capture(), null);
+  }
+  delivery.fields.returnCaptureMs = 0;
+  assert.equal(capture(), 0);
+  delivery.fields.returnCaptureMs = 33;
+  assert.equal(capture(end.traceSeq), null);
+  assert.equal(capture(), 33);
+  assert.equal(diagnose(b).actions[0].postProcessMs, 35);
+  late.kind = delivery.kind;
+  late.fields = { ...delivery.fields };
+  assert.equal(capture(), null);
+  assert.equal(capture(delivery.traceSeq), 33);
+});
+
 test('same path alone cannot verify the last file, reveal a later change or turn an excerpt into a whole read', () => {
   const b = sample(Array(5).fill(miss), []);
   const [change, proposal, start, end, receipt] = b.events;

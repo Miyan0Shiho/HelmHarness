@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { TraceFields, TraceKind } from '@helmharness/contracts';
 import type { DiagnosticPort, EvidenceEncoder, TraceScope } from '../src/diagnostics.js';
 import { describeRequest, describeWire } from '../src/context/diagnostics.js';
@@ -7,6 +7,7 @@ import type { Provider, ProviderRequest } from '../src/ports/provider.js';
 import { createDeepSeekProvider } from '../src/provider/deepseek.js';
 import { observeModel } from '../src/provider/observe.js';
 import { createRuntime } from '../src/runtime.js';
+import { ToolObservation } from '../src/loop/tool-observation.js';
 import { contentChunk, finishChunk, reasoningChunk, toolDeltaChunk, usageChunk } from './support/chat-fixture.js';
 import { MemoryStore } from './support/memory-store.js';
 import { ScriptedTools } from './support/scripted-tools.js';
@@ -49,6 +50,40 @@ async function run(provider: Provider, controller = new AbortController()) {
   } catch { failed = true; }
   return { ...cap, failed };
 }
+
+describe('tool observer time is included in post-processing', () => {
+  it.each([false, true])('separates a delayed synchronous observer even on failure (%s)', fails => {
+    const call = { id: 'c', name: 'read_file', argumentsJson: '{}' };
+    let clock = 100;
+    const timer = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    const cap = capture();
+    try {
+      const group = new ToolObservation({ record(scope, kind, fields) {
+        if (kind === 'tool.returned') {
+          clock += 42;
+          if (fails) throw new Error('observer unavailable');
+        }
+        cap.port.record(scope, kind, fields);
+      } }, meta);
+      group.start({ call, input: {} }, {}, null);
+      clock += 3;
+      group.returned(call, { content: 'receipt', isError: false }, false);
+      // A late error in processing must not move the original boundary.
+      group.returned(call, null, true);
+      clock += 5;
+      group.ready(call);
+      clock += 8;
+      group.delivered(call, 47);
+      group.delivered({ ...call, id: 'not-started' }, 48);
+    } finally { timer.mockRestore(); }
+    expect(cap.select('tool.returned')).toHaveLength(fails ? 0 : 1);
+    expect(cap.select('tool.decision').map(r => r.fields)).toMatchObject([
+      { stage: 'delivery', started: true, elapsedMs: 3, postProcessMs: 47, returnCaptureMs: 42,
+        readyToJournalMs: 8, returnToJournalMs: 55 },
+      { stage: 'delivery', started: false, elapsedMs: null, postProcessMs: null, returnCaptureMs: null },
+    ]);
+  });
+});
 
 describe('per-attempt trace contract', () => {
   it.each([

@@ -441,7 +441,13 @@ function actionsOf(events, reader, requests, scans, hooks) {
     const decisionRows = related.filter(r => r.kind === 'tool.decision');
     const decisions = decisionRows.map(r => ({ seq: seq(r), stage: r.fields.stage, outcome: r.fields.outcome ?? null,
       changed: r.fields.changed, source: r.fields.source, mode: r.fields.mode, version: r.fields.input?.version }));
-    const marks = fields(decisionRows.find(r => r.fields.stage === 'delivery'));
+    const deliveries = decisionRows.filter(r => r.fields.stage === 'delivery');
+    const marks = fields(deliveries[0]);
+    // Only an unambiguous completed delivery can bound the observer's share.
+    // Older recordings do not separate it from the rest of post-processing.
+    const returnCaptureMs = !conflict && deliveries.length === 1 && marks.started === true &&
+      Number.isFinite(marks.postProcessMs) && Number.isFinite(marks.returnCaptureMs) &&
+      marks.returnCaptureMs >= 0 && marks.returnCaptureMs <= marks.postProcessMs ? marks.returnCaptureMs : null;
     const replaced = decisions.some(d => d.outcome === 'superseded');
     const changes = related.filter(r => r.kind === 'tool.effect' && r.fields.stage === 'changed')
       .map(r => changeDetails(r, reader, start));
@@ -483,7 +489,7 @@ function actionsOf(events, reader, requests, scans, hooks) {
       nextMatchedMarkerQ: next?.q ?? null, nextReceiptQ: exact?.q ?? null, nextReceiptBoundary: exact?.origin ?? null,
       elapsedMs: returned.elapsedMs ?? null,
       returnToJournalMs: marks.returnToJournalMs ?? null, readyToJournalMs: marks.readyToJournalMs ?? null,
-      postProcessMs: marks.postProcessMs ?? null, capture, changes, disk });
+      postProcessMs: marks.postProcessMs ?? null, returnCaptureMs, capture, changes, disk });
   }
   const direct = group(rows.filter(a => !a.child), a => key(a.run, a.call));
   for (const child of rows.filter(a => a.child)) {

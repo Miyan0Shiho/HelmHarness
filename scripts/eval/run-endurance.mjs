@@ -82,6 +82,7 @@ export function verifyInventory(batch, sealed, seal) {
     assert.equal(a?.tool ?? null, m.tool);
     if (m.tool) {
       assert.ok(a.returned && !a.error && a.nextReceiptQ === q.q + 1 && a.rawEqualsReceipt);
+      assert.ok(Number.isFinite(a.returnCaptureMs) && a.returnCaptureMs >= 0 && a.returnCaptureMs <= a.postProcessMs);
       if (m.tool === 'read_file') assert.equal(a.read?.coverage, 'whole');
     }
   }
@@ -103,7 +104,8 @@ export function verifyInventory(batch, sealed, seal) {
     observations: d.anomalies.map(n => {
       const a = d.actions.find(r => r.returned === n.seq);
       return { code: n.code, seq: n.seq, tool: a?.tool, elapsedMs: a?.elapsedMs,
-        postProcessMs: a?.postProcessMs, readyToJournalMs: a?.readyToJournalMs, returnToJournalMs: a?.returnToJournalMs };
+        returnCaptureMs: a?.returnCaptureMs, postProcessMs: a?.postProcessMs,
+        readyToJournalMs: a?.readyToJournalMs, returnToJournalMs: a?.returnToJournalMs };
     }),
   };
 }

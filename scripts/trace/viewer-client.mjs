@@ -380,7 +380,9 @@ export function mount(frame, analyse) {
         a.returned ? row('返回', link(a.returned)) : null),
         a.capture.length ? row(...a.capture.map(c => row(tag(c.stage), link(c.seq)))) : null,
         ...written, a.disk === 'unknown' ? p('截至当前证据，无法确定实际副作用。') : null,
-        fields([['执行耗时', ms(a.elapsedMs)], ['后处理', ms(a.postProcessMs)], ['就绪至入账', ms(a.readyToJournalMs)]])),
+        fields([['执行耗时', ms(a.elapsedMs)], ['后处理总计', ms(a.postProcessMs)], ['就绪至入账', ms(a.readyToJournalMs)]]),
+        a.postProcessMs != null ? line('其中返回事件采集', a.returnCaptureMs == null ? '无法单独确认' :
+          row(ms(a.returnCaptureMs), tag('已计入后处理'))) : null),
       box('工具回执', row(a.observedAt ? link(a.observedAt) : tag('待确认'), a.receipt ? tag(tr(a.receipt)) : null,
         a.error == null ? null : tag(a.error ? '错误回执' : '正常回执', a.error ? 'red' : 'green')),
         rawContent ? referenced(rawContent, '原始结果') : null, receipt ? referenced(receipt, '交付结果') : null,

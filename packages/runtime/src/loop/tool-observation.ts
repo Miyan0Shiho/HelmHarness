@@ -29,6 +29,7 @@ interface ClockMarks {
   start: number;
   read?: ReadSnapshot | null;
   returned?: number;
+  returnCaptureMs?: number;
   ready?: number;
   elapsedMs?: number;
   batch?: string;
@@ -119,6 +120,9 @@ export class ToolObservation {
       blocks: result?.contentBlocks?.length ?? 0, structured: result?.structuredContent !== undefined,
       externalEffect: 'unknown',
     }));
+    // A synchronous observer can block on its own transaction. This span is
+    // inside postProcessMs, not executor time or proof of durable storage.
+    mark.returnCaptureMs = mono(performance.now() - mark.returned);
   }
 
   ready(call: ToolCall): void {
@@ -134,6 +138,7 @@ export class ToolObservation {
       stage: 'delivery', call: e.ref(call.id), tool: e.tool(call.name),
       parent: this.#parent ? e.ref(this.#parent) : null, started: !!mark, batch: mark?.batch ?? null,
       elapsedMs: mark?.elapsedMs ?? null, monoMs: mono(at),
+      returnCaptureMs: mark?.returnCaptureMs ?? null,
       postProcessMs: mark?.ready !== undefined && mark.returned !== undefined ? mono(mark.ready - mark.returned) : null,
       readyToJournalMs: mark?.ready !== undefined ? mono(at - mark.ready) : null,
       returnToJournalMs: mark?.returned !== undefined ? mono(at - mark.returned) : null,
