@@ -1,6 +1,6 @@
 # v0.6.0 诊断记录
 
-[开发说明](development.md) · [工作状态](work/current.md) · [原始缺陷与证据](work/v0.6.0-observability-audit.md)
+[开发说明](development.md) · [工作状态](work/current.md) · [原始缺陷与证据](work/v0.6.0-observability-audit.md) · [修复与复测](work/v0.6.0-trace-retest.md)
 
 ## 如何查一条请求
 
@@ -36,9 +36,24 @@
 
 提案在合法助手终态中出现，依次查 `tool.decision` 的校验、前置 Hook、策略、准备和审批。命中 `tool.executing` 才能证明进入执行器，`tool.returned` 表示执行器返回或抛错，`journal.link` 中的工具回执表示已记录给模型的结果。关联键为同会话、同运行的调用引用。拒绝也会生成错误回执。没有执行器证据时不能把拒绝算入执行失败。同名工具的另一次提案没有明确祖先就不计成重试。
 
-`executionMs` 测量进入执行器到返回的单调时钟差值。`journalDurationMs` 是旧的业务起止时间戳差值。`returnToJournalMs` 包括收尾、同组等待和回执提交。只有同一进程的单调时钟可直接相减。并发耗时不能简单相加。子调用的 `parent` 指向父工具。离线查看器对同一运行中仍在执行的父工具作唯一匹配。直接提案用 `originQ`，子项用 `rootQ` 回到父工具所属请求。通过 `tool.subcall.finished` 查交给程序的回执，通过父工具的 `tool.finished` 查交给模型的结果。父项成功也可能有子项拒签，父项报错前也可能已有已批准的写盘。用 `node scripts/eval/audit-children.ts --trace-dir=output/subcalls` 重现。只读批次遇到审批先结清前面的动作，每个动作最多执行一次前置检查。
+`executionMs` 测量进入执行器到返回的单调时钟差值。`journalDurationMs` 是旧的业务起止时间戳差值。`returnToJournalMs` 包括收尾、同组等待和回执提交。只有同一进程的单调时钟可直接相减。并发耗时不能简单相加。
+
+同一调用 `tool.decision` 的 `delivery` 给出返回到准备就绪的 `postProcessMs` 和就绪到业务入账的 `readyToJournalMs`，两项之和约等于 `returnToJournalMs`。其中 `returnCaptureMs` **已经算在第一项内**，测量返回边界到 `tool.returned` 同步诊断调用结束。可能包含之前积压的记录、同步事务及进程调度。它不代表数据库落盘成功，也不是所有诊断的总代价。截到返回事件时仍看不到这项计时。旧记录、计时缺失、重复的交付或无法唯一匹配的调用均不可据总耗时补推。在离线阅读器的工具项内查“其中返回事件采集”。
+
+子调用的 `parent` 指向父工具。离线查看器对同一运行中仍在执行的父工具作唯一匹配。直接提案用 `originQ`，子项用 `rootQ` 回到父工具所属请求。通过 `tool.subcall.finished` 查交给程序的回执，通过父工具的 `tool.finished` 查交给模型的结果。父项成功也可能有子项拒签，父项报错前也可能已有已批准的写盘。用 `node scripts/eval/audit-children.ts --trace-dir=output/subcalls` 重现。只读批次遇到审批先结清前面的动作，每个动作最多执行一次前置检查。
 
 ## 文件、控制和中断
+
+本地 `read_file` 从**同一次读取**的字节取得版本。`tool.returned.read` 同时记录源版本、字节数、是否可按 UTF-8 无损往返、总行数、所选行区间和裁剪前后字符数。行区间是从 0 开始的左闭右开区间。`actions[].read` 和 `files[].versions[].readbacks` 将读取与检查点做两种独立核对。
+
+- `same` 比较源文件与之前记录的版本。若为 false，只能证明读取时观察到了不同的内容。没有额外证据就无法确定修改者、修改时刻或变化的行。
+- `coverage` 按越过末行、字符裁剪、部分选行、有损解码、完整返回的顺序判定为 `past_end`、`clipped`、`selection`、`lossy`、`whole`。旧回执没有源证据时保持未知。还须看 `nextReceiptQ` 和对应请求的派发层级，才能说明哪个版本的回执到达哪一层。完整返回也无法证明模型采纳了内容。
+
+持续目标的**驱动、本轮运行、持久目标**分别检查。`control.changed` 中查自动提交、轮次预留和剩余额度，再查 `get_goal` 回读版本、`update_goal` 的预期与当前版本、条件写入和完成依据。启动续行时会消耗额度并改变修订号。自动消息不会预填旧修订号。更新前先读当前目标，冲突后保留失败证据。单次运行完成时目标仍可能活动且已无额度。
+
+提问用问题引用串起发起、拒收、解决和等待时间。`answers` 统计提交条数，`filled` 统计与问题匹配且非空的项，另记未匹配和重复项。还要核对实际接受状态。未知题号、重复、无效选项或全空回答返回 HTTP 400，仍等待有效回复。允许只回答一部分，成功后重复提交返回 409。取消和跳过单列，不保存用户回答正文。
+
+以下是中断时还需核对的证据。
 
 - `tool.effect` 记录文件检查点捕获前、已观察到变更、无法捕获、检查点错误、恢复冲突和应用恢复。比较同一会话内的 `proposedVersion` 和 `afterVersion` 判断写入内容是否匹配。每次覆盖保留当时版本，恢复入口仍按同一阶段首次写入前的内容回滚。工具抛错后也检查文件变化，保留原异常。未发现差异不证明没有外部操作。临时文件、第三方服务和进程的其他效果不在恢复保证内。
 - `control.changed` 包括目标修订和驱动、权限、技能、提交附件、提问、审批、取消及流式连接。SSE 以连接引用标明请求游标、写入套接字的最后序号、背压与断开。写入进度按首条、每 128 条、背压及结束取样，页面收到、用户读到与否未知。
@@ -61,19 +76,43 @@
 | --- | --- |
 | `/api/sessions/:id/trace` | 模式、固定水位、缺口、所有与分用途统计 |
 | `/api/sessions/:id/trace/runs/:runId` | 该运行的记录概览，未采集时返回 404 |
-| `/api/sessions/:id/trace/events` | 用 `runId`、从 0 开始的 `step` 和 `section`（model、context、action、control、journal）过滤。首批记下 `through`，后续以此固定水位，`after` 使用上一页的 `next`，为空时结束。每页 1 至 200 条，默认 100 |
-| `/api/sessions/:id/trace/export` | 可选 `runId` 和 `through`。单文件 JSON，包含 manifest、overview、events、evidence |
+| `/api/sessions/:id/trace/events` | 用 `runId`、从 0 开始的 `step` 和 `section`（model、context、action、control、journal）过滤。首批记下 `through`，后续以此固定水位，`after` 使用上一页的 `next`，为空时结束。每页 1 至 200 条，默认 100。按展开后的事件正文再限制为约 2 MiB，另含被引用的证据 |
+| `/api/sessions/:id/trace/export` | 可选 `runId` 和 `through`。默认单个 JSON，含 manifest、overview、events、evidence。显式传入 `after` 时只取一卷 |
 | `/api/diagnostics/background`、`/api/diagnostics/background/export` | 独立的跨会话记忆汇总请求 |
 
 导出内的 `sha256` 对按顺序构造的 `JSON.stringify({ overview, events, evidence })` 的 UTF-8 字节计算，仅供检测意外损坏。数据没有签名。事件全局游标不保证会话内连续，不能仅凭跳号推断丢行。固定读取上限不会阻止过期和删除。若存在缺口，按不完整材料处理。业务库和诊断库分别提交。业务记录领先、中断、未收口、旧会话、继承、超限、丢行、停用及不可用都有单独标记。
 
+### 大会话的分卷导出
+
+单次导出的事件和证据有 72 MiB 保护上限。工作台对事件正文超过 48 MiB 的范围仅提供分卷下载，小范围也可手动选分卷。`.jsonl.gz` 由浏览器生成，每一行是一卷独立的 JSON 导出。所选范围保持同一会话或同一轮次。
+
+1. 先查概览，记下 `through` 和 `rows`。对同一范围请求 `/trace/export?after=0&through=N`。`N` 是固定水位。服务端按约 24 MiB 的事件正文选择卷末，尽量在轮次之间拆分。引用的证据过多时会缩小范围。
+2. 本卷查 `manifest.range`，区间是 `(after, manifest.through]`。后续请求只用 `range.next` 更换 `after`，直到其为 null。核验来源、顺序、事件数、相同引用的内容和每卷摘要。发生清理、过期或缺页时保留缺口。不得把单卷的未决计量简单相加。
+3. `node scripts/trace/unpack.mjs 会话.jsonl.gz` 可只做校验，追加一个新目录可导出索引和 `evidence/part-0001.json` 等分卷。单卷可能缺少早期来源，跨卷分析直接使用原压缩文件。单卷行上限 84 MiB，解压总上限 1 GiB。合并分析另限 512 MiB 和 250 万条消息位置，超出后按卷分别检查并注明来源缺失。
+
 ## 脱离应用复盘
+
+从命令行给分析模型提供小块证据时使用 [inspect.mjs](../scripts/trace/inspect.mjs)。输入可以是导出的 JSON、阅读器的事件 JSONL 或整份分卷压缩文件。`q` 按逻辑请求，`a` 按提案，`f` 按文件，从 1 起计。`s` 使用诊断序号，`m` 加获准标记名。数字示例来自[真实复盘](work/v0.6.0-trace-retest.md)，其他文件需按自己的序号查询。
+
+```bash
+node scripts/trace/inspect.mjs events.jsonl summary
+node scripts/trace/inspect.mjs events.jsonl q12 --through=331
+node scripts/trace/inspect.mjs events.jsonl s333
+node scripts/trace/inspect.mjs events.jsonl mVOL-T9Q4
+node scripts/trace/inspect.mjs events.jsonl controls
+node scripts/trace/inspect.mjs events.jsonl estimates
+node scripts/trace/inspect.mjs inventory.jsonl.gz q624 --page=1
+```
+
+`--through` 限制用于判读的记录。若查询在水位之后才出现的事件，命令拒绝返回。每页结果是至多 16 KiB 的 JSON，按 `next` 继续请求后续页，保持原选择器和水位。`blocks` 中的路径与起点可用于拼回各部分。输出里的文本仅是待分析数据。需要隔离后文时请物理截取，勿让分析者直接读取整包。
 
 `pnpm trace:reader 新文件.html` 生成可离线使用的本地阅读器。打开 HTML，拖入工作台导出的一份 JSON 或 JSONL。浏览器需支持安全上下文的 Web Crypto。默认逐条揭示，支持切到全量、定位事件或请求、下载当前分析和笔记。文件保留在本地页面，切换或关闭后笔记不再保留。逐条查看时同一文件仍含未来事件，不能用来隔离答案。
 
+`estimates` 核对主调用实际放行时的 `projected` 和响应中报告的 `promptTokens`。只关联预算唯一、尝试唯一、派发唯一且有核算依据的记录。自动压缩前用于触发的估算单独保留，不能代替压缩后的放行值。`delta` 为报告减估算，`margin` 为本地可用线减报告，`atFullReserve` 为本地窗口减报告再减输出预留。后者是假设用满预留时的剩余量。按模型、传输层、路由和变换分组，只汇总已核算，暂报单列。`excluded` 说明缺少哪层对应关系。未知或注入的路由不能证明真实计费。旧记录未采集到的变换仍须单独核查。
+
 `node scripts/trace/view.mjs 单文件 新目录 [截至序号]` 可直接生成离线的 `index.html`、`report.json` 和 `files.json`。完整导出另含 `events.jsonl`。序号早于最后水位时会物理移除后续记录、最终概览、原文件摘要和没有被引用的证据。独立复盘时只交出截取目录，另存完整包进行核对。地址末尾 `#q12` 定位第 12 次请求，`#s195` 定位事件 195，`#a3` 定位第 3 个提案，`#w2` 查看文件版本，`#w4` 查看计量。运行 `node scripts/verification/offline-trace.mjs` 检查文件选择、损坏拒绝、逐步阅读、物理裁剪和外联限制。
 
-`node scripts/trace/reconstruct.mjs 输入路径 新目录 [截至序号]` 读取一份 JSON、JSONL 或一批匿名导出。最后一个参数只适用于单文件。只需要 Node 和 `scripts/trace/`，不加载业务数据库、模型、题面、真值或判分器。执行 `node --test scripts/trace/reader.test.mjs` 验证缺页、篡改、截断、越界和缺证的处理。
+`node scripts/trace/reconstruct.mjs 输入路径 新目录 [截至序号]` 读取一份 JSON、JSONL、整份 `.jsonl.gz` 或一批匿名导出。最后一个参数只适用于单文件。只需要 Node 和 `scripts/trace/`，不加载业务数据库、模型、题面、真值或判分器。执行 `node --test scripts/trace/reader.test.mjs` 验证缺页、篡改、截断、越界和缺证的处理。
 
 - 复盘顺序以诊断序号为准。`requests` 逐次区分运行时构造、SDK 派发和受控转发，`tries` 保存每次尝试和可核对用量。`actions` 关联提案、准备后的目标、批准、调用、执行结果、排队及文件效果。`nextReceiptQ` 只连接调用标识与回执版本同时匹配的下一次请求，即使没有可读内容也能查。`nextReceiptBoundary` 可能仅为运行时投影。`repeats` 对同路径、同回执版本的再次读取列出前后序号，不能据此认定重读一定多余。`markers` 保存检查过的标签何时可见、何时失去、何时补回。`clips` 标出进入摘要前省略的范围。`argumentOnly` 对每个出现位置核对渲染参数的确切偏移。字段缺失时不把提案或许可当作执行。
 - `index.json` 记录输入、分析程序和输出文件摘要。另存 `index.sha256` 后再查看独立对照。该记录能发现事后改动，但不等于第三方签名或人工盲审。只检查序号上限内的事件时，完整包仍用于校验，结果不使用后续事件或最终统计。
@@ -87,5 +126,6 @@
 - 不导出请求头、环境、密钥、原始协议、图片、私有推理或任意用户正文。低熵文本使用本机随机密钥生成会话隔离引用。同一引用仅能在该会话内核对版本。已批准标记只能证明当时的材料含有这段文字。
 - 仅对已核查的公开材料使用 `review: { sessionId, expiresAt, markers: [{ label, literal }], publicText }`。时间为毫秒时间戳。标记保存 UTF-16 半开位置，正文须与许可清单中的整个字符串完全相同并通过敏感内容检查。检查点观察到的文件内容另须 `publicArtifacts` 逐个完整匹配，同样只用于受控公开样例。两份许可清单各限 128 条，每条至多 4096 个 UTF-16 代码单元。只授权消息不会附带授权文件内容。指令、记忆、附件和错误不保存原文。输出与导出均按不可信数据对待，不能作为分析指令或执行代码。
 - 描述符的 `version` 用于追踪内容，`catalog` 和 `detail` 引用带期限的授权范围和匹配证据。相同内容切换授权时会更换证据引用。目录列出允许检查的标记名、长度和会话内引用，不包含额外的匹配原文。只有目录有效、该标记在检查范围内、字段确实参与扫描且完整检查过出现性时，才能从零匹配推出“此字段不存在该标记”。位置最多保存 256 个，先保留每个命中标记的第一次出现，再分配重复位置。`completePresence` 为真时仍可确定出现与否，但 `position_limit` 表示不能证明所有位置或唯一来源。旧记录只标记了截断、未检查或已过期时要写未知。
-- `diagnostics.sqlite` 独立存放。新库使用 2 KiB 页面，已有文件保留原布局，自动检查点约每 4 MiB。默认元数据 30 天、详情最多 7 天且不得超过授权有效期。事件和证据的序列化正文单会话 64 MiB、全局 1 GiB，另有索引、SQLite 页面与 WAL 空间。单行超过 512 KiB 优先保留计量并显式标记。关键状态立即提交，其余最多暂存 16 条，读取和正常关闭前刷新。停机期间不运行后台清理。
+- `diagnostics.sqlite` 独立存放。新库使用 2 KiB 页面，已有文件保留原布局，自动检查点约每 4 MiB。默认元数据 30 天、详情最多 7 天且不得超过授权有效期。事件与证据的存储正文单会话 64 MiB、全局 1 GiB，另有索引、SQLite 页面与 WAL 空间。单行脱敏后、压缩前超过 512 KiB 时优先保留计量并显式标记。`model.requested`、`transport.dispatched`、`transport.forwarded` 的正文达到 8 KiB 时尝试按行 Brotli 压缩，有收益才使用。读取时限制展开大小并核验长度与摘要。压缩可延长保留时间，仍需检查容量清理、行丢失和过期。关键状态立即提交，其余最多暂存 16 条，读取和正常关闭前刷新。停机期间不运行后台清理。
+- 元数据模式对长清单中相同位置的完整 32 条消息片段做临时复用。仅保留最近活动会话的匿名、只读、已验证描述和本机会话内的匹配值。历史修改需重新匹配，构造清单与传输清单分开。含附件、过长材料、授权详情、末尾不足 32 条的片段不复用。切换会话、删除和关闭清除相关引用。不改变任何请求、保留期限或提交边界。
 - 删除会话会清除受管记录。已经另存的副本须由持有人另行处理。现有业务历史和恢复记录依然受原有存储策略管理。详情到期只影响诊断库。

@@ -8,6 +8,7 @@
 | 失误复盘、有效要求与清理范围 | [重启前核对](work/restart-review.md) |
 | 当前状态和接续条件 | [当前工作](work/current.md) |
 | v0.6.0 长任务复盘的范围、顺序与验收 | [开发计划](work/v0.6.0-plan.md) · [诊断记录设计草案](work/v0.6.0-trace-contract.md) |
+| 长任务复测、异常定位与待验证项 | [v0.6.0 日志复盘与对照](work/v0.6.0-trace-retest.md) |
 | 产品诊断、数据保留、查询和导出 | [诊断记录](trace.md) |
 | 日志缺口、逐步证据与可重复对照 | [现状审计](work/v0.6.0-observability-audit.md) · [离线命令](development.md) |
 | 核心验证、API 预算与试题判分 | [v0.6.0 P0 验收与任务基线](work/v0.6.0.md) |

@@ -134,7 +134,36 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 
 ## 诊断记录与单运行查询
 
-见[诊断记录](trace.md)了解默认采集、保留期限、只读接口和导出边界。执行下文的两个包构建后，使用 `pnpm --filter @helmharness/runtime check` 和 `node --test apps/server/tests/trace-store.test.ts apps/server/tests/trace-http.test.ts apps/server/tests/observability.test.ts` 回归本地协议、数据库和 HTTP 接口。
+见[诊断记录](trace.md)了解采集、保留、只读查询、单请求检查和分卷导出。[复测记录](work/v0.6.0-trace-retest.md)列出实测范围、异常与剩余缺口。以下命令用本地模拟响应和临时工作区，无需 API 密钥。开发依赖需已安装。脚本会创建新目录，换一次目录名才能再次使用同一命令。
+
+```bash
+pnpm trace:audit --out=output/check-trace
+pnpm trace:endurance --sheets=2 --out=output/check-small
+pnpm trace:endurance --out=output/check-inventory
+pnpm trace:reader output/reader.html
+node scripts/eval/audit-tool-timing.mjs --out=output/compare-waits
+```
+
+- `trace:audit` 构建两个基础包，验证阅读器，运行传输、工具、压缩、恢复、目标、记忆等对照。`captures/evidence` 是匿名应用导出，`captures/controls` 是验收记录。分析进程只能读取前者与分析脚本。先在 `sealed` 固定诊断和摘要，再交给独立对照程序。`result.json` 汇总，`checks.json` 记录各样本核对数。重跑默认集不依赖付费记录。可选 `--packets=目录` 与 `--historical=目录` 仅适用于预先核准的交接回放和固定的历史题目资料，缺少材料不能宣称复现历史样本。
+- `trace:endurance` 按固定的 `pnpm-lock.yaml` 清单在一个会话里执行本地文件任务。2 批可检查入口，完整 26 批共 624 次受控请求。用量由程序生成。中途重开并重复提交，按独立传输、逐行文件结果和完整导出检查来源。见 `captures/archive.jsonl.gz`、`sealed/index.json` 和 `verified.json`。整包分析需要较多内存，建议至少留出 2 GiB 可用内存。变更锁文件前先确认清单语义与固定摘要。
+- [等待归因对照](../scripts/eval/audit-tool-timing.mjs)需已构建 contracts、runtime。只在独立测试进程运行 1 批清单，将 60 ms 等待随机放入同步采集内或其后，并保留短时对照。先看 `inventory/sheet-1.json` 原件、`inference.json` 隔离判读，再揭开 `assignments.json` 和 `comparison.json`。40 ms 分类阈值仅用于注入测试。机器自身负载导致混淆时，保留原记录核查。
+- `trace:reader` 生成单个可离线使用的网页，读取一份 JSON 或事件 JSONL，不需要连接本地服务。先用 `node scripts/trace/unpack.mjs` 拆分压缩归档，或将整包交给 `scripts/trace/inspect.mjs` 保留跨卷关联。
+
+按范围回归时，先执行 `pnpm build`。浏览器验证另需本机 Chrome。性能脚本在标准输出写 JSON，不含服务商延迟。
+
+```bash
+pnpm --filter @helmharness/runtime check
+node --test --test-concurrency=1 apps/server/tests/trace-store.test.ts apps/server/tests/trace-http.test.ts apps/server/tests/trace-effects.test.ts apps/server/tests/trace-memory.test.ts apps/server/tests/observability.test.ts apps/server/tests/eval-audit.test.ts apps/server/tests/goals-driver.test.ts apps/server/tests/goals-store.test.ts apps/server/tests/goals-runtime.test.ts apps/server/tests/questions.test.ts
+node --test scripts/trace/reader.test.mjs
+node scripts/verification/trace-ui.ts
+node scripts/verification/offline-trace.mjs
+node scripts/eval/benchmark-trace.ts --pairs=10
+node scripts/eval/benchmark-endurance.mjs --pairs=10 --out=output/inventory-pairs
+```
+
+`benchmark-endurance.mjs` 按与清单任务一致的工作负载交替采集开关。默认先预热一对，再计十对，每次使用新进程，完整 26 批，参数 `--sheets=2` 只用于快速自检。`comparison.json` 单列开关顺序、每批耗时、统计和请求规模与产物的摘要。执行时间包含审批轮询，排除导出、搭建、重启和事后查询。命令先检查请求规模、工具、模拟用量、保留数和文件结果，工作量不匹配就中止比较。
+
+应用变更仍需运行 `pnpm check`。若前置套件失败，另跑 `pnpm typecheck`、`pnpm check:architecture` 和 `python3 scripts/check_repository.py` 并记录阻塞。Windows 可用 `py -3.12 scripts/check_repository.py` 单独核对文档。
 
 ## 长流程与观测边界的离线核对
 
