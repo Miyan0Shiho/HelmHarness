@@ -99,6 +99,9 @@ describe('context compaction', () => {
       expect(prompt.length).toBeLessThanOrEqual(DEFAULT_COMPACTION_CONFIG.summaryInstructions.length);
     } else {
       expect(prompt).toBe(DEFAULT_COMPACTION_CONFIG.summaryInstructions);
+      expect(prompt).toContain('only this prefix');
+      expect(prompt).toContain('exact IDs, even those deferred');
+      expect(prompt).toContain('Do not solve tasks');
     }
   });
 

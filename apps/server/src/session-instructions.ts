@@ -6,6 +6,9 @@ import { SkillError, type SkillLibrary } from './instructions/index.ts';
 export const reportPathsInstruction =
   '- Report saved files using the exact paths from successful tool results. Preserve relative paths. Never invent a workspace prefix.';
 
+export const reportEvidenceInstruction =
+  '- Check explanations as well as totals against evidence. Distinguish when a record first appeared from when its status changed.';
+
 const SkillActivation = z.object({
   name: z.string().min(1).max(64),
   source: z.enum(['user', 'project', 'custom']).optional(),
