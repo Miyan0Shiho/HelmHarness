@@ -141,6 +141,87 @@ test('controlled artifacts require a separate exact allowlist, with no disclosur
   } finally { store.close(); }
 });
 
+test('only immutable validated metadata is reused within the active session, never on review or after erasure', () => {
+  const dir = sandbox();
+  let now = 1000;
+  const store = new TraceStore(dir, { now: () => now, review: {
+    ...s, expiresAt: 2000, markers: [{ label: 'ONLY', literal: 'REVIEW' }], publicText: ['REVIEW'],
+  } });
+  let renders = 0;
+  let first: readonly TraceFields[] | undefined;
+  function capture(scope: typeof s, value: string, kind: 'model.requested' | 'transport.dispatched' = 'model.requested') {
+    store.record(scope, kind, e => {
+      const build = () => {
+        renders++;
+        return Array.from({ length: 32 }, () => ({ role: 'user', content: e.text('user', value) }));
+      };
+      const messages = e.metadataChunk?.(kind === 'model.requested' ? 'request' : 'transport', 0, value, build) ?? build();
+      if (e.metadataChunk && !first) first = messages;
+      return { messages };
+    });
+  }
+  try {
+    capture(s, 'REVIEW');
+    capture(s, 'REVIEW');
+    assert.equal(renders, 2);
+    assert.ok(store.export(s, 0).evidence.some(r => r.publicText === 'REVIEW'));
+    now = 3000;
+    capture(s, secret);
+    capture(s, secret);
+    assert.equal(renders, 3);
+    assert.ok(first && Object.isFrozen(first) && Object.isFrozen(first[0]!) && Object.isFrozen(first[0]!['content']));
+    assert.throws(() => Object.assign(first![0]!['content'] as object, { state: 'reviewed' }));
+    capture(s, secret, 'transport.dispatched');
+    assert.equal(renders, 4);
+    const before = store.export(s, 0);
+    assert.equal(before.evidence.length, 0);
+    assert.ok(!JSON.stringify(before).includes(secret));
+    assert.deepEqual(before.events[2]!.fields, before.events[3]!.fields);
+    capture(s, privatePath);
+    capture(other, privatePath);
+    capture(s, privatePath);
+    assert.equal(renders, 7);
+    const latest = store.export(s, 0).events.at(-1)!.fields;
+    assert.notDeepEqual(before.events[2]!.fields, latest);
+    assert.notDeepEqual(store.export(other, 0).events[0]!.fields, latest);
+    capture(s, privatePath);
+    assert.equal(renders, 8);
+    assert.ok(store.deleteSession(s.sessionId));
+    start(store);
+    capture(s, privatePath);
+    assert.equal(renders, 9);
+    const restored = store.export(s, 0);
+    assert.deepEqual(restored.events.at(-1)!.fields, latest);
+    assert.ok(!JSON.stringify(restored).includes('example'));
+    for (const file of readdirSync(dir)) {
+      const bytes = readFileSync(join(dir, file));
+      assert.ok(!bytes.includes(secret) && !bytes.includes(privatePath));
+    }
+  } finally { store.close(); }
+});
+
+test('invalid fields never enter the verified message set or displace a valid chunk', () => {
+  const store = new TraceStore(sandbox());
+  let calls = 0;
+  try {
+    function attempt(key: string, unsafe: boolean) {
+      store.record(run, 'model.requested', e => ({ messages: e.metadataChunk!('request', 0, key, () => {
+        calls++;
+        return Array.from({ length: 32 }, () => ({ role: 'tool', content: unsafe ? { password: secret } : e.text('result', 'ok') }));
+      }) }));
+    }
+    attempt('same', true);
+    attempt('same', false);
+    attempt('different', true);
+    attempt('same', false);
+    const { events } = store.export(run, 0);
+    assert.deepEqual(events.map(e => e.kind), ['capture.gap', 'model.requested', 'capture.gap', 'model.requested']);
+    assert.equal(calls, 3);
+    assert.deepEqual(events[1]!.fields, events[3]!.fields);
+    assert.ok(!JSON.stringify(events).includes(secret));
+  } finally { store.close(); }
+});
+
 test('large metadata manifests remain independently readable by step and charge compressed storage only', () => {
   const dir = sandbox();
   let store = new TraceStore(dir, { retention: { perSession: 64 * 1024 } });

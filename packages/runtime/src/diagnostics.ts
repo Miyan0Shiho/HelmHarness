@@ -22,6 +22,10 @@ export interface EvidenceEncoder {
   text(category: EvidenceClass, value: string): TraceFields;
   tool(name: string): string;
   model(name: string): string;
+  /** Optional, synchronous reuse of fixed-size metadata-only chunks. The identity
+   * string is transient input like text(), never itself a diagnostic field. */
+  metadataChunk?(kind: 'request' | 'transport', offset: number, identity: string,
+    render: () => readonly TraceFields[]): readonly TraceFields[];
 }
 export type TraceFieldsFactory = (encoder: EvidenceEncoder) => TraceFields;
 export interface DiagnosticPort {

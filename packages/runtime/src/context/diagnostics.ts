@@ -41,6 +41,35 @@ export function describeMessage(e: EvidenceEncoder, m: ModelMessage, internal?: 
   }
 }
 
+// The key must vary for everything the renderer observes, including positions,
+// call IDs, block types, error flags and opaque length estimates. Use that same
+// pure renderer to produce a transient representation. Do not retain it.
+const identity: EvidenceEncoder = {
+  ref: value => 'ref/' + value,
+  text: (category, value) => ({ category, value }),
+  model: value => 'model/' + value,
+  tool: value => 'tool/' + value,
+};
+const chunk = 32;
+function messages<T>(
+  e: EvidenceEncoder, kind: 'request' | 'transport', input: readonly T[],
+  render: (encoder: EvidenceEncoder, row: T) => TraceFields, eligible: (row: T) => boolean,
+): readonly TraceFields[] {
+  const direct = (row: T) => render(e, row);
+  if (!e.metadataChunk || input.length < chunk) return input.map(direct);
+  const rows: TraceFields[] = [];
+  for (let at = 0; at < input.length; at += chunk) {
+    const block = input.slice(at, at + chunk);
+    if (block.length !== chunk || at >= 2048 || !block.every(eligible)) {
+      rows.push(...block.map(direct));
+      continue;
+    }
+    const material = JSON.stringify(block.map(item => render(identity, item)));
+    rows.push(...e.metadataChunk(kind, at, material, () => block.map(direct)));
+  }
+  return rows;
+}
+
 export function describeRequest(
   e: EvidenceEncoder, request: ProviderRequest, internal?: 'memory' | 'summary',
 ): TraceFields {
@@ -48,7 +77,9 @@ export function describeRequest(
     model: e.model(request.model),
     instructions: e.text('instructions', request.instructions),
     nonBlankInstructions: request.instructions.trim().length > 0,
-    messages: request.messages.map((m) => describeMessage(e, m, internal)),
+    messages: messages(e, 'request', request.messages, (key, m) => describeMessage(key, m, internal),
+      m => m.content.length <= 8192 && !('contentBlocks' in m && m.contentBlocks?.length)
+        && (m.role !== 'assistant' || m.toolCalls.every(c => c.argumentsJson.length <= 8192))),
     tools: request.tools.map((tool) => ({ tool: e.tool(tool.name), schema: e.ref(JSON.stringify(tool)) })),
   };
 }
@@ -80,7 +111,7 @@ export function describeWire(e: EvidenceEncoder, body: unknown): TraceFields {
       const fn = object(object(entry).function);
       return { tool: e.tool(str(fn.name)), version: e.ref(JSON.stringify(fn)) };
     }),
-    messages: root.messages.map((value: unknown) => {
+    messages: messages(e, 'transport', root.messages, (e, value: unknown) => {
       const row = object(value);
       const role = enumValue(row.role, ['system', 'assistant', 'user', 'tool']);
       const reasoning = str(row.reasoning_content);
@@ -103,6 +134,11 @@ export function describeWire(e: EvidenceEncoder, body: unknown): TraceFields {
         }) } : {}),
         ...(reasoning ? { opaqueChars: reasoning.length, opaqueEstimate: estimateTokens(reasoning) } : {}),
       };
+    }, value => {
+      const entry = object(value);
+      if (entry.content !== null && typeof entry.content !== 'string') return false;
+      return str(entry.content).length <= 8192 && list(entry.tool_calls).every(item =>
+        str(object(object(item).function).arguments).length <= 8192);
     }),
   };
 }

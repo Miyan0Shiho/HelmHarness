@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TraceFields, TraceKind } from '@helmharness/contracts';
 import type { DiagnosticPort, EvidenceEncoder, TraceScope } from '../src/diagnostics.js';
+import { describeRequest, describeWire } from '../src/context/diagnostics.js';
 import { ProviderError } from '../src/domain/errors.js';
 import type { Provider, ProviderRequest } from '../src/ports/provider.js';
 import { createDeepSeekProvider } from '../src/provider/deepseek.js';
@@ -256,5 +257,79 @@ describe('per-attempt trace contract', () => {
     expect(outputs[0]).toEqual(outputs[1]);
     expect(bodies).toHaveLength(2);
     expect(bodies[0]).toBe(bodies[1]);
+  });
+});
+
+describe('metadata message chunk identity', () => {
+  function track() {
+    const source: EvidenceEncoder = {
+      ref: v => 'id-' + v, text: (kind, v) => ({ kind, key: 'encoded-' + v }),
+      tool: name => 'tool-' + name, model: name => name,
+    };
+    const seen: { kind: string; offset: number; body: string; result: readonly TraceFields[] }[] = [];
+    const cached: EvidenceEncoder = { ...source, metadataChunk: (kind, offset, body, render) => {
+      const prev = seen.find(r => r.kind === kind && r.offset === offset && r.body === body);
+      const result = prev?.result ?? render();
+      seen.push({ kind, offset, body, result });
+      return result;
+    } };
+    return { source, cached, seen };
+  }
+
+  it('tracks rewrites, position, call references, errors and private lengths without collecting hidden text', () => {
+    const { source, cached, seen } = track();
+    const calls = [{ name: 'read_file', id: 'a', argumentsJson: '{"path":"x"}' }];
+    const model: ProviderRequest = { ...request, messages: [
+      { role: 'assistant', content: '', reasoning: 'NEVER-LEAVE', toolCalls: calls, finishReason: 'tool_calls' },
+      { role: 'tool', content: 'old', isError: false, toolCallId: 'a' },
+      ...Array.from({ length: 63 }, (_, i) => ({ role: 'user' as const, content: 'row-' + i })),
+    ] };
+    function check(input: ProviderRequest) {
+      const actual = describeRequest(cached, input);
+      expect(actual).toEqual(describeRequest(source, input));
+      expect(JSON.stringify(actual)).not.toContain('NEVER-LEAVE');
+      expect(seen.at(-2)?.offset).toBe(0);
+      expect(seen.at(-1)?.offset).toBe(32);
+    }
+    check(model);
+    check(model);
+    expect(seen[0]!.result).toBe(seen[2]!.result);
+    const a = model.messages[0]!, t = model.messages[1]!;
+    if (a.role !== 'assistant' || t.role !== 'tool') throw new Error('Fixture');
+    for (const changed of [
+      [{ ...a, reasoning: 'NEVER-LEAVE-*' }, t],
+      [{ ...a, toolCalls: [{ ...calls[0]!, id: 'b' }] }, t],
+      [{ ...a, toolCalls: [{ ...calls[0]!, argumentsJson: '{"path":"y"}' }] }, t],
+      [a, { ...t, isError: true }], [a, { ...t, content: 'new' }], [a, { ...t, toolCallId: 'b' }], [t, a],
+    ]) {
+      check({ ...model, messages: [...changed, ...model.messages.slice(2)] });
+      expect(seen.at(-2)!.body).not.toBe(seen[0]!.body);
+      expect(seen.at(-1)!.result).toBe(seen[1]!.result);
+    }
+    expect(JSON.stringify(seen)).not.toContain('NEVER-LEAVE');
+  });
+
+  it('keeps wire order and empty versus absent content, skipping attachment and oversize blocks', () => {
+    const { source, cached, seen } = track();
+    const history = Array.from({ length: 31 }, (_, i) => ({ role: 'tool', content: 'ok', tool_call_id: String(i) }));
+    const turn = { role: 'assistant', content: null, reasoning_content: 'DO-NOT-RETAIN',
+      tool_calls: [{ id: 'one', function: { name: 'write_file', arguments: '{}' } }] };
+    const check = (value: unknown) => {
+      const body = JSON.stringify({ messages: [value, ...history] });
+      const result = describeWire(cached, body);
+      expect(result).toEqual(describeWire(source, body));
+      expect(JSON.stringify(result)).not.toContain('DO-NOT-RETAIN');
+    };
+    check(turn);
+    check({ ...turn, content: '' });
+    check({ ...turn, reasoning_content: '这是等长以外的材料' });
+    check({ ...turn, tool_calls: [] });
+    expect(new Set(seen.map(s => s.body)).size).toBe(4);
+    expect(JSON.stringify(seen)).not.toContain('DO-NOT-RETAIN');
+    const n = seen.length;
+    check({ role: 'assistant' });
+    check({ role: 'user', content: [{ type: 'image_url', image_url: 'opaque' }] });
+    check({ ...turn, content: 'A'.repeat(9000) });
+    expect(seen).toHaveLength(n);
   });
 });

@@ -5,6 +5,7 @@ import type {
 import type { DiagnosticPort, TraceFieldsFactory, TraceScope } from '@helmharness/runtime';
 import { cleanGrant, checkFields, encoderFor, fingerprint, publicId, scopeKey, type TraceReviewGrant } from './trace-policy.ts';
 import { day, enforceCapacity, expire, openTraceDatabase, prepareWrites, type TraceDatabase, type TraceRetention } from './trace-database.ts';
+import { MessageMemo } from './trace-messages.ts';
 import { maxRowBytes, packRow } from './trace-compression.ts';
 import { priceSnapshot } from './trace-price.ts';
 import { meterPayload } from './trace-meter.ts';
@@ -77,7 +78,7 @@ export class TraceStore implements DiagnosticPort {
   #writes: ReturnType<typeof prepareWrites> | undefined;
   #key = Buffer.from(randomBytes(32));
   // Cache one scope derivation, never message text.
-  #scope: { sessionId: string; id: string; key: Buffer } | undefined;
+  #scope: { sessionId: string; id: string; key: Buffer; memo: MessageMemo } | undefined;
   #closed = false;
   #fault: TraceGap | undefined;
   #nextExpiry = 0;
@@ -107,7 +108,7 @@ export class TraceStore implements DiagnosticPort {
   get port(): DiagnosticPort | undefined { return this.#enabled && this.#db && !this.#closed ? this : undefined; }
   #identity(sessionId: string) {
     if (this.#scope?.sessionId !== sessionId) this.#scope = {
-      sessionId, id: fingerprint(this.#key, 'trace-id\0' + sessionId), key: scopeKey(this.#key, sessionId),
+      sessionId, id: fingerprint(this.#key, 'trace-id\0' + sessionId), key: scopeKey(this.#key, sessionId), memo: new MessageMemo(),
     };
     return this.#scope;
   }
@@ -155,7 +156,7 @@ export class TraceStore implements DiagnosticPort {
 
   record(scope: TraceScope, kind: TraceKind, fields: TraceFieldsFactory): void {
     if (!this.port) return;
-    const { id: traceId, key } = this.#identity(scope.sessionId);
+    const { id: traceId, key, memo } = this.#identity(scope.sessionId);
     if (this.#deleted.has(traceId)) {
       if (kind !== 'session.opened') return;
       this.#deleted.delete(traceId);
@@ -166,10 +167,12 @@ export class TraceStore implements DiagnosticPort {
       const grant = this.#grant(scope.sessionId, recordedAt);
       const evidence = new Map<string, TraceEvidence>();
       const versions = new Set<string>();
-      const input = fields(encoderFor(key, grant, evidence));
+      const encoder = encoderFor(key, grant, evidence);
+      const reuse = !grant && (kind === 'model.requested' || kind === 'transport.dispatched' || kind === 'transport.forwarded');
+      const input = fields(reuse ? memo.attach(encoder, key) : encoder);
       const data = kind === 'provider.finished' ? { ...input, price: priceSnapshot(input) } : input;
       stage = 'policy';
-      checkFields(data, versions);
+      checkFields(data, versions, 0, reuse ? memo.checked : undefined);
       stage = 'serialize';
       const runId = publicId(key, scope.runId);
       const row = {

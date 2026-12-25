@@ -116,7 +116,7 @@ export function encoderFor(key: Buffer, grant: TraceReviewGrant | undefined, evi
 
 const forbidden = /^(?:__proto__|constructor|prototype|authorization|headers|api[_-]?key|reasoning(?:_content)?|password|secret|environment|raw|token|cookie|base64)$/i;
 /** A final deny gate on typed fields. Never serialize an error object or a generic SDK object. */
-export function checkFields(value: TraceField, versions: Set<string>, depth = 0): void {
+export function checkFields(value: TraceField, versions: Set<string>, depth = 0, checked?: WeakSet<object>): void {
   if (depth > 16) throw new Error('Trace depth exceeded');
   if (value === null || typeof value === 'boolean') return;
   if (typeof value === 'number' && Number.isFinite(value)) return;
@@ -127,10 +127,11 @@ export function checkFields(value: TraceField, versions: Set<string>, depth = 0)
     throw new Error('Unsafe diagnostic value');
   }
   if (Array.isArray(value)) {
-    for (const item of value) checkFields(item, versions, depth + 1);
+    for (const item of value) checkFields(item, versions, depth + 1, checked);
     return;
   }
   if (typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) throw new Error('Invalid trace value');
+  if (depth === 2 && checked?.has(value)) return;
   const data = value as TraceFields;
   const { catalog, version, state, detail } = data;
   if (typeof catalog === 'string' && versionPattern.test(catalog)) versions.add(catalog);
@@ -146,6 +147,6 @@ export function checkFields(value: TraceField, versions: Set<string>, depth = 0)
     // This is an exact, built-in tool identifier. Its arguments and output
     // still go through the usual redaction. Never allow arbitrary cookie text.
     if (name === 'tool' && field === 'browser_cookies') continue;
-    checkFields(field, versions, depth + 1);
+    checkFields(field, versions, depth + 1, checked);
   }
 }
