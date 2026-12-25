@@ -7,6 +7,8 @@ import { cataloguePlan, corePlan, custodyPlan, transferPlan } from './review-pla
 import { offlineGate } from './review-offline.mjs';
 import { runStudy, compareRequest, permittedTarget, safeInput, sameInput } from './review-session.mjs';
 import { reportPathsInstruction } from '../../apps/server/src/session-instructions.ts';
+import { outputState } from './review-assessment.mjs';
+import { replayResponse } from './review-replay.mjs';
 import { ledger } from './review-ledger.mjs';
 import { Budget } from './transport.ts';
 import { compareSSE, observeSSE } from './review-wire.mjs';
@@ -59,6 +61,18 @@ test('hard request limit, inconsistent or excessive counts and a stopped account
   for (const input of ['C:\\Users\\fake', 'bearer abcdefghijklmnop', 'a token.txt', '/home/example/path']) {
     assert.equal(safeInput(input), false);
   }
+});
+
+test('valid wire, useful output and actual checkpoint are separate judgments', () => {
+  const end = { purpose: 'summary', fields: { validTerminal: true, finish: 'length',
+    usage: { completionTokens: 2048, reasoningTokens: 2048 } } };
+  const empty = { content: '', tools: [] };
+  assert.equal(outputState(end, empty), 'reasoning_only_limit');
+  assert.equal(outputState(end, { ...empty, content: 'cut' }), 'length');
+  end.fields.finish = 'stop';
+  assert.equal(outputState(end, empty), 'empty_text');
+  end.fields.validTerminal = false;
+  assert.equal(outputState(end, { ...empty, content: 'final' }), 'invalid_terminal');
 });
 
 test('an additional study keeps the earlier request count and plan identity distinct', t => {
@@ -130,6 +144,20 @@ for (const planOf of [corePlan, cataloguePlan, custodyPlan, transferPlan]) {
     assert.ok(readdirSync(join(dir, 'local-only')).filter(f => f.endsWith('.jsonl')).length === result.calls);
     if (plan.id === 'core') {
       assert.equal(result.calls, 4);
+      const local = join(dir, 'local-only');
+      const next = JSON.parse(readFileSync(join(local, 'input-2.json'), 'utf8')).request;
+      assert.throws(() => replayResponse(local, filtered[0], [{ role: 'assistant', toolCalls: [] }]));
+      const tail = offlineGate(plan, [[], [plan.answer]]);
+      const continued = await runStudy(plan, join(root, 'continued'), {
+        ...tail, replay: { through: 3, live: false, send(_url, _init, m) {
+          return replayResponse(local, filtered[m.q - 1], m.q === 1 ? next.messages : []);
+        } },
+      });
+      assert.equal(continued.stopped, null);
+      assert.deepEqual(tail.seen.map(m => m.q), [4]);
+      const rows = JSON.parse(readFileSync(join(root, 'continued', 'local-only', 'assessment.json'), 'utf8'));
+      assert.deepEqual(rows.map(r => r.replayed), [true, true, true, false]);
+      assert.equal(rows[2].checkpoint, 'compaction.completed');
       assert.ok(result.phases[0].summaryInstalled);
       assert.equal(result.phases.at(-1).finalText, plan.answer);
     } else if (plan.trail) {
@@ -142,6 +170,19 @@ for (const planOf of [corePlan, cataloguePlan, custodyPlan, transferPlan]) {
       const summary = source(gate.seen.find(i => i.purpose === 'summary').q);
       assert.ok(JSON.stringify(summary.body.messages).includes('VOL-T9Q4'));
       assert.ok(!JSON.stringify(summary.body.messages).includes('LOCAL_ONLY_RESPONSE_'));
+      const checks = JSON.parse(readFileSync(join(dir, 'local-only', 'assessment.json'), 'utf8'));
+      const summaryCheck = checks.find(v => v.purpose === 'summary');
+      assert.ok(summaryCheck.missingReferences.includes('VOL-T9Q4'));
+      assert.ok(summaryCheck.usable);
+      const older = structuredClone(summary);
+      older.request.instructions = older.body.messages[0].content = 'Prior guidance.';
+      older.meta.fingerprint = sameInput(JSON.stringify(older.body));
+      const variant = join(root, 'summary-control');
+      await compareRequest(plan, variant, offlineGate(plan), older, 'summary_policy');
+      const modified = JSON.parse(readFileSync(join(variant, 'local-only', 'input-1.json'), 'utf8'));
+      assert.deepEqual(modified.body, summary.body);
+      const detached = JSON.parse(readFileSync(join(variant, 'local-only', 'assessment.json'), 'utf8'));
+      assert.equal(detached[0].checkpoint, 'detached');
       const input = source(3);
       const compare = { ...plan, outputTokens: 2048 };
       const secondary = offlineGate(plan);

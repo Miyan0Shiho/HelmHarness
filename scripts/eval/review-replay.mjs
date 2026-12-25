@@ -1,0 +1,35 @@
+/** Reconstitute a controlled study turn for the offline leg only. Not a raw SSE replay:
+ * frame boundaries/timings differ. Validate the original three channels and tool order.
+ * Tool IDs are recovered from the next model input, or explicitly local if none was sent. */
+import assert from 'node:assert/strict';
+import { readLocalOutput } from '../trace/local-output.mjs';
+
+export function replayResponse(directory, end, nextMessages = []) {
+  const { fields: f } = end;
+  const { reasoning_content, content, tools } = readLocalOutput(directory, end);
+  assert.ok(f.validTerminal && f.usage && (f.finish === 'stop' || f.finish === 'tool_calls'));
+  assert.equal(tools.length > 0, f.finish === 'tool_calls');
+  const ids = nextMessages.findLast(m => m.role === 'assistant')?.toolCalls;
+  if (tools.length && ids) {
+    assert.equal(ids.length, tools.length);
+    assert.ok(ids.every((item, i) => item.name === tools[i].name && item.argumentsJson === tools[i].arguments));
+  }
+  const delta = {
+    ...(reasoning_content ? { reasoning_content } : {}),
+    ...(content ? { content } : {}),
+    ...(tools.length ? { tool_calls: tools.map((s, i) => ({
+      index: s.index, id: ids?.[i]?.id ?? 'offline-' + end.traceSeq + '-' + i, type: 'function',
+      function: { name: s.name, arguments: s.arguments },
+    })) } : {}),
+  };
+  const u = f.usage;
+  const frames = [
+    { choices: [{ index: 0, delta, finish_reason: f.finish }] },
+    { choices: [], usage: {
+      prompt_tokens: u.promptTokens, completion_tokens: u.completionTokens, total_tokens: u.totalTokens,
+      ...(u.reasoningTokens != null ? { completion_tokens_details: { reasoning_tokens: u.reasoningTokens } } : {}),
+    } },
+  ];
+  return new Response(frames.map(f => 'data: ' + JSON.stringify(f) + '\n\n').join('') + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } });
+}

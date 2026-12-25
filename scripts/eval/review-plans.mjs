@@ -1,6 +1,6 @@
 /** Standalone synthetic documents. No lockfile, project code, personal settings or web data. */
 import { coreCase } from './cases.ts';
-import { initial, drops, prompts, outputs, markers, note, toolNames } from './catalogue.ts';
+import { initial, drops, prompts, outputs, markers, note, tag, toolNames } from './catalogue.ts';
 
 export function corePlan() {
   const test = coreCase();
@@ -14,7 +14,7 @@ export function corePlan() {
 
 export function cataloguePlan() {
   return {
-    id: 'catalogue', files: initial, allowed: toolNames, outputs: outputs.flat(), deny: ['candidate.md'], markers, note,
+    id: 'catalogue', files: initial, allowed: toolNames, outputs: outputs.flat(), deny: ['candidate.md'], markers, note, references: Object.values(tag),
     stages: prompts.map((text, i) => ({ text, add: drops[i], writes: outputs[i], compact: i === 1, reopen: i === 1 })),
     // Keep exactly the same 6,144-token active input budget as the archived failure.
     outputTokens: 8192, inputBudget: 6144, steps: 8, maxRequests: 30,
@@ -82,7 +82,7 @@ function stocktake(id, records, batch, seal, initial) {
     'voided（被冲回的原业务单号数组）、seal（起始封签）、blocked（禁止借阅的库号数组）。' +
     '另写 handoff.md 简明记录重复、待签、草稿、撤销和借阅限制，附单号或联号。写完回读核验这三份产物，简报差异。' +
     '输入只读，不得写其他文件。';
-  return { id, files, trail, allowed: ['read_file', 'write_file'], outputs: writes,
+  return { id, files, trail, references: [seal, batch], allowed: ['read_file', 'write_file'], outputs: writes,
     markers: [...new Set([seal, batch, ...trail, ...writes, ...records.map(v => v[1])])],
     stages: [{ text, writes }], outputTokens: 8192, inputBudget: 6656, steps: 32, maxRequests: 36 };
 }

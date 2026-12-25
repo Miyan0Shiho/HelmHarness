@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { homedir } from 'node:os';
-import { observeModel } from '../../packages/runtime/dist/index.js';
+import { DEFAULT_COMPACTION_CONFIG, observeModel } from '../../packages/runtime/dist/index.js';
 import { TraceStore } from '../../apps/server/src/observability/trace-store.ts';
 import { createHarnessService } from '../../apps/server/src/service.ts';
 import { reportPathsInstruction } from '../../apps/server/src/session-instructions.ts';
@@ -15,6 +15,7 @@ import { SettingsStore } from '../../apps/server/src/settings.ts';
 import { localOutputs } from '../trace/local-output.mjs';
 import { writeLocalPage } from '../trace/local-view.mjs';
 import { fixture } from './run-case.ts';
+import { assessReview } from './review-assessment.mjs';
 import { matchesOutput } from './grade.ts';
 import { Budget, guardedProvider, projectBody } from './transport.ts';
 
@@ -50,6 +51,12 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
   const outputs = join(directory, 'local-only');
   const budget = new Budget(gate.live ? 'real_model' : 'offline_replay', { review: outputTokens });
   const calls = [];
+  // An offline prefix can exercise real tools and checkpoints but cannot invoke
+  // the live transport, settle money or claim a paid dispatch.
+  const replay = gate.replay;
+  if (replay) assert.ok(replay.live === false && Number.isSafeInteger(replay.through) &&
+    replay.through > 0 && replay.through < plan.maxRequests && typeof replay.send === 'function');
+  const prefix = replay && new Budget('offline_replay', { review: outputTokens });
   const wrap = localOutputs({ directory: outputs, sessionId, expiresAt,
     onError() { budget.stopped ??= 'local_capture_error'; } });
   let phase = 0;
@@ -61,10 +68,12 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
       if (q > plan.maxRequests) budget.stop('study_limit');
       const invocation = options.observer?.localAttempt?.(sessionId);
       if (!invocation) budget.stop('missing_attempt');
-      const attempt = { ...invocation, q, phase, cap: outputTokens, study: plan.id };
+      const replayed = !!replay && q <= replay.through;
+      const route = replayed ? replay : gate;
+      const attempt = { ...invocation, q, phase, cap: outputTokens, study: plan.id, replayed };
       let sent = false;
       const provider = guardedProvider({
-        budget, calls, allowed, workspace, taskId: plan.id,
+        budget: replayed ? prefix : budget, calls, allowed, workspace, taskId: plan.id,
         // The real transport binds its own key after the offline input checks.
         key: 'inert-evaluation-transport',
         transport: async (url, init) => {
@@ -79,15 +88,16 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
             system: digest(body.messages[0]?.content ?? ''), tools: digest(JSON.stringify(body.tools ?? [])) };
           // All messages in this study are synthetic. Prior DeepSeek fields are private.
           save(join(outputs, 'input-' + q + '.json'), { meta, request: JSON.parse(input), body });
-          gate.reserve?.(meta);
+          route.reserve?.(meta);
           sent = true;
-          return gate.send(url, init, meta);
+          return route.send(url, init, meta);
         },
       });
       try {
         yield* wrap(provider).stream(request, options);
       } finally {
-        if (sent) gate.settle?.(attempt, calls[q - 1], budget.stopped);
+        if (replayed && prefix.stopped) budget.stopped ??= 'replay_failed';
+        if (sent) route.settle?.(attempt, calls[q - 1], budget.stopped);
       }
     },
   };
@@ -97,6 +107,7 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
     finish(bundle, summary) {
       const trace = join(directory, 'trace.json');
       save(trace, bundle);
+      save(join(outputs, 'assessment.json'), assessReview(bundle, outputs, plan));
       save(join(outputs, 'result.json'), { ...summary, calls, stopped: budget.stopped });
       const count = writeLocalPage(trace, outputs, join(directory, 'local.html'));
       assert.equal(count, calls.length);
@@ -134,7 +145,8 @@ export async function runStudy(plan, directory, gate) {
         providerFactory: () => study.provider, toolAllowlist: plan.allowed,
         toolInputAllowed: (name, args) => permittedTarget(name, args, paths, plan.outputs),
         trace: { review: grant(sessionId, expiresAt, plan) },
-        runtimeConfig: { maxSteps: plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {} },
+        runtimeConfig: { maxSteps: plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
+          ...(plan.systemPrompt ? { systemPrompt: plan.systemPrompt } : {}) },
         memory: { initialConfig: { enabled: !!plan.note, use: !!plan.note, generate: false },
           environment: {}, modelFactory: () => null },
       });
@@ -242,6 +254,13 @@ export async function compareRequest(plan, directory, gate, input, change = 'out
     assert.ok(!request.instructions.includes(reportPathsInstruction) && request.instructions.includes(anchor));
     request.instructions = request.instructions.replace(anchor, reportPathsInstruction + '\n' + anchor);
     body.messages[0].content = request.instructions;
+  } else if (change === 'summary_policy') {
+    assert.equal(meta.purpose, 'summary');
+    assert.equal(body.max_tokens, plan.outputTokens);
+    assert.equal(body.messages[0].role, 'system');
+    assert.equal(request.instructions, body.messages[0].content);
+    assert.notEqual(request.instructions, DEFAULT_COMPACTION_CONFIG.summaryInstructions);
+    request.instructions = body.messages[0].content = DEFAULT_COMPACTION_CONFIG.summaryInstructions;
   } else {
     assert.equal(change, 'output_cap');
     assert.notEqual(body.max_tokens, plan.outputTokens);
