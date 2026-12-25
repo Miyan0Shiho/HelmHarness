@@ -4,7 +4,8 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { createApplication } from './application.ts';
+import { createApplication, type ApplicationOptions } from './application.ts';
+import type { HarnessService } from './service-contract.ts';
 import { InstanceLockedError } from './storage/index.ts';
 
 const Port = z.coerce.number().int().min(0).max(65535);
@@ -48,8 +49,16 @@ function parseCliArgs(argv: readonly string[]): ParsedArgs {
   return parsed;
 }
 
+/** Installed only by the explicit private recording command. No environment-only opt-in. */
+export interface LocalRecorder {
+  open(dataDir: string, webRoot: string): NonNullable<ApplicationOptions['localRecording']>;
+  watch(service: HarnessService): () => Promise<void>;
+}
+
 /** Startup is explicit about demo mode; it never falls back to fake replies on API failure. */
-export async function runApplication(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+export async function runApplication(
+  argv: readonly string[] = process.argv.slice(2), recorder?: LocalRecorder,
+): Promise<void> {
   const args = parseCliArgs(argv);
   if (args.help) {
     console.log([
@@ -106,7 +115,11 @@ export async function runApplication(argv: readonly string[] = process.argv.slic
       ? undefined
       : (process.env.HELMHARNESS_AUTH_TOKEN?.trim() || randomBytes(24).toString('hex'));
 
+    if (recorder && (demo || authDisabled || process.env.HELMHARNESS_TRACE === 'off')) {
+      throw new Error('Private recording requires a non-demo session, local authentication and tracing.');
+    }
     application = await createApplication({
+      ...(recorder ? { localRecording: recorder.open(resolvedDataDir, webRoot) } : {}),
       dataDir: resolvedDataDir,
       workspace: resolve(args.workspace ?? process.env.HELMHARNESS_WORKSPACE ?? projectRoot),
       webRoot,
@@ -121,12 +134,14 @@ export async function runApplication(argv: readonly string[] = process.argv.slic
       console.log('Local session auth token enabled (browser authenticates automatically via HttpOnly cookie on /).');
     }
     console.log('Stop with Ctrl+C.');
+    const stopRecording = recorder?.watch(application.service);
     let stopping = false;
     const stop = async () => {
       if (stopping) return;
       stopping = true;
       process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal);
-      await application?.close();
+      try { await stopRecording?.(); }
+      finally { await application?.close(); }
     };
     const onSignal = () => { void stop().catch(() => { process.exitCode = 1; }); };
     process.on('SIGINT', onSignal); process.on('SIGTERM', onSignal);

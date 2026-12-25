@@ -6,7 +6,7 @@ import { readExport } from './format.mjs';
 import { page, snapshot } from './view.mjs';
 import { readLocalOutput } from './local-output.mjs';
 
-export function localFrame(bundle, directory) {
+export function localFrame(bundle, directory, captured) {
   const base = snapshot(bundle);
   if (!lstatSync(directory).isDirectory()) throw Error('LOCAL_DIRECTORY_REQUIRED');
   const local = Object.create(null);
@@ -14,6 +14,9 @@ export function localFrame(bundle, directory) {
   let size = 0;
   for (const row of base.data.events) {
     if (row.kind !== 'provider.finished' || !['answer', 'summary'].includes(row.purpose)) continue;
+    // An existing Web session can predate the explicit recording interval.
+    // The standalone converter remains strict when no verified capture set is supplied.
+    if (captured && !captured.has(row.attemptId)) continue;
     if (seen.has(row.attemptId)) throw Error('AMBIGUOUS_ATTEMPT');
     seen.add(row.attemptId);
     const output = readLocalOutput(directory, row);

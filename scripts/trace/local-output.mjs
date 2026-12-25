@@ -10,7 +10,7 @@ function requireTrue(ok) { if (!ok) throw Error('INVALID_LOCAL_OUTPUT'); }
 
 // Create once; the caller can reuse the wrapper factory when reopening the same session.
 // No auto-discovery, global setting, command line credential or fallback to the standard log.
-export function localOutputs({ directory, sessionId, expiresAt, onError }) {
+export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved }) {
   requireTrue(typeof sessionId === 'string' && sessionId.length && Number.isSafeInteger(expiresAt)
     && expiresAt > Date.now() && typeof onError === 'function');
   mkdirSync(directory, { mode: 0o700 });
@@ -75,7 +75,10 @@ export function localOutputs({ directory, sessionId, expiresAt, onError }) {
             try {
               flush();
               if (fd !== undefined) write({ state, sha256: hash.digest('hex') }, true);
-              if (fd !== undefined) { fsyncSync(fd); closeSync(fd); fd = undefined; }
+              if (fd !== undefined) {
+                fsyncSync(fd); closeSync(fd); fd = undefined;
+                try { onSaved?.(key.attemptId); } catch { /* never affect the provider */ }
+              }
             } catch { fail('close'); }
           }
         }

@@ -48,6 +48,8 @@ function run(name, args, analyse = false) {
 
 console.log('Offline evidence directory ' + root);
 run('reader', ['--test', join(code, 'reader.test.mjs')]);
+run('local-review', ['--test', join(code, 'local-output.test.mjs'), join(code, 'record.test.mjs'),
+  join(repo, 'scripts', 'eval', 'review-session.test.mjs')]);
 for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission', 'loss', 'release', 'hooks', 'memory', 'children', 'interactions', 'readback']) {
   run(script, [join(repo, 'scripts', 'eval', 'audit-' + script + '.ts'), '--trace-dir=' + captures,
     ...(script === 'handover' && packets ? ['--packets=' + resolve(packets)] : [])]);

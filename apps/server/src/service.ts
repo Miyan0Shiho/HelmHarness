@@ -72,6 +72,8 @@ export interface CreateServiceOptions {
   readonly toolAllowlist?: readonly string[];
   /** Optional host restriction on effective arguments. Pure, synchronous and deny-only. */
   readonly toolInputAllowed?: (name: string, input: unknown) => boolean;
+  /** Local host only. Excludes background memory, sibling sessions and ordinary exports. */
+  readonly localRecording?: { readonly sessionId: string; readonly wrap: (provider: Provider) => Provider };
   readonly executionPolicy?: ExecutionPolicy;
   readonly worktreeRoot?: string;
   readonly browser?: Omit<BrowserSessionManagerOptions, 'artifactsRoot'>;
@@ -426,7 +428,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
     const view = settings.view();
     const apiKey = view.hasApiKey ? settings.credentials().apiKey : undefined;
-    const provider = options.providerFactory?.({ provider: view.provider, apiKey })
+    const baseProvider = options.providerFactory?.({ provider: view.provider, apiKey })
       ?? (() => {
         const credentials = settings.credentials();
         return createDeepSeekProvider({
@@ -436,6 +438,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           maxRetries: 0,
         });
       })();
+    const provider = diagnostics && options.localRecording?.sessionId === id
+      ? options.localRecording.wrap(baseProvider) : baseProvider;
     const extensions = await resourcesFor(record);
     const isReview = profiles.get(id).kind === 'review';
     const runtime = createRuntime({
