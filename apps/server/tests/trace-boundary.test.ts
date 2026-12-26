@@ -36,7 +36,14 @@ for (const target of [...manifest, 'usage.observed', 'provider.finished']) {
         for (const kind of manifest.filter(name => prefix.includes(name))) {
           const pair = events.filter(e => e.kind === kind);
           assert.equal(pair.length, 2);
-          assert.equal((pair[1]!.fields['messages'] as unknown[]).length, 97);
+          const messages = pair[1]!.fields['messages'] as { role: string; opaqueChars?: number; call?: string;
+            calls?: { call: string; tool: string }[] }[];
+          assert.equal(messages.length, 97);
+          assert.deepEqual(messages.slice(0, 3).map(m => m.role), ['user', 'assistant', 'tool']);
+          assert.equal(messages[1]!.opaqueChars, 'private-inventory-reasoning'.length);
+          assert.equal(messages[1]!.calls?.[0]?.tool, 'read_file');
+          assert.match(messages[2]!.call ?? '', /^h_[a-f0-9]{32}$/);
+          assert.equal(messages[1]!.calls?.[0]?.call, messages[2]!.call);
           assert.deepEqual(pair[0]!.fields['messages'], pair[1]!.fields['messages']);
         }
         const pending = target !== 'model.requested' && target !== 'provider.finished';

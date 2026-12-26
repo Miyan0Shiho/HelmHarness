@@ -344,6 +344,70 @@ describe('metadata message chunk identity', () => {
     expect(JSON.stringify(seen)).not.toContain('NEVER-LEAVE');
   });
 
+  it('keeps categories distinct and excludes unobserved fields, blocks and oversized values from keys', () => {
+    const { source, cached, seen } = track();
+    const tail = Array.from({ length: 30 }, () => ({ role: 'user' as const, content: 'line' }));
+    const tool = { role: 'tool' as const, content: 'text', toolCallId: 'linked', isError: false,
+      structuredContent: { internal: 'NEVER-STRUCTURED' } };
+    const user = { role: 'user' as const, content: 'user', origin: { kind: 'automation' as const, label: 'NEVER-ORIGIN' } };
+    const check = (first: ProviderRequest['messages'][number], purpose?: 'summary' | 'memory') => {
+      const input = { ...request, messages: [first, user, ...tail] };
+      expect(describeRequest(cached, input, purpose)).toEqual(describeRequest(source, input, purpose));
+    };
+    check(tool);
+    check(tool, 'summary');
+    check(tool, 'memory');
+    expect(new Set(seen.map(s => s.body)).size).toBe(3);
+    check({ ...tool, content: 'x'.repeat(8192) });
+    const n = seen.length;
+    expect(n).toBe(4);
+    check({ ...tool, content: 'x'.repeat(8193) });
+    check({ ...tool, contentBlocks: [{ type: 'image', mimeType: 'image/png', data: 'NEVER-IMAGE' }] });
+    check({ role: 'assistant', content: '', reasoning: 'NEVER-OPAQUE', finishReason: 'tool_calls',
+      toolCalls: [{ id: 'same', name: 'read_file', argumentsJson: 'a'.repeat(8193) }] });
+    // A forged value that serializes like a prior call ID cannot hit that row.
+    check({ ...tool, toolCallId: { toJSON: () => 'linked' } as unknown as string });
+    expect(seen).toHaveLength(n);
+    expect(JSON.stringify(seen.map(s => s.body))).not.toContain('NEVER-');
+  });
+
+  it('keeps the unshared tail after the 2,048-message reuse limit', () => {
+    const { cached, seen } = track();
+    const messages = Array.from({ length: 2080 }, (_, i) => ({ role: 'user' as const, content: 'i' + i }));
+    const result = describeRequest(cached, { ...request, messages });
+    expect(seen).toHaveLength(64);
+    expect(seen.at(-1)?.offset).toBe(2016);
+    expect((result['messages'] as TraceFields[]).at(-1)).toEqual({
+      role: 'user', content: { kind: 'user', key: 'encoded-i2079' },
+    });
+  });
+
+  it('keeps partial SDK calls and opaque estimates distinct from hidden text and unknown properties', () => {
+    const { source, cached, seen } = track();
+    const history = Array.from({ length: 31 }, () => ({ role: 'user', content: 'q' }));
+    const check = (reasoning: string) => {
+      const body = JSON.stringify({ messages: [{
+        role: 'assistant', content: null, reasoning_content: reasoning, ignored: 'NEVER-SDK',
+        tool_calls: [{ id: 'a', function: { arguments: 'partial' } }, null],
+      }, ...history] });
+      const result = describeWire(cached, body);
+      expect(result).toEqual(describeWire(source, body));
+      expect((result['messages'] as TraceFields[])[0]).toMatchObject({
+        contentKind: 'null', opaqueChars: 2,
+        calls: [{ call: 'id-a', tool: 'tool-', arguments: { kind: 'schema', key: 'encoded-partial' } },
+          { call: 'id-', tool: 'tool-', arguments: { kind: 'schema', key: 'encoded-' } }],
+      });
+      expect(describeWire(cached, body.slice(0, -1))['format']).toBe('unrecognized');
+    };
+    check('甲乙');
+    check('丙丁');
+    check('xy');
+    expect(seen).toHaveLength(3);
+    expect(seen[0]!.result).toBe(seen[1]!.result);
+    expect(seen[0]!.result).not.toBe(seen[2]!.result);
+    expect(seen.map(s => s.body).join('')).not.toMatch(/甲乙|丙丁|xy|NEVER-SDK/);
+  });
+
   it('uses a transient exact-string digest for bounded wire reuse only', () => {
     const seen: string[] = [];
     const cached: EvidenceEncoder = { ...encoder, metadataWire(digest, render) {

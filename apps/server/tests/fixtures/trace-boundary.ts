@@ -20,10 +20,20 @@ const diagnostics: DiagnosticPort = { record(scope, kind, factory) {
 } };
 const sessionId = 'test-session';
 const runId = randomUUID();
-const messages = Array.from({ length: 97 }, (_, i) =>
+const user = { role: 'user' as const, content: 'private-inventory-query' };
+const reasoning = 'private-inventory-reasoning';
+const call = { id: 'action-1', name: 'read_file', argumentsJson: '{"path":"private-inventory-input"}' };
+const tail = Array.from({ length: 94 }, (_, i) =>
   ({ role: 'user' as const, content: 'private-inventory-'.repeat(10) + i }));
-const request = { model: 'deepseek-flash', instructions: '', tools: [], messages };
-const body = JSON.stringify({ model: request.model, messages });
+const request = { model: 'deepseek-flash', instructions: '', tools: [], messages: [
+  user, { role: 'assistant' as const, content: '', reasoning, toolCalls: [call], finishReason: 'tool_calls' as const },
+  { role: 'tool' as const, toolCallId: call.id, content: 'private-inventory-return', isError: false }, ...tail,
+] };
+const body = JSON.stringify({ model: request.model, messages: [
+  user, { role: 'assistant', content: null, reasoning_content: reasoning,
+    tool_calls: [{ id: call.id, type: 'function', function: { name: call.name, arguments: call.argumentsJson } }] },
+  { role: 'tool', tool_call_id: call.id, content: 'private-inventory-return' }, ...tail,
+] });
 const usage = { promptTokens: 10, completionTokens: 1, totalTokens: 11 };
 const provider: Provider = { id: 'offline', async *stream(_, { observer }) {
   observer!.dispatch(body, 'custom');
