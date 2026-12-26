@@ -124,7 +124,9 @@ test('a fixed wrong answer cannot imply an input cut, even when both arms save i
     assert.equal(cuts.checked, 1);
     assert.equal(cuts.gaps, 0);
     const [a, b] = rows.slice(4, 6).map(r => JSON.parse(r.saved.inputs[0].body).messages[1].content);
-    return { a, b, cuts: cuts.splits };
+    const ends = frame.data.events.filter(e => e.kind === 'context.segment' && e.fields.stage === 'segment')
+      .map(e => e.fields.recordEnd);
+    return { a, b, cuts: cuts.splits, ends };
   };
   const a = inspect(old), b = inspect(current);
   assert.deepEqual(a.cuts.map(c => [c.left.text, c.right.text]), [['8', '12,CD202']]);
@@ -132,7 +134,16 @@ test('a fixed wrong answer cannot imply an input cut, even when both arms save i
   const boundary = a.cuts[0];
   const before = boundary.left.offset - 1, after = boundary.right.offset;
   assert.equal(a.a.slice(0, before) + a.a.slice(before + 1), b.a);
-  assert.equal(a.b.slice(0, after) + '8' + a.b.slice(after), b.b);
+  // Compare the complete recorded transcript separately from the host's
+  // instruction. The legacy arm has no footer in either segment.
+  const transcript = a.b.slice(0, after) + '8' + a.b.slice(after);
+  assert.deepEqual(a.ends, [undefined, undefined]);
+  assert.deepEqual(b.ends, [{ state: 'no_room', offset: b.a.length, tokens: 0 },
+    { state: 'guided', offset: transcript.length, tokens: 69 }]);
+  assert.equal(b.b.slice(0, b.ends[1].offset), transcript);
+  assert.equal(b.b.slice(b.ends[1].offset), '\n\n[End of recorded data. Return a brief factual handoff in your own words. '
+    + 'Keep exact IDs and source locations, confirmed effects, denials and unresolved questions. '
+    + 'A proposal alone proves no execution. Do not continue the task, simulate actions or reproduce a tool transcript.]');
   assert.equal(old.rows[6].saved.tools[0].arguments, current.rows[6].saved.tools[0].arguments);
 });
 
