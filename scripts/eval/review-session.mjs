@@ -43,7 +43,7 @@ export function permittedTarget(name, args, paths, outputs) {
   return (name === 'read_file' && paths.has(target)) || (name === 'write_file' && outputs.includes(target));
 }
 
-function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
+export function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
   const { outputTokens, allowed } = plan;
   assert.ok(allowed.length && allowed.every(k => ['list', 'read_file', 'write_file'].includes(k)));
   assert.ok(!gate.live || (typeof gate.reserve === 'function' && typeof gate.settle === 'function'));
