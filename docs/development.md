@@ -165,6 +165,28 @@ node scripts/eval/benchmark-endurance.mjs --pairs=10 --out=output/inventory-pair
 
 应用变更仍需运行 `pnpm check`。若前置套件失败，另跑 `pnpm typecheck`、`pnpm check:architecture` 和 `python3 scripts/check_repository.py` 并记录阻塞。Windows 可用 `py -3.12 scripts/check_repository.py` 单独核对文档。
 
+### 只为指定会话保留 DeepSeek 返回的推理
+
+普通诊断不保存推理原文。需要核实模型写过什么时，先在工作台找到会话 ID，按[单会话录制与恢复](work/v0.6.0-private-recording.md)关闭使用同一数据目录的宿主，选择下面一种命令。保留原来的工作区和数据目录参数，用实际 ID 替换 `session-01`。
+
+```bash
+pnpm trace:record --session session-01 --minutes 30
+pnpm trace:record --session session-01 --minutes 30 --include-inputs
+```
+
+打开命令打印的本机 `private.html`。第一条单独记录接口实际返回的字段。第二条还会在当前请求里记录过去的对话、工具内容与历史推理，须明确接受这些数据被保存在本机。文件可能含密钥、个人信息或未公开的工作材料。不要上传、提交、外发或作为下一个模型的默认输入。正常使用模型仍会产生费用。
+
+### 在不调用模型的情况下检查本轮复盘
+
+```bash
+node scripts/eval/check-findings.mjs
+node --test scripts/eval/check-findings.test.mjs scripts/eval/release-*.test.mjs
+node --test --test-concurrency=2 scripts/trace/local-*.test.mjs scripts/trace/reader.test.mjs
+node scripts/verification/trace-ui.ts
+```
+
+先构建各包。第一条只核对[问题索引](work/v0.6.0-findings.json)中的版本、证据引用、计费序号与对照分组。已持有相应材料时才可另加 `--archives output/v06-source/official output/v06-field/official`，核查实际归档。另见[分段与交接对照](work/v0.6.0-ruff-review.md)、[长会话](work/v0.6.0-long-session.md)和[成本测试](work/v0.6.0-trace-cost.md)。上面的 UI 测试监听本机端口并使用受控响应。
+
 ## 长流程与观测边界的离线核对
 
 已安装依赖时从仓库根目录运行以下命令。先构建两个包，确保服务端加载当前源码对应的产物。

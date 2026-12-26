@@ -9,6 +9,9 @@
 | 当前状态和接续条件 | [当前工作](work/current.md) |
 | v0.6.0 长任务复盘的范围、顺序与验收 | [开发计划](work/v0.6.0-plan.md) · [诊断记录设计草案](work/v0.6.0-trace-contract.md) |
 | 长任务复测、异常定位与待验证项 | [v0.6.0 日志复盘与对照](work/v0.6.0-trace-retest.md) |
+| 单会话私密原文、离线恢复和证据核对 | [自选录制](work/v0.6.0-private-recording.md) · [改稿](work/v0.6.0-local-revisions.md) · [行数](work/v0.6.0-local-tables.md) · [错卷](work/v0.6.0-local-citations.md) · [切口](work/v0.6.0-local-splits.md) |
+| 真实请求如何偏离，如何做对照 | [60 次对照](work/v0.6.0-deepseek-review.md) · [巡展与换班](work/v0.6.0-long-session.md) · [Ruff 交接](work/v0.6.0-ruff-review.md) · [字段判据](work/v0.6.0-release-grade.md) · [问题索引 JSON](work/v0.6.0-findings.json) |
+| 采集成本、中断恢复和平台限制 | [开销对照](work/v0.6.0-trace-cost.md) · [Windows 验证](work/v0.6.0-windows-validation.md) |
 | 产品诊断、数据保留、查询和导出 | [诊断记录](trace.md) |
 | 日志缺口、逐步证据与可重复对照 | [现状审计](work/v0.6.0-observability-audit.md) · [离线命令](development.md) |
 | 核心验证、API 预算与试题判分 | [v0.6.0 P0 验收与任务基线](work/v0.6.0.md) |
