@@ -220,6 +220,12 @@ for (const planOf of [corePlan, cataloguePlan, custodyPlan, transferPlan]) {
       assert.equal(secondary.seen[0].fingerprint, input.meta.fingerprint);
       const after = JSON.parse(readFileSync(join(root, 'pair', 'local-only', 'input-1.json'), 'utf8')).body;
       assert.deepEqual(after, { ...input.body, max_tokens: 2048 });
+      const exact = join(root, 'exact');
+      const sample = offlineGate(plan);
+      await compareRequest(plan, exact, sample, input, 'observed');
+      assert.deepEqual(JSON.parse(readFileSync(join(exact, 'local-only', 'input-1.json'), 'utf8')).body, input.body);
+      assert.equal(sample.seen.length, 1);
+      assert.equal(JSON.parse(readFileSync(join(exact, 'local-only', 'result.json'), 'utf8')).toolsExecuted, 0);
       const previous = structuredClone(input);
       const original = previous.request.instructions.replace(reportPathsInstruction + '\n', '');
       assert.notEqual(original, input.request.instructions);
