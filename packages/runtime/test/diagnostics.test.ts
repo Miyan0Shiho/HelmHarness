@@ -244,13 +244,120 @@ describe('per-attempt trace contract', () => {
     expect(short.last()).toMatchObject({ issue: 'preflight', usageState: 'notDispatched', dispatches: 0 });
     const net = await run(fake(async () => { throw new TypeError('PRIVATE-SECRET'); }));
     expect(net.last()).toMatchObject({ issue: 'network', dispatches: 1, usageState: 'missing' });
-    expect(net.select('transport.failure')[0]?.fields).toMatchObject({ remoteAccepted: null });
+    expect(net.select('transport.failure')[0]?.fields).toMatchObject({ remoteAccepted: null, failureKind: 'unknown' });
     const http = await run(fake(async () => new Response('PRIVATE-BODY', { status: 429 })));
     expect(http.last()).toMatchObject({ issue: 'http', status: 429, usageState: 'missing' });
+    expect(short.select('transport.failure')).toHaveLength(0);
+    expect(http.select('transport.failure')).toHaveLength(0);
     const controller = new AbortController();
     const cancelled = await run(fake(async () => { controller.abort(); return response(...normal); }), controller);
     expect(cancelled.last()).toMatchObject({ issue: 'cancelled', validTerminal: false });
     expect(JSON.stringify([net.rows, http.rows, cancelled.rows])).not.toContain('PRIVATE-');
+  });
+
+  it('links a nested transport signal to the forwarded dispatch without assuming acceptance or usage', async () => {
+    const cap = await run({
+      id: 'wrapped',
+      stream(input, options) {
+        return fake(async (_url, init) => {
+          options.observer?.forwarded?.(String(init?.body), 'guarded', 'unchanged');
+          const cause = Object.assign(new Error('PRIVATE-HOST'), {
+            code: 'ECONNRESET', path: 'PRIVATE-PATH', headers: { value: 'PRIVATE-HEADER' },
+          });
+          throw new TypeError('PRIVATE-MESSAGE ENOTFOUND', { cause });
+        }).stream(input, options);
+      },
+    });
+    expect(cap.failed).toBe(true);
+    expect(cap.select('provider.attempted')).toHaveLength(1);
+    const failure = cap.select('transport.failure');
+    expect(failure).toHaveLength(1);
+    expect(failure[0]?.fields).toEqual({
+      failureKind: 'reset', aborted: false, remoteAccepted: null, elapsedMs: expect.any(Number),
+    });
+    expect(failure[0]?.scope).toEqual(cap.select('transport.forwarded')[0]?.scope);
+    expect(failure[0]?.scope).toEqual(cap.select('transport.dispatched')[0]?.scope);
+    expect(cap.select('transport.headers')).toHaveLength(0);
+    expect(cap.select('usage.observed')).toHaveLength(0);
+    expect(cap.last()).toMatchObject({
+      dispatches: 1, blocks: 0, status: null, headersMs: null, issue: 'network', errorCode: 'provider_network',
+      retriable: true, validTerminal: false, reports: 0, usageState: 'missing', usage: null,
+    });
+    expect(JSON.stringify(cap.rows)).not.toMatch(/ECONNRESET|ENOTFOUND|PRIVATE-/);
+  });
+
+  it('observes explicit cancellation separately from a transport timeout and never settles either', async () => {
+    const controller = new AbortController();
+    const cancelled = await run(fake(async () => {
+      controller.abort();
+      throw new Error('PRIVATE-ABORT');
+    }), controller);
+    expect(cancelled.select('transport.failure')[0]?.fields).toMatchObject({
+      failureKind: 'cancelled', aborted: true, remoteAccepted: null,
+    });
+    expect(cancelled.last()).toMatchObject({ issue: 'cancelled', usageState: 'missing', errorCode: 'provider_aborted' });
+
+    const timeout = await run(fake(async () => {
+      throw Object.assign(new Error('PRIVATE-MESSAGE'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+    }));
+    expect(timeout.select('transport.failure')[0]?.fields).toMatchObject({
+      failureKind: 'timeout', aborted: false, remoteAccepted: null,
+    });
+    expect(timeout.last()).toMatchObject({ usageState: 'missing', dispatches: 1 });
+    expect(JSON.stringify([cancelled.rows, timeout.rows])).not.toMatch(/UND_ERR_CONNECT_TIMEOUT|PRIVATE-/);
+  });
+
+  it('does not equate the SDK deadline signal alone with caller cancellation', async () => {
+    // Simulate the native abort response without opening a socket.
+    const cap = await run(createDeepSeekProvider({
+      apiKey: 'PRIVATE-FIXTURE', baseURL: 'http://invalid.example/v1', timeoutMs: 25, maxRetries: 0,
+      fetch: async (_url, init) => new Promise<Response>((_resolve, reject) => {
+        const abort = () => reject(new DOMException('PRIVATE-ABORT', 'AbortError'));
+        if (init?.signal?.aborted) abort();
+        else init?.signal?.addEventListener('abort', abort, { once: true });
+      }),
+    }));
+    expect(cap.select('transport.failure')[0]?.fields).toMatchObject({
+      failureKind: 'unknown', aborted: true, remoteAccepted: null,
+    });
+    expect(cap.last()).toMatchObject({ issue: 'timeout', errorCode: 'provider_network', usageState: 'missing' });
+    expect(JSON.stringify(cap.rows)).not.toContain('PRIVATE-');
+  });
+
+  it('preserves legacy observations and rechecks failure fields from untyped providers', async () => {
+    const cap = await run({
+      id: 'untyped',
+      async *stream(_req, { observer: o }) {
+        o?.dispatch('one');
+        o?.failed(false);
+        o?.dispatch('two');
+        o?.failed('PRIVATE-ABORTED' as never, 'PRIVATE-REASON' as never);
+        o?.dispatch('three');
+        o?.failed(false, { code: 'ENOTFOUND' } as never);
+        yield* [];
+        throw new ProviderError('provider_network', 'PRIVATE-ERROR');
+      },
+    });
+    const rows = cap.select('transport.failure');
+    expect(rows).toHaveLength(3);
+    expect(rows[0]?.fields).not.toHaveProperty('failureKind');
+    for (const row of rows.slice(1)) {
+      expect(row.fields).toMatchObject({ aborted: false, failureKind: 'unknown', remoteAccepted: null });
+    }
+    expect(cap.last()).toMatchObject({ issue: 'network', usageState: 'missing', dispatches: 3 });
+    expect(JSON.stringify(cap.rows)).not.toMatch(/ENOTFOUND|PRIVATE-/);
+  });
+
+  it('does not let a throwing failure observer replace the original provider failure', async () => {
+    const provider = fake(async () => { throw Object.assign(new Error('PRIVATE-DNS'), { code: 'ENOTFOUND' }); });
+    const failed = vi.fn(() => { throw new DOMException('PRIVATE-OBSERVER', 'AbortError'); });
+    const stream = provider.stream(request, { signal: new AbortController().signal, observer: {
+      dispatch() {}, headers() {}, failed, frame() {}, finish() {}, issue() {},
+    } });
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+      code: 'provider_network', retriable: true, message: 'Provider connection failed',
+    });
+    expect(failed).toHaveBeenCalledExactlyOnceWith(false, 'dns');
   });
 
   it('links a block to one SDK dispatch and leaves prior unknown calls unresolved', async () => {
