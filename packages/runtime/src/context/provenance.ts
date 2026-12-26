@@ -151,7 +151,8 @@ export function noteRender(
         return {
           historyIndex: from + index, index, ...describeMessage(e, message),
           contentRange: ranges[index]!.contentRange, argumentRanges: ranges[index]!.argumentRanges,
-          rendered: e.text('summary', rendered), reason: limited ? 'maxToolResultChars' : null,
+          rendered: e.text(message.role === 'tool' && message.isError ? 'error' : 'summary', rendered),
+          reason: limited ? 'maxToolResultChars' : null,
           included: [[0, end]], omitted: limited ? [[end, content.length]] : [],
           ...(message.role === 'assistant' ? { toolArgumentsIncluded: true, opaqueIncluded: false } : {}),
           ...(message.role !== 'assistant' && message.contentBlocks?.length ? { blocksIncluded: false } : {}),

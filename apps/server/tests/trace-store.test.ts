@@ -103,6 +103,50 @@ test('built-in browser tool names do not erase requests, unsafe values leave a s
   } finally { store.close(); }
 });
 
+test('an exact text grant for success cannot publish a tool failure or a combined summary prompt', async () => {
+  const content = 'TEST_42 same input';
+  const prompt = 'TOOL RESULT (error):\n' + content;
+  const policy = { ...s, expiresAt: 20_000, publicText: [content, prompt],
+    markers: [{ label: 'TEST_42', literal: 'TEST_42' }] };
+  const provider: Provider = { id: 'local', async *stream() {
+    yield { type: 'turn', message: {
+      role: 'assistant', content: 'ok', reasoning: '', toolCalls: [], finishReason: 'stop',
+    }, usage: { promptTokens: 4, completionTokens: 1, totalTokens: 5 } };
+  } };
+  for (const review of [undefined, policy]) {
+    const store = new TraceStore(sandbox(), { now: () => 10_000, ...(review ? { review } : {}) });
+    try {
+      start(store);
+      const query = async (purpose: 'summary' | 'answer', isError: boolean) => {
+        const scope = { ...run, purpose, modelCallId: randomUUID() };
+        const message = purpose === 'summary' ? { role: 'user' as const, content: prompt }
+          : { role: 'tool' as const, content, toolCallId: 't', isError };
+        const req = { model: 'deepseek-flash', instructions: '', tools: [], messages: [message] };
+        for await (const _ of observeModel(store, scope, provider, req, new AbortController().signal)) { /* drain */ }
+        const out = store.export(s, 0);
+        const row = out.events.findLast(e => e.kind === 'model.requested');
+        assert.equal(row?.modelCallId, scope.modelCallId);
+        const body = (row.fields['messages'] as readonly TraceFields[])[0]!['content'] as TraceFields;
+        return { out, body };
+      };
+      const error = await query('answer', true);
+      assert.equal(error.body['state'], 'not_captured');
+      assert.equal(error.body['detail'], undefined);
+      const mixed = await query('summary', false);
+      assert.equal(mixed.body['state'], review ? 'positions' : 'not_captured');
+      assert.equal(JSON.stringify(mixed.out).includes(content), false);
+      assert.equal(mixed.out.evidence.some(x => x.publicText), false);
+      const success = await query('answer', false);
+      assert.equal(success.out.overview.dropped, 0);
+      assert.equal(success.body['version'], error.body['version']);
+      assert.equal(success.body['state'], review ? 'reviewed' : 'not_captured');
+      assert.deepEqual(success.out.evidence.flatMap(x => x.publicText ?? []), review ? [content] : []);
+      const repeated = await query('answer', true);
+      assert.deepEqual(repeated.body, error.body);
+    } finally { store.close(); }
+  }
+});
+
 test('review requires predeclared literals, task scope and a live lease, with independent expiry and erasure', () => {
   let now = 10_000;
   const dir = sandbox();

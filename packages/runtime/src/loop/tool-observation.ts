@@ -110,7 +110,7 @@ export class ToolObservation {
       batch: mark.batch ?? null,
       startMs: mono(mark.start), endMs: mono(mark.returned), elapsedMs: mark.elapsedMs ?? null,
       aborted, outcome: result === null ? 'threw' : result.isError ? 'error' : 'returned',
-      rawResult: result ? e.text('result', result.content) : null,
+      rawResult: result ? e.text(result.isError ? 'error' : 'result', result.content) : null,
       ...(mark.read && result && !result.isError ? { read: {
         path: e.text('path', mark.read.relativePath.replaceAll('\\', '/')),
         fileVersion: e.ref(mark.read.sha256), bytes: mark.read.bytes, exactUtf8: mark.read.exactUtf8,

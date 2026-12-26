@@ -32,12 +32,12 @@ export function assistant(e: EvidenceEncoder, message: AssistantMessage, categor
   return renderAssistant(e, assistantInputs(message, category));
 }
 
-function messageInputs(m: ModelMessage, internal?: 'memory' | 'summary') {
+function messageInputs(m: ModelMessage, internal?: 'memory' | 'summary' | 'schema') {
   switch (m.role) {
     case 'assistant': return assistantInputs(m, internal ?? 'assistant');
     case 'system': return [m.role, internal ?? 'instructions', m.content] as const;
     case 'user': return [m.role, internal ?? 'user', m.content, m.contentBlocks?.length ? m.contentBlocks : null] as const;
-    case 'tool': return [m.role, internal ?? 'result', m.content, m.contentBlocks?.length ? m.contentBlocks : null,
+    case 'tool': return [m.role, m.isError ? 'error' : internal ?? 'result', m.content, m.contentBlocks?.length ? m.contentBlocks : null,
       m.toolCallId, m.isError] as const;
   }
 }
@@ -103,7 +103,9 @@ export function describeRequest(
     model: e.model(request.model),
     instructions: e.text('instructions', request.instructions),
     nonBlankInstructions: request.instructions.trim().length > 0,
-    messages: messages(e, 'request', request.messages, m => messageInputs(m, internal),
+    // A summary prompt can combine error text and history. Match the
+    // wire's marker-only policy even when the whole prompt is allowlisted.
+    messages: messages(e, 'request', request.messages, m => messageInputs(m, internal === 'summary' ? 'schema' : internal),
       row => renderMessage(e, row), reusableMessage),
     tools: request.tools.map((tool) => ({ tool: e.tool(tool.name), schema: e.ref(JSON.stringify(tool)) })),
   };

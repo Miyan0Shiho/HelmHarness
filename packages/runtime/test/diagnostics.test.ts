@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TraceFields, TraceKind } from '@helmharness/contracts';
 import type { DiagnosticPort, EvidenceEncoder, TraceScope } from '../src/diagnostics.js';
-import { describeRequest, describeWire } from '../src/context/diagnostics.js';
+import { renderSummaryUnit } from '../src/context/compaction.js';
+import { noteRender } from '../src/context/provenance.js';
+import { describeMessage, describeRequest, describeWire } from '../src/context/diagnostics.js';
 import { ProviderError } from '../src/domain/errors.js';
 import type { Provider, ProviderRequest } from '../src/ports/provider.js';
 import { createDeepSeekProvider } from '../src/provider/deepseek.js';
@@ -14,10 +16,10 @@ import { ScriptedTools } from './support/scripted-tools.js';
 
 const mask = (value: string) => 'redacted-' + value.length;
 const encoder: EvidenceEncoder = { ref: mask, tool: mask, model: mask, text: (_, value) => ({ size: value.length }) };
-function capture() {
+function capture(policy: EvidenceEncoder = encoder) {
   const rows: { scope: TraceScope; kind: TraceKind; fields: TraceFields }[] = [];
   const port: DiagnosticPort = {
-    record(scope, kind, fields) { rows.push({ scope, kind, fields: fields(encoder) }); },
+    record(scope, kind, fields) { rows.push({ scope, kind, fields: fields(policy) }); },
   };
   return {
     port, rows,
@@ -50,6 +52,36 @@ async function run(provider: Provider, controller = new AbortController()) {
   } catch { failed = true; }
   return { ...cap, failed };
 }
+
+describe('tool errors in diagnostics', () => {
+  it('distinguishes identical text at execution, journal, request and compaction boundaries', () => {
+    const policy: EvidenceEncoder = { ...encoder, text: (category, value) => ({ category, size: value.length }) };
+    const cap = capture(policy);
+    const content = 'controlled-public-sample';
+    const group = new ToolObservation(cap.port, meta);
+    for (const isError of [true, false]) {
+      const id = isError ? 'bad' : 'ok';
+      const call = { id, name: 'read_file', argumentsJson: '{}' };
+      const message = { role: 'tool' as const, toolCallId: id, content, isError };
+      const category = isError ? 'error' : 'result';
+      group.start({ call, input: {} }, {}, null);
+      group.returned(call, { content, isError }, false);
+      expect(cap.select('tool.returned').at(-1)?.fields['rawResult']).toEqual({ category, size: content.length });
+      expect(describeMessage(policy, message)).toMatchObject({ content: { category } });
+      const input = { ...request, messages: [message] };
+      expect(describeRequest(policy, input)).toMatchObject({ messages: [{ content: { category } }] });
+      const unit = renderSummaryUnit(message, 8);
+      noteRender(cap.port, meta, { ok: true, prefix: [message], cutIndex: 1, retained: [], priorSummary: null,
+        estimatedTokensBefore: 9, estimatedTokensAfterSummaryPlaceholder: 8, estimatedSuffixTokens: 0 },
+      [unit.text], [unit], 8, 8);
+      expect(cap.select('context.segment').at(-1)?.fields).toMatchObject({ sources: [{
+        content: { category }, rendered: { category: isError ? 'error' : 'summary' }, reason: 'maxToolResultChars',
+      }] });
+      const summary = { ...request, messages: [{ role: 'user' as const, content: unit.text }] };
+      expect(describeRequest(policy, summary, 'summary')).toMatchObject({ messages: [{ content: { category: 'schema' } }] });
+    }
+  });
+});
 
 describe('read_file line metadata', () => {
   it('propagates false, zero and null as evidence and leaves older adapters unchanged', () => {
