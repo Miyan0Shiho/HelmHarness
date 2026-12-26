@@ -306,3 +306,129 @@ test('an SDK session recording can start after session creation and still prove 
   assert.equal(actual.incomplete, true);
   assert.deepEqual(actual.checks.map(c => [c.path, c.state, c.answer, c.guide]), [['report.md', 'unread', null, null]]);
 });
+
+// Memory operations have their own trace but share the database sequence.
+// Exercise the actual store and reader, including a restart between writes.
+let session;
+async function withMemory() {
+  return structuredClone(session ??= await fixture([
+    [[write()], [read()], 'done'],
+    [[write('updated')], [read()], 'done'],
+  ], { note: 'Synthetic first note', stages: [
+    { text: 'Create a report.', writes: [path], reopen: true },
+    { text: 'Revise the report.', writes: [path], replacesNote: 'Synthetic second note' },
+  ] }));
+}
+
+test('a complete session with memory activity keeps both writes and their distinct delivery points', async () => {
+  const ctx = await withMemory(), { data } = ctx;
+  const { overview, events } = data, report = diagnose(data);
+  assert.deepEqual(overview.gaps, []);
+  assert.equal(overview.rows, events.length);
+  assert.equal(overview.eventBytes, events.reduce((n, { traceSeq, ...row }) => n + Buffer.byteLength(JSON.stringify(row)), 0));
+  assert.equal(report.sessionOrder.jumps.length, 2);
+  assert.equal(overview.through - overview.rows, 3);
+  assert.deepEqual(report.sessionOrder.jumps.map(([a, b]) => b - a), [2, 3]);
+  const actual = check(ctx);
+  assert.equal(actual.incomplete, false);
+  assert.deepEqual(actual.checks.map(c => [c.path, c.w, c.r, c.state, c.answer.q, c.guide.q]), [
+    [path, 1, 2, 'overwritten', 3, 3], [path, 3, 4, 'matched', 6, 6],
+  ]);
+});
+
+test('a limited marker position list is independent of the session event count and file version', async () => {
+  const ctx = await fixture([[write('XYZ'.repeat(400))], [read()], 'done'],
+    { note: 'Synthetic note', markers: ['XYZ'] });
+  assert.deepEqual(ctx.data.overview.gaps, []);
+  const report = diagnose(ctx.data);
+  assert(report.sessionOrder.jumps.length > 0);
+  assert(report.gaps.includes('position_limit'));
+  assert.equal(check(ctx).checks[0].state, 'matched');
+  // The same string in the stored overview is not a reader-only warning.
+  ctx.data.overview.gaps.push('position_limit');
+  assert.deepEqual(check(ctx).checks, []);
+});
+
+test('the global first sequence need not be one, with and without internal gaps', async () => {
+  for (const ctx of [await normal(), await withMemory()]) {
+    const original = check(ctx), { data, rows } = ctx;
+    const shift = 1200;
+    // traceSeq is attached after decoding. Only coordinates change, never
+    // the encoded rows, captured request bodies or local output text.
+    for (const e of data.events) e.traceSeq += shift;
+    for (const row of rows) {
+      row.seq += shift;
+      row.saved.inputs[0].seq += shift;
+    }
+    data.overview.firstSeq += shift;
+    data.overview.through += shift;
+    data.manifest.through += shift;
+    const expected = structuredClone(original);
+    for (const c of expected.checks) {
+      for (const key of ['seq', 'write', 'read']) c[key] += shift;
+      c.answer.wire += shift;
+      c.guide.wire += shift;
+      c.guide.seq += shift;
+    }
+    assert.deepEqual(check(ctx), expected);
+    delete data.overview.firstSeq;
+    assert.deepEqual(check(ctx).checks, []);
+  }
+});
+
+test('missing, injected, duplicated and reordered events never qualify as global sequence gaps', async () => {
+  for (const edit of [
+    ({ events }) => { events.splice(5, 1); },
+    ({ events }) => { events.splice(1, 0, { ...events[0], traceSeq: 2, eventId: 'extra-event' }); },
+    ({ events }) => { [events[4], events[5]] = [events[5], events[4]]; },
+    ({ events }) => { events[1].traceSeq = events[0].traceSeq; },
+    ({ events }) => { events[1].eventId = events[0].eventId; },
+    ({ events }) => { events[1].traceId = 'other-trace'; },
+    ({ events }) => { events[1].kind = 'capture.gap'; },
+    ({ events }) => { events[1].fields.extra = 'unsourced'; },
+    ({ overview }) => { overview.eventBytes++; },
+    ({ overview }) => { overview.rows--; },
+    ({ overview }) => { overview.firstSeq++; },
+    ({ overview }) => { overview.through++; },
+    ({ overview }) => { overview.dropped++; },
+    ({ overview }) => { overview.removed++; },
+    ({ overview }) => { overview.inherited = true; },
+    ({ overview }) => { overview.runId = 'one-run-only'; },
+    ({ overview }) => { overview.coverage = 'partial'; },
+    ({ overview }) => { overview.gaps.push('expired'); },
+    ({ overview }) => { overview.gaps.push('window'); },
+    ({ manifest }) => { manifest.range = { after: 1 }; },
+    ({ manifest }) => { manifest.scope = 'run'; },
+  ]) {
+    const ctx = await withMemory();
+    edit(ctx.data);
+    const rejected = check(ctx);
+    assert.equal(rejected.incomplete, true, String(edit));
+    assert.deepEqual(rejected.checks, [], String(edit));
+  }
+  // A valid report for the same number of events cannot authorize a
+  // different set of sequence holes in a second, equally long list.
+  const { data, rows } = await withMemory(), report = diagnose(data);
+  data.events[1].traceSeq--;
+  assert.deepEqual(localWriteChecks(rows, report, data.events).checks, []);
+});
+
+test('a partial cursor cannot borrow final totals, jumps or future packet contents', async () => {
+  const { data, rows } = await withMemory(), full = diagnose(data);
+  const through = rows[2].seq;
+  const visible = data.events.filter(e => e.traceSeq <= through);
+  const physical = { data: { manifest: { scope: 'session', through: through + 1 }, overview: {},
+    evidence: data.evidence, events: visible }, rows: rows.slice(0, 3) };
+  const expected = check(physical, through);
+  assert.deepEqual(expected.checks, []);
+  assert.equal(expected.incomplete, true);
+  let leaks = 0;
+  const forbidden = () => { leaks++; throw Error('FUTURE_ACCESS'); };
+  data.overview = new Proxy({}, { get: forbidden });
+  for (const e of data.events) if (e.traceSeq > through) Object.defineProperty(e, 'fields', { get: forbidden });
+  for (const r of rows) if (r.seq > through) Object.defineProperty(r, 'saved', { get: forbidden });
+  assert.equal(Object.hasOwn(diagnose(data, through), 'sessionOrder'), false);
+  assert.deepEqual(check({ data, rows }, through), expected);
+  assert.deepEqual(check({ data, rows }, through, r => { r.sessionOrder = full.sessionOrder; }), expected);
+  assert.equal(leaks, 0);
+});
