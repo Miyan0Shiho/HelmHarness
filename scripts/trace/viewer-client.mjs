@@ -824,6 +824,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       p('两次均未进入执行器。核对重新提交前是否有新指示，之后的交接或答复是否区分了尝试次数和落盘次数。'));
   }
   let checkedReport, checkedSources;
+  function sourceChecks() {
+    if (checkedReport !== report) {
+      checkedSources = privateChecks.evidence(pastRows(revealedAttempts()), report, current);
+      checkedReport = report;
+    }
+    return checkedSources;
+  }
   function evidenceView(b, q) {
     const v = b.readEvidence;
     if (!v) return null;
@@ -838,17 +845,14 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       v.narrowed ? p('候选超限，收窄 ' + fmt(v.narrowed.groups) + ' 组，移除 ' + fmt(v.narrowed.implicitTerms)
         + ' 个从文件自动扩展的不含数字的词。保留用户词和含数字标识，重新按整组筛选。') : null));
     if (!matches || !frame.local || !privateChecks?.evidence) return head;
-    if (checkedReport !== report) {
-      checkedSources = privateChecks.evidence(pastRows(revealedAttempts()), report, current);
-      checkedReport = report;
-    }
-    const blocked = checkedSources.blocked.find(item => item.q === q.q && item.seq === b.seq);
+    const sources = sourceChecks();
+    const blocked = sources.blocked.find(item => item.q === q.q && item.seq === b.seq);
     if (blocked) return el(head,
       row(tag('本地拦截', 'amber'), flag(blocked.reason), 'SDK 派发', link(blocked.wire),
         '拦截', link(blocked.stop), '收口', link(blocked.end)),
       p('这里只核对到本机生成的投影。守卫没有转交这次请求，不计入模型收到的材料。'));
     const matchesBudget = item => item.q === q.q && item.seq === b.seq;
-    const proof = checkedSources.requests.find(matchesBudget) ?? checkedSources.unconfirmed?.find(matchesBudget);
+    const proof = sources.requests.find(matchesBudget) ?? sources.unconfirmed?.find(matchesBudget);
     if (!proof) return el(head, p('当前游标内缺少匹配的私密输入或已确认的传输与终态。'));
     const checked = proof.items.filter(item => item.queryMatches).length;
     const missing = proof.items.filter(item => item.trigger?.state === 'absent').length;
@@ -1410,6 +1414,39 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       pageOf(filters[0][1]);
       return group;
     }
+    function showAttachments(data) {
+      if (!privateChecks?.reuse || !privateChecks.evidence) return;
+      const keys = new Set(data.map(p => p.q));
+      if (!report.budgets.some(b => keys.has(b.q) && b.readEvidence?.items?.length)) return;
+      const section = e('section','source-reuse');
+      const show = () => {
+        const evidence = sourceChecks();
+        const v = privateChecks.reuse(evidence, data);
+        if (!v?.count) {
+          section.replaceChildren(empty('所选范围内没有可完整核对来源与输入的附注。'));
+          return;
+        }
+        section.replaceChildren(box('压缩后带回的附注',
+          fields([
+            ['可核对的附注', fmt(v.count) + ' 次'],
+            ['带回原行 / 只列位置', fmt(v.lines) + ' / ' + fmt(v.locations) + ' 处'],
+            ['列表缺少触发行', fmt(v.missing) + ' / ' + fmt(v.matches) + ' 处'],
+            ['相同附注再次出现', fmt(v.repeats.length) + ' 次'],
+            ['其中换了工具回执', fmt(v.moved) + ' 次'],
+            ['重复 / 附注总量', bytes(v.repeatedBytes) + ' / ' + bytes(v.bytes)],
+          ]),
+          p('只比当前区间内可核对的附注。须在同一轮运行、相同传输类型下，原件回执位置、行号、顺序和附注全文都相同。'
+           + '按附注文本的 UTF-8 字节计，含提示语。重复不代表可以安全删除，也不等于计费用量。'),
+          v.repeats.length ? details('逐次核对重复附注',
+            ...v.repeats.map(x => row(qLink(x.from), '→', qLink(x.to), tag(x.full ? '原行' : '位置'),
+              x.moved ? tag('换了工具回执') : null, bytes(x.bytes)))) : null,
+          v.gaps.length ? details('哪些附注缺少触发行',
+            ...v.gaps.map(g => row(qLink(g.q), tag('匹配 ' + fmt(g.missing) + ' 处','amber')))) : null,
+          evidence.incomplete ? p('存在缺少证据或未核销的请求，未计入这些数字。') : null));
+      };
+      section.append(btn('核对附注复用', show));
+      host.append(section);
+    }
     function messageRow(r) {
       const bar = e('meter');
       bar.max = r.bytes;
@@ -1462,6 +1499,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         skipped.length > 80 ? p('只列前 80 次。') : null));
       if (!data.length) { host.append(empty('这个区间没有可比较的请求。')); return; }
       host.append(totals);
+      showAttachments(data);
       if (stats.repeatedTools) {
         host.append(box('这些相同正文来自哪里',
           row(tag('重带同一回执 ' + fmt(stats.carried)), tag('来自另一回执 ' + fmt(stats.distinct)),

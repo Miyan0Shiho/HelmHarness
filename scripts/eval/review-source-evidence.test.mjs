@@ -9,7 +9,7 @@ import { offlineGate } from './review-offline.mjs';
 import { diagnose } from '../trace/diagnose.mjs';
 import { reviewFrame } from './review-page.mjs';
 import { localInputHistory } from '../trace/local-input-history.mjs';
-import { localSourceEvidence } from '../trace/local-source-evidence.mjs';
+import { localSourceEvidence, localEvidenceReuse } from '../trace/local-source-evidence.mjs';
 
 const read = path => ['read_file', { path }];
 const packet = path => JSON.parse(readFileSync(path, 'utf8'));
@@ -147,6 +147,7 @@ for (const mode of ['network','arguments']) {
     assert.deepEqual(proof.requests, []);
     assert.deepEqual(proof.blocked, []);
     assert.equal(proof.unconfirmed.length, 1);
+    assert.equal(localEvidenceReuse(proof, scan.records).matches, 0);
     assert.equal(proof.unconfirmed[0].items[0].term, 'W-712');
     assert.equal(proof.unconfirmed[0].items[0].lineMatches, true);
     assert.equal(proof.unconfirmed[0].items[0].queryMatches, true);
@@ -217,11 +218,11 @@ test('after a second cut the private proof pairs a hidden trigger with both loca
       { text: 'Process further instructions.', writes: [], add: {
         'change.txt': 'first line\npart-97 approved\n',
         'bulk.txt': 'item '.repeat(3000),
-        'last.txt': 'End of queue.\n',
+        'last.txt': 'End of queue.\n', 'closing.txt': 'Delivery.\n',
       } }] };
   const result = await runStudy(plan, out, offlineGate(plan, [
     [[read('source.txt')], 'checked'],
-    [[read('change.txt')], [read('bulk.txt')], [read('last.txt')], 'done'],
+    [[read('change.txt')], [read('bulk.txt')], [read('last.txt')], [read('closing.txt')], 'done'],
   ]));
   assert.equal(result.stopped, null);
   const frame = reviewFrame(out), { events } = frame.data;
@@ -232,7 +233,34 @@ test('after a second cut the private proof pairs a hidden trigger with both loca
   assert.deepEqual(evidence.requests.flatMap(r => r.items.filter(i=>i.trigger).map(i=>[i.line,i.trigger])), [
     [1, { state: 'location', line: 2 }], [2, { state: 'location', line: 2 }],
     [1, { state: 'excerpt', line: 2 }], [2, { state: 'excerpt', line: 2 }],
+    [1, { state: 'excerpt', line: 2 }], [2, { state: 'excerpt', line: 2 }],
   ]);
+  const scan = localInputHistory(rows, diagnose(frame.data), events);
+  const all = localEvidenceReuse(evidence, scan.records);
+  const [first,last] = scan.records.slice(-2);
+  // One additional source line was already visible through the first
+  // supplement, before the cut hid the trigger document as well.
+  assert.equal(all.count, 4);
+  assert.equal(all.matches, 7);
+  assert.equal(all.lines, 5);
+  assert.equal(all.locations, 2);
+  assert.equal(all.missing, 0);
+  assert.equal(all.repeats.length, 1);
+  assert.equal(all.repeats[0].from, first.q);
+  assert.equal(all.repeats[0].to, last.q);
+  assert.equal(all.repeats[0].moved, true);
+  assert.equal(all.moved, 1);
+  const carrier = JSON.parse(rows.at(-1).saved.inputs[0].body).messages.at(-1).content;
+  const size = Buffer.byteLength(carrier.slice(carrier.indexOf('\n\n[HelmHarness context')));
+  assert.equal(all.repeatedBytes, size);
+  assert(all.bytes > 2 * size);
+  const subset = localEvidenceReuse(evidence, [last]);
+  assert.equal(subset.repeats.length, 0);
+  assert.equal(subset.bytes, size);
+  assert.equal(localEvidenceReuse(evidence, []).matches, 0);
+  assert.equal(localEvidenceReuse(evidence, [{ ...last, wire: last.wire+1 }]).matches, 0);
+  assert.doesNotMatch(JSON.stringify(all), /part-97|approved|hold|\.txt/);
+  assert.equal(localEvidenceReuse({...evidence, requests: [...evidence.requests,evidence.requests.at(-1)]}, scan.records), null);
 });
 
 test('a private cursor can verify old text, trigger and exact wire position without looking ahead', async t => {

@@ -29,6 +29,7 @@ export function localSourceEvidence(rows, report, current) {
     const failed = new Map(history.skipped.filter(s => s.unconfirmed).map(s => [s.q,s.unconfirmed]));
     const blocks = new Map(history.skipped.filter(s => s.why === 'blocked').map(s => [s.q,s]));
     const inputs = new Map(), copies = new Map(), actions = new Map();
+    const attachments = new Map(), utf8 = new TextEncoder();
     for (const a of report.actions) if (a.observedAt) actions.set(a.observedAt, actions.has(a.observedAt) ? null : a);
     const get = n => {
       if (!inputs.has(n)) inputs.set(n, JSON.parse(saved.get((points.get(n) ?? failed.get(n)).end).inputs[0].body).messages);
@@ -186,6 +187,18 @@ export function localSourceEvidence(rows, report, current) {
           item.trigger = peer ? { state: full ? 'excerpt' : 'location', line: peer.line } : { state: 'absent' };
         }
       }
+      // The same historical excerpt can move between different tool
+      // receipts. Whole-message comparisons cannot see this. Keep exact
+      // strings inside this private inspection only. Never compare across
+      // runs, kinds of transport or source versions with different receipts.
+      if (!unconfirmed && q.run && out.items.every(x => x.lineMatches && x.queryMatches)
+          && JSON.stringify(ev) === JSON.stringify(f.readEvidence)) {
+        const identity = JSON.stringify([q.run, point.boundary, point.replay, full,
+          out.items.map(item => [item.source, item.line]), info]);
+        if (!attachments.has(identity)) attachments.set(identity, attachments.size + 1);
+        out.attachment = { group: attachments.get(identity), bytes: utf8.encode(info).length,
+          carrier: full ? slot.source : null };
+      }
       return out;
     }
     for (const b of hits) {
@@ -201,4 +214,44 @@ export function localSourceEvidence(rows, report, current) {
     }
     return result;
   } catch { return none(); }
+}
+
+/**
+ * Use only complete, checked attachments selected by the input history
+ * range. The caller chooses whether to include replays. No raw text,
+ * opaque tags or material outside the range is returned.
+ */
+export function localEvidenceReuse(proof, records) {
+  const selected = new Map(records.map(p => [p.q,p]));
+  if (selected.size !== records.length) return null;
+  const out = { count:0, matches:0, lines:0, locations:0, missing:0, bytes:0, repeatedBytes:0,
+    moved:0, repeats:[], gaps:[] };
+  const last = new Map();
+  let previous = 0;
+  for (const r of proof.requests) {
+    const point = selected.get(r.q), a = r.attachment;
+    if (!a || !point || point.end !== r.end || point.wire !== r.wire || point.purpose !== 'answer'
+        || point.replay !== r.replay || point.boundary !== r.boundary) continue;
+    if (!(r.q > previous)) return null;
+    previous = r.q;
+    const prior = last.get(a.group);
+    out.count++;
+    out.bytes += a.bytes;
+    out.matches += r.items.length;
+    if (r.full) out.lines += r.items.length;
+    else out.locations += r.items.length;
+    const missing = r.items.filter(i => i.trigger?.state === 'absent').length;
+    if (missing) {
+      out.gaps.push({ q:r.q, missing });
+      out.missing += missing;
+    }
+    if (prior) {
+      const moved = r.full && a.carrier !== prior.attachment.carrier;
+      out.repeats.push({ from:prior.q, to:r.q, moved, full:r.full, bytes:a.bytes });
+      out.moved += Number(moved);
+      out.repeatedBytes += a.bytes;
+    }
+    last.set(a.group,r);
+  }
+  return out;
 }
