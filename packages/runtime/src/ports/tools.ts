@@ -38,7 +38,13 @@ export interface ToolExecutionContext {
    * The digest stays local to the adapter boundary, outside ToolResult. */
   readonly onFileRead?: ((snapshot: {
     readonly relativePath: string; readonly sha256: string; readonly bytes: number;
+    /** LF split positions, including the one after a final LF. Selection is [start, end). */
     readonly lines: number; readonly start: number; readonly end: number;
+    /** Whole-buffer facts, independent of selection, clipping and UTF-8 validity. */
+    readonly physicalLines?: number;
+    readonly endsWithLf?: boolean;
+    /** Empty after excluding one LF or CRLF terminator. Null for a zero-byte file. */
+    readonly lastPhysicalLineEmpty?: boolean | null;
     readonly selectedChars: number; readonly returnedChars: number; readonly exactUtf8: boolean;
   }) => void) | undefined;
   /** Runtime-owned dispatch for programmatic calls; adapters must never bypass it. */

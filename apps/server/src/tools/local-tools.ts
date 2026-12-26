@@ -1412,9 +1412,17 @@ export class LocalToolRegistry implements ToolRegistry {
       if (!onRead) return;
       try {
         const start = Math.min(offset, lines.length);
+        // LF bytes survive lossy UTF-8 decoding. The final split position
+        // after a terminator is addressable, but adds no physical line.
+        const endsWithLf = buffer.at(-1) === 0x0a;
+        const physicalLines = buffer.length === 0 ? 0 : lines.length - Number(endsWithLf);
+        const terminatorBytes = endsWithLf ? (buffer.at(-2) === 0x0d ? 2 : 1) : 0;
+        const contentEnd = buffer.length - terminatorBytes;
+        const lastPhysicalLineEmpty = physicalLines === 0 ? null : contentEnd === 0 || buffer[contentEnd - 1] === 0x0a;
         onRead({
           relativePath: this.#guard.relativePath(canonical), sha256: createHash('sha256').update(buffer).digest('hex'),
           bytes: buffer.length, exactUtf8: buffer.equals(Buffer.from(text)), lines: lines.length,
+          physicalLines, endsWithLf, lastPhysicalLineEmpty,
           start, end: start + count, selectedChars: chars, returnedChars: Math.min(chars, MAX_READ_CHARS),
         });
       } catch { /* A failed observation must not change the tool result. */ }

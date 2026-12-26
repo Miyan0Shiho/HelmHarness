@@ -51,6 +51,27 @@ async function run(provider: Provider, controller = new AbortController()) {
   return { ...cap, failed };
 }
 
+describe('read_file line metadata', () => {
+  it('propagates false, zero and null as evidence and leaves older adapters unchanged', () => {
+    const call = { id: 'read', name: 'read_file', argumentsJson: '{}' };
+    const base = { relativePath: 'private.txt', sha256: 'private-digest', bytes: 0, exactUtf8: true, lines: 1,
+      start: 0, end: 1, selectedChars: 0, returnedChars: 0 };
+    const facts = { physicalLines: 0, endsWithLf: false, lastPhysicalLineEmpty: null };
+    for (const extra of [{}, facts]) {
+      const cap = capture(), group = new ToolObservation(cap.port, meta);
+      group.start({ call, input: {} }, {}, null);
+      group.fileRead(call)!({ ...base, ...extra });
+      group.returned(call, { content: 'private-receipt', isError: false }, false);
+      const row = cap.select('tool.returned')[0]!;
+      expect(row.fields['read']).toStrictEqual({
+        path: { size: base.relativePath.length }, fileVersion: mask(base.sha256), bytes: 0, exactUtf8: true,
+        lines: 1, start: 0, end: 1, selectedChars: 0, returnedChars: 0, ...extra,
+      });
+      expect(JSON.stringify(row)).not.toContain('private');
+    }
+  });
+});
+
 describe('tool observer time is included in post-processing', () => {
   it.each([false, true])('separates a delayed synchronous observer even on failure (%s)', fails => {
     const call = { id: 'c', name: 'read_file', argumentsJson: '{}' };
