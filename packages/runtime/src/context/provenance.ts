@@ -8,6 +8,7 @@ import type { InstructionPart } from '../ports/instructions.js';
 import type { CompactionPlan, CompactionPlanSuccess, RenderRanges } from './compaction.js';
 import { describeMessage } from './diagnostics.js';
 import type { RecentReads } from './recent-reads.js';
+import type { ReadDecision } from '../loop/read-progress.js';
 import type { ReadLocations } from './read-locations.js';
 import type { ActiveRequest } from './active-request.js';
 import type { Calibration } from './input-calibration.js';
@@ -78,6 +79,7 @@ export function noteBudget(
   history: readonly HistoryMessage[], checkpoint: CompactionCheckpoint | null, tail: readonly ModelMessage[],
   settings: { includeAllReasoning: boolean; imageTokensPerImage: number; memoryTokens: number },
   calibration?: Calibration | null, current?: ActiveRequest, recent?: RecentReads,
+  reads?: { decision: ReadDecision; guide?: string },
 ) {
   observe(port, scope, 'context.budget', (e) => {
     const cut = checkpoint?.cutIndex ?? 0;
@@ -102,6 +104,12 @@ export function noteBudget(
       historyCandidates: history.length, countProjected: values.length + (checkpoint ? 1 : 0)
         + (current?.messages.length ?? 0) + tail.length,
       ...(recent ? { recentReads: { ...recent } } : {}),
+      ...(reads ? { readProgress: { ...reads.decision,
+        pairs: reads.decision.pairs.slice(0, 32).map(pair => [...pair]),
+        ...(reads.guide ? { guide: e.ref(reads.guide), tokens: estimateMessagesTokens([{
+          role: 'system', content: reads.guide,
+        }]) } : {}),
+      } } : {}),
       ...(current?.reportGuide ? { reportGuide: e.ref(current.reportGuide) } : {}),
       ...(current && current.state !== 'retained' ? { activeRequest: {
         start: current.start, state: current.state, limit: current.limit, tokens: current.tokens,

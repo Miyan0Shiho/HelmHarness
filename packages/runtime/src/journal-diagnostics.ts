@@ -8,7 +8,7 @@ function safeCode(e: EvidenceEncoder, value: string | null): string | null {
   if (value === null) return null;
   if (/^(?:[A-Z][A-Z0-9_]{1,63}|provider_[a-z_]{1,40})$/.test(value) || [
     'submitted', 'approval_requested', 'approval_resolved', 'approval_approved', 'approval_denied',
-    'internal_error', 'run_failed', 'cancelled', 'user_cancelled', 'completed', 'max_steps', 'model_finished',
+    'internal_error', 'run_failed', 'cancelled', 'user_cancelled', 'completed', 'max_steps', 'read_stalled', 'model_finished',
     'length', 'content_filter', 'hook_blocked', 'steering_persistence_failed', 'runtime_closed',
     'recovered_after_restart', 'fork_history_snapshot', 'error', 'failed', 'tool_calls', 'interrupted',
     'incomplete_response', 'cancelled_by_user', 'approval_granted',

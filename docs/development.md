@@ -193,6 +193,8 @@ node scripts/verification/trace-ui.ts
 
 ## 长流程与观测边界的离线核对
 
+新增运行时行为可用 `pnpm --filter @helmharness/runtime test read-progress` 验证。先构建，再用 `node --test scripts/eval/review-anomalies.test.mjs` 通过真实本地文件工具和受控模型流复核。重复采样与历史回放的策略见[诊断记录](trace.md#重复读取的运行时处理)。
+
 已安装依赖时从仓库根目录运行以下命令。先构建两个包，确保服务端加载当前源码对应的产物。
 
 ```bash

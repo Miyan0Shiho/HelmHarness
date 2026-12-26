@@ -50,7 +50,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     sdk: 'SDK 派发', forwarded: '经守卫转发', projection: '运行时投影', replay: '离线回放', guarded: '受控转发',
     stop: '正常结束', length: '到达输出上限', tool_calls: '工具提案', provider_protocol: '协议异常',
     missing_arguments: '工具参数缺失', incomplete_arguments: '参数 JSON 残缺', no_finish: '缺少结束原因',
-    max_steps: '步数已用尽', TOOL_LOOP_LIMIT: '步数已用尽', run_failed: '运行失败',
+    max_steps: '步数已用尽', read_stalled: '重复读取未取得进展', TOOL_LOOP_LIMIT: '工具循环达到上限', run_failed: '运行失败',
     auto_budget: '预算触发', manual: '手动', mode: '权限模式', prefix: '压缩前缀', retained: '保留尾部',
     denial_conflict: '与拒签冲突', matching_change: '有对应变更', earlier: '更早历史',
     denied_arguments_retained: '拒签后参数仍在后续输入中',
@@ -111,7 +111,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     forwarded_input_changed: '转发输入变化，原因未记录', forwarding_conflict: '转发声明与实测不符',
     sdk_message_count_changed: 'SDK 消息条数变化', instruction_render: '运行指令', request_instructions: '请求指令',
     summary_segment: '摘要分段', journal_position: '历史位置和版本一致', outside_recording: '早于本次录制', summary_slot: '仅知摘要位置',
-    final_report_guide: '最后一步的交接提示', continuation_guide: '继续当前任务的提示', current_user: '本次任务的原始用户指令',
+    read_progress_guide: '重复读取提示', final_report_guide: '最后一步的交接提示', continuation_guide: '继续当前任务的提示', current_user: '本次任务的原始用户指令',
     summary_envelope: '已安装摘要与封装版本一致', hook_tail: 'Hook 附加', unique_version: '唯一匹配版本',
     ambiguous: '多个匹配版本', same_observed: '可比字段相符', normalized: '空白格式转换',
     incomplete: '编码方式未记录', count_changed: '条数不同', workspace_normalized: '替换临时工作区路径',
@@ -774,6 +774,15 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       budget.length ? box('输入预算 · 本地估算', ...budget.map(b => el(
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
         b.reportOnly ? line('最后一步', row(tag('只生成交接'), '本次预算不含工具。交接正文不能证明任务完成。')) : null,
+        b.readProgress ? line('上一组读取', row(
+          tag(({ new: '新观测', changed: '版本变化', repeat: '全部重复', boundary: '操作或证据边界',
+            steering: '用户追加指令', capacity: '已达记忆上限' })[b.readProgress.state] ?? '未知'),
+          '相同回执 ' + fmt(b.readProgress.repeated) + ' / ' + fmt(b.readProgress.total) +
+          '，连续相同 ' + fmt(b.readProgress.matching) + ' 轮，计入停止条件 ' +
+          fmt(b.readProgress.consecutive) + ' 轮，本次未完整带入 ' + fmt(b.readProgress.hidden) + ' 份',
+          tag(({ observe: '仅观察', guide: '建议改变做法', no_room: '未留出提示空间',
+            handoff: '提前交接，完成情况未确认' })[b.readProgress.action] ?? '未知'),
+          b.readProgress.guide ? tag(q.inputs.some(i => i.kind === 'read_progress_guide') ? '提示与请求相符' : '提示待核') : null)) : null,
         b.active ? line('当前用户消息', row(tag(({ carried: '带入原话', disabled: '本次关闭', attachments: '涉及附件', over_limit: '超过保留上限' })[b.active.state] ?? '无法判断'),
           '带入 ' + fmt(b.active.count) + ' 条，估算 ' + fmt(b.active.tokens) + ' / ' + fmt(b.active.limit) + ' Token')) : null,
         b.recentReads ? line('本次压缩前的最后一组读取', row(tag(({ carried: '整组带入一次', no_room: '余量不足', ineligible: '无适用的完整读取组' })[b.recentReads.state] ?? '未知'),

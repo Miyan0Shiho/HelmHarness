@@ -61,6 +61,7 @@ import {
 } from './loop/tool-validation.js';
 import { normalizeToolResult } from './loop/tool-result.js';
 import { ToolObservation } from './loop/tool-observation.js';
+import { ReadBatch, ReadProgress, type ReadPolicy } from './loop/read-progress.js';
 
 export interface RuntimeConfig {
   readonly model: string;
@@ -99,6 +100,8 @@ export interface RuntimeConfigOverrides {
   readonly preserveRecentReads?: boolean;
   /** Opt in to a tool-free handoff on the last step of a multi-step tool run. */
   readonly reserveFinalReport?: boolean;
+  /** Observe actual local reader results. Use 'guide' for intentional polling or 'off' for exact legacy playback. */
+  readonly readLoopPolicy?: ReadPolicy;
   /** Optional host allowlist of immutable, non-private sources. Empty by default.
    * This does not grant tool access or expose anything from the diagnostics store. */
   readonly immutableReadReferences?: readonly string[];
@@ -268,6 +271,7 @@ export class AgentRuntime {
   private readonly preserveActiveRequest: boolean;
   private readonly preserveRecentReads: boolean;
   private readonly reserveFinalReport: boolean;
+  private readonly readLoopPolicy: ReadPolicy;
   private readonly immutableReadReferences: ReadonlySet<string>;
 
   private readonly runs = new Map<string, ActiveRun>();
@@ -295,6 +299,7 @@ export class AgentRuntime {
     this.preserveActiveRequest = overrides.preserveActiveRequest ?? true;
     this.preserveRecentReads = overrides.preserveRecentReads === true;
     this.reserveFinalReport = overrides.reserveFinalReport === true;
+    this.readLoopPolicy = overrides.readLoopPolicy ?? 'guard';
     this.immutableReadReferences = new Set(overrides.immutableReadReferences ?? []);
     this.fitShortTails = overrides.compaction?.maxToolResultChars === undefined;
     this.calibration = (overrides.calibrateInputTokens ?? (this.provider.id === 'deepseek-chat-completions'))
@@ -785,6 +790,8 @@ export class AgentRuntime {
       : undefined;
     const locationLimit = Math.min(512, Math.floor(this.summaryInputBudget() / 16));
     const existingToolCallIds = collectHistoricalToolCallIds(history);
+    const progress = this.readLoopPolicy !== 'off' && names.includes('read_file')
+      ? new ReadProgress(this.readLoopPolicy) : undefined;
 
     for (let step = 0; step < this.config.maxSteps; step += 1) {
       run.currentStep = step;
@@ -794,10 +801,13 @@ export class AgentRuntime {
         return;
       }
 
+      const beforeSteering = history.length;
       await this.applySteering(run, history);
+      if (history.length !== beforeSteering) progress?.reset('steering');
       // Take one snapshot for both the hard budget and this request. A skill
       // activated by the preceding tool is visible immediately on the next step.
-      const reportOnly = this.reserveFinalReport && tools.length > 0 && step > 0 && step === this.config.maxSteps - 1;
+      const stalled = progress?.stalled === true;
+      const reportOnly = stalled || (this.reserveFinalReport && tools.length > 0 && step > 0 && step === this.config.maxSteps - 1);
       const allowed = reportOnly ? [] : tools;
       const availableTools = reportOnly ? Object.freeze([]) : names;
       const rendered = this.instructions?.base?.(availableTools);
@@ -827,11 +837,10 @@ export class AgentRuntime {
         ...(rendered ? { toolHints: rendered.toolHints } : {}),
         ...(references ? { references } : {}) };
       noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
-      const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly);
+      const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly, progress);
       checkpoint = checked.checkpoint;
       const budget = checked.budget;
-      const baseMessages = buildModelMessages(history, checkpoint, checked.continuation);
-      const messages = tail.length ? [...baseMessages, ...tail] : baseMessages;
+      const messages = checked.messages;
       const turn = await this.consumeProvider(
         run,
         {
@@ -858,10 +867,12 @@ export class AgentRuntime {
           return;
         }
         if (reportOnly) {
+          if (stalled && this.hasPendingSteering(run)) continue;
           const error = new RuntimeError('TOOL_LOOP_LIMIT',
-            'The last model step was reserved for a handoff. Completion is unverified.',
-            { reportOnly: true, outputEmpty: content.trim().length === 0 });
-          await this.finish(run, 'failed', serializeError(error), finishReason, 'max_steps');
+            stalled ? 'Repeated unchanged reads led to a handoff. Completion is unverified.'
+              : 'The last model step was reserved for a handoff. Completion is unverified.',
+            { reportOnly: true, outputEmpty: content.trim().length === 0, ...(stalled ? { stalledReads: true } : {}) });
+          await this.finish(run, 'failed', serializeError(error), finishReason, stalled ? 'read_stalled' : 'max_steps');
           return;
         }
         if (this.hasPendingSteering(run)) continue;
@@ -871,7 +882,19 @@ export class AgentRuntime {
 
       // Reject even unsolicited calls on a closed step using normal validation
       // and durable error receipts. Never dispatch against the original tools.
-      await this.executeToolGroup(run, turn.message, allowed, history, existingToolCallIds);
+      const batch = progress ? new ReadBatch() : undefined;
+      const beforeHooks = run.toolHookContexts.length;
+      await this.executeToolGroup(run, turn.message, allowed, history, existingToolCallIds, batch);
+      if (batch) {
+        if (run.toolHookContexts.length !== beforeHooks) batch.uncertain = true;
+        progress!.accept(batch, turn.message.toolCalls.length);
+      }
+      if (stalled && !this.hasPendingSteering(run) && !run.stopRequested) {
+        const error = new RuntimeError('TOOL_LOOP_LIMIT', 'Tools are unavailable during a read loop handoff.',
+          { reportOnly: true, stalledReads: true });
+        await this.finish(run, 'failed', serializeError(error), turn.message.finishReason, 'read_stalled');
+        return;
+      }
     }
 
     throw new RuntimeError(
@@ -895,8 +918,9 @@ export class AgentRuntime {
     input: StepInput,
     requestStart: number,
     reportOnly: boolean,
+    progress?: ReadProgress,
   ): Promise<{ checkpoint: CompactionCheckpoint | null; budget: ContextBudget; raw: ContextBudget;
-    identity: string; tailTokens: number; continuation: readonly ModelMessage[] }> {
+    identity: string; tailTokens: number; messages: readonly ModelMessage[] }> {
     const { instructions, tail } = input;
     const tailTokens = estimateMessagesTokens(tail);
     const scope = { sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null, purpose: 'answer' as const };
@@ -907,8 +931,8 @@ export class AgentRuntime {
     };
     const currentAt = (cut: number) => activeRequest(history, requestStart, cut,
       this.summaryInputBudget(), this.preserveActiveRequest);
-    const layout = (c: CompactionCheckpoint | null, continuation: readonly ModelMessage[]) => this.calibration
-      ? inputIdentity(this.config.model, c?.checkpointId ?? null, instructions, tools, [...continuation, ...tail]) : '';
+    const layout = (c: CompactionCheckpoint | null, continuation: readonly ModelMessage[], actualTail = tail) => this.calibration
+      ? inputIdentity(this.config.model, c?.checkpointId ?? null, instructions, tools, [...continuation, ...actualTail]) : '';
     const current = currentAt(checkpoint?.cutIndex ?? 0);
     const identity = layout(checkpoint, current.messages);
     const raw = this.measureContextBudget(history, checkpoint, tools, input, tailTokens, current.messages);
@@ -918,21 +942,48 @@ export class AgentRuntime {
     // Preserve the ordinary compaction decision and its inputs. The guide
     // cannot start another summary or spend an extra answer step. Remeasure
     // the actual, tool-free projection without reusing a tool-call calibration.
+    const complete = (
+      at: CompactionCheckpoint | null, request: ActiveRequest, measured: ContextBudget, unadjusted: ContextBudget,
+      continuation: readonly ModelMessage[], recent?: ReturnType<typeof recentReads>,
+    ) => {
+      const stage = at === checkpoint ? 'before' : 'after';
+      const sample = !reportOnly && stage === 'before' ? correction : null;
+      const context = reportOnly ? { ...settings, includeAllReasoning: false } : settings;
+      if (measured.inputTokens > measured.availableInputTokens) {
+        noteBudget(this.diagnostics, scope, stage, measured, history, at, tail, context, sample, request, recent);
+        throw this.budgetError('still_over', measured, { previousInputTokens: budget.inputTokens });
+      }
+
+      // Optional aids can use spare room but cannot trigger compaction or displace
+      // a retained turn. Count every projected token, including a separate margin.
+      const room = measured.availableInputTokens - measured.inputTokens;
+      const visible = recent?.state === 'carried' ? recent.start : at?.cutIndex ?? 0;
+      const guideCost = (content: string) => estimateMessagesTokens([{ role: 'system', content }]);
+      const read = progress?.project(visible, text => guideCost(text) + 32 <= room, reportOnly);
+      const extra = read?.guide ? guideCost(read.guide) : 0;
+      const actualTail: readonly ModelMessage[] = read?.guide ? [...tail, { role: 'system', content: read.guide }] : tail;
+      const add = (b: ContextBudget) => !extra ? b : { ...b, projectionTokens: b.projectionTokens + extra,
+        inputTokens: b.inputTokens + extra };
+      const final = add(measured);
+      noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample, request, recent, read);
+      const messages = buildModelMessages(history, at, continuation);
+      messages.push(...actualTail);
+      return { checkpoint: at, budget: final, raw: add(unadjusted), messages, tailTokens: tailTokens + extra,
+        identity: reportOnly ? '' : at === checkpoint && actualTail === tail
+          ? identity : layout(at, continuation, actualTail) };
+    };
     const close = (at: CompactionCheckpoint | null, request: ActiveRequest, recent?: ReturnType<typeof recentReads>) => {
-      const final = forFinalReport(request);
+      const final = forFinalReport(request, progress?.stalled);
       const continuation = recent?.state === 'carried'
         ? [...final.messages, ...history.slice(recent.start, recent.end)] : final.messages;
       const measured = this.measureContextBudget(history, at, [], input, tailTokens, continuation);
-      noteBudget(this.diagnostics, scope, at === checkpoint ? 'before' : 'after', measured, history, at, tail,
-        { ...settings, includeAllReasoning: false }, null, final, recent);
-      if (measured.inputTokens > measured.availableInputTokens)
-        throw this.budgetError('still_over', measured, { previousInputTokens: budget.inputTokens });
-      return { checkpoint: at, budget: measured, raw: measured, identity: '', tailTokens, continuation };
+      return complete(at, final, measured, measured, continuation, recent);
     };
-    if (reportOnly && budget.inputTokens <= budget.availableInputTokens) return close(checkpoint, current);
+    if (budget.inputTokens <= budget.availableInputTokens) {
+      if (reportOnly) return close(checkpoint, current);
+      return complete(checkpoint, current, budget, raw, current.messages);
+    }
     noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings, correction, current);
-    if (budget.inputTokens <= budget.availableInputTokens)
-      return { checkpoint, budget, raw, identity, tailTokens, continuation: current.messages };
 
     const availableProjectionTokens =
       budget.availableInputTokens - budget.instructionTokens - budget.toolTokens - tailTokens;
@@ -963,13 +1014,7 @@ export class AgentRuntime {
     // subsequent steps. Include it in the calibration identity for that reason.
     const after = continuation === resumed.messages ? base
       : this.measureContextBudget(history, next, tools, input, tailTokens, continuation);
-    noteBudget(this.diagnostics, scope, 'after', after, history, next, tail, settings, null, resumed, recent);
-    if (after.inputTokens > after.availableInputTokens) {
-      throw this.budgetError('still_over', after, {
-        previousInputTokens: budget.inputTokens,
-      });
-    }
-    return { checkpoint: next, budget: after, raw: after, identity: layout(next, continuation), tailTokens, continuation };
+    return complete(next, resumed, after, after, continuation, recent);
   }
 
   /** Zero unless the provider declares image input for the selected model. */
@@ -1377,6 +1422,7 @@ export class AgentRuntime {
     tools: readonly ToolDefinition[],
     history: HistoryMessage[],
     existingToolCallIds: Set<string>,
+    reads?: ReadBatch,
   ): Promise<void> {
     const timing = this.toolObservation(run);
     const validation = validateToolCalls(assistant.toolCalls, tools, existingToolCallIds);
@@ -1409,7 +1455,10 @@ export class AgentRuntime {
         message,
       });
       timing.delivered(call, stored?.seq);
-      if (!run.terminal) history.push(message);
+      if (!run.terminal) {
+        reads?.delivered(call, message, history.length);
+        history.push(message);
+      }
     };
 
     for (const call of assistant.toolCalls) {
@@ -1445,13 +1494,15 @@ export class AgentRuntime {
       const childAbort = new AbortController();
       const children = new Set<Promise<ToolResult>>();
       timing.start(prepared, effectiveInput, approvalId, batch);
+      const onRead = timing.fileRead(item.call);
+      if (reads && approvalId !== null && item.call.name !== 'write_file') reads.uncertain = true;
       try {
         result = await this.tools.execute(prepared, {
           runId: run.runId,
           sessionId: run.sessionId,
           toolCallId: item.call.id,
           signal: run.abort.signal,
-          onFileRead: timing.fileRead(item.call),
+          onFileRead: reads ? reads.tap(item.call, onRead) : onRead,
           onProgress: chunk => {
             if (run.stopRequested || run.terminal || !chunk.text) return;
             void this.appendRunEvent(run, {
@@ -1464,6 +1515,7 @@ export class AgentRuntime {
             }).catch(() => {});
           },
           invokeTool: (name, input, options) => {
+            if (reads) reads.uncertain = true;
             if (childAdmissionClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
               return Promise.reject(new Error('Parent tool is no longer accepting calls.'));
             }
@@ -1534,6 +1586,7 @@ export class AgentRuntime {
         });
         this.addHookContext(run, post.additionalContext);
         if (typeof post.feedback === 'string' && post.feedback.trim() !== '') {
+          if (reads) reads.uncertain = true;
           result = {
             ...result,
             content: `${result.content}\n\n[Hook feedback] ${post.feedback.trim().slice(0, 2048)}`,

@@ -198,6 +198,8 @@ export async function runStudy(plan, directory, gate) {
         toolInputAllowed: (name, args) => permittedTarget(name, args, paths, activeWrites),
         trace: { review: grant(sessionId, expiresAt, plan) },
         runtimeConfig: { maxSteps: finalStep ?? plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
+          // Explicit legacy replays must retain their original read policy.
+          readLoopPolicy: plan.readLoopPolicy ?? (legacyToolHints || legacyReadHeader ? 'off' : 'guard'),
           ...(finalStep != null ? { reserveFinalReport: true } : {}),
           ...(preserve == null ? {} : { preserveActiveRequest: preserve }),
           ...(plan.preserveRecentReads === true ? { preserveRecentReads: true } : {}),

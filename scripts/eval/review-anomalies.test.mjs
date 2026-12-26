@@ -178,3 +178,38 @@ test('identical write rejections need two complete linked outcomes, and direct d
   const sameTurn = diagnose(await run(t, [[...deny, ...deny]],470,config));
   assert.deepEqual(sameTurn.blockedWrites, []);
 });
+
+test('only counts actual same-version read groups, carries a measured guide, then stops at a marked handoff', async t => {
+  const b = await run(t, Array(6).fill(two), 12);
+  const a = diagnose(b);
+  assert.equal(a.actions.length, 12);
+  assert.equal(a.runs[0].reason, 'read_stalled');
+  assert.equal(a.runs[0].outcome, 'failed');
+  assert.equal(a.runs[0].error, 'TOOL_LOOP_LIMIT');
+  assert.deepEqual(a.budgets.map(x => x.readProgress?.action),
+    [undefined,'observe','observe','guide','guide','guide','handoff']);
+  assert.deepEqual(a.budgets[3].readProgress.pairs, [[8,5,5],[9,6,6]]);
+  const q = a.requests[3];
+  assert.equal(q.inputs.at(-1).kind, 'read_progress_guide');
+  assert.equal(q.inputs.at(-1).source, a.budgets[3].seq);
+  assert.equal(q.inputs.filter(i => i.kind === 'journal_position').length, 10);
+  assert.equal(a.budgets[3].readProgress.tokens, a.budgets[3].tail);
+  assert.equal(a.requests.at(-1).guidance.available, 0);
+  assert.equal(a.budgets.at(-1).reportOnly, true);
+  const tampered = structuredClone(b);
+  tampered.events.find(e => e.traceSeq === a.budgets[3].seq).fields.readProgress.guide = 'unverified';
+  assert.equal(diagnose(tampered).requests[3].inputs.at(-1).kind, 'unknown');
+  const aligned = diagnose(await run(t, Array(6).fill(two), 12, { readLoopPolicy: 'off' }));
+  assert.equal(aligned.runs[0].outcome, 'completed');
+  assert.equal(aligned.budgets.some(x => x.readProgress), false);
+});
+
+test('repeated reads swallowed by compaction are distinguished from evidence available to the answer', async t => {
+  const a = diagnose(await run(t, Array(3).fill(two)));
+  const next = a.budgets.filter(b => b.readProgress);
+  assert.ok(next.length >= 3);
+  assert.ok(next.every(b => b.readProgress.hidden === 2 && b.action === 'fits'));
+  assert.ok(next.at(-1).readProgress.pairs.every(p => p[2] === null));
+  assert.equal(next.at(-1).readProgress.action, 'guide');
+  assert.equal(a.requests.at(-1).inputs.at(-1).kind, 'read_progress_guide');
+});

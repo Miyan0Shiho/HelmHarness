@@ -21,9 +21,10 @@ const lastResponse = 'This is the last available response in this run. Give the 
 
 /** Reserve a single system slot outside durable history. Merge with the
  * existing continuation instruction so the original user group stays intact. */
-export function forFinalReport(current: ActiveRequest): ActiveRequest {
+export function forFinalReport(current: ActiveRequest, stalled = false): ActiveRequest {
   const carried = current.state === 'carried';
-  const reportGuide = carried ? continuation.content + '\n' + lastResponse : lastResponse;
+  const reason = stalled ? 'Repeated file checks produced no new observations. Mention any remaining verification gaps. ' : '';
+  const reportGuide = (carried ? continuation.content + '\n' : '') + reason + lastResponse;
   return { ...current, reportGuide, messages: [
     { role: 'system', content: reportGuide },
     ...current.messages.slice(carried ? 1 : 0),

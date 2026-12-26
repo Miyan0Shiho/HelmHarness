@@ -197,6 +197,7 @@ function inputSources(row, index) {
   const windowInfo = historyOffset ? { historyOffset } : {};
   const instructions = index.instructions.findLast(sameStep);
   const hookTail = fields(instructions).hookTail ?? [];
+  const readGuide = budget.readProgress?.action === 'guide' && budget.readProgress.guide;
   const prefix = msgs.length - v.messages.length;
   const historySize = historyCount - start;
   const summarySlot = budget.checkpoint && budget.summary?.chars ? 1 : 0;
@@ -240,7 +241,7 @@ function inputSources(row, index) {
   const projected = budget.countProjected === v.messages.length && aligned() &&
     (read?.state !== 'carried' || matches()) &&
     positions.every((p,i) => Number.isSafeInteger(p) && p >= carry.start && p < start && (!i || p > positions[i-1])) &&
-    prefix + summarySlot + extra + batch + historySize + hookTail.length === msgs.length;
+    prefix + summarySlot + extra + batch + historySize + hookTail.length + Number(!!readGuide) === msgs.length;
   const exists = (s, m) => s && eq(s.version, m.content?.version);
   return msgs.map((m, position) => {
     const item = { position, role: m.role, version: m.content?.version, call: m.call };
@@ -283,6 +284,8 @@ function inputSources(row, index) {
       const slot = start + relative;
       return point('journal_position', at(slot), { history: slot, budget: seq(b), recentRead: true, ...windowInfo });
     }
+    if (projected && readGuide && relative === historySize + hookTail.length)
+      return m.role === 'system' && eq(readGuide, m.content?.version) ? point('read_progress_guide', b) : point('unknown');
     if (projected && relative >= historySize) {
       return exists(hookTail[relative - historySize], m) ? point('hook_tail', instructions) : point('unknown');
     }
@@ -1511,6 +1514,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       available: v.availableInputTokens, projected: v.projectedInput, tail: v.tailTokens, opaque: v.opaqueEstimate, history: v.historyRange,
       tailCounted: v.tailCounted, memory: v.memoryTokens, headroom: v.headroom, q: answer?.q ?? null,
       ...(v.recentReads ? { recentReads: v.recentReads } : {}),
+      ...(v.readProgress ? { readProgress: v.readProgress } : {}),
       ...(v.reportGuide ? { reportOnly: true } : {}),
       ...(v.activeRequest ? { active: { state: v.activeRequest.state, tokens: v.activeRequest.tokens,
         limit: v.activeRequest.limit, count: v.activeRequest.positions?.length } } : {}),
