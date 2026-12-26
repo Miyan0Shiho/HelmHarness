@@ -58,6 +58,10 @@
 
 在 `context.budget.reportGuide` 找到提示的版本，核对 `final_report_guide`、完整用户消息和可见工具。若带回原始指令，交接提示与继续任务的提示共用一个系统位置。回放时检查三个独立结果，模型的 `stop`、助手消息是否有正文、业务轮次的 `failed / TOOL_LOOP_LIMIT`。运行按原失败路径通知宿主，不表示工作完成。若截断，仍报 `INCOMPLETE_RESPONSE`。取消不改成步数耗尽。
 
+### 看到摘要里似乎有工具执行
+
+先查相同请求的真实工具槽、执行与回执，再查压缩有没有安装。分段事件的 `pendingTurn` 标示用户要求与对应工具批次分开时，是否已追加结束提示（`guided`）、没有剩余预算（`no_room`）或按历史边界回放（`legacy`）。`summaryBoundary: 'legacy'` 保留旧式请求。`summary_discarded` 区分 `incomplete` 与 `unverified_exchange`。这个事件只记录长度和有限的行核对信息，不保存候选内容、路径或参数。`summary_exchange_refused` 表示生成开头疑似续写了调用与回执。授权的[私密查看器](work/v0.6.0-private-recording.md)也能对已有录制中的截断返回逐条查找，不追认执行和检查点。
+
 ## 工具执行和排队
 
 `hook.routed` 保存前置规则的启用、匹配数和可信数量。`hook.started` 是发起启动尝试，连到同一执行引用的 `hook.finished`。查看同步或异步、启动失败类别、规则请求拦截、实际拦截、是否写入 Hook 历史。启动时报目标或工作目录缺失并不能仅凭错误类别确认是哪一个。同步 Hook 出错或超时时当前策略可能继续走权限检查。异步规则的返回不参与拦截。检查权限与文件效果来确认操作有无实际执行。只看到旧版结束记录或仅有启动证据时不补造另一半。
