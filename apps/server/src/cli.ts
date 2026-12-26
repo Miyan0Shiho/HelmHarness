@@ -52,7 +52,7 @@ function parseCliArgs(argv: readonly string[]): ParsedArgs {
 /** Installed only by the explicit private recording command. No environment-only opt-in. */
 export interface LocalRecorder {
   open(dataDir: string, webRoot: string): NonNullable<ApplicationOptions['localRecording']>;
-  watch(service: HarnessService): () => Promise<void>;
+  watch(service: HarnessService): (reason?: 'shutdown') => Promise<void>;
 }
 
 /** Startup is explicit about demo mode; it never falls back to fake replies on API failure. */
@@ -140,7 +140,9 @@ export async function runApplication(
       if (stopping) return;
       stopping = true;
       process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal);
-      try { await stopRecording?.(); }
+      // Seal private bytes immediately. The recorder gets its final scoped
+      // trace only after the runtime's ordinary shutdown records cancellation.
+      try { await stopRecording?.('shutdown'); }
       finally { await application?.close(); }
     };
     const onSignal = () => { void stop().catch(() => { process.exitCode = 1; }); };

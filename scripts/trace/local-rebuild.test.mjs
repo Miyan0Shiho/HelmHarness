@@ -27,7 +27,7 @@ async function fixture(t, includeInputs = false) {
   const store = new TraceStore(root);
   const sessionId = randomUUID(), logs = [], ranges = [];
   const host = recording({ sessionId, minutes: 1, includeInputs, log: s => logs.push(s) });
-  const { wrap } = host.open(root, root);
+  const { wrap, beforeTraceClose } = host.open(root, root);
   const directory = dirname(host.output);
   const stop = host.watch({
     getTrace: query => store.overview(query, 0),
@@ -69,7 +69,7 @@ async function fixture(t, includeInputs = false) {
     writeFileSync(path, name.endsWith('.jsonl') ? asLines(data) : JSON.stringify(data));
     return path;
   };
-  return { directory, host, stop, root, store, sessionId, send, trace, save, ranges, logs };
+  return { directory, host, stop, root, store, sessionId, send, trace, save, ranges, logs, beforeTraceClose };
 }
 
 test('publishes before run termination, keeps good siblings and reports missing or corrupt private attempts', async t => {
@@ -137,6 +137,54 @@ test('explicit prefix recovery stops at the last provable progress row even with
   assert.throws(() => localFrame(h.trace(), h.directory));
 });
 
+test('a shutdown without an observable terminal stays pending and the final reader does not reveal later attempts', async t => {
+  const h = await fixture(t, true);
+  await h.send('ONLY-WITHIN-WINDOW');
+  const through = h.trace().events.find(e => e.kind === 'provider.progress').traceSeq;
+  await h.stop('shutdown');
+  await h.send('AFTER-SHUTDOWN');
+  await h.beforeTraceClose(range => h.trace({ ...range, through }), new AbortController().signal);
+  const data = packet(h.host.output);
+  assert.equal(data.through, through);
+  assert.deepEqual(data.recording.records.map(r => r.status), ['pending']);
+  assert.deepEqual(data.local, {});
+  assert.deepEqual(data.prefixes, {});
+  assert.ok(h.logs.some(s => s.includes('未核对到收口 1 次')));
+  assert.ok(h.logs.some(s => s.endsWith('--include-partial')));
+  assert.equal(readdirSync(h.directory).filter(n => n.endsWith('.jsonl')).length, 1);
+  assert.doesNotMatch(JSON.stringify([data, h.logs]), /ONLY-WITHIN-WINDOW|AFTER-SHUTDOWN|INPUT-PRIVATE/);
+});
+
+test('a normal shutdown includes completed attempts once and cannot attach later work', async t => {
+  const h = await fixture(t, true);
+  await h.send('FIRST-SEALED');
+  await h.stop('shutdown');
+  await h.send('OUTSIDE-WINDOW');
+  await h.beforeTraceClose(range => h.trace(range), new AbortController().signal);
+  const frame = packet(h.host.output);
+  assert.deepEqual(Object.values(frame.local).map(saved => saved.reasoning_content), ['FIRST-SEALED']);
+  assert.deepEqual([frame.recording.matched, frame.recording.attached], [1,1]);
+  assert.ok(h.logs.some(s => s.includes('有效终态 1 次') && s.includes('未核对到收口 0 次')));
+  assert.doesNotMatch(JSON.stringify([frame, h.logs]), /OUTSIDE-WINDOW/);
+});
+
+test('an aborted last read cannot replace a page or be reused after its deadline', async t => {
+  const h = await fixture(t);
+  await h.send('ONLY-RECORDED');
+  await h.stop('shutdown');
+  const stop = new AbortController();
+  await h.beforeTraceClose(range => {
+    const result = h.trace(range);
+    stop.abort();
+    return result;
+  }, stop.signal);
+  assert.ok(!existsSync(h.host.output));
+  assert.ok(h.logs.some(s => s.includes('最后刷新超时')));
+  let calls = 0;
+  await h.beforeTraceClose(() => { calls++; return h.trace(); }, new AbortController().signal);
+  assert.equal(calls, 0);
+});
+
 test('a window expiring midstream seals only earlier data and cannot admit a later call', async t => {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
@@ -155,6 +203,12 @@ test('a window expiring midstream seals only earlier data and cannot admit a lat
   assert.equal(files.length, 1);
   assert.doesNotMatch(readFileSync(join(h.directory, files[0]), 'utf8'), /TOO-LATE/);
   assert.doesNotMatch(JSON.stringify(packet(result.output)), /TOO-LATE|INPUT-PRIVATE/);
+  const before = readFileSync(h.host.output);
+  let late = 0;
+  await h.stop('shutdown');
+  await h.beforeTraceClose(() => { late++; return h.trace(); }, new AbortController().signal);
+  assert.equal(late, 0);
+  assert.deepEqual(readFileSync(h.host.output), before);
 });
 
 async function splitArchive(h, data, cut) {
