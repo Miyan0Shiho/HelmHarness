@@ -3,6 +3,14 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 
 export const stepExpression = "CASE WHEN json_valid(payload) THEN json_extract(payload,'$.step') END";
+export const attributionFilter = `run IS NOT NULL AND
+  (kind='context.budget' OR (kind='tool.decision' AND journal IS NOT NULL)
+   OR (purpose='summary' AND kind IN ('journal.link','context.compaction')))`;
+
+// Cover counts and filter rows in the ordered indexes without duplicating
+// payloads. Existing v1 databases keep their original indexes, including the
+// two partial meter indexes, without a rebuild on open.
+const rangeFields = `bytes, kind='hook.finished', refs IS NOT NULL, meter IS NOT NULL, (${attributionFilter})`;
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK (id = 1), secret BLOB NOT NULL);
   INSERT OR IGNORE INTO identity VALUES (1, randomblob(32));
@@ -21,12 +29,10 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS packed_observations (
     seq INTEGER PRIMARY KEY REFERENCES observations(seq) ON DELETE CASCADE, expanded INTEGER NOT NULL, body BLOB NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS idx_trace_seq ON observations(trace, seq);
-  CREATE INDEX IF NOT EXISTS idx_trace_run ON observations(trace, run, seq);
+  CREATE INDEX IF NOT EXISTS idx_trace_seq ON observations(trace, seq, ${rangeFields});
+  CREATE INDEX IF NOT EXISTS idx_trace_run ON observations(trace, run, seq, ${rangeFields});
   CREATE INDEX IF NOT EXISTS idx_trace_step ON observations(trace, run, ${stepExpression}, seq);
   CREATE INDEX IF NOT EXISTS idx_trace_time ON observations(at);
-  CREATE INDEX IF NOT EXISTS idx_trace_meter ON observations(trace, seq) WHERE meter IS NOT NULL;
-  CREATE INDEX IF NOT EXISTS idx_trace_run_meter ON observations(trace, run, seq) WHERE meter IS NOT NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_journal ON observations(trace,journal)
     WHERE journal IS NOT NULL AND kind = 'journal.link';
   CREATE TABLE IF NOT EXISTS evidence (
