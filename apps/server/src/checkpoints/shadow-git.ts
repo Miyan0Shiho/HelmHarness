@@ -93,7 +93,7 @@ export class ShadowGitStore {
   }
 
   /** Compare two captured shadow trees to discover every path added, modified, or deleted (even via shell!). */
-  diffTrees(sessionId: string, cwd: string, beforeTree: string, afterTree: string): ShadowDiffEntry[] {
+  diffTrees(sessionId: string, cwd: string, beforeTree: string, afterTree: string): ShadowDiffEntry[] | null {
     if (beforeTree === afterTree) return [];
     try {
       const out = this.#run(sessionId, cwd, [
@@ -110,11 +110,11 @@ export class ShadowGitStore {
       }
       return entries;
     } catch {
-      return [];
+      return null;
     }
   }
 
-  /** Read exact raw bytes of a file at a captured shadow tree SHA, or null if absent. */
+  /** Null means that no bytes could be verified, not that a path was absent. */
   readBlobAtTree(sessionId: string, cwd: string, treeSha: string, relPath: string): Buffer | null {
     const { gitDir, indexFile } = this.#paths(sessionId);
     if (!existsSync(gitDir)) return null;

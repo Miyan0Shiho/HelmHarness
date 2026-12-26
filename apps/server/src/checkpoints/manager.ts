@@ -18,7 +18,7 @@ import {
 const MAX_DIFF_BYTES = 512 * 1024;
 const MAX_DIFF_PREVIEW_CHARS = 8_000;
 const SCOPE_NOTICE =
-  '恢复范围覆盖工作区所有文件修改（包括直接文件工具及 Shell / Python / MCP 通过影子快照捕获的改动）；不撤销数据库、网络请求或远程服务等外部副作用。';
+  '恢复只覆盖检查点中已记录的文件改动。数据库、网络请求、远程服务等外部副作用无法撤销。';
 
 export interface PreEditSnapshot {
   readonly relPath: string;
@@ -165,11 +165,21 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly toolCallId: string;
     readonly toolName: string;
     readonly beforeTree: string;
-  }): void {
+  }): boolean {
+    const unavailable = (issue: 'after_tree_unavailable' | 'diff_unavailable' | 'before_blob_unavailable', path?: string) => {
+      observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
+        stage: 'checkpoint_error', source: 'shadow', issue, call: e.ref(input.toolCallId),
+        tool: e.tool(input.toolName), shadow: e.ref(input.beforeTree),
+        ...(path === undefined ? {} : { path: e.text('path', path) }),
+      }));
+      return false;
+    };
     const afterTree = this.#shadow.captureTree(input.sessionId, input.cwd);
-    if (afterTree === null || afterTree === input.beforeTree) return;
+    if (afterTree === null) return unavailable('after_tree_unavailable');
+    if (afterTree === input.beforeTree) return true;
     const changes = this.#shadow.diffTrees(input.sessionId, input.cwd, input.beforeTree, afterTree);
-    if (changes.length === 0) return;
+    if (changes === null) return unavailable('diff_unavailable');
+    if (changes.length === 0) return true;
 
     const guard = this.#guard(input.cwd);
     const now = Date.now();
@@ -180,6 +190,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       now,
     });
 
+    let complete = true;
     for (const change of changes) {
       let canonical: string;
       try {
@@ -191,6 +202,12 @@ export class CheckpointManager implements CheckpointManagementApi {
       const beforeData = change.status === 'A'
         ? null
         : this.#shadow.readBlobAtTree(input.sessionId, input.cwd, input.beforeTree, change.path);
+      // Only Git's explicit addition status authorizes deletion on restore.
+      // A missing or oversized blob must never turn a modification into an add.
+      if (change.status !== 'A' && beforeData === null) {
+        complete = unavailable('before_blob_unavailable', relPath);
+        continue;
+      }
       const beforeExists = beforeData !== null;
       const beforeSha256 = beforeData === null ? null : this.#store.saveBlob(beforeData);
 
@@ -230,6 +247,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       this.#store.upsertFileEntry(entry);
       this.#fileEvidence(entry, existingEntry?.entryId ?? entry.entryId, 'shadow', afterData);
     }
+    return complete;
   }
 
   deleteSession(sessionId: string): void {
