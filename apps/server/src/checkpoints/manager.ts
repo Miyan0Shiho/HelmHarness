@@ -1,6 +1,6 @@
 import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
 import { ShadowGitStore } from './shadow-git.ts';
@@ -31,6 +31,15 @@ export interface PreEditSnapshot {
 
 function hashBuffer(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex');
+}
+
+/** A checkpoint records a file name, never a grant to follow a later alias. */
+function checkpointPath(guard: PathGuard, relPath: string): string {
+  const canonical = guard.resolve(relPath);
+  if (guard.relativePath(canonical) !== relPath || (existsSync(canonical) && !lstatSync(canonical).isFile())) {
+    throw new CheckpointError('CHECKPOINT_CONFLICT', 'Checkpoint path has changed identity or file type.', 409);
+  }
+  return canonical;
 }
 
 function looksBinary(data: Buffer): boolean {
@@ -166,7 +175,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly toolName: string;
     readonly beforeTree: string;
   }): boolean {
-    const unavailable = (issue: 'after_tree_unavailable' | 'diff_unavailable' | 'before_blob_unavailable', path?: string) => {
+    const unavailable = (issue: 'after_tree_unavailable' | 'diff_unavailable' | 'before_blob_unavailable' | 'unsafe_path', path?: string) => {
       observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
         stage: 'checkpoint_error', source: 'shadow', issue, call: e.ref(input.toolCallId),
         tool: e.tool(input.toolName), shadow: e.ref(input.beforeTree),
@@ -192,10 +201,15 @@ export class CheckpointManager implements CheckpointManagementApi {
 
     let complete = true;
     for (const change of changes) {
+      if (change.status === 'unsupported') {
+        complete = unavailable('unsafe_path', change.path);
+        continue;
+      }
       let canonical: string;
       try {
-        canonical = guard.resolve(change.path);
+        canonical = checkpointPath(guard, change.path);
       } catch {
+        complete = unavailable('unsafe_path', change.path);
         continue;
       }
       const relPath = guard.relativePath(canonical);
@@ -387,15 +401,15 @@ export class CheckpointManager implements CheckpointManagementApi {
     }));
   }
 
-  #inspectDisk(guard: PathGuard, relPath: string): { readonly exists: boolean; readonly sha256: string | null } {
+  #inspectDisk(guard: PathGuard, relPath: string): { readonly exists: boolean; readonly sha256: string | null; readonly unsafe?: true } {
     try {
-      const canonical = guard.resolve(relPath);
-      if (!existsSync(canonical) || !statSync(canonical).isFile()) {
+      const canonical = checkpointPath(guard, relPath);
+      if (!existsSync(canonical)) {
         return { exists: false, sha256: null };
       }
       return { exists: true, sha256: hashBuffer(readFileSync(canonical)) };
     } catch {
-      return { exists: false, sha256: null };
+      return { exists: false, sha256: null, unsafe: true };
     }
   }
 
@@ -407,7 +421,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       const files: FileCheckpointView[] = entries.map(entry => {
         const disk = this.#inspectDisk(guard, entry.relPath);
         const latest = this.#store.latestTrackedHash(sessionId, entry.relPath);
-        const externallyModified = latest.found ? disk.sha256 !== latest.sha256 : disk.sha256 !== entry.afterSha256;
+        const externallyModified = disk.unsafe || disk.sha256 !== (latest.found ? latest.sha256 : entry.afterSha256);
         return {
           ...entry,
           externallyModified,
@@ -476,12 +490,14 @@ export class CheckpointManager implements CheckpointManagementApi {
       const disk = this.#inspectDisk(guard, entry.relPath);
       const latest = this.#store.latestTrackedHash(input.sessionId, entry.relPath);
       const expected = latest.found ? latest.sha256 : entry.afterSha256;
-      if (!input.force && disk.sha256 !== expected) {
+      if (disk.unsafe || (!input.force && disk.sha256 !== expected)) {
         conflicts.push({
           relPath: entry.relPath,
           expectedSha256: expected,
           actualSha256: disk.sha256,
-          reason: 'File was modified externally since the last checkpoint; refusing to silently overwrite user edits.',
+          reason: disk.unsafe
+            ? 'Path changed identity, type or accessibility. Force cannot redirect a restore.'
+            : 'File was modified externally since the last checkpoint; refusing to silently overwrite user edits.',
         });
       }
     }
@@ -516,7 +532,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     const now = Date.now();
 
     for (const entry of targets) {
-      const canonical = guard.resolve(entry.relPath);
+      const canonical = checkpointPath(guard, entry.relPath);
       if (!entry.beforeExists) {
         if (existsSync(canonical)) {
           unlinkSync(canonical);

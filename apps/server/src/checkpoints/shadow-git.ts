@@ -18,7 +18,7 @@ const SHADOW_EXCLUDES = [
 
 export interface ShadowDiffEntry {
   readonly path: string;
-  readonly status: 'A' | 'M' | 'D';
+  readonly status: 'A' | 'M' | 'D' | 'unsupported';
 }
 
 /**
@@ -97,16 +97,18 @@ export class ShadowGitStore {
     if (beforeTree === afterTree) return [];
     try {
       const out = this.#run(sessionId, cwd, [
-        'diff-tree', '-r', '--no-renames', '--name-status', '-z', beforeTree, afterTree,
+        'diff-tree', '-r', '--no-renames', '--raw', '-z', beforeTree, afterTree,
       ]);
-      const tokens = out.split('\0').filter(Boolean);
+      const tokens = out.split('\0');
+      if (tokens.pop() !== '' || tokens.length % 2 !== 0) return null;
       const entries: ShadowDiffEntry[] = [];
       for (let i = 0; i + 1 < tokens.length; i += 2) {
-        const code = tokens[i]!.charAt(0);
-        const relPath = tokens[i + 1]!;
-        if (code === 'A' || code === 'M' || code === 'D') {
-          entries.push({ path: relPath, status: code });
-        }
+        const header = tokens[i]!;
+        const path = tokens[i + 1]!;
+        // Only ordinary file modes and the absent side of an add/delete
+        // are restorable. In particular a removed symlink is not a text file.
+        const code = /^:(?:100644|100755|000000) (?:100644|100755|000000) [0-9a-f]+ [0-9a-f]+ ([AMD])$/u.exec(header)?.[1];
+        entries.push({ path, status: code === 'A' || code === 'M' || code === 'D' ? code : 'unsupported' });
       }
       return entries;
     } catch {
