@@ -1,5 +1,5 @@
 /** Compiled into the offline reader as a single function. No imports or dynamic evaluation. */
-export function mount(frame, analyse, matchLocal) {
+export function mount(frame, analyse, matchLocal, traceLiteral) {
   'use strict';
   const $ = id => document.getElementById(id);
   const fmt = x => typeof x === 'number' ? x.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '未知';
@@ -237,7 +237,8 @@ export function mount(frame, analyse, matchLocal) {
   let literal = '';
   function showLiteral() {
     if (!frame.local || typeof matchLocal !== 'function') return;
-    const list = $('local-rows'), label = $('local-count');
+    const list = $('local-rows'), label = $('local-count'), path = $('local-path');
+    path.replaceChildren();
     list.replaceChildren();
     label.textContent = '';
     if (!literal) return;
@@ -249,7 +250,7 @@ export function mount(frame, analyse, matchLocal) {
       if (!['answer', 'summary'].includes(q.purpose)) continue;
       for (const [i, a] of q.tries.entries()) {
         listed.add(a.end);
-        attempts.push({ seq: a.end, purpose: q.purpose, partial: !a.terminal || a.finish === 'length',
+        attempts.push({ seq: a.end ?? a.seq, purpose: q.purpose, partial: !a.terminal || a.finish === 'length',
           label: 'Q' + q.q + (q.tries.length > 1 ? ' / ' + (i + 1) : ''), tab: 'q', key: q.q });
       }
     }
@@ -269,6 +270,7 @@ export function mount(frame, analyse, matchLocal) {
       total++;
       if (saved) attached++;
       const result = matchLocal(saved, literal, item.partial);
+      item.result = result;
       const samples = Object.values(result).flatMap(r => r.samples);
       if (samples.length) matches++;
       const open = btn(item.label, () => {
@@ -282,10 +284,32 @@ export function mount(frame, analyse, matchLocal) {
           return tag(title + ' · ' + words[state], state === 'found' ? 'green' :
             state === 'unknown' || state === 'partial' ? 'amber' : '');
         }));
-      const excerpt = samples.length ? details('核对原句 · ' + samples.length + ' 处',
-        ...samples.map(s => el(e('b', '', s.label),
+      const hits = columns.flatMap(([k,title]) => result[k].occurrences ? [title + ' ' + fmt(result[k].occurrences)] : []);
+      const excerpt = samples.length ? details('核对原句 · ' + hits.join('　') + '　·　摘录 ' + samples.length + ' 处',
+        ...samples.map(s => el(e('b', '', s.label, s.message ? '　消息 ' + s.message : '',
+          s.slot ? '　工具槽 ' + (s.slot - 1) : '', '　偏移 ' + fmt(s.offset) + '（UTF-16）'),
           e('pre', 'excerpt', s.before, e('mark', '', literal), s.after)))) : null;
-      list.append(e('div', 'match-row', line, excerpt));
+      item.node = e('div', 'match-row', line, excerpt);
+      list.append(item.node);
+    }
+    // Keep unfinished attempts in sequence as gaps. Use only the revealed rows.
+    const names = { answerInput: '首次进答复输入', summarySource: '首次进摘要输入', summaryText: '首次出现在摘要正文',
+      removed: '本次输入未再出现', returned: '再次进入输入', reasoning: '首次出现在答复推理',
+      content: '首次出现在答复正文', tools: '首次出现在答复工具槽' };
+    const rows = new Map(attempts.filter(i => i.seq && lookup.has(i.seq)).map(i => [i.seq, i]));
+    const steps = traceLiteral([...rows.values()].sort((a,b) => a.seq - b.seq));
+    if (steps.length) {
+      const jump = seq => {
+        const r = rows.get(seq);
+        return btn(r.label, () => {
+          const open = r.node.querySelector('details');
+          if (open) open.open = true;
+          r.node.querySelector('button').focus({ preventScroll: true });
+          list.scrollTop += r.node.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        }, 'link');
+      };
+      path.append(p('只比较本页同一录制边界中连续可核对的答复输入。另列摘要。首次指已显示范围内，字面变化不能证明记忆或执行效果。'),
+        row(...steps.map(s => e('span', 'local-step ' + s.kind, names[s.kind], s.from ? [jump(s.from), '→'] : [], jump(s.at)))));
     }
     list.scrollTop = 0;
     label.textContent = '命中 ' + matches + ' 次　·　已附原文 ' + attached + ' / ' + total + ' 次尝试　·　仅统计答复和压缩';

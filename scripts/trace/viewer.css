@@ -118,7 +118,12 @@ pre { padding: 14px; white-space: pre-wrap; overflow: auto; font: 13px/1.65 ui-m
 #recorded .row { padding: 5px 0 }
 #volumes a { display: inline-block; padding: 4px 0 }
 #recorded, #volumes, #local-rows { max-height: 44vh; overflow: auto }
-#local-rows:empty, #local-count:empty { display: none }
+#local-rows:empty, #local-count:empty, #local-path:empty { display: none }
+#local-path .row { max-height: 18vh; overflow: auto; padding: 3px; margin: 6px 0 }
+.local-step { display: inline-flex; align-items: center; flex-wrap: wrap; padding: 2px 8px; border-radius: 6px; background: #edf4f6; font-size: 13px }
+.local-step.removed { background: #fff1d9 }
+.local-step.returned { background: #dcf6eb }
+.match-row:focus-within { background: #f3f8fa }
 .match-row { border-top: 1px solid var(--line); padding: 9px 3px }
 .match-line { display: grid; grid-template-columns: minmax(125px, 1.25fr) repeat(4, 1fr); align-items: center; gap: 7px }
 .match-line .tag { text-align: center; justify-content: center; padding: 5px }

@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { createDeepSeekProvider, observeModel } from '../../packages/runtime/dist/index.js';
 import { TraceStore } from '../../apps/server/src/observability/trace-store.ts';
 import { localOutputs, readLocalOutput } from './local-output.mjs';
-import { localMatches } from './local-search.mjs';
+import { literalPath, localMatches } from './local-search.mjs';
 import { bindLocalInputs, localInput } from './local-input.mjs';
 import { localFrame, writeLocalPage } from './local-view.mjs';
 import { page, snapshot } from './view.mjs';
@@ -180,6 +180,50 @@ test('search separates history, current attempt, missing data and unfinished str
   assert.equal(localMatches({ ...view, state: 'failed' }, term).tools.state, 'partial');
   assert.equal(localMatches(view, term, true).reasoning.state, 'found');
   assert.throws(() => localMatches(view, ''), /INVALID_LITERAL/);
+});
+
+test('literal positions separate each message and tool, include repeated evidence and bound excerpts', () => {
+  const needle = 'Z<01>';
+  const body = JSON.stringify({ messages: [
+    { role: 'system', content: '🧾' + needle.repeat(50) },
+    { role: 'tool', content: needle + ' then ' + needle },
+    { role: 'assistant', content: null, tool_calls: [
+      { function: { name: 'one', arguments: '{}' } },
+      { function: { name: 'two', arguments: JSON.stringify({ id: needle }) } },
+    ] },
+    ...Array.from({ length: 25 }, () => ({ role: 'tool', content: needle })),
+  ] });
+  const view = { inputs: [{ seq: 16, source: 'forwarded', body }], state: 'ended',
+    tools: [{ index: 0, name: 'write', arguments: needle + ' ' + needle }] };
+  const r = localMatches(view, needle);
+  assert.equal(r.input.boundary, 'forwarded');
+  assert.equal(r.input.occurrences, 78);
+  assert.equal(r.input.samples.length, 12);
+  assert.deepEqual(r.input.samples.slice(0,5).map(s => [s.message, s.slot, s.offset]), [
+    [1, undefined, 2], [1, undefined, 7], [2, undefined, 0], [2, undefined, 11], [3, 2, 7],
+  ]);
+  assert.deepEqual(r.tools.samples.map(s => [s.slot, s.offset]), [[1, 0], [1, 6]]);
+  assert.equal(r.tools.occurrences, 2);
+  assert.equal(localMatches({ ...view, inputs: [...view.inputs, { skipped: 'size' }] }, needle).input.boundary, undefined);
+  assert.equal(localMatches({ ...view, inputs: [...view.inputs, ...view.inputs] }, needle).input.boundary, undefined);
+});
+
+test('literal changes compare like inputs and distinguish summary, answer and unobservable gaps', () => {
+  function row(seq, yes, source = 'sdk', purpose = 'answer', output = {}) {
+    const body = JSON.stringify({ messages: [{ role: 'user', content: yes ? 'ID69' : 'other' }] });
+    const view = source && { inputs: [{ seq: seq - 1, source, body }], state: 'ended', tools: [], ...output };
+    return { seq, purpose, result: localMatches(view, 'ID69') };
+  }
+  assert.deepEqual(literalPath([
+    row(1,false), row(2,true), row(3,true,'sdk','summary',{ content:'ID69' }),
+    row(4,false,'sdk','answer',{ reasoning_content:'ID69' }), row(5,false), row(6,true),
+    row(7,false,null), row(8,false), row(9,true), row(10,false,'forwarded'), row(11,true,'forwarded'),
+    row(12,false,'forwarded','answer',{ tools:[{ index:0, name:'write', arguments:'ID69' }] }),
+  ]), [
+    { kind:'answerInput', at:2 }, { kind:'summarySource', at:3 }, { kind:'summaryText', at:3 },
+    { kind:'removed', from:2, at:4 }, { kind:'reasoning', at:4 }, { kind:'returned', from:5, at:6 },
+    { kind:'removed', from:11, at:12 }, { kind:'tools', at:12 },
+  ]);
 });
 
 test('unsupported input, inline images and excessive size are explicit gaps, not silent substitutions', async t => {
