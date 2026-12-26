@@ -84,9 +84,10 @@ try {
     assert.equal(calls, 9);
     assert.equal(replies[2], replies[3]);
     assert.equal(replies[1], replies[7]);
-    assert.ok(replies[1]?.includes(content));
+    assert.equal(replies[1], path + ' — lines 1-2 of 2\n' + content);
+    assert.equal(replies[2], path + ' — lines 1-1 of 2\nBATCH-821');
     assert.ok(!replies[2]?.includes('REGION-'));
-    assert.ok(replies[4]?.includes('past the end'));
+    assert.equal(replies[4], path + ': offset 9 is past the end (2 lines).');
     assert.ok(replies[5]?.includes('\uFFFD'));
     assert.ok(replies[6]?.includes('output truncated'));
     assert.equal(readFileSync(target, 'utf8'), content);
