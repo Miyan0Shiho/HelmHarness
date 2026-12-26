@@ -1,5 +1,5 @@
 /** Compiled into the offline reader as a single function. No imports or dynamic evaluation. */
-export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, historyScan, scanRevisions) {
+export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, historyScan, scanRevisions, privateChecks) {
   'use strict';
   const $ = id => document.getElementById(id);
   const fmt = x => typeof x === 'number' ? x.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '未知';
@@ -180,6 +180,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         wrap(2, '02', '文件版本', '变更 · 重读 · 回执', '', fileOverview),
         wrap(3, '03', '控制与恢复', '插话 · 重启 · 去重', '', controlsView),
         wrap(4, '04', '分项用量', '派发 · Token · 未决项', '', meterOverview),
+        ...(frame.local && privateChecks ? [wrap(5, '05', '材料核对', '表格 · 计数 · 原始卷号', '', materialOverview)] : []),
       ],
       q: report.requests.map(q => {
         const a = q.tries.at(-1);
@@ -406,6 +407,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   if (frame.local) {
     $('scan-ids').onclick = showLeads;
     $('scan-history').onclick = showCarriedIds;
+    $('scan-materials').onclick = () => { $('follow').open = false; go('w', 5); };
     $('scan-revisions').onclick = () => { $('follow').open = false; go('w', 2); };
     $('locate').onsubmit = event => { event.preventDefault(); literal = $('literal').value; showLiteral(); };
     $('locate').onreset = () => { autoLiteral = false; literal = ''; $('id-leads').replaceChildren(); showLiteral(); };
@@ -906,6 +908,62 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   }
   function readLabel(scope) {
     return ({ whole: '全文', selection: '部分行', past_end: '超出末尾', clipped: '字符截断', lossy: '解码有损' })[scope] ?? '读取范围未知';
+  }
+  function evidenceLink(term, seq, label) {
+    return btn(label, () => {
+      $('follow').open = true;
+      locateHit(term, seq);
+      $('follow').scrollIntoView({ block: 'start' });
+    }, 'link');
+  }
+  function materialOverview() {
+    const items = pastRows(revealedAttempts());
+    const counts = privateChecks.tables(items, report, current);
+    const volumes = privateChecks.citations(items, report, current);
+    const facts = t => p('跳过 ' + fmt(t.skipped) + ' 项，另有 ' + fmt(t.gaps) + ' 处无法核对。'
+      + (t.limited ? '触及扫描上限，结果不完整。' : '未检出线索不能证明没有错误。'));
+    function table(g) {
+      const name = g.header.join(', ');
+      const list = g.files.map(f => el(
+        line(f.path, row(tag(fmt(f.dataRows) + ' 条数据'), '物理数据行 ' + fmt(f.physicalRows),
+          tag(f.versionCount > 1 ? '多版 · ' + short(f.version) : '同版另读 ' + f.repeats + ' 次'))),
+        row('提案', qLink(f.q), link(f.seq), '返回', link(f.returned), '入账', link(f.receipt), '→',
+          qLink(f.nextQ), f.boundary === 'forwarded' ? '转交' : 'SDK', link(f.input), '第 ' + f.message + ' 条消息',
+          evidenceLink(f.path, f.nextEnd, '查找文件名')),
+        f.again.length ? details('相同版本的其他读取', ...f.again.map(v =>
+          row(qLink(v.q), link(v.returned), link(v.receipt), '→', qLink(v.nextQ), link(v.input)))) : null));
+      return e('section', 'revision-pair csv-group', e('h4', '', name),
+        row(tag(g.files.length + ' 个文件版本'), tag(g.reads + ' 次读取'), tag(g.repeats + ' 次同版重读')),
+        g.versionsChanged ? p('包含同一路径的多个版本。下面按版本列出，不把多版累计当作当前表格大小。') :
+          line('数据记录', row(tag(fmt(g.dataRows) + ' 条', 'green'), '有 ' + fmt(g.physicalRows) + ' 个物理数据行',
+            '每份表头都算 ' + fmt(g.withHeaders), '只算一次表头 ' + fmt(g.withSingleHeader))),
+        ...g.mentions.map(m => e('div','band amber count-pair',
+          row(qLink(m.q), link(m.seq), '答复第 ' + m.line + ' 行',
+            evidenceLink(String(m.values[1]), m.seq, '查找 ' + m.values.join(' 和 '))),
+          p('当时有 ' + m.files + ' 份同表头材料。两个数分别与数据条数和'
+            + (m.kind === 'withHeaders' ? '逐份计入表头' : '整组只计一次表头') + '的结果一致。请核对它们各自在说什么。'))),
+        details('查看材料与输入位置', ...list));
+    }
+    function mismatch(m) {
+      const source = (label, s) => line(label, row(s.path, s.line ? 'CSV 文件第 ' + s.line + ' 行' : null,
+        qLink(s.q), '提案', link(s.proposal), '返回', link(s.returned), '回执', link(s.receipt),
+        s.boundary === 'forwarded' ? '转交' : 'SDK', link(s.input)));
+      return e('section','revision-pair citation-mismatch',
+        e('h4','',m.code + ' · 源行 ' + m.sourceLine),
+        row(qLink(m.q),link(m.seq),m.slot ? '写入提案 ' + m.slot : '答复', '第 ' + m.line + ' 行',
+          evidenceLink(m.code, m.seq, '查原文'), m.receipt ? row('写入回执', link(m.receipt)) : null),
+        source('文中所引', m.cited), source('原行所在', m.actual));
+    }
+    return [
+      title('全程概览  /  私密录制', '核对材料、数字和引用'),
+      p('只读到当前游标。核对依赖提前录制的输入、输出和执行记录。缺失的原文无法补录。'),
+      box('分卷引用 · ' + volumes.mismatches.length + ' 处不一致',
+        p('核实了 ' + fmt(volumes.checked) + ' 处明确卷名和源行的引用。比较同组同表头的完整材料。写入提案仍须单独核对执行结果。'),
+        ...volumes.mismatches.map(mismatch), facts(volumes)),
+      box('表格行数 · ' + counts.covered + ' 次已核实的读取',
+        p('按相同列头分组。同一路径和版本只算一次。首行按候选表头处理。数字同时出现只能定位疑点，不能证明模型如何计算。'),
+        ...counts.groups.map(table),facts(counts)),
+    ];
   }
   function revisionView() {
     if (!frame.local || typeof scanRevisions !== 'function') return null;
