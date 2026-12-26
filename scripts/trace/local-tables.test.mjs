@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { diagnose } from './diagnose.mjs';
+import { wholeReadBody } from './local-read-receipt.mjs';
 import { bindLocalInputs } from './local-input.mjs';
 import { localTables } from './local-tables.mjs';
 
@@ -110,8 +111,22 @@ test('local-only CSV counts keep physical lines, logical records and each header
   assert.doesNotMatch(JSON.stringify(a), /ACME|private|一行|另一口径/);
   assert.doesNotMatch(JSON.stringify(publicReport), /报告|ACME|reports\/a\.csv/);
   assert.doesNotMatch(localTables.toString(), /<\/script/i);
-  const browser = runInNewContext('(' + localTables.toString() + ')', { TextEncoder });
+  const browser = runInNewContext(wholeReadBody.toString() + '\n(' + localTables.toString() + ')', { TextEncoder });
   assert.deepEqual(JSON.parse(JSON.stringify(browser(rows, publicReport, events))), a);
+});
+
+test('a CRLF table with an embedded line break keeps the same logical rows under both receipt conventions', () => {
+  const f = fixture(), mark = f.reads[0].finish.fields.read;
+  const original = f.run(), input = f.turns[1].saved.inputs[0];
+  assert.equal(mark.lines, 5);
+  Object.assign(mark, { physicalLines: 4, endsWithLf: true, lastPhysicalLineEmpty: false });
+  assert.deepEqual(f.run(), original); // Physical metadata predates the header change.
+  mark.headerMode = 'physical';
+  assert.equal(f.run().covered, 1);
+  input.body = input.body.replace('lines 1-5 of 5', 'lines 1-4 of 4');
+  assert.deepEqual(f.run(), original);
+  input.body = input.body.replace('lines 1-4 of 4', 'lines 1-4 of 5');
+  assert.equal(f.run().covered, 1);
 });
 
 test('a complete SDK input is labeled separately from a downstream transfer', () => {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { diagnose } from './diagnose.mjs';
+import { wholeReadBody } from './local-read-receipt.mjs';
 import { localRevisions } from './local-revisions.mjs';
 
 const drafts = ['🍃 AB12 FAIL\r\nCD90 签署\nAB12 again\nEF62 撤回', 'AB12 PASS\nCD90 签署\r\n🔍 新增 GH76'];
@@ -112,8 +113,23 @@ test('the private viewer can inject the standalone function and compare two chec
   }
   assert.ok(!JSON.stringify(result).includes('FAIL'));
   assert.ok(!JSON.stringify(diagnose(data)).includes(pair.path));
-  const inject = runInNewContext('(' + localRevisions.toString() + ')', { TextEncoder });
+  const inject = runInNewContext(wholeReadBody.toString() + '\n(' + localRevisions.toString() + ')', { TextEncoder });
   assert.deepEqual(JSON.parse(JSON.stringify(inject(rows, diagnose(data), events))), result);
+});
+
+test('a final blank line is present in both the proposed content and the physical readback', () => {
+  const f = fixture(['AB12\r\n\r\n', 'CD34']);
+  const original = f.run(), mark = f.writes[0].readback.fields.read;
+  assert.equal(original.pairs.length, 1);
+  Object.assign(mark, { headerMode: 'physical', physicalLines: 2, endsWithLf: true, lastPhysicalLineEmpty: true });
+  assert.deepEqual(f.run().pairs, []);
+  for (const row of f.rows) {
+    const input = row.saved.inputs[0];
+    input.body = input.body.replace('lines 1-3 of 3', 'lines 1-2 of 2');
+  }
+  assert.deepEqual(f.run(), original);
+  mark.lastPhysicalLineEmpty = false;
+  assert.deepEqual(f.run().pairs, []);
 });
 
 test('never look past the cursor, even with a complete local volume supplied', () => {

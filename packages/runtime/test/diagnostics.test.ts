@@ -102,6 +102,22 @@ describe('read_file line metadata', () => {
       expect(JSON.stringify(row)).not.toContain('private');
     }
   });
+
+  it('withholds malformed read flags and counts instead of logging free-form values', () => {
+    const call = { id: 'read', name: 'read_file', argumentsJson: '{}' };
+    for (const field of ['headerMode','physicalLines','endsWithLf','lastPhysicalLineEmpty','exactUtf8',
+      'lines','start','end','selectedChars','returnedChars','bytes']) {
+      const cap = capture(), group = new ToolObservation(cap.port, meta);
+      group.start({ call, input: {} }, {}, null);
+      group.fileRead(call)!({ relativePath: 'file', sha256: 'digest', bytes: 1, exactUtf8: true, lines: 1,
+        start: 0, end: 1, selectedChars: 1, returnedChars: 1, [field]: 'private-text' });
+      group.returned(call, { content: 'private-receipt', isError: false }, false);
+      const row = cap.select('tool.returned')[0]!;
+      expect(row.fields['outcome']).toBe('returned');
+      expect(row.fields).not.toHaveProperty('read');
+      expect(JSON.stringify(row)).not.toContain('private');
+    }
+  });
 });
 
 describe('tool observer time is included in post-processing', () => {

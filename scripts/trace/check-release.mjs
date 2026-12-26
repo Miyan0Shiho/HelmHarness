@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { readExport } from './format.mjs';
 import { diagnose } from './diagnose.mjs';
+import { wholeReadBody } from './local-read-receipt.mjs';
 const [file, output] = process.argv.slice(2);
 if (!file || !output) throw new Error('Usage: node scripts/trace/check-release.mjs EXPORT NEW_RESULT.json');
 const { bundle, sourceHash } = readExport(file);
@@ -42,9 +43,8 @@ for (const r of bundle.events) {
     const tool = report.actions.find(a => a.observedAt === r.traceSeq);
     assert(tool && tool.entered && tool.returned && tool.nextReceiptQ);
     const path = text(lookup.get(tool.entered).fields.path);
-    const at = body.indexOf('\n');
-    assert(at > 0 && body.startsWith(path + ' — lines 1-'));
-    const data = body.slice(at + 1);
+    const data = wholeReadBody(path, body, tool.read, lookup.get(tool.returned).fields.read);
+    assert(tool.rawEqualsReceipt && data !== null, 'Expected an exact, complete read_file receipt');
     if (path === 'release.txt') {
       const match = /^ROOT_FLOOR (\d+\.\d+\.\d+)$/m.exec(data);
       assert(match);

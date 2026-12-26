@@ -30,6 +30,24 @@ function timeline(frame, report, rows) {
   }
 }
 
+test('the SDK sees physical counts but the complete bodies still end with LF and CRLF', async () => {
+  const { frame, rows, connections } = await sdkRecording({ trailingTerminators: true });
+  assert.equal(connections, 0);
+  const report = diagnose(frame.data, frame.through);
+  const reads = report.actions.filter(a => a.tool === 'read_file').map(a => a.read);
+  assert.deepEqual(reads.map(r => [r.headerMode, r.coverage, r.lines, r.physicalLines, r.endsWithLf, r.lastPhysicalLineEmpty]),
+    [['physical','whole',3,2,true,false], ['physical','whole',4,3,true,false]]);
+  const input = rows[1].saved.inputs[0];
+  assert.equal(input.source, 'sdk');
+  const messages = JSON.parse(input.body).messages.filter(m => m.role === 'tool');
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0].content, 'vol-01.csv — lines 1-2 of 2\nsource_line,code,value\n812,CD202,'
+    + 'x'.repeat(1100) + ':812:' + 'y'.repeat(385) + '\n');
+  assert.equal(messages[1].content, 'vol-02.csv — lines 1-3 of 3\nsource_line,code,value\n824,CD233,y\n825,CD244,z\r\n');
+  const { files, mentions, citations } = inspect(rows, report, frame.data.events);
+  assert.deepEqual({ files, mentions, citations }, { files: 2, mentions: 1, citations: ['write_file','answer'] });
+});
+
 test('ordinary SDK recording proves a three-part source and keeps tables, proposals and answers at their own cursors', async () => {
   const { frame, trace, rows, calls, connections, written, shortenedOnDisk } = await sdkRecording({ writeAfter: true });
   const events = frame.data.events, report = diagnose(frame.data, frame.through);

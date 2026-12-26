@@ -1,3 +1,5 @@
+import { wholeReadBody } from './local-read-receipt.mjs';
+
 /**
  * Private, cursor-local cross-check. Link a reference in a model proposal or
  * answer to an earlier, complete set of numbered CSV reads. This function is
@@ -113,6 +115,7 @@ export function localCitations(pastRows, report, current) {
     const turn = attempt(report.requests[a.nextReceiptQ - 1]);
     if (!turn || a.error !== false || a.execution !== 'returned' || a.rawEqualsReceipt !== true
       || v?.coverage !== 'whole' || !id(v.version) || !id(v.pathId) || v.pathId !== a.pathId
+      || (p.obj.offset ?? 0) !== 0 || p.obj.limit != null && p.obj.limit < v.lines
       || a.pathSource !== 'executor' || a.decisions.some(d => d.changed)
       || !(a.seq < a.entered && a.entered < a.returned && a.returned < a.observedAt && a.observedAt < turn.q.seq)) return null;
     const position = (seq, role) => one(turn.q.inputs, m =>
@@ -132,12 +135,11 @@ export function localCitations(pastRows, report, current) {
       || !id(a.content) || manifest.content?.version !== a.content || typeof value !== 'string'
       || manifest.content.chars !== value.length || sizeOf(value, 1024 * 1024) !== manifest.content.bytes) return null;
     const meta = events.get(a.returned).fields, info = meta.read.path, start = events.get(a.entered).fields.path;
-    const head = path + ' — lines 1-' + v.lines + ' of ' + v.lines + '\n';
-    const body = value.slice(head.length);
-    if (!value.startsWith(head) || info.chars !== path.length || info.bytes !== bytes(path)
+    const body = wholeReadBody(path, value, v, meta.read);
+    if (body === null
       || info.chars !== start.chars || info.bytes !== start.bytes
       || meta.rawResult.chars !== value.length || meta.rawResult.bytes !== manifest.content.bytes
-      || a.bytes !== manifest.content.bytes || body.length !== v.returnedChars || bytes(body) !== v.bytes) return null;
+      || a.bytes !== manifest.content.bytes) return null;
     const link = { path, q: a.originQ, proposal: a.seq, returned: a.returned, receipt: a.observedAt,
       input: turn.input, boundary: turn.boundary, line: null };
     receipts.set(a.observedAt, { a, value });

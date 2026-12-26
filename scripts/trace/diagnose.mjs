@@ -618,12 +618,14 @@ function physicalLines(v) {
 
 function readCoverage(v) {
   if (!v?.fileVersion || !v.path?.version || typeof v.exactUtf8 !== 'boolean'
+    || v.headerMode !== undefined && v.headerMode !== 'physical' && v.headerMode !== 'positions'
     || ![v.lines, v.start, v.end, v.bytes, v.returnedChars, v.selectedChars].every(x => Number.isSafeInteger(x) && x >= 0)
     || v.lines < 1 || v.end < v.start || v.end > v.lines || v.selectedChars < v.returnedChars
     || v.start === v.end && (v.end !== v.lines || v.selectedChars !== 0)) return null;
   const coverage = v.start === v.lines ? 'past_end' : v.returnedChars < v.selectedChars ? 'clipped'
     : v.start > 0 || v.end < v.lines ? 'selection' : !v.exactUtf8 ? 'lossy' : 'whole';
   return { pathId: v.path.version, version: v.fileVersion, coverage, bytes: v.bytes, exactUtf8: v.exactUtf8,
+    ...(v.headerMode !== undefined ? { headerMode: v.headerMode } : {}),
     lines: v.lines, ...physicalLines(v), start: v.start, end: v.end, selectedChars: v.selectedChars, returnedChars: v.returnedChars };
 }
 
