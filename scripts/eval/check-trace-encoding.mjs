@@ -22,6 +22,7 @@ mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
 
 const kinds = ['model.requested', 'transport.dispatched', 'transport.forwarded'];
 const phases = Object.fromEntries(kinds.map(k => [k, { calls: 0, fieldsMs: 0, directMs: 0, hits: 0 }]));
+const forward = { viaWireMs: 0, viaChunksMs: 0 };
 const json = { reused: 0, bytes: 0, reuseMs: 0, fullMs: 0 };
 const compression = { 1: { rows: 0, bytes: 0, ms: 0 }, 3: { rows: 0, bytes: 0, ms: 0 } };
 let mismatches = 0;
@@ -32,11 +33,13 @@ TraceStore.prototype.record = function (scope, kind, factory) {
   if (!kinds.includes(kind)) return originalRecord.call(this, scope, kind, factory);
   const phase = phases[kind];
   return originalRecord.call(this, scope, kind, encoder => {
-    const { metadataWire, metadataChunk: _, ...plain } = encoder;
+    const { metadataWire, ...chunks } = encoder;
+    const { metadataChunk: _, ...plain } = chunks;
+    let hit = false;
     const instrumented = !metadataWire ? encoder : { ...encoder, metadataWire(tag, render) {
       let rendered = false;
       const result = metadataWire(tag, () => { rendered = true; return render(); });
-      if (!rendered) phase.hits++;
+      if (!rendered) { phase.hits++; hit = true; }
       return result;
     } };
     const t0 = performance.now();
@@ -46,8 +49,18 @@ TraceStore.prototype.record = function (scope, kind, factory) {
     phase.directMs += performance.now() - t1;
     phase.fieldsMs += t1 - t0;
     phase.calls++;
-    // Transport elapsed time advances when the projection is built a second time.
-    if (JSON.stringify({ ...actual, elapsedMs: 0 }) !== JSON.stringify({ ...direct, elapsedMs: 0 })) mismatches++;
+    // Transport elapsed time advances each time a projection is built.
+    const expected = JSON.stringify({ ...direct, elapsedMs: 0 });
+    if (JSON.stringify({ ...actual, elapsedMs: 0 }) !== expected) mismatches++;
+    // The previous writer already reused chunks. Isolate exact-body reuse
+    // from that earlier optimization on the very same forwarded messages.
+    if (hit) {
+      const start = performance.now();
+      const viaChunks = factory(chunks);
+      forward.viaChunksMs += performance.now() - start;
+      forward.viaWireMs += t1 - t0;
+      if (JSON.stringify({ ...viaChunks, elapsedMs: 0 }) !== expected) mismatches++;
+    }
     return actual;
   });
 };
@@ -102,6 +115,6 @@ assert.equal(mismatches, 0);
 assert.ok(json.reused && compression[1].rows && phases['transport.forwarded'].hits);
 const shapes = createHash('sha256').update(readFileSync(join(out, 'traffic.json'))).digest('hex');
 const report = { source: 'offline', node: process.version, platform: process.platform, sheets,
-  calls: result.calls, rows: last.rows, shapes, phases, json, compression, mismatches };
+  calls: result.calls, rows: last.rows, shapes, phases, forward, json, compression, mismatches };
 writeFileSync(join(out, 'encoding.json'), JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
 console.log(JSON.stringify(report));
