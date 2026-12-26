@@ -303,10 +303,11 @@ export async function compareRequest(plan, directory, gate, input, change = 'out
   const sessionId = randomUUID(), expiresAt = Date.now() + 600_000;
   const { request, meta, body } = structuredClone(input);
   assert.equal(meta.fingerprint, sameInput(JSON.stringify(body)));
-  if (change === 'observed') {
+  if (change === 'observed' || change === 'observed_summary') {
     // Use the exact request captured at the fork. No prompt rewrite or tool execution.
     assert.equal(body.max_tokens, plan.outputTokens);
-    assert.equal(meta.purpose, 'answer');
+    assert.equal(meta.purpose, change === 'observed_summary' ? 'summary' : 'answer');
+    if (meta.purpose === 'summary') assert(!body.tools?.length && !request.tools.length);
     assert.equal(request.instructions, body.messages[0].content);
   } else if (change === 'receipt_paths') {
     assert.equal(body.max_tokens, plan.outputTokens);
