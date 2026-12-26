@@ -171,6 +171,29 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   }
   const title = (over, name, ...badges) => el(e('div', 'over', over), row(e('h2', '', name), ...badges));
   const step = n => n == null ? '独立调用' : '第 ' + (n + 1) + ' 步';
+  function horizon(points) {
+    const seen = new Set();
+    const buttons = [];
+    for (const [label, seq] of points) {
+      if (!lookup.has(seq) || seen.has(seq)) continue;
+      seen.add(seq);
+      const b = btn(label + ' #' + seq, () => {
+        // Request and action numbers are ordered by their origin events.
+        // Alert numbers can change as a pending condition is resolved.
+        const target = ['q', 'a'].includes(selected.tab) ? selected : { tab: 's', key: seq };
+        atEvent(seq, target);
+      });
+      b.title = '隐藏事件 #' + seq + ' 之后的内容，重新计算统计和线索';
+      b.disabled = mode === 'walk' && seq === report.through;
+      b.dataset.until = String(seq);
+      buttons.push(b);
+    }
+    return buttons.length ? e('div', 'row time-slice', e('span', '', '只看到'), ...buttons) : null;
+  }
+  function asOf(seq) {
+    const prior = current[current.indexOf(lookup.get(seq)) - 1];
+    return horizon([['前一条', prior?.traceSeq], ['这一步', seq]]);
+  }
   function buildLists() {
     const wrap = (key, label, title, hint, style, data, query = '') => ({
       key: String(key), label, title, hint, style, data,
@@ -639,6 +662,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       title('Q' + q.q + '  /  ' + step(q.step), tr(q.purpose), flag(q.origin), replay ? flag('replay') : null),
       row('构造', link(q.seq), q.wire ? row('传输', link(q.wire)) : null, run ? row('所属运行', link(run.start)) : null,
         q.segment == null ? null : tag('分段索引 ' + q.segment)),
+      horizon([['构造', q.seq], ['传输', q.wire], ...q.tries.map((t, i) =>
+        [(q.tries.length === 1 ? '' : '尝试 ' + (i + 1) + ' ') + (t.terminal ? '返回' : '收口'), t.end]), ['入库', q.delivery?.assistant]]),
       ...q.tries.map(attemptView),
       !q.tries.length ? empty('目前只看到投影，没有看到适配器尝试。') : null,
       q.delivery ? box('助手回复是否入库', row(flag(q.delivery.state),
@@ -732,6 +757,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       title('A' + (report.actions.indexOf(a) + 1) + '  /  ' + step(a.step), actionName(a), flag(a.execution), state),
       row(q ? row(qLink(q.q), link(q.delivery.terminal), flag(a.originState)) : a.child ? flag(a.originState) : tag('无法核实发起请求'),
         link(a.seq), tag(a.tool), a.journal != null ? tag('J' + val(a.journal)) : null),
+      horizon([['提案', a.seq], ['审批决定', a.resolved], ['启动', a.entered],
+        ['首次变化', a.changes[0]?.seq], ['返回', a.returned], ['回执', a.observedAt],
+        ['交付标记', a.decisions.find(d => d.stage === 'delivery')?.seq]]),
       a.deniedCopies?.length ? box('拒签后的参数去向',
         p('下列位置保留了被拒提案的完整参数。拒绝写入后，已有对话历史仍可进入后续步骤。仅构造时不代表已发送，参数出现也不代表动作执行。'),
         ...a.deniedCopies.map(c => row(qLink(c.q), link(c.seq), flag(c.boundary),
@@ -844,6 +872,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       row(current[position - 1] ? row('上一条', link(current[position - 1].traceSeq)) : null,
         current[position + 1] ? row('下一条', link(current[position + 1].traceSeq)) : null,
         r.journalSeq ? tag('J' + r.journalSeq) : null, tag(r.captureMode ?? '未知模式')),
+      asOf(r.traceSeq),
       associations(r),
       ...issue.map(t => btn(tr(t.code), () => go('x', report.anomalies.indexOf(t) + 1), 'marker')),
       fields([['运行', short(r.runId)], ['进程', short(r.processInstanceId)],
@@ -913,6 +942,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     };
     const followup = x.evidence.filter(n => n > x.seq);
     return [title('线索  /  #' + x.seq, tr(x.code)), p(notes[x.code] ?? '这条规则只用于定位，请结合上下游事件核验。'),
+      asOf(x.seq),
       ...(x.code === 'batch_reread_after_cut' ? report.rereads.filter(r => r.trigger === x.seq).map(rereadView) : []),
       ...(x.code === 'reads_after_verified_write' ? report.revisits.filter(r => r.trigger === x.seq).map(revisitView) : []),
       ...(x.code === 'same_write_blocked_twice' ? report.blockedWrites.filter(r => r.trigger === x.seq).map(blockedWriteView) : []),
@@ -1327,6 +1357,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     doc.scrollTop = 0;
     if (match && count === all.length && mode === 'full') {
       try { history.replaceState(null, '', '#' + tab + encodeURIComponent(match.key)); } catch { /* optional local anchor */ }
+    } else if (mode === 'walk' && !frame.stepwise) {
+      const suffix = match && /^[qasxw]$/.test(tab) && /^\d{1,16}$/.test(match.key)
+        && !(tab === 's' && Number(match.key) === report.through) ? '-' + tab + match.key : '';
+      try { history.replaceState(null, '', '#at' + report.through + suffix); } catch { /* optional local anchor */ }
     } else if (location.hash) {
       try { history.replaceState(null, '', location.href.split('#')[0]); } catch { /* opaque file origin */ }
     }
@@ -1370,12 +1404,12 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   function linkInDialog(seq) {
     return btn('#' + seq, () => { $('help').close(); go('s', seq); }, 'link');
   }
-  function reveal(n, target, walk = n < all.length) {
+  function reveal(n, target, walk = n < all.length, boundary) {
     count = Math.max(0, Math.min(n, all.length));
     mode = walk ? 'walk' : 'full';
     current = all.slice(0, count);
     lookup = new Map(current.map(r => [r.traceSeq, r]));
-    const through = count === all.length ? frame.through : current.at(-1)?.traceSeq ?? 0;
+    const through = boundary ?? (count === all.length ? frame.through : current.at(-1)?.traceSeq ?? 0);
     report = analyse(data, through);
     groups = buildLists();
     $('cursor').textContent = '#' + through;
@@ -1402,6 +1436,21 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     $('where').value = '';
     $('where').setCustomValidity('');
   }
+  function atEvent(seq, target) {
+    const i = all.findIndex(r => r.traceSeq === seq);
+    if (i < 0) return false;
+    reveal(i + 1, target, true, seq);
+    return true;
+  }
+  function openLocation() {
+    if (!location.hash.startsWith('#at')) return showAll();
+    const match = /^#at([0-9]{1,16})(?:-([qasxw])([0-9]{1,16}))?$/.exec(location.hash);
+    if (match && atEvent(Number(match[1]), match[2] ? { tab: match[2], key: Number(match[3]) } : null)) return;
+    // A stale link or a gap in a scoped file must never open the full book.
+    reveal(0, null, true, 0);
+    if (!match || match[1] !== '0') $('boundary').textContent =
+      '本页没有这个事件。已停在开头，可逐步查看或选择全部记录。';
+  }
   function showAll() {
     const match = /^#([qamxsw])([A-Za-z0-9_.-]{1,64})$/.exec(location.hash);
     const last = all.findLast(r => r.kind === 'model.requested');
@@ -1409,7 +1458,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     reveal(all.length, match ? { tab: match[1], key: match[2] } : last ? { tab: 'q', key: q } : null, false);
   }
   $('walk').onclick = () => reveal(Math.min(1, all.length), null, true);
-  $('full').onclick = showAll;
+  $('full').onclick = () => {
+    if (mode === 'walk' && ['q', 'a', 's'].includes(selected.tab) && selected.key) reveal(all.length, selected, false);
+    else showAll();
+  };
   $('slider').max = all.length;
   $('slider').onchange = () => reveal(Number($('slider').value), null, true);
   $('prev').onclick = () => reveal(count - 1, null, true);
@@ -1454,9 +1506,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   $('overview').onclick = () => go('w', 1);
   $('scope').onclick = () => $('help').showModal();
   $('close').onclick = () => $('help').close();
-  addEventListener('hashchange', () => { if (location.hash) showAll(); });
+  addEventListener('hashchange', () => { if (location.hash) openLocation(); });
   if (frame.stepwise) reveal(Math.min(1, all.length), null, true);
-  else showAll();
+  else openLocation();
 }
 
 /** A standalone reader has no preselected file, origin access or knowledge of the filesystem. */

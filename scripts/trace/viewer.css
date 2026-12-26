@@ -79,6 +79,10 @@ article > * + *, .block > * + *, .expand[open] > * + *, .band > * + *, dialog > 
 .over { color: var(--green); font-size: 12px; font-weight: 680; letter-spacing: .03em }
 .row { gap: 7px; flex-wrap: wrap; overflow-wrap: anywhere }
 .row:empty { display: none }
+.time-slice { background: #eff7f6; border: 1px solid #d3e5e2; border-radius: 8px; padding: 7px 9px; gap: 5px; margin: 10px 0 }
+.time-slice span { font-size: 12px; font-weight: 650; color: #355f59; margin-right: 4px }
+.time-slice button { font-size: 12px; font-weight: 550; padding: 4px 8px; border-color: #c7dfda; color: var(--green) }
+.time-slice button:disabled { background: var(--green); color: white; opacity: 1 }
 .tag, .link, .marker { background: #edf2f6; color: #445b70; border: none; padding: 3px 8px; border-radius: 5px; font-size: 12px; font-weight: 550; max-width: 100%; overflow-wrap: anywhere }
 .tag.green { background: #def4eb; color: var(--green) }
 .tag.amber { background: #fff1d6; color: var(--amber) }

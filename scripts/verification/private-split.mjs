@@ -1,11 +1,15 @@
 // Controlled SDK + local recorder + generated private reader. No live credentials.
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { sdkRecording } from '../trace/local-splits-sdk-fixture.mjs';
 import { diagnose } from '../trace/diagnose.mjs';
 import { page, snapshot } from '../trace/view.mjs';
 
-const tally = { pages: 0, checkpoints: 0, errors: 0, external: 0 };
+const tally = { links: 0, pages: 0, checkpoints: 0, errors: 0, external: 0 };
 const examples = [];
 for (const splitRow of ['legacy', 'lines']) {
   const { frame, trace, connections, shortenedOnDisk } = await sdkRecording({ splitRow, writeAfter: true });
@@ -16,6 +20,100 @@ for (const splitRow of ['legacy', 'lines']) {
   assert(!normal.includes('function localSplitTrail(') && !normal.includes('CD202'));
   examples.push({ frame, report, splitRow });
 }
+// Use an actual file URL for deep links, reloads and the report download.
+// The SDK fixture has only generated text, no user files or API traffic.
+async function verifyStops(browser, { frame, report }) {
+  const directory = mkdtempSync(join(tmpdir(), 'hh-time-links-'));
+  const file = join(directory, 'review.html');
+  const url = pathToFileURL(file).href;
+  const client = await browser.newPage({ viewport: { width: 360, height: 920 } });
+  client.setDefaultTimeout(7000);
+  client.on('pageerror', () => { tally.errors++; });
+  client.on('console', m => { if (m.type() === 'error') tally.errors++; });
+  await client.route('**/*', r => {
+    const req = r.request();
+    if (req.isNavigationRequest() && req.url().split('#')[0] === url) return r.continue();
+    tally.external++;
+    return r.abort();
+  });
+  const at = async n => {
+    await client.waitForFunction(n => document.getElementById('cursor')?.textContent === '#' + n, n);
+    assert(await client.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    tally.links++;
+  };
+  const click = async n => {
+    await client.locator('.time-slice button[data-until="' + n + '"]').click();
+    await at(n);
+  };
+  const goto = async hash => {
+    await client.goto(url + '#' + hash);
+    await client.waitForLoadState('load');
+  };
+  try {
+    const q = report.requests[6], end = q.tries[0].end;
+    const action = report.actions.find(a => a.originQ === q.q);
+    const id = report.actions.indexOf(action) + 1;
+    writeFileSync(file, page(frame), { flag: 'wx', mode: 0o600 });
+    await goto('at' + end + '-q' + q.q);
+    await at(end);
+    const raw = client.locator('#focus .model-output');
+    assert.equal(await raw.count(), 1);
+    assert.equal(await client.locator('#focus .time-slice button[data-until="' + action.seq + '"]').count(), 0);
+    await click(q.wire);
+    assert.equal(await raw.count(), 0);
+    assert.equal(new URL(client.url()).hash, '#at' + q.wire + '-q' + q.q);
+    await client.reload();
+    await at(q.wire);
+    assert.equal(await raw.count(), 0);
+    assert.equal(await client.locator('#focus .time-slice button:disabled').count(), 1);
+    await click(q.seq);
+    assert.equal(await raw.count(), 0);
+    assert.equal(await client.locator('#focus .time-slice button').count(), 1);
+    const [download] = await Promise.all([client.waitForEvent('download'), client.locator('#report').click()]);
+    const fileBody = readFileSync(await download.path(), 'utf8');
+    assert.deepEqual(JSON.parse(fileBody), JSON.parse(JSON.stringify(diagnose(frame.data, q.seq))));
+    assert(!fileBody.includes('CD202'));
+    await client.locator('#full').click();
+    await at(frame.through);
+    assert.equal(await raw.count(), 1);
+
+    await goto('a' + id);
+    await click(action.observedAt);
+    await click(action.changes[0].seq);
+    await click(action.seq);
+    assert.equal(await client.locator('#focus .time-slice button').count(), 1);
+    await goto('at' + action.seq);
+    await client.waitForSelector('#focus .time-slice button:has-text("前一条")');
+    const prev = frame.data.events.findLast(r => r.traceSeq < action.seq);
+    await click(prev.traceSeq);
+    await client.locator('#next').click();
+    await at(action.seq);
+
+    await goto('at' + (frame.through + 1));
+    await at(0);
+    assert.equal(await raw.count(), 0);
+    assert((await client.locator('#boundary').innerText()).includes('没有这个事件'));
+    await goto('atnot-a-sequence');
+    await at(0);
+    // Exercise the gap after this scope's last row. A direct cutoff
+    // must not restore final overview totals beyond the requested event.
+    const last = frame.data.events.at(-1).traceSeq;
+    const sparse = structuredClone(frame);
+    sparse.through = sparse.data.manifest.through = last + 50;
+    sparse.data.overview.through = sparse.through;
+    writeFileSync(file, page(sparse));
+    await client.reload();
+    await goto('at' + last);
+    await at(last);
+    assert((await client.locator('#headline').innerText()).includes('逐步复盘'));
+    await goto('at' + (last + 1));
+    await at(0);
+  } finally {
+    await client.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 const browser = await chromium.launch({ channel: 'chrome', headless: true });
 try {
   for (const { frame, report, splitRow } of examples) {
@@ -80,6 +178,7 @@ try {
     assert.equal(await cuts.count(), 0);
     await client.close();
   }
+  await verifyStops(browser, examples[0]);
   assert.equal(tally.errors + tally.external, 0);
   console.log(JSON.stringify(tally));
 } finally {
