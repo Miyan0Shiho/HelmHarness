@@ -10,7 +10,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { DEFAULT_COMPACTION_CONFIG, type Provider, type StoredRuntimeEvent, type ToolCall } from '../../packages/runtime/dist/index.js';
+import { DEFAULT_COMPACTION_CONFIG, type Provider, type ProviderRequest, type StoredRuntimeEvent, type ToolCall } from '../../packages/runtime/dist/index.js';
 import { createHarnessService } from '../../apps/server/src/service.ts';
 import { SettingsStore } from '../../apps/server/src/settings.ts';
 import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
@@ -25,6 +25,24 @@ const outputName = (n: number) => 'report-' + n + '.txt';
 const tag = (n: number) => 'REF_' + n.toString().padStart(3, '0');
 const refs = (s: string) => [...new Set(s.match(/REF_[0-9]{3}/g) ?? [])].sort();
 const blocked: typeof fetch = async () => { throw new Error('No external requests in this audit'); };
+
+// Independent control from the actual provider input, before consulting any
+// trace. Error text is never a reviewable channel, even in a synthetic run.
+export function expectedLongReview(request: ProviderRequest, labels: readonly string[]) {
+  const parts = [request.instructions];
+  const errors: { position: number; chars: number; bytes: number }[] = [];
+  for (const [position, message] of request.messages.entries()) {
+    if (message.role === 'tool' && message.isError) {
+      errors.push({ position, chars: message.content.length, bytes: Buffer.byteLength(message.content) });
+      continue;
+    }
+    parts.push(message.content);
+    if (message.role === 'assistant') parts.push(...message.toolCalls.map(c => c.argumentsJson));
+  }
+  const visible = labels.filter(label => parts.some(part => part.includes(label))).sort();
+  const unavailable = errors.some(e => e.chars > 0) ? labels.filter(label => !visible.includes(label)).sort() : [];
+  return { visible, unavailable, errors };
+}
 
 function signal() {
   let resolve!: () => void;
@@ -60,6 +78,11 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
     const db = await openHarnessStore({ dataDir });
     try {
       const requests: { role: string; step: number; refs: string[]; clipped: number; observedSteers: number[] }[] = [];
+      const reviews: ReturnType<typeof expectedLongReview>[] = [];
+      const labels = [
+        ...Array.from({ length: steps }, (_, n) => tag(n + 1)), ...steering.map(n => 'REVISION_' + n),
+        ...writes.map(outputName), ...Object.keys(files),
+      ];
       const proposalEvidence: { afterStep: number; report: string; uniqueToProposal: string[] }[] = [];
       let step = 0;
       const sessionId = randomUUID();
@@ -67,6 +90,7 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
         id: 'offline-copy-visible',
         async *stream(request) {
           timing?.observe?.('scan');
+          if (!timing) reviews.push(expectedLongReview(request, labels));
           const summary = request.tools.length === 0;
           if (!summary) step++;
           const text = request.messages.map(m => m.role === 'assistant'
@@ -120,10 +144,7 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
         settings: new SettingsStore({ dataDir, environment: {
           HELMHARNESS_CONTEXT_WINDOW: '5120', HELMHARNESS_MAX_OUTPUT_TOKENS: '512',
         } }),
-        trace: timing ? { enabled: timing.mode === 'metadata' } : fixtureReview(sessionId, [
-          ...Array.from({ length: steps }, (_, n) => tag(n + 1)), ...steering.map(n => 'REVISION_' + n),
-          ...writes.map(outputName), ...Object.keys(files),
-        ], [prompt]),
+        trace: timing ? { enabled: timing.mode === 'metadata' } : fixtureReview(sessionId, labels, [prompt]),
         providerFactory: () => provider, toolAllowlist: ['read_file', 'write_file'],
         runtimeConfig: { maxSteps: steps + 1, maxProviderRetries: 0,
           // These controlled placements compare hard 2k and 4k limits, independent of runtime defaults.
@@ -272,7 +293,7 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
         assert.equal(childRun.modelCalls.length, view.totals.modelCalls);
         const scenario = [placement, maxResult ?? 2000, reportRefs ? 'codes' : 'count'].join('-');
         saveTrace('long-' + scenario, await service.exportTrace({ sessionId }), {
-          placement, reportRefs, requests, reports, proposalEvidence, approvals, steering, commands,
+          placement, reportRefs, requests, reviews, reports, proposalEvidence, approvals, steering, commands,
           maxResult: maxResult ?? DEFAULT_COMPACTION_CONFIG.maxToolResultChars,
           offsets: events.flatMap(({ event, seq }) => event.type === 'tool.finished'
             && !event.message.isError && event.message.content.includes('REF_')

@@ -52,7 +52,7 @@ console.log('Offline evidence directory ' + root);
 run('reader', ['--test', join(code, 'reader.test.mjs')]);
 const localTests = readdirSync(code).filter(name => /^local-[a-z-]+\.test\.mjs$/.test(name)).sort();
 const offlineStudies = ['review-session', 'review-anomalies', 'field-study', 'field-contrast',
-  'withdrawal-study', 'release-study', 'release-grade', 'release-closure', 'historical-paths'];
+  'withdrawal-study', 'release-study', 'release-grade', 'release-closure', 'historical-paths', 'long-review'];
 run('local-review', ['--test', '--test-concurrency=2', join(code, 'record.test.mjs'),
   ...localTests.map(name => join(code, name)),
   ...offlineStudies.map(name => join(repo, 'scripts', 'eval', name + '.test.mjs'))]);

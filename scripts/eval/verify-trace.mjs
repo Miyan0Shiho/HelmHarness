@@ -4,6 +4,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { sha } from '../trace/format.mjs';
+import { verifyLongReview } from './verify-long-review.mjs';
 const [batch, sealed, destination, argument] = process.argv.slice(2);
 if (!batch || !sealed || !destination) throw new Error('Usage: node scripts/eval/verify-trace.mjs BATCH SEALED RESULTS.json');
 const read = path => readFileSync(path);
@@ -76,6 +77,9 @@ function compareCase(id, label, d, c, bundle) {
       check('no changes', n.effects, 0);
     }
   } else if (label.startsWith('long-')) {
+    const projected = new Map(bundle.events.filter(e => e.kind === 'model.requested').map(e => [e.traceSeq, e]));
+    const published = new Set(bundle.evidence.filter(e => e.publicText !== undefined).map(e => e.contentVersion ?? e.version));
+    if (c.reviews !== undefined) check('one review control per request', c.reviews.length, c.requests.length);
     check('no missing rows', d.gaps, []);
     check('all requests', t.modelCalls, c.requests.length);
     check('all receipts', n.receipts, n.proposed);
@@ -92,7 +96,8 @@ function compareCase(id, label, d, c, bundle) {
       const r = q[i];
       check('purpose ' + r.q, r.purpose, expected.role);
       check('step ' + r.q, r.step + Number(r.purpose === 'answer'), expected.step);
-      check('uncertain labels ' + r.q, r.unavailable, []);
+      if (c.reviews === undefined) check('uncertain labels ' + r.q, r.unavailable, []); // Frozen pre-policy controls.
+      else verifyLongReview(check, r, c.reviews[i], projected.get(r.seq), published);
       check('visible references ' + r.q, refs(r.visible), expected.refs);
       check('active revisions ' + r.q, sorted(r.visible.filter(x => /^REVISION_/.test(x)).map(x => Number(x.slice(9)))), expected.observedSteers);
       check('clipped results ' + r.q, d.clips.filter(x => x.requests.includes(r.q)).length, expected.clipped);

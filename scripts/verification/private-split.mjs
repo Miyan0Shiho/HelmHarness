@@ -11,14 +11,14 @@ import { page, snapshot } from '../trace/view.mjs';
 
 const tally = { links: 0, pages: 0, checkpoints: 0, errors: 0, external: 0 };
 const examples = [];
-for (const splitRow of ['legacy', 'lines']) {
-  const { frame, trace, connections, shortenedOnDisk } = await sdkRecording({ splitRow, writeAfter: true });
+for (const options of [{ splitRow: 'legacy' }, { splitRow: 'lines' }, { trailingTerminators: true }]) {
+  const { frame, trace, connections, shortenedOnDisk } = await sdkRecording({ ...options, writeAfter: true });
   assert.equal(connections, 0);
   assert(shortenedOnDisk);
   const report = diagnose(frame.data, frame.through);
   const normal = page(snapshot(trace, trace.manifest.through));
-  assert(!normal.includes('function localSplitTrail(') && !normal.includes('CD202'));
-  examples.push({ frame, report, splitRow });
+  assert(!normal.includes('function localSplitTrail(') && !normal.includes('function wholeReadBody(') && !normal.includes('CD202'));
+  examples.push({ frame, report, ...options });
 }
 // Use an actual file URL for deep links, reloads and the report download.
 // The SDK fixture has only generated text, no user files or API traffic.
@@ -158,7 +158,7 @@ async function verifyStops(browser, { frame, report }) {
 
 const browser = await chromium.launch({ channel: 'chrome', headless: true });
 try {
-  for (const { frame, report, splitRow } of examples) {
+  for (const { frame, report, splitRow, trailingTerminators } of examples) {
     const client = await browser.newPage();
     client.setDefaultTimeout(8000);
     client.on('pageerror', () => { tally.errors++; });
@@ -171,6 +171,15 @@ try {
     };
     await inspect();
     tally.pages++;
+    if (trailingTerminators) {
+      const material = await client.locator('#focus').innerText();
+      assert(material.includes('表格行数 · 2 次已核实的读取'));
+      assert(material.includes('分卷引用 · 2 处不一致'));
+      assert.equal(await client.locator('.csv-group').count(), 1);
+      assert((await client.locator('.csv-group').innerText()).includes('有 3 个物理数据行'));
+      await client.close();
+      continue;
+    }
     const cuts = client.locator('.summary-split');
     if (splitRow === 'lines') {
       assert.equal(await cuts.count(), 0);
