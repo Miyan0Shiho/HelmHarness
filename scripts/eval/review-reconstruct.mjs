@@ -70,13 +70,21 @@ export function reconstruct(frame) {
     lastPhase = phase;
     if (r.tries.length !== 1) signal('unexpected_attempt_count', r.q, r.seq);
     const step = r.tries.at(-1), end = step?.end, raw = frame.local?.[end];
-    const forwarded = step?.dispatches.find(d => d.forwarded != null)?.forwarded;
-    if (forwarded != null) forwardedSeqs.push(forwarded);
-    const usable = raw && step?.terminal && step?.end && step?.dispatches.length === 1
-      && step.dispatches[0].forwarded && !step.slotsTruncated;
+    // A refusal on a later attempt cannot erase an earlier observed forward.
+    const forwards = new Set(r.tries.flatMap(t => t.dispatches).map(d => d.forwarded).filter(n => n != null));
+    for (const seq of forwards) forwardedSeqs.push(seq);
+    const usable = raw && r.tries.length === 1 && step?.terminal && step.end && step.dispatches.length === 1
+      && step.dispatches[0].forwarded && !step.dispatches[0].blocked && !step.slotsTruncated;
     const src = { q: r.q, phase, run: r.run, seq: r.seq, end, purpose: r.purpose, source: step?.source,
-      usage: step?.usage, finish: step?.finish, valid: !!usable, forwarded: forwarded != null };
+      usage: step?.usage, finish: step?.finish, valid: !!usable, forwarded: forwards.size > 0 };
     sources.push(src);
+    if (step?.localStop && raw?.state === 'failed' && raw.content === '' && raw.reasoning_content === ''
+      && Array.isArray(raw.tools) && !raw.tools.length && raw.inputs === undefined) {
+      src.localStop = step.localStop;
+      src.error = step.error;
+      signal('local_block', r.q, step.localStop.stop, { reason: step.localStop.reason, end });
+      continue;
+    }
     if (!usable) { signal('unverified_request', r.q, r.seq); continue; }
     const items = [];
     for (const slot of step.slots) {

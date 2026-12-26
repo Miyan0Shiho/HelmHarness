@@ -95,7 +95,7 @@ export function localReceiptAudit(code, report, current, rows) {
     const saved = new Map();
     for (const row of rows) if (row.seq <= report.through) saved.set(row.seq, row.saved);
     const inputs = new Map(), candidates = [], originals = new Set();
-    result.incomplete = history.skipped.length > 0;
+    result.incomplete = history.skipped.some(s => s.why !== 'blocked');
     function messages(p) {
       if (!inputs.has(p.end)) inputs.set(p.end, JSON.parse(saved.get(p.end).inputs[0].body).messages);
       return inputs.get(p.end);

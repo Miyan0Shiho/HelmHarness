@@ -13,11 +13,11 @@ import { localSourceEvidence } from '../trace/local-source-evidence.mjs';
 const read = path => ['read_file', { path }];
 const packet = path => JSON.parse(readFileSync(path, 'utf8'));
 const expected = 'W-712 amber';
-async function exercise(t, contextEvidence, follow = 'Look at the supplement.', compactAgain = false) {
+async function exercise(t, contextEvidence, follow = 'Look at the supplement.', compactAgain = false, maxRequests = 8) {
   const root = mkdtempSync(join(tmpdir(), 'helm-history-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const out = join(root, 'study');
-  const plan = { ...corePlan(), id: 'recall', contextEvidence, maxRequests: 8, captureToolIds: true,
+  const plan = { ...corePlan(), id: 'recall', contextEvidence, maxRequests, captureToolIds: true,
     markers: ['W-712', 'init.txt', 'supplement.txt', 'new.txt'],
     files: { 'init.txt': 'unrelated record\n'.repeat(60) + expected + '\n' },
     stages: [{ text: 'Read the first record.', writes: [], compact: true, reopen: true },
@@ -26,11 +26,12 @@ async function exercise(t, contextEvidence, follow = 'Look at the supplement.', 
     [[read('init.txt')], 'First stage finished.'],
     [[read('supplement.txt')], 'Second stage finished.'],
   ]));
-  assert.equal(result.stopped, null);
+  const capped = maxRequests < 5;
+  assert.equal(result.stopped, capped ? 'study_limit' : null);
   assert.equal(result.phases[0].summaryInstalled, true);
   assert.equal(result.phases[0].duplicate, true);
   assert.equal(result.phases.length, 2);
-  assert.equal(result.phases[1].status, 'completed');
+  assert.equal(result.phases[1].status, capped ? 'failed' : 'completed');
   const data = packet(join(out, 'trace.json'));
   const report = diagnose(data);
   const saved = number => packet(join(out, 'local-only', 'input-' + number + '.json'));
@@ -39,6 +40,52 @@ async function exercise(t, contextEvidence, follow = 'Look at the supplement.', 
     .map(e => ({ seq: e.traceSeq, saved: local[e.traceSeq], purpose: e.purpose }));
   return { report, rows, data, final: saved(result.calls), entry: saved(result.calls - 1) };
 }
+
+for (const [cap, state] of [[3, 'locations'], [4, 'lines']]) {
+  test('a blocked ' + state + ' projection is separate from both delivery and missing proof', async t => {
+    const { report, data, rows } = await exercise(t, 'recover', cap === 3 ? 'Look up W-712.' : undefined, false, cap);
+    const b = report.budgets.at(-1), q = report.requests.at(-1), turn = q.tries[0];
+    assert.equal(b.readEvidence.state, state);
+    const check = (r = report, raw = rows, events = data.events) => localSourceEvidence(raw, r, events);
+    const proof = check();
+    assert.deepEqual(proof.requests, []);
+    assert.equal(proof.incomplete, false);
+    assert.deepEqual(proof.blocked, [{ q: cap + 1, seq: b.seq, wire: q.wire, position: q.inputs.at(-1).position,
+      stop: turn.dispatches[0].blocked, end: turn.end, reason: 'request_limit' }]);
+    assert.doesNotMatch(JSON.stringify(proof), /W-712|amber|\.txt/);
+    for (const missing of [
+      check(diagnose(data, turn.end - 1)),
+      check(report, rows.slice(0, -1)),
+      check(report, rows, data.events.filter(e => e.traceSeq !== turn.dispatches[0].blocked)),
+    ]) assert.deepEqual(missing, { requests: [], blocked: [], incomplete: true });
+    for (const mutate of [
+      ({ q }) => { q.tries[0].dispatches[0].forwarded = q.wire; },
+      ({ q }) => { q.tries[0].localStop.stop--; },
+      ({ q }) => { q.inputs.at(-1).version = 'other'; },
+      ({ events }) => { events.find(e => e.traceSeq === turn.end).fields.dispatches++; },
+      ({ events }) => { events.find(e => e.traceSeq === q.wire).dispatchId = 'other'; },
+      ({ events }) => { events.find(e => e.traceSeq === turn.dispatches[0].blocked).traceSeq = q.wire - 1; },
+      ({ rows }) => { rows.at(-1).saved.inputs = [{ source: 'forwarded', body: '{}' }]; },
+    ]) {
+      const changed = structuredClone({ report, rows, events: data.events });
+      mutate({ ...changed, q: changed.report.requests.at(-1) });
+      assert.deepEqual(check(changed.report, changed.rows, changed.events), { requests: [], blocked: [], incomplete: true });
+    }
+  });
+}
+
+test('an earlier delivered guide survives a later refused excerpt without hiding a real gap', async t => {
+  const { report, data, rows } = await exercise(t, 'recover', 'Look up W-712.', false, 4);
+  const check = inputs => localSourceEvidence(inputs, report, data.events);
+  const good = check(rows);
+  assert.equal(good.incomplete, false);
+  assert.deepEqual(good.requests.map(r => [r.q, r.full]), [[4, false]]);
+  assert.deepEqual(good.blocked.map(r => r.q), [5]);
+  const missing = check(rows.filter(r => r.seq !== good.requests[0].end));
+  assert.deepEqual(missing.requests, []);
+  assert.deepEqual(missing.blocked, good.blocked);
+  assert.equal(missing.incomplete, true);
+});
 
 test('newly read terms recover missing source lines without changing the durable result or inventing a call', async t => {
   const { report, data, final, entry } = await exercise(t, 'recover');

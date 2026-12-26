@@ -18,7 +18,10 @@ async function summaryStudy(t, { early = false, blocked = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hh-summary-review-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const dir = join(root, 'study'), isolated = join(root, 'isolated');
-  const plan = { ...corePlan(), id: 'summary-review', inputBudget: 3400, maxRequests: blocked ? 10 : 11, steps: 12 };
+  // This historic fixture repeats the same read six times to reach the Q11
+  // summary. The default loop guard intentionally stops that sequence earlier.
+  const plan = { ...corePlan(), id: 'summary-review', inputBudget: 3400, maxRequests: blocked ? 10 : 11,
+    steps: 12, readLoopPolicy: 'off' };
   plan.stages[0].compact = !early;
   plan.stages[1].text = 'Read the cumulative records. '.repeat(early ? 430 : 1);
   plan.stages[1].add = { 'long.txt': 'record '.repeat(2100) };
@@ -60,6 +63,8 @@ test('a locally blocked summary remains the last attempt without increasing the 
   const p = reconstruct(await summaryStudy(t, { blocked: true }));
   assert.deepEqual(p.summaries.at(-1).requests, [11]);
   assert.equal(p.sources.at(-1).forwarded, false);
+  assert.equal(p.sources.at(-1).localStop.reason, 'request_limit');
+  assert.ok(!p.signals.some(s => s.code === 'unverified_request'));
   assert.equal(p.calls, 10);
   assert.deepEqual(p.phases.map(s => [s.q, s.lastAttemptQ]), [[2, 2], [10, 11]]);
 });

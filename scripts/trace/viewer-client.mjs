@@ -38,7 +38,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     pending: '待收口', missing: '用量缺失', conflicting: '用量冲突', settled: '已核算', provisional: '暂报',
     unlinked_effect: '变更无法关联提案', unlinked_attempt: '调用记录缺少上游', unlinked_records: '部分记录无法关联',
     ledger_inconsistent: '计量索引与记录不符', detail_unavailable: '缺少授权详情', catalog_unavailable: '标记目录不可用',
-    blocked: '本地拦截', guard_blocked: '转交前拦截', local_block: '转交前拦截', conflicting_block: '拦截与传输记录矛盾',
+    blocked: '本地拦截', guard_blocked: '转交前拦截', local_block: '本地拦截记录', conflicting_block: '拦截与传输记录矛盾',
+    unverified_block: '未转交声明待核实',
     study_policy: '实验发送条件不满足', fixture_input: '检测到离线样例标识',
     provider_network: '传输回调报错', network: '传输异常',
     private_input: '隐私保护', request_limit: '请求次数用尽', body_limit: '请求体超限', unexpected_endpoint: '地址不符',
@@ -216,10 +217,11 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       q: report.requests.map(q => {
         const a = q.tries.at(-1);
         const origin = a?.dispatches.at(-1)?.route === 'replay' ? '离线回放' : tr(q.origin);
-        const status = a?.issue ? tr(a.issue) : a?.finish ? tr(a.finish) : tr(a?.state ?? 'pending');
+        const status = a?.localStop ? tr(a.localStop.reason) : a?.unverifiedBlock ? tr('unverified_block')
+          : a?.issue ? tr(a.issue) : a?.finish ? tr(a.finish) : tr(a?.state ?? 'pending');
         return wrap(q.q, 'Q' + q.q, tr(q.purpose) + ' · ' + step(q.step), origin + '  /  ' + status,
-          a?.issue ? 'red' : q.purpose === 'summary' ? 'violet' : '', q,
-          [q.purpose, q.tries.map(t => t.issue).join(' '), '#' + q.seq, ...q.visible].join(' '));
+          a?.localStop ? 'amber' : a?.issue ? 'red' : q.purpose === 'summary' ? 'violet' : '', q,
+          [q.purpose, a?.localStop?.reason, q.tries.map(t => t.issue).join(' '), '#' + q.seq, ...q.visible].join(' '));
       }),
       a: report.actions.map((a, i) => wrap(i + 1, 'A' + (i + 1), actionName(a), (a.child ? '子调用 · ' : '') + a.tool + '  /  ' + tr(a.execution),
         tone(a.execution), a, [a.execution, a.approval, '#' + a.seq, ...a.proposed].join(' '))),
@@ -296,7 +298,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       if (!['answer', 'summary'].includes(q.purpose)) continue;
       for (const [i, a] of q.tries.entries()) {
         listed.add(a.end);
-        attempts.push({ seq: a.end ?? a.seq, purpose: q.purpose, partial: !a.terminal || a.finish === 'length',
+        attempts.push({ seq: a.end ?? a.seq, purpose: q.purpose, partial: !a.terminal || a.finish === 'length', localStop: a.localStop,
           label: 'Q' + q.q + (q.tries.length > 1 ? ' / ' + (i + 1) : ''), tab: 'q', key: q.q });
       }
     }
@@ -323,7 +325,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     autoLiteral = true;
     literal = $('literal').value = text;
     showLiteral();
-    const i = revealedAttempts().findIndex(x => x.seq === seq);
+    const i = revealedAttempts().filter(x => !x.localStop).findIndex(x => x.seq === seq);
     const at = $('local-rows').children[i];
     const detail = at?.querySelector('details');
     if (!detail) return;
@@ -334,7 +336,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   function showCarriedIds() {
     const list = $('id-leads');
     list.replaceChildren();
-    const rows = pastRows(revealedAttempts());
+    const rows = pastRows(revealedAttempts().filter(x => !x.localStop));
     const bySeq = new Map(rows.map(r => [r.seq,r]));
     const result = historyScan(rows);
     list.append(p('检查首条系统消息中曾经出现、随后从这里消失且仍在历史推理内的编号。仅比较本页 '
@@ -351,7 +353,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   function showLeads() {
     const list = $('id-leads');
     list.replaceChildren();
-    const rows = pastRows(revealedAttempts());
+    const rows = pastRows(revealedAttempts().filter(x => !x.localStop));
     const bySeq = new Map(rows.map(r => [r.seq,r]));
     const result = scanIds(rows);
     const fields = { reasoning: '推理', arguments: '工具参数', content: '正文' };
@@ -427,7 +429,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     let total = 0, matches = 0, attached = 0;
     const columns = [['input', '输入'], ['reasoning', '推理'], ['content', '正文'], ['tools', '工具']];
     const words = { unknown: '未录', absent: '未命中', found: '有', empty: '无文字', partial: '不完整' };
-    const attempts = revealedAttempts();
+    const visible = revealedAttempts(), attempts = visible.filter(x => !x.localStop);
     for (const item of attempts) {
       const end = lookup.get(item.seq);
       // A later request may repeat previously hidden text. Do not search even
@@ -492,9 +494,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         path.append(contents);
       }
     }
-    receiptAudit(literal, attempts, path);
+    receiptAudit(literal, visible, path);
     list.scrollTop = 0;
-    label.textContent = '命中 ' + matches + ' 次　·　已附原文 ' + attached + ' / ' + total + ' 次尝试　·　仅统计答复和压缩';
+    label.textContent = '命中 ' + matches + ' 次　·　已附原文 ' + attached + ' / ' + total + ' 次尝试　·　仅统计答复和压缩'
+      + (visible.length > total ? '　·　另有本地拦截 ' + (visible.length - total) + ' 次' : '');
   }
   if (frame.local) {
     $('scan-ids').onclick = showLeads;
@@ -622,10 +625,21 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     }));
   }
   function attemptView(a, i) {
+    if (a.localStop) {
+      const [d] = a.dispatches;
+      return box('尝试 ' + (i + 1) + ' · 本地拦截',
+        row(flag(d.reason), link(d.blocked), flag(a.state)),
+        p('SDK 已构造请求，守卫在转交前停止。本次没有模型响应，无需核销模型用量。'),
+        line('本地记录', row('开始', link(a.seq), 'SDK 派发', link(d.seq), bytes(d.sdkBytes),
+          '拦截', link(d.blocked), d.checkedBytes == null ? null : bytes(d.checkedBytes), '收口', link(a.end))),
+        line('底层返回', row(tag(a.issue), a.error ? tag(a.error) : null)),
+        p('底层错误码保留供排查。这里不能据此判断外部网络故障。'),
+        boundaryView(d.encoding, '投影到 SDK'));
+    }
     const v = a.usage;
     const s = a.stream;
     const info = [
-      row(link(a.seq), flag(a.state), a.end ? link(a.end) : null, a.finish ? tag(tr(a.finish)) : null,
+      row(link(a.seq), flag(a.unverifiedBlock ? 'unverified_block' : a.state), a.end ? link(a.end) : null, a.finish ? tag(tr(a.finish)) : null,
         a.issue ? tag(tr(a.issue), 'red') : null, a.error ? tag(tr(a.error)) : null),
       fields([['有效结束', a.terminal == null ? '待确认' : a.terminal ? '是' : '否'],
         ['输入 Token', fmt(v?.promptTokens)], ['输出 Token', fmt(v?.completionTokens)],
@@ -643,14 +657,15 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     if (local) info.push(local);
     else if (a.end && s.opaqueChars > 0) info.push(p('本次导出只含推理计数与长度，没有附带模型返回的思考原文。'));
     if (a.reports.length) info.push(line('用量上报', row(a.reports.map(link), '同一次尝试只结算一次')));
-    if (a.state !== 'settled' && a.state !== 'notDispatched') info.push(p('本次没有计入已核算合计。暂报的用量可能发生变化。'));
+    if (a.unverifiedBlock) info.push(p('底层标为未派发，拦截证据不完整或相互矛盾。保留在未核销列表中。'));
+    else if (a.state !== 'settled' && a.state !== 'notDispatched') info.push(p('本次没有计入已核算合计。暂报的用量可能发生变化。'));
     for (const d of a.dispatches) {
       info.push(line('传输', row(link(d.seq), bytes(d.sdkBytes),
         d.forwarded ? row('→', link(d.forwarded), bytes(d.bytes)) : null, flag(d.route))),
         line('请求参数', row(tag(val(d.model)), tag(val(d.effort, '强度未知')), '输出上限 ' + fmt(d.maxOutput))),
         line('响应头', d.header ? row(link(d.header), 'HTTP ' + val(d.status)) : p('当前没有可核对的响应头。')));
       if (d.blocked) info.push(line('守卫拦截', row(link(d.blocked), flag(d.reason), d.checkedBytes != null ? bytes(d.checkedBytes) : null)),
-        p(d.header || d.forwarded ? '存在冲突证据。请检查是否实际转发。' : '该次派发停在本地，SDK 中的内容没有转交给下游。'));
+        p(d.header || d.forwarded ? '存在冲突证据。请检查是否实际转发。' : '已观察到拦截记录。尚不能证明整次尝试都没有转交。'));
       if (d.route === 'replay') info.push(p('这里的响应由本地样本提供。时延反映本机运行，Token 是随样本回放的计数。'));
       info.push(boundaryView(d.encoding, '投影到 SDK'), boundaryView(d.forwarding, 'SDK 到转发', d.transform));
       if (d.matchedMarkers === false) info.push(p('运行时投影与传输中的标记集合不同，请对照两条事件。'));
@@ -745,7 +760,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   function evidenceView(b, q) {
     const v = b.readEvidence;
     if (!v) return null;
-    const label = ({ notice: '仅提醒证据可能缺失', locations: '只给出原件位置', lines: '在工具消息内补入原行',
+    const label = ({ notice: '仅提醒证据可能缺失', locations: '投影只含原件位置', lines: '投影在工具消息内补入原行',
       no_room: '未选出可完整带入的材料', no_match: '无可用匹配', withheld: '本次不使用历史资料' })[v.state] ?? '未知';
     const slot = q.inputs.find(m => m.kind === 'supplemented_read' && m.budget === b.seq
       || m.kind === 'source_guide' && m.source === b.seq);
@@ -758,6 +773,11 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       checkedSources = privateChecks.evidence(pastRows(revealedAttempts()), report, current);
       checkedReport = report;
     }
+    const blocked = checkedSources.blocked.find(item => item.q === q.q && item.seq === b.seq);
+    if (blocked) return el(head,
+      row(tag('本地拦截', 'amber'), flag(blocked.reason), 'SDK 派发', link(blocked.wire),
+        '拦截', link(blocked.stop), '收口', link(blocked.end)),
+      p('这里只核对到本机生成的投影。守卫没有转交这次请求，不计入模型收到的材料。'));
     const proof = checkedSources.requests.find(item => item.q === q.q && item.seq === b.seq);
     if (!proof) return el(head, p('当前游标内缺少匹配的私密输入或已确认的传输与终态。'));
     const checked = proof.items.filter(item => item.queryMatches).length;
@@ -794,15 +814,17 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       for (const b of m.parts ?? []) if (b.text) detailsOfMessages.push(referenced(b.text, (i + 1) + ' · 文本块'));
     }
     const replay = q.tries.some(t => t.dispatches.some(d => d.route === 'replay'));
+    const stop = q.tries.at(-1)?.localStop;
+    const boundary = stop ? 'SDK 派发' : '传输';
     return [
       title('Q' + q.q + '  /  ' + step(q.step), tr(q.purpose), flag(q.origin), replay ? flag('replay') : null),
-      row('构造', link(q.seq), q.wire ? row('传输', link(q.wire)) : null, run ? row('所属运行', link(run.start)) : null,
+      row('构造', link(q.seq), q.wire ? row(boundary, link(q.wire)) : null, run ? row('所属运行', link(run.start)) : null,
         q.segment == null ? null : tag('分段索引 ' + q.segment)),
-      horizon([['构造', q.seq], ['传输', q.wire], ...q.tries.map((t, i) =>
+      horizon([['构造', q.seq], [boundary, q.wire], ['本地拦截', stop?.stop], ...q.tries.map((t, i) =>
         [(q.tries.length === 1 ? '' : '尝试 ' + (i + 1) + ' ') + (t.terminal ? '返回' : '收口'), t.end]), ['入库', q.delivery?.assistant]]),
       ...q.tries.map(attemptView),
       !q.tries.length ? empty('目前只看到投影，没有看到适配器尝试。') : null,
-      q.delivery ? box('助手回复是否入库', row(flag(q.delivery.state),
+      q.delivery && !stop ? box('助手回复是否入库', row(flag(q.delivery.state),
         q.delivery.terminal ? row('终态', link(q.delivery.terminal)) : null,
         q.delivery.assistant ? row('助手消息', link(q.delivery.assistant), tag('J' + q.delivery.journal)) : null),
         q.delivery.state === 'answer_matched'
@@ -869,8 +891,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         ...source.locations.links.map(m => row('曾经提议', link(m.proposal), '实际回执', link(m.receipt)))) : null,
       source ? box('指令来源', row(link(source.seq), ...source.parts.filter(v => v.tokens || v.truncated).map(v =>
         tag(v.kind + ' · ' + fmt(v.tokens) + (v.truncated ? ' · 有截断' : ''))))) : null,
-      box('当前输入 · ' + messages.length + ' 条消息',
-        markers(q.visible, report.reviewed ? '本次未匹配标记。' : '未授权标记，无法判定具体内容。'),
+      box((stop ? '本地 SDK 投影 · 未转交 · ' : '当前输入 · ') + messages.length + ' 条消息',
+        stop ? null : markers(q.visible, report.reviewed ? '本次未匹配标记。' : '未授权标记，无法判定具体内容。'),
         q.unavailable.length ? details('有 ' + q.unavailable.length + ' 个标记无法判定', markers(q.unavailable)) : null,
         p('这里只显示已审标记与已授权摘录。标记出现不能证明模型采纳了它。'),
         details('逐条追溯投影来源', ...q.inputs.map(m =>
@@ -1074,7 +1096,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       read_after_change: '同一路径、相同参数在文件变更前后产生了不同的回执。回执可能是节选，不能由此证明全部内容。',
       unlinked_effect: '记录到了文件版本变化，当前证据中缺少唯一对应的提案。请勿据此推断审批、变更原因或操作者。',
       unlinked_attempt: '可核查的请求或适配器入口缺失。保留已有用量、派发或终态，不补造请求次数。',
-      local_block: '本地守卫拒绝转交本次 SDK 派发。请在事件中核对判定原因。其他派发独立核算。',
+      local_block: '本地守卫记录了拦截。请核对原因、其他派发与尝试收口，确认有没有实际转交。',
+      unverified_block: '本次尝试标为未派发，但拦截证据有缺失或冲突。无法排除实际转交，保留待核销。',
       conflicting_block: '同一条派发同时记录了拦截和下游响应或转发，无法仅凭拦截断言没有调用。',
       output_limit: '结束原因是 length。请核对用量、工具参数和是否产生了有效回复。',
       reasoning_only_limit: '接口报告全部输出 Token 用于推理，没有收到正文或工具槽。本次用量可以结算，但没有可交付的答复。',
@@ -1112,7 +1135,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const scan = privateChecks.history(items, report, current);
     const head = title('全程概览  /  输入复用', '模型反复收到哪些内容');
     if (scan.incomplete) return [head, empty(scan.limited ? '可核对输入超过本页检查上限。' : '事件范围或请求顺序不完整，无法比较。')];
-    if (!scan.records.length) return [head, empty('当前没有同时具备完整输入、单次派发和有效核销的请求。请检查录制授权与游标。')];
+    const blockRow = s => row(qLink(s.q), '本地拦截', flag(s.reason), link(s.stop), '未转交');
+    if (!scan.records.length) return [head, ...scan.skipped.filter(s => s.why === 'blocked').map(blockRow),
+      empty('当前没有同时具备完整输入、单次派发和有效核销的请求。')];
     const segments = privateChecks.splits(items, report, current, true);
     const routes = privateChecks.destinations(scan, segments, report, current);
     const counts = privateChecks.readCounts(routes, scan, items, report, current);
@@ -1311,7 +1336,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         host.replaceChildren(empty('请选择本页可见的有效请求区间。'));
         return;
       }
-      const { data, skipped, peak } = stats;
+      const { data, peak } = stats;
+      const blocked = stats.skipped.filter(s => s.why === 'blocked'), skipped = stats.skipped.filter(s => s.why !== 'blocked');
       const totals = fields([
         ['累计输入', fmt(stats.prompt) + ' Token'], ['输入和输出', fmt(stats.total) + ' Token'],
         ['输入峰值', peak ? row(qLink(peak.q), fmt(peak.prompt) + ' Token') : null],
@@ -1324,7 +1350,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       totals.classList.add('history-totals');
       host.replaceChildren(row(tag('Q' + stats.first + ' – Q' + stats.last), '纳入 ' + data.length + ' 次',
         stats.replay ? tag((playback.checked ? '含' : '已排除') + stats.replay + ' 次回放') : null,
+        blocked.length ? tag('本地拦截 ' + blocked.length + ' 次') : null,
         skipped.length ? tag('缺证或不适用 ' + skipped.length + ' 次', 'amber') : null));
+      if (blocked.length) host.append(details('未转交的请求', ...blocked.map(blockRow)));
       if (skipped.length) host.append(details('查看未纳入的请求',
         ...skipped.slice(0, 80).map(s => row(qLink(s.q), '请查', why[s.why])),
         skipped.length > 80 ? p('只列前 80 次。') : null));
@@ -1398,7 +1426,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         row(e('b', '', '第 ' + (i + 1) + ' 轮'), flag(t.outcome), tag(t.steps + ' 步'), ms(t.elapsedMs)),
         row('状态', link(t.start), '→', link(t.end), t.firstQ ? qLink(t.firstQ) : null,
           t.lastQ !== t.firstQ ? qLink(t.lastQ) : null),
-        t.error || t.finish ? row(t.error ? tag(tr(t.error), 'red') : null, t.finish ? '模型结束标记 ' + t.finish : null,
+        t.localStop ? row(tag('本地拦截', 'amber'), flag(t.localStop.reason), qLink(t.localStop.q),
+          link(t.localStop.stop), '底层错误码', tag(t.error))
+          : t.error || t.finish ? row(t.error ? tag(tr(t.error), 'red') : null, t.finish ? '模型结束标记 ' + t.finish : null,
           t.error === 'TOOL_LOOP_LIMIT' && t.finish === 'stop' ? '交接已收口，任务完成情况未确认。' : null) : null,
         ...t.periods.map(period =>
           line(tr(period.status), row(link(period.start), link(period.end), ms(period.ms), !period.sameProcess ? tag('跨进程') : null))))),
@@ -1716,7 +1746,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       w.bySource.length ? box('按有效终态的来源拆分', ...w.bySource.map(groupRow),
         p('仅按可关联的最后一次派发归类。转发记录不证明平台扣款，来源待核对项与之前未核销的重发需另查。')) : null,
       fields([['逻辑请求', fmt(report.totals.modelCalls)], ['适配器尝试', fmt(report.totals.attempts)],
-        ['SDK 派发', fmt(report.totals.dispatches)], ['转交前拦截', fmt(w.dispatches.blocked)], ['转发层记录', fmt(w.dispatches.forwarded)],
+        ['SDK 派发', fmt(report.totals.dispatches)], ['拦截记录', fmt(w.dispatches.blocked)], ['转发层记录', fmt(w.dispatches.forwarded)],
         ['运行时重试', fmt(w.dispatches.runtimeRetries)], ['SDK 重发', fmt(w.dispatches.sdkRetries)]]),
       report.detached.length ? box('无法完整关联的记录', p('上游请求或适配器入口缺失。此处列出剩余的逐笔证据。'),
         ...report.detached.map(t => details(row(link(t.first), flag(t.purpose), flag(t.state),
@@ -1724,6 +1754,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       report.gaps.includes('ledger_inconsistent') ? box('索引与事件有差异',
         p('统计采用逐行可见记录，无法确认全部用量。请保留原始导出，核对损坏或缺行。'),
         raw({ overall: report.totals.mismatches, purposes: w.mismatches })) : null,
+      w.localStops.length ? box('已核对的本地拦截 · ' + fmt(w.localStops.length) + ' 次',
+        p('这些请求只到达本地守卫。它们不计入模型用量，也无需核销。'),
+        ...w.localStops.map(s => row(qLink(s.q), flag(s.reason), 'SDK 派发', link(s.wire),
+          '拦截', link(s.stop), '收口', link(s.end)))) : null,
       unknowns.length ? box('未核销的尝试', ...unknowns.map(t => row(qLink(t.q), link(t.seq), flag(t.state),
         t.tokens == null ? '用量未知' : fmt(t.tokens) + ' Token'))) : null,
       ...w.purposes.filter(t => t.requests || t.attempts || t.settled || t.unresolved.length).map(t => box(tr(t.purpose) + ' · ' + fmt(t.totalTokens) + ' Token',
@@ -1794,16 +1828,20 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const t = report.totals, c = report.counts;
     const stat = (name, number, hint, style = '') => e('div', 'stat ' + style, e('span', '', name),
       e('strong', '', fmt(number)), e('small', '', hint));
-    const replayed = report.workload.dispatches.replayed;
+    const replayed = report.workload.dispatches.replayed, stopped = report.workload.localStops.length;
     const kind = !replayed ? (report.scope === 'run' ? '运行' : '会话')
-      : replayed === t.dispatches ? '离线回放' : '混合记录';
+      : replayed + stopped === t.dispatches ? '离线回放' : '混合记录';
     const split = report.workload.bySource.map(g => routeTitle[g.source] + ' ' + fmt(g.totalTokens));
     const label = report.goals.length ? '末轮' + tr(report.outcome) + (report.goals.length === 1 ? ' · ' + goalStatus(report.goals[0]) : '') : tr(report.outcome);
-    $('headline').textContent = kind + ' · ' + (report.partial ? '逐步复盘' : label);
+    const stop = report.runs.at(-1)?.localStop;
+    $('headline').textContent = kind + ' · ' + (report.partial ? '逐步复盘' : label)
+      + (stop ? ' · 本地拦截（' + tr(stop.reason) + '）' : '');
     $('subhead').textContent = fmt(report.runs.length) + ' 段运行　/　' + fmt(report.captured) + ' 条诊断事件　/　' +
       fmt(report.reviewed) + ' 个已审标记' + (report.inherited ? '　/　有继承历史' : '');
     $('stats').replaceChildren(
-      stat('模型请求', t.modelCalls, '主循环 ' + c.answer + '　摘要 ' + c.summary + '　记忆 ' + c.memory),
+      stat(stopped ? '逻辑请求' : '模型请求', t.modelCalls, stopped
+        ? '转交 ' + fmt(report.workload.dispatches.forwarded) + '　已核对本地拦截 ' + fmt(stopped)
+        : '主循环 ' + c.answer + '　摘要 ' + c.summary + '　记忆 ' + c.memory),
       stat(replayed ? '已核算 Token（含回放）' : '已核算 Token', t.totalTokens,
         [...(replayed ? split : []), '暂报另计 ' + fmt(t.provisionalTokens)].join('　'), t.provisionalTokens ? 'amber' : ''),
       stat('实际执行', c.executed, '提案 ' + c.proposed + (c.programProposals ? '（含子项 ' + c.programProposals + '）' : '') + '　拒签 ' + c.denied + '　文件变化 ' + c.effects),

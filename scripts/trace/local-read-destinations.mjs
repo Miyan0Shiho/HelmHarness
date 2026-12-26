@@ -84,6 +84,7 @@ export function localReadDestinations(history, splits, report, current) {
     }
     // A blocked request proves no forwarding only for that attempt. Old
     // recordings may show only a projection, with no transport evidence.
+    const blocks = new Map((history.skipped ?? []).filter(s => s.why === 'blocked').map(s => [s.q, s]));
     let checked = 0;
     for (const q of report.requests) {
       if (q.purpose !== 'answer' || q.tries.length !== 1 || !['blocked', 'projection'].includes(q.origin)) continue;
@@ -93,7 +94,7 @@ export function localReadDestinations(history, splits, report, current) {
       const blocked = q.origin === 'blocked';
       if (blocked) {
         const [route] = t.dispatches, refuse = events.get(route?.blocked), sdk = events.get(q.wire);
-        if (t.dispatches.length !== 1 || t.state !== 'notDispatched' || route.forwarded || !route.id
+        if (blocks.get(q.q)?.end !== t.end || t.dispatches.length !== 1 || t.state !== 'notDispatched' || route.forwarded || !route.id
           || route.seq !== q.wire || !(q.seq < route.seq && route.seq < route.blocked && route.blocked < t.end)
           || refuse?.kind !== 'transport.blocked' || sdk?.kind !== 'transport.dispatched'
           || [refuse, sdk, end].some(e => e.modelCallId !== req.modelCallId || e.attemptId !== t.id

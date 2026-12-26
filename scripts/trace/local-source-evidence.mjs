@@ -9,11 +9,11 @@ import { wholeReadBody } from './local-read-receipt.mjs';
  * reread of the workspace. The only returned text is an exact search term.
  */
 export function localSourceEvidence(rows, report, current) {
-  const none = () => ({ requests: [], incomplete: true });
+  const none = () => ({ requests: [], blocked: [], incomplete: true });
   const one = (list, predicate) => { const v = list.filter(predicate); return v.length === 1 ? v[0] : null; };
   const valid = i => Number.isSafeInteger(i) && i >= 0;
   const number = (a, b) => valid(a) && a < b;
-  const result = { requests: [], incomplete: false };
+  const result = { requests: [], blocked: [], incomplete: false };
   try {
     const hits = report.budgets.filter(b => b.q != null && ['locations','lines'].includes(b.readEvidence?.state));
     if (!hits.length) return result;
@@ -26,6 +26,7 @@ export function localSourceEvidence(rows, report, current) {
     const journal = [...events.values()].filter(e => e.kind === 'journal.link' &&
       ['message.user','message.assistant','tool.finished'].includes(e.fields.type));
     const points = new Map(history.records.map(p => [p.q,p]));
+    const blocks = new Map(history.skipped.filter(s => s.why === 'blocked').map(s => [s.q,s]));
     const inputs = new Map(), copies = new Map(), actions = new Map();
     for (const a of report.actions) if (a.observedAt) actions.set(a.observedAt, actions.has(a.observedAt) ? null : a);
     const get = n => {
@@ -72,8 +73,9 @@ export function localSourceEvidence(rows, report, current) {
 
     function validate(b) {
       const point = points.get(b.q), ev = b.readEvidence, full = ev.state === 'lines';
-      const q = report.requests[b.q - 1], measurement = events.get(b.seq);
-      if (point?.purpose !== 'answer' || !measurement || measurement.kind !== 'context.budget'
+      const q = report.requests[b.q - 1], measurement = events.get(b.seq), block = blocks.get(b.q);
+      if (q?.purpose !== 'answer' || (!block && point?.purpose !== 'answer')
+          || !measurement || measurement.kind !== 'context.budget'
           || measurement.runId !== q.run || measurement.step !== q.step || !(b.seq < q.seq)
           || !Array.isArray(ev.items) || !ev.items.length || ev.items.length > 24
           || !valid(measurement.fields.historyCandidates)
@@ -82,8 +84,22 @@ export function localSourceEvidence(rows, report, current) {
       const slot = one(q.inputs, m => m.kind === (full ? 'supplemented_read' : 'source_guide')
         && (full ? m.budget : m.source) === b.seq);
       if (!slot) return;
-      const wire = events.get(q.wire).fields.messages[slot.position], message = get(b.q)[slot.position];
-      if (!slot.version || slot.version !== wire?.content?.version || typeof message?.content !== 'string') return;
+      const wire = events.get(q.wire)?.fields.messages?.[slot.position];
+      if (!slot.version || slot.version !== wire?.content?.version) return;
+      if (block) {
+        // Only the SDK projection exists here. Never read a saved candidate,
+        // search a response, or count these coordinates as delivered evidence.
+        const a = ev.anchor;
+        if (point || JSON.stringify(measurement.fields.readEvidence) !== JSON.stringify(ev)) return;
+        if (full ? wire.role !== 'tool' || !slot.call || slot.call !== wire.call || a?.projected !== slot.version
+          || slot.history !== a.position || journal[a.position]?.traceSeq !== slot.source
+          || !number(a.start, a.end) || wire.content.chars !== a.end
+          : wire.role !== 'system' || ev.guide !== slot.version) return;
+        return { q: b.q, seq: b.seq, wire: q.wire, position: slot.position,
+          stop: block.stop, end: block.end, reason: block.reason };
+      }
+      const message = get(b.q)[slot.position];
+      if (typeof message?.content !== 'string') return;
       let info = message.content;
       if (full) {
         const a = ev.anchor;
@@ -138,6 +154,7 @@ export function localSourceEvidence(rows, report, current) {
     }
     for (const b of hits) {
       const entry = validate(b);
+      if (entry?.stop) { result.blocked.push(entry); continue; }
       if (entry) result.requests.push(entry);
       if (!entry || entry.items.some(i => !i.lineMatches || !i.queryMatches)) result.incomplete = true;
     }

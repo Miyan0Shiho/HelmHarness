@@ -1,4 +1,4 @@
-/** Pure, single-export analysis. Never import runtime state, prompts, fixtures, controls or a grader. */
+/** Pure export analysis. Never import runtime state, prompts, fixtures, controls or a grader. */
 const uniq = list => [...new Set(list)].sort();
 const count = (rows, check) => rows.reduce((n, row) => n + Number(check(row)), 0);
 const eq = (a, b) => a != null && a === b;
@@ -449,6 +449,58 @@ function boundaryRows(events) {
   return events.map(row => row.kind === 'capture.gap'
     && ['model.requested', 'provider.attempted', 'transport.dispatched'].includes(row.fields.lostKind)
     ? { ...row, kind: row.fields.lostKind, fields: { manifestOmitted: true } } : row);
+}
+
+// One complete evaluation refusal, not merely a wrapper error or the last
+// dispatch of a partially transmitted attempt. Only the original events count,
+// never a boundary inferred from capture.gap. Also embedded in the offline page.
+export function confirmedLocalStops(events, through = Infinity) {
+  const stops = new Map();
+  if (!events.some(e => e.traceSeq <= through && e.kind === 'provider.finished'
+    && e.fields.usageState === 'notDispatched' && e.fields.issue === 'guard_blocked')) return stops;
+  const calls = new Map(), attempts = new Map(), sends = new Map();
+  const add = (index, id) => { if (id) index.set(id, (index.get(id) ?? 0) + 1); };
+  for (const e of events) {
+    if (e.traceSeq > through) continue;
+    if (e.kind === 'model.requested' || e.kind.startsWith('provider.') || e.kind.startsWith('transport.')
+      || e.kind === 'usage.observed' || e.kind === 'capture.gap'
+      || e.kind === 'journal.link' && e.fields.type === 'message.assistant') {
+      add(calls, e.modelCallId);
+      add(attempts, e.attemptId);
+      add(sends, e.dispatchId);
+    }
+  }
+  const reasons = ['request_limit', 'body_limit', 'private_input', 'unexpected_endpoint', 'unexpected_tool',
+    'invalid_shape', 'accounting_error', 'study_policy', 'fixture_input'];
+  const kinds = ['model.requested', 'provider.attempted', 'transport.dispatched', 'transport.blocked', 'provider.finished'];
+  for (let i = 4; i < events.length; i++) {
+    const end = events[i], v = end.fields;
+    if (end.traceSeq > through || end.kind !== 'provider.finished' || v.issue !== 'guard_blocked'
+      || v.usageState !== 'notDispatched' || v.dispatches !== 1 || v.blocks !== 1 || v.lastBlocked !== true
+      || v.validTerminal !== false || v.finish !== null || v.output !== null || v.status !== null
+      || [v.headersMs, v.firstFrameMs, v.lastFrameMs, v.firstContentMs, v.firstToolMs, v.firstOpaqueMs].some(n => n !== null)
+      || v.reports !== 0 || v.usage !== null || v.frames !== 0 || v.contentChars !== 0 || v.opaqueChars !== 0
+      || v.slotsTruncated !== false || !Array.isArray(v.slots) || v.slots.length
+      || !['answer', 'summary'].includes(end.purpose)
+      || ![end.traceId, end.processInstanceId, end.modelCallId, end.attemptId, end.dispatchId].every(id => typeof id === 'string' && id)
+      || calls.get(end.modelCallId) !== 5 || attempts.get(end.attemptId) !== 4 || sends.get(end.dispatchId) !== 3) continue;
+    // The wrapper reports five consecutive boundaries for an early stop.
+    // Sequence numbers can skip across sessions, but order cannot change.
+    // A missing observation, retry, response, or conflicting ID leaves it unverified.
+    const rows = events.slice(i - 4, i + 1);
+    if (!rows.every((e, n) => e.kind === kinds[n] && Number.isSafeInteger(e.traceSeq) && e.traceSeq > (rows[n - 1]?.traceSeq ?? 0)
+      && e.traceId === end.traceId && e.processInstanceId === end.processInstanceId
+      && e.runId === end.runId && e.step === end.step && e.purpose === end.purpose && e.compactionId === end.compactionId
+      && e.modelCallId === end.modelCallId && e.attemptId === (n ? end.attemptId : null)
+      && e.dispatchId === (n >= 2 ? end.dispatchId : null))) continue;
+    const [request, attempt, wire, block] = rows;
+    if (attempt.fields.attemptIndex !== 0 || attempt.fields.retryOfIndex !== null
+      || wire.fields.dispatchIndex !== 0 || wire.fields.retryOf !== null || !v.route || wire.fields.route !== v.route
+      || !reasons.includes(block.fields.reason)) continue;
+    stops.set(end.traceSeq, { request: request.traceSeq, attempt: attempt.traceSeq, wire: wire.traceSeq,
+      stop: block.traceSeq, end: end.traceSeq, reason: block.fields.reason });
+  }
+  return stops;
 }
 
 function attemptDetails(entries, start, row, projected, reader) {
@@ -1302,8 +1354,9 @@ function workload(requests, detached, actions, repeats, budgets, runs, totals, o
       measuredAttempts: count(local, t => t.durationMs != null),
       sdkBytes: sum(local.flatMap(t => t.dispatches.map(d => d.sdkBytes))),
       observedBytes: sum(local.flatMap(t => t.dispatches.map(d => d.bytes))),
-      unresolved: local.filter(t => !['settled', 'notDispatched'].includes(t.state))
-        .map(t => ({ q: t.q, seq: t.end ?? t.lastObservation ?? t.seq ?? t.first, state: t.state, tokens: t.tokens })),
+      unresolved: local.filter(t => t.unverifiedBlock || !['settled', 'notDispatched'].includes(t.state))
+        .map(t => ({ q: t.q, seq: t.end ?? t.lastObservation ?? t.seq ?? t.first,
+          state: t.unverifiedBlock ? 'unverified_block' : t.state, tokens: t.tokens })),
     };
   });
   const mismatches = [];
@@ -1327,6 +1380,7 @@ function workload(requests, detached, actions, repeats, budgets, runs, totals, o
   const repeatedBytes = sum(repeats.map(r => r.bytes));
   return {
     purposes, mismatches, bySource: bySource(valid),
+    localStops: attempts.filter(t => t.localStop).map(t => ({ q: t.q, ...t.localStop })),
     peakBytes: peak ? { q: peak.q, seq: peak.forwarded ?? peak.seq, bytes: peak.bytes } : null,
     peakSettledPrompt: reported, peakProjection: pressure ? { seq: pressure.seq, projected: pressure.projected,
       available: pressure.available, action: pressure.action } : null,
@@ -1528,6 +1582,17 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const after = suffixOK && bundle.manifest.scope === 'session' ? bundle.manifest.range?.after : null;
   const offsets = windowOrigins(events, after);
   const { requests, scans, lookup, detached } = makeRequests(boundariesSeen, reader, offsets);
+  const stops = suffixOK ? confirmedLocalStops(events, through) : new Map();
+  for (const attempt of [...requests.flatMap(q => q.tries), ...detached]) {
+    if (attempt.state !== 'notDispatched') continue;
+    const stop = stops.get(attempt.end);
+    // Keep the provider's issue and error verbatim. A wrapper may return
+    // provider_network even though it refused the only SDK dispatch locally.
+    if (stop) {
+      attempt.localStop = stop;
+      attempt.source = 'blocked';
+    } else if (attempt.issue !== 'preflight' || attempt.dispatches.length) attempt.unverifiedBlock = true;
+  }
   const hooks = hookRuns(events);
   const actions = actionsOf(events, reader, requests, scans, hooks);
   markDeniedCopies(events, requests, actions);
@@ -1555,8 +1620,13 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const runs = [...group(business('run.status'), r => r.runId)].map(([run, entries]) => {
     const first = entries[0], last = entries.at(-1);
     const answer = requests.filter(x => x.run === run && x.purpose === 'answer');
+    const q = lookup.get(last.modelCallId), attempt = q?.tries.at(-1);
+    const stop = attempt?.localStop;
+    const refused = stop && last.fields.status === 'failed' && last.fields.error && last.fields.error === attempt.error
+      && q.run === run && last.step === q.step && stop.end < seq(last);
     return { run, start: seq(first), end: seq(last), outcome: last.fields.status, reason: last.fields.reason,
       finish: last.fields.finish, error: last.fields.error, firstAt: first.fields.at, lastAt: last.fields.at, ...runTime(entries),
+      ...(refused ? { localStop: { q: q.q, ...stop } } : {}),
       firstQ: answer[0]?.q, lastQ: answer.at(-1)?.q, steps: answer.length };
   });
   const final = runs.at(-1);
@@ -1733,6 +1803,8 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     const v = row.fields;
     if (row.kind === 'capture.gap') flag('capture_gap', seq(row));
     if (row.kind === 'provider.finished') {
+      if (v.usageState === 'notDispatched' && !stops.has(seq(row))
+        && (v.issue !== 'preflight' || v.dispatches !== 0)) flag('unverified_block', seq(row));
       if (v.issue && v.issue !== 'guard_blocked') flag('provider_' + v.issue, seq(row));
       if (v.finish === 'length') {
         flag('output_limit', seq(row));

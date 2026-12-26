@@ -1,3 +1,5 @@
+import { confirmedLocalStops } from './diagnose.mjs';
+
 /**
  * On-demand in a private recording only. Bytes here are compact JSON of
  * individual messages. They are neither billed tokens nor unique facts.
@@ -163,10 +165,29 @@ export function localInputHistory(rows, report, current) {
     for (const a of report.actions ?? []) if (a.observedAt && events.has(a.observedAt)) {
       actions.set(a.observedAt, actions.has(a.observedAt) ? null : a);
     }
-    let latest = 0;
+    let latest = 0, stops;
     for (const [i, q] of report.requests.entries()) {
       if (q.q !== i + 1 || !valid(q.seq) || q.seq > report.through) broken();
       if (!['answer', 'summary'].includes(q.purpose)) continue;
+      // Keep all non-comparable rows in skipped for older range consumers.
+      // A verified local refusal belongs neither to input reuse nor to gaps.
+      const [t] = q.tries;
+      if (t?.localStop) {
+        stops ??= confirmedLocalStops([...events.values()], report.through);
+        const block = stops.get(t.end), route = t.dispatches[0], row = saved.get(t.end), data = row?.saved;
+        if (block && Object.entries(block).every(([k, v]) => t.localStop[k] === v)
+          && q.tries.length === 1 && t.dispatches.length === 1 && q.origin === 'blocked'
+          && t.state === 'notDispatched' && t.issue === 'guard_blocked' && t.terminal === false && !t.usage
+          && events.get(q.seq).purpose === q.purpose && events.get(q.seq).step === q.step && events.get(q.seq).runId === q.run
+          && block.request === q.seq && block.attempt === t.seq && block.wire === q.wire && route.seq === q.wire
+          && block.stop === route.blocked && block.reason === route.reason && !route.header && !route.forwarded
+          && events.get(t.end).attemptId === t.id && events.get(q.wire).dispatchId === route.id
+          && row?.purpose === q.purpose && data?.state === 'failed' && data.inputs === undefined
+          && data.content === '' && data.reasoning_content === '' && Array.isArray(data.tools) && !data.tools.length) {
+          result.skipped.push({ q: q.q, why: 'blocked', ...block });
+          continue;
+        }
+      }
       const why = q.tries.length !== 1 ? 'attempt' : inspect(q, q.tries[0]);
       if (why) result.skipped.push({ q: q.q, why });
       else {
