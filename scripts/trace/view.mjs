@@ -13,6 +13,8 @@ import { wholeReadBody } from './local-read-receipt.mjs';
 import { localSourceEvidence } from './local-source-evidence.mjs';
 import { localReceiptAudit } from './local-receipt-audit.mjs';
 import { localSummaryClaims } from './local-summary-claims.mjs';
+import { localWriteChecks } from './local-write-checks.mjs';
+import { textToolSignal } from './local-text-tools.mjs';
 import { localReadCounts } from './local-read-counts.mjs';
 import { localCitations } from './local-citations.mjs';
 import { localInputHistory, inputHistoryRange } from './local-input-history.mjs';
@@ -81,9 +83,9 @@ export function page(frame) {
   const engine = source('./diagnose.mjs').replace(/^export function (diagnose|confirmedLocalStops)\(/gm, 'function $1(');
   if (/^\s*(import|export)\s/m.test(engine)) throw new Error('ANALYSER_NOT_STANDALONE');
   const picker = frame == null;
-  const js = ('"use strict";\n' + engine + '\n' + (frame?.local ? localMatches.toString() + '\n' + literalPath.toString() + '\n' + identifierLeads.toString() + '\n' + historicalReasoning.toString() + '\n' + wholeReadBody.toString() + '\n' + localRevisions.toString() + '\n' + localTables.toString() + '\n' + localCitations.toString() + '\n' + localSplits.toString() + '\n' + localSplitTrail.toString() + '\n' + localInputHistory.toString() + '\n' + inputHistoryRange.toString() + '\n' + localReadDestinations.toString() + '\n' + readDestinationRange.toString() + '\n' + localReadCounts.toString() + '\n' + localSummaryClaims.toString() + '\n' + localSourceEvidence.toString() + '\n' + localReceiptAudit.toString() + '\n' + toolGuidance.toString() + '\n' : '') + mount.toString() + '\n' + (picker
+  const js = ('"use strict";\n' + engine + '\n' + (frame?.local ? localMatches.toString() + '\n' + literalPath.toString() + '\n' + identifierLeads.toString() + '\n' + historicalReasoning.toString() + '\n' + wholeReadBody.toString() + '\n' + localRevisions.toString() + '\n' + localTables.toString() + '\n' + localCitations.toString() + '\n' + localSplits.toString() + '\n' + localSplitTrail.toString() + '\n' + localInputHistory.toString() + '\n' + inputHistoryRange.toString() + '\n' + localReadDestinations.toString() + '\n' + readDestinationRange.toString() + '\n' + localReadCounts.toString() + '\n' + localSummaryClaims.toString() + '\n' + localSourceEvidence.toString() + '\n' + localWriteChecks.toString() + '\n' + textToolSignal.toString() + '\n' + localReceiptAudit.toString() + '\n' + toolGuidance.toString() + '\n' : '') + mount.toString() + '\n' + (picker
     ? portableFormat.toString() + '\n' + chooseFile.toString() + '\nchooseFile(mount,diagnose,portableFormat());\n'
-    : unpackPacket.toString() + '\nmount(unpackPacket(),diagnose,typeof localMatches === "function" ? localMatches : null,typeof literalPath === "function" ? literalPath : null,typeof identifierLeads === "function" ? identifierLeads : null,typeof historicalReasoning === "function" ? historicalReasoning : null,typeof localRevisions === "function" ? localRevisions : null,typeof localTables === "function" ? {tables:localTables,citations:localCitations,splits:localSplits,trail:localSplitTrail,guidance:toolGuidance,history:localInputHistory,range:inputHistoryRange,destinations:localReadDestinations,readRange:readDestinationRange,readCounts:localReadCounts,claims:localSummaryClaims,audit:localReceiptAudit,evidence:localSourceEvidence} : null);\n'
+    : unpackPacket.toString() + '\nmount(unpackPacket(),diagnose,typeof localMatches === "function" ? localMatches : null,typeof literalPath === "function" ? literalPath : null,typeof identifierLeads === "function" ? identifierLeads : null,typeof historicalReasoning === "function" ? historicalReasoning : null,typeof localRevisions === "function" ? localRevisions : null,typeof localTables === "function" ? {tables:localTables,citations:localCitations,splits:localSplits,trail:localSplitTrail,guidance:toolGuidance,history:localInputHistory,range:inputHistoryRange,destinations:localReadDestinations,readRange:readDestinationRange,readCounts:localReadCounts,claims:localSummaryClaims,audit:localReceiptAudit,evidence:localSourceEvidence,writes:localWriteChecks,textToolSignal} : null);\n'
   )).replaceAll('\r\n', '\n');
   const css = source('./viewer.css');
   if (/<\/script/i.test(js) || /<\/style/i.test(css)) throw new Error('INVALID_LOCAL_UI_SOURCE');
@@ -119,7 +121,7 @@ ${frame?.local ? `<details id="follow" class="expand">
   <summary>追踪原文中的一个词　·　输入、推理、正文和工具</summary>
   <form id="locate" autocomplete="off">
     <input id="literal" type="search" maxlength="256" aria-label="原文关键词" placeholder="输入编号、路径或原句" required autocomplete="off" spellcheck="false">
-    <button>逐次查找</button><button type="reset">清除</button><button type="button" id="scan-ids">查找输入中未见的编号</button><button type="button" id="scan-history">查找历史推理保留的旧编号</button><button type="button" id="scan-revisions">比较文件的两次写入</button><button type="button" id="scan-materials">核对表格、引用和摘要切口</button>
+    <button>逐次查找</button><button type="reset">清除</button><button type="button" id="scan-ids">查找输入中未见的编号</button><button type="button" id="scan-history">查找历史推理保留的旧编号</button><button type="button" id="scan-revisions">比较文件的两次写入</button><button type="button" id="scan-materials">核对表格、引用和摘要切口</button><button type="button" id="scan-deliveries">核对交付和读回</button>
   </form>
   <p>区分大小写。仅检索已揭示的消息文本、工具定义、参数及模型返回。短语按字面、不重叠计数。每字段至多摘两处，每栏至多十二处。旧消息和回执可能重复携带同一个词。未录与未命中分开显示。</p>
   <div id="id-leads" role="status"></div><div id="local-count" role="status"></div><div id="local-path"></div><div id="local-rows"></div>

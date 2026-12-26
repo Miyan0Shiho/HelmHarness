@@ -112,6 +112,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     forwarded_input_changed: '转发输入变化，原因未记录', forwarding_conflict: '转发声明与实测不符',
     sdk_message_count_changed: 'SDK 消息条数变化', instruction_render: '运行指令', request_instructions: '请求指令',
     summary_segment: '摘要分段', journal_position: '历史位置和版本一致', outside_recording: '早于本次录制', summary_slot: '仅知摘要位置',
+    closing_reminder: '工具阶段结束提示', write_receipt_guide: '已核对的写入回执',
     supplemented_read: '工具回执另附历史摘录', source_guide: '历史来源提示',
     read_progress_guide: '重复读取提示', final_report_guide: '最后一步的交接提示', continuation_guide: '继续当前任务的提示', current_user: '本次任务的原始用户指令',
     summary_envelope: '已安装摘要与封装版本一致', hook_tail: 'Hook 附加', unique_version: '唯一匹配版本',
@@ -213,6 +214,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         wrap(4, '04', '分项用量', '派发 · Token · 未决项', '', meterOverview),
         ...(frame.local && privateChecks ? [wrap(5, '05', '材料核对', '表格 · 计数 · 原始卷号', '', materialOverview)] : []),
         ...(frame.local && privateChecks?.history ? [wrap(6, '06', '输入复用', '重复消息 · 工具正文 · 缓存', '', historyOverview)] : []),
+        ...(frame.local && privateChecks?.writes ? [wrap(7, '07', '交付核验', '写入 · 读回 · 交接证据', '', receiptOverview)] : []),
       ],
       q: report.requests.map(q => {
         const a = q.tries.at(-1);
@@ -503,10 +505,43 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     $('scan-ids').onclick = showLeads;
     $('scan-history').onclick = showCarriedIds;
     $('scan-materials').onclick = () => { $('follow').open = false; go('w', 5); };
+    if ($('scan-deliveries')) $('scan-deliveries').onclick = () => { $('follow').open = false; go('w', 7); };
     $('scan-revisions').onclick = () => { $('follow').open = false; go('w', 2); };
     $('locate').onsubmit = event => { event.preventDefault(); literal = $('literal').value; showLiteral(); };
     $('locate').onreset = () => { autoLiteral = false; literal = ''; $('id-leads').replaceChildren(); showLiteral(); };
     $('literal').oninput = () => { autoLiteral = false; if (literal) { literal = ''; showLiteral(); } };
+  }
+  function original(part, text) {
+    const node = pre(text);
+    node.dataset.original = part;
+    return node;
+  }
+  function showOriginal(part, start, length) {
+    if (selected.tab !== 'q' || !frame.local || !/^(?:[rc]|[tm][1-9]\d{0,4})$/.test(part)) return false;
+    const nodes = doc.querySelectorAll('[data-original="' + part + '"]');
+    if (nodes.length !== 1) return false; // An attempt or input must be unambiguous.
+    const node = nodes[0], text = node.textContent, stop = start + length;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length)
+      || start < 0 || length < 1 || length > 512 || stop > text.length) return false;
+    const inside = i => /[\ud800-\udbff]/.test(text[i-1]) && /[\udc00-\udfff]/.test(text[i]);
+    if (inside(start) || inside(stop)) return false;
+    for (const prior of doc.querySelectorAll('[data-original] mark')) prior.replaceWith(prior.textContent);
+    const mark = e('mark', 'original-hit', text.slice(start,stop));
+    node.replaceChildren(text.slice(0,start),mark,text.slice(stop));
+    for (let parent = node.closest('details'); parent; parent = parent.parentNode.closest('details')) parent.open = true;
+    const hash = '#' + (mode === 'walk' ? 'at' + report.through + '-' : '') + 'q' + selected.key
+      + '-' + part + '-' + start + '-' + length;
+    if (!frame.stepwise) {
+      try { history.replaceState(null, '', hash); } catch { /* Optional for local files. */ }
+    }
+    mark.scrollIntoView({ block:'center', inline:'nearest' });
+    return true;
+  }
+  function toolLike(end, saved) {
+    const f = end?.fields;
+    if (end?.kind !== 'provider.finished' || end.purpose !== 'answer' || !saved
+      || f.slotsTruncated !== false || !Array.isArray(f.slots) || f.slots.length || saved.tools?.length !== 0) return;
+    return privateChecks?.textToolSignal?.(saved.content, f.slots.length);
   }
   function localInputView(input) {
     const why = { nontext: '含图片或非文本块', size: '超过录制限额', format: '格式无法核对' };
@@ -521,7 +556,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         advice.memoryMissing.length ? p('记忆模板　' + advice.memoryMissing.join('、')) : null,
         p('依据系统消息中的固定文本和本次工具清单。无法证明文字来源、是否满足使用条件或是否实际调用。')) : null,
       p('下列回执来自本次已有的历史。确认本轮提案是否实际执行，请核对工具动作和后续请求。'),
-      ...receipts.map(m => details('工具回执　' + m.tool_call_id, pre(m.content))),
+      ...receipts.map(m => details('工具回执　' + m.tool_call_id, original('m' + (request.messages.indexOf(m) + 1), m.content))),
+      details('逐条查看系统、用户与助手正文', ...request.messages.flatMap((m,i) =>
+        m.role !== 'tool' && typeof m.content === 'string' && m.content
+          ? [details('消息 ' + (i+1) + '　' + tr(m.role), original('m' + (i+1), m.content))] : [])),
       details('完整请求体 · 按字段排版', pre(JSON.stringify(request, null, 2))),
       details('原始 JSON 字符串', pre(input.body)));
   }
@@ -561,18 +599,22 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     if (!saved) return null;
     const partial = !end.fields.validTerminal || end.fields.finish === 'length';
     const thought = saved.reasoning_content;
+    const textProposal = toolLike(end,saved);
     const transcript = details('DeepSeek 思考原文　·　' + fmt(thought.length) + ' 字符',
-      thought ? pre(thought) : p('本次未收到 reasoning_content 文本片段。'));
+      thought ? original('r',thought) : p('本次未收到 reasoning_content 文本片段。'));
     transcript.open = !!thought;
-    const response = pre(saved.content);
+    const response = original('c',saved.content);
     return e('section', 'model-output',
       partial ? p('本次输出不完整。这里只展示已经收到的片段。') : null,
+      textProposal ? box('疑似把工具调用写成了正文',
+        row(tag(textProposal.state === 'complete' ? '整段符合调用格式' : '可能只有片段','amber'),
+          '未见结构化工具槽。请核对动作和文件变更，不能把这段文字当成执行结果。')) : null,
       summaryClaims(end, saved, response),
       transcript,
       ...(saved.inputs ?? []).map(localInputView),
       saved.content ? el(h(end.purpose === 'summary' ? '摘要生成正文' : '对外正文'), response) : p('本次没有对外正文。'),
-      ...saved.tools.map(slot => el(h('工具槽 ' + slot.index + '　·　' + val(slot.name, '名称未收到')),
-        slot.arguments ? pre(slot.arguments) : p('未收到参数。'))),
+      ...saved.tools.map((slot,i) => el(h('工具槽 ' + slot.index + '　·　' + val(slot.name, '名称未收到')),
+        slot.arguments ? original('t'+(i+1),slot.arguments) : p('未收到参数。'))),
       saved.tools.length ? p('工具槽只反映接口输出。实际审批、执行与文件变化请核对动作记录。') : null);
   }
   function showRecording() {
@@ -654,7 +696,24 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       if (end?.purpose === 'summary') info.push(p('摘要已截断，无法用作新检查点。'));
     }
     const local = localOutput(a);
-    if (local) info.push(local);
+    if (local) {
+      if (a.end) {
+        const saved = frame.local[a.end];
+        const parts = [
+          ['r', '思考原文', saved.reasoning_content], ['c', '输出正文', saved.content],
+          ...saved.tools.map((s,j) => ['t' + (j+1), '工具槽 ' + s.index, s.arguments]),
+        ].filter(item => item[2]);
+        if (parts.length && doc && selected.tab === 'q') info.push(row(...parts.slice(0,10).map(([part,label,value]) =>
+          btn(label, () => {
+            if (!showOriginal(part,0,value.codePointAt(0) > 65535 ? 2 : 1)) {
+              const hit = local.querySelector('[data-original="' + part + '"]');
+              if (hit?.closest('details')) hit.closest('details').open = true;
+              hit?.scrollIntoView({ block:'center' });
+            }
+          },'link'))));
+      }
+      info.push(local);
+    }
     else if (a.end && s.opaqueChars > 0) info.push(p('本次导出只含推理计数与长度，没有附带模型返回的思考原文。'));
     if (a.reports.length) info.push(line('用量上报', row(a.reports.map(link), '同一次尝试只结算一次')));
     if (a.unverifiedBlock) info.push(p('底层标为未派发，拦截证据不完整或相互矛盾。保留在未核销列表中。'));
@@ -848,6 +907,15 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       budget.length ? box('输入预算 · 本地估算', ...budget.map(b => el(
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
         b.reportOnly ? line('最后一步', row(tag('只生成交接'), '本次预算不含工具。交接正文不能证明任务完成。')) : null,
+        ...[[b.writeReceipts,'write_receipt_guide'],[b.closingReminder,'closing_reminder']].map(([notice,kind]) => {
+          if (!notice) return null;
+          const found = q.inputs.find(m => m.kind === kind && m.source === b.seq);
+          return line(tr(kind),row(tag(found ? '消息 ' + found.position + ' 与记录一致' :
+            notice.state === 'no_room' ? '空间不足' : '未核对',found ? '' : 'amber'),
+            fmt(notice.tokens) + ' 个估算 Token',
+            frame.local && kind === 'write_receipt_guide' && privateChecks?.writes
+              ? btn('交付核验', () => go('w', 7), 'link') : null));
+        }),
         evidenceView(b, q),
         b.readProgress ? line('上一组读取', row(
           tag(({ new: '新观测', changed: '版本变化', repeat: '全部重复', boundary: '操作或证据边界',
@@ -1458,6 +1526,117 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       $('follow').scrollIntoView({ block: 'start' });
     }, 'link');
   }
+  // Reconstruct historical reads from the same strict whole-file checks as
+  // the input history. A later request can include the original receipt, a
+  // different read or no receipt at all. A summary is never a raw receipt.
+  function runReads(rows) {
+    const history = privateChecks.history(rows, report, current);
+    const routes = privateChecks.destinations(history, privateChecks.splits(rows, report, current, true), report, current);
+    const counts = privateChecks.readCounts(routes, history, rows, report, current);
+    if (counts.incomplete) return empty('缺少可核对的输入或动作，无法分轮比较。');
+    const bySource = new Map(counts.checks.map(c => [c.source, c]));
+    const recordings = new Map(rows.map(r => [r.seq, r.saved]));
+    const packets = new Map(history.records.map(r => [r.q, r]));
+    const groups = new Map();
+    let seen = 0;
+    for (const d of routes.reads) {
+      const proof = bySource.get(d.source), src = packets.get(d.origin), a = report.actions[d.action - 1];
+      if (!proof || !src || !a?.run) continue;
+      const proposals = recordings.get(src.end)?.tools?.filter(t => t.index === proof.slot);
+      if (proposals?.length !== 1) continue;
+      let path;
+      try { path = JSON.parse(proposals[0].arguments).path.replace(/^\.[\\/]/, '').replaceAll('\\', '/'); }
+      catch { continue; }
+      if (++seen > 2048) return empty('本页完整读取较多，请缩小回看范围。');
+      if (!groups.has(a.run)) groups.set(a.run, new Map());
+      const paths = groups.get(a.run);
+      if (!paths.has(path)) paths.set(path, []);
+      paths.get(path).push({ ...d, replay:src.replay });
+    }
+    const list = [];
+    const last = new Map();
+    for (const q of report.requests) if (q.purpose === 'answer') last.set(q.run,q.q);
+    for (const [i,run] of report.runs.entries()) {
+      const paths = groups.get(run.run);
+      if (!paths?.size) continue;
+      const n = last.get(run.run), end = packets.get(n);
+      const positions = new Map(end?.receipts.map(m => [m.receipt, m.position]));
+      const files = [];
+      for (const [path,reads] of paths) {
+        const pos = reads.map(d => positions.get(d.source)).filter(Boolean);
+        const visible = !end ? tag('末次输入未核验','amber')
+          : pos.length ? tag('末次带回 · 消息 ' + pos.join('、')) : tag('末次未定位到这批回执','amber');
+        const entries = reads.map(d => row(qLink(d.origin), d.replay ? tag('回放') : null,
+          actionLink(report.actions[d.action - 1]), '回执',link(d.source),
+          d.answer ? row('交给主答',qLink(d.answer.q)) : null,
+          d.summary ? row('交给摘要',qLink(d.summary.first)) : null));
+        files.push(details(row(e('b','',path),tag('完整读过 ' + reads.length + ' 次'),visible),...entries));
+      }
+      const group = details(row(e('b','','第 ' + (i+1) + ' 轮'),'可查 ' + paths.size + ' 份'),
+        row('本轮最后一份主答输入',qLink(n),end?.replay ? tag('回放') : null),...files);
+      list.push(group);
+    }
+    if (!list.length) return empty('此范围内还没有能同时核对到执行、完整回执和后续输入的文件。');
+    list.at(-1).open = true;
+    return e('div','run-reads',...list);
+  }
+  function receiptOverview() {
+    const rows = pastRows(revealedAttempts());
+    const audit = privateChecks.writes(rows, report, current);
+    const signals = rows.flatMap(r => {
+      const signal = toolLike(lookup.get(r.seq), r.saved);
+      return signal ? [row(r.tab === 'q' ? qLink(r.key) : link(r.seq),
+        tag(signal.state === 'complete' ? '正文形似工具调用' : '正文形似未结束的工具调用', 'amber'),
+        '未见结构化工具槽。请核实动作记录。')] : [];
+    });
+    const checked = audit.checks.filter(c => c.state === 'matched').length;
+    const states = { matched:'完整读回一致', unread:'未见后续可比读取', mismatch:'版本冲突',
+      overwritten:'已有后续版本', unverified:'证据不足' };
+    const via = item => row(qLink(item.q), link(item.wire),
+      tag(item.boundary === 'forwarded' ? '已转交' : 'SDK 派发'),
+      item.replay ? tag('回放') : null, '消息 ' + item.position);
+    const effects = report.budgets.filter(b => b.writeReceipts && b.q);
+    const expand = btn('核对本轮读过的文件', () => expand.replaceWith(runReads(rows)), 'link');
+    return [
+      title('07  /  本机私密记录', '交付核验'),
+      p('从写入提案追到真实变更、读回和下次请求。版本相同只能说明读到的字节一致。判断结论对错仍要核对原件和当时的约束。'),
+      fields([['写入动作', fmt(audit.checks.length)],['读回一致且未见覆盖',fmt(checked)],
+        ['被拒',fmt(audit.denied)],['其他未执行或嵌套',fmt(audit.skipped)]]),
+      audit.incomplete ? p(audit.limited ? '核对超过本机上限，仅展示已确认的部分。'
+        : '有未能核对的输入或记录缺口。空白处不能说明该动作没有发生。') : null,
+      box('本轮读过，末次还在吗', p('按运行分组。仅列可核对的全文读取及其后续输入。末次找不到这次回执，也可能有摘要、其他版本或不同来源。'),expand),
+      signals.length ? box('没有工具槽的调用样式正文', ...signals,
+        p('这里只检查接收到的正文外形，示例文本也可能匹配。没有把这些文字当作工具提案或执行结果。')) : null,
+      effects.length ? box('较早写入的凭据何时重新出现', ...effects.map(b => {
+        const dest = report.requests[b.q - 1]?.inputs.find(m => m.kind === 'write_receipt_guide' && m.source === b.seq);
+        const w = b.writeReceipts;
+        return row(qLink(b.q), link(b.seq), tag(dest ? '消息 ' + dest.position + ' 已核对' :
+          w.state === 'no_room' ? '空间不足，未附上' : '仅见投影', dest ? '' : 'amber'),
+          '历史位置按写入 → 读回排列', (Array.isArray(w.pairs) ? w.pairs : []).slice(0,8)
+            .filter(pair => Array.isArray(pair) && pair.length === 2 && pair.every(Number.isSafeInteger))
+            .map(pair => tag(pair[1] + ' → ' + pair[0])));
+      }), p('历史位置从 0 开始。消息编号从 1 开始。提示送达不能证明模型采纳。')) : null,
+      ...audit.checks.map(c => {
+        const w = report.actions[c.w - 1], r = c.r && report.actions[c.r - 1];
+        return box(c.path ?? ('写入动作 A' + c.w),
+          row(tag(states[c.state], c.state === 'mismatch' ? 'red' : c.state === 'matched' ? '' : 'amber'),
+            c.path ? btn('查找文件名', () => {
+              $('follow').open = true;
+              locateHit(c.path, report.requests[c.q - 1]?.tries.at(-1)?.end);
+              $('follow').scrollIntoView({ block:'start' });
+            }, 'link') : null),
+          line('写入', row(qLink(c.q), w ? actionLink(w) : null, '变更或入口', link(c.seq), '回执', link(c.write))),
+          r ? line('读回', row(qLink(r.originQ), actionLink(r), '回执', link(c.read))) : null,
+          c.answer ? line('交给主答',via(c.answer)) : null,
+          c.summary ? line('交给摘要',row(qLink(c.summary.first),
+            c.summary.last !== c.summary.first ? qLink(c.summary.last) : null,'无法据此判断摘要是否保留原意')) : null,
+          c.guide ? line('核验提醒',row(via(c.guide),'预算',link(c.guide.seq))) : null,
+          !c.answer && !c.summary && r ? p('没有足够输入证据说明这次读回交给了哪一轮。') : null,
+          horizon([['写入',c.write],['读回',c.read],['收到主答输入',c.answer?.wire]]));
+      }),
+      !audit.checks.length ? empty('当前范围没有可单独核对的写入。') : null,
+    ];
+  }
   function materialOverview() {
     const items = pastRows(revealedAttempts());
     const counts = privateChecks.tables(items, report, current);
@@ -1913,6 +2092,22 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     return true;
   }
   function openLocation() {
+    // Private deep links carry numeric coordinates only, never a search literal.
+    const focus = frame.local && /^#(?:at([0-9]{1,16})-)?q([1-9][0-9]{0,6})-(r|c|[tm][1-9]\d{0,4})-(\d{1,8})-([1-9]\d{0,2})$/.exec(location.hash);
+    if (focus) {
+      const target = { tab:'q', key:focus[2] };
+      if (focus[1]) {
+        if (!atEvent(Number(focus[1]),target)) {
+          reveal(0,null,true,0);
+          $('boundary').textContent = '这个事件不在本页。已停在开头。';
+          return;
+        }
+      } else reveal(all.length,target,false);
+      if (selected.key !== focus[2] || !showOriginal(focus[3], Number(focus[4]), Number(focus[5]))) {
+        $('boundary').textContent += '　原文位置不可用或有多个候选，请核对所选请求。';
+      }
+      return;
+    }
     const scope = frame.local && /^#(?:at([0-9]{1,16})-)?w6-([0-9]{1,6})-([0-9]{1,6})$/.exec(location.hash);
     if (scope) {
       const target = { tab: 'w', key: '6', range: scope.slice(2) };

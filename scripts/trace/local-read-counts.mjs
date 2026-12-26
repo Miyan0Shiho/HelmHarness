@@ -159,7 +159,7 @@ export function localReadCounts(routes, history, rows, report, current) {
     const printed = a.read.headerMode === 'physical' ? physical : a.read.lines;
     const near = [];
     if (printed !== physical) for (const n of [...returns].sort((a, b) => a - b)) locate(path, physical, printed, n, near);
-    checks.push({ source: d.source, physical, printed, lf, blank, near });
+    checks.push({ source: d.source, slot: slot.index, physical, printed, lf, blank, near });
   }
   try {
     for (const e of current) if (e.traceSeq <= report.through) {
