@@ -35,6 +35,7 @@ function signal() {
 
 export interface Timing {
   mode: 'metadata' | 'off';
+  observe?(phase: 'submit' | 'idle' | 'scan' | 'scanned' | 'audit' | 'audited'): void;
   durationMs: number;
   exportMs: number;
   rows: number;
@@ -65,6 +66,7 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
       const provider: Provider = {
         id: 'offline-copy-visible',
         async *stream(request) {
+          timing?.observe?.('scan');
           const summary = request.tools.length === 0;
           if (!summary) step++;
           const text = request.messages.map(m => m.role === 'assistant'
@@ -87,6 +89,7 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
             clipped: text.split('[result truncated]').length - 1, observedSteers: instructions,
           });
           let content = [...markers, ...instructions.map(n => 'REVISION_' + n)].join(' ');
+          timing?.observe?.('scanned');
           const calls: ToolCall[] = [];
           if (!summary && step < steps) {
             if (steering.includes(step)) {
@@ -144,6 +147,7 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
           queueSignals.push(ready);
           setImmediate(() => ready.resolve());
         }) : undefined;
+        timing?.observe?.('submit');
         const started = performance.now();
         const first = await service.submit(submit);
         const until = Date.now() + 30_000;
@@ -170,6 +174,7 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
         unsubscribe?.();
         if (timing) {
           timing.durationMs = performance.now() - started;
+          timing.observe?.('idle');
           const beginExport = performance.now();
           const bundle = await service.exportTrace({ sessionId });
           timing.exported = Buffer.byteLength(JSON.stringify(bundle));
@@ -184,6 +189,7 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
           timing.wal = bytes('-wal');
           timing.shm = bytes('-shm');
         }
+        timing?.observe?.('audit');
         const count = requests.length;
         const duplicate = await service.submit(submit);
         assert(duplicate.duplicate && duplicate.run.runId === first.run.runId && requests.length === count);
@@ -242,6 +248,7 @@ export async function run(placement: 'first' | 'last', maxResult?: number, repor
             requests, approvals, errors, commands, events: events.map(x => x.event.type),
             reports: approvedPaths.map(p => readFileSync(join(workspace, p), 'utf8')),
           })).digest('hex');
+          timing.observe?.('audited');
           return { steps: step, requests: count, compactions: summaries.length, approvals, reports: reports.length };
         }
         const branch = await service.forkSession({ sessionId, title: 'Read-only history fork' });
