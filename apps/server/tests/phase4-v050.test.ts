@@ -11,7 +11,7 @@ import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
 import { TaskLog, stripAnsi } from '../src/tools/task-log.ts';
 import { buildSessionObservability } from '../src/observability/collector.ts';
-import { runDocWorker } from '../src/files/worker.ts';
+import { documentPythonCommand, runDocWorker } from '../src/files/worker.ts';
 
 const dirs: string[] = [];
 function tempDir(prefix: string): string {
@@ -158,7 +158,8 @@ test('Phase 4: doc_worker generates CJK + XML-escaped PDF and reads leading-slas
 
   // Build an XLSX with leading-slash Target="/xl/worksheets/sheet1.xml" (Excel/LibreOffice style)
   const xlsxOut = join(ws, 'leading-slash.xlsx');
-  execFileSync('python3', ['-c', `
+  const python = documentPythonCommand(ws);
+  execFileSync(python.file, [...python.args, '-c', `
 import zipfile, sys
 with zipfile.ZipFile(sys.argv[1], 'w') as z:
     z.writestr('xl/workbook.xml', '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sales" sheetId="1" r:id="rId1"/></sheets></workbook>')

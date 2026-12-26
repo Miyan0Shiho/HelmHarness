@@ -1,17 +1,60 @@
 import { spawn } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { programFiles, stopWindowsProcessTree, systemDirectory } from '../execution/host-process.ts';
 import { executionEnvironment } from '../execution/policy.ts';
 import { FileProcessingError } from './types.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = join(HERE, 'doc_worker.py');
 const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
+// Snapshot host choices at import, before the CLI loads project settings.
+const configuredPython = process.env.HELMHARNESS_PYTHON;
+const localAppData = process.env.LOCALAPPDATA;
 
 export interface WorkerCallOptions {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly disableDeps?: readonly string[];
+  readonly workspace?: string;
+}
+
+function outsideWorkspace(path: string, roots: readonly string[]): boolean {
+  return roots.every(root => {
+    const rel = relative(root, path);
+    return rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel);
+  });
+}
+
+function workerRoots(workspace?: string): string[] {
+  return [process.cwd(), resolve(HERE, '../../../..'), ...(workspace ? [realpathSync(workspace)] : [])];
+}
+
+/** Never launch a Windows Store alias, a relative executable or a Python
+ * found by searching the workspace. The host can pin a separate interpreter. */
+export function documentPythonCommand(workspace?: string): { file: string; args: string[] } {
+  if (process.platform !== 'win32' && configuredPython === undefined) return { file: 'python3', args: [] };
+  const roots = workerRoots(workspace);
+  const candidates = configuredPython !== undefined ? [configuredPython] : [
+    join(systemDirectory, '..', 'py.exe'),
+    ...(localAppData ? [join(localAppData, 'Programs', 'Python', 'Launcher', 'py.exe')] : []),
+    join(programFiles, 'Python', 'python.exe'),
+  ];
+  for (const candidate of candidates) {
+    if (!isAbsolute(candidate) || !outsideWorkspace(resolve(candidate), roots)) continue;
+    if (process.platform === 'win32' && (!/^[a-z]:[\\/].*\.exe$/iu.test(candidate)
+      || /[\\/]Microsoft[\\/]WindowsApps[\\/]/iu.test(candidate))) continue;
+    try {
+      const file = realpathSync(candidate);
+      if (!outsideWorkspace(file, roots) || !statSync(file).isFile()) continue;
+      const args = /[\\/]py\.exe$/iu.test(file) ? ['-3'] : [];
+      if (process.platform === 'win32') args.push('-I', '-X', 'utf8');
+      return { file: process.platform === 'win32' ? file : candidate, args };
+    } catch { /* absent installation or an unavailable Store alias */ }
+  }
+  throw new FileProcessingError('MISSING_DEPENDENCY',
+    'Python 3 is required. Set HELMHARNESS_PYTHON to a trusted absolute interpreter path outside the workspace.', 501);
 }
 
 export async function runDocWorker<T = Record<string, unknown>>(
@@ -29,20 +72,32 @@ export async function runDocWorker<T = Record<string, unknown>>(
       env['HELMHARNESS_DISABLE_DEPS'] = options.disableDeps.join(',');
     }
 
-    const child = spawn('python3', [WORKER_SCRIPT], {
+    const python = documentPythonCommand(options.workspace);
+    if (process.platform === 'win32') {
+      const roots = workerRoots(options.workspace);
+      env.PATH = (env.PATH ?? '').split(';').filter(entry => {
+        if (!/^[a-z]:[\\/]/iu.test(entry) || !outsideWorkspace(entry, roots)) return false;
+        try { return outsideWorkspace(realpathSync(entry), roots); } catch { return false; }
+      }).join(';');
+      env.ProgramFiles = programFiles;
+    }
+    const child = spawn(python.file, [...python.args, WORKER_SCRIPT], {
       env,
+      ...(process.platform === 'win32' ? { cwd: systemDirectory } : {}),
+      windowsHide: true,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
     const killGroup = (): void => {
-      if (child.pid !== undefined && process.platform !== 'win32') {
+      if (process.platform === 'win32') return stopWindowsProcessTree(child);
+      if (child.pid !== undefined) {
         try { process.kill(-child.pid, 'SIGKILL'); } catch { /* ignore */ }
       }
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
     };
 
-    let stdout = '';
+    const stdout: Buffer[] = [];
     let stderr = '';
     let stdoutBytes = 0;
     let settled = false;
@@ -70,7 +125,7 @@ export async function runDocWorker<T = Record<string, unknown>>(
       if (stdoutBytes >= MAX_STDOUT_BYTES) return;
       const slice = chunk.subarray(0, MAX_STDOUT_BYTES - stdoutBytes);
       stdoutBytes += slice.byteLength;
-      stdout += slice.toString('utf8');
+      stdout.push(slice);
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
@@ -78,12 +133,12 @@ export async function runDocWorker<T = Record<string, unknown>>(
     });
 
     child.on('error', err => {
-      done(() => reject(new FileProcessingError('MISSING_DEPENDENCY', `Failed to launch python3 document worker: ${err.message}`, 500)));
+      done(() => reject(new FileProcessingError('MISSING_DEPENDENCY', `Failed to launch Python 3 document worker: ${err.message}`, 500)));
     });
 
     child.on('close', code => {
       done(() => {
-        const trimmed = stdout.trim();
+        const trimmed = Buffer.concat(stdout).toString('utf8').trim();
         if (trimmed === '') {
           reject(new FileProcessingError(
             'WORKER_FAILED',
@@ -112,9 +167,8 @@ export async function runDocWorker<T = Record<string, unknown>>(
       });
     });
 
-    try {
-      child.stdin.write(JSON.stringify(request));
-      child.stdin.end();
-    } catch { /* child exited early */ }
+    // A failed launch or cancellation can close the read end during a write.
+    child.stdin.on('error', () => { /* process error/close determines the result */ });
+    child.stdin.end(JSON.stringify(request));
   });
 }

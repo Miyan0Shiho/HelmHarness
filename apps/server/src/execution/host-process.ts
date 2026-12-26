@@ -7,7 +7,7 @@ function hostRoot(value: string | undefined, fallback: string): string {
   return value && /^[a-z]:[\\/]/iu.test(value) ? value : fallback;
 }
 
-const programFiles = hostRoot(process.env.ProgramW6432 ?? process.env.ProgramFiles, 'C:\\Program Files');
+export const programFiles = hostRoot(process.env.ProgramW6432 ?? process.env.ProgramFiles, 'C:\\Program Files');
 const systemRoot = hostRoot(process.env.SystemRoot, 'C:\\Windows');
 export const systemDirectory = win32.join(systemRoot, 'System32');
 export const hostGit = process.platform === 'win32' ? win32.join(programFiles, 'Git', 'cmd', 'git.exe') : 'git';
