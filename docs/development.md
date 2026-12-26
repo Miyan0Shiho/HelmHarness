@@ -184,12 +184,12 @@ pnpm trace:record --session session-01 --minutes 30 --include-inputs
 
 ```bash
 node scripts/eval/check-findings.mjs
-node --test scripts/eval/check-findings.test.mjs scripts/eval/release-*.test.mjs
+node --test scripts/eval/check-findings.test.mjs scripts/eval/check-replay-evidence.test.mjs scripts/eval/release-*.test.mjs
 node --test --test-concurrency=2 scripts/trace/local-*.test.mjs scripts/trace/reader.test.mjs
 node scripts/verification/trace-ui.ts
 ```
 
-先构建各包。第一条只核对[问题索引](work/v0.6.0-findings.json)中的版本、证据引用、计费序号与对照分组。已持有相应材料时才可另加 `--archives output/v06-source/official output/v06-field/official`，核查实际归档。另见[分段与交接对照](work/v0.6.0-ruff-review.md)、[长会话](work/v0.6.0-long-session.md)和[成本测试](work/v0.6.0-trace-cost.md)。上面的 UI 测试监听本机端口并使用受控响应。
+先构建各包。第一条只核对[问题索引](work/v0.6.0-findings.json)中的版本、证据引用、计费序号与对照分组。已持有相应材料时才可另加 `--archives output/v06-source/official output/v06-field/official`，核查实际归档。用 `node scripts/eval/check-replay-evidence.mjs --diagnostics 目录` 对本机 `trace:audit` 的 `captures/evidence` 重查每条提示在其事件号能否成立。对已有私密归档做逐次截断的用法见[分段与交接对照](work/v0.6.0-ruff-review.md)、[长会话](work/v0.6.0-long-session.md)和[成本测试](work/v0.6.0-trace-cost.md)。上面的 UI 测试监听本机端口并使用受控响应。
 
 ## 长流程与观测边界的离线核对
 
