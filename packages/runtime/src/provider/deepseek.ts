@@ -15,6 +15,7 @@ import type {
 } from '../domain/messages.js';
 import { base64DecodedBytes, renderToolContentText } from '../domain/tool-content.js';
 import type { ProtocolIssue, TransportObserver } from '../diagnostics.js';
+import { classifyTransportFailure } from '../ports/transport-failure.js';
 import { ProviderError, isAbortError } from '../domain/errors.js';
 import { assertAssistantMessage } from '../domain/assistant-turn.js';
 import {
@@ -220,7 +221,11 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
               observer.headers(response.status);
               return response;
             } catch (error) {
-              observer.failed(init?.signal?.aborted === true);
+              // The SDK also aborts its own signal on deadline. Keep that bit
+              // separate from an explicit cancellation by the caller.
+              try {
+                observer.failed(init?.signal?.aborted === true, classifyTransportFailure(error, options.signal.aborted));
+              } catch { /* A broken observer cannot replace the fetch rejection. */ }
               throw error;
             }
           },
