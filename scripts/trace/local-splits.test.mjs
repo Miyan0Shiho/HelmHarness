@@ -12,7 +12,8 @@ const intro = 'TOOL RESULT (ok):\n';
 
 // The first compaction sees an intact copy of the same tool result. A later
 // compaction splits it. The forwarded left input may shorten a preceding unit.
-function fixture({ value = body, at = prelude.length + 1, normalize = false, boundary = 'forwarded', role = 'tool' } = {}) {
+function fixture({ value = body, at = prelude.length + 1, extraCuts = [], normalize = false,
+  boundary = 'forwarded', role = 'tool' } = {}) {
   const events = [], rows = [], texts = new Map();
   let serial = 0;
   const id = () => 'h_' + (++serial).toString(16).padStart(32, '0');
@@ -94,12 +95,18 @@ function fixture({ value = body, at = prelude.length + 1, normalize = false, bou
   const current = plan(1, [{ origin: first, text: before, header: 'USER:\n' }, { origin: source, text: value, header }]);
   const cut = at + header.length;
   const left = request(current, 0, [[0, 0], [1, 0, cut]], normalize);
-  const right = request(current, 1, [[1, cut]]);
+  let position = cut;
+  const middle = extraCuts.map((next, i) => {
+    const start = position;
+    position = next + header.length;
+    return request(current, i + 1, [[1, start, position]]);
+  });
+  const right = request(current, 1 + middle.length, [[1, position]]);
   push('context.segment', { stage: 'shrink_check', shrinks: true }, current.scope);
   const data = { events, manifest: { through: events.at(-1).traceSeq, scope: 'session' },
     overview: { gaps: [], overall: {} }, evidence: [] };
   const run = through => localSplits(rows, diagnose(data, through), events);
-  return { run, events, data, rows, old, current, source, copy, whole, left, right, at, cut };
+  return { run, events, data, rows, old, current, source, copy, whole, left, middle, right, at, cut };
 }
 
 test('bind both summary requests to the same complete UTF-16 source and a separate prior copy', () => {
@@ -119,6 +126,40 @@ test('bind both summary requests to the same complete UTF-16 source and a separa
     assert.deepEqual(JSON.parse(JSON.stringify(standalone(rows, diagnose(data), events))), result);
     assert.doesNotMatch(JSON.stringify(result), /private|do-not-display|long-workspace|segment digest|summarize/);
   }
+});
+
+test('an earlier header and later tail must both be present before inspecting two interior pieces', () => {
+  for (const normalize of [false, true]) {
+    const f = fixture({ at: prelude.length, extraCuts: [prelude.length + 1, prelude.length + 10], normalize });
+    assert.deepEqual(f.run(f.middle[1].end.traceSeq).splits, []);
+    const result = f.run(f.right.end.traceSeq);
+    assert.equal(result.checked, 3);
+    assert.equal(result.skipped, 0);
+    assert.equal(result.splits.length, 1);
+    const [hit] = result.splits;
+    assert.equal(hit.left.q, 3);
+    assert.equal(hit.right.q, 4);
+    assert.equal(hit.left.text, '8');
+    assert.equal(hit.right.text, '12,CD202');
+    assert.equal(hit.coverage.first.seq, f.left.end.traceSeq);
+    assert.equal(hit.coverage.last.seq, f.right.end.traceSeq);
+    assert.equal(hit.coverage.count, 4);
+    assert.equal(hit.contentOffset, prelude.length + 1);
+    for (const row of f.rows.slice(1)) {
+      const inputs = row.saved.inputs;
+      delete row.saved.inputs;
+      assert.deepEqual(f.run().splits, []);
+      row.saved.inputs = inputs;
+    }
+    f.middle[1].spans[0].from[0]++;
+    assert.deepEqual(f.run().splits, []);
+  }
+});
+
+test('a token spanning three adjacent inputs cannot be attributed to a pair', () => {
+  const f = fixture({ extraCuts: [prelude.length + 2] });
+  assert.equal(f.run().checked, 2);
+  assert.deepEqual(f.run().splits, []);
 });
 
 test('re-anchor a normalized tail only when the reconstructed unit matches an intact copy exactly', () => {
