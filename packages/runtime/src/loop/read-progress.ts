@@ -79,6 +79,12 @@ interface Entry { path: string; position: number; shown: number | null; epoch: n
 type State = 'new' | 'changed' | 'repeat' | 'boundary' | 'steering' | 'capacity';
 export interface ReadDecision {
   readonly state: State;
+  readonly policy: Exclude<ReadPolicy,'off'>;
+  /** Reopened selections, counted once per key, even with sibling duplicates. */
+  readonly afterChange?: 'write' | 'version';
+  readonly reopened?: number;
+  /** Why a guide was selected, including a guide omitted for lack of space. */
+  readonly advice?: 'failures' | 'verify' | 'hidden' | 'visible';
   readonly total: number;
   readonly fresh: number;
   readonly repeated: number;
@@ -126,11 +132,12 @@ export class ReadProgress {
   private readonly versions = new Map<string, string>();
   private pending: readonly Reading[] = [];
   private epoch = 0;
+  private boundary: 'write' | 'version' = 'write';
   private matching = 0;
   private consecutive = 0;
   private guided = 0;
   private last: Pick<ReadDecision, 'state' | 'fresh' | 'repeated' | 'pairs' | 'firstRechecks'
-    | 'failedReads' | 'recentFailures' | 'readbacks'> | undefined;
+    | 'failedReads' | 'recentFailures' | 'readbacks' | 'afterChange' | 'reopened'> | undefined;
   private readonly checks: WriteChecks | undefined;
 
   constructor(private readonly policy: Exclude<ReadPolicy, 'off'>, contextual = true) {
@@ -172,6 +179,7 @@ export class ReadProgress {
       // Keep comparison stamps solely for an advisory after rechecking the
       // versions. A write always opens a new epoch for automatic stopping.
       this.epoch++;
+      this.boundary = 'write';
       this.pending = [];
       this.matching = this.consecutive = this.guided = 0;
       this.last = this.seen.size ? { state: 'boundary', fresh: 0, repeated: 0, pairs: [] } : undefined;
@@ -193,16 +201,17 @@ export class ReadProgress {
         if (versions.has(entry.path) && versions.get(entry.path) !== this.versions.get(entry.path)) this.seen.delete(key);
       }
       this.epoch++;
+      this.boundary = 'version';
       this.matching = this.consecutive = this.guided = 0;
     }
     const pairs: [number, number, number | null][] = [];
     const firstRechecks = new Set<string>();
-    let firstSinceWrite = false;
+    const reopened = new Set<string>();
     for (const r of reads) {
       const prior = this.seen.get(r.key);
       if (prior) {
         pairs.push([r.position, prior.position, prior.shown]);
-        if (prior.epoch !== this.epoch) firstSinceWrite = true;
+        if (prior.epoch !== this.epoch) reopened.add(r.key);
         if (prior.shown === null && !prior.rechecked) firstRechecks.add(r.key);
       }
     }
@@ -218,10 +227,11 @@ export class ReadProgress {
     // A large batch may have been absorbed by a summary before any answer
     // saw it. Rechecking that batch piecemeal deserves one chance per key,
     // even if it does not change the version. Never refresh that chance on a cut.
-    if (fresh || firstSinceWrite || firstRechecks.size) this.consecutive = this.guided = 0;
+    if (fresh || reopened.size || firstRechecks.size) this.consecutive = this.guided = 0;
     else this.consecutive++;
     this.pending = reads;
     this.last = { state: changed ? 'changed' : fresh ? 'new' : 'repeat', fresh, repeated: pairs.length, pairs,
+      ...(reopened.size ? { afterChange: this.boundary, reopened: reopened.size } : {}),
       ...(batch.readbacks.length ? { readbacks: batch.readbacks.slice(0, 32) } : {}),
       ...(firstRechecks.size ? { firstRechecks: firstRechecks.size } : {}) };
   }
@@ -239,22 +249,24 @@ export class ReadProgress {
       if (r.position < firstVisible) hidden++;
       else this.seen.get(r.key)!.shown = r.position;
     }
-    const stats = { ...this.last, total: this.pending.length, matching: this.matching,
+    const stats = { ...this.last, policy: this.policy, total: this.pending.length, matching: this.matching,
       consecutive: this.consecutive, guided: this.guided, hidden };
     // Evidence reminders do not add to the number of delivered stall warnings.
-    const hint = (this.last.recentFailures ?? 0) >= 2 ? unavailableGuide
-      : this.last.readbacks?.length ? verifyGuide : null;
+    const failed = (this.last.recentFailures ?? 0) >= 2;
+    const hint = failed ? unavailableGuide : this.last.readbacks?.length ? verifyGuide : null;
     if (!closing && hint && this.consecutive < 2) {
-      if (!fits(hint)) return { decision: { ...stats, action: 'no_room' } };
-      return { decision: { ...stats, action: 'guide' }, guide: hint };
+      const advice = failed ? 'failures' : 'verify';
+      if (!fits(hint)) return { decision: { ...stats, action: 'no_room', advice } };
+      return { decision: { ...stats, action: 'guide', advice }, guide: hint };
     }
     if (closing || this.matching < 2)
       return { decision: { ...stats, action: closing && this.stalled ? 'handoff' : 'observe' } };
     const missing = hidden > 0 || this.last.pairs.some(p => p[2] === null);
+    const advice = missing ? 'hidden' : 'visible';
     const notice = (missing ? hiddenGuide : visibleGuide)
       + (this.policy === 'guard' && this.consecutive >= 4 && this.guided >= 1 ? warning : '');
-    if (!fits(notice)) return { decision: { ...stats, action: 'no_room' } };
+    if (!fits(notice)) return { decision: { ...stats, action: 'no_room', advice } };
     this.guided++;
-    return { decision: { ...stats, action: 'guide' }, guide: notice };
+    return { decision: { ...stats, action: 'guide', advice }, guide: notice };
   }
 }

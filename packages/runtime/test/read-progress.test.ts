@@ -68,7 +68,8 @@ describe('versioned reads across groups', () => {
       .toMatchObject({ fresh: 1, repeated: 1, consecutive: 0, guided: 0 });
     expect(send(g, group(sample('x', { sha256: 'c'.repeat(64) })))?.decision.state).toBe('changed');
     expect(send(g, group('x'))?.decision.state).toBe('changed');
-    expect(send(g, group('z'))?.decision).toMatchObject({ state: 'repeat', consecutive: 0 });
+    expect(send(g, group('z'))?.decision).toMatchObject({ state: 'repeat', consecutive: 0,
+      afterChange:'version', reopened:1, policy:'guard' });
   });
 
   it('can advise across a write only after rechecking, preserving a fresh stopping epoch', () => {
@@ -81,10 +82,33 @@ describe('versioned reads across groups', () => {
     g.accept(batch, 1);
     expect(g.project(0, () => true, false)?.decision.state).toBe('boundary');
     expect(send(g, group('output'))?.decision.state).toBe('new');
-    expect(send(g, group('x'))?.decision).toMatchObject({ action: 'observe', matching: 1, consecutive: 0 });
+    expect(send(g, group('x'))?.decision).toMatchObject({ action: 'observe', matching: 1, consecutive: 0,
+      afterChange:'write', reopened:1 });
     expect(send(g, group('y'))?.decision).toMatchObject({ action: 'guide', matching: 2, consecutive: 0 });
     expect(send(g, group('z'))?.decision).toMatchObject({ action: 'guide', matching: 3, consecutive: 0 });
     expect(send(g, group('x'))?.decision).toMatchObject({ action: 'guide', matching: 4, consecutive: 1 });
+  });
+
+  it('separates hidden and post-write exemptions and keeps non-stall advice out of the threshold', () => {
+    const g = new ReadProgress('guide');
+    send(g,group('x','y'),12);
+    const batch = new ReadBatch();
+    batch.delivered(toolCall('id', 'write_file', {}), {
+      role:'tool', toolCallId:'id', content:'saved', isError:false,
+    },5);
+    g.accept(batch,1);
+    const a = send(g,group('x','x','y'),20)!.decision;
+    expect(a).toMatchObject({ policy:'guide', repeated:3, reopened:2, afterChange:'write',
+      firstRechecks:2, consecutive:0, guided:0 });
+    const b = send(g,group('x'),0,false)!.decision;
+    expect(b).toMatchObject({ action:'no_room', advice:'hidden', consecutive:1, guided:0 });
+    expect(b.reopened).toBeUndefined();
+    const c = send(g,group('x'))!.decision;
+    expect(c).toMatchObject({ action:'guide', advice:'visible', consecutive:2, guided:0 });
+    expect(c.afterChange).toBeUndefined();
+    for (let i=0;i<5;i++) send(g,group('x'));
+    expect(g.stalled).toBe(false);
+    expect(JSON.stringify(c)).not.toMatch(/internal|requested|data|[a-f0-9]{64}/);
   });
 
   it('declines to force a handoff without space to first guide, then makes room for a course change', () => {

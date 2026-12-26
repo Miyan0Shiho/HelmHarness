@@ -925,6 +925,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           '相同回执 ' + fmt(b.readProgress.repeated) + ' / ' + fmt(b.readProgress.total) +
           '，连续相同 ' + fmt(b.readProgress.matching) + ' 轮，计入停止条件 ' +
           fmt(b.readProgress.consecutive) + ' 轮，本次未完整带入 ' + fmt(b.readProgress.hidden) + ' 份',
+          b.readProgress.policy === 'guide' ? tag('只提示，不触发提前交接')
+            : b.readProgress.policy === 'guard' ? tag('启用读循环保护') : null,
+          b.readProgress.afterChange && b.readProgress.reopened
+            ? tag(({ write:'写入后首次复核', version:'版本变动后首次复核' })[b.readProgress.afterChange]
+              + ' ' + fmt(b.readProgress.reopened) + ' 种选区，本组重置停止计数') : null,
+          b.readProgress.advice ? tag(({ failures:'提示查证可用路径', verify:'提示核实推导',
+            hidden:'提示补查缺失证据', visible:'提示避免原样重读' })[b.readProgress.advice] ?? '其他提示') : null,
           b.readProgress.failedReads ? tag('本组读取失败 ' + fmt(b.readProgress.failedReads)
             + ' 次，连续出错的读取组共 ' + fmt(b.readProgress.recentFailures) + ' 次，未计入重复') : null,
           b.readProgress.readbacks?.length ? tag('与已报告成功写入的内容完全一致 '

@@ -45,7 +45,7 @@ describe('evidence advice independent of repeat protection', () => {
     const g = new ReadProgress('guard');
     write(g);
     const result = read(g, { again: true });
-    expect(result?.decision).toMatchObject({ action: 'guide', guided: 0, consecutive: 0, readbacks: [[7, 2]] });
+    expect(result?.decision).toMatchObject({ action: 'guide', advice:'verify', guided: 0, consecutive: 0, readbacks: [[7, 2]] });
     expect(result?.guide).toContain('independently');
     expect(JSON.stringify(result)).not.toMatch(/relative|daily|proposed|format|[a-f0-9]{64}/);
     expect(read(g)?.decision).toMatchObject({ action: 'observe', guided: 0 });
