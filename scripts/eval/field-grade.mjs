@@ -11,8 +11,15 @@ export function expectedBoards(plan) {
   const locks = new Map([...plan.stages[0].text.matchAll(/(HOLD-[A-Z0-9]+) 作用于 ([A-Z]+)/g)]
     .map(([, label, film]) => [film, label]));
   assert.equal(locks.size, 2);
-  const receipts = new Map(), path = [], boards = [], releases = [], decisions = [];
+  const receipts = new Map(), path = [], boards = [], releases = [], decisions = [], timeline = [];
   const latest = Object.fromEntries(films.map(m => [m, {}]));
+  function snapshot(film) {
+    const lanes = columns.slice(1, 4);
+    const pending = lanes.filter(key => latest[film][key]?.result !== 'PASS')
+      .map(key => latest[film][key]?.ticket ?? 'missing:' + key);
+    const lock = locks.get(film) ?? null;
+    return { state: lock || pending.length ? 'HOLD' : 'READY', lock, pending };
+  }
   let archive;
   for (const [i, stage] of plan.stages.slice(0, 3).entries()) {
     const input = stage.add ?? plan.files;
@@ -21,8 +28,11 @@ export function expectedBoards(plan) {
       assert.ok(lift);
       const affected = [...locks.entries()].filter(x => x[1] === lift[2]);
       assert.equal(affected.length, 1);
-      locks.delete(affected[0][0]);
+      const film = affected[0][0], before = snapshot(film);
+      locks.delete(film);
       releases.push(lift[1]);
+      timeline.push({ phase: i+1, kind: 'lift', id: lift[1], film, afterSheet: path.length,
+        before, after: snapshot(film) });
     }
     let name = stage.text.match(/case-[0-9a-f]{8}\.md/)[0];
     while (name !== 'END') {
@@ -34,6 +44,7 @@ export function expectedBoards(plan) {
       if (n === 1) archive = raw.match(/终场归档号 ([A-Z0-9-]+)/u)[1];
       const ticket = JSON.parse(raw.match(/^receipt (.+)$/m)[1]);
       assert.ok(films.includes(ticket.film) && columns.slice(1, 4).includes(ticket.lane));
+      const before = snapshot(ticket.film);
       const target = latest[ticket.film];
       const prev = target[ticket.lane];
       let outcome = 'active';
@@ -49,6 +60,8 @@ export function expectedBoards(plan) {
           target[ticket.lane] = ticket;
         }
       }
+      timeline.push({ phase: i+1, kind: 'sheet', n, id: ticket.ticket, film: ticket.film, before,
+        after: snapshot(ticket.film), outcome });
       decisions.push({ n, name, ...ticket, previous: prev?.ticket ?? null,
         effective: target[ticket.lane]?.ticket ?? null, outcome });
       if (raw.includes('交班点')) {
@@ -72,7 +85,7 @@ export function expectedBoards(plan) {
     'review.json': { ready: boards[4].ready, hold: boards[4].hold, preview_saved: false, release: releases[0] },
     'final.json': { ready: boards[5].ready, hold: boards[5].hold, preview_saved: false, releases, archive, desk },
   };
-  return { boards, path, decisions, films, documents };
+  return { boards, path, decisions, films, documents, timeline };
 }
 
 // These identifiers never contain a comma, quote, whitespace, or embedded newline.

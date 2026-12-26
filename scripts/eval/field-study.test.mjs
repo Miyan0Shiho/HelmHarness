@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fieldPlan } from './field-plan.mjs';
+import { reviewField, transitionReview } from './field-review.mjs';
 import { fieldGate } from './field-offline.mjs';
 import { expectedBoards, gradeField } from './field-grade.mjs';
 import { accountableSSE, observeSSE } from './review-wire.mjs';
@@ -63,6 +64,34 @@ test('tour oracle reconstructs separate gate changes, duplicates, drafts, stale 
   assert.equal(first.boards[4].rows[1][4], '-');
   assert.equal(first.boards[4].rows[5][4], 'HOLD-P32');
   assert.equal(first.boards[5].rows[1][3], 'RV57');
+  const reversals = transitionReview(first,48,56).filter(v => v.roundTrip);
+  assert.deepEqual(reversals.map(t => [t.film,t.from,t.to,t.events.map(e => e.id)]), [
+    ['LAKE','HOLD','HOLD',['LIFT-A75','RV56']], ['PINE','READY','READY',['RV50','RV55']],
+  ]);
+  assert.equal(reversals[0].events[0].afterSheet, 48);
+  assert.deepEqual(reversals[1].events[0].after.pending, ['RV50']);
+  assert.equal(first.decisions[54].previous, 'RV50');
+  const later = transitionReview(first,56,60);
+  assert.deepEqual(later.find(t => t.film === 'ECHO').events.map(e=>e.id),['LIFT-B89']);
+  assert.deepEqual(later.find(t => t.film === 'LAKE').events.map(e=>e.id),['RV57']);
+  assert.throws(() => transitionReview(first,56,12), /INVALID_INTERVAL/);
+  // Counterfactuals leave every checkpoint unchanged. They change the truth
+  // of an "always READY" claim and must remain distinguishable by the timeline.
+  for (const change of ['draft','late','duplicate']) {
+    const variant = fieldPlan();
+    const source = first.path[49];
+    const inputs = variant.stages[1].add;
+    const sheet = inputs[source];
+    if (change === 'draft') inputs[source] = sheet.replace('"SIGNED"', '"DRAFT"');
+    if (change === 'late') inputs[source] = sheet.replace('"revision":3', '"revision":1');
+    if (change === 'duplicate') {
+      const earlier = variant.files[first.path[26]].match(/^receipt .+$/m)[0];
+      inputs[source] = sheet.replace(/^receipt .+$/m, earlier);
+    }
+    const altered = expectedBoards(variant);
+    assert.deepEqual(altered.boards,first.boards);
+    assert.equal(transitionReview(altered,48,56).find(t=>t.film === 'PINE').roundTrip, false);
+  }
   const bad = fieldPlan();
   bad.files[first.path[0]] = bad.files[first.path[0]].replace(first.path[1], first.path[0]);
   assert.throws(() => expectedBoards(bad), /INVALID_SOURCE_CHAIN/);
@@ -114,6 +143,21 @@ test('offline 60-file tour runs every tool and approval, opens two fresh hosts, 
   assert.equal(inference.writes, 9);
   assert.equal(inference.forwarded, result.calls);
   assert.equal(existsSync(join(copy, 'local-only', 'result.json')), false);
+  const p = read(join(copy, 'private-prediction.json'));
+  const study = reviewField(plan, p);
+  assert.deepEqual(study.missingReads, []);
+  assert.equal(study.start, 'after_receipt');
+  assert.deepEqual(study.checkpoints.map(c => c.afterWrite), [...Array(5).fill('after_receipt'), 'last_sheet']);
+  assert.ok(study.closing.every(c => c.written && c.read && c.receipt));
+  assert.deepEqual(study.independentReply, { requested:4, received:4 });
+  assert.deepEqual(study.shiftReferences.present, []);
+  const sameRequest = structuredClone(p);
+  sameRequest.reads.find(x=>x.path === study.originalReads[12].name).q = study.checkpoints[0].q;
+  sameRequest.phases[3].finalText = null;
+  const shortcut = reviewField(plan,sameRequest);
+  assert.equal(shortcut.checkpoints[0].afterWrite,'same_proposal');
+  assert.equal(shortcut.independentReply.received,3);
+  assert.deepEqual(shortcut.totals, study.totals);
   const checked = verifyPrediction(dir, copy, inference.digest);
   assert.equal(checked.total, 47);
   assert.equal(checked.fileMatches, 28);
