@@ -42,6 +42,7 @@ import {
   planCompaction,
   type CompactionConfig, type CompactionPlanSuccess,
 } from './context/compaction.js';
+import { readLocations } from './context/read-locations.js';
 import { activeRequest, type ActiveRequest } from './context/active-request.js';
 import { buildModelMessages, summaryMessage } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
@@ -93,6 +94,9 @@ export interface RuntimeConfigOverrides {
   readonly calibrateInputTokens?: boolean;
   /** Keep short, current-run user instructions when an automatic checkpoint covers them. */
   readonly preserveActiveRequest?: boolean;
+  /** Optional host allowlist of immutable, non-private sources. Empty by default.
+   * This does not grant tool access or expose anything from the diagnostics store. */
+  readonly immutableReadReferences?: readonly string[];
   readonly compaction?: Partial<CompactionConfig>;
 }
 
@@ -257,6 +261,7 @@ export class AgentRuntime {
   private readonly fitShortTails: boolean;
   private readonly calibration: InputCalibration | undefined;
   private readonly preserveActiveRequest: boolean;
+  private readonly immutableReadReferences: ReadonlySet<string>;
 
   private readonly runs = new Map<string, ActiveRun>();
   private readonly activeBySession = new Map<string, ActiveRun>();
@@ -281,6 +286,7 @@ export class AgentRuntime {
     this.ids = deps.ids ?? systemIds;
     const overrides = deps.config ?? {};
     this.preserveActiveRequest = overrides.preserveActiveRequest ?? true;
+    this.immutableReadReferences = new Set(overrides.immutableReadReferences ?? []);
     this.fitShortTails = overrides.compaction?.maxToolResultChars === undefined;
     this.calibration = (overrides.calibrateInputTokens ?? (this.provider.id === 'deepseek-chat-completions'))
       ? new InputCalibration() : undefined;
@@ -762,6 +768,12 @@ export class AgentRuntime {
     let checkpoint = snapshot.checkpoint;
     // This snapshot already includes the new submission. Steering is appended during the run.
     const requestStart = history.length - 1;
+    // A bounded, run-local index over past successful read receipts. Do not
+    // recompute it against each newly generated response or across steering.
+    const locations = checkpoint && tools.some(t => t.name === 'read_file') && this.immutableReadReferences.size
+      ? readLocations(history, requestStart, checkpoint.cutIndex, checkpoint.summary, this.immutableReadReferences)
+      : undefined;
+    const locationLimit = Math.min(512, Math.floor(this.summaryInputBudget() / 16));
     const existingToolCallIds = collectHistoricalToolCallIds(history);
 
     for (let step = 0; step < this.config.maxSteps; step += 1) {
@@ -787,14 +799,17 @@ export class AgentRuntime {
       const promptHookBlock = run.promptHookContexts.length > 0
         ? `[Hook context]\n${run.promptHookContexts.join('\n')}`
         : '';
-      const extraParts = [additional, promptHookBlock].filter((p): p is string => Boolean(p && p.trim() !== ''));
+      const references = locations && !run.steeringIds.size && estimateTokens(locations.text) <= locationLimit
+        ? locations : undefined;
+      const extraParts = [additional, promptHookBlock, references?.text].filter((p): p is string => Boolean(p && p.trim() !== ''));
       const instructions = extraParts.length > 0
         ? `${this.config.systemPrompt}\n\n${extraParts.join('\n\n')}`
         : this.config.systemPrompt;
       // Capture exactly one snapshot of dynamic instruction and hook inputs.
       const tail: ModelMessage[] = run.toolHookContexts.length > 0
         ? [{ role: 'system', content: `[Hook context]\n${run.toolHookContexts.join('\n')}` }] : [];
-      const input: StepInput = { base: this.config.systemPrompt, instructions, promptHook: promptHookBlock, sources, tail };
+      const input: StepInput = { base: this.config.systemPrompt, instructions, promptHook: promptHookBlock, sources, tail,
+        ...(references ? { references } : {}) };
       noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
       const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart);
       checkpoint = checked.checkpoint;

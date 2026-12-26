@@ -69,11 +69,19 @@ export function assertContinuation(oldBody, original, current, enabled) {
   assert.equal(JSON.stringify(copy) === JSON.stringify(oldBody), true);
 }
 
+export function locationPlan(limit) {
+  assert(Number.isSafeInteger(limit) && limit >= 86 && limit <= 120);
+  const plan = { ...fieldPlan(), preserveActiveRequest: false, locateFromPhase: 4, maxRequests: limit };
+  plan.stages[2].reopen = true;
+  return plan;
+}
+
 export async function restoreTour(dir, target, mode) {
-  assert(['restore','control','carry'].includes(mode));
-  const full = mode === 'restore';
-  const plan = full ? { ...fieldPlan(), preserveActiveRequest: false } : continuationPlan(mode === 'carry', 101);
-  const replay = archivePrefix(dir, full ? 120 : 100);
+  assert(['restore','control','carry','locate'].includes(mode));
+  const full = mode === 'restore', locate = mode === 'locate';
+  const plan = full ? { ...fieldPlan(), preserveActiveRequest: false }
+    : locate ? locationPlan(100) : continuationPlan(mode === 'carry', 101);
+  const replay = archivePrefix(dir, full ? 120 : locate ? 85 : 100);
   const offline = offlineGate(plan, [[],[],[],['INERT_SUFFIX']]);
   const result = await runStudy(plan,target,{ live: false, replay, send: offline.send });
   const summary = { sameInputs: replay.copied, mode, calls: result.calls, outcome: result.phases.at(-1)?.status,
@@ -87,6 +95,14 @@ export async function restoreTour(dir, target, mode) {
     assert.equal(trace.events.filter(e => e.kind === 'transport.forwarded').length, 120);
     assert.equal(trace.events.findLast(e => e.kind === 'provider.finished').fields.usageState, 'notDispatched');
     assert.equal(trace.events.findLast(e => e.kind === 'transport.blocked').fields.reason, 'request_limit');
+  } else if (locate) {
+    assert.equal(offline.seen.length, 1);
+    const old = input(dir,86).body;
+    const changed = input(target,86).body;
+    const base = old.messages[0].content;
+    assert(changed.messages[0].content.startsWith(base + '\n\nFile references from successful past reads.'));
+    changed.messages[0].content = base;
+    assert.deepEqual(changed,old);
   } else {
     assert.equal(offline.seen.length, 1);
     const active = input(dir,86).body.messages.at(-1);
@@ -96,6 +112,6 @@ export async function restoreTour(dir, target, mode) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  if (process.argv.length !== 5) throw Error('Provide a tour archive, a new private directory and restore|control|carry.');
+  if (process.argv.length !== 5) throw Error('Provide a tour archive, a new private directory and restore|control|carry|locate.');
   console.log(JSON.stringify(await restoreTour(...process.argv.slice(2))));
 }

@@ -1118,8 +1118,25 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   });
   const final = runs.at(-1);
   const { goals, questions } = interactions(events, actions, runs, requests, reader);
+  const locations = ofKind('context.sources').filter(e => e.fields.readLocations);
+  const journal = locations.length ? originIndex(events).history : [];
+  function references(row) {
+    const hint = row.fields.readLocations;
+    if (!Array.isArray(hint?.history)) return {};
+    const links = [];
+    for (const pair of hint.history) {
+      if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(Number.isSafeInteger)) continue;
+      const [proposal,receipt] = pair.map(p => journal[p]);
+      if (proposal?.fields.type !== 'message.assistant' || receipt?.fields.type !== 'tool.finished'
+        || !(proposal.traceSeq < receipt.traceSeq && receipt.traceSeq < row.traceSeq)
+        || receipt.fields.error !== false || !proposal.fields.calls?.some(c =>
+          c.tool === 'read_file' && eq(c.call, receipt.fields.call))) continue;
+      links.push({ proposal:proposal.traceSeq, receipt:receipt.traceSeq });
+    }
+    return { locations: { count:hint.history.length, links, range:hint.range, tokens:hint.estimatedTokens } };
+  }
   const instructions = ofKind('context.sources').map(row => ({
-    seq: seq(row), run: row.runId, step: row.step, markers: reader.tags(row.fields.rendered),
+    seq: seq(row), run: row.runId, step: row.step, markers: reader.tags(row.fields.rendered), ...references(row),
     parts: (row.fields.sources ?? []).map(s => ({ kind: s.kind, tokens: s.estimatedTokens, status: s.selection,
       range: s.range, markers: reader.tags(s.text), memory: s.memory, truncated: count(s.items ?? [], x => x.truncated) })),
   }));

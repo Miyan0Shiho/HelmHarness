@@ -485,6 +485,11 @@ export function mount(frame, analyse, matchLocal) {
         fields([['有效直接笔记', val(selection.activeNotes)], ['候选笔记', val(selection.selectedNotes)],
           ['裁剪前', bytes(selection.originalBytes)], ['裁剪后', bytes(selection.boundedBytes)]]),
         p('候选数量先于字节裁剪。是否在输入中仍可见，请核对下方标记。')) : null,
+      source?.locations && q.purpose === 'answer' ? box('此前读过的原件线索',
+        row(link(source.seq), tag('估算 ' + fmt(source.locations.tokens) + ' Token'),
+          '已核对 ' + fmt(source.locations.links.length) + ' / ' + fmt(source.locations.count) + ' 组历史位置'),
+        p('名称和编号在此前的读取回执里共同出现。文件现状和该版本是否生效仍需查证。'),
+        ...source.locations.links.map(m => row('曾经提议', link(m.proposal), '实际回执', link(m.receipt)))) : null,
       source ? box('指令来源', row(link(source.seq), ...source.parts.filter(v => v.tokens || v.truncated).map(v =>
         tag(v.kind + ' · ' + fmt(v.tokens) + (v.truncated ? ' · 有截断' : ''))))) : null,
       box('当前输入 · ' + messages.length + ' 条消息',

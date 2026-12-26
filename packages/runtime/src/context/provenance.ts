@@ -7,6 +7,7 @@ import { estimateMessagesTokens, estimateTokens } from '../internal/estimate.js'
 import type { InstructionPart } from '../ports/instructions.js';
 import type { CompactionPlan, CompactionPlanSuccess, RenderRanges } from './compaction.js';
 import { describeMessage } from './diagnostics.js';
+import type { ReadLocations } from './read-locations.js';
 import type { ActiveRequest } from './active-request.js';
 import type { Calibration } from './input-calibration.js';
 import type { SummarySegment } from './summary-budget.js';
@@ -17,6 +18,7 @@ export interface StepInput {
   readonly promptHook: string;
   readonly sources: readonly InstructionPart[];
   readonly tail: readonly ModelMessage[];
+  readonly references?: ReadLocations;
 }
 
 export function noteSources(port: DiagnosticPort | undefined, scope: TraceScope, input: StepInput): void {
@@ -45,6 +47,11 @@ export function noteSources(port: DiagnosticPort | undefined, scope: TraceScope,
       stage: 'instructions', unit: 'utf16_code_unit', sources,
       base: e.text('instructions', input.base),
       rendered: e.text('instructions', input.instructions),
+      ...(input.references ? { readLocations: {
+        history: input.references.positions.map(([proposal, receipt]) => [proposal, receipt]),
+        range: [input.instructions.length - input.references.text.length, input.instructions.length],
+        version: e.ref(input.references.text), estimatedTokens: estimateTokens(input.references.text),
+      } } : {}),
       promptHook: e.text('hook', input.promptHook),
       hookTail: input.tail.map(m => e.text('hook', m.content)),
     };

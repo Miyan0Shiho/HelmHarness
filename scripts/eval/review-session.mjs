@@ -160,6 +160,8 @@ export async function runStudy(plan, directory, gate) {
         trace: { review: grant(sessionId, expiresAt, plan) },
         runtimeConfig: { maxSteps: plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
           ...(preserve == null ? {} : { preserveActiveRequest: preserve }),
+          ...(plan.locateFromPhase != null && phase >= plan.locateFromPhase
+            ? { immutableReadReferences: Array.from(original.keys()).filter(n => !plan.outputs.includes(n)) } : {}),
           ...(plan.calibrateInputTokens == null ? {} : { calibrateInputTokens: plan.calibrateInputTokens }),
           ...(plan.systemPrompt ? { systemPrompt: plan.systemPrompt.replace(
             /^Active workspace directory: \.$/m, () => 'Active workspace directory: ' + workspace,
