@@ -881,6 +881,109 @@ function markerHistory(reader, requests, scans, clips, actions, summaries) {
   return history;
 }
 
+// Attach a subsequent read to a particular cut, not just to a matching
+// filename. A version lost as a tool message may still appear in the summary.
+function rereadsAfterCuts(events, requests, summaries, actions) {
+  const auto = summaries.filter(s => s.trigger === 'auto_budget' && s.replaced && s.terminal && s.run);
+  if (!auto.length) return [];
+  const history = originIndex(events).history;
+  const rows = new Map(events.map(e => [seq(e), e]));
+  const renders = group(events.filter(e => e.kind === 'context.segment' && e.fields.stage === 'render'), e => e.compactionId);
+  const answers = requests.filter(q => q.purpose === 'answer');
+  const reads = actions.filter(a => a.tool === 'read_file' && !a.child && a.originQ != null
+    && a.execution === 'returned' && a.error === false && a.read?.coverage === 'whole'
+    && a.call && a.content && a.originState === 'answer_matched' && a.read.exactUtf8
+    && a.read.version && eq(a.pathId, a.read.pathId) && a.rawEqualsReceipt && a.observedAt);
+  const byQ = group(reads, a => a.originQ);
+  const byVersion = group(reads, a => key(a.pathId, a.read.version));
+  const episodes = [];
+  for (const s of auto) {
+    const before = answers.findLast(q => q.seq < s.seq && q.run === s.run);
+    const after = answers.find(q => q.seq > s.terminal && q.run === s.run);
+    if (!before || !after || !['sdk','forwarded'].includes(after.origin)
+      || !after.inputs.some(m => m.kind === 'summary_envelope' && m.source === s.terminal)) continue;
+    const sent = fields(rows.get(after.wire));
+    if (!Array.isArray(sent.messages) || sent.format !== 'chat_completions'
+      || sent.messages.length !== after.inputs.length || !Array.isArray(s.prefix)) continue;
+    if (sent.messages.some(m => !m.role || (m.role === 'tool' && (!m.call || !m.content?.version)))) continue;
+    const calls = new Set(), versions = new Set();
+    for (const m of sent.messages) if (m.role === 'tool') {
+      calls.add(m.call);
+      versions.add(m.content?.version);
+    }
+    const index = new Map();
+    for (const row of renders.get(s.id) ?? []) {
+      if (row.traceSeq <= s.seq || row.traceSeq >= s.terminal) continue;
+      for (const source of row.fields.sources ?? []) {
+        const i = source.historyIndex;
+        if (source.role !== 'tool' || !Number.isSafeInteger(i) || i < s.prefix[0] || i >= s.prefix[1]) continue;
+        const j = history[i];
+        if (!eq(j?.fields.call, source.call) || j.fields.type !== 'tool.finished' || j.runId !== s.run
+          || !eq(j.fields.content?.version, source.content?.version) || j.traceSeq >= s.seq) continue;
+        index.set(j.traceSeq, index.has(j.traceSeq) ? null : { render: row.traceSeq, history: i, clipped: !!source.omitted?.length });
+      }
+    }
+    const until = summaries.find(t => t.run === s.run && t.seq > s.terminal)?.seq ?? Infinity;
+    const items = [], considered = new Set();
+    for (const a of byQ.get(before.q) ?? []) {
+      const at = index.get(a.observedAt);
+      if (!at || calls.has(a.call) || versions.has(a.content) || considered.has(a.pathId)) continue;
+      const repeat = byVersion.get(key(a.pathId, a.read.version))?.find(t => t.run === s.run
+        && t.originQ >= after.q && t.entered > after.wire && t.observedAt < until);
+      if (!repeat) continue;
+      considered.add(a.pathId);
+      items.push({ ...at, prior: a.observedAt, again: repeat.observedAt, againQ: repeat.originQ, path: a.path,
+        pathId: a.pathId, bytes: a.read.bytes });
+    }
+    if (items.length) episodes.push({ before: before.q, after: after.q, terminal: s.terminal, summaries: s.requests,
+      wire: after.wire, boundary: after.origin, items, bytes: items.reduce((n,i) => n + i.bytes, 0) });
+  }
+  return episodes;
+}
+// Join only serial, byte-identical write proposals in the same run. A
+// rejected preparation and a human denial are distinct. Neither proves that
+// retrying was unreasonable or that the model used the available response.
+function repeatedBlockedWrites(actions, requests, events) {
+  const rows = new Map(events.map(r => [r.traceSeq, r]));
+  function sameReceipt(x, prior) {
+    const wire = rows.get(x.wire);
+    if (wire?.fields.format !== 'chat_completions' || !Array.isArray(wire.fields.messages)
+      || wire.fields.messages.length !== x.inputs.length) return false;
+    const tools = wire.fields.messages.filter(m => m.role === 'tool' && m.call === prior.call);
+    return tools.length === 1 && eq(tools[0].content?.version, prior.content) && x.inputs.some(m =>
+      m.kind === 'journal_position' && m.source === prior.receipt && m.call === prior.call
+      && m.role === 'tool' && eq(m.version, prior.content) && wire.fields.messages[m.position] === tools[0]);
+  }
+  const seen = new Map(), pairs = [];
+  for (const a of actions) {
+    if (a.child || a.tool !== 'write_file' || a.originState !== 'answer_matched'
+      || !a.proposedVersion || !a.run || !a.call || !a.originQ || !a.observedAt
+      || !['not_started','denied'].includes(a.execution) || a.disk !== 'no_invocation' || a.error !== true
+      || a.changes.length || a.entered != null || a.returned != null) continue;
+    const prep = a.decisions.filter(d => d.stage === 'prepare' && d.outcome === 'rejected');
+    const hooks = a.decisions.filter(d => d.stage === 'pre_hook');
+    const denied = a.approval === 'denied' && a.resolved;
+    if (hooks.length !== 1 || hooks[0].changed !== false || hooks[0].outcome !== 'allow') continue;
+    if (!denied && (a.approval || prep.length !== 1)) continue;
+    const decision = denied || prep[0].seq;
+    if (!(a.seq < decision && decision < a.observedAt)) continue;
+    const detail = { q: a.originQ, call: a.call, seq: a.seq, decision, kind: denied ? 'denied' : 'prepare',
+      receipt: a.observedAt };
+    const id = key(a.run, a.proposedVersion), prior = seen.get(id);
+    const q = requests[a.originQ - 1];
+    if (prior && prior.call !== a.call && prior.receipt < q?.seq && q.seq < a.seq
+      && q.run === a.run && prior.q < a.originQ) {
+      const direct = requests.slice(prior.q, a.originQ).filter(x => x.purpose === 'answer' && x.run === a.run
+        && (x.origin === 'sdk' || x.origin === 'forwarded') && x.wire > prior.receipt && x.wire < a.seq
+        && sameReceipt(x, prior))
+        .map(x => ({ q: x.q, wire: x.wire, boundary: x.origin }));
+      const { content, ...before } = prior;
+      pairs.push({ before, after: detail, version: a.proposedVersion, direct });
+    }
+    seen.set(id, { ...detail, content: a.content });
+  }
+  return pairs;
+}
 function runTime(entries) {
   const start = entries[0], end = entries.at(-1);
   const complete = ['completed', 'failed', 'cancelled', 'interrupted'].includes(end.fields.status);
@@ -1293,6 +1396,17 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const files = fileHistory(actions, restores, requests, effects);
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)).sort((a, b) => a - b) });
+  const blockedWrites = repeatedBlockedWrites(actions, requests, events);
+  for (const r of blockedWrites) flag('same_write_blocked_twice', r.after.receipt,
+    [r.before.seq, r.before.decision, r.before.receipt, r.direct[0]?.wire, r.after.seq, r.after.decision]);
+  const rereads = rereadsAfterCuts(events, requests, summaries, actions);
+  for (const r of rereads) if (r.items.length >= 2) {
+    // Don't reveal a later reread while stepping through the earlier cut.
+    const firstTwo = [...r.items].sort((a,b) => a.again - b.again).slice(0,2);
+    r.trigger = firstTwo[1].again;
+    flag('batch_reread_after_cut', r.trigger,
+      [r.terminal, r.wire, firstTwo[0].again, ...firstTwo.map(i => i.prior)]);
+  }
   const continued = resumedUsers(boundariesSeen, requests, summaries);
   const shifts = memoryShifts(boundariesSeen, requests);
   for (const s of shifts) if (s.retained.length) {
@@ -1439,7 +1553,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     version: 1, through, partial, captured: events.length, scope: bundle.manifest.scope, gaps: uniq(gaps),
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
-    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions, continued, shifts,
+    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions, continued, shifts, rereads, blockedWrites,
     requests, detached, actions, hooks, memoryJobs, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',

@@ -65,6 +65,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     unlinked_child: '子调用缺父项', parent_succeeded_child_error: '父工具成功，子调用失败',
     parent_failed_after_effect: '父工具报错前子项已写盘', parent_unknown: '父项未知', programmatic: '由工具发起',
     'memory.updated': '记忆写回', 'hook.routed': 'Hook 匹配', 'hook.started': 'Hook 启动尝试', 'hook.finished': 'Hook 结束',
+    same_write_blocked_twice: '相同写入提案两次被拦截',
+    batch_reread_after_cut: '压缩后成批重读同版文件',
     memory_change_with_history: '记忆注入已变，仍带历史推理',
     memory_withdrawn_committed: '笔记撤回后仍写回', memory_update_overstated: '未写回却报告成功',
     goal_revision_conflict: '目标版本冲突', goal_budget_exhausted: '目标续行额度用完', goal_retry_scheduled: '续行调度重试',
@@ -558,6 +560,31 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         + (s.retained.length ? '已核对历史位置、可见部分和推理长度。需在私密录制里查词，才能确认旧内容是否仍在。'
           : '未确认历史推理字段的对应位置，无法据此证明旧内容已消失。')), raw(s));
   }
+  function rereadView(r) {
+    const positions = r.items.map(i => line(i.path.join(' / ') || short(i.pathId),
+      row(link(i.prior), '进入压缩', link(i.render), tag(i.clipped ? '材料有裁剪' : '未标裁剪'),
+        '重读', qLink(i.againQ), link(i.again), bytes(i.bytes))));
+    return box('压缩后重读了 ' + r.items.length + ' 份同版文件',
+      row('读入', qLink(r.before), '→ 摘要', ...r.summaries.map(qLink), link(r.terminal),
+        '→ 续答', qLink(r.after), link(r.wire), tag(r.boundary === 'sdk' ? 'SDK' : '转交')),
+      p('这些完整回执进入了压缩材料。首个续答输入没有相同的工具调用标识或同版工具正文。'
+        + '在下一次压缩之前又整份读回 ' + bytes(r.bytes) + '，每个路径计一次。摘要仍可能保留相关事实，核验性重读也可能必要。'),
+      details('逐个核对读取、压缩和重读', ...positions));
+  }
+  function blockedWriteView(r) {
+    function point(label, item) {
+      const action = report.actions.find(a => a.seq === item.seq && a.call === item.call);
+      return line(label, row(qLink(item.q), action ? actionLink(action) : link(item.seq),
+        tag(item.kind === 'denied' ? '审批拒绝' : '准备阶段拦截', 'amber'), link(item.decision), '回执', link(item.receipt)));
+    }
+    return box('两次写入请求都被拦截',
+      row('同一轮任务', tag('write_file'), tag('原始参数版本一致'), tag(short(r.version))),
+      point('前一次', r.before),
+      line('前次回执原版', r.direct.length ? row(...r.direct.map(t => row(qLink(t.q),
+        tag(t.boundary === 'sdk' ? 'SDK' : '转交'), link(t.wire)))) : p('未在两次提案之间核对到原版回执。摘要可能仍有说明。')),
+      point('再一次', r.after),
+      p('两次均未进入执行器。核对重新提交前是否有新指示，之后的交接或答复是否区分了尝试次数和落盘次数。'));
+  }
   function requestView(q) {
     const run = report.runs.find(r => r.run === q.run);
     const related = report.actions.filter(a => a.originQ === q.q);
@@ -602,6 +629,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         fields([['窗口', fmt(b.window)], ['预留输出', fmt(b.output)], ['剩余', fmt(b.headroom)],
           ['记忆', fmt(b.memory)], ['后置输入', fmt(b.tail)], ['不透明部分', fmt(b.opaque)]])))) : null,
       ...report.shifts.filter(s => s.to.q === q.q).map(shiftView),
+      ...report.rereads.filter(r => r.before === q.q || r.after === q.q || r.summaries.includes(q.q)).map(rereadView),
+      ...report.blockedWrites.filter(r => r.before.q === q.q || r.after.q === q.q).map(blockedWriteView),
       ...report.memoryJobs.filter(j => j.q === q.q).map(j => box('后台记忆的实际结果', memoryJob(j))),
       selection && selection.state !== 'disabled' ? box('本步记忆来源', row(link(source.seq), tag(tr(selection.state)),
         tag(selection.summarySelected ? '选入摘要' : '未选摘要'), selection.clipped ? tag('存在字节裁剪') : null),
@@ -777,6 +806,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       parent_succeeded_child_error: '父工具正常返回，其中一项子操作却产生错误回执。核对是否被拒签、参数无效，或已进入执行器。',
       parent_failed_after_effect: '父工具报告错误时，子调用已经造成文件变化。重新运行前先核验该版本。',
       unlinked_child: '子调用没有可靠的父工具入口。缺明确信息时不猜测由哪个模型请求发起。',
+      batch_reread_after_cut: '本轮压缩之前刚读到的材料，在续答里又按原版读了一批。可结合当时余量和摘要原文判断哪些重读可以避免。',
+      same_write_blocked_twice: '同一轮任务里发生了两次可核对的写入拦截，适合与交接说明对照。',
       memory_change_with_history: '记忆区块已变化，输入还带着变化前的历史助手推理。请核对以下位置和私密录制。长度相同不能证明内容相同。',
       memory_withdrawn_committed: '同一匿名笔记在整理请求与写回之间撤回，写回记录仍将它列作输入。请核对下一次选取，不能仅由输入判断摘要包含了什么。',
       memory_update_overstated: '任务报告已更新，存储结果没有成功写入。请核对任务归属和输入版本。',
@@ -823,6 +854,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       denied_argument_only: '标记在这次投影中的唯一可核查位置是被拒提案的参数。它不能证明执行过。',
     };
     return [title('线索  /  #' + x.seq, tr(x.code)), p(notes[x.code] ?? '这条规则只用于定位，请结合上下游事件核验。'),
+      ...(x.code === 'batch_reread_after_cut' ? report.rereads.filter(r => r.trigger === x.seq).map(rereadView) : []),
+      ...(x.code === 'same_write_blocked_twice' ? report.blockedWrites.filter(r => r.after.receipt === x.seq).map(blockedWriteView) : []),
       ...(x.code === 'memory_change_with_history' ? report.shifts.filter(s => s.wire === x.seq).map(shiftView) : []),
       row(link(x.seq), ...x.evidence.map(link)), rowData ? associations(rowData) : null, raw(x),
       rowData ? box('触发事件', e('pre', 'raw', JSON.stringify(rowData.fields, null, 2))) : null];
@@ -916,7 +949,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     return [
       title('全程概览  /  文件', '读回与覆盖', tag(report.files.length + ' 个变更路径')),
       p('每一版都保留实际观测的位置。两次写入同一路径之间的读取可能只读到片段，外部改动也可能没有记录。'),
+      ...report.blockedWrites.map(blockedWriteView),
       revisionView(),
+      ...report.rereads.map(rereadView),
       ...report.files.map(f => box(f.labels.join(' / ') || short(f.pathId),
         ...f.versions.map(write), f.restores.length ? line('恢复相关', row(f.restores.map(link))) : null)),
       report.changedReads.length ? box('相同参数，回执改变',
