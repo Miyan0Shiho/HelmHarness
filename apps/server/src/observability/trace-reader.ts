@@ -5,7 +5,7 @@ import type {
 import { checkFields } from './trace-policy.ts';
 import { decodeRow } from './trace-compression.ts';
 import { tally } from './trace-meter.ts';
-import { stepExpression, type TraceDatabase, type TraceRetention, type TraceSession } from './trace-database.ts';
+import { attributionFilter, stepExpression, type TraceDatabase, type TraceRetention, type TraceSession } from './trace-database.ts';
 
 interface Bounds {
   readonly db: TraceDatabase | undefined;
@@ -51,7 +51,9 @@ function filter(b: Bounds, through: number, after?: number) {
   const args = b.run === null ? [b.trace, through] : [b.trace, b.run, through];
   if (after !== undefined) args.push(after);
   return {
-    where: 'trace=?' + (b.run === null ? '' : ' AND run=?') + ' AND seq<=?' + (after === undefined ? '' : ' AND seq>?'),
+    // With both sequence bounds, an unhinted run filter may read every run
+    // in the session. Leave the choice of run, step or partial index to SQLite.
+    where: 'trace=?' + (b.run === null ? '' : ' AND unlikely(run=?)') + ' AND seq<=?' + (after === undefined ? '' : ' AND seq>?'),
     args,
   };
 }
@@ -61,13 +63,16 @@ export function overview(b: Bounds, after?: number): TraceOverview {
   const { state, gaps, through } = anchor(b);
   const { where, args } = filter(b, through, after);
   const counts = db?.prepare<unknown[], CountRow>(`
-    SELECT MIN(seq) AS first, COUNT(*) AS count, COUNT(refs) AS details, SUM(kind='hook.finished') AS hooks,
+    SELECT MIN(seq) AS first, COUNT(*) AS count, COALESCE(SUM(refs IS NOT NULL),0) AS details,
+           SUM(kind='hook.finished') AS hooks,
            SUM(COALESCE(expanded,bytes)) AS total
       FROM observations LEFT JOIN packed_observations USING(seq) WHERE ${where}
   `).get(...args);
+  // The equality reads the indexed flag before fetching the row. Keep the
+  // plain predicate too so legacy v1 partial indexes still match this query.
   const events = db?.prepare<unknown[], MeterEntry>(`
     SELECT kind,purpose,attempt,meter FROM observations
-      WHERE ${where} AND meter IS NOT NULL ORDER BY seq
+      WHERE ${where} AND (meter IS NOT NULL)=1 AND meter IS NOT NULL ORDER BY seq
   `).iterate(...args);
   function* meter() {
     if (!events) return;
@@ -108,9 +113,7 @@ export function attribution(b: Bounds): TraceAttribution {
   const result: TraceAttribution = { steps: new Map(), compactions: new Map(), related: new Map(), delivery: new Map() };
   const { where, args } = filter(b, anchor(b).through);
   const entries = b.db?.prepare<unknown[], { payload: string }>(
-    `SELECT payload FROM observations WHERE ${where} AND run IS NOT NULL
-       AND (kind='context.budget' OR (kind='tool.decision' AND journal IS NOT NULL)
-            OR (purpose='summary' AND kind IN ('journal.link','context.compaction'))) ORDER BY seq`
+    `SELECT payload FROM observations WHERE ${where} AND (${attributionFilter})=1 ORDER BY seq`
   ).iterate(...args);
   if (!entries) return result;
   for (const { payload } of entries) {
