@@ -691,7 +691,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           !a.read.exactUtf8 ? tag('解码有损', 'amber') : null)) : null,
         a.rawEqualsReceipt == null ? null : p(a.rawEqualsReceipt ? '原始结果和交付版本一致。' : '工具返回和实际交付的版本不同。'),
         a.nextReceiptQ ? line('原样再现', row(qLink(a.nextReceiptQ), flag(a.nextReceiptBoundary))) :
-          p('当前未找到调用 ID 与回执版本均一致的后续输入。'),
+          !a.transformedReceipt ? p('当前未找到调用 ID 与回执版本均一致的后续输入。') : null,
+        a.transformedReceipt ? el(
+          line('转交内容发生变化', row(qLink(a.transformedReceipt.q), '第 ' + (a.transformedReceipt.position + 1) + ' 条消息',
+            'SDK', link(a.transformedReceipt.sdk), bytes(a.transformedReceipt.originalBytes),
+            '→ 转交', link(a.transformedReceipt.forwarded), bytes(a.transformedReceipt.sentBytes))),
+          p('历史位置、调用标识与 SDK 版本已核对。该位置的转交版本不同。宿主标记为“'
+            + tr(a.transformedReceipt.transform ?? 'unknown') + '”。需另查实际文本才能确认具体差别。')) : null,
         repeated ? line('重复读取', row(link(repeated.previous), '同路径同版本', bytes(repeated.bytes),
           repeated.afterCompression ? tag('其间发生了压缩') : null)) : null),
       raw(a),

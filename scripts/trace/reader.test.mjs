@@ -145,6 +145,60 @@ test('an exact receipt match needs no plaintext or markers and never crosses a c
   assert.equal(diagnose(b, wrong.traceSeq).actions[0].nextReceiptQ, null);
 });
 
+function transformedError() {
+  const b = sample(Array(7).fill(miss), []);
+  const [proposal, receipt, budget, request, attempted, sdk, forwarded] = b.events;
+  const call = ref(71), content = { version: ref(73), bytes: 109, chars: 109 };
+  proposal.kind = 'journal.link';
+  proposal.fields = { type: 'message.assistant', role: 'assistant', calls: [{ call, tool: 'read_file', arguments: miss }] };
+  receipt.kind = 'journal.link';
+  receipt.fields = { type: 'tool.finished', role: 'tool', call, content, error: true };
+  budget.kind = 'context.budget';
+  budget.step = request.step;
+  budget.fields = { historyRange: [1,2], historyCandidates: 2, countProjected: 1 };
+  request.fields.messages = [{ role: 'tool', call, content }];
+  attempted.kind = 'provider.attempted';
+  sdk.kind = 'transport.dispatched';
+  forwarded.kind = 'transport.forwarded';
+  for (const e of [attempted, sdk, forwarded]) {
+    e.modelCallId = request.modelCallId;
+    e.attemptId = ref(76);
+  }
+  for (const e of [sdk, forwarded]) {
+    e.dispatchId = ref(77);
+    e.fields = { format: 'chat_completions', messages: [{ role: 'tool', call, content: e === sdk
+      ? content : { version: ref(74), chars: 49, bytes: 49 } }] };
+  }
+  forwarded.fields.transform = 'workspace_normalized';
+  return b;
+}
+
+test('a forwarded error with changed text keeps its SDK match without becoming an exact delivery', () => {
+  const b = transformedError(), [, , , , , sdk, forwarded] = b.events;
+  const at = n => diagnose(b, n).actions[0];
+  assert.equal(at(sdk.traceSeq).nextReceiptBoundary, 'sdk');
+  assert.equal(at(sdk.traceSeq).transformedReceipt, null);
+  assert.equal(at().nextReceiptQ, null);
+  assert.deepEqual(at().transformedReceipt, { q: 1, position: 0, sdk: sdk.traceSeq, forwarded: forwarded.traceSeq,
+    transform: 'workspace_normalized', originalBytes: 109, sentBytes: 49 });
+  forwarded.fields.messages = sdk.fields.messages;
+  assert.equal(at().nextReceiptBoundary, 'forwarded');
+  assert.equal(at().transformedReceipt, null);
+});
+
+test('a changed receipt needs a stable history position and an unambiguous pair of manifests', () => {
+  for (const change of [
+    rows => { rows[2].fields.historyCandidates = 3; }, rows => { rows[6].fields.messages[0].call = ref(123); },
+    rows => { rows[5].fields.messages[0].content = hit; }, rows => { rows[6].attemptId = ref(120); },
+    rows => { rows[6].fields.messages.unshift({ role: 'user', content: hit }); },
+    rows => { rows[6].fields.messages[0].role = 'assistant'; }, rows => { rows[6].dispatchId = ref(123); },
+  ]) {
+    const b = transformedError();
+    change(b.events);
+    assert.equal(diagnose(b).actions[0].transformedReceipt, null);
+  }
+});
+
 test('prefix files physically omit outcomes, full identifiers, later labels, future excerpts and unrelated records', () => {
   const future = { version: ref(61), catalog: ref(62), chars: 11, detail: ref(63), state: 'reviewed' };
   const items = [catalog, detail,

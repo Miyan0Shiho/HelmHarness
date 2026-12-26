@@ -512,7 +512,41 @@ function readCoverage(v) {
     lines: v.lines, start: v.start, end: v.end, selectedChars: v.selectedChars, returnedChars: v.returnedChars };
 }
 
+// A forwarded error can differ from the durable receipt (for example a
+// temporary path normalized by the host). Preserve the earlier SDK match;
+// never count the changed version as an exact match or infer the replacement.
+function receiptTransforms(events, requests) {
+  const found = new Map();
+  const bySeq = new Map(events.map(e => [seq(e), e]));
+  for (const q of requests) {
+    if (q.origin !== 'forwarded' || q.purpose !== 'answer') continue;
+    const forwarded = bySeq.get(q.wire);
+    const routes = q.tries.flatMap(t => t.dispatches);
+    const d = routes.filter(t => t.forwarded === q.wire);
+    if (d.length !== 1 || !d[0].id || routes.filter(t => t.id === d[0].id).length !== 1) continue;
+    const sdk = bySeq.get(d[0].seq);
+    if (sdk?.kind !== 'transport.dispatched' || forwarded?.kind !== 'transport.forwarded'
+      || !(q.seq < seq(sdk) && seq(sdk) < q.wire) || !eq(sdk.attemptId, forwarded.attemptId)
+      || !eq(sdk.modelCallId, forwarded.modelCallId) || !eq(forwarded.modelCallId, bySeq.get(q.seq)?.modelCallId)
+      || sdk.fields.format !== 'chat_completions' || forwarded.fields.format !== 'chat_completions') continue;
+    const a = sdk.fields.messages, b = forwarded.fields.messages;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length !== q.inputs.length) continue;
+    const calls = group(a, m => m.role === 'tool' ? m.call : null);
+    const sent = group(b, m => m.role === 'tool' ? m.call : null);
+    for (const m of q.inputs) {
+      if (!m.call || m.kind !== 'journal_position' || m.role !== 'tool' || found.has(m.source)) continue;
+      const start = a[m.position], end = b[m.position];
+      if (calls.get(m.call)?.length !== 1 || sent.get(m.call)?.length !== 1
+        || start.role !== 'tool' || end.role !== 'tool' || start.call !== m.call || end.call !== m.call
+        || !eq(start.content?.version, m.version) || !end.content?.version || end.content.version === m.version) continue;
+      found.set(m.source, { q: q.q, position: m.position, sdk: seq(sdk), forwarded: q.wire, transform: d[0].transform,
+        originalBytes: start.content.bytes, sentBytes: end.content.bytes });
+    }
+  }
+  return found;
+}
 function actionsOf(events, reader, requests, scans, hooks) {
+  const transformed = receiptTransforms(events, requests);
   const byHook = group(hooks, h => h.call ? key(h.run, h.call) : null);
   const byCall = group(events, row => row.fields.call ? key(row.runId, row.fields.call) : null);
   const approvals = group(events.filter(x => x.fields.type === 'approval.resolved'), r => r.fields.approval);
@@ -598,6 +632,7 @@ function actionsOf(events, reader, requests, scans, hooks) {
         ? readCoverage(returned.read) : null,
       rawEqualsReceipt: returned.rawResult && receipt.content ? eq(returned.rawResult.version, receipt.content.version) : null,
       nextMatchedMarkerQ: next?.q ?? null, nextReceiptQ: exact?.q ?? null, nextReceiptBoundary: exact?.origin ?? null,
+      transformedReceipt: (!conflict && !p.child && delivered && transformed.get(seq(delivered))) || null,
       elapsedMs: returned.elapsedMs ?? null,
       returnToJournalMs: marks.returnToJournalMs ?? null, readyToJournalMs: marks.readyToJournalMs ?? null,
       postProcessMs: marks.postProcessMs ?? null, returnCaptureMs, capture, changes, disk });
