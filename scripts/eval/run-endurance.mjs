@@ -12,6 +12,68 @@ const repo = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
 const code = join(repo, 'scripts', 'trace');
 const read = file => JSON.parse(readFileSync(file));
 
+// Delivery warnings are attached to the later decision, not to the tool
+// return. Require all three upstream coordinates and an unambiguous link.
+export function enduranceObservation(actions,n) {
+  const ready = n.code === 'longer_wait_than_execution';
+  const valid = v => Number.isSafeInteger(v) && v > 0;
+  const candidates = valid(n.seq) ? actions.filter(a => {
+    if (!ready) return a.returned === n.seq;
+    const deliveries = a.decisions?.filter(d => d.stage === 'delivery');
+    const chain = [a.entered,a.returned,a.observedAt,n.seq];
+    return deliveries?.length === 1 && deliveries[0].seq === n.seq
+      && chain.every((v,i) => valid(v) && (!i || chain[i-1] < v))
+      && Array.isArray(n.evidence) && n.evidence.length === 3 && chain.slice(0,3).every((v,i) => n.evidence[i] === v);
+  }) : [];
+  const a = candidates.length === 1 ? candidates[0] : undefined;
+  return { code:n.code, seq:n.seq, ...(a && ready ? {
+    entered:a.entered, returned:a.returned, observedAt:a.observedAt } : {}),
+    tool:a?.tool, elapsedMs:a?.elapsedMs, returnCaptureMs:a?.returnCaptureMs, postProcessMs:a?.postProcessMs,
+    readyToJournalMs:a?.readyToJournalMs, returnToJournalMs:a?.returnToJournalMs };
+}
+
+// The inventory fixture adds exactly two journal messages per step (the
+// response and its tool result, or the next submission at a sheet boundary).
+// A verified readback can add one non-journal message to the last request.
+export function verifyInventoryInput(q, budgets, action) {
+  const size = 2 * q.q - 1;
+  const anchor = q.inputs.length === size + 2;
+  assert.equal(q.inputs.length, size + 1 + Number(anchor));
+  for (const [j,input] of q.inputs.entries()) {
+    assert.equal(input.position,j);
+    assert.ok(input.source != null && input.source < q.seq);
+    if (!j) {
+      assert.equal(input.kind,'instruction_render');
+    } else if (j <= size) {
+      assert.equal(input.kind,'journal_position');
+      assert.equal(input.history,j-1);
+    }
+  }
+  const plans = budgets.filter(b => b.q === q.q && b.readProgress?.action === 'guide');
+  assert.equal(plans.length,Number(anchor));
+  if (!anchor) return false;
+  assert.equal(q.q % 24,0);
+  const b = plans[0], message = q.inputs.at(-1);
+  assert.equal(message.kind,'read_progress_guide');
+  assert.equal(message.role,'system');
+  assert.equal(message.source,b.seq);
+  assert.equal(message.journal,null);
+  assert.equal(b.run,q.run);
+  assert.equal(b.step,q.step);
+  assert.deepEqual(b.history,[0,size]);
+  assert.ok(message.version && message.version === b.readProgress.guide);
+  assert.equal(b.readProgress.tokens,b.tail);
+  assert.ok(b.tail > 0 && b.tailCounted);
+  assert.deepEqual(b.readProgress.readbacks,[[size-1,size-3]]);
+  for (const [delta,tool] of [[1,'read_file'],[2,'write_file']]) {
+    const a = action.get(q.q - delta);
+    assert.equal(a?.tool,tool);
+    assert.equal(a.run,q.run);
+    assert.equal(q.inputs[size-2*(delta-1)].source,a.observedAt);
+  }
+  return true;
+}
+
 export function verifyInventory(batch, sealed, seal) {
   const index = read(join(sealed, 'index.json'));
   assert.equal(readFileSync(join(sealed, 'index.sha256'), 'utf8').trim(), seal);
@@ -50,7 +112,7 @@ export function verifyInventory(batch, sealed, seal) {
   assert.equal(d.duplicate.length, sheets > 1 ? 1 : 0);
   if (sheets > 1) assert.equal(d.duplicate[0].laterStartsInRun, 0);
   const action = new Map(d.actions.map(a => [a.originQ, a]));
-  let positions = 0, directives = 0, bytes = 0;
+  let positions = 0, directives = 0, readbackGuides = 0, bytes = 0;
   for (const [i, m] of observed.entries()) {
     const q = d.requests[i], t = q.tries[0];
     assert.equal(q.tries.length, 1);
@@ -66,18 +128,9 @@ export function verifyInventory(batch, sealed, seal) {
     assert.equal(wire.sdkBytes, m.bytes);
     assert.equal(wire.route, 'replay');
     bytes += wire.bytes;
-    for (const [j, input] of q.inputs.entries()) {
-      assert.equal(input.position, j);
-      assert.ok(input.source != null && input.source < q.seq);
-      if (j === 0) {
-        directives++;
-        assert.equal(input.kind, 'instruction_render');
-      } else {
-        positions++;
-        assert.equal(input.kind, 'journal_position');
-        assert.equal(input.history, j - 1);
-      }
-    }
+    if (verifyInventoryInput(q,d.budgets,action)) readbackGuides++;
+    directives++;
+    positions += q.q * 2 - 1;
     const a = action.get(q.q);
     assert.equal(a?.tool ?? null, m.tool);
     if (m.tool) {
@@ -86,6 +139,7 @@ export function verifyInventory(batch, sealed, seal) {
       if (m.tool === 'read_file') assert.equal(a.read?.coverage, 'whole');
     }
   }
+  assert.ok(readbackGuides === 0 || readbackGuides === sheets);
   assert.equal(control.bytes, bytes);
   const versions = d.files.map(f => {
     assert.equal(f.versions.length, 1);
@@ -99,14 +153,9 @@ export function verifyInventory(batch, sealed, seal) {
   return {
     source: 'offline', seal, sourceHash, result, sheets, packageRows: control.packageRows, calls: observed.length, bytes,
     fixtureUnits: control.fixtureUnits, peakPrompt: Math.max(...observed.map(r => r.prompt)), events: d.captured,
-    positions, directives, actions: d.actions.length, approvals: d.counts.approvals,
+    positions, directives, readbackGuides, actions: d.actions.length, approvals: d.counts.approvals,
     replayedSubmission: d.duplicate.map(r => ({ seq: r.seq, starts: r.laterStartsInRun })), versions,
-    observations: d.anomalies.map(n => {
-      const a = d.actions.find(r => r.returned === n.seq);
-      return { code: n.code, seq: n.seq, tool: a?.tool, elapsedMs: a?.elapsedMs,
-        returnCaptureMs: a?.returnCaptureMs, postProcessMs: a?.postProcessMs,
-        readyToJournalMs: a?.readyToJournalMs, returnToJournalMs: a?.returnToJournalMs };
-    }),
+    observations: d.anomalies.map(n => enduranceObservation(d.actions,n)),
   };
 }
 
