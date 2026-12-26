@@ -87,7 +87,8 @@ export async function restoreTour(dir, target, mode) {
   const replay = archivePrefix(dir, full ? 120 : locate ? 85 : 100);
   const offline = offlineGate(plan, [[],[],[],['INERT_SUFFIX']]);
   // Original cuts must stay byte-identical even when new sessions split at line endings.
-  const result = await runStudy({ ...plan, legacyToolHints: true, compaction: { ...plan.compaction, summarySplit: 'legacy' } },
+  const result = await runStudy({ ...plan, legacyToolHints: true, legacyReadHeader: true,
+    compaction: { ...plan.compaction, summarySplit: 'legacy' } },
     target, { live: false, replay, send: offline.send });
   const summary = { sameInputs: replay.copied, mode, calls: result.calls, outcome: result.phases.at(-1)?.status,
     stopped: result.stopped, inert: offline.seen.length };

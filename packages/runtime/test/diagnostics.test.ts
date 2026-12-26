@@ -89,7 +89,7 @@ describe('read_file line metadata', () => {
     const base = { relativePath: 'private.txt', sha256: 'private-digest', bytes: 0, exactUtf8: true, lines: 1,
       start: 0, end: 1, selectedChars: 0, returnedChars: 0 };
     const facts = { physicalLines: 0, endsWithLf: false, lastPhysicalLineEmpty: null };
-    for (const extra of [{}, facts]) {
+    for (const extra of [{}, facts, { ...facts, headerMode: 'physical' as const }, { ...facts, headerMode: 'positions' as const }]) {
       const cap = capture(), group = new ToolObservation(cap.port, meta);
       group.start({ call, input: {} }, {}, null);
       group.fileRead(call)!({ ...base, ...extra });

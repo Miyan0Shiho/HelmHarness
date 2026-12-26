@@ -61,7 +61,9 @@ function choose(messages: Line[]): Choice | null {
   const table = header + records.join('\n') + '\n';
   if (!saved) return { name: 'write_file', path, content: table };
   if (!readBack) return { name: 'read_file', path };
-  assert.ok(readBack.includes(table.trimEnd()), 'Readback disagrees with the source receipts');
+  const lines = records.length + 1;
+  assert.equal(readBack, path + ' — lines 1-' + lines + ' of ' + lines + '\n' + table,
+    'Readback disagrees with the source receipts');
   return null;
 }
 

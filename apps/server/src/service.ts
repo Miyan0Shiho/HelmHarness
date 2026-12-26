@@ -68,6 +68,8 @@ export interface CreateServiceOptions {
   readonly demo?: boolean;
   readonly protectedPaths?: readonly string[];
   readonly runtimeConfig?: RuntimeConfigOverrides;
+  /** Frozen offline studies only. Independent of tool definitions and instructions. */
+  readonly legacyReadHeader?: boolean;
   /** Optional host restriction. An empty list exposes no tools. Never overrides review or approval policy. */
   readonly toolAllowlist?: readonly string[];
   /** Optional additional restriction by name, e.g. a read-only stage of a local study. */
@@ -330,6 +332,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const protectedPaths = [resolve(options.dataDir), join(defaultWorkspace, '.env'),
         join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])];
       const local = createLocalTools({ workspace: record.cwd, protectedPaths, dataDir: resolve(options.dataDir),
+        legacyReadHeader: options.legacyReadHeader === true,
         ...(options.executionPolicy === undefined ? {} : { executionPolicy: options.executionPolicy }) });
       const images = createImageTools({ workspace: record.cwd, protectedPaths });
       const lsp = createLspTools({ workspace: record.cwd, protectedPaths });

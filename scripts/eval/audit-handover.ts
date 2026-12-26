@@ -115,8 +115,9 @@ async function exercise(packet: PublicSample, name: string, denyUpdate: boolean,
       settings: new SettingsStore({ dataDir, environment: {
         HELMHARNESS_CONTEXT_WINDOW: '8704', HELMHARNESS_MAX_OUTPUT_TOKENS: '2048',
       } }),
-      // The old budget boundary included the complete memory template.
+      // The frozen input includes the complete memory template and split-position headers.
       instructions: { userSkillDirectories: [], userInstructionFiles: [], legacyToolHints: true },
+      legacyReadHeader: true,
       executionPolicy: { network: 'off', mode: 'full-access' }, toolAllowlist: toolNames,
       // Historical packets were generated with a hard prefix cap. Preserve that experiment.
       trace: { review }, runtimeConfig: { maxSteps: 8, maxProviderRetries: 0,
