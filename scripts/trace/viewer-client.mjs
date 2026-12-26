@@ -821,6 +821,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           '相同回执 ' + fmt(b.readProgress.repeated) + ' / ' + fmt(b.readProgress.total) +
           '，连续相同 ' + fmt(b.readProgress.matching) + ' 轮，计入停止条件 ' +
           fmt(b.readProgress.consecutive) + ' 轮，本次未完整带入 ' + fmt(b.readProgress.hidden) + ' 份',
+          b.readProgress.firstRechecks ? tag('首次分批复核 ' + fmt(b.readProgress.firstRechecks) + ' 项') : null,
           tag(({ observe: '仅观察', guide: '建议改变做法', no_room: '未留出提示空间',
             handoff: '提前交接，完成情况未确认' })[b.readProgress.action] ?? '未知'),
           b.readProgress.guide ? tag(q.inputs.some(i => i.kind === 'read_progress_guide') ? '提示与请求相符' : '提示待核') : null)) : null,

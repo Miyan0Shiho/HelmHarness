@@ -36,6 +36,29 @@ describe('versioned reads across groups', () => {
     expect(send(g, group('x'))?.guide).toContain('correctness');
   });
 
+  it('does not end a split recheck before each hidden selection can first reach the answer', () => {
+    const g = new ReadProgress('guard');
+    const files = ['a', 'b', 'c', 'd', 'e', 'f'];
+    send(g, group(...files), 20);
+    for (const [i, file] of files.entries()) {
+      const event = send(g, group(file))?.decision;
+      expect(event).toMatchObject({ repeated: 1, matching: i + 1, consecutive: 0, firstRechecks: 1 });
+      expect(g.stalled).toBe(false);
+    }
+    for (let i = 1; i <= 5; i++) expect(send(g, group(files[i]!))?.decision.consecutive).toBe(i);
+    expect(g.stalled).toBe(true);
+  });
+
+  it('grants a hidden selection a single recheck, including duplicates within one batch', () => {
+    const g = new ReadProgress('guard');
+    send(g, group('x','x'), 20);
+    expect(send(g, group('x','x'), 20)?.decision.consecutive).toBe(0);
+    for (let i = 1; i <= 5; i++) {
+      expect(send(g, group('x'), 20)?.decision.consecutive).toBe(i);
+      expect(g.stalled).toBe(i === 5);
+    }
+  });
+
   it('tracks different order, alternating subsets, new selections and content versions', () => {
     const g = new ReadProgress('guard');
     expect(send(g, group('x','x','y','z'))?.decision.consecutive).toBe(0);
@@ -140,6 +163,36 @@ async function exercise(variation: Variation, policy?: ReadPolicy, trace = false
 }
 
 describe('read-only convergence in a real runtime', () => {
+  it('finishes a legitimate six-part review when compaction consumed the first burst', async () => {
+    const provider = new ScriptedProvider(), tools = new ScriptedTools(), store = new MemoryStore();
+    const runtime = createRuntime({ provider, tools, store, config: { maxSteps: 12,
+      contextWindowTokens: 3700, reservedOutputTokens: 1200, contextSafetyMarginTokens: 100,
+      compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 0 } } });
+    const body = 'a'.repeat(1250);
+    tools.add('read_file', { run(input, ctx) {
+      const path = (input as { path: string }).path;
+      ctx.onFileRead?.(sample(path, { bytes: body.length, selectedChars: body.length, returnedChars: body.length }));
+      return { content: body, isError: false };
+    } });
+    let answer = 0, summaries = 0;
+    const call = (n: number) => toolCall('call-' + answer + '-' + n, 'read_file', { path: 'part' + n });
+    provider.onRequest = request => {
+      if (!request.tools.length) { summaries++; provider.enqueueEvents(textEvents('Short note.')); return; }
+      const i = answer++;
+      provider.enqueueEvents(i === 0 ? toolEvents([1,2,3,4,5,6].map(call), { reasoning: 'b'.repeat(2600) })
+        : i <= 6 ? toolEvents([call(i)]) : textEvents('Done.'));
+    };
+    try {
+      const out = await (await runtime.submit({ sessionId: 's', requestId: 'r', text: 'Check all parts.' })).done;
+      expect(out.status).toBe('completed');
+      expect(summaries).toBeGreaterThan(0);
+      const firstReview = provider.requests.filter(req => req.tools.length)[1];
+      expect(firstReview!.messages.some(m => m.role === 'tool')).toBe(false);
+      expect(tools.executions).toHaveLength(12);
+      expect(answer).toBe(8);
+    } finally { await runtime.close(); }
+  });
+
   it('compares effective reads, charges prompts once, and keeps a failed handoff distinct from a normal answer', async () => {
     const { out, requests, store, tools, rows } = await exercise('pass', undefined, true);
     expect(out.status).toBe('failed');

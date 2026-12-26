@@ -86,24 +86,53 @@ function queries(user: string, start: number, sources: readonly SourceText[]): Q
 }
 
 function matches(query: readonly Query[], sources: readonly SourceText[], visible: number) {
-  const byTerm = new Map(query.map(q => [q.term, { q, hits: [] as Hit[] }]));
+  const byTerm = new Map(query.map(q => [q.term, { q, hits: [] as Hit[], links: new Set<string>() }]));
   for (const s of sources) {
     if (s.position >= visible) continue;
     let offset = s.bodyAt, line = 0;
     for (const raw of s.body.split('\n')) {
       const text = raw.endsWith('\r') ? raw.slice(0,-1) : raw;
       line++;
+      let first: string | undefined;
       for (const [term, termStart] of terms(text, Number.MAX_SAFE_INTEGER)) {
         const group = byTerm.get(term);
-        if (!group || group.q.at === s.position || group.hits.length >= 17) continue;
+        if (!group || group.q.at === s.position) continue;
+        // Merge intersecting groups even when one has already overflowed.
+        // Otherwise a second, affordable term can silently select only one
+        // side of a conflict. Keep bounded edges, not unbounded copies of rows.
+        if (first === undefined) first = term;
+        else {
+          group.links.add(first);
+          byTerm.get(first)!.links.add(term);
+        }
+        if (group.hits.length >= 17) continue;
         group.hits.push({ path: s.path, position: s.position, proposal: s.proposal,
           line, offset, text, query: group.q.at, queryStart: group.q.start, termStart, termChars: term.length });
       }
       offset += raw.length + 1;
     }
   }
-  return [...byTerm.values()].filter(v => v.hits.length)
-    .sort((a, b) => b.q.priority - a.q.priority || a.hits.length - b.hits.length);
+  const rank = (a: { q: Query; hits: Hit[] }, b: { q: Query; hits: Hit[] }) =>
+    b.q.priority - a.q.priority || a.hits.length - b.hits.length;
+  const assigned = new Set<string>();
+  const components: { q: Query; hits: Hit[]; oversized: boolean }[] = [];
+  for (const [term, entry] of byTerm) {
+    if (!entry.hits.length || assigned.has(term)) continue;
+    const connected = new Set([term]);
+    for (const id of connected) {
+      assigned.add(id);
+      for (const linked of byTerm.get(id)!.links) connected.add(linked);
+    }
+    const ranked = [...connected].map(id => byTerm.get(id)!).sort(rank);
+    const lines = new Map<string, Hit>();
+    for (const group of ranked) for (const hit of group.hits) {
+      const id = hit.position + '/' + hit.line;
+      if (!lines.has(id)) lines.set(id, hit);
+    }
+    components.push({ q: ranked[0]!.q, hits: [...lines.values()],
+      oversized: ranked.some(v => v.hits.length > 16) });
+  }
+  return components.sort(rank);
 }
 
 const lineIntro = '\n\n[HelmHarness context, separate from the current tool result] '
@@ -152,10 +181,10 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
   for (const full of carrier ? [true, false] : [false]) {
     const selected = new Map<string, Hit>();
     let omitted = 0, text = '', tokens = 0;
-    for (const { hits } of groups) {
+    for (const { hits, oversized } of groups) {
       // Add every matching line for a key together. Never choose a winner
       // by comparing to the old summary or by picking only the latest row.
-      if (hits.length > 16 || (full && hits.some(h => h.text.length > 512))) { omitted++; continue; }
+      if (oversized || hits.length > 24 || (full && hits.some(h => h.text.length > 512))) { omitted++; continue; }
       const next = new Map(selected);
       for (const h of hits) {
         const id = h.position + '/' + h.line;

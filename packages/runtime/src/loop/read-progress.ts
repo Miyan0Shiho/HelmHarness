@@ -58,7 +58,7 @@ export class ReadBatch {
   }
 }
 
-interface Entry { path: string; position: number; shown: number | null; epoch: number }
+interface Entry { path: string; position: number; shown: number | null; epoch: number; rechecked: boolean }
 type State = 'new' | 'changed' | 'repeat' | 'boundary' | 'steering' | 'capacity';
 export interface ReadDecision {
   readonly state: State;
@@ -72,6 +72,8 @@ export interface ReadDecision {
   readonly consecutive: number;
   readonly guided: number;
   readonly hidden: number;
+  /** Distinct selections checked again for the first time after being hidden. */
+  readonly firstRechecks?: number;
   readonly action: 'observe' | 'guide' | 'no_room' | 'handoff';
 }
 
@@ -98,7 +100,7 @@ export class ReadProgress {
   private matching = 0;
   private consecutive = 0;
   private guided = 0;
-  private last: Pick<ReadDecision, 'state' | 'fresh' | 'repeated' | 'pairs'> | undefined;
+  private last: Pick<ReadDecision, 'state' | 'fresh' | 'repeated' | 'pairs' | 'firstRechecks'> | undefined;
 
   constructor(private readonly policy: Exclude<ReadPolicy, 'off'>) {}
 
@@ -146,26 +148,33 @@ export class ReadProgress {
       this.matching = this.consecutive = this.guided = 0;
     }
     const pairs: [number, number, number | null][] = [];
+    const firstRechecks = new Set<string>();
     let firstSinceWrite = false;
     for (const r of reads) {
       const prior = this.seen.get(r.key);
       if (prior) {
         pairs.push([r.position, prior.position, prior.shown]);
         if (prior.epoch !== this.epoch) firstSinceWrite = true;
+        if (prior.shown === null && !prior.rechecked) firstRechecks.add(r.key);
       }
     }
     // Never count duplicates within a single burst as consecutive decisions.
     for (const r of reads) {
       this.versions.set(r.path, r.version);
-      this.seen.set(r.key, { path: r.path, position: r.position,
-        shown: this.seen.get(r.key)?.shown ?? null, epoch: this.epoch });
+      const prior = this.seen.get(r.key);
+      this.seen.set(r.key, { path: r.path, position: r.position, shown: prior?.shown ?? null,
+        epoch: this.epoch, rechecked: firstRechecks.has(r.key) || prior?.rechecked === true });
     }
     const fresh = count - pairs.length;
     this.matching = fresh ? 0 : this.matching + 1;
-    if (fresh || firstSinceWrite) this.consecutive = this.guided = 0;
+    // A large batch may have been absorbed by a summary before any answer
+    // saw it. Rechecking that batch piecemeal deserves one chance per key,
+    // even if it does not change the version. Never refresh that chance on a cut.
+    if (fresh || firstSinceWrite || firstRechecks.size) this.consecutive = this.guided = 0;
     else this.consecutive++;
     this.pending = reads;
-    this.last = { state: changed ? 'changed' : fresh ? 'new' : 'repeat', fresh, repeated: pairs.length, pairs };
+    this.last = { state: changed ? 'changed' : fresh ? 'new' : 'repeat', fresh, repeated: pairs.length, pairs,
+      ...(firstRechecks.size ? { firstRechecks: firstRechecks.size } : {}) };
   }
 
   /** Leave a full recheck and at least two delivered guides before falling back. */

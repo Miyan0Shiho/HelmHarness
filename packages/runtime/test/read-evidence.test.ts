@@ -166,6 +166,27 @@ describe('authorized history lookup after compaction', () => {
     expect(r.omitted).toBeGreaterThan(0);
   });
 
+  it('protects conflicts even when another query word could afford just one row', () => {
+    for (const length of [437, 900]) {
+      const w = create();
+      w.append('old', 'key-7 verify\nkey-7 ' + 'b'.repeat(length));
+      const start = w.user('verify key-7');
+      w.append('now', 'short body');
+      const v = recallEvidence(w.input(start, { room: 300 }))!;
+      expect(v.state).toBe('locations');
+      expect(v.items.map(h => h.line)).toEqual([1, 2]);
+      expect(v.guide).not.toContain('verify');
+    }
+  });
+
+  it('remembers that the oversized group overlaps even beyond the seventeenth match', () => {
+    const w = create();
+    w.append('old', 'key-7 a\n'.repeat(21) + 'key-7 verify more\nmore current');
+    const start = w.user('more verify key-7');
+    w.append('now', 'short body');
+    expect(recallEvidence(w.input(start))?.items).toEqual([]);
+  });
+
   it('does not cherry-pick one of many matches or silently keep one side when the other line is too big', () => {
     const w = create();
     w.append('old', 'key-7 first\nkey-7 ' + 'b'.repeat(900));
