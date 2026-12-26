@@ -183,7 +183,7 @@ export class TraceStore implements DiagnosticPort {
         attemptId: publicId(key, scope.attemptId), dispatchId: publicId(key, scope.dispatchId),
         journalSeq: scope.journalSeq ?? null, fields: data,
       };
-      let payload = JSON.stringify(row);
+      let payload = (reuse ? memo.serialize(row) : undefined) ?? JSON.stringify(row);
       let bytes = Buffer.byteLength(payload);
       const capped = bytes > maxRowBytes;
       if (capped) {

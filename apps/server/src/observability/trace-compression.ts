@@ -8,9 +8,12 @@ export const maxRowBytes = 512 * 1024;
 const packable = new Set<TraceKind>(['model.requested', 'transport.dispatched', 'transport.forwarded']);
 const sha = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
-export function packRow(kind: TraceKind, step: number | null, payload: string, bytes: number) {
-  const plain = { payload, bytes, packed: null };
-  if (!packable.has(kind) || bytes < 8192 || bytes > maxRowBytes) return plain;
+function plain(payload: string | Buffer, bytes: number) {
+  return { payload: typeof payload === 'string' ? payload : payload.toString('utf8'), bytes, packed: null };
+}
+
+export function packRow(kind: TraceKind, step: number | null, payload: string | Buffer, bytes: number) {
+  if (!packable.has(kind) || bytes < 8192 || bytes > maxRowBytes) return plain(payload, bytes);
   // Storage stays independent from capture policy. A codec failure must not
   // cause the request boundary to be dropped.
   try {
@@ -23,7 +26,7 @@ export function packRow(kind: TraceKind, step: number | null, payload: string, b
     const size = Buffer.byteLength(stub) + packed.byteLength;
     if (size < bytes) return { payload: stub, bytes: size, packed };
   } catch { /* Use the normal row. */ }
-  return plain;
+  return plain(payload, bytes);
 }
 
 interface Header { encoding: 'br1'; step: number | null; expanded: number; digest: string }

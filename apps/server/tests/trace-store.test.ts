@@ -332,6 +332,40 @@ test('invalid fields never enter the verified message set or displace a valid ch
   } finally { store.close(); }
 });
 
+test('encoded prefixes preserve exact JSON on partial tails, reordering, edits and ambiguous keys', () => {
+  const dir = sandbox();
+  const store = new TraceStore(dir);
+  const expected: string[] = [];
+  try {
+    start(store);
+    for (const scenario of ['one', 'two', 'tail', 'swap', 'edit', 'collision']) {
+      store.record(run, 'model.requested', e => {
+        const block = (n: number) => e.metadataChunk!('request', n, String(n), () =>
+          Array.from({ length: 32 }, (_, i) => ({ role: 'user', pos: n + i, content: e.text('user', secret + i) })));
+        const messages = [...block(0), ...(scenario === 'one' ? [] : block(32))];
+        if (scenario === 'swap') [messages[0], messages[1]] = [messages[1]!, messages[0]!];
+        if (scenario === 'edit') messages[35] = { role: 'tool', pos: 999 };
+        if (scenario === 'tail') messages.push({ role: 'user', pos: 64 });
+        const fields = { scenario, messages, nested: { messages: scenario === 'collision' ? null : [] }, end: true };
+        expected.push(JSON.stringify(fields));
+        return fields;
+      });
+    }
+    const bundle = store.export(run, 0);
+    assert.deepEqual(bundle.overview.gaps, []);
+    assert.deepEqual(bundle.events.map(e => JSON.stringify(e.fields)), expected);
+    assert.equal(bundle.overview.eventBytes, bundle.events.reduce((bytes, { traceSeq: _, ...row }) =>
+      bytes + Buffer.byteLength(JSON.stringify(row)), 0));
+    assert.ok(!JSON.stringify(bundle).includes(secret));
+    store.record(run, 'model.requested', e => ({
+      messages: [...e.metadataChunk!('request', 0, '0', () => []), ...Array<string>(6000).fill('row.'.repeat(25))],
+    }));
+    const last = store.export(run, 0);
+    assert.ok(last.overview.gaps.includes('capped'));
+    assert.equal(last.events.at(-1)!.fields['messageCount'], 6032);
+  } finally { store.close(); }
+});
+
 test('large metadata manifests remain independently readable by step and charge compressed storage only', () => {
   const dir = sandbox();
   let store = new TraceStore(dir, { retention: { perSession: 64 * 1024 } });
