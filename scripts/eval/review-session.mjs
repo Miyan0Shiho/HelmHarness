@@ -181,6 +181,18 @@ function grant(sessionId, expiresAt, plan) {
       ...plan.stages.flatMap(s => Object.values(s.add ?? {}))] };
 }
 
+// Only explicit public study inventories can be advertised. This never
+// enumerates a directory, and earlier stages cannot discover later names.
+function studyGrants(plan, phase) {
+  if (plan.grantsFromPhase == null || phase < plan.grantsFromPhase || phase > plan.stages.length) return;
+  const read = new Set(Object.keys(plan.files));
+  for (const stage of plan.stages.slice(0, phase)) {
+    for (const name of Object.keys(stage.add ?? {})) read.add(name);
+    for (const name of stage.writes) if (!plan.deny?.includes(name)) read.add(name);
+  }
+  return { read: [...read].sort(), write: [...plan.stages[phase - 1].writes].sort() };
+}
+
 /** A real tool loop with approval, restart, source immutability and no network tools. */
 export async function runStudy(plan, directory, gate) {
   // Preserve old instructions and read receipts independently, only for
@@ -188,6 +200,14 @@ export async function runStudy(plan, directory, gate) {
   const legacyToolHints = plan.legacyToolHints === true;
   const legacyReadHeader = plan.legacyReadHeader === true;
   if (legacyToolHints || legacyReadHeader) assert(gate.live === false && gate.replay?.live === false);
+  if (plan.grantsFromPhase != null) {
+    const from = plan.grantsFromPhase;
+    assert(Number.isSafeInteger(from) && from >= 1 && from <= plan.stages.length);
+    assert(!legacyReadHeader && !legacyToolHints && plan.allowed.every(x => ['read_file', 'write_file'].includes(x)));
+    for (let i = Math.max(from - 2, 0); i < plan.stages.length - 1; i++) {
+      assert.equal(plan.stages[i].reopen, true, 'stage-scoped grants require a new host for each phase');
+    }
+  }
   const dir = fixture(plan);
   const { workspace, dataDir } = dir;
   const sessionId = randomUUID(), expiresAt = Date.now() + 3600_000;
@@ -215,6 +235,7 @@ export async function runStudy(plan, directory, gate) {
         legacyReadHeader,
         executionPolicy: { network: 'off', mode: 'full-access' },
         providerFactory: () => study.provider, toolAllowlist: plan.allowed,
+        fileGrants: studyGrants(plan, phase),
         toolAvailable: name => legacyToolHints || name !== 'write_file' || activeWrites.length > 0,
         toolInputAllowed: (name, args) => permittedTarget(name, args, paths, activeWrites),
         trace: { review: grant(sessionId, expiresAt, plan) },

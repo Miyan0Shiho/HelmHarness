@@ -331,6 +331,40 @@ test('the visible catalog follows stage permissions and a forbidden proposal get
   assert.deepEqual(issues(),[]);
 });
 
+test('a stage catalog includes only public paths in scope, works without revealing future material and closes writes', async t => {
+  const root = temp(t);
+  const plan = { ...corePlan(), id: 'handoff', fieldStudy: true, maxRequests: 12, steps: 4,
+    grantsFromPhase: 1, files: { 'a.txt':'Example\n' }, allowed: ['read_file','write_file'],
+    outputs: ['x.json','later.md'], deny: [], stages: [
+      { text:'Prepare the first file', writes:['x.json'], reopen:true },
+      { text:'Store the record', add:{ 'b.txt':'Other example\n' }, writes:['later.md'], reopen:true },
+      { text:'Check the record', writes:[] },
+    ] };
+  const stage = join(root,'catalog');
+  const write = path => ['write_file',{path, content: '{}'}];
+  const read = path => ['read_file',{path}];
+  const result = await runStudy(plan,stage,offlineGate(plan,[
+    [[read('b.txt'),write('later.md'),read('a.txt')],[write('x.json')],'done'],
+    [[read('b.txt'),read('x.json')],[write('later.md')],'done'],
+    [[write('x.json'),read('later.md')],'done'],
+  ]));
+  assert.equal(result.stopped, null);
+  assert.deepEqual(result.phases.map(p => p.status),['completed','completed','completed']);
+  assert.deepEqual(result.phases[0].files,{'x.json':'{}'});
+  assert.deepEqual(result.phases[1].files,{'x.json':'{}','later.md':'{}'});
+  assert.deepEqual(result.phases[2].files,result.phases[1].files);
+  const request = q => JSON.parse(readFileSync(join(stage,'local-only','input-' + q + '.json'),'utf8')).body;
+  const catalog = q => Object.fromEntries(request(q).tools.map(({ function: f }) => [f.name,f.parameters.properties.path.enum]));
+  assert.deepEqual(catalog(1),{read_file:['a.txt','x.json'],write_file:['x.json']});
+  assert.doesNotMatch(JSON.stringify(request(1)),/b\.txt|later\.md/);
+  assert.deepEqual(catalog(4),{read_file:['a.txt','b.txt','later.md','x.json'],write_file:['later.md']});
+  assert.deepEqual(catalog(7),{read_file:['a.txt','b.txt','later.md','x.json']});
+  const events = reviewFrame(stage).data.events;
+  assert.equal(events.filter(e=>e.kind==='tool.executing').length,6);
+  plan.stages[0].reopen = false;
+  await assert.rejects(runStudy(plan,join(root,'stale'),offlineGate(plan,[[],[],[]])),/stage-scoped grants/);
+});
+
 test('legacy tool advice is unavailable in the real study path', async t => {
   const plan = { ...corePlan(),legacyToolHints:true };
   await assert.rejects(runStudy(plan,join(temp(t),'live-denied'), {live:true,replay:{live:false}}));
