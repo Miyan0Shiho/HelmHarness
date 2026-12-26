@@ -1573,6 +1573,32 @@ function interactions(events, actions, runs, requests, reader) {
   return { goals: report, questions };
 }
 
+// SQLite assigns observations.seq across traces. A full session export has
+// independent counts from the trace-filtered query. Keep only numeric order
+// information for a sparse session. A cursor must never consult these totals.
+function sessionOrder(bundle, events, through) {
+  const m = bundle.manifest;
+  if (m.scope !== 'session' || through !== m.through || !events.length) return;
+  const o = bundle.overview;
+  if (o.schemaVersion !== 1 || o.gaps.includes('window') || m.range?.after > 0) return;
+  if (o.rows !== events.length || o.firstSeq !== events[0].traceSeq || o.through !== through
+    || events.at(-1).traceSeq !== through || o.dropped !== 0 || o.removed !== 0 || o.inherited) return null;
+  if (o.firstSeq === 1 && o.rows === through) return;
+  if (!o.traceId || o.runId !== null || o.coverage !== 'recorded' || o.gaps.length
+    || !Number.isSafeInteger(o.eventBytes) || o.eventBytes <= 0 || m.range?.next != null
+    || m.range && (m.range.after !== 0 || m.range.target !== through)) return null;
+  let last = 0;
+  const jumps = [];
+  for (const row of events) {
+    const n = row.traceSeq;
+    if (row.traceId !== o.traceId || row.schemaVersion !== 1 || !Number.isSafeInteger(n)
+      || n <= last || row.kind === 'capture.gap') return null;
+    if (last && n > last + 1) jumps.push([last, n]);
+    last = n;
+  }
+  return { firstSeq: o.firstSeq, through, rows: o.rows, eventBytes: o.eventBytes, jumps };
+}
+
 /** Every claim uses only observations up to the chosen cursor, including the version references.
  * A partial view omits later outcomes and the final overview. */
 export function diagnose(bundle, through = bundle.manifest.through) {
@@ -1927,8 +1953,10 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   for (const r of events) if (r.processInstanceId !== processes.at(-1)?.process) {
     processes.push({ seq: seq(r), process: r.processInstanceId, run: r.runId });
   }
+  const order = partial ? undefined : sessionOrder(bundle, events, through);
   return {
     version: 1, through, partial, captured: events.length, scope: bundle.manifest.scope, gaps: uniq(gaps),
+    ...(order === undefined ? {} : { sessionOrder: order }),
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
     runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions, continued, shifts, rereads, blockedWrites, revisits,

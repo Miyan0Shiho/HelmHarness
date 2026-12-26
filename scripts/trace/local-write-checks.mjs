@@ -35,13 +35,35 @@ export function localWriteChecks(rows, report, current) {
     if (report.inherited || report.gaps.some(g => ['unsupported', 'corrupt', 'unavailable', 'dropped'].includes(g))) return false;
     // The SDK recorder may start after session creation. A verified suffix
     // can prove an entire later operation, never the missing prefix.
-    let last = (current[0]?.traceSeq ?? 1) - 1, prev = 0;
-    if (last && (report.scope !== 'session' || !(report.gaps.includes('window')
+    const order = report.sessionOrder;
+    let last = (current[0]?.traceSeq ?? 1) - 1, prev = 0, jump = 0, observedBytes = 0;
+    // Marker position limits do not remove events or affect file identity.
+    // The independent trace overview must still have no gaps at all.
+    if (order === null || order && (report.partial || report.scope !== 'session'
+      || report.gaps.some(g => !['position_limit', 'clipped_tags'].includes(g))
+      || order.rows !== report.captured || order.firstSeq !== last + 1 || order.through !== report.through
+      || !Array.isArray(order.jumps))) return false;
+    if (!order && last && (report.scope !== 'session' || !(report.gaps.includes('window')
       || report.partial && report.gaps.includes('cursor_restricted')))) return false;
-    result.incomplete = !!last || report.gaps.includes('window');
+    result.incomplete = (!order && !!last) || report.gaps.includes('window');
+    const ids = new Set();
     for (const e of current) {
-      if (e.traceSeq > report.through) continue;
-      if (e.traceSeq !== ++last || e.kind === 'capture.gap' || !e.traceId || e.traceId !== current[0].traceId) return false;
+      if (e.traceSeq > report.through && report.partial) continue;
+      if (!Number.isSafeInteger(e.traceSeq) || e.traceSeq <= last || e.traceSeq > report.through
+        || e.kind === 'capture.gap' || !e.traceId || e.traceId !== current[0].traceId) return false;
+      if (e.traceSeq !== last + 1) {
+        const pair = order?.jumps[jump++];
+        if (pair?.[0] !== last || pair[1] !== e.traceSeq) return false;
+      }
+      if (order) {
+        // traceSeq is attached by the reader after loading the stored JSON.
+        // Compare the expanded byte total, including for packed observations.
+        if (e.schemaVersion !== 1 || typeof e.eventId !== 'string' || !e.eventId || ids.has(e.eventId)) return false;
+        ids.add(e.eventId);
+        const { traceSeq, ...stored } = e;
+        observedBytes += bytes(JSON.stringify(stored));
+      }
+      last = e.traceSeq;
       events.set(last, e);
       const f = e.fields;
       if (e.kind === 'journal.link') {
@@ -58,7 +80,8 @@ export function localWriteChecks(rows, report, current) {
         || f.stage?.startsWith('restore_') && !f.entry
         || f.stage === 'changed' && !f.path?.version)) barriers.push(last);
     }
-    if (events.size !== report.captured || last !== report.through) return false;
+    if (events.size !== report.captured || last !== report.through
+      || order && (jump !== order.jumps.length || observedBytes !== order.eventBytes)) return false;
     for (const row of rows) if (row.seq <= report.through) {
       if (byEnd.size >= 8192) throw limit;
       byEnd.set(row.seq, row);
