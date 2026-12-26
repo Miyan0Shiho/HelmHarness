@@ -8,6 +8,7 @@ import {
   type ReadEvidence, type RuntimeConfigOverrides, type ToolContentBlock, type ToolRegistry,
 } from '@helmharness/runtime';
 import { createCompositeTools, createImageTools, createLocalTools } from './tools/index.ts';
+import { FileGrantPolicy, type FileGrants } from './tools/file-grants.ts';
 import type { ProcessTaskManager } from './tools/process-tasks.ts';
 import { stripAnsi } from './tools/process-tasks.ts';
 import { createLspTools } from './lsp/index.ts';
@@ -73,6 +74,8 @@ export interface CreateServiceOptions {
   readonly readEvidence?: ReadEvidence;
   /** Frozen offline studies only. Independent of tool definitions and instructions. */
   readonly legacyReadHeader?: boolean;
+  /** Opt in to read_file/write_file only. Names are public, exact and never bypass other checks. */
+  readonly fileGrants?: FileGrants;
   /** Optional host restriction. An empty list exposes no tools. Never overrides review or approval policy. */
   readonly toolAllowlist?: readonly string[];
   /** Optional additional restriction by name, e.g. a read-only stage of a local study. */
@@ -143,8 +146,9 @@ async function finishRecording(local: NonNullable<CreateServiceOptions['localRec
 /** One runtime owns both runs and compaction in each session. Storage owns durable state. */
 export function createHarnessService(options: CreateServiceOptions): HarnessService {
   const { store, settings } = options;
+  const grants = options.fileGrants === undefined ? null : new FileGrantPolicy(options.fileGrants);
   const allowed = options.toolAllowlist === undefined ? null : new Set(options.toolAllowlist);
-  const permitted = (name: string) => (!allowed || allowed.has(name)) &&
+  const permitted = (name: string) => (!grants || grants.hasTool(name)) && (!allowed || allowed.has(name)) &&
     (!options.toolAvailable || options.toolAvailable(name) === true);
   const checkTool = (name: string, input: unknown) => {
     if (!permitted(name)) throw new Error('Tool unavailable in this session.');
@@ -335,6 +339,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const protectedPaths = [resolve(options.dataDir), join(defaultWorkspace, '.env'),
         join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])];
       const local = createLocalTools({ workspace: record.cwd, protectedPaths, dataDir: resolve(options.dataDir),
+        ...(grants ? { fileGrants: grants } : {}),
         legacyReadHeader: options.legacyReadHeader === true,
         ...(options.executionPolicy === undefined ? {} : { executionPolicy: options.executionPolicy }) });
       const images = createImageTools({ workspace: record.cwd, protectedPaths });
@@ -366,7 +371,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             execute: (prepared, context) => mcpTools.execute(prepared, context),
           };
           const includeDesktop = process.platform === 'darwin';
-          const combined = createCompositeTools([
+          // Under file grants there is no secondary route, including run_code.
+          const combined = createCompositeTools(grants ? [local] : [
             local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
             createGoalTools(goals, createDriverGoalControl(goalDriver), diagnostics), images, ...web,
             dynamicMcpTools,
@@ -382,7 +388,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             // This publishes only a fully staged local snapshot: no discovery
             // wait before run admission, and no change on duplicate submissions.
             list() {
-              mcp.publishReadyTurn(id);
+              if (!grants) mcp.publishReadyTurn(id);
               const tools = selected.list();
               return allowed === null && !options.toolAvailable ? tools : tools.filter(tool => permitted(tool.name));
             },
@@ -392,6 +398,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             },
             async execute(prepared, context) {
               checkTool(prepared.call.name, prepared.input);
+              if (grants) local.checkFileGrant(prepared.call.name, prepared.input);
               return selected.execute(prepared, context);
             },
           };
@@ -501,7 +508,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const runtime = createRuntime({
       ...(evidence ? { readEvidence: { index: evidence.index, ...(evidence.phrases === false ? { phrases: false } : {}),
         authorize(source) {
-          if (source.sessionId !== id || !permitted('read_file')) return false;
+          if (source.sessionId !== id || !permitted('read_file')
+            || (grants && !grants.allows('read_file', source.path))) return false;
           // The authority applies to complete source files. A sliced permission,
           // an approval prompt or an active hook cannot authorize this reuse.
           const policy = hooks.getConfig();
@@ -536,7 +544,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       effort: view.provider.reasoningEffort, window: view.provider.contextWindow,
       maxOutput: view.provider.maxOutputTokens, customProvider: !!options.providerFactory,
       mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on',
-      toolsRestricted: allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
+      toolsRestricted: !!grants || allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
     }));
     const entry: RuntimeEntry = {
       runtime, revision, compaction: null,

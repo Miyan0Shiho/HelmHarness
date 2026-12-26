@@ -12,7 +12,8 @@ import type {
   ToolRegistry,
   ToolResult,
 } from '@helmharness/runtime';
-import { ToolInputError } from '@helmharness/runtime';
+import { isJsonObject, ToolInputError } from '@helmharness/runtime';
+import type { FileGrantPolicy } from './file-grants.ts';
 import { PathGuard } from './path-guard.ts';
 import { assertGlobPattern, compileGrepPattern, globWorkspace, grepWorkspace } from './file-search.ts';
 import { FileChangedError, readFileSnapshot, writeFileAtomicChecked } from './file-snapshot.ts';
@@ -504,6 +505,8 @@ function formatTaskPage(view: ProcessTaskView, page: TaskOutputPage): string {
 
 export interface CreateLocalToolsOptions {
   readonly workspace: string;
+  /** Restrict the entire registry to the host's public file paths. */
+  readonly fileGrants?: FileGrantPolicy;
   /** Host-only switch for frozen offline replays. Never a read_file argument. */
   readonly legacyReadHeader?: boolean;
   /** Service data directories, credential files and other paths the file tools must never touch. */
@@ -546,6 +549,8 @@ export interface CreateLocalToolsOptions {
  */
 export class LocalToolRegistry implements ToolRegistry {
   readonly #guard: PathGuard;
+  readonly #grants: FileGrantPolicy | undefined;
+  readonly #definitions: readonly ToolDefinition[];
   readonly #legacyReadHeader: boolean;
   readonly #environment: NodeJS.ProcessEnv;
   readonly #executionPolicy: ExecutionPolicySnapshot;
@@ -559,6 +564,8 @@ export class LocalToolRegistry implements ToolRegistry {
   readonly #prepared = new Map<string, PreparedState>();
 
   constructor(options: CreateLocalToolsOptions) {
+    this.#grants = options.fileGrants;
+    this.#definitions = this.#grants?.definitions(DEFINITIONS) ?? DEFINITIONS;
     this.#legacyReadHeader = options.legacyReadHeader === true;
     const defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000;
     const maxTimeoutMs = options.maxTimeoutMs ?? 300_000;
@@ -630,9 +637,18 @@ export class LocalToolRegistry implements ToolRegistry {
    * Metadata only. No capability is minted and file bytes are never loaded. */
   acceptsEvidencePath(relative: string): boolean {
     try {
-      const path = this.#guard.resolve(relative);
+      const path = this.#resolvePath('read_file', relative);
       return this.#guard.relativePath(path) === relative && statSync(path).isFile();
     } catch { return false; }
+  }
+
+  #resolvePath(name: string, path: string): string {
+    return this.#grants ? this.#grants.resolve(this.#guard, name, path) : this.#guard.resolve(path);
+  }
+
+  /** A checkpoint can read an existing write target before execute runs. */
+  checkFileGrant(name: string, input: JsonValue): void {
+    this.#grants?.resolve(this.#guard, name, isJsonObject(input) ? input['path'] : undefined);
   }
 
   get tasks(): ProcessTaskManager {
@@ -655,10 +671,13 @@ export class LocalToolRegistry implements ToolRegistry {
   }
 
   list(): readonly ToolDefinition[] {
-    return DEFINITIONS;
+    return this.#definitions;
   }
 
   async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
+    if (this.#grants && !this.#grants.hasTool(call.name)) {
+      throw new ToolInputError('Tool unavailable under file grants.', ['name']);
+    }
     switch (call.name) {
       case 'list': {
         const parsed = parseToolInput(ListInput, 'list', input);
@@ -668,7 +687,7 @@ export class LocalToolRegistry implements ToolRegistry {
       }
       case 'read_file': {
         const parsed = parseToolInput(ReadInput, 'read_file', input);
-        const canonical = this.#guard.resolve(parsed.path);
+        const canonical = this.#resolvePath(call.name, parsed.path);
         this.#prepared.set(call.id, {
           tool: 'read_file', source: parsed.path, canonical, offset: parsed.offset, limit: parsed.limit,
         });
@@ -676,7 +695,7 @@ export class LocalToolRegistry implements ToolRegistry {
       }
       case 'write_file': {
         const parsed = parseToolInput(WriteInput, 'write_file', input);
-        const canonical = this.#guard.resolve(parsed.path);
+        const canonical = this.#resolvePath(call.name, parsed.path);
         this.#prepared.set(call.id, {
           tool: 'write_file', source: parsed.path, canonical, content: parsed.content,
         });
@@ -1030,8 +1049,8 @@ export class LocalToolRegistry implements ToolRegistry {
     }
   }
 
-  #recheckSource(state: { readonly source: string; readonly canonical: string }): string {
-    const canonical = this.#guard.resolve(state.source);
+  #recheckSource(state: { readonly tool: string; readonly source: string; readonly canonical: string }): string {
+    const canonical = this.#resolvePath(state.tool, state.source);
     if (canonical !== state.canonical) {
       throw new ToolInputError('Path changed between preparation and execution.', ['path']);
     }
@@ -1390,21 +1409,27 @@ export class LocalToolRegistry implements ToolRegistry {
     return { content: lines.join('\n'), isError: false };
   }
 
+  #fileError(error: unknown): string {
+    // Native filesystem messages can include absolute host and temporary paths.
+    return this.#grants ? errnoCode(error) ?? 'File operation failed.' : errorMessage(error);
+  }
+
   #read(canonical: string, offset: number, limit: number, onRead: ToolExecutionContext['onFileRead']): ToolResult {
     let buffer: Buffer;
     let descriptor: number | null = null;
     try {
       descriptor = openSync(canonical, constants.O_RDONLY | constants.O_NOFOLLOW);
       const info = fstatSync(descriptor);
+      if (this.#grants && info.nlink !== 1) return errorResult('File grants require a single link.');
       if (!info.isFile()) {
         return errorResult('Not a regular file: ' + this.#guard.relativePath(canonical));
       }
       if (info.size > MAX_READ_BYTES) {
-        return errorResult('File is larger than ' + MAX_READ_BYTES + ' bytes; use shell for large files.');
+        return errorResult('File is larger than ' + MAX_READ_BYTES + (this.#grants ? ' bytes.' : ' bytes; use shell for large files.'));
       }
       buffer = readFileSync(descriptor);
     } catch (error) {
-      return errorResult('Cannot read ' + this.#guard.relativePath(canonical) + ': ' + errorMessage(error));
+      return errorResult('Cannot read ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
     } finally {
       if (descriptor !== null) {
         try {
@@ -1467,13 +1492,13 @@ export class LocalToolRegistry implements ToolRegistry {
     try {
       mkdirSync(directory, { recursive: true });
     } catch (error) {
-      return errorResult('Cannot create ' + this.#guard.relativePath(directory) + ': ' + errorMessage(error));
+      return errorResult('Cannot create ' + this.#guard.relativePath(directory) + ': ' + this.#fileError(error));
     }
     let canonicalDirectory: string;
     try {
       canonicalDirectory = this.#guard.canonicalizeExisting(directory);
     } catch (error) {
-      return errorResult('Cannot write through ' + this.#guard.relativePath(directory) + ': ' + errorMessage(error));
+      return errorResult('Cannot write through ' + this.#guard.relativePath(directory) + ': ' + this.#fileError(error));
     }
     if (canonicalDirectory !== directory) {
       return errorResult('Path changed between preparation and execution.');
@@ -1481,13 +1506,16 @@ export class LocalToolRegistry implements ToolRegistry {
     let targetMode = 0o600;
     try {
       const existing = lstatSync(canonical);
+      if (this.#grants && (!existing.isFile() || existing.nlink !== 1)) {
+        return errorResult('File grants require a regular file with a single link.');
+      }
       if (existing.isDirectory()) {
         return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': target is a directory.');
       }
       targetMode = existing.mode & 0o777;
     } catch (error) {
       if (errnoCode(error) !== 'ENOENT') {
-        return errorResult('Cannot inspect ' + this.#guard.relativePath(canonical) + ': ' + errorMessage(error));
+        return errorResult('Cannot inspect ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
       }
     }
     const temporary = join(directory, '.' + basename(canonical) + '.' + randomUUID().slice(0, 8) + '.tmp');
@@ -1512,7 +1540,7 @@ export class LocalToolRegistry implements ToolRegistry {
       } catch {
         // The temp file may never have been created.
       }
-      return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': ' + errorMessage(error));
+      return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
     }
     return {
       content: 'Wrote ' + Buffer.byteLength(content) + ' bytes to ' + this.#guard.relativePath(canonical),
