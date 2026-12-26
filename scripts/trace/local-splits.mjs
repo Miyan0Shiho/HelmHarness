@@ -20,7 +20,34 @@ export function localSplits(pastRows, report, current) {
   const put = (map, k, v) => map.set(k, map.has(k) ? null : v);
   const events = new Map(), records = new Map(), plans = new Map(), segments = new Map(), outputs = new Map();
   const history = [], originals = new Map(), terminals = new Map(), requested = new Map();
-  let remaining = 32 * 1024 * 1024, spans = 0;
+  const positions = new Map();
+  let remaining = 32 * 1024 * 1024, spans = 0, historyOffset = 0;
+
+  // A recorder opened on an existing session can omit the earlier journal.
+  // Rely only on a position already proved by diagnose, never on the size
+  // difference alone or a unique occurrence of the same text.
+  function windowPositions() {
+    if (report.scope !== 'session' || report.inherited || !(current[0]?.traceSeq > 1)
+      || current[0].traceSeq + events.size - 1 !== report.through
+      || !(report.gaps.includes('window') || report.partial && report.gaps.includes('cursor_restricted'))) return true;
+    let checked = 0;
+    for (const q of report.requests) {
+      if (q.purpose !== 'answer' || q.seq > report.through) continue;
+      for (const m of q.inputs) {
+        if (++checked > 131072) cap();
+        if (m.kind !== 'journal_position' || m.historyOffset == null) continue;
+        const offset = m.historyOffset, row = history[m.history - offset], budget = events.get(m.budget);
+        if (!number(offset) || !offset || historyOffset && historyOffset !== offset || !number(m.history)
+          || !row || row.traceSeq !== m.source || m.journal !== row.journalSeq || row.fields.role !== m.role
+          || row.fields.content?.version !== m.version || row.fields.call !== m.call
+          || budget?.kind !== 'context.budget' || budget.runId !== q.run || !(budget.fields.historyCandidates > m.history)
+          || !(m.source < m.budget && m.budget < q.seq)) return false;
+        historyOffset = offset;
+        if (!positions.has(m.history)) positions.set(m.history, q.seq);
+      }
+    }
+    return true;
+  }
 
   // historyIndex is absolute. Do not renumber a partial journal or match a
   // source by similar text. Different compactions can use the same index.
@@ -57,7 +84,7 @@ export function localSplits(pastRows, report, current) {
       }
       if (f.stage === 'summary_output') put(outputs, e.modelCallId, e);
     }
-    if (events.size !== report.captured) return false;
+    if (events.size !== report.captured || !windowPositions()) return false;
     let count = 0;
     for (const row of pastRows) {
       if (row.seq > report.through) break;
@@ -74,7 +101,9 @@ export function localSplits(pastRows, report, current) {
     const f = piece?.fields, policy = plan?.row.fields, attempt = q.tries[0];
     if (!req?.modelCallId || requested.get(req.modelCallId) !== req || req.purpose !== 'summary' || !plan || !piece
       || plan.row.runId !== q.run || plan.row.purpose !== 'summary' || req.runId !== q.run || req.traceId !== piece.traceId
-      || !policy.planned || policy.durableCount !== plan.count || !interval(policy.prefix, plan.count)
+      || !policy.planned || policy.durableCount !== plan.count + historyOffset || !interval(policy.prefix, policy.durableCount)
+      || (historyOffset && (policy.priorCut !== policy.prefix[0] || policy.retained?.[0] !== policy.prefix[1]
+        || policy.retained[1] !== policy.durableCount))
       || piece.compactionId !== q.compaction || req.compactionId !== q.compaction || plan.pieces.get(q.segment) !== piece
       || f.unit !== 'utf16_code_unit' || !number(f.segment) || f.segment !== q.segment || piece.traceSeq >= q.seq
       || q.tries.length !== 1 || !attempt.terminal || attempt.finish !== 'stop' || attempt.dispatches.length !== 1
@@ -153,7 +182,8 @@ export function localSplits(pastRows, report, current) {
   // Do not expose arguments, partial results, failure strings or protocol labels.
   function source(p, s) {
     const { src, render } = p.plan.sources.get(s.historyIndex);
-    const original = history[s.historyIndex], entry = original?.fields;
+    if (historyOffset && !(positions.get(s.historyIndex) < p.plan.row.traceSeq)) return null;
+    const original = history[s.historyIndex - historyOffset], entry = original?.fields;
     const prefix = { user: 'USER:\n', assistant: 'ASSISTANT:\n', tool: 'TOOL RESULT (ok):\n' }[src.role];
     if (!['user', 'assistant', 'tool'].includes(src.role) || entry?.role !== src.role
       || src.role === 'assistant' && src.opaqueIncluded !== false
@@ -166,7 +196,8 @@ export function localSplits(pastRows, report, current) {
       || src.rendered.chars !== prefix.length + src.content.chars || src.rendered.bytes !== prefix.length + src.content.bytes
       || (src.role === 'tool' && (!src.call || src.call !== entry.call || src.error !== false || entry.error !== false))) return null;
     const key = JSON.stringify([src.role, src.content.version, src.rendered.version]);
-    const location = { historyIndex: s.historyIndex, source: original.traceSeq, render };
+    const location = { historyIndex: s.historyIndex, source: original.traceSeq, render,
+      ...(historyOffset ? { historyOffset } : {}) };
     return { src, prefix, location, key };
   }
   function intact(value, ref) {
@@ -211,56 +242,84 @@ export function localSplits(pastRows, report, current) {
     }
     return { kind: numeric ? 'number' : 'identifier', left, right };
   }
-  function pair(a, b) {
-    const x = a.f.spans.at(-1), y = b.f.spans[0];
-    const out = outputs.get(a.piece.modelCallId);
-    if (a.plan !== b.plan || a.q.q + 1 !== b.q.q || a.f.segment + 1 !== b.f.segment
-      || a.link.boundary !== b.link.boundary || a.link.route !== b.link.route
-      || !(a.link.seq < out?.traceSeq && out.traceSeq < b.link.segment)
-      || out.compactionId !== a.q.compaction || out.fields.segment !== a.f.segment || !same(out.fields.generated, b.f.prior)
-      || !same(out.fields.generated, events.get(a.link.seq).fields.output?.content)
-      || !x.continues || x.from[0] !== 0 || y.continues || x.historyIndex !== y.historyIndex || x.from[1] !== y.from[0]) return false;
-    const ref = source(a, x);
-    if (!ref) return false;
-    const cut = x.from[1], contentOffset = cut - ref.prefix.length;
-    if (contentOffset <= 0 || contentOffset >= ref.src.content.chars) return false;
+  function follows(a, b) {
+    const x = a.f.spans.at(-1), y = b.f.spans[0], out = outputs.get(a.piece.modelCallId);
+    return a.plan === b.plan && a.q.q + 1 === b.q.q && a.f.segment + 1 === b.f.segment
+      && a.link.boundary === b.link.boundary && a.link.route === b.link.route
+      && a.link.seq < out?.traceSeq && out.traceSeq < b.link.segment
+      && out.compactionId === a.q.compaction && out.fields.segment === a.f.segment
+      && same(out.fields.generated, b.f.prior) && same(out.fields.generated, events.get(a.link.seq).fields.output?.content)
+      && x.continues && x.historyIndex === y.historyIndex && x.from[1] === y.from[0];
+  }
 
-    // A workspace replacement earlier in the input can move the left edge.
-    // Anchor at the literal trailer and right header, never search for a
-    // plausible overlap. For transformed data demand an independent full copy.
-    const stop = a.text.length - marker.length, begin = y.to[0];
-    const start = stop - cut, end = begin + y.from[1] - y.from[0];
-    if (start < a.f.spans[0].to[0] || end > b.text.length || (!a.changed && stop !== x.to[1])
-      || (a.f.spans.length === 1 && start !== x.to[0]) || (b.f.spans.length === 1 && end !== b.text.length)
-      || (a.f.spans.length > 1 && a.text.slice(start - 2, start) !== '\n\n')
-      || (b.f.spans.length > 1 && b.text.slice(end, end + 2) !== '\n\n')) return false;
-    const value = a.text.slice(start, stop) + b.text.slice(begin, end);
+  // The first part can follow a normalized workspace path. The final part
+  // starts just after the literal header. Interior parts occupy the entire
+  // space between header and marker. Never search for a plausible overlap.
+  function section({ p, s }) {
+    const length = s.from[1] - s.from[0];
+    const start = s.continues ? p.text.length - marker.length - length : s.to[0];
+    const end = start + length;
+    if (start < p.f.spans[0].to[0] || end > p.text.length || (!p.changed && start !== s.to[0])
+      || (s === p.f.spans[0] ? start !== s.to[0] : p.text.slice(start - 2, start) !== '\n\n')
+      || (!s.continues && (p.f.spans.length === 1 ? end !== p.text.length : p.text.slice(end, end + 2) !== '\n\n')))
+      return null;
+    return { start, end, text: p.text.slice(start, end) };
+  }
+
+  // A long physical line can follow a role header in a separate segment.
+  // Wait for the complete unit before exposing any of its interior cuts.
+  function complete(chain) {
+    const first = chain[0], last = chain.at(-1), ref = source(first.p, first.s);
+    if (!ref || first.s.from[0] !== 0 || last.s.continues) return false;
     const proof = originals.get(ref.key);
+    if (chain.some(({ p }) => p.changed) && (!proof || proof.link.seq >= first.p.q.seq)) return false;
+    const pieces = chain.map(section);
+    if (pieces.some(piece => !piece)) return false;
+    const value = pieces.map(part => part.text).join('');
     if (!intact(value, ref) || proof === null || proof && proof.value !== value) return false;
-    if ((a.changed || b.changed) && (!proof || proof.link.seq >= a.q.seq)) return false;
-    result.checked++;
-    const hit = snippet(value, cut, ref.src.role);
-    if (!hit) return true;
-    if (result.splits.length >= 128) cap();
-    result.splits.push({ ...ref.location, role: ref.src.role, offset: cut, contentOffset, kind: hit.kind,
-      left: { ...a.link, offset: stop, text: hit.left }, right: { ...b.link, offset: begin, text: hit.right },
-      reference: proof?.link ?? null });
+    for (let i = 1; i < chain.length; i++) {
+      const a = chain[i - 1], b = chain[i], x = pieces[i - 1], y = pieces[i];
+      const cut = a.s.from[1], contentOffset = cut - ref.prefix.length;
+      if (contentOffset <= 0 || contentOffset >= ref.src.content.chars) continue;
+      result.checked++;
+      const hit = snippet(value, cut, ref.src.role);
+      if (!hit || !x.text.endsWith(hit.left) || !y.text.startsWith(hit.right)) continue;
+      if (result.splits.length >= 128) cap();
+      result.splits.push({ ...ref.location, role: ref.src.role, offset: cut, contentOffset, kind: hit.kind,
+        left: { ...a.p.link, offset: x.end, text: hit.left }, right: { ...b.p.link, offset: y.start, text: hit.right },
+        ...(chain.length > 2 ? { coverage: { first: first.p.link, last: last.p.link, count: chain.length } } : {}),
+        reference: proof?.link ?? null });
+    }
     return true;
   }
 
   function scan() {
     if (!collect()) { result.gaps++; return; }
-    let previous;
+    let chain = [];
+    function discard() {
+      if (chain.length > 1) result.skipped += chain.length - 1;
+      chain = [];
+    }
     for (const q of report.requests) {
       if (q.purpose !== 'summary') continue;
       const p = input(q);
-      if (!p || !validate(p)) { result.gaps++; previous = null; continue; }
-      if (p.f.spans[0].from[0] > 0) {
-        if (!previous || !pair(previous, p)) result.skipped++;
+      if (!p || !validate(p)) { result.gaps++; discard(); continue; }
+      const first = p.f.spans[0], last = p.f.spans.at(-1);
+      if (first.from[0] === 0) discard();
+      else if (!chain.length || !follows(chain.at(-1).p, p)) {
+        discard();
+        result.skipped++;
+      } else {
+        chain.push({ p, s: first });
+        if (!first.continues) {
+          if (!complete(chain)) result.skipped += chain.length - 1;
+          chain = [];
+        }
       }
+      if (last.continues && last.from[0] === 0) chain = [{ p, s: last }];
       remember(p);
-      previous = p;
     }
+    discard();
   }
   try { scan(); }
   catch { return { splits: [], checked: 0, skipped: 0, gaps: 1, limited: result.limited }; }
