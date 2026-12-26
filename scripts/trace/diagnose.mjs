@@ -199,13 +199,13 @@ function inputSources(row, index) {
   const summarySlot = budget.checkpoint && budget.summary?.chars ? 1 : 0;
   const carry = budget.activeRequest;
   const positions = carry?.state === 'carried' && Array.isArray(carry.positions) ? carry.positions : [];
-  const extra = positions.length ? positions.length + 1 : 0;
+  const extra = positions.length ? positions.length + 1 : budget.reportGuide ? 1 : 0;
   const read = budget.recentReads;
   // Re-exposed tool exchanges are ordinary journal positions, but precede
   // this checkpoint. Validate the entire group before assigning even one slot.
   const batch = read?.state === 'carried' ? read.end - read.start : 0;
   const matches = () => {
-    if (budget.stage !== 'after' || !extra || start !== historyCount || read.end !== start
+    if (budget.stage !== 'after' || !positions.length || start !== historyCount || read.end !== start
       || !Number.isSafeInteger(read.start) || read.start <= positions.at(-1)
       || batch < 2 || batch > 33 || !summarySlot) return false;
     const calls = new Set();
@@ -260,7 +260,11 @@ function inputSources(row, index) {
     }
     const inBlock = offset - summarySlot;
     if (projected && extra && inBlock >= 0 && inBlock < extra) {
-      if (inBlock === 0) return m.role === 'system' && eq(carry.guide, m.content?.version)
+      if (inBlock === 0 && budget.reportGuide)
+        return m.role === 'system' && eq(budget.reportGuide, m.content?.version) &&
+          (!positions.length || eq(carry.guide, budget.reportGuide))
+          ? point('final_report_guide', b) : point('unknown');
+      if (inBlock === 0) return m.role === 'system' && eq(carry?.guide, m.content?.version)
         ? point('continuation_guide', b) : point('unknown');
       const slot = positions[inBlock - 1], original = at(slot);
       if (original?.runId === row.runId && original?.fields.type === 'message.user'
@@ -1458,6 +1462,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       available: v.availableInputTokens, projected: v.projectedInput, tail: v.tailTokens, opaque: v.opaqueEstimate, history: v.historyRange,
       tailCounted: v.tailCounted, memory: v.memoryTokens, headroom: v.headroom, q: answer?.q ?? null,
       ...(v.recentReads ? { recentReads: v.recentReads } : {}),
+      ...(v.reportGuide ? { reportOnly: true } : {}),
       ...(v.activeRequest ? { active: { state: v.activeRequest.state, tokens: v.activeRequest.tokens,
         limit: v.activeRequest.limit, count: v.activeRequest.positions?.length } } : {}),
       ...(v.calibration ? { correction: v.calibration.correction, rawInput: v.calibration.rawInput,

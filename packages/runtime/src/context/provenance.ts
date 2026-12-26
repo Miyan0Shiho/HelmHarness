@@ -76,7 +76,8 @@ export function noteBudget(
     const projectedInput = budget.inputTokens;
     const headroom = budget.availableInputTokens - budget.inputTokens;
     const fixed = budget.instructionTokens + budget.toolTokens + tailTokens;
-    const action = headroom >= 0 ? 'fits' : stage === 'after' || fixed >= budget.availableInputTokens ? 'reject' : 'compact';
+    const cannotCompact = current?.reportGuide !== undefined || stage === 'after' || fixed >= budget.availableInputTokens;
+    const action = headroom >= 0 ? 'fits' : cannotCompact ? 'reject' : 'compact';
     return {
       ...budget, stage, action, estimator: 'ascii4-wide-v1', headroom, opaqueEstimate,
       ...(calibration ? { calibration: { ...calibration,
@@ -87,6 +88,7 @@ export function noteBudget(
       historyCandidates: history.length, countProjected: values.length + (checkpoint ? 1 : 0)
         + (current?.messages.length ?? 0) + tail.length,
       ...(recent ? { recentReads: { ...recent } } : {}),
+      ...(current?.reportGuide ? { reportGuide: e.ref(current.reportGuide) } : {}),
       ...(current && current.state !== 'retained' ? { activeRequest: {
         start: current.start, state: current.state, limit: current.limit, tokens: current.tokens,
         positions: [...current.positions],

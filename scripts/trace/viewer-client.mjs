@@ -50,6 +50,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     sdk: 'SDK 派发', forwarded: '经守卫转发', projection: '运行时投影', replay: '离线回放', guarded: '受控转发',
     stop: '正常结束', length: '到达输出上限', tool_calls: '工具提案', provider_protocol: '协议异常',
     missing_arguments: '工具参数缺失', incomplete_arguments: '参数 JSON 残缺', no_finish: '缺少结束原因',
+    max_steps: '步数已用尽', TOOL_LOOP_LIMIT: '步数已用尽', run_failed: '运行失败',
     auto_budget: '预算触发', manual: '手动', mode: '权限模式', prefix: '压缩前缀', retained: '保留尾部',
     denial_conflict: '与拒签冲突', matching_change: '有对应变更', earlier: '更早历史',
     denied_arguments_retained: '拒签后参数仍在后续输入中',
@@ -109,7 +110,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     forwarded_input_changed: '转发输入变化，原因未记录', forwarding_conflict: '转发声明与实测不符',
     sdk_message_count_changed: 'SDK 消息条数变化', instruction_render: '运行指令', request_instructions: '请求指令',
     summary_segment: '摘要分段', journal_position: '历史位置和版本一致', outside_recording: '早于本次录制', summary_slot: '仅知摘要位置',
-    continuation_guide: '继续当前任务的提示', current_user: '本次任务的原始用户指令',
+    final_report_guide: '最后一步的交接提示', continuation_guide: '继续当前任务的提示', current_user: '本次任务的原始用户指令',
     summary_envelope: '已安装摘要与封装版本一致', hook_tail: 'Hook 附加', unique_version: '唯一匹配版本',
     ambiguous: '多个匹配版本', same_observed: '可比字段相符', normalized: '空白格式转换',
     incomplete: '编码方式未记录', count_changed: '条数不同', workspace_normalized: '替换临时工作区路径',
@@ -650,6 +651,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           : '请核对摘要与原始指令。不能仅凭角色变化认定模型已经忘记要求。'))),
       budget.length ? box('输入预算 · 本地估算', ...budget.map(b => el(
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
+        b.reportOnly ? line('最后一步', row(tag('只生成交接'), '本次预算不含工具。交接正文不能证明任务完成。')) : null,
         b.active ? line('当前用户消息', row(tag(({ carried: '带入原话', disabled: '本次关闭', attachments: '涉及附件', over_limit: '超过保留上限' })[b.active.state] ?? '无法判断'),
           '带入 ' + fmt(b.active.count) + ' 条，估算 ' + fmt(b.active.tokens) + ' / ' + fmt(b.active.limit) + ' Token')) : null,
         b.recentReads ? line('本次压缩前的最后一组读取', row(tag(({ carried: '整组带入一次', no_room: '余量不足', ineligible: '无适用的完整读取组' })[b.recentReads.state] ?? '未知'),
@@ -924,7 +926,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       box('分轮核对', ...report.runs.map((t, i) => details(
         row(e('b', '', '第 ' + (i + 1) + ' 轮'), flag(t.outcome), tag(t.steps + ' 步'), ms(t.elapsedMs)),
         row('状态', link(t.start), '→', link(t.end), t.firstQ ? qLink(t.firstQ) : null,
-          t.lastQ !== t.firstQ ? qLink(t.lastQ) : null), ...t.periods.map(period =>
+          t.lastQ !== t.firstQ ? qLink(t.lastQ) : null),
+        t.error || t.finish ? row(t.error ? tag(tr(t.error), 'red') : null, t.finish ? '模型结束标记 ' + t.finish : null,
+          t.error === 'TOOL_LOOP_LIMIT' && t.finish === 'stop' ? '交接已收口，任务完成情况未确认。' : null) : null,
+        ...t.periods.map(period =>
           line(tr(period.status), row(link(period.start), link(period.end), ms(period.ms), !period.sameProcess ? tag('跨进程') : null))))),
         p('按运行状态时间戳求差。截断、未结束或时钟倒退时不计算整轮用时。不同运行区间可能重叠。')),
       box('请求压力', ...peaks,

@@ -82,6 +82,117 @@ function longConversation(): HistoryMessage[] {
   ];
 }
 
+describe('optional last-step handoff', () => {
+  const submit = { sessionId: 's1', requestId: 'r1', text: 'Review the log.' };
+  const read = () => assistantToolCall('read-1', 'read_file', { path: 'log' });
+  const config = { contextWindowTokens: 800, maxSteps: 2, reserveFinalReport: true };
+
+  it.each([false, true])('exposes one measured guide without a false success (compressed=%s)', async (large) => {
+    const { runtime, tools, store, provider } = setup(config, {
+      main: i => !i ? read() : assistantText('Read one file. The rest is unverified.'),
+    });
+    tools.add('read_file', { run: () => ({ content: 'x'.repeat(large ? 5000 : 20), isError: false }) });
+    const result = await (await runtime.submit(submit)).done;
+    expect(result.status).toBe('failed');
+    expect(result.error?.code).toBe('TOOL_LOOP_LIMIT');
+    expect(result.finishReason).toBe('stop');
+    expect(provider.mainCalls).toBe(2);
+    expect(provider.summaryCalls > 0).toBe(large);
+    const request = provider.requests.at(-1)!;
+    expect(request.tools).toEqual([]);
+    expect(request.messages.filter(m => m.role === 'user').map(m => m.content)).toEqual([submit.text]);
+    const guide = request.messages.filter(m => m.role === 'system' && m.content.includes('last available response'));
+    expect(guide).toHaveLength(1);
+    expect(guide[0]?.content.includes('Do not repeat')).toBe(large);
+    expect(store.messagesOf('s1')).toHaveLength(4);
+    expect(store.messagesOf('s1').at(-1)?.content).toContain('unverified');
+    expect(store.eventsOfType('message.assistant').at(-1)?.budget?.toolTokens).toBe(0);
+    const next = await runtime.submit({ ...submit, requestId: 'r2', text: 'Another task.' });
+    expect((await next.done).status).toBe('completed');
+    expect(provider.requests.at(-1)?.tools).toHaveLength(1);
+    expect(JSON.stringify(provider.requests.at(-1))).not.toContain('last available response');
+  });
+
+  it('closes unsolicited proposals with error receipts and never prepares a second operation', async () => {
+    let runs = 0;
+    const { runtime, tools, store, provider } = setup(config, {
+      main: i => !i ? read() : assistantToolCall('write-2', 'write_file', { path: 'out' }),
+    });
+    for (const name of ['read_file', 'write_file']) tools.add(name, {
+      run: () => { runs++; return { content: 'done', isError: false }; },
+    });
+    expect((await (await runtime.submit(submit)).done).error?.code).toBe('TOOL_LOOP_LIMIT');
+    expect(runs).toBe(1);
+    expect(tools.prepares).toHaveLength(1);
+    expect(provider.mainCalls).toBe(2);
+    expect(store.eventsOfType('tool.started')).toHaveLength(1);
+    expect(store.messagesOf('s1').at(-1)).toMatchObject({ role: 'tool', toolCallId: 'write-2', isError: true });
+  });
+
+  it('fails locally instead of commissioning a summary just for the guide', async () => {
+    const { runtime, tools, provider } = setup({ ...config, contextWindowTokens: 137 }, {
+      main: () => read(),
+    });
+    tools.add('read_file', { run: () => ({ content: 'ok', isError: false }) });
+    const result = await (await runtime.submit(submit)).done;
+    expect(result.error?.code).toBe('CONTEXT_BUDGET_EXCEEDED');
+    expect(provider.requests).toHaveLength(1);
+    expect(provider.summaryCalls).toBe(0);
+  });
+
+  it('can cancel the reserved request without reporting a limit or retrying', async () => {
+    const { runtime, tools, provider, store } = setup(config, { main: () => read() });
+    tools.add('read_file', { run: () => ({ content: 'ok', isError: false }) });
+    const initial = provider.stream.bind(provider);
+    let inReport = false;
+    provider.stream = async function* (request, options) {
+      if (request.tools.length) yield* initial(request, options);
+      else {
+        inReport = true;
+        await waitForAbort(options.signal);
+      }
+    };
+    const handle = await runtime.submit(submit);
+    await waitFor(() => inReport, 'waiting for the handoff');
+    expect((await runtime.cancel(handle.runId)).status).toBe('cancelled');
+    expect(store.eventsOfType('message.assistant')).toHaveLength(1);
+    expect(store.eventsOfType('run.status').at(-1)?.status).toBe('cancelled');
+  });
+
+  it('never retries the reserved answer on a transient failure', async () => {
+    const { runtime, tools, provider } = setup({ ...config, maxProviderRetries: 2 }, {
+      main: i => {
+        if (!i) return read();
+        throw new ProviderError('provider_network', 'lost', { retriable: true });
+      },
+    });
+    tools.add('read_file', { run: () => ({ content: 'ok', isError: false }) });
+    expect((await (await runtime.submit(submit)).done).status).toBe('failed');
+    expect(provider.mainCalls).toBe(2);
+  });
+
+  it('retains the actual truncation reason on the last response', async () => {
+    const { runtime, tools } = setup(config, { main: i => !i ? read() : assistantText('unfinished', 'length') });
+    tools.add('read_file', { run: () => ({ content: 'ok', isError: false }) });
+    const result = await (await runtime.submit(submit)).done;
+    expect(result.error?.code).toBe('INCOMPLETE_RESPONSE');
+    expect(result.finishReason).toBe('length');
+  });
+
+  it('does not reserve the only step, or affect the ordinary last step by default', async () => {
+    for (const maxSteps of [1, 2]) {
+      const { runtime, tools, provider } = setup(
+        { contextWindowTokens: 800, maxSteps, ...(maxSteps === 1 ? { reserveFinalReport: true } : {}) },
+        { main: i => i + 1 < maxSteps ? read() : assistantText('done') });
+      tools.add('read_file', { run: () => ({ content: 'ok', isError: false }) });
+      expect((await (await runtime.submit(submit)).done).status).toBe('completed');
+      expect(provider.mainCalls).toBe(maxSteps);
+      expect(provider.requests.at(-1)?.tools).toHaveLength(1);
+      expect(JSON.stringify(provider.requests)).not.toContain('last available response');
+    }
+  });
+});
+
 describe('automatic context budget compaction', () => {
   it('compacts over-budget projection and continues with summary plus a closed recent tail', async () => {
     const { store, provider, runtime } = setup({}, {

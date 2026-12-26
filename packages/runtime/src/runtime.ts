@@ -44,7 +44,7 @@ import {
 } from './context/compaction.js';
 import { readLocations } from './context/read-locations.js';
 import { recentReads } from './context/recent-reads.js';
-import { activeRequest, type ActiveRequest } from './context/active-request.js';
+import { activeRequest, forFinalReport, type ActiveRequest } from './context/active-request.js';
 import { buildModelMessages, summaryMessage } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
 import { noteSummaryOutput, quoteTranscript } from './context/summary-evidence.js';
@@ -97,6 +97,8 @@ export interface RuntimeConfigOverrides {
   readonly preserveActiveRequest?: boolean;
   /** Opt-in: show one recently summarized read-only batch to the next answer, when it fits. */
   readonly preserveRecentReads?: boolean;
+  /** Opt in to a tool-free handoff on the last step of a multi-step tool run. */
+  readonly reserveFinalReport?: boolean;
   /** Optional host allowlist of immutable, non-private sources. Empty by default.
    * This does not grant tool access or expose anything from the diagnostics store. */
   readonly immutableReadReferences?: readonly string[];
@@ -265,6 +267,7 @@ export class AgentRuntime {
   private readonly calibration: InputCalibration | undefined;
   private readonly preserveActiveRequest: boolean;
   private readonly preserveRecentReads: boolean;
+  private readonly reserveFinalReport: boolean;
   private readonly immutableReadReferences: ReadonlySet<string>;
 
   private readonly runs = new Map<string, ActiveRun>();
@@ -291,6 +294,7 @@ export class AgentRuntime {
     const overrides = deps.config ?? {};
     this.preserveActiveRequest = overrides.preserveActiveRequest ?? true;
     this.preserveRecentReads = overrides.preserveRecentReads === true;
+    this.reserveFinalReport = overrides.reserveFinalReport === true;
     this.immutableReadReferences = new Set(overrides.immutableReadReferences ?? []);
     this.fitShortTails = overrides.compaction?.maxToolResultChars === undefined;
     this.calibration = (overrides.calibrateInputTokens ?? (this.provider.id === 'deepseek-chat-completions'))
@@ -816,7 +820,9 @@ export class AgentRuntime {
       const input: StepInput = { base: this.config.systemPrompt, instructions, promptHook: promptHookBlock, sources, tail,
         ...(references ? { references } : {}) };
       noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
-      const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart);
+      const reportOnly = this.reserveFinalReport && tools.length > 0 && step > 0 && step === this.config.maxSteps - 1;
+      const allowed = reportOnly ? [] : tools;
+      const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly);
       checkpoint = checked.checkpoint;
       const budget = checked.budget;
       const baseMessages = buildModelMessages(history, checkpoint, checked.continuation);
@@ -827,11 +833,11 @@ export class AgentRuntime {
           model: this.config.model,
           instructions,
           messages,
-          tools,
+          tools: allowed,
         },
-        { step, budget },
+        { step, budget, reportOnly },
       );
-      this.calibration?.record(run.sessionId, checked.identity, history.length, turn.message, turn.callId,
+      if (!reportOnly) this.calibration?.record(run.sessionId, checked.identity, history.length, turn.message, turn.callId,
         checked.raw, checked.tailTokens, turn.actual);
       history.push(turn.message);
 
@@ -846,12 +852,21 @@ export class AgentRuntime {
           await this.finish(run, 'failed', serializeError(error), finishReason, 'incomplete_response');
           return;
         }
+        if (reportOnly) {
+          const error = new RuntimeError('TOOL_LOOP_LIMIT',
+            'The last model step was reserved for a handoff. Completion is unverified.',
+            { reportOnly: true, outputEmpty: content.trim().length === 0 });
+          await this.finish(run, 'failed', serializeError(error), finishReason, 'max_steps');
+          return;
+        }
         if (this.hasPendingSteering(run)) continue;
         if (await this.finish(run, 'completed', null, finishReason, 'completed')) return;
         continue;
       }
 
-      await this.executeToolGroup(run, turn.message, tools, history, existingToolCallIds);
+      // Reject even unsolicited calls on a closed step using normal validation
+      // and durable error receipts. Never dispatch against the original tools.
+      await this.executeToolGroup(run, turn.message, allowed, history, existingToolCallIds);
     }
 
     throw new RuntimeError(
@@ -874,6 +889,7 @@ export class AgentRuntime {
     tools: readonly ToolDefinition[],
     input: StepInput,
     requestStart: number,
+    reportOnly: boolean,
   ): Promise<{ checkpoint: CompactionCheckpoint | null; budget: ContextBudget; raw: ContextBudget;
     identity: string; tailTokens: number; continuation: readonly ModelMessage[] }> {
     const { instructions, tail } = input;
@@ -894,6 +910,21 @@ export class AgentRuntime {
     const correction = this.calibration?.take(run.sessionId, identity, history, raw, tailTokens);
     const budget = correction ? { ...raw, projectionTokens: raw.projectionTokens + correction.correction,
       inputTokens: raw.inputTokens + correction.correction } : raw;
+    // Preserve the ordinary compaction decision and its inputs. The guide
+    // cannot start another summary or spend an extra answer step. Remeasure
+    // the actual, tool-free projection without reusing a tool-call calibration.
+    const close = (at: CompactionCheckpoint | null, request: ActiveRequest, recent?: ReturnType<typeof recentReads>) => {
+      const final = forFinalReport(request);
+      const continuation = recent?.state === 'carried'
+        ? [...final.messages, ...history.slice(recent.start, recent.end)] : final.messages;
+      const measured = this.measureContextBudget(history, at, [], instructions, tailTokens, continuation);
+      noteBudget(this.diagnostics, scope, at === checkpoint ? 'before' : 'after', measured, history, at, tail,
+        { ...settings, includeAllReasoning: false }, null, final, recent);
+      if (measured.inputTokens > measured.availableInputTokens)
+        throw this.budgetError('still_over', measured, { previousInputTokens: budget.inputTokens });
+      return { checkpoint: at, budget: measured, raw: measured, identity: '', tailTokens, continuation };
+    };
+    if (reportOnly && budget.inputTokens <= budget.availableInputTokens) return close(checkpoint, current);
     noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings, correction, current);
     if (budget.inputTokens <= budget.availableInputTokens)
       return { checkpoint, budget, raw, identity, tailTokens, continuation: current.messages };
@@ -920,6 +951,7 @@ export class AgentRuntime {
     const base = this.measureContextBudget(history, next, tools, instructions, tailTokens, resumed.messages);
     const recent = this.preserveRecentReads && resumed.state === 'carried' && tools.some(t => t.name === 'read_file')
       ? recentReads(history, requestStart, next.cutIndex, base.availableInputTokens - base.inputTokens) : undefined;
+    if (reportOnly) return close(next, resumed, recent);
     const continuation = recent?.state === 'carried'
       ? [...resumed.messages, ...history.slice(recent.start, recent.end)] : resumed.messages;
     // This continuation is never journalled and is deliberately excluded from
@@ -1211,7 +1243,7 @@ export class AgentRuntime {
   private async consumeProvider(
     run: ActiveRun,
     request: ProviderRequest,
-    telemetry: { readonly step: number; readonly budget: ContextBudget },
+    telemetry: { readonly step: number; readonly budget: ContextBudget; readonly reportOnly: boolean },
   ): Promise<{ readonly message: AssistantMessage; readonly callId: string; readonly actual: number | null }> {
     const modelCallId = randomUUID();
     run.currentCallId = modelCallId;
@@ -1279,7 +1311,7 @@ export class AgentRuntime {
         }
       } catch (error) {
         await iterator.return?.().catch(() => undefined);
-        const canRetry = !emittedOutput
+        const canRetry = !telemetry.reportOnly && !emittedOutput
           && !run.stopRequested
           && !run.abort.signal.aborted
           && attempt < this.config.maxProviderRetries

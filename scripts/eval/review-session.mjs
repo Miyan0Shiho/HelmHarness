@@ -173,6 +173,9 @@ export async function runStudy(plan, directory, gate) {
   const approvals = [], phases = [];
   let duplicate = null, activeNote, activeWrites = [];
   const open = async (phase = 1) => {
+    // This option takes effect on opening (or reopening) the service.
+    const finalStep = plan.stages[phase - 1]?.reportAtStep;
+    if (finalStep != null) assert(Number.isSafeInteger(finalStep) && finalStep > 1 && finalStep <= plan.steps);
     const preserve = plan.preserveFromPhase == null ? plan.preserveActiveRequest : phase >= plan.preserveFromPhase;
     const db = await openHarnessStore({ dataDir });
     try {
@@ -187,7 +190,8 @@ export async function runStudy(plan, directory, gate) {
         providerFactory: () => study.provider, toolAllowlist: plan.allowed,
         toolInputAllowed: (name, args) => permittedTarget(name, args, paths, activeWrites),
         trace: { review: grant(sessionId, expiresAt, plan) },
-        runtimeConfig: { maxSteps: plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
+        runtimeConfig: { maxSteps: finalStep ?? plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
+          ...(finalStep != null ? { reserveFinalReport: true } : {}),
           ...(preserve == null ? {} : { preserveActiveRequest: preserve }),
           ...(plan.preserveRecentReads === true ? { preserveRecentReads: true } : {}),
           ...(plan.locateFromPhase != null && phase >= plan.locateFromPhase

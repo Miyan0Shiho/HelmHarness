@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
+import { diagnose } from '../trace/diagnose.mjs';
+import { reportNotice } from './release-last.mjs';
 import { reviewFrame } from './review-page.mjs';
 import { localMatches } from '../trace/local-search.mjs';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -210,6 +212,28 @@ test('an additional study keeps the earlier request count and plan identity dist
   remaining.settle(meta, finished);
   assert.throws(() => remaining.reserve(meta));
   assert.throws(() => ledger(dir, 1.6, 10).status());
+});
+
+test('a reserved step delivers the handoff but the journal, request and report retain the limit', async t => {
+  const plan = corePlan(), dir = join(temp(t),'handoff');
+  plan.stages[0].reportAtStep = 2;
+  const run = await runStudy(plan,dir,offlineGate(plan));
+  assert.equal(run.calls,2);
+  assert.equal(run.stopped,null);
+  assert.equal(run.phases[0].error,'TOOL_LOOP_LIMIT');
+  assert.equal(run.phases[0].status,'failed');
+  const wire = JSON.parse(readFileSync(join(dir,'local-only','input-2.json'),'utf8')).body;
+  assert.equal(wire.tools,undefined);
+  assert.equal(wire.messages[1].content,reportNotice);
+  const { data } = reviewFrame(dir);
+  const report = diagnose(data);
+  assert.deepEqual(report.requests.at(-1).inputs.map(i => i.kind),
+    ['instruction_render','final_report_guide','journal_position','journal_position','journal_position']);
+  assert.equal(report.runs[0].reason,'max_steps');
+  assert.equal(report.runs[0].finish,'stop');
+  assert.equal(report.runs[0].error,'TOOL_LOOP_LIMIT');
+  assert.equal(report.budgets.at(-1).reportOnly,true);
+  assert.equal(report.budgets.at(-1).action,'fits');
 });
 
 test('a denied sibling read stays a tool error, preserves usage, and lets the valid read reach the next request', async t => {

@@ -13,6 +13,21 @@ export interface ActiveRequest {
   readonly tokens: number;
   readonly positions: readonly number[];
   readonly messages: readonly ModelMessage[];
+  /** The closing instruction is measured separately from the carried user allowance. */
+  readonly reportGuide?: string;
+}
+
+const lastResponse = 'This is the last available response in this run. Give the user a useful handoff now, without requesting tools. Separate the work confirmed by recorded results from anything incomplete or uncertain. Do not claim an action or fact without supporting evidence. A response limit does not mean the task is complete.';
+
+/** Reserve a single system slot outside durable history. Merge with the
+ * existing continuation instruction so the original user group stays intact. */
+export function forFinalReport(current: ActiveRequest): ActiveRequest {
+  const carried = current.state === 'carried';
+  const reportGuide = carried ? continuation.content + '\n' + lastResponse : lastResponse;
+  return { ...current, reportGuide, messages: [
+    { role: 'system', content: reportGuide },
+    ...current.messages.slice(carried ? 1 : 0),
+  ] };
 }
 
 /**
