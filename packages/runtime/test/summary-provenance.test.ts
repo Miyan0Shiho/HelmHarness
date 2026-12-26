@@ -57,6 +57,69 @@ describe('summary input provenance', () => {
   });
 });
 
+describe('record boundaries in rolling summary inputs', () => {
+  async function collect(value: string, legacy: boolean, ceiling = 160, lead = '') {
+    const bodies: string[] = [], parts: string[] = [], edges: string[] = [];
+    const prefix: HistoryMessage[] = [
+      ...(lead ? [{ role: 'user' as const, content: lead }] : []),
+      { role: 'tool', toolCallId: 'a', content: value, isError: false },
+    ];
+    const restored = prefix.map(() => '');
+    const config = { ...DEFAULT_COMPACTION_CONFIG, summaryInstructions: 'Summarize',
+      summarySplit: legacy ? 'legacy' as const : 'lines' as const };
+    await summarizeBounded({ prefix, config, priorSummary: null, maxInputTokens: ceiling,
+      signal: new AbortController().signal, async summarize(messages, info) {
+        const body = messages[0]!.content;
+        bodies.push(body);
+        expect(info.measured).toBeLessThanOrEqual(ceiling);
+        for (const span of info.spans) {
+          const text = body.slice(span.target,span.target + span.end - span.start);
+          expect(text.length).toBeGreaterThan(0);
+          expect(span.start).toBe(restored[span.index]!.length);
+          expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
+          restored[span.index] += text;
+          parts.push(text);
+          if (span.continues) edges.push(span.boundary!);
+        }
+        return 'ok';
+      } });
+    expect(restored).toEqual(prefix.map(m => renderSummaryMessage(m, config.maxToolResultChars)));
+    return { bodies, edges, parts };
+  }
+
+  it('keeps a CSV coordinate intact where scalar cutting turned 176 into a plausible 76', async () => {
+    const text = 'a'.repeat(452) + '\n176,PT028,' + 'tail'.repeat(100);
+    const before = await collect(text,true), after = await collect(text,false);
+    expect(before.parts[0]).toMatch(/\n1$/);
+    expect(before.parts[1]).toMatch(/^76,PT028,/);
+    expect(after.parts[0]).toMatch(/\n$/);
+    expect(after.parts[1]).toMatch(/^176,PT028,/);
+    expect(after.edges).toEqual(['line']);
+    expect(after.bodies.length).toBe(before.bodies.length);
+  });
+
+  it('preserves CRLF, Unicode rows and every code unit across shifted token boundaries', async () => {
+    const lines = Array.from({ length: 31 }, (_, i) => (110 + i) + ',CASE-' + i + ',尾🌳' + 'x'.repeat(i % 14));
+    for (const newline of ['\r\n','\n']) for (const ceiling of [132,133,148,157,179,206]) {
+      const { parts, edges } = await collect(lines.join(newline),false,ceiling);
+      for (const row of lines) expect(parts.filter(p => p.includes(row))).toHaveLength(1);
+      expect(parts.some((p,i) => p.endsWith('\r') && parts[i+1]?.startsWith('\n'))).toBe(false);
+      expect(edges.every(edge => edge === 'line')).toBe(true);
+    }
+  });
+
+  it('makes bounded progress on unbroken long lines, and does not label an untouched next unit as a continuation', async () => {
+    const long = await collect('🌳'.repeat(670),false);
+    expect(long.edges).toContain('scalar');
+    const delimited = await collect('single,word,'.repeat(90),false);
+    expect(delimited.edges).toContain('separator');
+    const second = await collect('b'.repeat(180),false,160,'a'.repeat(449));
+    expect(second.bodies.length).toBe(2);
+    expect(second.bodies[1]).not.toContain('(continues a prior message)');
+    expect(second.bodies[1]).toContain('TOOL RESULT (ok)');
+  });
+});
+
 describe('fitting complete tool receipts in a single summary', () => {
   const input = (content: string): HistoryMessage => ({ role: 'tool', isError: false, content, toolCallId: 'read' });
   async function trial(contents: string[], budget: number, fitShortTails: boolean, priorSummary?: string) {

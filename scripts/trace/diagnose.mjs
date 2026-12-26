@@ -847,6 +847,9 @@ function summariesOf(events, reader, requests, scans, lookup, actions) {
         && ev.shrinks === (ev.after < ev.before) && (!output.replaced || ev.shrinks && ev.after === output.after) } : null;
     summaries.push({ id, seq: seq(plan) ?? seq(entries[0]), run: plan?.runId ?? entries[0].runId,
       trigger: input.trigger, prefix: input.prefix, retained: input.retained, priorCut: input.priorCut,
+      cuts: pieces.flatMap(e => (e.fields.spans ?? []).filter(v => v.continues).map(v => ({
+        seq: seq(e), q: lookup.get(e.modelCallId)?.q ?? null, history: v.historyIndex,
+        offset: v.from?.[1], boundary: v.boundary ?? 'unknown' }))),
       previous: input.priorCheckpoint, segments: pieces.length, requests: calls.map(x => x.q), finish: final?.tries.at(-1)?.finish,
       result: output.type?.replace('compaction.', '') ?? 'unknown', replaced: output.replaced ?? null,
       terminal: seq(terminal), checkpoint: output.checkpoint, installed: reader.tags(output.summary),
@@ -1552,6 +1555,8 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     if (h.mode === 'async' && (h.requestedBlock || h.outcome === 'error' || h.outcome === 'timeout'))
       flag('hook_async_observation', h.end, [h.start]);
   }
+  for (const s of summaries) for (const edge of s.cuts)
+    if (edge.boundary === 'scalar') flag('summary_mid_line', edge.seq, [s.seq]);
   for (const s of summaries) if (s.size && !s.size.checks) flag('summary_size_inconsistent', s.size.seq, [s.terminal]);
   for (const summary of summaries) for (const out of summary.outputs) {
     if (!out.detected) continue;

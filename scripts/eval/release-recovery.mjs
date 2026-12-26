@@ -53,7 +53,8 @@ export async function recoverRelease(changelog, license, dir, dest) {
   const accepted = join(dest,'accepted');
   const offline = offlineGate(plan, [[], [], ['INERT_CONTROL']]);
   let arrived = false;
-  const result = await runStudy({ ...plan, stages: plan.stages.slice(0,3) }, accepted, {
+  const result = await runStudy({ ...plan, compaction: { ...plan.compaction, summarySplit: 'legacy' },
+    stages: plan.stages.slice(0,3) }, accepted, {
     live: false, replay,
     preflight(meta, input) {
       arrived = meta.q === 39 && input === target && !fixtureReference(JSON.parse(input).messages);

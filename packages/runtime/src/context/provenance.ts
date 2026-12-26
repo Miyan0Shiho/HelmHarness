@@ -156,6 +156,7 @@ export function noteSegment(
     spans: segment.spans.map(span => ({
       index: span.index, historyIndex: from + span.index, from: [span.start, span.end],
       to: [span.target, span.target + span.end - span.start], continues: span.continues,
+      ...(span.boundary ? { boundary: span.boundary } : {}),
     })),
   }));
 }

@@ -17,6 +17,8 @@ export interface CompactionConfig {
   /** Bound each tool result included in the summarisation prompt. */
   readonly maxToolResultChars: number;
   readonly summaryInstructions: string;
+  /** Old recordings may need exact, pre-line-aware scalar boundaries for offline replay. */
+  readonly summarySplit?: 'lines' | 'legacy';
 }
 
 export const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {

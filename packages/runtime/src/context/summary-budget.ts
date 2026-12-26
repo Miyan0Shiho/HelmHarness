@@ -29,6 +29,7 @@ interface SegmentSpan {
   readonly end: number;
   readonly target: number;
   readonly continues: boolean;
+  readonly boundary?: 'line' | 'separator' | 'scalar';
 }
 
 export interface BoundedSummaryOptions {
@@ -74,6 +75,31 @@ function fitReceipts(options: BoundedSummaryOptions, instructionTokens: number) 
   return largest;
 }
 
+// Prefer keeping a physical record intact. Data from a later segment can
+// otherwise start with a plausible but wrong identifier (e.g. "1" | "76,PT028").
+// Always advance when the first line itself does not fit. No overlap, elision,
+// reordering or splitting of a Unicode scalar is allowed at this boundary.
+function splitForSegment(text: string, maxTokens: number, fresh: boolean, hasBody: boolean, legacy: boolean) {
+  const initial = takePrefixByTokens(text, maxTokens);
+  if (legacy || !initial.head) return { ...initial, boundary: 'scalar' as const };
+  const { head, tail } = initial;
+  const at = (n: number, boundary: 'line' | 'separator' | 'scalar') =>
+    ({ head: text.slice(0,n), tail: text.slice(n), boundary });
+  if (head.endsWith('\n') || tail.startsWith('\r\n') || (tail.startsWith('\n') && !head.endsWith('\r')))
+    return at(head.length, 'line');
+  const lastLine = head.lastIndexOf('\n');
+  if (lastLine >= 0) return at(lastLine + 1, 'line');
+  // An untouched unit may start in the next segment, with no continuation label.
+  if (hasBody && fresh) return at(0, 'line');
+  // A single overlong line still has to make progress. Prefer a nearby field
+  // break over splitting a number, code or word. Avoid tiny fragments.
+  const minimum = Math.ceil(head.length * 0.75);
+  for (let i = head.length; i >= minimum; i--) {
+    if (/[ \t,;|]/.test(head.charAt(i-1))) return at(i, 'separator');
+  }
+  return at(head.endsWith('\r') && tail.startsWith('\n') && head.length > 1 ? head.length - 1 : head.length, 'scalar');
+}
+
 /**
  * Rolls the prefix through one or more summary requests, each of which is
  * measured with the same conservative estimator as the main run. Large single
@@ -117,7 +143,9 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     // this bound only applies to request construction.
     const rollingBudget = Math.max(1, Math.floor(options.maxInputTokens / 3));
     const bounded = boundText(rolling, rollingBudget);
-    const header = headerFor(bounded.text, chunkIndex + 1, pending !== '');
+    const legacy = options.config.summarySplit === 'legacy';
+    const continued = pending !== '' && (legacy || pending.length < (units[unitIndex - 1]?.length ?? 0));
+    const header = headerFor(bounded.text, chunkIndex + 1, continued);
     const headerTokens = estimateTokens(header) + 4; // message envelope
     // Keep a small margin for ASCII/wide-character rounding between pieces.
     const maxBodyTokens = options.maxInputTokens - instructionTokens - headerTokens - 4;
@@ -132,11 +160,11 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     let body = '';
     let bodyTokens = 0;
     const spans: SegmentSpan[] = [];
-    function consumed(text: string, continues: boolean): void {
+    function consumed(text: string, continues: boolean, boundary?: SegmentSpan['boundary']): void {
       const index = unitIndex - 1;
       const start = (units[index]?.length ?? 0) - pending.length;
       spans.push({ index, start, end: start + text.length,
-        target: header.length + body.length + (body ? 2 : 0), continues });
+        target: header.length + body.length + (body ? 2 : 0), continues, ...(boundary ? { boundary } : {}) });
     }
     while (bodyTokens < maxBodyTokens) {
       if (pending === '') {
@@ -160,9 +188,9 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
       const markerTokens = estimateTokens(CONTINUATION_MARKER);
       const splitBudget = remaining - markerTokens - separatorTokens;
       if (splitBudget <= 0) break;
-      const split = takePrefixByTokens(pending, splitBudget);
+      const split = splitForSegment(pending, splitBudget, pending === units[unitIndex - 1], body !== '', legacy);
       if (split.head === '') break;
-      consumed(split.head, true);
+      consumed(split.head, true, split.boundary);
       body += (body === '' ? '' : '\n\n') + split.head + CONTINUATION_MARKER;
       bodyTokens = estimateTokens(body);
       pending = split.tail;

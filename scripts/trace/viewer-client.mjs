@@ -65,6 +65,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     unlinked_child: '子调用缺父项', parent_succeeded_child_error: '父工具成功，子调用失败',
     parent_failed_after_effect: '父工具报错前子项已写盘', parent_unknown: '父项未知', programmatic: '由工具发起',
     'memory.updated': '记忆写回', 'hook.routed': 'Hook 匹配', 'hook.started': 'Hook 启动尝试', 'hook.finished': 'Hook 结束',
+    summary_mid_line: '摘要在长行内切分',
     same_write_blocked_twice: '相同写入提案两次被拦截',
     batch_reread_after_cut: '压缩后成批重读同版文件',
     memory_change_with_history: '记忆注入已变，仍带历史推理',
@@ -205,6 +206,11 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const blocks = [row(link(s.seq), tag(tr(s.trigger)), flag(s.result), s.terminal ? link(s.terminal) : null),
       fields([['压缩前缀', '[' + (s.prefix ?? []).join(', ') + ')'], ['保留尾部', '[' + (s.retained ?? []).join(', ') + ')'],
         ['分段', s.segments], ['替换检查点', s.replaced == null ? '未知' : s.replaced ? '是' : '否']])];
+    for (const c of s.cuts) {
+      const label = ({ line: '按物理行换段', separator: '在分隔符后换段', scalar: '行内切分，请核对相邻片段' })[c.boundary];
+      blocks.push(line('材料跨段', row(link(c.seq), c.q ? qLink(c.q) : null,
+        '历史位置 ' + fmt(c.history), '渲染后偏移 ' + fmt(c.offset), tag(label ?? '未记录换段方式'))));
+    }
     if (s.size) blocks.push(line('投影估算', row(link(s.size.seq), fmt(s.size.before) + ' → ' + fmt(s.size.after) + ' Token',
       tag('系统消息 ' + fmt(s.size.system)), tag('保留 ' + fmt(s.size.suffix)))));
     for (const c of report.clips.filter(c => c.requests.some(n => s.requests.includes(n)))) {
@@ -811,6 +817,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       parent_failed_after_effect: '父工具报告错误时，子调用已经造成文件变化。重新运行前先核验该版本。',
       unlinked_child: '子调用没有可靠的父工具入口。缺明确信息时不猜测由哪个模型请求发起。',
       batch_reread_after_cut: '本轮压缩之前刚读到的材料，在续答里又按原版读了一批。可结合当时余量和摘要原文判断哪些重读可以避免。',
+      summary_mid_line: '当前片段装不下一整行，也没有找到靠近切口的分隔符。请对照前一段末尾和后一段开头，检查数字或编号是否被断开。仅由行内切分不能证明生成错误。',
       same_write_blocked_twice: '同一轮任务里发生了两次可核对的写入拦截，适合与交接说明对照。',
       memory_change_with_history: '记忆区块已变化，输入还带着变化前的历史助手推理。请核对以下位置和私密录制。长度相同不能证明内容相同。',
       memory_withdrawn_committed: '同一匿名笔记在整理请求与写回之间撤回，写回记录仍将它列作输入。请核对下一次选取，不能仅由输入判断摘要包含了什么。',
