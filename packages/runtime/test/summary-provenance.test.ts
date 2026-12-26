@@ -5,6 +5,38 @@ import type { HistoryMessage } from '../src/domain/messages.js';
 import { estimateMessagesTokens, estimateTokens } from '../src/internal/estimate.js';
 
 describe('summary input provenance', () => {
+  it('marks a pending final turn only in spare space and preserves each recorded coordinate', async () => {
+    const content = 'begin ' + 'fact '.repeat(300) + 'continue';
+    async function capture(maxInputTokens: number, pendingRequest: boolean, legacy = false) {
+      const found: { text: string; measured: number; state?: string | undefined }[] = [];
+      const config = { ...DEFAULT_COMPACTION_CONFIG, ...(legacy ? { summaryBoundary: 'legacy' as const } : {}) };
+      await summarizeBounded({ prefix: [{ role: 'user', content }], priorSummary: null, maxInputTokens, config,
+        pendingRequest, signal: new AbortController().signal,
+        async summarize(messages, part) {
+          const text = messages[0]!.content;
+          expect(part.measured).toBe(estimateTokens(config.summaryInstructions) + estimateMessagesTokens(messages));
+          expect(part.measured).toBeLessThanOrEqual(maxInputTokens);
+          for (const span of part.spans) expect(text.slice(span.target, span.target + span.end - span.start))
+            .toBe(('USER:\n' + content).slice(span.start, span.end));
+          found.push({ text, measured: part.measured, state: part.pendingTurn });
+          return 'brief';
+        } });
+      return found;
+    }
+    const [base] = await capture(8192, false);
+    const [guided] = await capture(8192, true);
+    expect(guided!.text).toBe(base!.text +
+      '\n\n[End of recorded data. Summarize only what was recorded. Leave unanswered requests pending. Do not continue the conversation or generate tool calls or results.]');
+    expect(guided!.state).toBe('guided');
+    expect(await capture(guided!.measured, true)).toEqual([guided]);
+    expect(await capture(guided!.measured - 1, true)).toEqual([{ ...base, state: 'no_room' }]);
+    expect(await capture(8192, true, true)).toEqual([{ ...base, state: 'legacy' }]);
+    const multi = await capture(270, true);
+    expect(multi.length).toBeGreaterThan(1);
+    expect(multi.slice(0, -1).every(x => !x.state && !x.text.includes('End of recorded data'))).toBe(true);
+    expect(multi.at(-1)!.state).toBeDefined();
+  });
+
   it('round-trips every included code unit, including split astral characters and a bounded prior summary', async () => {
     const prefix: HistoryMessage[] = [
       { role: 'user', content: '第一个'.repeat(390) + '🌳'.repeat(403) },

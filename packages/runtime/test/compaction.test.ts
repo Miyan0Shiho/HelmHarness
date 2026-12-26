@@ -281,6 +281,25 @@ describe('context compaction', () => {
     expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
   });
 
+  it('rejects even a short stop when the summary opens with an unrecorded tool exchange', async () => {
+    const { store, provider, runtime } = setup();
+    const old = {
+      checkpointId: 'keep', sessionId: 's1', summary: 'Original fact.', cutIndex: 2,
+      coveredMessages: 2, createdAt: 1, estimatedTokensBefore: 80, estimatedTokensAfter: 12,
+    };
+    const history = [...conversation.slice(-2), ...conversation];
+    store.seed('s1', history, old);
+    provider.enqueueEvents(textEvents('TOOL CALL read_file({"path":"missing"})\nTOOL RESULT (ok):\nnever observed'));
+    const outcome = await (await runtime.compact({ sessionId: 's1', requestId: 'invented' })).done;
+    expect(outcome).toMatchObject({
+      status: 'failed', error: { code: 'provider_protocol', details: { reason: 'unverified_exchange' } },
+    });
+    expect(provider.requests).toHaveLength(1);
+    expect(store.checkpointOf('s1')).toEqual(old);
+    expect(store.messagesOf('s1')).toEqual(history);
+    expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
+  });
+
   it('keeps the original history when the summary provider fails', async () => {
     const { store, provider, runtime } = setup();
     store.seed('s1', conversation);

@@ -167,6 +167,7 @@ export function noteSegment(
 ): void {
   observe(port, scope, 'context.segment', (e) => ({
     stage: 'segment', segment: segment.segment, unit: 'utf16_code_unit', measured: segment.measured,
+    ...(segment.pendingTurn ? { pendingTurn: segment.pendingTurn } : {}),
     rollingBudget: segment.rollingBudget, prior: e.text('summary', segment.prior),
     bounded: e.text('summary', segment.rolling.text), included: segment.rolling.kept, omitted: segment.rolling.omitted,
     reason: segment.rolling.omitted.length ? 'rolling_budget' : null,

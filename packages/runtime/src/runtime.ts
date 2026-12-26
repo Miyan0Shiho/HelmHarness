@@ -47,7 +47,7 @@ import { recentReads } from './context/recent-reads.js';
 import { activeRequest, forFinalReport, type ActiveRequest } from './context/active-request.js';
 import { buildModelMessages, summaryMessage } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
-import { noteSummaryOutput, quoteTranscript } from './context/summary-evidence.js';
+import { noteSummaryOutput, quoteTranscript, startsUnverifiedExchange } from './context/summary-evidence.js';
 import { InputCalibration, inputIdentity, promptReportsAgree, usablePromptCount } from './context/input-calibration.js';
 import { noteBudget, notePlan, noteRender, noteSegment, noteSources, type StepInput } from './context/provenance.js';
 import {
@@ -2081,7 +2081,11 @@ export class AgentRuntime {
   private async summarizeForCompaction(state: CompactionEventState, plan: CompactionPlanSuccess): Promise<string> {
     const signal = state.abort.signal;
     const scope = this.summaryScope(state);
+    const firstKept = plan.retained[0];
+    const pendingRequest = plan.prefix.at(-1)?.role === 'user' &&
+      firstKept?.role === 'assistant' && firstKept.toolCalls.length > 0;
     return summarizeBounded({
+      pendingRequest,
       prefix: plan.prefix, priorSummary: plan.priorSummary,
       config: this.config.compaction,
       maxInputTokens: this.summaryInputBudget(),
@@ -2137,9 +2141,16 @@ export class AgentRuntime {
     // Even a nonempty fragment can end mid-fact. Never roll it into the next
     // segment or let it replace a previously verified checkpoint.
     if (terminal.finishReason !== 'stop') {
+      noteSummaryOutput(this.diagnostics, scope, segment, messages, terminal.content, null, 'incomplete');
       throw new ProviderError('provider_protocol',
-        'Summary did not finish normally (' + terminal.finishReason + '). Previous context retained.',
+        'Summary did finish normally (' + terminal.finishReason + '). Previous context retained.',
         { details: { finishReason: terminal.finishReason } });
+    }
+    if (startsUnverifiedExchange(messages, terminal.content)) {
+      noteSummaryOutput(this.diagnostics, scope, segment, messages, terminal.content, null, 'unverified_exchange');
+      throw new ProviderError('provider_protocol',
+        'Summary starts with an unverified tool exchange. Previous context retained.',
+        { details: { reason: 'unverified_exchange' } });
     }
     const candidate = quoteTranscript(terminal.content);
     noteSummaryOutput(this.diagnostics, scope, segment, messages, terminal.content, candidate);

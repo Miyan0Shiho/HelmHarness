@@ -4,7 +4,7 @@ import type { DiagnosticPort, EvidenceEncoder } from '../src/diagnostics.js';
 import { buildModelMessages } from '../src/context/projection.js';
 import { planCompaction, DEFAULT_COMPACTION_CONFIG } from '../src/context/compaction.js';
 import type { HistoryMessage } from '../src/domain/messages.js';
-import { noteSummaryOutput, quoteTranscript } from '../src/context/summary-evidence.js';
+import { noteSummaryOutput, quoteTranscript, startsUnverifiedExchange } from '../src/context/summary-evidence.js';
 
 const mask = (s: string) => 'h_' + s.length;
 const encoder: EvidenceEncoder = {
@@ -50,6 +50,41 @@ describe('generated transcript boundaries', () => {
     const many = inspect((malformed + '\n').repeat(100));
     expect(many.claims).toHaveLength(32);
     expect(many.row['truncated']).toBe(true);
+  });
+
+  it('rejects a leading novel call and receipt together, not prose or a copied exchange', () => {
+    const generated = '\r\n  ' + claim + '\n\n' + result;
+    const detect = (text: string, input = 'USER:\nstart') =>
+      startsUnverifiedExchange([{ role: 'user', content: input }], text);
+    expect(detect(generated)).toBe(true);
+    expect(detect(generated, 'mentioned ' + claim + ' here')).toBe(true);
+    expect(detect(generated, '  ' + claim + '\r')).toBe(false);
+    expect(detect(generated, result)).toBe(false);
+    expect(detect('Quote only\n' + generated)).toBe(false);
+    expect(detect(quoteTranscript(generated))).toBe(false);
+    expect(detect(claim + '\nTOOL RESULT (ok):\nUSER:\nnext')).toBe(false);
+    expect(detect(claim + '\nTOOL RESULT (error):\r\nnovel')).toBe(true);
+    expect(detect(claim + '\n' + claim + '\n' + result)).toBe(false);
+    expect(detect(claim)).toBe(false);
+    expect(detect('')).toBe(false);
+    expect(inspect(generated, 'prefix ' + claim).claims[0]!['inInput']).toBe(false);
+  });
+
+  it.each(['incomplete', 'unverified_exchange'] as const)('records only coordinates for %s', reason => {
+    const rows: TraceFields[] = [];
+    const fail = (): never => { throw new Error('no literals or references'); };
+    noteSummaryOutput({ record(_s, _k, fields) {
+      rows.push(fields({ ...encoder, text: fail, ref: fail }));
+    } }, { sessionId: 's', purpose: 'summary' }, 2, [{ role: 'user', content: result }], transcript, null, reason);
+    const row = rows[0]!;
+    expect(row).toMatchObject({ stage: 'summary_discarded', reason, transcriptSyntax: true, generatedChars: transcript.length });
+    expect(row['candidate']).toBeUndefined();
+    expect(row['generated']).toBeUndefined();
+    expect(JSON.stringify(row)).not.toContain('PRIVATE');
+    expect(row['claims']).toEqual([
+      { form: 'call', tool: 'write_file', range: expect.any(Array), inInput: false },
+      { form: 'result', outcome: 'ok', range: expect.any(Array), inInput: true, firstLineInInput: true },
+    ]);
   });
 
   it('labels historical checkpoints during projection and rolling without altering stored history', () => {

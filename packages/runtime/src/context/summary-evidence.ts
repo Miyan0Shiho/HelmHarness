@@ -31,6 +31,28 @@ function* linesOf(value: string) {
   if (pending) yield { line: pending, start, prev, next: '' };
 }
 
+function inputLines(input: readonly ModelMessage[]) {
+  const seen = new Set<string>();
+  for (const m of input) for (const { line } of linesOf(m.content)) if (line.length <= maxLine) seen.add(line);
+  return seen;
+}
+
+const recordHeader = /^(TOOL (CALL|RESULT) |USER:|ASSISTANT:|SYSTEM:)/i;
+
+// A prefix can end at a pending request. Refuse a reply that opens with a
+// new call immediately followed by a new receipt. A mentioned action in
+// prose, a copied receipt, or a standalone quote is not this signal.
+export function startsUnverifiedExchange(input: readonly ModelMessage[], generated: string): boolean {
+  if (!/^\s*TOOL CALL /i.test(generated)) return false;
+  const lines = linesOf(generated);
+  const call = lines.next().value;
+  const result = lines.next().value;
+  if (!call || !result || !/^TOOL CALL [^(\s]{1,128}\(/i.test(call.line)
+      || !/^TOOL RESULT \((?:ok|error)\):$/i.test(result.line) || !result.next || recordHeader.test(result.next)) return false;
+  const seen = inputLines(input);
+  return !seen.has(call.line) && !seen.has(result.next);
+}
+
 function isRecord(input: unknown): input is Record<string, unknown> {
   return !!input && typeof input === 'object' && !Array.isArray(input);
 }
@@ -49,12 +71,14 @@ function writeTarget(args: string) {
  * is required to attribute an effect. Rows never include unapproved literals. */
 export function noteSummaryOutput(
   port: DiagnosticPort | undefined, scope: TraceScope, segment: number,
-  input: readonly ModelMessage[], generated: string, candidate: string,
+  input: readonly ModelMessage[], generated: string, candidate: string | null,
+  discarded?: 'incomplete' | 'unverified_exchange',
 ) {
   observe(port, scope, 'context.segment', e => {
     const claims: TraceFields[] = [];
     let count = 0;
     if (looksLikeTool.test(generated)) {
+      const seen = inputLines(input);
       for (const { line, start, prev, next } of linesOf(generated)) {
         const heading = /^TOOL CALL ([^(\s]{1,128})\(/i.exec(line);
         const result = /^TOOL RESULT \((ok|error)\):/i.exec(line);
@@ -62,11 +86,15 @@ export function noteSummaryOutput(
         count++;
         if (count > maxClaims) break;
         const common = {
-          range: [start, start + line.length], inInput: line.length > maxLine ? null : input.some(m => m.content.includes(line)),
-          version: e.ref(line),
+          range: [start, start + line.length], inInput: line.length > maxLine ? null : seen.has(line),
+          ...(candidate === null ? {} : { version: e.ref(line) }),
         };
         if (heading) {
           const name = heading[1]!;
+          if (candidate === null) {
+            claims.push({ ...common, form: 'call', tool: e.tool(name) });
+            continue;
+          }
           const args = line.endsWith(')') && line.length <= maxLine ? line.slice(heading[0].length, -1) : null;
           const target = name === 'write_file' && args !== null ? writeTarget(args) : null;
           // A batch of several calls followed by several results is ambiguous.
@@ -76,12 +104,19 @@ export function noteSummaryOutput(
             ...(target ? { path: e.text('path', target.path), fileVersion: e.ref(target.version), bytes: target.bytes } : {}),
           });
         } else {
-          const body = /^(TOOL (CALL|RESULT) |USER:|ASSISTANT:|SYSTEM:)/i.test(next) ? '' : next;
+          const body = recordHeader.test(next) ? '' : next;
           claims.push({ ...common, form: 'result', outcome: result![1]!.toLowerCase(),
-            firstLineInInput: body && body.length <= maxLine ? input.some(m => m.content.includes(body)) : null });
+            firstLineInInput: body && body.length <= maxLine ? seen.has(body) : null });
         }
       }
     }
+    // Discarded fragments may contain rejected arguments. No text sample,
+    // path, argument, content version or checkpoint candidate escapes here.
+    if (candidate === null) return {
+      stage: 'summary_discarded', segment, unit: 'utf16_code_unit', reason: discarded ?? 'incomplete',
+      generatedChars: generated.length, generatedTokens: estimateTokens(generated),
+      transcriptSyntax: looksLikeTool.test(generated), claims, truncated: count > maxClaims,
+    };
     return {
       stage: 'summary_output', segment, unit: 'utf16_code_unit', generated: e.text('summary', generated),
       candidate: e.text('summary', candidate), quoted: candidate !== generated,

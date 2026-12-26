@@ -19,6 +19,8 @@ export interface CompactionConfig {
   readonly summaryInstructions: string;
   /** Old recordings may need exact, pre-line-aware scalar boundaries for offline replay. */
   readonly summarySplit?: 'lines' | 'legacy';
+  /** Omit the pending-turn footer when replaying a frozen request. */
+  readonly summaryBoundary?: 'guided' | 'legacy';
 }
 
 export const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {
