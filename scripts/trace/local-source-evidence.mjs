@@ -150,6 +150,25 @@ export function localSourceEvidence(rows, report, current) {
         item.mention = { reasoning: find(end.reasoning_content), text: find(end.content),
           arguments: end.tools.map(t => find(t.arguments)) };
       }
+      // A link to an older document does not show which side of a
+      // change was supplied in *this* excerpt. Check the precise trigger
+      // range, even if a different key won the row's ranking. Keep this
+      // separate from text that may also appear in a summary or tail.
+      const f = measurement.fields;
+      const visible = f.recentReads?.state === 'carried' ? f.recentReads.start : f.historyRange?.[0];
+      if (valid(visible) && visible <= f.historyRange?.[0] && f.historyRange[0] <= f.historyCandidates
+          && JSON.stringify(ev) === JSON.stringify(f.readEvidence)
+          && out.items.every(x => x.lineMatches && x.queryMatches)) {
+        for (const [i, h] of ev.items.entries()) {
+          const item = out.items[i];
+          if (!(h.query < visible && item.queryQ < q.q) || journal[h.query]?.fields.type !== 'tool.finished') continue;
+          const source = copies.get(item.query)?.text;
+          if (!source || h.queryStart <= source.indexOf('\n')) continue;
+          const peer = ev.items.find(p => p.receipt === h.query && p.range[0] <= h.queryStart
+            && h.queryStart + h.termChars <= p.range[1]);
+          item.trigger = peer ? { state: full ? 'excerpt' : 'location', line: peer.line } : { state: 'absent' };
+        }
+      }
       return out;
     }
     for (const b of hits) {

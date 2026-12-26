@@ -834,7 +834,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const matches = Array.isArray(v.items) ? v.items.length : 0;
     const head = line('压缩后查证', row(tag(label), '估计 ' + fmt(v.tokens) + ' / ' + fmt(v.room) + ' Token',
       matches ? matches + ' 处' : null, v.omitted ? '略过 ' + fmt(v.omitted) + ' 组' : null,
-      slot ? tag('投影第 ' + (slot.position + 1) + ' 条消息') : null));
+      slot ? tag('投影第 ' + (slot.position + 1) + ' 条消息') : null,
+      v.narrowed ? p('候选超限，收窄 ' + fmt(v.narrowed.groups) + ' 组，移除 ' + fmt(v.narrowed.implicitTerms)
+        + ' 个从文件自动扩展的不含数字的词。保留用户词和含数字标识，重新按整组筛选。') : null));
     if (!matches || !frame.local || !privateChecks?.evidence) return head;
     if (checkedReport !== report) {
       checkedSources = privateChecks.evidence(pastRows(revealedAttempts()), report, current);
@@ -848,8 +850,11 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const proof = checkedSources.requests.find(item => item.q === q.q && item.seq === b.seq);
     if (!proof) return el(head, p('当前游标内缺少匹配的私密输入或已确认的传输与终态。'));
     const checked = proof.items.filter(item => item.queryMatches).length;
+    const missing = proof.items.filter(item => item.trigger?.state === 'absent').length;
     return el(head, details('原行与检索来源 · 已核对 ' + checked + ' / ' + matches + ' 处',
       row(flag(proof.boundary), link(proof.wire), '消息 ' + (proof.position + 1), proof.replay ? flag('replay') : null),
+      missing ? p('有 ' + fmt(missing) + ' 处匹配由已压缩的回执触发，本次附加列表没带回对应触发行。'
+        + '同一触发行可关联多处。请另查原回执、摘要和本次输入。') : null,
       p(proof.full ? '按工具消息的原始长度把回执和附注分开，再用更早的主答或摘要输入逐行比对。'
         : '只核对文件位置。定位信息没有附上该行内容。'),
       ...proof.items.map(item => {
@@ -859,7 +864,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
             : tag(item.lineMatches ? '缺检索来源' : '缺可核实的原行'),
           item.source ? row('来源', link(item.source)) : null,
           item.priorQ && item.priorQ < q.q ? qLink(item.priorQ) : null,
-          item.query ? row('触发', link(item.query)) : null),
+          item.query ? row('触发', link(item.query),
+            item.trigger ? (item.trigger.state === 'absent' ? tag('列表缺触发行', 'amber')
+              : tag((item.trigger.state === 'excerpt' ? '同带原行 ' : '同列位置 ') + item.trigger.line)) : null) : null),
           cite ? row(cite.reasoning != null ? tag('推理 +' + cite.reasoning) : null,
             cite.text != null ? tag('答复 +' + cite.text) : null,
             ...cite.arguments.map((at, i) => at != null ? tag('工具槽 ' + i + ' +' + at) : null),

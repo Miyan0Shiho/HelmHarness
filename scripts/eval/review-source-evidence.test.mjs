@@ -13,15 +13,15 @@ import { localSourceEvidence } from '../trace/local-source-evidence.mjs';
 const read = path => ['read_file', { path }];
 const packet = path => JSON.parse(readFileSync(path, 'utf8'));
 const expected = 'W-712 amber';
-async function exercise(t, contextEvidence, follow = 'Look at the supplement.', compactAgain = false, maxRequests = 8) {
+async function exercise(t, contextEvidence, follow = 'Look at the supplement.', compactAgain = false, maxRequests = 8, sources = {}) {
   const root = mkdtempSync(join(tmpdir(), 'helm-history-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const out = join(root, 'study');
   const plan = { ...corePlan(), id: 'recall', contextEvidence, maxRequests, captureToolIds: true,
     markers: ['W-712', 'init.txt', 'supplement.txt', 'new.txt'],
-    files: { 'init.txt': 'unrelated record\n'.repeat(60) + expected + '\n' },
+    files: { 'init.txt': sources.first ?? 'unrelated record\n'.repeat(60) + expected + '\n' },
     stages: [{ text: 'Read the first record.', writes: [], compact: true, reopen: true },
-      { text: follow, writes: [], compact: compactAgain, add: { 'supplement.txt': 'Include W-712 now.\n' } }] };
+      { text: follow, writes: [], compact: compactAgain, add: { 'supplement.txt': sources.second ?? 'Include W-712 now.\n' } }] };
   const result = await runStudy(plan, out, offlineGate(plan, [
     [[read('init.txt')], 'First stage finished.'],
     [[read('supplement.txt')], 'Second stage finished.'],
@@ -113,6 +113,54 @@ test('newly read terms recover missing source lines without changing the durable
   const corrupt = structuredClone(data);
   corrupt.events.find(e => e.traceSeq === b.seq).fields.readEvidence.anchor.base = 'tampered';
   assert.equal(diagnose(corrupt).requests.at(-1).inputs.at(-1).kind, 'unknown');
+});
+
+test('an oversized implicit expansion records counts without exposing the discarded words', async t => {
+  const { report, rows, data, final } = await exercise(t, 'recover', undefined, false, 8, {
+    first: 'SharedField other\n'.repeat(24) + 'SharedField W-712 blocked\n',
+    second: 'SharedField W-712 replacement\n',
+  });
+  const ev = report.budgets.at(-1).readEvidence;
+  assert.deepEqual(ev.narrowed, { groups: 1, implicitTerms: 1 });
+  assert.equal(ev.items.length, 1);
+  assert.equal(ev.items[0].line, 25);
+  assert.doesNotMatch(JSON.stringify(ev), /SharedField|W-712|blocked/);
+  const evidence = localSourceEvidence(rows, report, data.events);
+  assert.equal(evidence.incomplete, false);
+  assert.equal(evidence.requests.at(-1).items[0].term, 'W-712');
+  const carrier = final.body.messages.at(-1);
+  assert.match(carrier.content, /SharedField W-712 blocked/);
+  assert.match(carrier.content, /SharedField W-712 replacement/);
+  assert.doesNotMatch(carrier.content, /SharedField other/);
+});
+
+test('after a second cut the private proof pairs a hidden trigger with both locations and excerpts', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'helm-trigger-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  const out = join(root, 'study');
+  const plan = { ...corePlan(), id: 'pairs', contextEvidence: 'recover', captureToolIds: true,
+    inputBudget: 3400, steps: 8, maxRequests: 14,
+    files: { 'source.txt': 'part-97 on hold\n' },
+    stages: [{ text: 'Check the original.', writes: [], compact: true, reopen: true },
+      { text: 'Process further instructions.', writes: [], add: {
+        'change.txt': 'first line\npart-97 approved\n',
+        'bulk.txt': 'item '.repeat(3000),
+        'last.txt': 'End of queue.\n',
+      } }] };
+  const result = await runStudy(plan, out, offlineGate(plan, [
+    [[read('source.txt')], 'checked'],
+    [[read('change.txt')], [read('bulk.txt')], [read('last.txt')], 'done'],
+  ]));
+  assert.equal(result.stopped, null);
+  const frame = reviewFrame(out), { events } = frame.data;
+  const rows = events.filter(e => e.kind === 'provider.finished')
+    .map(e => ({ seq: e.traceSeq, saved: frame.local[e.traceSeq], purpose: e.purpose }));
+  const evidence = localSourceEvidence(rows, diagnose(frame.data), events);
+  assert.equal(evidence.incomplete, false);
+  assert.deepEqual(evidence.requests.flatMap(r => r.items.filter(i=>i.trigger).map(i=>[i.line,i.trigger])), [
+    [1, { state: 'location', line: 2 }], [2, { state: 'location', line: 2 }],
+    [1, { state: 'excerpt', line: 2 }], [2, { state: 'excerpt', line: 2 }],
+  ]);
 });
 
 test('a private cursor can verify old text, trigger and exact wire position without looking ahead', async t => {

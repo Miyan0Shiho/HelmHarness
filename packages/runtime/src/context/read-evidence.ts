@@ -27,6 +27,7 @@ export interface Recall {
   readonly tokens: number;
   readonly room: number;
   readonly omitted: number;
+  readonly narrowed?: { readonly groups: number; readonly implicitTerms: number };
   readonly items: readonly Hit[];
   readonly guide?: string;
   readonly anchor?: { position: number; original: ToolMessage; projected: ToolMessage };
@@ -120,7 +121,10 @@ function* triples(text: string): Generator<readonly [string, number]> {
 
 function queries(user: string, start: number, sources: readonly SourceText[], phrases: boolean): Query[] {
   const keys = new Map<string, Query>();
-  const byPriority = (a: Query, b: Query) => b.priority - a.priority;
+  // Reserve capacity for the user's own words before expanding from
+  // documents. The selection of lines still ranks specific evidence first.
+  const byPriority = (a: Query, b: Query) =>
+    Number(b.at === start) - Number(a.at === start) || b.priority - a.priority;
   const add = (text: string, at: number, direct: boolean, offset = 0) => {
     const entries = terms(text);
     // A large document is evidence, not an implicit search for all its words.
@@ -156,8 +160,29 @@ function queries(user: string, start: number, sources: readonly SourceText[], ph
   return [...combined.values()];
 }
 
-function matches(query: readonly Query[], sources: readonly SourceText[], visible: number) {
-  const byTerm = new Map(query.map(q => [q.term, { q, hits: [] as Hit[], links: new Set<string>() }]));
+const maxPerTerm = 16;
+const maxLines = 24;
+function matches(query: readonly Query[], sources: readonly SourceText[], visible: number, start: number) {
+  const byTerm = new Map(query.map(q => {
+    const numbered = score(q.term) === 4;
+    return [q.term, { q, numbered, keep: q.at === start || numbered, hits: [] as Hit[], links: new Set<string>() }];
+  }));
+  // A short amendment can itself be hidden by a later cut. If it led
+  // us to another hidden receipt, the matching line in the amendment
+  // belongs to the same conflict set. A term occurring only in its
+  // own query document is not evidence of a link. Exclude such terms
+  // before building edges, even when they overlap other query words.
+  const hidden = new Set(sources.filter(s => s.position < visible).map(s => s.position));
+  const selfOnly = new Map(query.filter(q => hidden.has(q.at)).map(q => [q.term, q.at]));
+  for (const s of sources) {
+    if (!selfOnly.size) break;
+    if (s.position >= visible) continue;
+    for (const match of s.body.matchAll(words)) {
+      const origin = selfOnly.get(match[0]);
+      if (origin !== undefined && origin !== s.position) selfOnly.delete(match[0]);
+      if (!selfOnly.size) break;
+    }
+  }
   const phrases = query.some(q => q.phrase);
   for (const s of sources) {
     if (s.position >= visible) continue;
@@ -165,14 +190,14 @@ function matches(query: readonly Query[], sources: readonly SourceText[], visibl
     for (const raw of s.body.split('\n')) {
       const text = raw.endsWith('\r') ? raw.slice(0,-1) : raw;
       line++;
-      let first: string | undefined;
+      let first: string | undefined, kept: string | undefined;
       const candidates = terms(text, Number.MAX_SAFE_INTEGER);
       if (phrases) for (const [term, at] of triples(text)) {
         if (byTerm.get(term)?.q.phrase && !candidates.has(term)) candidates.set(term, at);
       }
       for (const [term, termStart] of candidates) {
         const group = byTerm.get(term);
-        if (!group || group.q.at === s.position) continue;
+        if (!group || selfOnly.has(term)) continue;
         // Merge intersecting groups even when one has already overflowed.
         // Otherwise a second, affordable term can silently select only one
         // side of a conflict. Keep bounded edges, not unbounded copies of rows.
@@ -181,7 +206,16 @@ function matches(query: readonly Query[], sources: readonly SourceText[], visibl
           group.links.add(first);
           byTerm.get(first)!.links.add(term);
         }
-        if (group.hits.length >= 17) continue;
+        // If the first word disappears during narrowing, the retained
+        // terms on this line must still be linked to one another.
+        if (group.keep) {
+          if (kept === undefined) kept = term;
+          else if (kept !== first) {
+            group.links.add(kept);
+            byTerm.get(kept)!.links.add(term);
+          }
+        }
+        if (group.hits.length > maxPerTerm) continue;
         group.hits.push({ path: s.path, position: s.position, proposal: s.proposal,
           line, offset, text, query: group.q.at, queryStart: group.q.start, termStart, termChars: term.length });
       }
@@ -190,25 +224,47 @@ function matches(query: readonly Query[], sources: readonly SourceText[], visibl
   }
   const rank = (a: { q: Query; hits: Hit[] }, b: { q: Query; hits: Hit[] }) =>
     b.q.priority - a.q.priority || a.hits.length - b.hits.length;
-  const assigned = new Set<string>();
-  const components: { q: Query; hits: Hit[]; oversized: boolean }[] = [];
-  for (const [term, entry] of byTerm) {
-    if (!entry.hits.length || assigned.has(term)) continue;
-    const connected = new Set([term]);
-    for (const id of connected) {
-      assigned.add(id);
-      for (const linked of byTerm.get(id)!.links) connected.add(linked);
+  const groups: { q: Query; hits: Hit[]; oversized: boolean }[] = [];
+  const narrowed = { groups: 0, implicitTerms: 0 };
+
+  // Follow all intersections even after the hit cap. A shared column
+  // name can join hundreds of otherwise unrelated records. Only if a
+  // component exceeds a hard cap, and contains a numbered identifier,
+  // retry it *once* without implicit plain words. All user terms and
+  // numbered keys stay, with every hit and all their intersections.
+  function collect(keys: Iterable<string>, focused = false) {
+    const assigned = new Set<string>();
+    for (const term of keys) {
+      const entry = byTerm.get(term)!;
+      if (!entry.hits.length || assigned.has(term) || (focused && !entry.keep)) continue;
+      const connected = new Set([term]);
+      for (const id of connected) {
+        assigned.add(id);
+        for (const linked of byTerm.get(id)!.links) {
+          if (!focused || byTerm.get(linked)!.keep) connected.add(linked);
+        }
+      }
+      const ranked = [...connected].map(id => byTerm.get(id)!).sort(rank);
+      const lines = new Map<string, Hit>();
+      for (const group of ranked) for (const hit of group.hits) {
+        const id = hit.position + '/' + hit.line;
+        if (!lines.has(id)) lines.set(id, hit);
+      }
+      const oversized = ranked.some(v => v.hits.length > maxPerTerm);
+      if (!focused && (oversized || lines.size > maxLines) && ranked.some(v => v.numbered)) {
+        const implicit = ranked.filter(v => !v.keep).length;
+        if (implicit) {
+          narrowed.groups++;
+          narrowed.implicitTerms += implicit;
+          collect(connected, true);
+          continue;
+        }
+      }
+      groups.push({ q: ranked[0]!.q, hits: [...lines.values()], oversized });
     }
-    const ranked = [...connected].map(id => byTerm.get(id)!).sort(rank);
-    const lines = new Map<string, Hit>();
-    for (const group of ranked) for (const hit of group.hits) {
-      const id = hit.position + '/' + hit.line;
-      if (!lines.has(id)) lines.set(id, hit);
-    }
-    components.push({ q: ranked[0]!.q, hits: [...lines.values()],
-      oversized: ranked.some(v => v.hits.length > 16) });
   }
-  return components.sort(rank);
+  collect(byTerm.keys());
+  return { groups: groups.sort(rank), ...(narrowed.groups ? { narrowed } : {}) };
 }
 
 const lineIntro = '\n\n[HelmHarness context, separate from the current tool result] '
@@ -240,14 +296,15 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
   if (request?.role !== 'user' || request.contentBlocks?.length || request.content.length > 8192 ||
       history.slice(start + 1).some(m => m.role === 'user')) return;
   const sources = evidence ? evidence.index.available(sessionId, history, evidence.authorize) : [];
-  const groups = sources.length ? matches(queries(request.content, start, sources, evidence?.phrases !== false),
-    sources, visible) : [];
+  const { groups, ...selection } = sources.length
+    ? matches(queries(request.content, start, sources, evidence?.phrases !== false), sources, visible, start)
+    : { groups: [] };
   const fallback = (omitted: number): Recall | undefined => {
     const note = warn && history.slice(Math.max(0, visible - 2048), visible).some(m => m.role === 'tool');
     if (!note && !evidence) return;
-    if (note && cost(warning) <= room) return { state: 'notice', tokens: cost(warning), room,
+    if (note && cost(warning) <= room) return { ...selection, state: 'notice', tokens: cost(warning), room,
       omitted, items: [], guide: warning };
-    return { state: note || omitted ? 'no_room' : 'no_match', tokens: 0, room, items: [], omitted };
+    return { ...selection, state: note || omitted ? 'no_room' : 'no_match', tokens: 0, room, items: [], omitted };
   };
   if (!groups.length) return fallback(0);
 
@@ -261,13 +318,13 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
     for (const { hits, oversized } of groups) {
       // Add every matching line for a key together. Never choose a winner
       // by comparing to the old summary or by picking only the latest row.
-      if (oversized || hits.length > 24 || (full && hits.some(h => h.text.length > 512))) { omitted++; continue; }
+      if (oversized || hits.length > maxLines || (full && hits.some(h => h.text.length > 512))) { omitted++; continue; }
       const next = new Map(selected);
       for (const h of hits) {
         const id = h.position + '/' + h.line;
         if (!next.has(id)) next.set(id, h);
       }
-      if (next.size > 24) { omitted++; continue; }
+      if (next.size > maxLines) { omitted++; continue; }
       if (next.size === selected.size) continue;
       const candidate = (full ? lineIntro : locationIntro) + [...next.values()].map(h => row(h, full)).join('\n');
       const price = full && original
@@ -279,7 +336,7 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
       for (const [id, item] of next) selected.set(id, item);
     }
     if (!selected.size) continue;
-    const chosen = { items: [...selected.values()], room, tokens, omitted };
+    const chosen = { ...selection, items: [...selected.values()], room, tokens, omitted };
     if (!full) return { ...chosen, state: 'locations', guide: text };
     if (carrier && original?.role === 'tool') return { ...chosen, state: 'lines',
       anchor: { position: carrier.position, original, projected: { ...original, content: original.content + text } } };

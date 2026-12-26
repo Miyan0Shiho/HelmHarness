@@ -87,7 +87,9 @@ export class ReadIndex {
   record(sessionId: string, proposal: number, position: number, call: ToolCall, message: ToolMessage,
     file: ReadSnapshot | null | undefined, eligible: boolean): void {
     if (!this.#session || sessionId !== this.#session || !file) return;
-    const path = file.relativePath.replaceAll('\\', '/');
+    // The adapter has already emitted the canonical display path. A
+    // literal backslash may be part of a POSIX name, not a directory.
+    const path = file.relativePath;
     const previous = this.#sources.get(path);
     if (previous && previous.sha256 !== file.sha256) this.#sources.delete(path);
     if (!eligible || path.length > 128 || !filename.test(path) || !matchesPath(call, path)
@@ -98,7 +100,7 @@ export class ReadIndex {
         || message.toolCallId !== call.id || message.content.length > maxBytes + 256) return;
     const header = path + ' — lines 1-' + file.physicalLines + ' of ' + file.physicalLines + '\n';
     const bodyAt = message.content.indexOf('\n') + 1;
-    if (!bodyAt || message.content.slice(0, bodyAt).replaceAll('\\', '/') !== header) return;
+    if (!bodyAt || message.content.slice(0, bodyAt) !== header) return;
     const body = message.content.slice(bodyAt);
     if (body.length !== file.returnedChars || Buffer.byteLength(body) !== file.bytes
         || hash(body) !== file.sha256 || body.split('\n').length !== file.lines
