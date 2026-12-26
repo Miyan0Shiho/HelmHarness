@@ -17,7 +17,11 @@ function workspace(): string {
 }
 
 afterEach(() => {
-  for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true });
+  // Windows can briefly retain the server's working-directory handle after
+  // exit. Retry only fixture cleanup. A persistent lock must still fail.
+  for (const path of directories.splice(0)) {
+    rmSync(path, { recursive: true, force: true, maxRetries: process.platform === 'win32' ? 4 : 0, retryDelay: 50 });
+  }
 });
 
 function write(root: string, path: string, content: string): string {
@@ -58,9 +62,22 @@ function alive(pid: number | null): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw error;
   }
+}
+
+async function closeAndVerifyExit(registry: LspToolRegistry): Promise<void> {
+  const status = registry.status();
+  const pid = status[0]?.pid ?? null;
+  try {
+    assert.equal(status.length, 1);
+    assert.equal(alive(pid), true, 'language server must be running before close');
+  } finally {
+    await registry.close();
+  }
+  assert.equal(alive(pid), false, 'language server must have exited before fixture cleanup');
 }
 
 test('TypeScript cross-file definition, hover, references and implementation follow edits', { timeout: 120_000 }, async () => {
@@ -162,10 +179,7 @@ test('TypeScript cross-file definition, hover, references and implementation fol
     const afterUseLines = after.content.split('\n').filter(line => line.includes('src/use.ts')).length;
     assert.ok(afterUseLines > beforeUseLines, 'new reference was not observed: ' + after.content);
   } finally {
-    const status = registry.status();
-    await registry.close();
-    assert.equal(status.length, 1);
-    assert.equal(alive(status[0]?.pid ?? null), false);
+    await closeAndVerifyExit(registry);
   }
 });
 
@@ -193,7 +207,7 @@ test('builtin TypeScript uses the host compiler and never executes a workspace t
     assert.match(definition.content, /src\/lib\.ts/);
     assert.equal(existsSync(marker), false, 'workspace TypeScript entry was executed');
   } finally {
-    await registry.close();
+    await closeAndVerifyExit(registry);
     assert.equal(existsSync(marker), false, 'workspace TypeScript entry was executed during close');
   }
 });
@@ -222,7 +236,7 @@ test('JavaScript cross-file definition, hover and references follow file changes
     const moved = await invoke(registry, 'lsp_definition', query);
     assert.equal(moved.isError, false, moved.content);
     assert.match(moved.content, /src\/lib\.js:4:/);
-  } finally { await registry.close(); }
+  } finally { await closeAndVerifyExit(registry); }
 });
 
 test('Python cross-file definition, hover, references and implementation follow edits', { timeout: 180_000 }, async () => {
@@ -307,9 +321,6 @@ test('Python cross-file definition, hover, references and implementation follow 
     assert.equal(shifted.isError, false, shifted.content);
     assert.match(shifted.content, /pkg\/models\.py:6:/);
   } finally {
-    const status = registry.status();
-    await registry.close();
-    assert.equal(status.length, 1);
-    assert.equal(alive(status[0]?.pid ?? null), false);
+    await closeAndVerifyExit(registry);
   }
 });
