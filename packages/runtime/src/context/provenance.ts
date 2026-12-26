@@ -7,6 +7,7 @@ import { estimateMessagesTokens, estimateTokens } from '../internal/estimate.js'
 import type { InstructionPart } from '../ports/instructions.js';
 import type { CompactionPlan, CompactionPlanSuccess, RenderRanges } from './compaction.js';
 import { describeMessage } from './diagnostics.js';
+import type { ActiveRequest } from './active-request.js';
 import type { Calibration } from './input-calibration.js';
 import type { SummarySegment } from './summary-budget.js';
 
@@ -54,7 +55,7 @@ export function noteBudget(
   port: DiagnosticPort | undefined, scope: TraceScope, stage: 'before' | 'after', budget: ContextBudgetSnapshot,
   history: readonly HistoryMessage[], checkpoint: CompactionCheckpoint | null, tail: readonly ModelMessage[],
   settings: { includeAllReasoning: boolean; imageTokensPerImage: number; memoryTokens: number },
-  calibration?: Calibration | null,
+  calibration?: Calibration | null, current?: ActiveRequest,
 ) {
   observe(port, scope, 'context.budget', (e) => {
     const cut = checkpoint?.cutIndex ?? 0;
@@ -75,7 +76,13 @@ export function noteBudget(
       tailTokens, tailCounted: true, projectedInput, memoryTokens: settings.memoryTokens,
       includeAllReasoning: settings.includeAllReasoning, imageTokensPerImage: settings.imageTokensPerImage,
       historyRange: [cut, history.length], covered: [0, cut],
-      historyCandidates: history.length, countProjected: values.length + (checkpoint ? 1 : 0) + tail.length,
+      historyCandidates: history.length, countProjected: values.length + (checkpoint ? 1 : 0)
+        + (current?.messages.length ?? 0) + tail.length,
+      ...(current && current.state !== 'retained' ? { activeRequest: {
+        start: current.start, state: current.state, limit: current.limit, tokens: current.tokens,
+        positions: [...current.positions],
+        guide: current.messages[0] ? e.ref(current.messages[0].content) : null,
+      } } : {}),
       checkpoint: checkpoint ? e.ref(checkpoint.checkpointId) : null,
       summary: checkpoint ? e.text('summary', checkpoint.summary) : null,
     };

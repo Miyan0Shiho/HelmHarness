@@ -166,8 +166,12 @@ function inputSources(row, index) {
   const prefix = msgs.length - v.messages.length;
   const historySize = historyCount - start;
   const summarySlot = budget.checkpoint && budget.summary?.chars ? 1 : 0;
+  const carry = budget.activeRequest;
+  const positions = carry?.state === 'carried' && Array.isArray(carry.positions) ? carry.positions : [];
+  const extra = positions.length ? positions.length + 1 : 0;
   const projected = budget.countProjected === v.messages.length &&
-    prefix + summarySlot + historySize + hookTail.length === msgs.length;
+    positions.every((p,i) => Number.isSafeInteger(p) && p >= carry.start && p < start && (!i || p > positions[i-1])) &&
+    prefix + summarySlot + extra + historySize + hookTail.length === msgs.length;
   const exists = (s, m) => s && eq(s.version, m.content?.version);
   return msgs.map((m, position) => {
     const item = { position, role: m.role, version: m.content?.version, call: m.call };
@@ -188,7 +192,20 @@ function inputSources(row, index) {
         return point('summary_envelope', installation, { envelope: seq(envelope), budget: seq(b) });
       return point('summary_slot', b);
     }
-    const relative = offset - summarySlot;
+    const inBlock = offset - summarySlot;
+    if (projected && extra && inBlock >= 0 && inBlock < extra) {
+      if (inBlock === 0) return m.role === 'system' && eq(carry.guide, m.content?.version)
+        ? point('continuation_guide', b) : point('unknown');
+      const slot = positions[inBlock - 1], original = index.history[slot];
+      if (original?.runId === row.runId && original?.fields.type === 'message.user'
+        && original.traceSeq < b.traceSeq && index.history[historyCount - 1]?.traceSeq < row.traceSeq
+        && !(index.history[historyCount]?.traceSeq < row.traceSeq) && m.role === 'user'
+        && historyKey(m) && historyKey(m) === historyKey(original.fields)) {
+        return point('current_user', original, { history: slot, budget: seq(b) });
+      }
+      return point('unknown');
+    }
+    const relative = inBlock - extra;
     if (projected && relative >= historySize) {
       return exists(hookTail[relative - historySize], m) ? point('hook_tail', instructions) : point('unknown');
     }
@@ -205,6 +222,44 @@ function inputSources(row, index) {
     return prior.length === 1 ? point('unique_version', prior[0])
       : point(prior.length ? 'ambiguous' : 'unknown', undefined, { candidates: prior.length });
   });
+}
+// Compare user-role entries at the first answer after each installed automatic cut.
+// A missing original role does not say whether the summary preserved its meaning.
+function resumedUsers(events, requests, summaries) {
+  const history = events.filter(r => r.kind === 'journal.link' &&
+    ['message.user', 'message.assistant', 'tool.finished'].includes(r.fields.type));
+  const records = new Map(events.map(e => [e.traceSeq, e]));
+  const rows = [];
+  for (const s of summaries) {
+    if (!s.run || s.trigger !== 'auto_budget' || !s.replaced || !s.terminal) continue;
+    const q = requests.find(r => r.seq > s.terminal && r.purpose === 'answer' && r.run === s.run);
+    if (!q || !['sdk', 'forwarded'].includes(q.origin)) continue;
+    const budget = events.find(e => e.kind === 'context.budget' && e.runId === s.run && e.fields.stage === 'after'
+      && e.step === q.step && e.traceSeq > s.terminal && e.traceSeq < q.seq);
+    const wire = records.get(q.wire);
+    const v = budget?.fields, list = wire?.fields?.messages;
+    if (!v || !Number.isSafeInteger(v.historyCandidates) || !Array.isArray(v.historyRange)
+      || v.historyRange[0] !== s.retained?.[0] || v.historyRange[1] !== v.historyCandidates
+      || !(history[v.historyCandidates - 1]?.traceSeq < q.seq) || history[v.historyCandidates]?.traceSeq < q.seq
+      || wire?.fields?.format !== 'chat_completions' || !Array.isArray(list) || !list.length
+      || !list.every(m => typeof m?.role === 'string') || wire.fields.manifestOmitted) continue;
+    const users = history.slice(0,v.historyRange[0]).filter(m => m.runId === s.run && m.fields.type === 'message.user');
+    if (!users.length) continue;
+    const targets = list.filter(m => m.role === 'user');
+    // A matching version with no index could be a different copy of the same text.
+    const missing = !targets.length;
+    const exact = !missing && users.every(m => {
+      const item = q.inputs.find(i => i.kind === 'current_user' && i.source === m.traceSeq);
+      const w = list[item?.position];
+      return item && w?.role === 'user' && eq(w.content?.version, m.fields.content?.version);
+    });
+    const state = missing ? 'no_user_role' : exact ? 'matched' : 'unverified';
+    rows.push({ run: s.run, summary: s.terminal, requests: s.requests, budget: budget.traceSeq,
+      stage: v.activeRequest?.state ?? 'legacy', tokens: v.activeRequest?.tokens ?? null,
+      source: users.map(m => m.traceSeq), q: q.q, request: q.seq, seq: q.wire, boundary: q.origin,
+      state, users: targets.length });
+  }
+  return rows;
 }
 function originIndex(events) {
   const history = events.filter(r => r.kind === 'journal.link'
@@ -1047,6 +1102,8 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     return { seq: seq(row), run: row.runId, step: row.step, stage: v.stage, action: v.action, input: v.inputTokens,
       available: v.availableInputTokens, projected: v.projectedInput, tail: v.tailTokens, opaque: v.opaqueEstimate, history: v.historyRange,
       tailCounted: v.tailCounted, memory: v.memoryTokens, headroom: v.headroom, q: answer?.q ?? null,
+      ...(v.activeRequest ? { active: { state: v.activeRequest.state, tokens: v.activeRequest.tokens,
+        limit: v.activeRequest.limit, count: v.activeRequest.positions?.length } } : {}),
       ...(v.calibration ? { correction: v.calibration.correction, rawInput: v.calibration.rawInput,
         previousActual: v.calibration.previousActual, previousRaw: v.calibration.previousRaw,
         previousQ: lookup.get(v.calibration.previousCallId)?.q ?? null } : {}),
@@ -1137,6 +1194,10 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const files = fileHistory(actions, restores, requests, effects);
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)).sort((a, b) => a - b) });
+  const continued = resumedUsers(boundariesSeen, requests, summaries);
+  for (const c of continued) if (c.state === 'no_user_role') {
+    flag('active_user_omitted', c.seq, [...c.source, c.summary, c.budget, c.request]);
+  }
   for (const goal of goals) {
     for (const item of goal.operations) if (item.code === 'GOAL_REVISION_CONFLICT') {
       flag('goal_revision_conflict', item.seq, [item.submission, item.snapshot, item.proposal, item.receipt]);
@@ -1275,7 +1336,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     version: 1, through, partial, captured: events.length, scope: bundle.manifest.scope, gaps: uniq(gaps),
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
-    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions,
+    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions, continued,
     requests, detached, actions, hooks, memoryJobs, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',

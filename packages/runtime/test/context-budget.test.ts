@@ -163,7 +163,9 @@ describe('automatic context budget compaction', () => {
     expect(provider.mainCalls).toBe(2);
     expect(provider.summaryCalls).toBeGreaterThanOrEqual(1);
     const afterCompaction = provider.requests.at(-1)!;
-    expect(afterCompaction.messages).toHaveLength(1);
+    expect(afterCompaction.messages.map(m => m.role)).toEqual(['system','system','user']);
+    expect(afterCompaction.messages[1]?.content).toContain('Do not repeat');
+    expect(afterCompaction.messages[2]).toEqual({ role: 'user', content: 'read the file' });
     expect(afterCompaction.messages[0]?.role).toBe('system');
     if (afterCompaction.messages[0]?.role === 'system') {
       expect(afterCompaction.messages[0].content).toContain('42');
@@ -172,6 +174,31 @@ describe('automatic context budget compaction', () => {
     expect(store.messagesOf('s1')).toHaveLength(4);
     expect(store.checkpointOf('s1')?.cutIndex).toBe(3);
     expect(store.eventsOfType('compaction.completed')).toHaveLength(1);
+  });
+
+  it('carries the current request across consecutive cuts and never into the next user run', async () => {
+    const { store, provider, runtime, tools } = setup(
+      { contextWindowTokens: 360, compaction: { ...BASE_COMPACTION, maxToolResultChars: 180 } }, {
+        summary: () => 'Two reported states.',
+        main: index => index < 2 ? assistantToolCall('a_' + index, 'read_file', { path: 'part' + index })
+          : assistantText('A response.'),
+      });
+    let executed = 0;
+    tools.add('read_file', { run: () => { executed++; return { content: 'b'.repeat(4500), isError: false }; } });
+    const start = await runtime.submit({ sessionId: 's1', requestId: 'r1', text: 'Only check both states. No writes.' });
+    expect((await start.done).status).toBe('completed');
+    expect(store.eventsOfType('compaction.completed')).toHaveLength(2);
+    const answers = provider.requests.filter(r => !r.instructions.includes('compact, factual summary'));
+    expect(answers).toHaveLength(3);
+    for (const r of answers) {
+      expect(r.messages.filter(m => m.role === 'user').map(m => m.content)).toEqual(['Only check both states. No writes.']);
+    }
+    expect(executed).toBe(2);
+    expect(store.eventsOfType('message.user')).toHaveLength(1);
+    const next = await runtime.submit({ sessionId: 's1', requestId: 'r2', text: 'New task.' });
+    expect((await next.done).status).toBe('completed');
+    expect(provider.requests.at(-1)!.messages.filter(m => m.role === 'user').map(m => m.content)).toEqual(['New task.']);
+    expect(store.eventsOfType('message.user')).toHaveLength(2);
   });
 
   it('fails explicitly and does not send the next request when the summary does not shrink', async () => {

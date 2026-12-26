@@ -1,0 +1,46 @@
+import type { HistoryMessage, ModelMessage, SystemMessage, UserMessage } from '../domain/messages.js';
+import { estimateMessagesTokens } from '../internal/estimate.js';
+
+const continuation: SystemMessage = Object.freeze({
+  role: 'system',
+  content: 'Continue the current request below using recorded results. Do not repeat completed or denied actions.',
+});
+
+export interface ActiveRequest {
+  readonly start: number;
+  readonly state: 'retained' | 'carried' | 'attachments' | 'over_limit' | 'disabled';
+  readonly limit: number;
+  readonly tokens: number;
+  readonly positions: readonly number[];
+  readonly messages: readonly ModelMessage[];
+}
+
+/**
+ * A checkpoint can cover the currently running submission and its steering.
+ * Restore only those user messages, under their original role and in order.
+ * Never copy older turns, tool text, hook text or attachments into this block.
+ * No truncation: a partial correction could reverse a user constraint.
+ */
+export function activeRequest(history: readonly HistoryMessage[], start: number, cut: number, available: number,
+  enabled: boolean): ActiveRequest {
+  const limit = Math.min(2048, Math.max(0, Math.floor(available / 4)));
+  const empty = (state: ActiveRequest['state']): ActiveRequest =>
+    ({ start, limit, state, tokens: 0, positions: [], messages: [] });
+  if (start < 0 || !Number.isSafeInteger(start) || history[start]?.role !== 'user'
+    || !Number.isSafeInteger(cut) || cut < 0 || cut > history.length) throw new Error('Invalid active run boundary');
+  if (start >= cut) return empty('retained');
+  if (!enabled) return empty('disabled');
+  const positions: number[] = [];
+  const users: UserMessage[] = [];
+  for (let i = start; i < cut; i++) {
+    const message = history[i];
+    if (message?.role !== 'user') continue;
+    if (message.contentBlocks?.length) return empty('attachments');
+    users.push(message);
+    positions.push(i);
+  }
+  const messages = [continuation, ...users];
+  const tokens = estimateMessagesTokens(messages);
+  if (tokens > limit) return empty('over_limit');
+  return { start, state: 'carried', limit, tokens, positions, messages };
+}

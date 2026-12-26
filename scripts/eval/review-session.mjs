@@ -56,7 +56,8 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
   // the live transport, settle money or claim a paid dispatch.
   const replay = gate.replay;
   if (replay) assert.ok(replay.live === false && Number.isSafeInteger(replay.through) &&
-    replay.through > 0 && replay.through < plan.maxRequests && typeof replay.send === 'function');
+    replay.through > 0 && (replay.through < plan.maxRequests || (!gate.live && replay.through === plan.maxRequests))
+    && typeof replay.send === 'function');
   const prefix = replay && new Budget('offline_replay', limits);
   const wrap = localOutputs({ directory: outputs, sessionId, expiresAt,
     onError() { budget.stopped ??= 'local_capture_error'; } });
@@ -142,7 +143,8 @@ export async function runStudy(plan, directory, gate) {
   const paths = new Set([...original.keys(), ...plan.outputs]);
   const approvals = [], phases = [];
   let duplicate = null, activeNote, activeWrites = [];
-  const open = async () => {
+  const open = async (phase = 1) => {
+    const preserve = plan.preserveFromPhase == null ? plan.preserveActiveRequest : phase >= plan.preserveFromPhase;
     const db = await openHarnessStore({ dataDir });
     try {
       const service = createHarnessService({
@@ -157,6 +159,7 @@ export async function runStudy(plan, directory, gate) {
         toolInputAllowed: (name, args) => permittedTarget(name, args, paths, activeWrites),
         trace: { review: grant(sessionId, expiresAt, plan) },
         runtimeConfig: { maxSteps: plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
+          ...(preserve == null ? {} : { preserveActiveRequest: preserve }),
           ...(plan.calibrateInputTokens == null ? {} : { calibrateInputTokens: plan.calibrateInputTokens }),
           ...(plan.systemPrompt ? { systemPrompt: plan.systemPrompt.replace(
             /^Active workspace directory: \.$/m, () => 'Active workspace directory: ' + workspace,
@@ -239,7 +242,7 @@ export async function runStudy(plan, directory, gate) {
       if (stage.reopen) {
         const n = study.calls.length;
         await host.close(); host = null;
-        host = await open();
+        host = await open(number + 1);
         const again = await host.service.submit(input);
         const reopened = await host.service.getSession({ sessionId });
         duplicate = again.duplicate && response.run.runId === again.run.runId

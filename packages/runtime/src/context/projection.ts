@@ -18,12 +18,14 @@ export function summaryMessage(summary: string): SystemMessage {
 export function buildModelMessages(
   history: readonly HistoryMessage[],
   checkpoint: CompactionCheckpoint | null,
+  continuation: readonly ModelMessage[] = [],
 ): ModelMessage[] {
   const cut = checkpoint === null ? 0 : clampCut(checkpoint.cutIndex, history.length);
   const messages: ModelMessage[] = [];
   if (checkpoint !== null && checkpoint.summary.trim() !== '') {
     messages.push(summaryMessage(checkpoint.summary));
   }
+  messages.push(...continuation);
   for (let index = cut; index < history.length; index += 1) {
     const message = history[index];
     if (message !== undefined) messages.push(message);

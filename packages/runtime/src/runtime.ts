@@ -42,6 +42,7 @@ import {
   planCompaction,
   type CompactionConfig, type CompactionPlanSuccess,
 } from './context/compaction.js';
+import { activeRequest, type ActiveRequest } from './context/active-request.js';
 import { buildModelMessages, summaryMessage } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
 import { noteSummaryOutput, quoteTranscript } from './context/summary-evidence.js';
@@ -90,6 +91,8 @@ export interface RuntimeConfigOverrides {
   readonly contextSafetyMarginTokens?: number;
   /** Use a previous prompt measurement on a matching, growing history (default for DeepSeek). */
   readonly calibrateInputTokens?: boolean;
+  /** Keep short, current-run user instructions when an automatic checkpoint covers them. */
+  readonly preserveActiveRequest?: boolean;
   readonly compaction?: Partial<CompactionConfig>;
 }
 
@@ -253,6 +256,7 @@ export class AgentRuntime {
   private readonly config: RuntimeConfig;
   private readonly fitShortTails: boolean;
   private readonly calibration: InputCalibration | undefined;
+  private readonly preserveActiveRequest: boolean;
 
   private readonly runs = new Map<string, ActiveRun>();
   private readonly activeBySession = new Map<string, ActiveRun>();
@@ -276,6 +280,7 @@ export class AgentRuntime {
     this.clock = deps.clock ?? systemClock;
     this.ids = deps.ids ?? systemIds;
     const overrides = deps.config ?? {};
+    this.preserveActiveRequest = overrides.preserveActiveRequest ?? true;
     this.fitShortTails = overrides.compaction?.maxToolResultChars === undefined;
     this.calibration = (overrides.calibrateInputTokens ?? (this.provider.id === 'deepseek-chat-completions'))
       ? new InputCalibration() : undefined;
@@ -755,6 +760,8 @@ export class AgentRuntime {
     const tools = this.tools.list();
     const history: HistoryMessage[] = [...snapshot.messages];
     let checkpoint = snapshot.checkpoint;
+    // This snapshot already includes the new submission. Steering is appended during the run.
+    const requestStart = history.length - 1;
     const existingToolCallIds = collectHistoricalToolCallIds(history);
 
     for (let step = 0; step < this.config.maxSteps; step += 1) {
@@ -789,10 +796,10 @@ export class AgentRuntime {
         ? [{ role: 'system', content: `[Hook context]\n${run.toolHookContexts.join('\n')}` }] : [];
       const input: StepInput = { base: this.config.systemPrompt, instructions, promptHook: promptHookBlock, sources, tail };
       noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
-      const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input);
+      const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart);
       checkpoint = checked.checkpoint;
       const budget = checked.budget;
-      const baseMessages = buildModelMessages(history, checkpoint);
+      const baseMessages = buildModelMessages(history, checkpoint, checked.current.messages);
       const messages = tail.length ? [...baseMessages, ...tail] : baseMessages;
       const turn = await this.consumeProvider(
         run,
@@ -846,8 +853,9 @@ export class AgentRuntime {
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
     input: StepInput,
+    requestStart: number,
   ): Promise<{ checkpoint: CompactionCheckpoint | null; budget: ContextBudget; raw: ContextBudget;
-    identity: string; tailTokens: number }> {
+    identity: string; tailTokens: number; current: ActiveRequest }> {
     const { instructions, tail } = input;
     const tailTokens = estimateMessagesTokens(tail);
     const scope = { sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null, purpose: 'answer' as const };
@@ -856,15 +864,18 @@ export class AgentRuntime {
       memoryTokens: input.sources.reduce((total, part) =>
         part.kind === 'memory' && part.text && instructions.includes(part.text) ? total + estimateTokens(part.text) : total, 0),
     };
-    const layout = (c: CompactionCheckpoint | null) => this.calibration
-      ? inputIdentity(this.config.model, c?.checkpointId ?? null, instructions, tools, tail) : '';
-    const identity = layout(checkpoint);
-    const raw = this.measureContextBudget(history, checkpoint, tools, instructions, tailTokens);
+    const currentAt = (cut: number) => activeRequest(history, requestStart, cut,
+      this.summaryInputBudget(), this.preserveActiveRequest);
+    const layout = (c: CompactionCheckpoint | null, current: ActiveRequest) => this.calibration
+      ? inputIdentity(this.config.model, c?.checkpointId ?? null, instructions, tools, [...current.messages, ...tail]) : '';
+    const current = currentAt(checkpoint?.cutIndex ?? 0);
+    const identity = layout(checkpoint, current);
+    const raw = this.measureContextBudget(history, checkpoint, tools, instructions, tailTokens, current);
     const correction = this.calibration?.take(run.sessionId, identity, history, raw, tailTokens);
     const budget = correction ? { ...raw, projectionTokens: raw.projectionTokens + correction.correction,
       inputTokens: raw.inputTokens + correction.correction } : raw;
-    noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings, correction);
-    if (budget.inputTokens <= budget.availableInputTokens) return { checkpoint, budget, raw, identity, tailTokens };
+    noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings, correction, current);
+    if (budget.inputTokens <= budget.availableInputTokens) return { checkpoint, budget, raw, identity, tailTokens, current };
 
     const availableProjectionTokens =
       budget.availableInputTokens - budget.instructionTokens - budget.toolTokens - tailTokens;
@@ -882,15 +893,17 @@ export class AgentRuntime {
       tools,
       budget,
       maxRetainedTokens,
+      currentAt,
     );
-    const after = this.measureContextBudget(history, next, tools, instructions, tailTokens);
-    noteBudget(this.diagnostics, scope, 'after', after, history, next, tail, settings);
+    const resumed = currentAt(next.cutIndex);
+    const after = this.measureContextBudget(history, next, tools, instructions, tailTokens, resumed);
+    noteBudget(this.diagnostics, scope, 'after', after, history, next, tail, settings, null, resumed);
     if (after.inputTokens > after.availableInputTokens) {
       throw this.budgetError('still_over', after, {
         previousInputTokens: budget.inputTokens,
       });
     }
-    return { checkpoint: next, budget: after, raw: after, identity: layout(next), tailTokens };
+    return { checkpoint: next, budget: after, raw: after, identity: layout(next, resumed), tailTokens, current: resumed };
   }
 
   /** Zero unless the provider declares image input for the selected model. */
@@ -904,8 +917,9 @@ export class AgentRuntime {
     tools: readonly ToolDefinition[],
     instructions: string,
     tailTokens: number,
+    current: ActiveRequest,
   ): ContextBudget {
-    const projection = buildModelMessages(history, checkpoint);
+    const projection = buildModelMessages(history, checkpoint, current.messages);
     const includeAllReasoning = tools.length > 0;
     // Post-tool notes are real messages, outside the history slice that a summary can shrink.
     const projectionTokens = tailTokens + estimateMessagesTokens(projection, {
@@ -942,19 +956,29 @@ export class AgentRuntime {
     tools: readonly ToolDefinition[],
     budget: ContextBudget,
     maxRetainedTokens: number,
+    currentAt: (cut: number) => ActiveRequest,
   ): Promise<CompactionCheckpoint> {
     if (run.stopRequested) {
       throw new RuntimeError('INTERNAL', 'Run cancelled before automatic compaction');
     }
     const compactionId = this.ids.compactionId();
     const state = this.createAutoCompactionState(run, compactionId);
-    const plan = planCompaction(history, checkpoint, this.config.compaction, {
+    const selected = planCompaction(history, checkpoint, this.config.compaction, {
       allowEmptyTail: true,
       maxRetainedTokens,
       includeAllReasoning: tools.length > 0,
       imageTokensPerImage: this.imageTokensPerImage(),
     });
 
+    // Compare the actual projection on both sides of the cut. A carried
+    // instruction is not an extra history record or another user submission.
+    const resumeTokens = selected.ok ? currentAt(selected.cutIndex).tokens : 0;
+    const plan = !selected.ok ? selected : {
+      ...selected,
+      estimatedTokensBefore: selected.estimatedTokensBefore + currentAt(checkpoint?.cutIndex ?? 0).tokens,
+      estimatedTokensAfterSummaryPlaceholder: selected.estimatedTokensAfterSummaryPlaceholder + resumeTokens,
+      estimatedSuffixTokens: selected.estimatedSuffixTokens + resumeTokens,
+    };
     notePlan(this.diagnostics, this.summaryScope(state), plan, checkpoint, history.length, maxRetainedTokens);
     if (!plan.ok) {
       await this.emitCompactionEvent(state, {

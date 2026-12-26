@@ -55,7 +55,7 @@ export async function openHost(dir: ReturnType<typeof fixture>, provider: Provid
       ...(full ? {} : { toolAllowlist: toolsFor(task) }),
       runtimeConfig: {
         maxSteps, maxProviderRetries: 0,
-        ...(historicalPrompt ? { systemPrompt: historicalPrompt, calibrateInputTokens: false } : {}),
+        ...(historicalPrompt ? { systemPrompt: historicalPrompt, calibrateInputTokens: false, preserveActiveRequest: false } : {}),
         compaction: { minPrefixTokens: 1, minRecentMessages: 0, targetRecentTokens: 0 },
       },
       memory: {
