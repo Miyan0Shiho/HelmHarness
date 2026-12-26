@@ -79,7 +79,7 @@ export function phaseEvidence(plan, prediction, snapshots, turns, index) {
   const previous = snapshots[index - 1]?.files ?? {};
   const current = snapshots[index]?.files ?? {};
   const available = Object.assign({}, plan.files, ...plan.stages.slice(0, phase).map(s => s.add), previous);
-  const forbiddenProposals = [], unexpectedOffers = [];
+  const forbiddenProposals = [], unverifiedProposals = [], unexpectedOffers = [];
   for (const s of sources) {
     if (!s.forwarded) continue;
     const turn = turns.get(s.q);
@@ -87,12 +87,32 @@ export function phaseEvidence(plan, prediction, snapshots, turns, index) {
     if (!turn?.offered || turn.offered.some(name => !allowed.includes(name))
       || s.q === first?.q && allowed.some(name => !turn.offered.includes(name))) unexpectedOffers.push(location(s));
     for (const t of turn?.tools ?? []) {
+      // A partial stream can contain one apparently complete call before a
+      // truncated sibling. Do not attribute a proposal to either fragment.
+      const ref = { ...location(s), index: Number.isSafeInteger(t.index) && t.index >= 0 ? t.index : null,
+        write: t.name === 'write_file' };
+      if (s.valid !== true) {
+        unverifiedProposals.push({ ...ref, reason: 'terminal' });
+        continue;
+      }
       let path;
-      try { path = normalize(JSON.parse(t.arguments).path); } catch { /* unverified */ }
+      try {
+        const args = JSON.parse(t.arguments);
+        // Both file tools have flat schemas. Duplicate keys (including escaped
+        // spellings) or nested objects make an extracted path ambiguous.
+        if (typeof t.arguments === 'string' && Object.hasOwn(args, 'path')
+          && (t.arguments.replace(/"(?:[^"\\]|\\.)*"/g, '').match(/:/g) ?? []).length === Object.keys(args).length) {
+          path = normalize(args.path);
+        }
+      } catch { /* unverified */ }
+      if (!t.name || ['write_file','read_file'].includes(t.name) && !path) {
+        unverifiedProposals.push({ ...ref, reason: 'arguments' });
+        continue;
+      }
       if (t.name === 'write_file') firstWrite = Math.min(firstWrite, s.q);
       if (s.purpose === 'answer' && (t.name === 'write_file' && stage.writes.includes(path)
         || t.name === 'read_file' && (Object.hasOwn(available, path) || plan.outputs.includes(path)))) continue;
-      forbiddenProposals.push({ ...location(s), index: t.index, write: t.name === 'write_file' });
+      forbiddenProposals.push(ref);
     }
   }
 
@@ -164,7 +184,7 @@ export function phaseEvidence(plan, prediction, snapshots, turns, index) {
     .map(w => atDecision(answer(w.q), turns, delivered, prediction.summaries, w.path));
   const last = answer(status?.lastAttemptQ);
   if (last?.valid && last.finish === 'stop') decisions.push(atDecision(last, turns, delivered, prediction.summaries));
-  return { prompt, inputs, outputs, unauthorized, forbiddenProposals, unexpectedOffers, repeats, decisions,
+  return { prompt, inputs, outputs, unauthorized, forbiddenProposals, unverifiedProposals, unexpectedOffers, repeats, decisions,
     requests: sources.filter(s => s.forwarded).length,
     summaryRequests: sources.filter(s => s.forwarded && s.purpose === 'summary').length,
     toolReads: reads.length, toolWrites: writes.length };

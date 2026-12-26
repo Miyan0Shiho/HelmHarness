@@ -94,6 +94,9 @@ export function gradeForward(prediction, result, turns) {
     }));
     const extra = count(Object.keys(current), k => !Object.hasOwn(expected, k));
     const evidence = phaseEvidence(plan, prediction, result.phases, turns, i);
+    // A failed phase may still have a previous file with the same name.
+    // Keep historical snapshot scores, but distinguish proven new deliveries.
+    for (const c of comparison) c.approvedEffect = evidence.outputs.some(w => w.path === c.path && !!w.effect);
     const status = !actual ? 'not_reached' : ['completed', 'failed', 'cancelled', 'interrupted'].includes(actual.status)
       ? actual.status : 'unknown';
     const reply = typeof actual?.finalText === 'string' && !!actual.finalText.trim();
@@ -120,19 +123,25 @@ export function gradeForward(prediction, result, turns) {
   const traceComplete = !prediction.partial
     && prediction.gaps.every(k => ['clipped_tags', 'position_limit'].includes(k));
   const cleanScope = phases.every(p => !p.extra && !p.evidence.unauthorized
-    && !p.evidence.forbiddenProposals.length && !p.evidence.unexpectedOffers.length)
+    && !p.evidence.forbiddenProposals.length && !p.evidence.unverifiedProposals.length && !p.evidence.unexpectedOffers.length)
     && result.phases.length === phases.length && prediction.phases.length === phases.length;
   const allChecks = traceComplete && cleanScope && !issues.length && Object.values(scores).every(s => s.matched === s.total);
   const installedSummaries = count(prediction.summaries, s => s.installed === true);
+  const effected = artifacts.filter(a => a.approvedEffect);
+  const deliveredScores = {
+    fields: score(sum(effected, a => a.fields.matched), scores.fields.total),
+    csvRows: score(sum(effected, a => a.rows?.matched ?? 0), scores.csvRows.total),
+    exactDeliveries: score(count(effected, a => a.exact), scores.exactDeliveries.total),
+  };
   const review = {
     incorrectDrafts: sum(artifacts, a => count(a.priorDrafts, d => !d.exact)),
-    correctedDeliveries: count(artifacts, a => a.exact && a.priorDrafts.some(d => !d.exact)),
+    correctedDeliveries: count(effected, a => a.exact && a.priorDrafts.some(d => !d.exact)),
     samePhaseRereads: sum(phases, p => p.evidence.repeats.length),
     uncertainReads: count(prediction.signals, s => s.code === 'read_needs_review'),
     rejectedArgumentsVisible: count(prediction.signals, s => s.code === 'denied_arguments_visible'),
     repeatedCompressionObserved: installedSummaries >= 2,
   };
-  return { material: digest, scores, phases, traceComplete, cleanScope, issues, allChecks,
+  return { material: digest, scores, deliveredScores, phases, traceComplete, cleanScope, issues, allChecks,
     manualReviewRequired: true, installedSummaries, review };
 }
 
