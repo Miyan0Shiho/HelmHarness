@@ -1,6 +1,6 @@
 /**
  * Self-contained for the offline private viewer. Recognises only the legacy
- * f5cb70e system header and literal read-path template. A byte-identical custom
+ * f5cb70e header, its chronology variant and literal read-path template. A byte-identical custom
  * injection is indistinguishable here. No attribution, invocation or permission
  * is inferred. Only fixed tool names leave this function.
  *
@@ -65,7 +65,7 @@ export function toolGuidance(body, rawBody) {
     if (!system.startsWith(intro) || line < 0 || system.indexOf(intro, 1) >= 0) return null;
     const cwd = system.slice(intro.length, line);
     if (!/^(?:\.|(?:\/|[A-Za-z]:[\\/]|\\\\)[^\x00-\x1f\x7f\u2028\u2029]*)$/.test(cwd)) return null;
-    const clauses = [
+    const fixed = [
       'Execution principles:',
       '- Use tools proactively to inspect real files, code, documents, web sources, and command outputs before making claims. Never fabricate tool success or file contents.',
       '- When the user attaches or pastes files/images, inspect them directly (images are provided visually when supported, and all uploaded files are listed under <session_files> or via list_session_files / doc_inspect / doc_read).',
@@ -76,8 +76,15 @@ export function toolGuidance(body, rawBody) {
       '- Keep responses clear, well-structured, and concise.',
       '- Honor exact output constraints. Return only the requested value, acknowledgement or format, without extra labels or commentary.',
       '- All assistant text is user-visible, including preambles and notes. Context compaction runs separately. Never append an internal handoff or repeat data the user asks you to withhold.',
-    ].join('\n');
-    if (!system.startsWith(clauses, line + 1)) return null;
+    ];
+    let clauses = fixed.join('\n');
+    if (!system.startsWith(clauses, line + 1)) {
+      // The signed/draft time controls add only this sentence, at this position.
+      const timeline = '- Before describing changes over time, trace each effective event in order, including user decisions and temporary reversals. '
+        + 'Equal snapshots alone cannot establish continuous status. State the limits of partial evidence. Keep record IDs distinct from row numbers.';
+      clauses = [...fixed.slice(0,6), timeline, ...fixed.slice(6)].join('\n');
+      if (!system.startsWith(clauses, line + 1)) return null;
+    }
     const extra = system.slice(line + 1 + clauses.length);
     if (extra && !extra.startsWith('\n\n')) return null;
     const absent = name => !names.has(name);

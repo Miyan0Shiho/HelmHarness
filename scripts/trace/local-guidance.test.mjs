@@ -39,6 +39,14 @@ const request = (content = prompt, names = ['read_file', 'write_file']) => ({
   tools: names.map(offer),
 });
 
+test('recognizes the exact chronology control but no other change to the fixed header', async () => {
+  const { reportTimelineInstruction } = await import('../../apps/server/src/session-instructions.ts');
+  const timed = prompt.replace(lines[8],reportTimelineInstruction + '\n' + lines[8]);
+  assert.deepEqual(toolGuidance(request(timed)),gaps());
+  assert.equal(toolGuidance(request(timed.replace('trace each','trace only'))),null);
+  assert.equal(toolGuidance(request(prompt.replace(lines[9],reportTimelineInstruction + '\n' + lines[9]))),null);
+});
+
 test('fixed order, partial coverage and the embedded viewer use only known tool names', () => {
   const body = request();
   const raw = JSON.stringify(body);

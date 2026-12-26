@@ -421,7 +421,12 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     if (!input.body) return p(label + '　未录入，' + val(why[input.skipped]));
     const request = JSON.parse(input.body);
     const receipts = request.messages.filter(m => m.role === 'tool');
+    const advice = privateChecks?.guidance?.(request,input.body);
     return details(label + '　·　' + fmt(request.messages.length) + ' 条消息，' + receipts.length + ' 个回执',
+      advice ? box('旧版提示涉及未提供的工具', tag(advice.missing.length + ' 项', 'amber'),
+        p('基础指令　' + (advice.hostMissing.join('、') || '无缺项')),
+        advice.memoryMissing.length ? p('记忆模板　' + advice.memoryMissing.join('、')) : null,
+        p('依据系统消息中的固定文本和本次工具清单。无法证明文字来源、是否满足使用条件或是否实际调用。')) : null,
       p('下列回执来自本次已有的历史。确认本轮提案是否实际执行，请核对工具动作和后续请求。'),
       ...receipts.map(m => details('工具回执　' + m.tool_call_id, pre(m.content))),
       details('完整请求体 · 按字段排版', pre(JSON.stringify(request, null, 2))),
