@@ -173,8 +173,9 @@ export function projectBody(body: string, workspace: string) {
 export function guardedProvider(options: {
   budget: Budget; calls: Call[]; taskId?: string; allowed: readonly string[]; workspace: string;
   transport: Transport; key: string; onAttempt?: () => void;
-  // Durable admission uses the exact projected bytes and precedes even the dispatch observation.
-  beforeDispatch?: (body: string) => void;
+  // Validate and reserve the normalized bytes before marking them as forwarded.
+  // A rejected policy and an accounting failure are both local, not network failures.
+  beforeDispatch?: (body: string) => void | 'study_policy' | 'fixture_input' | 'private_input';
   /** A study plan may narrow, never raise, the transport counter. */
   caseLimit?: number;
 }): Provider {
@@ -216,8 +217,15 @@ export function guardedProvider(options: {
     }
     try { budget.admit(calls.length, options.taskId); }
     catch (error) { block('request_limit', bytes); throw error; }
-    try { options.beforeDispatch?.(body); }
+    let refused;
+    try { refused = options.beforeDispatch?.(body); }
     catch { block('accounting_error', bytes); budget.stop('admission_failed'); }
+    if (refused !== undefined) {
+      const reason = refused === 'study_policy' || refused === 'fixture_input' || refused === 'private_input'
+        ? refused : 'accounting_error';
+      block(reason, bytes);
+      return budget.stop(reason);
+    }
     const call: Call = { ...sizes, status: null, elapsedMs: 0, usage: null, estimatedPeakCny: null };
     calls.push(call);
     try { options.onAttempt?.(); }

@@ -28,7 +28,10 @@ export function archivePrefix(dir, through) {
     const body = raw.inputs[0].body;
     const sample = read(join(root, 'wire-' + (i+1) + '.json'));
     assert(end.fields.validTerminal && sample.done && compareSSE(root,end,sample));
-    const next = raw.tools.length ? ends.slice(i+1).find(e => e.purpose === 'answer' && e.fields.validTerminal) : null;
+    // A failed answer can still carry a complete, verified *input*. Its lack
+    // of output must not cause fabricated fallback IDs in the preceding turn.
+    const next = raw.tools.length ? ends.slice(i+1).find(e => e.purpose === 'answer'
+      && frame.local[e.traceSeq]?.inputs?.length === 1) : null;
     const messages = next ? input(dir, ends.indexOf(next)+1).request.messages : [];
     checked.push({ end, body, messages });
   }

@@ -39,6 +39,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     unlinked_effect: '变更无法关联提案', unlinked_attempt: '调用记录缺少上游', unlinked_records: '部分记录无法关联',
     ledger_inconsistent: '计量索引与记录不符', detail_unavailable: '缺少授权详情', catalog_unavailable: '标记目录不可用',
     blocked: '本地拦截', guard_blocked: '转交前拦截', local_block: '转交前拦截', conflicting_block: '拦截与传输记录矛盾',
+    study_policy: '实验发送条件不满足', fixture_input: '检测到离线样例标识',
+    provider_network: '传输回调报错', network: '传输异常',
     private_input: '隐私保护', request_limit: '请求次数用尽', body_limit: '请求体超限', unexpected_endpoint: '地址不符',
     unexpected_tool: '不允许的工具', invalid_shape: '请求结构不符', accounting_error: '登记失败', preflight: '发送前校验',
     notDispatched: '未发出', approved: '已批准', denied: '已拒绝', superseded: '被插话替代',
@@ -764,6 +766,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   function anomalyView(x) {
     const rowData = lookup.get(x.seq);
     const notes = {
+      provider_network: '传输回调报错。仅有转交记录不能证明已访问外部服务。若没有 HTTP 响应，应同时检查本地准入、预留账本和实际网络调用边界。',
       parent_succeeded_child_error: '父工具正常返回，其中一项子操作却产生错误回执。核对是否被拒签、参数无效，或已进入执行器。',
       parent_failed_after_effect: '父工具报告错误时，子调用已经造成文件变化。重新运行前先核验该版本。',
       unlinked_child: '子调用没有可靠的父工具入口。缺明确信息时不猜测由哪个模型请求发起。',

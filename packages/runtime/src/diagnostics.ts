@@ -43,6 +43,7 @@ export function observe(port: DiagnosticPort | undefined, scope: TraceScope, kin
 
 export const transportBlockReasons = [
   'body_limit', 'private_input', 'unexpected_endpoint', 'unexpected_tool', 'invalid_shape', 'request_limit', 'accounting_error',
+  'study_policy', 'fixture_input',
 ] as const;
 
 /** Scoped to one stream invocation. Never attach to a serializable ProviderRequest. */

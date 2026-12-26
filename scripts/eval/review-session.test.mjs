@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { cataloguePlan, corePlan, custodyPlan, transferPlan } from './review-plans.mjs';
 import { offlineGate } from './review-offline.mjs';
-import { runStudy, compareRequest, permittedTarget, safeInput, sameInput } from './review-session.mjs';
+import { fixtureReference, runStudy, compareRequest, permittedTarget, safeInput, sameInput } from './review-session.mjs';
 import { reportPathsInstruction } from '../../apps/server/src/session-instructions.ts';
 import { outputState, unverifiedPaths } from './review-assessment.mjs';
 import { replayResponse } from './review-replay.mjs';
@@ -20,6 +20,85 @@ function temp(t) {
   t.after(() => rmSync(path, { force: true, recursive: true }));
   return path;
 }
+test('only protocol identifiers identify replayed tool calls, not wording in a genuine summary', () => {
+  assert.equal(fixtureReference([{ role: 'system', content: 'Switch to offline-only staging.' },
+    { role: 'user', content: 'Test offline-10-3' }, { role: 'tool', tool_call_id: 'call-1', content: 'offline-3-7' },
+    { role: 'assistant', reasoning_content: 'An offline-only review', tool_calls: [{ id: 'abc-offline-3-2' }] }]), false);
+  assert.equal(fixtureReference([{ role: 'tool', tool_call_id: 'offline-3-2' }]), true);
+  assert.equal(fixtureReference([{ role: 'assistant', tool_calls: [{ id: 'offline-1-0' }] }]), true);
+  assert.equal(fixtureReference([{ role: 'assistant', reasoning_content: 'LOCAL_ONLY_RESPONSE_5' }]), true);
+});
+
+test('late wording checks cannot turn a local refusal into a network attempt or billable example', async t => {
+  const root = temp(t);
+  for (const [idx, validate] of [() => false, () => { throw Error('sensitive assertion'); }, () => undefined, async () => { throw Error('late'); }].entries()) {
+    const dir = join(root, String(idx));
+    let examined = 0, reservations = 0, sent = 0;
+    const gate = {
+      live: true,
+      preflight(meta, encoded) {
+        examined++;
+        assert.ok(Object.isFrozen(meta) && Buffer.byteLength(encoded) === meta.bytes);
+        return validate();
+      },
+      reserve() { reservations++; }, settle() { throw Error('not sent'); }, send() { sent++; throw Error('not allowed'); },
+    };
+    const result = await runStudy(corePlan(), dir, gate);
+    assert.deepEqual([examined, reservations, sent, result.calls], [1, 0, 0, 0]);
+    assert.equal(result.stopped, 'study_policy');
+    const { data: { events } } = reviewFrame(dir);
+    assert.equal(events.find(x => x.kind === 'transport.blocked').fields.reason, 'study_policy');
+    const end = events.find(x => x.kind === 'provider.finished');
+    assert.equal(end.fields.usageState, 'notDispatched');
+    assert.equal(end.fields.issue, 'guard_blocked');
+    assert.ok(!events.some(x => ['transport.forwarded', 'transport.failure', 'transport.headers'].includes(x.kind)));
+    assert.ok(!JSON.stringify(events).includes('sensitive assertion'));
+  }
+});
+
+test('a local candidate and a failed reservation have no corresponding transport or settlement', async t => {
+  const root = temp(t);
+  for (const [i, reserve] of [() => { throw Error('private'); }, () => false, async () => true].entries()) {
+    const dir = join(root, String(i));
+    let sent = 0, settled = 0;
+    const result = await runStudy(corePlan(), dir, {
+      live: true, preflight: () => true, reserve,
+      send() { sent++; throw Error('not allowed'); }, settle() { settled++; },
+    });
+    assert.deepEqual([result.calls, sent, settled], [0, 0, 0]);
+    assert.equal(result.stopped, i ? 'reservation_failed' : 'admission_failed');
+    const { data: { events } } = reviewFrame(dir);
+    assert.ok(readdirSync(join(dir,'local-only')).includes('input-1.json'));
+    assert.equal(events.find(x => x.kind === 'transport.blocked').fields.reason, 'accounting_error');
+    assert.equal(events.find(x => x.kind === 'provider.finished').fields.usageState, 'notDispatched');
+    assert.ok(!events.some(x => x.kind === 'transport.forwarded'));
+  }
+});
+
+test('admission, reservation, transfer and settlement keep distinct boundaries for an ordinary word', async t => {
+  const dir = join(temp(t),'accepted');
+  const plan = corePlan();
+  plan.stages[0].text += ' Work offline-only.';
+  const gate = offlineGate(plan), order = [], checked = new Map();
+  const result = await runStudy(plan,dir,{
+    live: false,
+    preflight(meta, encoded) {
+      order.push('approval'); checked.set(meta.q, encoded); return true;
+    },
+    reserve() { order.push('reservation'); },
+    send(url, init, meta) {
+      order.push('transport');
+      assert.equal(init.body, checked.get(meta.q));
+      return gate.send(url, init, meta);
+    },
+    settle() { order.push('settlement'); },
+  });
+  assert.equal(result.stopped, null);
+  assert.ok(checked.get(1).includes('offline-only'));
+  assert.equal(checked.size,4);
+  assert.deepEqual(order, Array.from({ length: 4 }, () => ['approval','reservation','transport','settlement']).flat());
+});
+
 const meta = { attemptId: 'a', cap: 8192, bytes: 64000 };
 const usage = { promptTokens: 20, completionTokens: 10, totalTokens: 30, cachedPromptTokens: 10 };
 const finished = { finishReason: 'stop', usage };

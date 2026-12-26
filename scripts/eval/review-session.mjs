@@ -43,10 +43,20 @@ export function permittedTarget(name, args, paths, outputs) {
   return (name === 'read_file' && paths.has(target)) || (name === 'write_file' && outputs.includes(target));
 }
 
+// A model can legitimately use the adjective "offline-only" in a summary.
+// Synthetic replay IDs are protocol identifiers, not a ban on ordinary prose.
+export function fixtureReference(messages) {
+  const generatedId = id => typeof id === 'string' && /^offline-\d+-\d+$/.test(id);
+  return messages.some(m => m.role === 'tool' && generatedId(m.tool_call_id) ||
+    m.role === 'assistant' && (m.tool_calls?.some(c => generatedId(c.id))
+      || /^LOCAL_ONLY_RESPONSE_\d+$/.test(m.reasoning_content ?? '')));
+}
+
 export function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
   const { outputTokens, allowed } = plan;
   assert.ok(allowed.length && allowed.every(k => ['list', 'read_file', 'write_file'].includes(k)));
-  assert.ok(!gate.live || (typeof gate.reserve === 'function' && typeof gate.settle === 'function'));
+  assert.ok(!gate.live || (typeof gate.preflight === 'function' && typeof gate.reserve === 'function'
+    && typeof gate.settle === 'function'), 'live gates must validate the encoded body before reservation');
   mkdirSync(directory, { mode: 0o700 });
   const outputs = join(directory, 'local-only');
   const limits = plan.releaseStudy ? { release: outputTokens }
@@ -84,15 +94,32 @@ export function startStudy(plan, directory, gate, workspace, sessionId, expiresA
           if (sent || admitted) budget.stop('unexpected_resend');
           const input = projectBody(JSON.stringify(request), workspace);
           const body = JSON.parse(encoded);
-          if (!safeInput(JSON.parse(input)) || !safeInput(body)) budget.stop('input_rejected');
+          if (!safeInput(JSON.parse(input)) || !safeInput(body)) return 'private_input';
           const fingerprint = sameInput(encoded);
           if (plan.expectedInput && fingerprint !== plan.expectedInput) budget.stop('mismatched_pair');
           if (body.max_tokens !== outputTokens) budget.stop('wrong_cap');
           const meta = { ...attempt, fingerprint, bytes: Buffer.byteLength(encoded),
             system: digest(body.messages[0]?.content ?? ''), tools: digest(JSON.stringify(body.tools ?? [])) };
-          // All messages in this study are synthetic. Prior DeepSeek fields are private.
-          route.reserve?.(meta);
+          // Only reviewed public inputs or synthetic fixtures belong here. Check
+          // the exact wire string first, then reserve, then enter the transport.
+          if (route.live && fixtureReference(body.messages)) return 'fixture_input';
+          if (route.preflight) {
+            try {
+              const decision = route.preflight(Object.freeze({ ...meta }), encoded);
+              if (decision !== true) {
+                if (typeof decision?.then === 'function') Promise.resolve(decision).catch(() => {});
+                return 'study_policy';
+              }
+            } catch { return 'study_policy'; }
+          }
+          // A full disk must not leave a paid reservation behind. The saved
+          // input alone is only a candidate, never evidence of a dispatch.
           save(join(outputs, 'input-' + q + '.json'), { meta, request: JSON.parse(input), body });
+          const reservation = route.reserve?.(Object.freeze(meta));
+          if (reservation === false || typeof reservation?.then === 'function') {
+            if (reservation) Promise.resolve(reservation).catch(() => {});
+            budget.stop('reservation_failed');
+          }
           admitted = meta;
         },
         transport: async (url, init) => {
