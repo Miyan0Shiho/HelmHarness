@@ -108,6 +108,66 @@ test('tool definitions, schema boundaries and prepare have no side effects', asy
   await assert.rejects(registry.execute(foreign, context(foreign.call.id)), ToolInputError);
 });
 
+async function observeRead(registry: LocalToolRegistry, input: JsonObject) {
+  const prepared = await prepare(registry, 'read_file', input);
+  const snapshots: Parameters<NonNullable<ToolExecutionContext['onFileRead']>>[0][] = [];
+  const result = await registry.execute(prepared, { ...context(prepared.call.id), onFileRead: mark => snapshots.push(mark) });
+  assert.equal(snapshots.length, 1);
+  assert.deepEqual(result, await callTool(registry, 'read_file', input));
+  return { mark: snapshots[0]!, result };
+}
+
+test('read_file measures physical lines separately from addressable LF split positions', async () => {
+  const { workspace } = tempWorkspace();
+  const registry = createLocalTools({ workspace });
+  const watch = 'id,name\n' + Array.from({ length: 26 }, (_, i) => i + ',item\n').join('');
+  for (const [source, positions, physical, endsWithLf, lastEmpty, exact] of [
+    ['', 1, 0, false, null, true],
+    ['没有换行', 1, 1, false, false, true],
+    ['\n', 2, 1, true, true, true],
+    ['\n\n', 3, 2, true, true, true],
+    ['a\n', 2, 1, true, false, true],
+    ['a\n\n', 3, 2, true, true, true],
+    ['a\n\nb', 3, 3, false, false, true],
+    ['\r\n', 2, 1, true, true, true],
+    ['a\r\n', 2, 1, true, false, true],
+    ['a\r\n\r\n', 3, 2, true, true, true],
+    ['a\n \r\n', 3, 2, true, false, true],
+    ['a\n\r', 2, 2, false, false, true],
+    ['a\n\r\r\n', 3, 2, true, false, true],
+    [Buffer.from([0xff, 0x0a]), 2, 1, true, false, false],
+    [Buffer.from([0xc2, 0x0a, 0x0d, 0x0a]), 3, 2, true, true, false],
+    [watch, 28, 27, true, false, true],
+  ] as const) {
+    writeFileSync(join(workspace, 'watch.csv'), source);
+    const { mark, result } = await observeRead(registry, { path: 'watch.csv' });
+    assert.deepEqual([mark.lines, mark.physicalLines, mark.endsWithLf, mark.lastPhysicalLineEmpty, mark.exactUtf8],
+      [positions, physical, endsWithLf, lastEmpty, exact]);
+    const text = source.toString();
+    assert.equal(result.content, 'watch.csv — lines 1-' + positions + ' of ' + positions + '\n' + text);
+    assert.deepEqual([mark.start, mark.end, mark.selectedChars, mark.returnedChars], [0, positions, text.length, text.length]);
+  }
+});
+
+test('read_file selection, empty final position and character clipping retain whole-file facts', async () => {
+  const { workspace } = tempWorkspace();
+  const registry = createLocalTools({ workspace });
+  const long = 'x'.repeat(200_001);
+  writeFileSync(join(workspace, 'sample.txt'), long + '\r\nlast\n');
+  for (const [offset, limit, end, chars, expected] of [
+    [0, 1, 1, 200_002, 'sample.txt — lines 1-1 of 3\n' + long.slice(0, 200_000) + '\n... (output truncated)'],
+    [1, 1, 2, 4, 'sample.txt — lines 2-2 of 3\nlast'],
+    [2, 1, 3, 0, 'sample.txt — lines 3-3 of 3\n'],
+    [3, 1, 3, 0, 'sample.txt: offset 3 is past the end (3 lines).'],
+  ] as const) {
+    const { mark, result } = await observeRead(registry, { path: 'sample.txt', offset, limit });
+    assert.equal(result.content, expected);
+    assert.deepEqual([mark.lines, mark.physicalLines, mark.endsWithLf, mark.lastPhysicalLineEmpty], [3, 2, true, false]);
+    assert.deepEqual([mark.start, mark.end, mark.selectedChars, mark.returnedChars],
+      [offset, end, chars, Math.min(200_000, chars)]);
+  }
+});
+
 test('list and read_file work on real files and block protected or escaping paths', async () => {
   const { root, workspace, protectedDir } = tempWorkspace();
   const registry = createLocalTools({ workspace, protectedPaths: [protectedDir] });
