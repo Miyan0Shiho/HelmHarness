@@ -577,6 +577,37 @@ test('SQL writer contention and unavailable files degrade observability only', (
   fallback.close();
 });
 
+test('a rolled-back batch keeps every session loss until a successful commit', () => {
+  const dir = sandbox();
+  const store = new TraceStore(dir);
+  const db = new Database(join(dir, 'diagnostics.sqlite'));
+  try {
+    start(store);
+    store.record(other, 'session.opened', () => ({}));
+    db.exec(`CREATE TRIGGER reject_last BEFORE INSERT ON observations
+      WHEN new.kind='tool.returned' BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+    store.record(s, 'context.sources', () => ({ index: 1 }));
+    store.record(other, 'context.sources', () => ({ index: 2 }));
+    store.record(s, 'tool.returned', () => ({ index: 3 }));
+    assert.equal(store.overview(s, 0).dropped, 2);
+    assert.equal(store.overview(other, 0).dropped, 1);
+    db.exec('DROP TRIGGER reject_last');
+    store.record(s, 'context.sources', () => ({ index: 4 }));
+    store.record(other, 'tool.returned', () => ({ index: 5 }));
+    store.record(s, 'tool.returned', () => ({ index: 6 }));
+  } finally { db.close(); store.close(); }
+  const reader = new TraceStore(dir);
+  try {
+    const one = reader.export(s, 0);
+    const two = reader.export(other, 0);
+    assert.equal(one.overview.dropped, 2);
+    assert.equal(two.overview.dropped, 1);
+    assert.deepEqual(one.events.slice(1).map(e => e.fields['index']), [4, 6]);
+    assert.deepEqual(two.events.slice(1).map(e => e.fields['index']), [5]);
+    assert.ok(one.events[1]!.traceSeq < two.events[1]!.traceSeq && two.events[1]!.traceSeq < one.events[2]!.traceSeq);
+  } finally { reader.close(); }
+});
+
 test('capacity and time limits evict old rows, explicitly marking incomplete coverage', () => {
   let now = 200;
   const dir = sandbox();

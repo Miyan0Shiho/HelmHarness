@@ -128,7 +128,8 @@ export function prepareWrites(db: TraceDatabase) {
     touch: db.prepare(`INSERT INTO sessions(trace,owner,inherited,legacy,dropped)
       VALUES(?,?,?,?,?) ON CONFLICT(trace) DO UPDATE SET
         interrupted=MAX(interrupted, CASE WHEN owner IS NOT NULL AND owner<>excluded.owner THEN 1 ELSE 0 END),
-        owner=excluded.owner,dropped=dropped+excluded.dropped`),
+        owner=excluded.owner,dropped=dropped+excluded.dropped
+      WHERE owner IS NOT excluded.owner OR excluded.dropped<>0`),
     append: db.prepare(`INSERT OR IGNORE INTO observations
       (trace,id,run,attempt,purpose,kind,at,journal,payload,meter,refs,bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`),
     packed: db.prepare('INSERT INTO packed_observations(seq, expanded, body) VALUES(?,?,?)'),
