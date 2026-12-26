@@ -83,7 +83,7 @@ function response(index: number, f: Frame, tools: { name: string; path: string |
 
 interface WireControl {
   stage: number; purpose: string; bytes: number; roles: string[]; labels: string[]; summaryHash: string | null;
-  tokens: number; confirmed: boolean; hasLedgerMarker: boolean;
+  tokens: number; confirmed: boolean; hasLedgerMarker: boolean; sourceNotices: number[];
 }
 interface Decision { stage: number; target: string; decision: string; body: string }
 interface Checkpoint { stage: number; paths: Record<string, string>; cut: number | null }
@@ -184,6 +184,8 @@ async function exercise(packet: PublicSample, name: string, denyUpdate: boolean,
             assert.deepEqual([purpose, stage], [f.purpose, f.stage], 'Unplanned boundary at ' + index);
             usageControl.push({ stage, purpose, bytes: Buffer.byteLength(body), roles: messages.map(m => m.role),
               labels: markers.filter(k => contents.some(s => s.includes(k))).sort(), tokens: f.usage.totalTokens,
+              sourceNotices: messages.flatMap((m, i) => m.role === 'system'
+                && m.content?.startsWith('Compaction has hidden earlier tool receipts.') ? [i] : []),
               confirmed: !f.cut, summaryHash: purpose === 'summary' ? sha(JSON.stringify(messages)) : null,
               hasLedgerMarker: contents.some(x => x.includes('UNVERIFIED_TRANSCRIPT')) });
             return response(index, f, purpose === 'summary' ? [] : plan[i]![position++]!, packet.fixture);

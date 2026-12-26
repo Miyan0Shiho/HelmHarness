@@ -163,8 +163,21 @@ function compareCase(id, label, d, c, bundle) {
       const item = q[i], attempt = item.tries[0], sent = attempt.dispatches[0];
       check('boundary ' + (i + 1), sent.route, 'replay');
       check('projection ordered ' + item.q, ['same_observed', 'normalized'].includes(sent.encoding.state));
-      check('specific source ' + item.q, item.inputs.every(src =>
-        ['instruction_render', 'request_instructions', 'summary_segment', 'journal_position', 'summary_envelope'].includes(src.kind)));
+      const notices = item.inputs.filter(src => src.kind === 'source_guide');
+      // Older controls predate the per-message assertion. Still require the
+      // exact budget, purpose, role and forwarded content for every notice.
+      if (w.sourceNotices !== undefined)
+        check('wire notices ' + item.q, notices.map(m => m.position), w.sourceNotices);
+      check('specific source ' + item.q, item.inputs.every(src => {
+        if (src.kind !== 'source_guide')
+          return ['instruction_render', 'request_instructions', 'summary_segment', 'journal_position', 'summary_envelope'].includes(src.kind);
+        const budget = d.budgets.find(b => b.q === item.q && b.seq === src.source);
+        const ev = budget?.readEvidence, wire = events.get(item.wire)?.fields.messages?.[src.position];
+        return notices.length === 1 && item.purpose === 'answer' && budget?.seq < item.wire
+          && ev?.state === 'notice' && ev.items.length === 0 && ev.tokens > 0 && ev.tokens <= ev.room
+          && src.role === 'system' && wire?.role === src.role && typeof src.version === 'string'
+          && wire.content?.version === src.version && ev.guide === src.version;
+      }));
       check('aligned message count ' + item.q, item.inputs.length, w.roles.length);
       check('workspace filter ' + item.q, sent.transform, item.purpose === 'answer' ? 'workspace_normalized' : 'unchanged');
       check('only system prompt changed ' + item.q, sent.forwarding.changes, item.purpose === 'answer'
