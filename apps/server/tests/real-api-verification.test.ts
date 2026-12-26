@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { ApprovalRequest, ProviderRequest } from '@helmharness/runtime';
+import { sessionBase } from '../src/session-instructions.ts';
 import { baselineCases, coreCase, toolsFor } from '../../../scripts/eval/cases.ts';
 import { selectTasks } from '../../../scripts/eval/suite.ts';
 import { answerClass, matchesAnswer, matchesEdit } from '../../../scripts/eval/grade.ts';
@@ -70,6 +71,7 @@ test('core exercises SDK SSE, real file, summary usage, SQLite and no-reread; no
   const system = JSON.parse(snapshots[0]!).messages[0];
   assert.equal(system.role, 'system');
   assert.match(system.content, /Honor exact output constraints/);
+  assert.doesNotMatch(system.content, /\b(?:artifact_publish|ask_user|memory_note|doc_edit)\b/);
   assert.match(system.content, /All assistant text is user-visible/);
   assert.ok(!snapshots[0]!.includes(task.answer));
   assert.ok(snapshots[1]!.includes(task.answer) && snapshots[2]!.includes(task.answer));
@@ -89,7 +91,12 @@ test('full registry is measured locally; restricted host exposes only fixture to
   const result = await runCase(task, budget);
   assert.equal(result.passed, true);
   assert.ok(result.calls[0]!.toolBytes < preview.toolBytes);
-  assert.equal(result.calls[0]!.messageBytes, preview.messageBytes);
+  // Aside from the exact, JSON-encoded host advice, both catalogs must
+  // carry the same task payload. Preserve the original size invariant.
+  const promptBytes = (tools?: readonly string[]) => Buffer.byteLength(JSON.stringify(sessionBase('.',tools).text));
+  const removed = promptBytes() - promptBytes(toolsFor(task));
+  assert.ok(removed > 0);
+  assert.equal(result.calls[0]!.messageBytes + removed, preview.messageBytes);
   assert.ok(result.calls.every(c => c.usage === null && c.estimatedPeakCny === null));
 });
 
