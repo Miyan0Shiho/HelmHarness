@@ -11,6 +11,7 @@ export function reconstruct(frame) {
   const report = diagnose(frame.data, frame.through);
   const stages = new Map(report.runs.map((r, i) => [r.run, i + 1]));
   const sources = [], signals = [], writes = [], approvals = [], reads = [];
+  const forwardedSeqs = [];
   const groups = new Map();
   const decisions = new Map();
   let lastPhase = 0;
@@ -20,10 +21,12 @@ export function reconstruct(frame) {
     lastPhase = phase;
     if (r.tries.length !== 1) signal('unexpected_attempt_count', r.q, r.seq);
     const step = r.tries.at(-1), end = step?.end, raw = frame.local?.[end];
+    const forwarded = step?.dispatches.find(d => d.forwarded != null)?.forwarded;
+    if (forwarded != null) forwardedSeqs.push(forwarded);
     const usable = raw && step?.terminal && step?.end && step?.dispatches.length === 1
       && step.dispatches[0].forwarded && !step.slotsTruncated;
     const src = { q: r.q, phase, run: r.run, seq: r.seq, end, purpose: r.purpose, source: step?.source,
-      usage: step?.usage, finish: step?.finish, valid: !!usable, forwarded: step?.dispatches?.some(d => !!d.forwarded) ?? false };
+      usage: step?.usage, finish: step?.finish, valid: !!usable, forwarded: forwarded != null };
     sources.push(src);
     if (!usable) { signal('unverified_request', r.q, r.seq); continue; }
     const items = [];
@@ -102,13 +105,18 @@ export function reconstruct(frame) {
   const phases = report.runs.map((r, i) => {
     const files = new Map();
     for (const w of writes) if (w.phase <= i + 1) files.set(w.path, w.content);
+    // lastQ is answer-only. An automatic summary can end the run, even before its
+    // first answer. A manual summary after closure counts only in later snapshots.
+    const closed = ['completed', 'failed', 'cancelled', 'interrupted'].includes(r.outcome);
+    const cutoff = closed ? r.end : report.runs[i + 1]?.start ?? report.through;
+    const q = forwardedSeqs.filter(seq => seq <= cutoff).length;
+    const lastAttemptQ = sources.findLast(s => s.run === r.run && s.seq <= cutoff)?.q;
     const end = sources.find(s => s.q === r.lastQ && s.valid && s.purpose === 'answer' && s.finish === 'stop');
-    const q = sources.filter(s => s.q <= r.lastQ && s.forwarded).length;
-    return { phase: i + 1, status: r.outcome, q, lastAttemptQ: r.lastQ, files: Object.fromEntries(files),
+    return { phase: i + 1, status: r.outcome, q, lastAttemptQ, files: Object.fromEntries(files),
       finalText: end ? frame.local[end.end].content : null };
   });
   const summaries = report.summaries.map(s => ({ trigger: s.trigger, seq: s.seq, requests: s.requests,
     prefix: s.prefix, retained: s.retained, result: s.result, installed: s.replaced, terminal: s.terminal }));
   return { through: report.through, gaps: report.gaps, partial: report.partial,
-    calls: sources.filter(s => s.forwarded).length, phases, sources, summaries, reads, writes, approvals, signals };
+    calls: forwardedSeqs.length, phases, sources, summaries, reads, writes, approvals, signals };
 }
