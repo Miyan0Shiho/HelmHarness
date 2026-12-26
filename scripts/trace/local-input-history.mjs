@@ -146,7 +146,7 @@ export function localInputHistory(rows, report, current) {
     let last = 0;
     for (const e of current) {
       if (e.traceSeq > report.through) continue;
-      if (!valid(e.traceSeq) || e.traceSeq <= last) broken();
+      if (e.kind === 'capture.gap' || !valid(e.traceSeq) || e.traceSeq <= last) broken();
       last = e.traceSeq;
       own(events, last, e);
       if (events.size > 131072) limit();

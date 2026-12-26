@@ -194,6 +194,18 @@ test('a repeated receipt, a second read and another error may have identical tex
   assert.equal(info(b).readAgain, 0);
 });
 
+test('a visible capture gap stops comparison even if a restricted cursor omits it from the overview', () => {
+  const b = fixture();
+  b.events.splice(3, 0, { kind: 'capture.gap', traceSeq: 14, fields: { lostKind: 'tool.effect' } });
+  b.report.requests.length = 1;
+  Object.assign(b.report, { through: 13, captured: 3, gaps: ['cursor_restricted'] });
+  assert.equal(inspect(b).records.length, 1);
+  Object.assign(b.report, { through: 14, captured: 4 });
+  const invalid = inspect(b);
+  assert.equal(invalid.incomplete, true);
+  assert.deepEqual(invalid.records, []);
+});
+
 test('honour the cursor and fail closed on conflicting anchors, gaps and size limits', () => {
   const prefix = fixture();
   prefix.report.requests.length = 1;
