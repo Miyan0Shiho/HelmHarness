@@ -65,6 +65,10 @@ test('exact per-attempt fields for an answer, summary and truncated tool stream,
   assert.equal(final.fields.usageState, 'provisional');
   assert.deepEqual(frame.local[final.traceSeq].tools, [{ name: 'write_file', index: 0, arguments: '' }]);
   assert.equal(frame.local[final.traceSeq].state, 'failed');
+  const slot = final.fields.slots[0];
+  for (const altered of [{ ...slot, parts: slot.parts + 1 }, { ...slot, tool: null }, { ...slot, index: slot.index + 1 }]) {
+    assert.throws(() => readLocalOutput(h.directory, { ...final, fields: { ...final.fields, slots: [altered] } }));
+  }
   const input = join(h.root, 'data.json');
   writeFileSync(input, JSON.stringify(standard));
   const output = join(h.root, 'local.html');
@@ -192,6 +196,14 @@ test('unsupported input, inline images and excessive size are explicit gaps, not
   for (const invalid of [null, {}, '{', '[]', JSON.stringify({ ...JSON.parse(h.wire[0]), headers: { secret } })]) {
     assert.deepEqual(localInput(invalid), { skipped: 'format' });
   }
+  const ordinary = { ...JSON.parse(h.wire[0]), messages: [{ role: 'user', content: 'hello' }] };
+  for (const extra of [
+    { stream_options: { include_usage: true, headers: { secret } } },
+    { thinking: { type: 'enabled', authorization: secret } },
+    { tools: [{ type: 'function', function: { name: 'read', headers: { secret } } }] },
+    { messages: [{ role: 'assistant', content: null, tool_calls: [{ id: 'a', type: 'function',
+      function: { name: 'read', arguments: '{}', cookie: secret } }] }] },
+  ]) assert.deepEqual(localInput(JSON.stringify({ ...ordinary, ...extra })), { skipped: 'format' });
   assert.deepEqual(localInput(h.wire[0], 10), { skipped: 'size' });
   assert.deepEqual(localInput('a'.repeat(2 * 1024 * 1024 + 1)), { skipped: 'size' });
   assert.deepEqual(h.errors, []);
