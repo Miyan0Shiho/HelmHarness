@@ -251,6 +251,11 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         c.kept.map(([a, b]) => '[' + a + ', ' + b + ')').join(' ') + ' / ' + c.original, '来自', link(c.sourceSeq));
       blocks.push(el(heading, removed.length ? markers(removed) : p('未记录被切掉的已审标记。')));
     }
+    for (const turn of s.recordEnds ?? []) {
+      const label = { guided: '已标出记录结尾', no_room: '余量不足，未加结尾' };
+      blocks.push(line('含工具记录的摘要', row(link(turn.seq), turn.q ? qLink(turn.q) : null,
+        tag(label[turn.state] ?? '未知'), '原始长度 ' + fmt(turn.offset) + ' 字符，增加 ' + fmt(turn.tokens) + ' 估算 Token')));
+    }
     for (const turn of s.pendingTurns ?? []) {
       const label = { guided: '已加结束提醒', legacy: '历史请求格式', no_room: '预算不足，未加提醒' };
       blocks.push(line('用户请求与工具批次分开', row(link(turn.seq), turn.q ? qLink(turn.q) : null,

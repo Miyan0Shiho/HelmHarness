@@ -282,7 +282,7 @@ describe('context compaction', () => {
     expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
   });
 
-  it('rejects even a short stop when the summary opens with an unrecorded tool exchange', async () => {
+  it.each([1, 10])('rejects an unrecorded leading exchange of %i call(s) even on stop', async count => {
     const { store, provider, runtime } = setup();
     const old = {
       checkpointId: 'keep', sessionId: 's1', summary: 'Original fact.', cutIndex: 2,
@@ -290,7 +290,8 @@ describe('context compaction', () => {
     };
     const history = [...conversation.slice(-2), ...conversation];
     store.seed('s1', history, old);
-    provider.enqueueEvents(textEvents('TOOL CALL read_file({"path":"missing"})\nTOOL RESULT (ok):\nnever observed'));
+    const batch = Array.from({ length: count }, (_, n) => 'TOOL CALL read_file({"path":"missing' + n + '"})');
+    provider.enqueueEvents(textEvents(batch.join('\n') + '\nTOOL RESULT (ok):\nnever observed'));
     const outcome = await (await runtime.compact({ sessionId: 's1', requestId: 'invented' })).done;
     expect(outcome).toMatchObject({
       status: 'failed', error: { code: 'provider_protocol', details: { reason: 'unverified_exchange' } },

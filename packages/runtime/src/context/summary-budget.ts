@@ -6,6 +6,9 @@ import { estimateMessagesTokens, estimateTokens } from '../internal/estimate.js'
 
 const DEFAULT_MAX_SUMMARY_CHUNKS = 64;
 const pendingFooter = '\n\n[End of recorded data. Summarize only what was recorded. Leave unanswered requests pending. Do not continue the conversation or generate tool calls or results.]';
+const recordFooter = '\n\n[End of recorded data. Return a brief factual handoff in your own words. '
+  + 'Keep exact IDs and source locations, confirmed effects, denials and unresolved questions. '
+  + 'A proposal alone proves no execution. Do not continue the task, simulate actions or reproduce a tool transcript.]';
 const CONTINUATION_MARKER = '\n[... message continues in the next summary segment ...]\n';
 const SUMMARY_OMIT_MARKER = '\n[... part of the earlier summary omitted to fit the context budget ...]\n';
 
@@ -20,6 +23,7 @@ export interface SummarySegment {
   readonly segment: number;
   readonly measured: number;
   readonly pendingTurn?: 'guided' | 'no_room' | 'legacy';
+  readonly recordEnd?: { readonly state: 'guided' | 'no_room'; readonly offset: number; readonly tokens: number };
   readonly prior: string;
   readonly rolling: BoundedText;
   readonly rollingBudget: number;
@@ -211,6 +215,7 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     let content = header + body;
     let measured = instructionTokens + estimateMessagesTokens([{ role: 'user', content }]);
     let pendingTurn: SummarySegment['pendingTurn'];
+    let recordEnd: SummarySegment['recordEnd'];
     // Keep original offsets, splits and reservations. Append only to the
     // final chunk when we can afford the full reminder without any clipping.
     if (options.pendingRequest && options.prefix.at(-1)?.role === 'user' && unitIndex === units.length && !pending) {
@@ -225,6 +230,22 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
         } else pendingTurn = 'no_room';
       }
     }
+    // Actual tool history can invite the model to continue the transcript,
+    // even when the last item is a receipt. Derive this from durable roles.
+    // Preserve the segment cuts, including in small windows and legacy runs.
+    if (!legacy && !pendingTurn && options.config.summaryBoundary === 'record' && spans.some(span => {
+      const m = options.prefix[span.index];
+      return m?.role === 'tool' || m?.role === 'assistant' && m.toolCalls.length > 0;
+    })) {
+      const offset = content.length;
+      const guided = content + recordFooter;
+      const cost = instructionTokens + estimateMessagesTokens([{ role: 'user', content: guided }]);
+      if (cost <= options.maxInputTokens) {
+        recordEnd = { state: 'guided', offset, tokens: cost - measured };
+        content = guided;
+        measured = cost;
+      } else recordEnd = { state: 'no_room', offset, tokens: 0 };
+    }
     if (measured > options.maxInputTokens) {
       throw summaryBudgetError('summary_input_budget', {
         maxInputTokens: options.maxInputTokens,
@@ -236,7 +257,8 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
       throw new RuntimeError('INTERNAL', 'Summary cancelled');
     }
     const next = await options.summarize([{ role: 'user', content }], {
-      segment: chunkIndex, prior: rolling, rolling: bounded, rollingBudget, spans, measured, ...(pendingTurn ? { pendingTurn } : {}),
+      segment: chunkIndex, prior: rolling, rolling: bounded, rollingBudget, spans, measured,
+      ...(pendingTurn ? { pendingTurn } : {}), ...(recordEnd ? { recordEnd } : {}),
     });
     if (options.signal.aborted) {
       throw new RuntimeError('INTERNAL', 'Summary cancelled');
