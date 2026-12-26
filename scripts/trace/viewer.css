@@ -227,3 +227,4 @@ dialog::backdrop { background: #1528407d }
 .revision-pair { padding: 12px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .revision-pair h4 { margin: 0 0 8px; font: 650 14px/1.5 ui-monospace, monospace; }
 .revision-pair .row { row-gap: 5px; }
+.model-output .original-hit { background: #ffe286; color: #202314; border-radius: 2px; box-shadow: 0 0 0 2px #ffe286; scroll-margin: 6rem 1rem; }
