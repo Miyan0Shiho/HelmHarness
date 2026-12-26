@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { createDeepSeekProvider, observeModel } from '../../packages/runtime/dist/index.js';
 import { TraceStore } from '../../apps/server/src/observability/trace-store.ts';
 import { localOutputs, readLocalOutput } from './local-output.mjs';
-import { identifierLeads, literalPath, localMatches } from './local-search.mjs';
+import { historicalReasoning, identifierLeads, literalPath, localMatches } from './local-search.mjs';
 import { bindLocalInputs, localInput } from './local-input.mjs';
 import { localFrame, writeLocalPage } from './local-view.mjs';
 import { page, snapshot } from './view.mjs';
@@ -259,6 +259,43 @@ test('identifier leads find a proposal before it recurs in history, never consul
   const capped = identifierLeads([capture(1,many,{content:'REF8198'})]);
   assert(capped.limited);
   assert.deepEqual(capped.leads,[]);
+});
+
+test('historical reasoning follows exact earlier returns, separates system changes and breaks uncertain links', () => {
+  const old = 'code ORBIT-A75 in a longer returned field';
+  function row(seq, leading, thought, prior, extra = [], partial = false) {
+    const messages = [{ role:'system', content:leading }, ...(prior ? [{ role:'assistant', reasoning_content:prior }] : []), ...extra];
+    const body = JSON.stringify({ messages });
+    return { seq, purpose:'answer', partial, saved:{ state:'ended', reasoning_content:thought, inputs:[
+      { seq:seq-1, source:'forwarded', body },
+    ] } };
+  }
+  const one = row(4, 'use ORBIT-A75', old);
+  const two = row(8, 'use EAST-T4', 'new', old);
+  const three = row(10, 'use EAST-T4', 'later', old, [{ role:'tool',content:'count ORBIT-A75 too' }]);
+  const result = historicalReasoning([one,two,three]);
+  assert.deepEqual(result, { covered:3,gaps:0,limited:false,groups:[{ id:'ORBIT-A75',steps:[
+    { seq:8,input:7,boundary:'forwarded',origin:4,message:2,previousInstruction:4,only:true },
+    { seq:10,input:9,boundary:'forwarded',origin:4,message:2,previousInstruction:4,only:false },
+  ] }] });
+  assert.ok(!JSON.stringify(result).includes('longer returned field'));
+  assert.deepEqual(historicalReasoning([one]).groups,[]);
+  assert.deepEqual(historicalReasoning([two]).groups,[]);
+  assert.equal(historicalReasoning([two], 'ORBIT-A75').groups[0].steps[0].origin, null);
+  assert.deepEqual(historicalReasoning([one,row(6,'ORBIT-A75','',old)]).groups,[]);
+  assert.deepEqual(historicalReasoning([one,row(7,'use X','',old.replace('75','74'))]).groups,[]);
+  assert.equal(historicalReasoning([{...one,partial:true},two]).groups[0].steps[0].origin,null);
+  assert.equal(historicalReasoning([one,row(6,'still ORBIT-A75',old),two]).groups[0].steps[0].origin,null);
+  assert.equal(historicalReasoning([one,row(8,'','',old+'!')],'ORBIT').groups[0].steps[0].origin,null);
+  assert.equal(historicalReasoning([one,row(8,'x','',old),{...row(12,'x','',old),purpose:'summary'}]).covered,2);
+  const overlap = structuredClone(two);
+  overlap.saved.inputs[0].seq = one.seq;
+  assert.equal(historicalReasoning([one,overlap]).groups[0].steps[0].origin,null);
+  const gap = structuredClone(two);
+  gap.saved.inputs.push({ skipped:'size' });
+  assert.deepEqual(historicalReasoning([one,gap]),{covered:1,gaps:1,limited:false,groups:[]});
+  assert.throws(() => historicalReasoning([two,one]),/UNORDERED_ATTEMPTS/);
+  assert.throws(() => historicalReasoning([],''),/INVALID_LITERAL/);
 });
 
 test('unsupported input, inline images and excessive size are explicit gaps, not silent substitutions', async t => {

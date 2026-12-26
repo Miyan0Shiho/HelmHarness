@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { asLines, portableFormat, readExport, sha, verify } from './format.mjs';
 import { diagnose } from './diagnose.mjs';
 import { chooseFile, mount } from './viewer-client.mjs';
-import { identifierLeads, literalPath, localMatches } from './local-search.mjs';
+import { historicalReasoning, identifierLeads, literalPath, localMatches } from './local-search.mjs';
 
 function referenceSet(rows) {
   const ids = new Set();
@@ -80,9 +80,9 @@ export function page(frame) {
   const engine = source('./diagnose.mjs').replace('export function diagnose(', 'function diagnose(');
   if (/^\s*(import|export)\s/m.test(engine)) throw new Error('ANALYSER_NOT_STANDALONE');
   const picker = frame == null;
-  const js = ('"use strict";\n' + engine + '\n' + (frame?.local ? localMatches.toString() + '\n' + literalPath.toString() + '\n' + identifierLeads.toString() + '\n' : '') + mount.toString() + '\n' + (picker
+  const js = ('"use strict";\n' + engine + '\n' + (frame?.local ? localMatches.toString() + '\n' + literalPath.toString() + '\n' + identifierLeads.toString() + '\n' + historicalReasoning.toString() + '\n' : '') + mount.toString() + '\n' + (picker
     ? portableFormat.toString() + '\n' + chooseFile.toString() + '\nchooseFile(mount,diagnose,portableFormat());\n'
-    : unpackPacket.toString() + '\nmount(unpackPacket(),diagnose,typeof localMatches === "function" ? localMatches : null,typeof literalPath === "function" ? literalPath : null,typeof identifierLeads === "function" ? identifierLeads : null);\n'
+    : unpackPacket.toString() + '\nmount(unpackPacket(),diagnose,typeof localMatches === "function" ? localMatches : null,typeof literalPath === "function" ? literalPath : null,typeof identifierLeads === "function" ? identifierLeads : null,typeof historicalReasoning === "function" ? historicalReasoning : null);\n'
   )).replaceAll('\r\n', '\n');
   const css = source('./viewer.css');
   if (/<\/script/i.test(js) || /<\/style/i.test(css)) throw new Error('INVALID_LOCAL_UI_SOURCE');
@@ -118,7 +118,7 @@ ${frame?.local ? `<details id="follow" class="expand">
   <summary>追踪原文中的一个词　·　输入、推理、正文和工具</summary>
   <form id="locate" autocomplete="off">
     <input id="literal" type="search" maxlength="256" aria-label="原文关键词" placeholder="输入编号、路径或原句" required autocomplete="off" spellcheck="false">
-    <button>逐次查找</button><button type="reset">清除</button><button type="button" id="scan-ids">查找输入中未见的编号</button>
+    <button>逐次查找</button><button type="reset">清除</button><button type="button" id="scan-ids">查找输入中未见的编号</button><button type="button" id="scan-history">查找历史推理保留的旧编号</button>
   </form>
   <p>区分大小写。仅检索已揭示的消息文本、工具定义、参数及模型返回。短语按字面、不重叠计数。每字段至多摘两处，每栏至多十二处。旧消息和回执可能重复携带同一个词。未录与未命中分开显示。</p>
   <div id="id-leads" role="status"></div><div id="local-count" role="status"></div><div id="local-path"></div><div id="local-rows"></div>

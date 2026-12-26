@@ -122,6 +122,9 @@ pre { padding: 14px; white-space: pre-wrap; overflow: auto; font: 13px/1.65 ui-m
 #local-path .row { max-height: 18vh; overflow: auto; padding: 3px; margin: 6px 0 }
 .local-step { display: inline-flex; align-items: center; flex-wrap: wrap; padding: 2px 8px; border-radius: 6px; background: #edf4f6; font-size: 13px }
 .local-step.removed { background: #fff1d9 }
+#id-leads > .row { max-height: 17vh; overflow: auto }
+#local-path .history-path { max-height: 25vh; overflow: auto; padding: 7px 10px; margin: 7px 0 }
+#local-path .history-path .row { margin: 3px 0; padding: 2px; font-size: 13px; max-height: none; overflow: visible }
 .local-step.returned { background: #dcf6eb }
 .match-row:focus-within { background: #f3f8fa }
 .match-row { border-top: 1px solid var(--line); padding: 9px 3px }

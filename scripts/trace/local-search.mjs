@@ -158,3 +158,89 @@ export function identifierLeads(rows) {
   }
   return { leads, gaps, covered, limited };
 }
+
+/**
+ * Join only complete, identical reasoning strings from earlier answer attempts.
+ * An identical string is evidence of equality, never proof of authorship.
+ * With no term, suggest identifiers that previously occurred in the leading
+ * instruction, have left that instruction and survive in historical reasoning.
+ * Nothing here goes into a public export, durable index or live model context.
+ */
+export function historicalReasoning(rows, term = null) {
+  if (term !== null && (typeof term !== 'string' || !term.length || term.length > 256)) throw Error('INVALID_LITERAL');
+  const prior = new Map(), instructions = new Map(), groups = new Map();
+  let covered = 0, gaps = 0, limited = false, hits = 0;
+  const words = /(?<![A-Za-z0-9_-])[A-Z]{2,8}(?:-[A-Z]{0,4})?\d{1,8}(?![A-Za-z0-9_-])/g;
+  function visit(value, accept) {
+    if (typeof value !== 'string' || !value.length) return;
+    if (term !== null) {
+      if (value.includes(term)) accept(term);
+      return;
+    }
+    words.lastIndex = 0;
+    let m;
+    while (!limited && (m = words.exec(value))) accept(m[0]);
+  }
+  function inspect(row, input) {
+    const request = JSON.parse(input.body);
+    const first = request.messages[0];
+    const system = first?.role === 'system' ? first.content : '';
+    if (term === null && !system) { gaps++; return; }
+    covered++;
+    const earlier = new Map();
+    const elsewhere = new Set(), here = new Set();
+    const note = id => {
+      if (term !== null || instructions.has(id)) elsewhere.add(id);
+    };
+    visit(system, id => {
+      here.add(id);
+      if (here.size > 8192) limited = true;
+    });
+    for (const [i,m] of request.messages.entries()) {
+      visit(m.content, note);
+      for (const t of m.tool_calls ?? []) {
+        visit(t.function.name, note);
+        visit(t.function.arguments, note);
+      }
+      if (m.role !== 'assistant') { visit(m.reasoning_content, note); continue; }
+      visit(m.reasoning_content, id => {
+        if (term === null && (!instructions.has(id) || here.has(id))) return;
+        const origin = prior.get(m.reasoning_content);
+        const match = origin && origin < input.seq ? origin : null;
+        const old = earlier.get(id);
+        if (!old) earlier.set(id, { origin: match, message: i + 1 });
+        else if (old.origin !== match) old.origin = null;
+      });
+    }
+    for (const tool of request.tools ?? []) visit(JSON.stringify(tool), note);
+    if (limited) return;
+    for (const [id,v] of earlier) {
+      if (++hits > 4096 || (groups.size >= 64 && !groups.has(id))) { limited = true; return; }
+      const group = groups.get(id) ?? { id, steps: [] };
+      group.steps.push({ seq: row.seq, input: input.seq, boundary: input.source,
+        message: v.message, origin: v.origin, only: !elsewhere.has(id),
+        previousInstruction: !here.has(id) ? instructions.get(id) ?? null : null });
+      groups.set(id,group);
+    }
+    for (const id of here) {
+      instructions.set(id, row.seq);
+      if (instructions.size > 8192) { limited = true; return; }
+    }
+  }
+  let last = 0;
+  for (const row of rows) {
+    const { seq, purpose, saved, partial } = row;
+    if (limited) break;
+    if (purpose !== 'answer') continue;
+    if (!Number.isSafeInteger(seq) || seq <= last) throw Error('UNORDERED_ATTEMPTS');
+    last = seq;
+    const inputs = saved?.inputs ?? [];
+    const item = inputs[0];
+    if (inputs.length !== 1 || !item?.body || !['sdk','forwarded'].includes(item.source)
+      || !Number.isSafeInteger(item.seq) || item.seq >= seq) gaps++;
+    else inspect(row,item);
+    const text = saved?.reasoning_content;
+    if (text) prior.set(text, partial || saved.state !== 'ended' || prior.has(text) ? null : seq);
+  }
+  return { groups: [...groups.values()], covered, gaps, limited };
+}
