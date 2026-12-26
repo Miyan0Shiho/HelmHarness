@@ -51,6 +51,7 @@ export function mount(frame, analyse, matchLocal) {
     auto_budget: '预算触发', manual: '手动', mode: '权限模式', prefix: '压缩前缀', retained: '保留尾部',
     denial_conflict: '与拒签冲突', matching_change: '有对应变更', earlier: '更早历史',
     denied_arguments_retained: '拒签后参数仍在后续输入中',
+    active_user_omitted: '压缩后的首个请求没有用户角色消息',
     removed_before_summary: '进入摘要前被裁剪', denied_argument_only: '唯一出处为被拒提案',
     summary_new_tool_line: '摘要新增工具样式行', summary_transcript_syntax: '摘要仿写了对话记录',
     summary_conflicts_with_denial: '摘要成功提示与拒签冲突', summary_size_inconsistent: '压缩估算不符',
@@ -101,6 +102,7 @@ export function mount(frame, analyse, matchLocal) {
     forwarded_input_changed: '转发输入变化，原因未记录', forwarding_conflict: '转发声明与实测不符',
     sdk_message_count_changed: 'SDK 消息条数变化', instruction_render: '运行指令', request_instructions: '请求指令',
     summary_segment: '摘要分段', journal_position: '历史位置和版本一致', summary_slot: '仅知摘要位置',
+    continuation_guide: '继续当前任务的提示', current_user: '本次任务的原始用户指令',
     summary_envelope: '已安装摘要与封装版本一致', hook_tail: 'Hook 附加', unique_version: '唯一匹配版本',
     ambiguous: '多个匹配版本', same_observed: '可比字段相符', normalized: '空白格式转换',
     incomplete: '编码方式未记录', count_changed: '条数不同', workspace_normalized: '替换临时工作区路径',
@@ -462,8 +464,16 @@ export function mount(frame, analyse, matchLocal) {
           : q.delivery.changes?.length ? p(q.delivery.changes.map(tr).join('、')) : null,
         related.length ? line('已核实提案', row(...related.map(actionLink))) : null) : null,
       ...report.summaries.filter(s => s.requests.includes(q.q)).map(summaryView),
+      ...(report.continued ?? []).filter(c => c.q === q.q).map(c => box('自动压缩后，当前任务还在吗',
+        row(tag(c.state === 'matched' ? '用户原话在请求中' : c.state === 'no_user_role' ? '请求中没有用户角色' : '未能核对原话'),
+          tag(c.boundary === 'forwarded' ? '已转发的请求' : 'SDK 请求')),
+        row('原始指令', ...c.source.map(link), '压缩', link(c.summary), '预算', link(c.budget), '请求', link(c.seq)),
+        p(c.state === 'matched' ? '已按原始消息位置和内容版本核对。还需判断后续行为是否遵从了要求。'
+          : '请核对摘要与原始指令。不能仅凭角色变化认定模型已经忘记要求。'))),
       budget.length ? box('输入预算 · 本地估算', ...budget.map(b => el(
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
+        b.active ? line('当前用户消息', row(tag(({ carried: '带入原话', disabled: '本次关闭', attachments: '涉及附件', over_limit: '超过保留上限' })[b.active.state] ?? '无法判断'),
+          '带入 ' + fmt(b.active.count) + ' 条，估算 ' + fmt(b.active.tokens) + ' / ' + fmt(b.active.limit) + ' Token')) : null,
         b.correction ? line('历史估算修正', row(b.previousQ ? qLink(b.previousQ) : tag('缺少上次请求'),
           '上次估计 ' + fmt(b.previousRaw) + '，实报 ' + fmt(b.previousActual) +
           '。本次原估 ' + fmt(b.rawInput) + '，补入 ' + fmt(b.correction) + ' Token。')) : null,
@@ -672,6 +682,7 @@ export function mount(frame, analyse, matchLocal) {
       longer_wait_than_execution: '返回至入账超过 30 ms 且超过执行时间的两倍。可检查同批次工具及后处理。',
       unconfirmed_execution: '已进入执行器，但当前尚无返回记录。中断不代表没有副作用。',
       changed_before_throw: '执行报错前已观察到文件变化。再次执行前应核实文件当前版本。',
+      active_user_omitted: '当前任务的原始用户消息已被自动压缩覆盖。请核对续跑输入中的摘要是否准确保留了要求、追加纠正和操作约束。仅从角色变化不能断定模型遗忘。',
       denied_arguments_retained: '检查工具动作中的后续位置。拒签会阻止执行，原提案仍可能随对话历史或压缩材料继续传递。',
       denied_argument_only: '标记在这次投影中的唯一可核查位置是被拒提案的参数。它不能证明执行过。',
     };
