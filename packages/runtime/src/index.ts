@@ -108,6 +108,10 @@ export {
 export type { Clock, IdFactory } from './ports/clock.js';
 export { systemClock, systemIds } from './ports/clock.js';
 
+export { createArtifactReview } from './context/artifact-review.js';
+export type {
+  ArtifactReview, ArtifactReviewInput, ReviewDocument, ReviewFinding, ReviewInspection, ReviewVersion,
+} from './context/artifact-review.js';
 export { ReadIndex } from './context/read-index.js';
 export type { ReadEvidence, EvidenceSource } from './context/read-index.js';
 export { AgentRuntime, createRuntime, DEFAULT_RUNTIME_CONFIG } from './runtime.js';
