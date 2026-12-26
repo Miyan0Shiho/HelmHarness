@@ -83,6 +83,14 @@ article > * + *, .block > * + *, .expand[open] > * + *, .band > * + *, dialog > 
 .time-slice span { font-size: 12px; font-weight: 650; color: #355f59; margin-right: 4px }
 .time-slice button { font-size: 12px; font-weight: 550; padding: 4px 8px; border-color: #c7dfda; color: var(--green) }
 .time-slice button:disabled { background: var(--green); color: white; opacity: 1 }
+.history-controls { border-block: 1px solid var(--line); padding: 10px 0 }
+.history-controls input[type=number] { width: 72px; padding-inline: 7px }
+.history-controls .row + .row { margin-top: 7px }
+.history-controls label { display: inline-flex; align-items: center }
+.history-sample meter { width: 90px; vertical-align: middle; accent-color: var(--green) }
+.history-sample summary .row { max-width: 94%; vertical-align: middle }
+.history-sample pre { max-height: 260px; overflow: auto }
+.history-totals { margin-block: 12px; font-variant-numeric: tabular-nums }
 .tag, .link, .marker { background: #edf2f6; color: #445b70; border: none; padding: 3px 8px; border-radius: 5px; font-size: 12px; font-weight: 550; max-width: 100%; overflow-wrap: anywhere }
 .tag.green { background: #def4eb; color: var(--green) }
 .tag.amber { background: #fff1d6; color: var(--amber) }

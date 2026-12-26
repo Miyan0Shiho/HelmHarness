@@ -206,6 +206,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         wrap(3, '03', '控制与恢复', '插话 · 重启 · 去重', '', controlsView),
         wrap(4, '04', '分项用量', '派发 · Token · 未决项', '', meterOverview),
         ...(frame.local && privateChecks ? [wrap(5, '05', '材料核对', '表格 · 计数 · 原始卷号', '', materialOverview)] : []),
+        ...(frame.local && privateChecks?.history ? [wrap(6, '06', '输入复用', '重复消息 · 工具正文 · 缓存', '', historyOverview)] : []),
       ],
       q: report.requests.map(q => {
         const a = q.tries.at(-1);
@@ -952,6 +953,134 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       rowData ? associations(rowData) : null, raw(x),
       rowData ? box('触发事件', e('pre', 'raw', JSON.stringify(rowData.fields, null, 2))) : null];
   }
+  function historyOverview() {
+    const items = pastRows(revealedAttempts());
+    const scan = privateChecks.history(items, report, current);
+    const head = title('全程概览  /  输入复用', '模型反复收到哪些内容');
+    if (scan.incomplete) return [head, empty(scan.limited ? '可核对输入超过本页检查上限。' : '事件范围或请求顺序不完整，无法比较。')];
+    if (!scan.records.length) return [head, empty('当前没有同时具备完整输入、单次派发和有效核销的请求。请检查录制授权与游标。')];
+    const host = el(), table = el();
+    const locate = new Map(items.map(t => [t.seq, t.saved]));
+    const points = new Map(scan.records.map(t => [t.q, t]));
+    const why = { boundary: '派发或有效终态', recording: '录制与授权', format: '输入格式', attempt: '尝试次数', usage: '用量' };
+    const first = e('input'), last = e('input'), playback = e('input');
+    first.value = '1';
+    last.value = String(report.requests.length);
+    for (const input of [first, last]) {
+      input.type = 'number';
+      input.min = '1';
+      input.max = String(report.requests.length);
+      input.step = '1';
+      input.setAttribute('aria-label', input === first ? '起始请求' : '结束请求');
+    }
+    playback.type = 'checkbox';
+    playback.onchange = drawRange;
+    const ratio = (n, d) => d ? fmt(Math.round(n / d * 1000) / 10) + '%' : '未知';
+    const message = part => {
+      const saved = locate.get(points.get(part.q)?.end);
+      try { return JSON.parse(saved.inputs[0].body).messages[part.position - 1]; } catch { return null; }
+    };
+    function proof(item) {
+      const origin = x => row(qLink(x.q), link(x.wire), '消息 ' + x.position,
+        x.receipt ? row('回执', link(x.receipt)) : null);
+      const labels = { same: '重带同一回执', read: '另一次同版读取', error: '另一条错误回执',
+        other: '回执不同', unknown: '回执关系未核实' };
+      const open = btn('看相同正文', () => {
+        const a = message(item.from), b = message(item.to);
+        if (!a?.content || a.role !== 'tool' || b?.role !== 'tool' || a.content !== b.content) {
+          open.replaceWith(empty('正文不可核对。'));
+          return;
+        }
+        open.replaceWith(el(tag(a.tool_call_id && a.tool_call_id === b.tool_call_id ? '调用标识相同'
+          : a.tool_call_id && b.tool_call_id ? '调用标识不同' : '调用标识未核实'), pre(a.content)));
+      });
+      return el(row(tag(item.whole ? '整条相同' : '正文相同'), tag(labels[item.match]), open),
+        row(origin(item.from), '→', origin(item.to)));
+    }
+    function messageRow(r) {
+      const bar = e('meter');
+      bar.max = r.bytes;
+      bar.value = r.repeatedBytes;
+      bar.setAttribute('aria-label', 'Q' + r.q + ' 重复消息字节占比');
+      const item = details(row(e('b', '', 'Q' + r.q), tag(tr(r.purpose)),
+        r.replay ? tag('回放') : null, fmt(r.prompt) + ' 输入 Token', bar,
+        '重复字节 ' + ratio(r.repeatedBytes, r.bytes), r.tools ? tag('工具正文重复 ' + r.repeatedTools + ' / ' + r.tools) : null),
+        row(qLink(r.q), tag(r.boundary === 'sdk' ? 'SDK' : '转交'), link(r.wire), '返回', link(r.end)),
+        p('此前出现过 ' + r.repeated + ' / ' + r.messages + ' 条完整消息，' + bytes(r.repeatedBytes)
+          + ' / ' + bytes(r.bytes) + '。接口报告缓存命中 ' + fmt(r.cached) + ' Token。'),
+        ...r.examples.map(proof),
+        r.repeatedTools > r.examples.length ? p('只列前 ' + r.examples.length + ' 条重复工具正文。') : null);
+      item.classList.add('history-sample');
+      return item;
+    }
+    function drawRange() {
+      const stats = privateChecks.range(scan, first.valueAsNumber, last.valueAsNumber, playback.checked);
+      table.replaceChildren();
+      if (!stats || last.valueAsNumber > report.requests.length) {
+        host.replaceChildren(empty('请选择本页可见的有效请求区间。'));
+        return;
+      }
+      const { data, skipped, peak } = stats;
+      const totals = fields([
+        ['累计输入', fmt(stats.prompt) + ' Token'], ['输入和输出', fmt(stats.total) + ' Token'],
+        ['输入峰值', peak ? row(qLink(peak.q), fmt(peak.prompt) + ' Token') : null],
+        ['缓存命中', stats.cachedCalls ? fmt(stats.cached) + ' Token（' + stats.cachedCalls + ' 次已知）' : null],
+        ['整条重复', fmt(stats.repeated) + ' / ' + fmt(stats.messages) + ' 条'],
+        ['重复字节', bytes(stats.repeatedBytes) + ' / ' + bytes(stats.bytes) + '（' + ratio(stats.repeatedBytes, stats.bytes) + '）'],
+        ['工具正文重复', fmt(stats.repeatedTools) + ' / ' + fmt(stats.tools) + ' 条'],
+        ['其中整条相同', fmt(stats.exactTools) + ' 条'],
+      ]);
+      totals.classList.add('history-totals');
+      host.replaceChildren(row(tag('Q' + stats.first + ' – Q' + stats.last), '纳入 ' + data.length + ' 次',
+        stats.replay ? tag((playback.checked ? '含' : '已排除') + stats.replay + ' 次回放') : null,
+        skipped.length ? tag('缺证或不适用 ' + skipped.length + ' 次', 'amber') : null));
+      if (skipped.length) host.append(details('查看未纳入的请求',
+        ...skipped.slice(0, 80).map(s => row(qLink(s.q), '请查', why[s.why])),
+        skipped.length > 80 ? p('只列前 80 次。') : null));
+      if (!data.length) { host.append(empty('这个区间没有可比较的请求。')); return; }
+      host.append(totals);
+      if (stats.repeatedTools) {
+        host.append(box('这些相同正文来自哪里',
+          row(tag('重带同一回执 ' + fmt(stats.carried)), tag('来自另一回执 ' + fmt(stats.distinct)),
+            tag('关系未核实 ' + fmt(stats.repeatedTools - stats.carried - stats.distinct))),
+          p('在来自另一回执的 ' + fmt(stats.distinct) + ' 条中，' + fmt(stats.readAgain) + ' 条可核实为同一路径、同版文件的另一次完整读取，'
+            + fmt(stats.errors) + ' 条来自错误回执。这里数的是输入里的消息，每条回执可能被带入多次。')));
+      }
+      function chunk(start) {
+        const end = Math.min(data.length, start + 24);
+        table.replaceChildren(row('按请求查看 · ' + (start + 1) + ' – ' + end + ' / ' + data.length,
+          start ? btn('前 24 次', () => chunk(start - 24)) : null,
+          end < data.length ? btn('后续请求', () => chunk(end)) : null),
+          ...data.slice(start, end).map(messageRow));
+      }
+      chunk(0);
+    }
+    const jump = (label, from, to) => btn(label, () => {
+      first.value = String(from);
+      last.value = String(to);
+      drawRange();
+    });
+    const latest = report.runs.findLast(r => r.firstQ && r.lastQ);
+    const controls = e('div', 'history-controls',
+      row('Q', first, '到 Q', last, btn('按区间核对', drawRange),
+        scan.records.some(r => r.replay) ? e('label', '', playback, ' 计入回放') : null),
+      row(jump('全页', 1, report.requests.length),
+        latest ? jump('最后一轮', latest.firstQ, latest.lastQ) : null,
+        ...report.revisits.slice(-4).map(r => jump('核验后 Q' + (r.checkedQ + 1) + ' – Q' + r.lastQ, r.checkedQ + 1, r.lastQ))));
+    drawRange();
+    return [head, p('对照当前页更早的已核对请求，包含区间之前和回放前缀。SDK 与转交分开匹配。'),
+      controls, host,
+      details('怎样理解这些数字',
+        p('整条重复要求同一条消息按原键顺序紧凑序列化后全部一致，包括角色、历史推理、工具提案和调用标识。'
+          + '只计各条消息的 UTF-8 字节，不含工具定义、数组分隔符等外层字段。条形图表示这些字节中再次出现的比例。'),
+        p('工具正文只比较非空 tool 消息的 content。正文相同可能是历史重带，也可能是一次新的执行。'
+          + '摘要内引用的材料不另算工具消息。要确认是否再次执行，另查工具动作与版本。'),
+        p('先找整条一致的最近一次记录，否则找正文相同的最近一条工具消息。查不到唯一的历史位置、调用标识或版本时，保留文字比较，标明回执关系未核实。'),
+        p('按当时可验证的输入计数，未见更早副本不代表内容首次出现。缓存命中取自接口的用量字段。'
+          + '不能从相同字节数推算命中 Token、推理质量或可节省费用。')),
+      table];
+  }
+
   function runOverview() {
     const w = report.workload, r = w.runs;
     const peaks = [
@@ -963,6 +1092,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     ];
     return [
       title('全程概览  /  时间与负荷', '任务经历了什么', flag(report.partial ? 'cursor_restricted' : report.outcome)),
+      frame.local && privateChecks?.history ? btn('核对输入中有多少旧消息', () => go('w', 6), 'link') : null,
       ...report.goals.map(g => row(btn(goalStatus(g), () => go('w', 3), 'link'), tag(tr(g.lastSignal)),
         '已用 ' + val(g.used) + ' / ' + val(g.limit) + ' 轮', link(g.finalSnapshot))),
       report.questions.length ? row(btn('核对 ' + report.questions.length + ' 次询问', () => go('w', 3), 'link'),
@@ -1286,6 +1416,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       fmt(group.totalTokens) + ' Token', priced(group));
     return [
       title('全程概览  /  计量', '每笔用量从哪里来'),
+      frame.local && privateChecks?.history ? btn('核对输入中有多少旧消息', () => go('w', 6), 'link') : null,
       p('已核算、暂报与未确认传输分开。报价只覆盖可计价的有效终态，不能确认账单。'),
       w.dispatches.replayed ? e('div', 'attention', '包含 ' + fmt(w.dispatches.replayed) +
         ' 次本地回放。样本用量和相应报价只作对照，不产生真实费用。') : null,

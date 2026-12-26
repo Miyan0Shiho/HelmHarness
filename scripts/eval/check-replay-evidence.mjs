@@ -11,6 +11,7 @@ import { frameWindow } from '../trace/view.mjs';
 import { localSplits } from '../trace/local-splits.mjs';
 import { localSplitTrail } from '../trace/local-split-trail.mjs';
 import { localMatches } from '../trace/local-search.mjs';
+import { localInputHistory, inputHistoryRange } from '../trace/local-input-history.mjs';
 import { localRevisions } from '../trace/local-revisions.mjs';
 import { localTables } from '../trace/local-tables.mjs';
 import { localCitations } from '../trace/local-citations.mjs';
@@ -50,7 +51,8 @@ export function examine(frame, through) {
   const trails = splits.splits.map(c => localSplitTrail(c, rows, report, events, revisions));
   const tables = localTables(rows, report, events);
   const citations = localCitations(rows, report, events);
-  return { report, splits, revisions, trails, tables, citations };
+  const history = localInputHistory(rows, report, events);
+  return { report, splits, revisions, trails, tables, citations, history };
 }
 
 export function verifyCursor(frame, through) {
@@ -94,7 +96,78 @@ function controlAt(s, at) {
   }
 }
 
-function carryAt(s, at) {
+// In the repeated-read interval, count actions separately from the number
+// of times their text occupied a message slot. For the missing tool-role
+// messages, check the exact rendered spans on the recorded summary wires.
+function afterReadback(report, frame) {
+  const { events } = frame.data;
+  const by = new Map(events.map(e => [e.traceSeq, e]));
+  const journal = events.filter(e => e.kind === 'journal.link'
+    && ['message.user', 'message.assistant', 'tool.finished'].includes(e.fields.type));
+  const reads = report.actions.filter(a => a.originQ >= 18 && a.originQ <= 31 && a.tool === 'read_file');
+  const direct = reads.filter(a => a.nextReceiptBoundary === 'forwarded' && a.nextReceiptQ <= 31);
+  check(reads.length === 77 && reads.every(a => a.execution === 'returned' && !a.error
+    && a.read?.coverage === 'whole' && a.rawEqualsReceipt) && direct.length === 25, 'R06_EXECUTIONS');
+  const last = report.requests[31];
+  const stopped = reads.filter(a => a.originQ === 31);
+  check(last.origin === 'blocked' && last.tries[0].state === 'notDispatched' && stopped.length === 5
+    && stopped.every(a => !a.nextReceiptQ && last.inputs.some(m => m.kind === 'journal_position'
+      && m.role === 'tool' && m.source === a.observedAt && m.version === a.content)), 'R06_BLOCKED');
+
+  const earlier = new Map(), rendered = new Set();
+  let splits = 0;
+  for (const q of report.requests.slice(0, 31)) {
+    const saved = frame.local[q.tries[0].end];
+    const list = JSON.parse(saved.inputs[0].body).messages;
+    const wire = by.get(q.wire);
+    check(wire.kind === 'transport.forwarded' && saved.inputs[0].seq === q.wire, 'R06_WIRE');
+    for (const [i, m] of list.entries()) {
+      if (m.role !== 'tool') continue;
+      const v = wire.fields.messages[i].content.version;
+      const prior = earlier.get(v);
+      if (!prior) earlier.set(v, { value: m.content, q: q.q });
+      else check(m.content === prior.value, 'R06_VERSION');
+    }
+  }
+  for (const [origin, expected, numbers] of [[21, 16, [22, 23]], [25, 20, [26, 27]], [29, 11, [30]]]) {
+    const batch = reads.filter(a => a.originQ === origin);
+    check(batch.length === expected && batch.every(a => !a.nextReceiptQ), 'R06_CUT_BATCH');
+    const id = report.requests[numbers[0] - 1].compaction;
+    const parts = events.filter(e => e.compactionId === id && e.kind === 'context.segment');
+    const sources = parts.flatMap(e => e.fields.sources ?? []);
+    const segments = numbers.map(n => {
+      const q = report.requests[n - 1], [t] = q.tries;
+      const input = JSON.parse(frame.local[t.end].inputs[0].body).messages;
+      const rows = parts.filter(e => e.fields.stage === 'segment' && e.fields.segment === q.segment);
+      check(q.purpose === 'summary' && q.compaction === id && rows.length === 1
+        && t.dispatches[0].transform === 'unchanged' && rows[0].traceSeq < q.seq
+        && input.length === 2 && input[1].role === 'user', 'R06_SUMMARY_REQUEST');
+      return { text: input[1].content, spans: rows[0].fields.spans };
+    });
+    for (const a of batch) {
+      const matches = sources.filter(s => s.role === 'tool' && s.call === a.call && s.content.version === a.content
+        && journal[s.historyIndex]?.traceSeq === a.observedAt);
+      const [s] = matches;
+      check(matches.length === 1 && !s.omitted.length && !rendered.has(a.observedAt), 'R06_SOURCE');
+      const slices = segments.flatMap(z => z.spans.filter(p => p.index === s.index && p.historyIndex === s.historyIndex)
+        .map(p => ({ ...p, text: z.text.slice(...p.to) })));
+      let text = '';
+      for (const [i, part] of slices.entries()) {
+        check(part.from[0] === text.length && part.from[1] === text.length + part.text.length
+          && part.continues === (i + 1 < slices.length), 'R06_INTERVAL');
+        text += part.text;
+      }
+      const first = earlier.get(a.content);
+      check(first?.q < origin && text.length === s.rendered.chars && Buffer.byteLength(text) === s.rendered.bytes
+        && text.slice(...s.contentRange) === first.value, 'R06_REASSEMBLED');
+      rendered.add(a.observedAt);
+      if (slices.length > 1) splits++;
+    }
+  }
+  check(rendered.size === 47 && splits === 2, 'R06_RENDER_COUNT');
+}
+
+function carryAt(s, at, frame) {
   const { revisits, anomalies } = s.report;
   check(revisits.length === Number(at >= 1181), 'R06_EARLY');
   const flags = anomalies.filter(x => x.code === 'reads_after_verified_write');
@@ -102,6 +175,14 @@ function carryAt(s, at) {
   if (revisits.length) {
     const [r] = revisits;
     check(r.checkedQ === 17 && r.trigger === 1181 && flags[0].seq === r.trigger, 'R06_TRIGGER');
+    if (at >= 2095) {
+      afterReadback(s.report, frame);
+      const w = inputHistoryRange(s.history, 18, 31);
+      check(w?.total === 106258 && w.prompt === 83791 && w.cached === 20480 && w.messages === 79
+        && w.bytes === 280799 && w.repeatedBytes === 65317 && w.tools === 29
+        && w.repeatedTools === 27 && w.exactTools === 2 && w.carried === 2 && w.distinct === 25
+        && w.readAgain === 25 && w.errors === 0, 'R06_MESSAGES');
+    }
     if (at >= 2095) check(r.lastQ === 31 && r.summaries === 6 && r.other === 0
       && r.repeats === 77 && r.reads === 77 && r.counts.length === 1
       && r.counts[0].calls === 14 && r.counts[0].tokens === 106258, 'R06_TOTAL');
@@ -142,6 +223,17 @@ function riverAt(s, at, frame) {
   }
   if (at === 2213) check(hits(2213, 'RV50').input.state === 'absent', 'F01_ABSENT');
   if (at === 3155) {
+    const w = inputHistoryRange(s.history, 86, 120);
+    check(w?.total === 207099 && w.prompt === 198343 && w.cached === 183552 && w.messages === 860
+      && w.bytes === 692405 && w.repeatedBytes === 636152 && w.tools === 407
+      && w.repeatedTools === 407 && w.exactTools === 368 && w.carried === 368 && w.distinct === 39
+      && w.readAgain === 35 && w.errors === 4, 'F02_MESSAGES');
+    const reads = s.report.actions.filter(a => a.tool === 'read_file' && a.originQ >= 86 && a.originQ <= 120);
+    const last = reads.find(a => a.observedAt === 3149);
+    check(reads.length === 40 && reads.filter(a => a.error === false && a.entered).length === 36
+      && reads.filter(a => a.nextReceiptBoundary === 'forwarded').length === 39
+      && last?.nextReceiptQ === 121 && last.nextReceiptBoundary === 'projection' && last.error === false,
+      'F02_PROJECTION_ONLY');
     const batch = s.report.requests.slice(85, 120).flatMap(q => q.tries);
     check(batch.length === 35 && batch.every(t => t.terminal && t.state === 'settled')
       && batch.reduce((n, t) => n + t.tokens, 0) === 207099, 'F02_TOTAL');
@@ -180,7 +272,7 @@ function withdraw(frame) {
   const all = examine(frame, frame.through);
   for (const candidate of [none, outputs]) {
     check(same(all.report, candidate.report), 'PUBLIC_DEPENDS_ON_LOCAL_BODY');
-    check(!candidate.splits.splits.length && !candidate.trails.length
+    check(!candidate.history.records.length && !candidate.splits.splits.length && !candidate.trails.length
       && !candidate.revisions.covered && !candidate.citations.mismatches.length
       && !candidate.tables.covered, 'INVENTED_MATERIAL');
   }
@@ -224,6 +316,7 @@ export function replayEvidence(index, roots) {
   validateIndex(index, roots);
   let cursors = 0, terminals = 0, controls = 0, alerts = 0;
   const covered = new Set();
+  const reuse = { records: 0, replay: 0, skipped: 0, messages: 0, tools: 0 };
   for (const [name, a] of Object.entries(index.archives)) {
     let progress = 'open';
     try {
@@ -231,6 +324,13 @@ export function replayEvidence(index, roots) {
       const frame = reviewFrame(dir, { allowUnobservedTail: name === 'river' });
       progress = 'complete';
       const s = withdraw(frame);
+      const w = inputHistoryRange(s.history, 1, s.report.requests.length);
+      check(w && !s.history.incomplete, 'HISTORY_GAPS');
+      reuse.records += w.data.length;
+      reuse.replay += w.replay;
+      reuse.skipped += w.skipped.length;
+      reuse.messages += w.messages;
+      reuse.tools += w.tools;
       const qs = s.report.requests.slice(a.firstQ - 1, a.firstQ - 1 + a.sent);
       check(qs.length === a.sent && qs.every(q => q.tries.length === 1 && frame.local[q.tries[0].end]), 'MISSING_CALL');
       terminals += qs.length;
@@ -259,7 +359,8 @@ export function replayEvidence(index, roots) {
       throw new Failure(name + ' ' + progress + ' ' + reason);
     }
   }
-  return { archives: Object.keys(index.archives).length, terminals, anchors: covered.size,
+  check(same(reuse, { records: 470, replay: 197, skipped: 4, messages: 8730, tools: 4079 }), 'HISTORY_TOTALS');
+  return { archives: Object.keys(index.archives).length, terminals, anchors: covered.size, reuse,
     cursors, alerts, controls, fixedCases: cases.size };
 }
 
