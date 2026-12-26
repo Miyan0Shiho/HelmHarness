@@ -52,8 +52,12 @@ export function unverifiedPaths(request, output, outputs) {
 export function assessReview(bundle, directory, plan) {
   const events = bundle.events;
   const ends = events.filter(e => e.kind === 'provider.finished');
-  const inputs = ends.map((_, i) => JSON.parse(readFileSync(join(directory, 'input-' + (i + 1) + '.json'), 'utf8')));
+  const inputs = ends.map((end, i) => end.fields.usageState === 'notDispatched' ? null :
+    JSON.parse(readFileSync(join(directory, 'input-' + (i + 1) + '.json'), 'utf8')));
   return ends.map((end, index) => {
+    if (!inputs[index]) return { q: index + 1, seq: end.traceSeq, purpose: end.purpose, replayed: false,
+      validTerminal: false, usageState: 'notDispatched', state: 'not_dispatched', usable: false,
+      references: [], unverifiedPaths: [], missingReferences: [], checkpoint: null };
     const { meta, body, request } = inputs[index];
     assert.equal(end.attemptId, meta.attemptId);
     const output = readLocalOutput(directory, end);
@@ -63,7 +67,7 @@ export function assessReview(bundle, directory, plan) {
     const references = [];
     if (summary) {
       const data = body.messages.filter(m => m.role !== 'system').map(m => m.content);
-      const next = inputs.slice(index + 1).find(v => v.meta.purpose === 'answer');
+      const next = inputs.slice(index + 1).find(v => v?.meta.purpose === 'answer');
       for (const id of plan.references ?? []) {
         if (!id || !plan.markers.includes(id) || !data.some(m => m.includes(id))) continue;
         const nextVisible = [];

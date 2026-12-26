@@ -49,14 +49,15 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
   assert.ok(!gate.live || (typeof gate.reserve === 'function' && typeof gate.settle === 'function'));
   mkdirSync(directory, { mode: 0o700 });
   const outputs = join(directory, 'local-only');
-  const budget = new Budget(gate.live ? 'real_model' : 'offline_replay', { review: outputTokens });
+  const limits = plan.fieldStudy ? { field: outputTokens } : { review: outputTokens };
+  const budget = new Budget(gate.live ? 'real_model' : 'offline_replay', limits);
   const calls = [];
   // An offline prefix can exercise real tools and checkpoints but cannot invoke
   // the live transport, settle money or claim a paid dispatch.
   const replay = gate.replay;
   if (replay) assert.ok(replay.live === false && Number.isSafeInteger(replay.through) &&
     replay.through > 0 && replay.through < plan.maxRequests && typeof replay.send === 'function');
-  const prefix = replay && new Budget('offline_replay', { review: outputTokens });
+  const prefix = replay && new Budget('offline_replay', limits);
   const wrap = localOutputs({ directory: outputs, sessionId, expiresAt,
     onError() { budget.stopped ??= 'local_capture_error'; } });
   let phase = 0;
@@ -71,33 +72,40 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
       const replayed = !!replay && q <= replay.through;
       const route = replayed ? replay : gate;
       const attempt = { ...invocation, q, phase, cap: outputTokens, study: plan.id, replayed };
-      let sent = false;
+      let sent = false, admitted;
       const provider = guardedProvider({
         budget: replayed ? prefix : budget, calls, allowed, workspace, taskId: plan.id,
         // The real transport binds its own key after the offline input checks.
         key: 'inert-evaluation-transport',
-        transport: async (url, init) => {
-          if (sent) budget.stop('unexpected_resend');
+        beforeDispatch(encoded) {
+          if (sent || admitted) budget.stop('unexpected_resend');
           const input = projectBody(JSON.stringify(request), workspace);
-          const body = JSON.parse(init.body);
+          const body = JSON.parse(encoded);
           if (!safeInput(JSON.parse(input)) || !safeInput(body)) budget.stop('input_rejected');
-          const fingerprint = sameInput(init.body);
+          const fingerprint = sameInput(encoded);
           if (plan.expectedInput && fingerprint !== plan.expectedInput) budget.stop('mismatched_pair');
           if (body.max_tokens !== outputTokens) budget.stop('wrong_cap');
-          const meta = { ...attempt, fingerprint, bytes: Buffer.byteLength(init.body),
+          const meta = { ...attempt, fingerprint, bytes: Buffer.byteLength(encoded),
             system: digest(body.messages[0]?.content ?? ''), tools: digest(JSON.stringify(body.tools ?? [])) };
           // All messages in this study are synthetic. Prior DeepSeek fields are private.
-          save(join(outputs, 'input-' + q + '.json'), { meta, request: JSON.parse(input), body });
           route.reserve?.(meta);
+          save(join(outputs, 'input-' + q + '.json'), { meta, request: JSON.parse(input), body });
+          admitted = meta;
+        },
+        transport: async (url, init) => {
+          if (sent || !admitted) budget.stop('unexpected_resend');
           sent = true;
-          return route.send(url, init, meta);
+          return route.send(url, init, admitted);
         },
       });
       try {
         yield* wrap(provider).stream(request, options);
       } finally {
         if (replayed && prefix.stopped) budget.stopped ??= 'replay_failed';
-        if (sent) route.settle?.(attempt, calls[q - 1], budget.stopped);
+        if (sent) {
+          const meter = route.settle?.(attempt, calls[q - 1], budget.stopped);
+          if (meter?.stopped) budget.stop(meter.stopped);
+        }
       }
     },
   };
@@ -107,10 +115,12 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
     finish(bundle, summary) {
       const trace = join(directory, 'trace.json');
       save(trace, bundle);
-      save(join(outputs, 'assessment.json'), assessReview(bundle, outputs, plan));
+      // Retain the run outcome even if an independent reader detects a missing input.
       save(join(outputs, 'result.json'), { ...summary, calls, stopped: budget.stopped });
+      save(join(outputs, 'assessment.json'), assessReview(bundle, outputs, plan));
       const count = writeReviewPage(directory, join(directory, 'local.html'));
-      assert.equal(count, calls.length);
+      assert.equal(count, calls.length + bundle.events.filter(e => e.kind === 'provider.finished'
+        && e.fields.usageState === 'notDispatched').length);
     },
   };
 }
@@ -130,7 +140,7 @@ export async function runStudy(plan, directory, gate) {
   const original = new Map(Object.entries(plan.files));
   const paths = new Set([...original.keys(), ...plan.outputs]);
   const approvals = [], phases = [];
-  let duplicate = null;
+  let duplicate = null, activeNote, activeWrites = [];
   const open = async () => {
     const db = await openHarnessStore({ dataDir });
     try {
@@ -143,7 +153,7 @@ export async function runStudy(plan, directory, gate) {
         instructions: { userSkillDirectories: [], userInstructionFiles: [] },
         executionPolicy: { network: 'off', mode: 'full-access' },
         providerFactory: () => study.provider, toolAllowlist: plan.allowed,
-        toolInputAllowed: (name, args) => permittedTarget(name, args, paths, plan.outputs),
+        toolInputAllowed: (name, args) => permittedTarget(name, args, paths, activeWrites),
         trace: { review: grant(sessionId, expiresAt, plan) },
         runtimeConfig: { maxSteps: plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
           ...(plan.calibrateInputTokens == null ? {} : { calibrateInputTokens: plan.calibrateInputTokens }),
@@ -189,11 +199,18 @@ export async function runStudy(plan, directory, gate) {
     study = startStudy(plan, directory, gate, workspace, sessionId, expiresAt);
     host = await open();
     await host.service.createSession({ sessionId, title: 'Synthetic handoff review' });
-    if (plan.note) host.service.memory.addNote({ kind: 'remember', text: plan.note,
+    const remember = text => host.service.memory.addNote({ kind: 'remember', text, ...(plan.fieldStudy ? { sessionId } : {}),
       scope: host.service.memory.scopeForCwd(workspace) });
+    if (plan.note) activeNote = remember(plan.note);
     for (const [i, stage] of plan.stages.entries()) {
       const number = i + 1;
       study.enter(number);
+      activeWrites = stage.writes;
+      assert.ok(activeWrites.every(name => plan.outputs.includes(name)));
+      if (stage.replacesNote) {
+        assert.ok(activeNote && host.service.memory.retractNote(activeNote.noteId));
+        activeNote = remember(stage.replacesNote);
+      }
       for (const [name, content] of Object.entries(stage.add ?? {})) {
         assert.ok(/^[\w-]+\.[a-z]+$/.test(name));
         writeFileSync(join(workspace, name), content, { flag: 'wx', mode: 0o600 });
@@ -215,19 +232,21 @@ export async function runStudy(plan, directory, gate) {
         await host.service.compact({ sessionId, requestId: randomUUID() });
         view = await wait(stage, number);
         record.summaryInstalled = (view.checkpoint?.cutIndex ?? 0) > before;
+        record.checkpointCut = view.checkpoint?.cutIndex ?? null;
         if (study.budget.stopped || !record.summaryInstalled) break;
-        if (stage.reopen) {
-          const n = study.calls.length;
-          await host.close(); host = null;
-          host = await open();
-          const again = await host.service.submit(input);
-          const reopened = await host.service.getSession({ sessionId });
-          duplicate = again.duplicate && response.run.runId === again.run.runId
-            && view.lastSeq === reopened.lastSeq && n === study.calls.length;
-          assert.ok(duplicate);
-          assert.deepEqual(view.checkpoint, reopened.checkpoint);
-          assert.deepEqual(checkDisk(), files);
-        }
+      }
+      if (stage.reopen) {
+        const n = study.calls.length;
+        await host.close(); host = null;
+        host = await open();
+        const again = await host.service.submit(input);
+        const reopened = await host.service.getSession({ sessionId });
+        duplicate = again.duplicate && response.run.runId === again.run.runId
+          && view.lastSeq === reopened.lastSeq && n === study.calls.length;
+        record.duplicate = duplicate;
+        assert.ok(duplicate);
+        assert.deepEqual(view.checkpoint, reopened.checkpoint);
+        assert.deepEqual(checkDisk(), files);
       }
     }
     return { phases, approvals, duplicate, calls: study.calls.length, stopped: study.budget.stopped };

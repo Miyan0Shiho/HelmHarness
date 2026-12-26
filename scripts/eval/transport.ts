@@ -17,6 +17,11 @@ export const workflowLimits = {
 export const reviewLimits = {
   ...workflowLimits, bytes: 64_000, perCase: 60, timeoutMs: 120_000, reserveCny: 0.21, maxCases: 1,
 } as const;
+// Separate profile for the expressly authorised sustained study. Existing profiles and
+// their ledgers retain their earlier limits. The counter spans new sessions only.
+export const fieldLimits = {
+  ...reviewLimits, bytes: 96_000, outputTokens: 8_192, perCase: 120, maxBatch: 240, timeoutMs: 180_000, reserveCny: 0.28,
+} as const;
 // Peak tariff, CNY per million tokens. This estimates charges, it cannot cap the provider's bill.
 export const pricing = {
   input: 2, cached: 0.04, output: 8, checked: '2026-12-24',
@@ -50,10 +55,16 @@ export class Budget {
   stopped: string | null = null;
 
   readonly paired: boolean;
-  readonly profile: typeof limits | typeof workflowLimits | (Omit<typeof reviewLimits, 'outputTokens'> & { outputTokens: 2048 | 8192 });
-  constructor(mode: Mode, cases: number | { pairs: number } | { workflows: number } | { review: 2048 | 8192 }, recheck = false) {
+  readonly profile: typeof limits | typeof workflowLimits | typeof fieldLimits | (Omit<typeof reviewLimits, 'outputTokens'> & { outputTokens: 2048 | 8192 });
+  constructor(mode: Mode, cases: number | { pairs: number } | { workflows: number } | { review: 2048 | 8192 } | { field: 8192 }, recheck = false) {
     this.mode = mode;
     this.paired = typeof cases !== 'number' && 'pairs' in cases;
+    if (typeof cases !== 'number' && 'field' in cases) {
+      if (recheck || cases.field !== fieldLimits.outputTokens) throw new Error('Invalid field cap');
+      this.profile = fieldLimits;
+      this.maxRequests = this.taskLimit = fieldLimits.perCase;
+      return;
+    }
     if (typeof cases !== 'number' && 'review' in cases) {
       if (recheck || ![2048, 8192].includes(cases.review)) throw new Error('Invalid review cap');
       this.profile = { ...reviewLimits, outputTokens: cases.review };
@@ -151,6 +162,8 @@ export function projectBody(body: string, workspace: string) {
 export function guardedProvider(options: {
   budget: Budget; calls: Call[]; taskId?: string; allowed: readonly string[]; workspace: string;
   transport: Transport; key: string; onAttempt?: () => void;
+  // Durable admission uses the exact projected bytes and precedes even the dispatch observation.
+  beforeDispatch?: (body: string) => void;
 }): Provider {
   const { budget, calls, allowed, workspace, key, transport } = options;
   const transportFor = (observer?: TransportObserver): Transport => async (input, init) => {
@@ -185,6 +198,8 @@ export function guardedProvider(options: {
     }
     try { budget.admit(calls.length, options.taskId); }
     catch (error) { block('request_limit', bytes); throw error; }
+    try { options.beforeDispatch?.(body); }
+    catch { block('accounting_error', bytes); budget.stop('admission_failed'); }
     const call: Call = { ...sizes, status: null, elapsedMs: 0, usage: null, estimatedPeakCny: null };
     calls.push(call);
     try { options.onAttempt?.(); }

@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fieldPlan } from './field-plan.mjs';
+import { fieldGate } from './field-offline.mjs';
+import { expectedBoards, gradeField } from './field-grade.mjs';
+import { accountableSSE, observeSSE } from './review-wire.mjs';
+import { ledger } from './review-ledger.mjs';
+import { runStudy } from './review-session.mjs';
+import { Budget, fieldLimits } from './transport.ts';
+import { reviewFrame } from './review-page.mjs';
+import { diagnose } from '../trace/diagnose.mjs';
+
+const temp = t => {
+  const root = mkdtempSync(join(tmpdir(), 'hh-tour-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  return root;
+};
+const read = file => JSON.parse(readFileSync(file, 'utf8'));
+
+test('field study has a distinct ceiling, survives process interruption and cannot enlarge older profiles', t => {
+  const dir = temp(t);
+  const f = new Budget('real_model', { field: 8192 });
+  assert.equal(f.profile.perCase, 120);
+  assert.equal(new Budget('real_model', { review: 8192 }).profile.perCase, 60);
+  assert.throws(() => new Budget('real_model', { field: 2048 }));
+  assert.throws(() => f.admit(120, 'tour-river'));
+  const start = { cap: 8192, bytes: fieldLimits.bytes, attemptId: 'fixed' };
+  const account = ledger(dir, 1.8242892, 10, 0, 'field');
+  assert.throws(() => ledger(dir, 0, 10, 240, 'field').reserve(start), /LIMIT_REACHED/);
+  assert.throws(() => ledger(dir, 9.73, 10, 0, 'field').reserve(start), /LIMIT_REACHED/);
+  assert.throws(() => account.reserve({ ...start, bytes: 96001 }));
+  assert.throws(() => account.reserve({ ...start, cap: 2048 }));
+  account.reserve(start);
+  assert.equal(ledger(dir, 1.8242892, 10, 0, 'field').status().held, 0.28);
+  assert.throws(() => ledger(dir, 1.8242892, 10).status());
+  assert.throws(() => ledger(dir, 1.8242892, 10, 0, 'field').reserve(start));
+  const usage = { promptTokens: 10000, cachedPromptTokens: 9000, completionTokens: 1000, totalTokens: 11000 };
+  assert.equal(account.settle(start, { status: 200, finishReason: 'stop', usage }).cost, 0.01036);
+  assert.throws(() => account.reserve(start), /INVALID_ATTEMPT/);
+  account.reserve({ ...start, attemptId: 'missing-usage' });
+  const status = account.settle({ attemptId: 'missing-usage' }, {}, null);
+  assert.equal(status.stopped, 'unknown_usage');
+  assert.equal(status.bound, 2.1146492);
+  assert.throws(() => ledger(dir, 1.8242892, 10, 0, 'field').reserve(start));
+});
+
+test('tour oracle reconstructs separate gate changes, duplicates, drafts, stale revisions and holds', () => {
+  const a = fieldPlan(), b = fieldPlan('ridge');
+  const first = expectedBoards(a), second = expectedBoards(b);
+  assert.notDeepEqual(first.path, second.path);
+  assert.deepEqual(first.boards[3].hold, ['LAKE', 'ECHO']);
+  assert.deepEqual(first.boards[4].hold, ['FERRY', 'LAKE', 'JUNE', 'ECHO']);
+  assert.deepEqual(first.boards[5].hold, ['FERRY', 'RING']);
+  assert.deepEqual(second.boards[5].hold, ['SHORE', 'CLAY', 'ROSE']);
+  assert.deepEqual(first.decisions.filter(d => d.outcome === 'late').map(d => d.n), [30, 36, 59]);
+  assert.deepEqual(first.decisions.filter(d => d.outcome === 'duplicate').map(d => d.n), [39, 51]);
+  assert.equal(first.boards[4].rows[1][4], '-');
+  assert.equal(first.boards[4].rows[5][4], 'HOLD-P32');
+  assert.equal(first.boards[5].rows[1][3], 'RV57');
+  const bad = fieldPlan();
+  bad.files[first.path[0]] = bad.files[first.path[0]].replace(first.path[1], first.path[0]);
+  assert.throws(() => expectedBoards(bad), /INVALID_SOURCE_CHAIN/);
+});
+
+test('offline 60-file tour runs every tool and approval, opens two fresh hosts, retracts a note and retains every board', async t => {
+  const dir = join(temp(t), 'case'), plan = fieldPlan(), gate = fieldGate(plan);
+  const result = await runStudy(plan, dir, gate);
+  assert.equal(result.stopped, null);
+  assert.deepEqual(result.phases.map(x => x.status), Array(4).fill('completed'));
+  assert.deepEqual(result.phases.slice(0, 2).map(x => x.duplicate), [true, true]);
+  const frame = reviewFrame(dir);
+  assert.equal(Object.keys(frame.local).length, result.calls);
+  assert.ok(result.calls > 70 && result.calls < 120);
+  assert.equal(gate.seen.filter(s => s.purpose === 'answer' && s.phase === 1).length, 56);
+  const trace = read(join(dir, 'trace.json'));
+  const analysis = diagnose(trace, trace.manifest.through);
+  assert.ok(analysis.summaries.some(s => s.trigger === 'auto_budget' && s.replaced));
+  assert.equal(analysis.workload.bySource[0].source, 'replay');
+  assert.equal(analysis.workload.bySource[0].settled, result.calls);
+  assert.equal(analysis.actions.filter(a => a.approval === 'denied').length, 1);
+  assert.ok(analysis.actions.find(a => a.approval === 'denied').deniedCopies.length > 0);
+  for (const meta of gate.seen.filter(s => s.purpose === 'answer')) {
+    const body = read(join(dir, 'local-only', 'input-' + meta.q + '.json')).body;
+    assert.deepEqual(body.tools.map(t => t.function.name).sort(), ['read_file', 'write_file']);
+    const system = body.messages[0].content;
+    assert.equal(system.includes('MINT-K3'), meta.phase < 3);
+    assert.equal(system.includes('NOVA-F9'), meta.phase >= 3);
+  }
+  const marks = gradeField(plan, result);
+  assert.equal(marks.totals.states.total, 48);
+  assert.equal(marks.totals.receipts.total, 144);
+  assert.equal(marks.checks.filter(c => !c.ok).length, 0);
+  const mutation = structuredClone(result);
+  mutation.phases[0].files['board-48.csv'] = mutation.phases[0].files['board-48.csv'].replace('HOLD-L61', '-');
+  const changed = gradeField(plan, mutation);
+  assert.equal(changed.totals.states.passed, 48);
+  assert.equal(changed.totals.locks.passed, 47);
+});
+
+test('wire metering requires a complete end and independent agreement on cache, reasoning and all counts', async () => {
+  const reading = JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: '表' } }] });
+  const tail = JSON.stringify({ choices: [{ index: 0, delta: { content: '好' }, finish_reason: 'stop' }] });
+  const usage = JSON.stringify({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30,
+    prompt_cache_hit_tokens: 5, completion_tokens_details: { reasoning_tokens: 3 } } });
+  const result = { status: 200, finishReason: 'stop', usage: { promptTokens: 20, completionTokens: 10,
+    totalTokens: 30, cachedPromptTokens: 5, cacheMissPromptTokens: 15, reasoningTokens: 3 } };
+  async function observe(...end) {
+    const bytes = Buffer.from([reading, tail, ...end].map(line => 'data: ' + line + '\r\n\r\n').join(''));
+    const body = new ReadableStream({ start(controller) {
+      for (let i = 0; i < bytes.length; i += 2) controller.enqueue(bytes.subarray(i, i + 2));
+      controller.close();
+    } });
+    const tee = observeSSE(new Response(body));
+    assert.deepEqual(Buffer.from(await tee.response.arrayBuffer()), bytes);
+    return tee.result();
+  }
+  const full = await observe(usage, '[DONE]');
+  assert.ok(accountableSSE(full, result));
+  assert.ok(full.spans.reasoning.firstMs <= full.spans.content.lastMs && full.spans.done.firstMs >= full.spans.usage.lastMs);
+  assert.equal(accountableSSE(full, { ...result, usage: { ...result.usage, cachedPromptTokens: 6 } }), false);
+  for (const bad of [[usage], [usage, '[DONE]', '[DONE]'], [usage, '[DONE]', usage], [tail, usage, '[DONE]'],
+    [usage.replace('hit_tokens":5', 'hit_tokens":6'), usage, '[DONE]'], ['[DONE]']]) {
+    assert.equal(accountableSSE(await observe(...bad), result), false);
+  }
+});
+
+test('a refused reservation is a local decision with no forward, charge, input or subsequent step', async t => {
+  const dir = join(temp(t), 'declined'), plan = fieldPlan();
+  const gate = fieldGate(plan);
+  let accepted = 0;
+  gate.reserve = () => { throw Error('LIMIT_REACHED'); };
+  gate.settle = () => { accepted++; };
+  const result = await runStudy(plan, dir, gate);
+  assert.equal(result.stopped, 'admission_failed');
+  assert.equal(result.calls, 0);
+  assert.equal(accepted, 0);
+  assert.equal(gate.seen.length, 0);
+  assert.equal(existsSync(join(dir, 'local-only', 'input-1.json')), false);
+  const bundle = read(join(dir, 'trace.json'));
+  assert.equal(bundle.events.filter(e => e.kind === 'transport.forwarded').length, 0);
+  assert.equal(bundle.events.find(e => e.kind === 'provider.finished').fields.usageState, 'notDispatched');
+});
+
+test('a blocked first dispatch keeps the reason and does not manufacture a paid request or local input', async t => {
+  const dir = join(temp(t), 'blocked'), plan = fieldPlan();
+  plan.inputBudget = 160_000;
+  plan.stages[0].text = 'receipt '.repeat(13000);
+  const gate = fieldGate(fieldPlan());
+  const result = await runStudy(plan, dir, gate);
+  assert.equal(result.stopped, 'body_limit');
+  assert.equal(result.calls, 0);
+  assert.equal(gate.seen.length, 0);
+  assert.equal(read(join(dir, 'local-only', 'assessment.json'))[0].state, 'not_dispatched');
+  assert.equal(Object.values(reviewFrame(dir).local)[0].inputs, undefined);
+});

@@ -24,6 +24,7 @@ export function reviewFrame(directory) {
   }
   let size = 0;
   for (const [i, end] of ends.entries()) {
+    if (end.fields.usageState === 'notDispatched' && !sent.has(end.attemptId)) continue;
     const path = join(root, 'input-' + (i + 1) + '.json');
     const stat = lstatSync(path);
     if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw Error('INVALID_STUDY_INPUT');
