@@ -6,6 +6,7 @@ import { assertAssistantMessage } from '../domain/assistant-turn.js';
 import { ProviderError } from '../domain/errors.js';
 import type { AssistantMessage, TokenUsage } from '../domain/messages.js';
 import type { Provider, ProviderEvent, ProviderRequest } from '../ports/provider.js';
+import { checkedFailureKind } from '../ports/transport-failure.js';
 
 export interface ModelObservation extends TraceScope {
   readonly purpose: TracePurpose;
@@ -157,9 +158,12 @@ async function* stream(
       headersMs = elapsed();
       observe(port, dispatch, 'transport.headers', () => ({ status, elapsedMs: headersMs }));
     },
-    failed(aborted) {
+    failed(aborted, kind) {
       if (blocked) return;
-      observe(port, dispatch, 'transport.failure', () => ({ aborted, elapsedMs: elapsed(), remoteAccepted: null }));
+      const classification = kind === undefined ? {} : { failureKind: checkedFailureKind(kind) };
+      observe(port, dispatch, 'transport.failure', () => ({
+        aborted: aborted === true, elapsedMs: elapsed(), remoteAccepted: null, ...classification,
+      }));
     },
     frame() {
       frames += 1;

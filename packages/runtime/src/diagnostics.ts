@@ -56,7 +56,7 @@ export interface TransportObserver {
   /** Only the transport wrapper itself can prove that a dispatch did not reach its upstream. */
   blocked?(reason: typeof transportBlockReasons[number], bytes?: number): void;
   headers(status: number): void;
-  failed(aborted: boolean): void;
+  failed(aborted: boolean, kind?: import('./ports/transport-failure.js').TransportFailureKind): void;
   frame(): void;
   finish(reason: string): void;
   issue(stage: ProtocolIssue): void;
