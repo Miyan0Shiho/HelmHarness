@@ -55,13 +55,64 @@ export function localInputHistory(rows, report, current) {
     return 'other';
   }
 
+  // This is evidence of a controlled local forward only. It never
+  // establishes remote acceptance, a usable response or settled usage.
+  let edges;
+  function failedForward(q, t, route, start, wire, end) {
+    if (q.origin !== 'forwarded' || !['guarded','replay'].includes(t.source)
+      || t.terminal !== false || !['missing','provisional'].includes(t.state)
+      || !route?.id || route.route !== t.source || wire?.fields.route !== t.source
+      || end?.fields.validTerminal !== false || end.fields.usageState !== t.state
+      || !t.issue || t.issue !== end.fields.issue || end.fields.dispatches !== 1 || end.fields.blocks !== 0
+      || !q.run || !start?.modelCallId || !(q.seq < t.seq && t.seq < route.seq && route.seq < q.wire)) return;
+    const attempt = events.get(t.seq), sent = events.get(route.seq);
+    const header = events.get(route.header), failure = events.get(route.failure?.seq);
+    if (attempt?.kind !== 'provider.attempted' || sent?.kind !== 'transport.dispatched'
+      || attempt.attemptId !== t.id || sent.dispatchId !== route.id || route.forwarded !== q.wire
+      || sent.fields.bytes !== route.sdkBytes || wire.fields.bytes !== route.bytes
+      || !valid(route.bytes) || !valid(route.sdkBytes) || end.fields.status !== route.status) return;
+    if (route.header != null) {
+      if (header?.kind !== 'transport.headers' || !(q.wire < route.header && route.header < t.end)
+        || !valid(route.status) || header.fields.status !== route.status) return;
+    }
+    if (route.failure != null && (failure?.kind !== 'transport.failure'
+      || !((route.header ?? q.wire) < route.failure.seq && route.failure.seq < t.end))) return;
+    if (!header && !failure) return;
+    if (!edges) {
+      edges = new Map();
+      for (const e of events.values()) {
+        if (!e.modelCallId || !['model.requested','provider.attempted','transport.dispatched',
+          'transport.forwarded','transport.blocked','transport.headers','transport.failure','provider.finished'].includes(e.kind)) continue;
+        if (!edges.has(e.modelCallId)) edges.set(e.modelCallId, []);
+        edges.get(e.modelCallId).push(e);
+      }
+    }
+    const chain = [start, attempt, sent, wire, header, failure, end].filter(Boolean);
+    const observed = edges.get(start.modelCallId);
+    if (observed?.length !== chain.length || chain.some((e,i) => observed[i] !== e
+      || e.runId !== q.run || e.step !== q.step || e.purpose !== q.purpose
+      || i > 0 && e.attemptId !== t.id || i > 1 && e.dispatchId !== route.id)) return;
+    return { q:q.q, end:t.end, wire:q.wire, purpose:q.purpose, boundary:q.origin, replay:t.source === 'replay',
+      state:t.state, header:header?.traceSeq ?? null, failure:failure?.traceSeq ?? null };
+  }
+  function sameShape(m, v) {
+    return v && m && v.role === m.role && ['system','user','assistant','tool'].includes(m.role)
+      && (m.reasoning_content == null || typeof m.reasoning_content === 'string')
+      && (m.reasoning_content?.length ?? 0) === (v.opaqueChars ?? 0)
+      && (m.content == null ? m.role === 'assistant' && v.content == null
+        : typeof m.content === 'string' && m.content.length === v.content?.chars && size(m.content) === v.content.bytes);
+  }
+
   function inspect(q, t) {
     const [route] = t.dispatches;
     const start = events.get(q.seq), end = events.get(t.end), wire = events.get(q.wire);
     const row = saved.get(t.end), value = row?.saved;
-    if (!t.terminal || t.state !== 'settled' || t.dispatches.length !== 1 || route.blocked
+    const settled = t.terminal === true && t.state === 'settled' && end?.fields.validTerminal === true;
+    const unconfirmed = !settled && failedForward(q, t, route, start, wire, end);
+    if ((!settled && !unconfirmed)
+      || t.dispatches.length !== 1 || route.blocked
       || !['official', 'guarded', 'replay'].includes(t.source)
-      || start?.kind !== 'model.requested' || end?.kind !== 'provider.finished' || !end.fields.validTerminal
+      || start?.kind !== 'model.requested' || end?.kind !== 'provider.finished'
       || !end.modelCallId || end.modelCallId !== start.modelCallId || end.purpose !== q.purpose
       || !wire || wire.fields.format !== 'chat_completions' || !Array.isArray(wire.fields.messages)
       || wire.modelCallId !== end.modelCallId || wire.attemptId !== t.id || !t.id || end.attemptId !== t.id
@@ -70,7 +121,7 @@ export function localInputHistory(rows, report, current) {
       || !(q.seq < q.wire && q.wire < t.end && t.end <= report.through)
       || (q.origin === 'sdk' ? wire.kind !== 'transport.dispatched' || route.seq !== q.wire
         : wire.kind !== 'transport.forwarded' || route.forwarded !== q.wire)) return 'boundary';
-    if (!value || row.purpose !== q.purpose || value.state !== 'ended' || value.inputs?.length !== 1) return 'recording';
+    if (!value || row.purpose !== q.purpose || value.state !== (unconfirmed ? 'failed' : 'ended') || value.inputs?.length !== 1) return 'recording';
     const [input] = value.inputs;
     if (input.seq !== q.wire || input.source !== q.origin || typeof input.body !== 'string') return 'recording';
     if (input.body.length > 2 * 1024 * 1024) limit();
@@ -83,6 +134,11 @@ export function localInputHistory(rows, report, current) {
     if (!Array.isArray(messages) || !messages.length || messages.length !== wire.fields.messages.length
       || JSON.stringify(request) !== input.body) return 'format';
     if ((messagesLeft -= messages.length) < 0) limit();
+    if (unconfirmed) {
+      if (messages.some((m,i) => !sameShape(m, wire.fields.messages[i]))) return 'format';
+      // Do not touch any seen/receipt map or copy a provisional count.
+      return { q:q.q, why:'boundary', unconfirmed };
+    }
     const usage = t.usage;
     if (!valid(usage?.promptTokens) || !valid(usage?.completionTokens)
       || usage.totalTokens !== usage.promptTokens + usage.completionTokens) return 'usage';
@@ -104,12 +160,7 @@ export function localInputHistory(rows, report, current) {
     for (const v of wire.fields.messages) if (v?.role === 'tool' && v.call) unique.set(v.call, (unique.get(v.call) ?? 0) + 1);
     for (const [i, m] of messages.entries()) {
       const v = wire.fields.messages[i];
-      if (!v || !m || v.role !== m.role || !['system', 'user', 'assistant', 'tool'].includes(m.role)
-        || (m.reasoning_content != null && typeof m.reasoning_content !== 'string')
-        || (m.reasoning_content?.length ?? 0) !== (v.opaqueChars ?? 0)
-        || (m.content == null ? m.role !== 'assistant' || v.content != null
-          : typeof m.content !== 'string' || m.content.length !== v.content?.chars
-            || size(m.content) !== v.content.bytes)) return 'format';
+      if (!sameShape(m,v)) return 'format';
       const full = JSON.stringify(m), n = size(full);
       const previous = seen.get(full);
       record.bytes += n;
@@ -189,7 +240,7 @@ export function localInputHistory(rows, report, current) {
         }
       }
       const why = q.tries.length !== 1 ? 'attempt' : inspect(q, q.tries[0]);
-      if (why) result.skipped.push({ q: q.q, why });
+      if (why) result.skipped.push(typeof why === 'string' ? { q: q.q, why } : why);
       else {
         // Request and response orders must agree. A row finishing late
         // cannot serve as an earlier input to another request.

@@ -26,16 +26,17 @@ export function localSourceEvidence(rows, report, current) {
     const journal = [...events.values()].filter(e => e.kind === 'journal.link' &&
       ['message.user','message.assistant','tool.finished'].includes(e.fields.type));
     const points = new Map(history.records.map(p => [p.q,p]));
+    const failed = new Map(history.skipped.filter(s => s.unconfirmed).map(s => [s.q,s.unconfirmed]));
     const blocks = new Map(history.skipped.filter(s => s.why === 'blocked').map(s => [s.q,s]));
     const inputs = new Map(), copies = new Map(), actions = new Map();
     for (const a of report.actions) if (a.observedAt) actions.set(a.observedAt, actions.has(a.observedAt) ? null : a);
     const get = n => {
-      if (!inputs.has(n)) inputs.set(n, JSON.parse(saved.get(points.get(n).end).inputs[0].body).messages);
+      if (!inputs.has(n)) inputs.set(n, JSON.parse(saved.get((points.get(n) ?? failed.get(n)).end).inputs[0].body).messages);
       return inputs.get(n);
     };
     let work = 24 * 1024 * 1024;
     const spend = n => { if ((work -= n) < 0) throw Error('work'); };
-    function remember(seq, n, text) {
+    function remember(seq, n, text, target = copies) {
       if (!seq || typeof text !== 'string' || text.length > 200_000) return;
       const row = events.get(seq);
       if (!row || row.fields.content?.chars !== text.length) return;
@@ -48,9 +49,9 @@ export function localSourceEvidence(rows, report, current) {
       } else if (row.fields.type !== 'message.user') return;
       // A later summary or ordinary tail may contain the same unmodified
       // tool result. It must not hide an earlier, independently checked copy.
-      const old = copies.get(seq);
+      const old = target.get(seq);
       if (old && old.text !== text) throw Error('inconsistent receipt');
-      if (!old || n < old.n) copies.set(seq, { n, text });
+      if (!old || n < old.n) target.set(seq, { n, text });
     }
     // The original receipt can be present only in an earlier summary request.
     for (const d of routes.reads) {
@@ -72,7 +73,8 @@ export function localSourceEvidence(rows, report, current) {
     }
 
     function validate(b) {
-      const point = points.get(b.q), ev = b.readEvidence, full = ev.state === 'lines';
+      const unconfirmed = failed.get(b.q);
+      const point = points.get(b.q) ?? unconfirmed, ev = b.readEvidence, full = ev.state === 'lines';
       const q = report.requests[b.q - 1], measurement = events.get(b.seq), block = blocks.get(b.q);
       if (q?.purpose !== 'answer' || (!block && point?.purpose !== 'answer')
           || !measurement || measurement.kind !== 'context.budget'
@@ -98,6 +100,19 @@ export function localSourceEvidence(rows, report, current) {
         return { q: b.q, seq: b.seq, wire: q.wire, position: slot.position,
           stop: block.stop, end: block.end, reason: block.reason };
       }
+      // Failed calls can have their own carrier or user message. None of
+      // those observations may supply a receipt for any other call.
+      const known = unconfirmed ? new Map(copies) : copies;
+      if (unconfirmed) {
+        if (points.has(b.q) || JSON.stringify(measurement.fields.readEvidence) !== JSON.stringify(ev)) return;
+        const observed = events.get(q.wire).fields.messages;
+        for (const m of q.inputs) {
+          if (!['journal_position','current_user'].includes(m.kind) || !m.source
+            || !['user','tool'].includes(m.role) || m.version !== observed[m.position]?.content?.version
+            || m.role !== observed[m.position]?.role || !(m.source < b.seq)) continue;
+          remember(m.source, b.q, get(b.q)[m.position]?.content, known);
+        }
+      }
       const message = get(b.q)[slot.position];
       if (typeof message?.content !== 'string') return;
       let info = message.content;
@@ -107,22 +122,24 @@ export function localSourceEvidence(rows, report, current) {
             || !slot.call || slot.call !== wire.call || a.projected !== slot.version || !number(a.start, a.end)
             || message.content.length !== a.end || message.role !== 'tool'
             || !message.tool_call_id || get(b.q).filter(m => m.tool_call_id === message.tool_call_id).length !== 1) return;
-        remember(slot.source, b.q, info.slice(0,a.start));
-        const copy = copies.get(slot.source);
+        remember(slot.source, b.q, info.slice(0,a.start), known);
+        const copy = known.get(slot.source);
         if (!copy || copy.n > b.q || copy.text !== info.slice(0,a.start)) return;
         info = info.slice(a.start);
       } else if (message.role !== 'system' || ev.guide !== slot.version) return;
       const parts = info.trimStart().split('\n').slice(1);
       if (parts.length !== ev.items.length) return;
       const end = saved.get(point.end);
+      if (unconfirmed && (!Array.isArray(end?.tools) || end.tools.some(t => typeof t?.arguments !== 'string')
+          || typeof end.content !== 'string' || typeof end.reasoning_content !== 'string')) return;
       const out = { q: b.q, seq: b.seq, wire: q.wire, end: point.end, replay: point.replay,
-        boundary: point.boundary, position: slot.position, full, items: [] };
+        boundary: point.boundary, position: slot.position, full, items: [], ...(unconfirmed ? { unconfirmed } : {}) };
       for (const [i,h] of ev.items.entries()) {
         const value = JSON.parse(parts[i]);
         if (!Array.isArray(value) || value.length !== (full ? 3 : 2) || typeof value[0] !== 'string'
             || !valid(value[1]) || !value[1] || value[1] !== h.line || (full && typeof value[2] !== 'string')) return;
         const old = journal[h.receipt], from = journal[h.query], action = actions.get(old?.traceSeq);
-        const prior = copies.get(old?.traceSeq), query = copies.get(from?.traceSeq);
+        const prior = known.get(old?.traceSeq), query = known.get(from?.traceSeq);
         const item = { line: h.line, source: old?.traceSeq, query: from?.traceSeq,
           priorQ: prior?.n, queryQ: query?.n, lineMatches: false, queryMatches: false };
         out.items.push(item);
@@ -162,7 +179,7 @@ export function localSourceEvidence(rows, report, current) {
         for (const [i, h] of ev.items.entries()) {
           const item = out.items[i];
           if (!(h.query < visible && item.queryQ < q.q) || journal[h.query]?.fields.type !== 'tool.finished') continue;
-          const source = copies.get(item.query)?.text;
+          const source = known.get(item.query)?.text;
           if (!source || h.queryStart <= source.indexOf('\n')) continue;
           const peer = ev.items.find(p => p.receipt === h.query && p.range[0] <= h.queryStart
             && h.queryStart + h.termChars <= p.range[1]);
@@ -174,6 +191,11 @@ export function localSourceEvidence(rows, report, current) {
     for (const b of hits) {
       const entry = validate(b);
       if (entry?.stop) { result.blocked.push(entry); continue; }
+      if (entry?.unconfirmed) {
+        result.incomplete = true;
+        if (entry.items.every(i => i.lineMatches && i.queryMatches)) (result.unconfirmed ??= []).push(entry);
+        continue;
+      }
       if (entry) result.requests.push(entry);
       if (!entry || entry.items.some(i => !i.lineMatches || !i.queryMatches)) result.incomplete = true;
     }

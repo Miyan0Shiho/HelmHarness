@@ -8,6 +8,7 @@ import { runStudy } from './review-session.mjs';
 import { offlineGate } from './review-offline.mjs';
 import { diagnose } from '../trace/diagnose.mjs';
 import { reviewFrame } from './review-page.mjs';
+import { localInputHistory } from '../trace/local-input-history.mjs';
 import { localSourceEvidence } from '../trace/local-source-evidence.mjs';
 
 const read = path => ['read_file', { path }];
@@ -22,16 +23,27 @@ async function exercise(t, contextEvidence, follow = 'Look at the supplement.', 
     files: { 'init.txt': sources.first ?? 'unrelated record\n'.repeat(60) + expected + '\n' },
     stages: [{ text: 'Read the first record.', writes: [], compact: true, reopen: true },
       { text: follow, writes: [], compact: compactAgain, add: { 'supplement.txt': sources.second ?? 'Include W-712 now.\n' } }] };
-  const result = await runStudy(plan, out, offlineGate(plan, [
+  const gate = offlineGate(plan, [
     [[read('init.txt')], 'First stage finished.'],
     [[read('supplement.txt')], 'Second stage finished.'],
-  ]));
+  ]);
+  const result = await runStudy(plan, out, { ...gate, async send(url, init, meta) {
+    if (!sources.failure || meta.q !== 5) return gate.send(url, init, meta);
+    if (sources.failure === 'network') throw new TypeError('offline interruption');
+    const frames = [
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'broken',
+        type: 'function', function: { name: 'read_file', arguments: '{"path":' } }] }, finish_reason: 'length' }] },
+      { choices: [], usage: { prompt_tokens: 71, completion_tokens: 18, total_tokens: 89 } },
+    ];
+    return new Response(frames.map(f=>'data: '+JSON.stringify(f)+'\n\n').join('')+'data: [DONE]\n\n',
+      { headers:{ 'content-type':'text/event-stream' } });
+  } });
   const capped = maxRequests < 5;
-  assert.equal(result.stopped, capped ? 'study_limit' : null);
+  if (!sources.failure) assert.equal(result.stopped, capped ? 'study_limit' : null);
   assert.equal(result.phases[0].summaryInstalled, true);
   assert.equal(result.phases[0].duplicate, true);
   assert.equal(result.phases.length, 2);
-  assert.equal(result.phases[1].status, capped ? 'failed' : 'completed');
+  assert.equal(result.phases[1].status, capped || sources.failure ? 'failed' : 'completed');
   const data = packet(join(out, 'trace.json'));
   const report = diagnose(data);
   const saved = number => packet(join(out, 'local-only', 'input-' + number + '.json'));
@@ -114,6 +126,66 @@ test('newly read terms recover missing source lines without changing the durable
   corrupt.events.find(e => e.traceSeq === b.seq).fields.readEvidence.anchor.base = 'tampered';
   assert.equal(diagnose(corrupt).requests.at(-1).inputs.at(-1).kind, 'unknown');
 });
+
+for (const mode of ['network','arguments']) {
+  test('a failed forward stays out of accounting and delivered source proofs: ' + mode, async t => {
+    const { report, rows, data } = await exercise(t, 'recover', undefined, false, 8, { failure: mode });
+    const q = report.requests.at(-1), end = q.tries[0].end;
+    const scan = localInputHistory(rows, report, data.events);
+    assert.equal(scan.records.some(r => r.q === q.q), false);
+    const item = scan.skipped.find(s => s.q === q.q);
+    assert.equal(item?.why, 'boundary');
+    assert.equal(item?.unconfirmed?.wire, q.wire);
+    assert.equal(item.unconfirmed.replay, true);
+    assert.equal(item.unconfirmed.state, mode === 'network' ? 'missing' : 'provisional');
+    assert.equal(item.unconfirmed.header != null, mode === 'arguments');
+    assert.equal(item.unconfirmed.failure != null, mode === 'network');
+    assert.doesNotMatch(JSON.stringify(item), /W-712|amber|init\.txt|LOCAL_ONLY|promptTokens/);
+    const check = (r = report, raw = rows, events = data.events) => localSourceEvidence(raw, r, events);
+    const proof = check();
+    assert.equal(proof.incomplete, true);
+    assert.deepEqual(proof.requests, []);
+    assert.deepEqual(proof.blocked, []);
+    assert.equal(proof.unconfirmed.length, 1);
+    assert.equal(proof.unconfirmed[0].items[0].term, 'W-712');
+    assert.equal(proof.unconfirmed[0].items[0].lineMatches, true);
+    assert.equal(proof.unconfirmed[0].items[0].queryMatches, true);
+    const absent = r => {
+      assert.equal(r.unconfirmed?.length ?? 0, 0);
+      assert.deepEqual(r.requests, []);
+    };
+    absent(check(diagnose(data, end - 1)));
+    absent(check(report, rows.slice(0,-1)));
+    const event = seq => data.events.find(e=>e.traceSeq===seq);
+    const route = q.tries[0].dispatches[0];
+    for (const seq of [q.seq, q.tries[0].seq, route.seq, q.wire, item.unconfirmed.header ?? item.unconfirmed.failure, end]) {
+      const events = structuredClone(data.events);
+      events.find(e => e.traceSeq === seq).modelCallId = 'mismatch';
+      absent(check(report, rows, events));
+    }
+    const bad = structuredClone(rows);
+    bad.at(-1).saved.inputs[0].body = bad.at(-1).saved.inputs[0].body.replace('amber','other');
+    absent(check(report, bad));
+    const altered = structuredClone(rows);
+    altered.at(-1).saved.inputs[0].body += ' ';
+    absent(check(report, altered));
+    const wrong = structuredClone(report);
+    wrong.requests.at(-1).tries[0].source = 'guarded';
+    absent(check(wrong));
+    const extra = structuredClone(report);
+    extra.requests.at(-1).tries.push(structuredClone(extra.requests.at(-1).tries[0]));
+    absent(check(extra));
+    const fakeState = structuredClone(rows);
+    fakeState.at(-1).saved.state = 'ended';
+    absent(check(report, fakeState));
+    const partial = structuredClone(rows);
+    delete partial.at(-1).saved.tools;
+    absent(check(report, partial));
+    const duplicate = { ...structuredClone(event(q.wire)), traceSeq: report.through+1 };
+    const view = { ...report, through: duplicate.traceSeq, captured: report.captured+1 };
+    absent(check(view, rows, [...data.events,duplicate]));
+  });
+}
 
 test('an oversized implicit expansion records counts without exposing the discarded words', async t => {
   const { report, rows, data, final } = await exercise(t, 'recover', undefined, false, 8, {

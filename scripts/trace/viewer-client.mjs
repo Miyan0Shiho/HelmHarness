@@ -847,11 +847,19 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       row(tag('本地拦截', 'amber'), flag(blocked.reason), 'SDK 派发', link(blocked.wire),
         '拦截', link(blocked.stop), '收口', link(blocked.end)),
       p('这里只核对到本机生成的投影。守卫没有转交这次请求，不计入模型收到的材料。'));
-    const proof = checkedSources.requests.find(item => item.q === q.q && item.seq === b.seq);
+    const matchesBudget = item => item.q === q.q && item.seq === b.seq;
+    const proof = checkedSources.requests.find(matchesBudget) ?? checkedSources.unconfirmed?.find(matchesBudget);
     if (!proof) return el(head, p('当前游标内缺少匹配的私密输入或已确认的传输与终态。'));
     const checked = proof.items.filter(item => item.queryMatches).length;
     const missing = proof.items.filter(item => item.trigger?.state === 'absent').length;
-    return el(head, details('原行与检索来源 · 已核对 ' + checked + ' / ' + matches + ' 处',
+    const failed = proof.unconfirmed;
+    if (failed) head.append(row(tag('仅核对本机转交 · 未核销','amber'), link(failed.wire),
+      failed.replay ? flag('replay') : null,
+      failed.header ? row('响应头',link(failed.header)) : '未见响应头',
+      failed.failure ? row('传输错误',link(failed.failure)) : null, '异常收口', link(failed.end)),
+      p('只核对这一份输入与之前的回执。不能据此断定模型使用了它、工具已执行或供应商已计费。'
+        + '不计入可比较输入或交付依据。'));
+    return el(head, details((failed ? '异常转交中的原行 · 本机核对 ' : '原行与检索来源 · 已核对 ') + checked + ' / ' + matches + ' 处',
       row(flag(proof.boundary), link(proof.wire), '消息 ' + (proof.position + 1), proof.replay ? flag('replay') : null),
       missing ? p('有 ' + fmt(missing) + ' 处匹配由已压缩的回执触发，本次附加列表没带回对应触发行。'
         + '同一触发行可关联多处。请另查原回执、摘要和本次输入。') : null,
@@ -1227,7 +1235,12 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const head = title('全程概览  /  输入复用', '模型反复收到哪些内容');
     if (scan.incomplete) return [head, empty(scan.limited ? '可核对输入超过本页检查上限。' : '事件范围或请求顺序不完整，无法比较。')];
     const blockRow = s => row(qLink(s.q), '本地拦截', flag(s.reason), link(s.stop), '未转交');
+    const unconfirmedRow = s => row(qLink(s.q), tag('转交后未核销','amber'),
+      s.unconfirmed.replay ? flag('replay') : null, '转交', link(s.unconfirmed.wire),
+      s.unconfirmed.header ? row('响应头', link(s.unconfirmed.header)) : '未见响应头',
+      s.unconfirmed.failure ? row('失败',link(s.unconfirmed.failure)) : null, '收口', link(s.unconfirmed.end));
     if (!scan.records.length) return [head, ...scan.skipped.filter(s => s.why === 'blocked').map(blockRow),
+      ...scan.skipped.filter(s => s.unconfirmed).map(unconfirmedRow),
       empty('当前没有同时具备完整输入、单次派发和有效核销的请求。')];
     const segments = privateChecks.splits(items, report, current, true);
     const routes = privateChecks.destinations(scan, segments, report, current);
@@ -1445,7 +1458,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         skipped.length ? tag('缺证或不适用 ' + skipped.length + ' 次', 'amber') : null));
       if (blocked.length) host.append(details('未转交的请求', ...blocked.map(blockRow)));
       if (skipped.length) host.append(details('查看未纳入的请求',
-        ...skipped.slice(0, 80).map(s => row(qLink(s.q), '请查', why[s.why])),
+        ...skipped.slice(0, 80).map(s => s.unconfirmed ? unconfirmedRow(s) : row(qLink(s.q), '请查', why[s.why])),
         skipped.length > 80 ? p('只列前 80 次。') : null));
       if (!data.length) { host.append(empty('这个区间没有可比较的请求。')); return; }
       host.append(totals);
