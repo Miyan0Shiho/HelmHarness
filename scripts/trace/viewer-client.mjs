@@ -363,6 +363,54 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       return btn(label, () => locateHit(lead.id,lead.seq), 'link');
     })));
   }
+  // Only expand a user's explicit lookup. Summary prose and a historical
+  // source row are separate observations, including when their IDs agree.
+  function receiptAudit(term, attempts, container) {
+    if (!privateChecks?.audit || !/^[A-Za-z][A-Za-z0-9_-]{1,63}$/.test(term) || !/[0-9]/.test(term)) return;
+    const result = e('div', 'receipt-audit');
+    const check = btn('按编号核对历史回执', () => {
+      if (!result.isConnected || literal !== term) return;
+      const audit = privateChecks.audit(term, report, current, pastRows(attempts));
+      if (!audit) { result.replaceChildren(p('当前记录无法核对。')); return; }
+      function excerpt(parts) {
+        try {
+          return parts.map(t => {
+            if (!lookup.has(t.seq)) throw Error();
+            const m = JSON.parse(frame.local[t.seq].inputs[0].body).messages[t.position - 1].content;
+            if (typeof m !== 'string' || !(t.from >= 0 && t.to <= m.length && t.from < t.to)) throw Error();
+            return m.slice(t.from, t.to);
+          }).join('');
+        } catch { return ''; }
+      }
+      const items = audit.hits.map(hit => {
+        const text = excerpt(hit.pieces);
+        const path = excerpt(hit.pathPieces);
+        const head = row(e('b', '', path || '已核对回执'), tag('物理行 ' + hit.line), tag('源行 ' + hit.sourceLine));
+        const steps = hit.summaries.map(s => {
+          const saved = lookup.has(s.seq) && frame.local?.[s.seq]?.content;
+          if (typeof saved !== 'string' || saved.slice(s.offset, s.offset + s.length) !== term) return null;
+          const label = row(qLink(s.q), link(s.seq),
+            tag(s.inputWhole ? '摘要输入有原行' : '输入未见整行'),
+            tag(s.whole ? '正文有原行' : '正文有编号，未见整行', s.whole ? 'green' : 'amber'),
+            s.replay ? tag('回放') : null, s.partial ? tag('片段') : null);
+          const end = s.offset + s.length;
+          return el(label, e('pre', 'excerpt', saved.slice(Math.max(0, s.offset - 85), s.offset),
+            e('mark', '', term), saved.slice(end, end + 85)));
+        }).filter(Boolean);
+        const detail = details(head, row('提案', qLink(hit.origin), '返回', link(hit.returned), '入账', link(hit.source)),
+          ...hit.pieces.map(t => row(qLink(t.q), link(t.wire), '消息 ' + t.position, t.replay ? tag('回放') : null)),
+          text ? pre(text) : p('无法显示原行。'),
+          steps.length ? el(...steps) : p('此后暂未找到包含该编号的可核对摘要。'));
+        detail.classList.add('receipt-row');
+        return detail;
+      });
+      result.replaceChildren(p('已核对 ' + items.length + ' 份读取回执。逐份比较 CSV 第二列的编号、首列的来源行和后续包含该编号的摘要。'
+        + '没有逐字复述整行时，仍可能保留了事实。历史行也可能已过期。'
+        + (audit.incomplete || audit.limited ? '另有缺证或超过核查范围的记录。' : '')), ...items);
+      if (items.length) items[0].open = true;
+    }, 'link');
+    container.append(row(check), result);
+  }
   function showLiteral() {
     if (!frame.local || typeof matchLocal !== 'function') return;
     const list = $('local-rows'), label = $('local-count'), path = $('local-path');
@@ -438,6 +486,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         path.append(contents);
       }
     }
+    receiptAudit(literal, attempts, path);
     list.scrollTop = 0;
     label.textContent = '命中 ' + matches + ' 次　·　已附原文 ' + attached + ' / ' + total + ' 次尝试　·　仅统计答复和压缩';
   }
