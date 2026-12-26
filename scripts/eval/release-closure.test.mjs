@@ -7,6 +7,7 @@ import { closureArm, closureSchedule, lineGuide, progressGuide, releaseProgress 
 import { runStudy, sameInput } from './review-session.mjs';
 import { offlineGate } from './review-offline.mjs';
 import { corePlan } from './review-plans.mjs';
+import { lastDecision, lastSchedule, reportNotice } from './release-last.mjs';
 
 function source(q) {
   const instructions = 'Protocol', summary = q === 19;
@@ -42,6 +43,31 @@ test('only the guide changes, each condition repeats three times, and no progres
   assert.throws(() => progressGuide({ ...facts, repeats: 9 }));
   const changed = source(24); changed.body.messages[2].content = 'Untrusted';
   assert.throws(() => closureArm(changed,'lines'));
+});
+
+test('a budget notice and tool withholding preserve all other data, including the negative case', () => {
+  const cases = lastSchedule();
+  assert.equal(cases.length,18);
+  assert.equal(new Set(cases.map(c => c.id)).size,18);
+  for (const q of [11,24,31]) {
+    for (const arm of ['notice','closed']) assert.equal(cases.filter(c => c.q === q && c.arm === arm).length,3);
+    const s = source(q);
+    s.request.tools = [{name:'read_file'},{name:'write_file'}];
+    s.body.tools = s.request.tools.map(t => ({ function:{ name:t.name } }));
+    s.meta.bytes = Buffer.byteLength(JSON.stringify(s.body));
+    s.meta.fingerprint = sameInput(JSON.stringify(s.body));
+    const base = structuredClone(s), a = lastDecision(s,'notice'), b = lastDecision(s,'closed');
+    assert.deepEqual(s,base);
+    assert.equal(a.meta.fingerprint,sameInput(JSON.stringify(a.body)));
+    assert.equal(b.meta.fingerprint,sameInput(JSON.stringify(b.body)));
+    assert.deepEqual(a.request.messages,b.request.messages);
+    assert.deepEqual(a.body.messages,b.body.messages);
+    assert(!Object.hasOwn(b.body,'tools') && !b.request.tools.length);
+    assert.equal(JSON.stringify(a.body).replace('\\n'+reportNotice,''),JSON.stringify(base.body));
+    assert.equal(JSON.stringify(a.request).replace('\\n'+reportNotice,''),JSON.stringify(base.request));
+    s.request.messages[0].content += 'replace';
+    assert.throws(() => lastDecision(s,'closed'));
+  }
 });
 
 test('a complete equal-version read after an actual write establishes progress only for the later request', async t => {
