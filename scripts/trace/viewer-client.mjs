@@ -242,34 +242,48 @@ export function mount(frame, analyse, matchLocal) {
     let total = 0, matches = 0, attached = 0;
     const columns = [['input', '输入'], ['reasoning', '推理'], ['content', '正文'], ['tools', '工具']];
     const words = { unknown: '未录', absent: '未命中', found: '有', empty: '无文字', partial: '不完整' };
+    const attempts = [], listed = new Set();
     for (const q of report.requests) {
       if (!['answer', 'summary'].includes(q.purpose)) continue;
       for (const [i, a] of q.tries.entries()) {
-        const end = lookup.get(a.end);
-        // A later request may repeat previously hidden text. Do not search even
-        // the input copy until the corresponding end row has been revealed.
-        const saved = end?.kind === 'provider.finished' ? frame.local[end.traceSeq] : null;
-        total++;
-        if (saved) attached++;
-        const result = matchLocal(saved, literal, !a.terminal || a.finish === 'length');
-        const samples = Object.values(result).flatMap(r => r.samples);
-        if (samples.length) matches++;
-        const open = btn('Q' + q.q + (q.tries.length > 1 ? ' / ' + (i + 1) : ''), () => {
-          go('q', q.q);
-          $('focus').focus({ preventScroll: true });
-          $('tabs').scrollIntoView({ block: 'start' });
-        }, 'link');
-        const line = e('div', 'match-line', row(open, tr(q.purpose)),
-          columns.map(([key, title]) => {
-            const state = result[key].state;
-            return tag(title + ' · ' + words[state], state === 'found' ? 'green' :
-              state === 'unknown' || state === 'partial' ? 'amber' : '');
-          }));
-        const excerpt = samples.length ? details('核对原句 · ' + samples.length + ' 处',
-          ...samples.map(s => el(e('b', '', s.label),
-            e('pre', 'excerpt', s.before, e('mark', '', literal), s.after)))) : null;
-        list.append(e('div', 'match-row', line, excerpt));
+        listed.add(a.end);
+        attempts.push({ seq: a.end, purpose: q.purpose, partial: !a.terminal || a.finish === 'length',
+          label: 'Q' + q.q + (q.tries.length > 1 ? ' / ' + (i + 1) : ''), tab: 'q', key: q.q });
       }
+    }
+    // A bounded volume can begin after the request. Keep the end searchable
+    // by event number without inventing another request or moving its boundary.
+    for (const { seq, purpose } of frame.recording?.records ?? []) {
+      const end = lookup.get(seq);
+      if (listed.has(seq) || end?.kind !== 'provider.finished') continue;
+      attempts.push({ seq, purpose, partial: !end.fields.validTerminal || end.fields.finish === 'length',
+        label: '#' + seq, tab: 's', key: seq });
+    }
+    for (const item of attempts) {
+      const end = lookup.get(item.seq);
+      // A later request may repeat previously hidden text. Do not search even
+      // the input copy until the corresponding end row has been revealed.
+      const saved = end?.kind === 'provider.finished' ? frame.local[end.traceSeq] : null;
+      total++;
+      if (saved) attached++;
+      const result = matchLocal(saved, literal, item.partial);
+      const samples = Object.values(result).flatMap(r => r.samples);
+      if (samples.length) matches++;
+      const open = btn(item.label, () => {
+        go(item.tab, item.key);
+        $('focus').focus({ preventScroll: true });
+        $('tabs').scrollIntoView({ block: 'start' });
+      }, 'link');
+      const line = e('div', 'match-line', row(open, tr(item.purpose)),
+        columns.map(([key, title]) => {
+          const state = result[key].state;
+          return tag(title + ' · ' + words[state], state === 'found' ? 'green' :
+            state === 'unknown' || state === 'partial' ? 'amber' : '');
+        }));
+      const excerpt = samples.length ? details('核对原句 · ' + samples.length + ' 处',
+        ...samples.map(s => el(e('b', '', s.label),
+          e('pre', 'excerpt', s.before, e('mark', '', literal), s.after)))) : null;
+      list.append(e('div', 'match-row', line, excerpt));
     }
     list.scrollTop = 0;
     label.textContent = '命中 ' + matches + ' 次　·　已附原文 ' + attached + ' / ' + total + ' 次尝试　·　仅统计答复和压缩';
@@ -310,6 +324,55 @@ export function mount(frame, analyse, matchLocal) {
       ...saved.tools.map(slot => el(h('工具槽 ' + slot.index + '　·　' + val(slot.name, '名称未收到')),
         slot.arguments ? pre(slot.arguments) : p('未收到参数。'))),
       saved.tools.length ? p('工具槽只反映接口输出。实际审批、执行与文件变化请核对动作记录。') : null);
+  }
+  function showRecording() {
+    const book = frame.recording;
+    if (!book) return;
+    const why = { attached: '已附原文', expired: '录制到期', unsealed: '尾部未封口', closed: '录制已停止',
+      size: '单次超过上限', quota: '录制容量用尽', limit: '核对数据超过上限', pending: '未观察到收口',
+      dispatch: '输入派发无法核对', origin: '缺少本次入口', missing: '原文文件缺失',
+      ambiguous: '身份或顺序冲突', invalid: '原文、校验或字段不匹配' };
+    const visible = book.records.filter(r => lookup.has(r.seq));
+    const attached = visible.filter(r => r.status === 'attached').length;
+    const prefixes = visible.filter(r => r.checkpoint).length;
+    $('coverage').textContent = '本机录制 · 第 ' + book.number + ' 页　·　已附原文 ' + attached + ' / ' + visible.length
+      + ' 次　·　缺口 ' + (visible.length - attached) + ' 次' + (prefixes ? '，其中 ' + prefixes + ' 次可核对片段' : '')
+      + (book.number > 1 || book.closed ? '　·　查看分卷' : '　·　查看明细');
+    function volume(n, label) {
+      const a = e('a', 'link', label);
+      a.href = Number.isSafeInteger(n) && n > 0 ? 'private-' + n + '.html' : 'private.html';
+      return a;
+    }
+    const nav = book.closed ? row(book.number > 1 ? volume(book.number - 1, '上一页') : null, volume(null, '最新页与目录'))
+      : book.prior.length ? details('之前的分卷 · ' + book.prior.length + ' 页', ...book.prior.map(v =>
+        row(volume(v.number, '第 ' + v.number + ' 页'), '#' + v.first + ' 至 #' + v.through, '已附原文 ' + v.attached + ' / ' + v.matched + ' 次'))) : null;
+    $('volumes').replaceChildren(el(nav,
+      p('仅统计本页已揭示、可与本次授权关联的尝试。' + (book.inputs ? '另行授权了 SDK 输入。' : '未授权 SDK 输入。')
+        + '分卷间的请求编号、检索与统计相互独立，请按事件序号核对。分析文件不含录制原文。'),
+      book.omitted ? p('已略过没有可关联收口的诊断分卷，共 ' + fmt(book.omitted) + ' 条事件。') : null,
+      book.truncated ? p('授权清单尾行未写完，无法核对该行。') : null));
+    $('recorded').replaceChildren(...visible.map(r => {
+      const item = row(link(r.seq), tr(r.purpose), tag(why[r.status], r.status === 'attached' ? 'green' : 'amber'),
+        r.skipped ? tag('跳过 ' + r.skipped + ' 份输入', 'amber') : null);
+      const prefix = frame.prefixes[r.seq];
+      if (r.status !== 'attached' && !prefix) return item;
+      const open = details(prefix ? '只读已核对的片段 · 截至 #' + prefix.seq : '查看本次原文');
+      // Avoid building a second copy of every large input while the list is closed.
+      open.ontoggle = () => {
+        if (!open.open || open.children.length > 1 || !lookup.has(r.seq)) return;
+        if (!prefix) {
+          const node = localOutput({ end: r.seq });
+          if (node) open.append(node);
+          return;
+        }
+        open.append(el(p('仅展示与 ' + tr(prefix.kind) + ' 的累计长度和工具槽匹配的已录片段。'
+          + '未收齐的部分未知，不代表完整答复或执行结果。未附输入，不参与原文检索。'),
+          prefix.reasoning_content ? el(h('已收推理片段'), pre(prefix.reasoning_content)) : null,
+          prefix.content ? el(h('已收正文片段'), pre(prefix.content)) : null,
+          ...prefix.tools.map(t => el(h('工具槽 ' + t.index + ' · ' + val(t.name)), pre(t.arguments)))));
+      };
+      return el(item, open);
+    }));
   }
   function attemptView(a, i) {
     const v = a.usage;
@@ -899,6 +962,7 @@ export function mount(frame, analyse, matchLocal) {
     $('walk').setAttribute('aria-pressed', String(walk));
     $('full').setAttribute('aria-pressed', String(!walk));
     screen();
+    showRecording();
     showLiteral();
     if (target && groups[target.tab]?.some(r => r.key === String(target.key))) go(target.tab, target.key);
     else if (current.length) go('s', current.at(-1).traceSeq);

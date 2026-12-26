@@ -29,7 +29,9 @@ test('the private launcher requires an exact session and a bounded window outsid
   mkdirSync(join(root, 'dist'));
   const parsed = parseRecording(['--session', 'work-01', '--minutes', '30', '--include-inputs', '--port', '0']);
   assert.deepEqual(parsed.argv, ['--port', '0']);
-  assert.throws(() => parsed.recorder.open(join(root, 'dist', 'store'), root), /PUBLIC_DIRECTORY/);
+  for (const folder of ['dist', 'public']) {
+    assert.throws(() => parsed.recorder.open(join(root, folder, 'store'), root), /PUBLIC_DIRECTORY/);
+  }
 });
 
 test('the real Web host records only future attempts in one session and keeps its HTTP trace redacted', async t => {
@@ -89,7 +91,10 @@ test('the real Web host records only future attempts in one session and keeps it
     assert.ok(Object.values(unpack(host.output).local).every(r => r.inputs === undefined));
     const all = JSON.stringify(unpack(host.output));
     for (const s of [authToken, 'local-fixture-key', 'SIBLING_SOURCE', 'PRIOR_TO_OPT_IN']) assert.ok(!all.includes(s));
-    assert.equal(readdirSync(dirname(host.output)).length, 3);
+    const files = readdirSync(dirname(host.output));
+    assert.equal(files.filter(f => f.endsWith('.jsonl')).length, 2);
+    assert.ok(files.includes('recording.meta'));
+    assert.ok(!files.some(f => f.endsWith('.tmp')));
     const response = await app.app.inject({ method: 'GET', url: '/api/sessions/' + sessionId + '/trace/export',
       headers: { host: '127.0.0.1:4317', authorization: 'Bearer ' + authToken } });
     assert.equal(response.statusCode, 200);
@@ -117,4 +122,66 @@ test('the real Web host records only future attempts in one session and keeps it
     assert.doesNotMatch(JSON.stringify(trace), /ACTIVE_ONE|ACTIVE_TWO|SIBLING_SOURCE|PRIOR_TO_OPT_IN|ACTIVE_THREE/);
     assert.ok(logs.some(s => s.includes('历史内容')));
   } finally { await app2.close(); }
+});
+
+test('a newly created Web session can inspect an ask_user proposal while the application still awaits an answer', async t => {
+  const root = sandbox(t), dataDir = join(root, 'data'), workspace = join(root, 'ws');
+  mkdirSync(workspace);
+  const sessionId = randomUUID(), logs = [];
+  let calls = 0;
+  const tool = { id: 'fixture-question', type: 'function', index: 0, function: { name: 'ask_user',
+    arguments: JSON.stringify({ questions: [{ id: 'decision', question: 'WHICH-PRIVATE-ITEM?', options: [] }] }) } };
+  const provider = createDeepSeekProvider({
+    apiKey: 'private-fixture-key', baseURL: 'https://example.invalid', maxRetries: 0,
+    fetch: async () => {
+      const first = ++calls === 1;
+      const delta = first ? { tool_calls: [tool] } : { content: 'Acknowledged' };
+      const parts = [
+        { choices: [{ index: 0, delta: { reasoning_content: first ? 'WAITING-PRIVATE' : 'FINISHED-PRIVATE' } }] },
+        { choices: [{ index: 0, delta, finish_reason: first ? 'tool_calls' : 'stop' }] },
+        { choices: [], usage: { prompt_tokens: 20, completion_tokens: 6, total_tokens: 26 } },
+      ];
+      return new Response(parts.map(r => 'data: ' + JSON.stringify(r) + '\n\n').join('') + 'data: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const host = recording({ sessionId, includeInputs: true, log: m => logs.push(m) });
+  const app = await createApplication({ dataDir, workspace, webRoot: root, environment: {}, authToken: 'fixture-token',
+    localRecording: host.open(dataDir, root), providerFactory: () => provider,
+    instructions: { userInstructionFiles: [], userSkillDirectories: [] } });
+  const stop = host.watch(app.service);
+  try {
+    await app.service.createSession({ sessionId, title: 'new fixture' });
+    await app.service.submit({ sessionId, text: 'collect input', requestId: randomUUID() });
+    for (let i = 0; i < 500; i++) {
+      if (app.service.questions.listPending(sessionId).length && existsSync(host.output)) break;
+      await delay(10);
+    }
+    const [question] = app.service.questions.listPending(sessionId);
+    assert.ok(question && existsSync(host.output), logs.join('\n'));
+    assert.equal(calls, 1);
+    assert.notEqual((await app.service.getSession({ sessionId })).activity.kind, 'idle');
+    const waiting = unpack(host.output);
+    const [proposal] = Object.values(waiting.local);
+    assert.equal(proposal.reasoning_content, 'WAITING-PRIVATE');
+    assert.equal(proposal.tools[0].name, 'ask_user');
+    assert.match(proposal.tools[0].arguments, /WHICH-PRIVATE-ITEM/);
+    assert.equal(proposal.inputs[0].source, 'sdk');
+    app.service.questions.resolve(question.questionId,
+      { action: 'answer', answers: [{ id: 'decision', selected: [], customText: 'USER-PRIVATE-REPLY' }] });
+    for (let i = 0; i < 500; i++) {
+      if ((await app.service.getSession({ sessionId })).activity.kind === 'idle') break;
+      await delay(10);
+    }
+    await stop();
+    const finished = unpack(host.output);
+    assert.equal(calls, 2);
+    assert.equal(Object.values(finished.local).at(-1).reasoning_content, 'FINISHED-PRIVATE');
+    assert.ok(Object.values(finished.local).at(-1).inputs[0].body.includes('USER-PRIVATE-REPLY'));
+    assert.doesNotMatch(JSON.stringify(waiting), /FINISHED-PRIVATE|USER-PRIVATE-REPLY/);
+    assert.doesNotMatch(JSON.stringify([finished.data, logs]), /WAITING-PRIVATE|FINISHED-PRIVATE|WHICH-PRIVATE|USER-PRIVATE|fixture-key|fixture-token/);
+  } finally {
+    await stop();
+    await app.close();
+  }
 });
