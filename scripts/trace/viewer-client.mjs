@@ -60,7 +60,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     summary_conflicts_with_denial: '摘要成功提示与拒签冲突', summary_size_inconsistent: '压缩估算不符',
     provider_missing_arguments: '工具流没有参数', provider_incomplete_arguments: '工具参数残缺',
     reasoning_only_limit: '输出额度全部用于推理', incomplete_summary: '摘要生成中断',
-    output_limit: '输出达到上限', projected_overflow_blocked: '超预算输入已拦截', projected_overflow_sent: '超预算输入已发送',
+    output_limit: '输出达到上限', projected_overflow_blocked: '预算检查要求拒绝', projected_overflow_sent: '超预算投影已到 SDK 派发',
     unconfirmed_execution: '执行结果未知', changed_before_throw: '抛错前已改动文件',
     longer_wait_than_execution: '执行后等待较长', usage_conflict: '用量不一致', missing_usage: '缺少用量',
     unlinked_child: '子调用缺父项', parent_succeeded_child_error: '父工具成功，子调用失败',
@@ -610,7 +610,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     function point(label, item) {
       const action = report.actions.find(a => a.seq === item.seq && a.call === item.call);
       return line(label, row(qLink(item.q), action ? actionLink(action) : link(item.seq),
-        tag(item.kind === 'denied' ? '审批拒绝' : item.kind === 'validate' ? '校验阶段拦截' : '准备阶段拦截', 'amber'), link(item.decision), '回执', link(item.receipt)));
+        tag(item.kind === 'denied' ? '审批拒绝' : item.kind === 'validate' ? '校验阶段拦截' : '准备阶段拦截', 'amber'), link(item.decision), '回执', link(item.receipt),
+        item.confirmed !== item.receipt ? row('确认未启动', link(item.confirmed)) : null));
     }
     return box('两次写入请求都被拦截',
       row('同一轮任务', tag('write_file'), tag('原始参数版本一致'), tag(short(r.version))),
@@ -900,6 +901,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       summary_new_tool_line: '生成的摘要含原输入没有的工具调用整行。该行不能作为实际执行的证据。',
       summary_conflicts_with_denial: '关联提案被拒绝。即使文字像成功回执，也要查执行器和版本变化。',
       summary_transcript_syntax: '摘要里的角色或工具样式行属于模型生成内容，需回到原始事件交叉核验。',
+      projected_overflow_blocked: '预算检查明确给出拒绝决定。是否真的拦住了发送，需另查模型请求和派发记录。',
+      projected_overflow_sent: '同一步的超预算估算之后出现 SDK 派发。仍可被本地门禁阻止，实际输入大小和远端接收需要另查。',
+      interrupted_attempt: '恢复时仍缺少这次尝试的结束记录。可回查恢复前的派发和最后一次观察。无法据此推断远端是否完成或收费。',
       longer_wait_than_execution: '返回至入账超过 30 ms 且超过执行时间的两倍。可检查同批次工具及后处理。',
       unconfirmed_execution: '已进入执行器，但当前尚无返回记录。中断不代表没有副作用。',
       changed_before_throw: '执行报错前已观察到文件变化。再次执行前应核实文件当前版本。',
@@ -907,12 +911,15 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       denied_arguments_retained: '检查工具动作中的后续位置。拒签会阻止执行，原提案仍可能随对话历史或压缩材料继续传递。',
       denied_argument_only: '标记在这次投影中的唯一可核查位置是被拒提案的参数。它不能证明执行过。',
     };
+    const followup = x.evidence.filter(n => n > x.seq);
     return [title('线索  /  #' + x.seq, tr(x.code)), p(notes[x.code] ?? '这条规则只用于定位，请结合上下游事件核验。'),
       ...(x.code === 'batch_reread_after_cut' ? report.rereads.filter(r => r.trigger === x.seq).map(rereadView) : []),
       ...(x.code === 'reads_after_verified_write' ? report.revisits.filter(r => r.trigger === x.seq).map(revisitView) : []),
-      ...(x.code === 'same_write_blocked_twice' ? report.blockedWrites.filter(r => r.after.receipt === x.seq).map(blockedWriteView) : []),
+      ...(x.code === 'same_write_blocked_twice' ? report.blockedWrites.filter(r => r.trigger === x.seq).map(blockedWriteView) : []),
       ...(x.code === 'memory_change_with_history' ? report.shifts.filter(s => s.wire === x.seq).map(shiftView) : []),
-      row(link(x.seq), ...x.evidence.map(link)), rowData ? associations(rowData) : null, raw(x),
+      line('当时可查', row(link(x.seq), ...x.evidence.filter(n => n < x.seq).map(link))),
+      followup.length ? line('后续关联', row(...followup.map(link))) : null,
+      rowData ? associations(rowData) : null, raw(x),
       rowData ? box('触发事件', e('pre', 'raw', JSON.stringify(rowData.fields, null, 2))) : null];
   }
   function runOverview() {

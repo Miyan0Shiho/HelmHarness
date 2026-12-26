@@ -590,7 +590,9 @@ test('a hook start alone cannot imply permission, and a different guard cannot f
   assert.equal(facts.hooks[0].end, null);
   assert.equal(facts.actions[0].execution, 'unknown');
   assert.deepEqual(diagnose(b, end.traceSeq).anomalies.map(a => a.code), ['hook_store_failure']);
-  assert.ok(diagnose(b).anomalies.some(a => a.code === 'pre_hook_error_continued'));
+  const alert = diagnose(b).anomalies.find(a => a.code === 'pre_hook_error_continued');
+  assert.equal(alert.seq, decision.traceSeq);
+  assert.ok(alert.evidence.includes(end.traceSeq));
   end.fields.call = 'other';
   assert.deepEqual(diagnose(b).anomalies.map(a => a.code), ['hook_unconfirmed', 'hook_store_failure']);
   assert.equal(diagnose(b).hooks.length, 2);
@@ -747,6 +749,76 @@ test('archive cursor and seal span nonconsecutive sequences and reject incomplet
     await assert.rejects(collectTraceArchive({ ...data.overview, rows: 5 }, part));
     await assert.rejects(collectTraceArchive(data.overview, part, AbortSignal.abort()));
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a file change, throw and long post-process interval become knowable at three different locations', () => {
+  const b = sample(Array(6).fill(miss), []);
+  const [proposal, start, change, end, receipt, delivered] = b.events;
+  const call = ref(120), tool = 'write_file';
+  proposal.kind = 'journal.link';
+  proposal.fields = { type: 'message.assistant', calls: [{ call, tool, arguments: miss }] };
+  start.kind = 'tool.executing';
+  start.fields = { call, tool, path: miss };
+  change.kind = 'tool.effect';
+  change.fields = { call, tool, stage: 'changed', path: miss, afterVersion: ref(121), bytes: 10 };
+  end.kind = 'tool.returned';
+  end.fields = { call, tool, outcome: 'threw', elapsedMs: 4 };
+  receipt.kind = 'journal.link';
+  receipt.fields = { call, tool, type: 'tool.finished', error: true };
+  delivered.kind = 'tool.decision';
+  delivered.fields = { call, tool, stage: 'delivery', started: true, returnToJournalMs: 75 };
+  const at = (seq, code) => diagnose(b, seq).anomalies.find(x => x.code === code);
+  const failure = 'changed_before_throw', delay = 'longer_wait_than_execution';
+  assert.equal(at(change.traceSeq, failure), undefined);
+  const thrown = at(end.traceSeq, failure);
+  assert.equal(thrown.seq, end.traceSeq);
+  assert.ok(thrown.evidence.includes(change.traceSeq));
+  assert.equal(at(receipt.traceSeq, delay), undefined);
+  assert.equal(at(delivered.traceSeq, delay).seq, delivered.traceSeq);
+  delete end.fields.elapsedMs;
+  assert.equal(at(delivered.traceSeq, delay), undefined);
+  // An effect observed only after the error cannot prove the earlier order.
+  [change.kind, end.kind] = [end.kind, change.kind];
+  [change.fields, end.fields] = [end.fields, change.fields];
+  assert.equal(at(delivered.traceSeq, failure), undefined);
+});
+
+test('a missing response is not a restart, and a projection is not a rejection or a dispatch', () => {
+  const b = sample(Array(7).fill(miss), []);
+  const [budget, request, attempt, sent, blocked, header, resume] = b.events;
+  budget.step = request.step;
+  budget.kind = 'context.budget';
+  budget.fields = { stage: 'after', projectedInput: 20, availableInputTokens: 10 };
+  for (const e of [attempt, sent, blocked, header]) {
+    e.modelCallId = request.modelCallId;
+    e.attemptId = ref(101);
+    if (e !== attempt) e.dispatchId = ref(100);
+  }
+  attempt.kind = 'provider.attempted';
+  sent.kind = 'transport.dispatched';
+  sent.fields.format = 'chat_completions';
+  blocked.kind = 'transport.blocked';
+  blocked.fields = { reason: 'request_limit' };
+  header.kind = 'transport.headers';
+  header.fields = { status: 200 };
+  resume.kind = 'session.resume';
+  resume.fields = { reason: 'startup_recovery' };
+  const flags = (event, code) => diagnose(b, event.traceSeq).anomalies.filter(x => x.code === code).map(x => x.seq);
+  assert.deepEqual(flags(budget, 'projected_overflow_blocked'), []);
+  assert.deepEqual(flags(request, 'projected_overflow_sent'), []);
+  assert.deepEqual(flags(attempt, 'projected_overflow_sent'), []);
+  assert.deepEqual(flags(sent, 'projected_overflow_sent'), [sent.traceSeq]);
+  assert.deepEqual(flags(blocked, 'local_block'), [blocked.traceSeq]);
+  assert.deepEqual(flags(blocked, 'conflicting_block'), []);
+  assert.deepEqual(flags(header, 'conflicting_block'), [header.traceSeq]);
+  assert.deepEqual(flags(header, 'interrupted_attempt'), []);
+  assert.deepEqual(flags(resume, 'interrupted_attempt'), [resume.traceSeq]);
+  budget.fields.action = 'reject';
+  assert.deepEqual(flags(budget, 'projected_overflow_blocked'), [budget.traceSeq]);
+  assert.deepEqual(flags(sent, 'projected_overflow_blocked'), [budget.traceSeq]);
+  assert.deepEqual(flags(sent, 'projected_overflow_sent'), [sent.traceSeq]);
+  resume.runId = ref(127);
+  assert.deepEqual(flags(resume, 'interrupted_attempt'), []);
 });
 
 test('capture time requires a matching delivery, never exceeds its parent and does not rewrite old events', () => {

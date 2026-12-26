@@ -1174,7 +1174,13 @@ function repeatedBlockedWrites(actions, requests, events) {
       kind = denied ? 'denied' : 'prepare';
     }
     if (!(a.seq < decision && decision < a.observedAt)) continue;
-    const detail = { q: a.originQ, call: a.call, seq: a.seq, decision, kind, receipt: a.observedAt };
+    // An error receipt alone cannot establish that a rejected proposal
+    // never reached the executor. For non-human rejections that fact
+    // arrives with the delivery marker, normally one event later.
+    const delivered = a.decisions.filter(d => d.stage === 'delivery');
+    if (delivered.length > 1 || (!denied && delivered.length !== 1)) continue;
+    const confirmed = denied ? a.observedAt : Math.max(delivered[0].seq, a.observedAt);
+    const detail = { q: a.originQ, call: a.call, seq: a.seq, decision, kind, receipt: a.observedAt, confirmed };
     const id = key(a.run, a.proposedVersion), prior = seen.get(id);
     const q = requests[a.originQ - 1];
     if (prior && prior.call !== a.call && prior.receipt < q?.seq && q.seq < a.seq
@@ -1184,7 +1190,7 @@ function repeatedBlockedWrites(actions, requests, events) {
         && sameReceipt(x, prior))
         .map(x => ({ q: x.q, wire: x.wire, boundary: x.origin }));
       const { content, ...before } = prior;
-      pairs.push({ before, after: detail, version: a.proposedVersion, direct });
+      pairs.push({ before, after: detail, trigger: Math.max(prior.confirmed, confirmed), version: a.proposedVersion, direct });
     }
     seen.set(id, { ...detail, content: a.content });
   }
@@ -1617,8 +1623,9 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   for (const r of revisits) flag('reads_after_verified_write', r.trigger,
     [r.first, ...r.writes.flatMap(w => [w.change,w.read])]);
   const blockedWrites = repeatedBlockedWrites(actions, requests, events);
-  for (const r of blockedWrites) flag('same_write_blocked_twice', r.after.receipt,
-    [r.before.seq, r.before.decision, r.before.receipt, r.direct[0]?.wire, r.after.seq, r.after.decision]);
+  for (const r of blockedWrites) flag('same_write_blocked_twice', r.trigger,
+    [r.before.seq, r.before.decision, r.before.receipt, r.before.confirmed, r.direct[0]?.wire,
+      r.after.seq, r.after.decision, r.after.receipt].filter(s => s !== r.trigger));
   const rereads = rereadsAfterCuts(events, requests, summaries, actions);
   for (const r of rereads) if (r.items.length >= 2) {
     // Don't reveal a later reread while stepping through the earlier cut.
@@ -1698,11 +1705,20 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     }
   }
   for (const q of requests) for (const attempt of q.tries) {
-    if (attempt.end == null && resume.some(r => r.seq > attempt.seq && eq(r.run, q.run)))
-      flag('interrupted_attempt', attempt.lastObservation ?? attempt.dispatches.at(-1)?.header ?? attempt.seq, [q.seq, attempt.seq]);
+    if (attempt.end != null) continue;
+    const restart = resume.find(r => r.seq > attempt.seq && eq(r.run, q.run));
+    if (restart) flag('interrupted_attempt', restart.seq,
+      [q.seq, attempt.seq, attempt.lastObservation ?? attempt.dispatches.at(-1)?.header]);
   }
   for (const q of requests) for (const attempt of q.tries) for (const d of attempt.dispatches) {
-    if (d.blocked) flag(d.forwarded || d.header ? 'conflicting_block' : 'local_block', d.blocked, [d.seq, d.forwarded, d.header]);
+    if (d.blocked) {
+      const other = [d.forwarded, d.header].filter(n => n != null);
+      if (!other.length) flag('local_block', d.blocked, [d.seq]);
+      else {
+        const trigger = Math.max(d.blocked, Math.min(...other));
+        flag('conflicting_block', trigger, [d.seq, d.blocked, ...other].filter(n => n !== trigger));
+      }
+    }
     const f = d.forwarding;
     if (f && ['changed', 'count_changed'].includes(f.state)) {
       const expected = d.transform === 'workspace_normalized' && f.state === 'changed'
@@ -1713,13 +1729,18 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   }
   for (const b of budgets) if (b.projected > b.available) {
     if (b.stage === 'before' && b.action === 'compact') continue;
-    flag(b.q ? 'projected_overflow_sent' : 'projected_overflow_blocked', b.seq, [requests[b.q - 1]?.seq]);
+    // A request projection is neither a rejection nor evidence of dispatch.
+    // The budget decision and an observed SDK dispatch can even conflict.
+    if (b.action === 'reject') flag('projected_overflow_blocked', b.seq);
+    const answer = requests[b.q - 1];
+    const dispatch = answer?.tries.flatMap(t => t.dispatches).find(d => d.seq > answer.seq);
+    if (dispatch) flag('projected_overflow_sent', dispatch.seq, [b.seq, answer.seq]);
   }
   for (const a of actions) {
     for (const h of a.hooks) {
       if (h.event !== 'PreToolUse' || h.mode !== 'sync' || h.blocked !== false || !['timeout', 'error'].includes(h.outcome)) continue;
       const allowed = a.decisions.find(d => d.stage === 'pre_hook' && d.seq > h.end && d.outcome === 'allow');
-      if (allowed) flag('pre_hook_error_continued', h.end, [h.start, allowed.seq, a.prompted, a.resolved, a.entered, ...a.changes.map(c => c.seq)]);
+      if (allowed) flag('pre_hook_error_continued', allowed.seq, [h.start, h.end, a.prompted, a.resolved, a.entered, ...a.changes.map(c => c.seq)]);
     }
     if (a.child && !a.parentProposal) flag('unlinked_child', a.seq, [a.entered, a.observedAt]);
     if (a.child && a.error === true && a.parentError === false)
@@ -1728,10 +1749,16 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       flag('parent_failed_after_effect', a.parentReceipt, [a.seq, a.resolved, ...a.changes.map(c => c.seq)]);
     if (a.approval === 'denied' && a.entered) flag('denied_but_entered', a.entered, [a.resolved]);
     if (a.deniedCopies?.length) flag('denied_arguments_retained', a.deniedCopies[0].seq, [a.seq, a.resolved]);
-    if (a.execution === 'threw' && a.changes.length) flag('changed_before_throw', a.changes[0].seq, [a.entered, a.returned]);
+    if (a.execution === 'threw' && a.changes.some(c => c.seq < a.returned))
+      flag('changed_before_throw', a.returned, [a.entered, ...a.changes.filter(c => c.seq < a.returned).map(c => c.seq)]);
     if (a.execution === 'no_return') flag('unconfirmed_execution', a.entered, [a.observedAt]);
-    if (a.returnToJournalMs > 30 && a.returnToJournalMs > a.elapsedMs * 2)
-      flag('longer_wait_than_execution', a.returned, [a.entered, a.observedAt]);
+    if (a.returned && a.observedAt > a.returned && a.entered && a.entered < a.returned
+      && Number.isFinite(a.elapsedMs) && a.elapsedMs >= 0 && Number.isFinite(a.returnToJournalMs)
+      && a.returnToJournalMs > 30 && a.returnToJournalMs > a.elapsedMs * 2) {
+      const delivery = a.decisions.filter(d => d.stage === 'delivery');
+      if (delivery.length === 1 && delivery[0].seq > a.observedAt)
+        flag('longer_wait_than_execution', delivery[0].seq, [a.entered, a.returned, a.observedAt]);
+    }
     for (const [stage, choices] of group(a.decisions, d => d.stage)) {
       if (['pre_hook', 'permission', 'prepare'].includes(stage) && choices.length > 1)
         flag('repeated_' + stage, choices[1].seq, choices.map(d => d.seq));
