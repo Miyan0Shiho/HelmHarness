@@ -149,8 +149,36 @@ function historyKey(m) {
   return JSON.stringify([m.role, m.content.version, m.call, (m.calls ?? []).map(c => [c.tool, c.call, c.arguments?.version]),
     (m.blocks ?? []).map(b => [b.type, b.version])]);
 }
-// The history index is reliable only with a complete journal prefix of the declared
-// length and an exact observable match. A unique matching version is weaker evidence.
+// A session recording can begin between two turns. Assign an absolute
+// position only to the captured suffix: two independent budget observations
+// must agree on the size of the missing prefix. Never use a later observation
+// to repair the provenance of an earlier request.
+function windowOrigins(events, after) {
+  const offsets = new Map();
+  if (!Number.isSafeInteger(after) || after <= 0) return offsets;
+  let last = after, journal = 0, count = 0, missing = null, anchor;
+  const trace = events[0]?.traceId;
+  for (const e of events) {
+    if (!trace || e.traceId !== trace || e.traceSeq !== ++last || e.kind === 'capture.gap') break;
+    if (e.kind === 'journal.link') {
+      if (!Number.isSafeInteger(e.journalSeq) || e.journalSeq <= journal) break;
+      journal = e.journalSeq;
+      if (['message.user', 'message.assistant', 'tool.finished'].includes(e.fields.type)) count++;
+    }
+    if (e.kind !== 'context.budget' || e.purpose !== 'answer') continue;
+    const { historyRange: range, historyCandidates: n } = e.fields;
+    if (!Number.isSafeInteger(n) || n <= count || !Array.isArray(range)
+      || range[1] !== n || !Number.isSafeInteger(range[0]) || range[0] < 0 || range[0] > n) break;
+    if (missing === null) {
+      missing = n - count;
+      anchor = { run: e.runId, step: e.step, count };
+    } else if (n - count !== missing) break;
+    else if (count > anchor.count && (anchor.run !== e.runId || anchor.step !== e.step)) offsets.set(e, missing);
+  }
+  return offsets;
+}
+// A full journal or verified suffix supplies the position. A unique version
+// alone is only a candidate. No hidden message is recovered from its text.
 function inputSources(row, index) {
   const v = fields(row);
   const msgs = projectedMessages(row);
@@ -161,6 +189,9 @@ function inputSources(row, index) {
   const budget = fields(b);
   const start = budget.historyRange?.[0];
   const historyCount = budget.historyCandidates;
+  const historyOffset = index.offsets.get(b) ?? 0;
+  const at = n => index.history[n - historyOffset];
+  const windowInfo = historyOffset ? { historyOffset } : {};
   const instructions = index.instructions.findLast(sameStep);
   const hookTail = fields(instructions).hookTail ?? [];
   const prefix = msgs.length - v.messages.length;
@@ -179,7 +210,7 @@ function inputSources(row, index) {
       || batch < 2 || batch > 33 || !summarySlot) return false;
     const calls = new Set();
     for (let i = 0; i < batch; i++) {
-      const s = index.history[read.start + i], observed = msgs[prefix + summarySlot + extra + i];
+      const s = at(read.start + i), observed = msgs[prefix + summarySlot + extra + i];
       if (!observed || s?.runId !== row.runId || !(s.traceSeq < b.traceSeq)
         || !historyKey(observed) || historyKey(observed) !== historyKey(s.fields)) return false;
       if (!i) {
@@ -192,7 +223,18 @@ function inputSources(row, index) {
     }
     return !calls.size;
   };
-  const projected = budget.countProjected === v.messages.length &&
+  const aligned = () => {
+    if (!historyOffset) return true;
+    // Compare the complete intersection with the uncompressed tail. Never
+    // fill an unrecorded prefix from the model's copy of the messages.
+    if (!Number.isSafeInteger(historySize) || historySize < 0 || historySize > msgs.length) return false;
+    for (let i = Math.max(start,historyOffset); i < historyCount; i++) {
+      const s = at(i), m = msgs[prefix + summarySlot + extra + batch + i - start];
+      if (!s || !(s.traceSeq < b.traceSeq) || !m || !historyKey(m) || historyKey(s.fields) !== historyKey(m)) return false;
+    }
+    return true;
+  };
+  const projected = budget.countProjected === v.messages.length && aligned() &&
     (read?.state !== 'carried' || matches()) &&
     positions.every((p,i) => Number.isSafeInteger(p) && p >= carry.start && p < start && (!i || p > positions[i-1])) &&
     prefix + summarySlot + extra + batch + historySize + hookTail.length === msgs.length;
@@ -220,19 +262,19 @@ function inputSources(row, index) {
     if (projected && extra && inBlock >= 0 && inBlock < extra) {
       if (inBlock === 0) return m.role === 'system' && eq(carry.guide, m.content?.version)
         ? point('continuation_guide', b) : point('unknown');
-      const slot = positions[inBlock - 1], original = index.history[slot];
+      const slot = positions[inBlock - 1], original = at(slot);
       if (original?.runId === row.runId && original?.fields.type === 'message.user'
-        && original.traceSeq < b.traceSeq && index.history[historyCount - 1]?.traceSeq < row.traceSeq
-        && !(index.history[historyCount]?.traceSeq < row.traceSeq) && m.role === 'user'
+        && original.traceSeq < b.traceSeq && at(historyCount - 1)?.traceSeq < row.traceSeq
+        && !(at(historyCount)?.traceSeq < row.traceSeq) && m.role === 'user'
         && historyKey(m) && historyKey(m) === historyKey(original.fields)) {
-        return point('current_user', original, { history: slot, budget: seq(b) });
+        return point('current_user', original, { history: slot, budget: seq(b), ...windowInfo });
       }
       return point('unknown');
     }
     const relative = inBlock - extra - batch;
-    if (projected && relative < 0 && relative >= -batch && !(index.history[historyCount]?.traceSeq < row.traceSeq)) {
+    if (projected && relative < 0 && relative >= -batch && !(at(historyCount)?.traceSeq < row.traceSeq)) {
       const slot = start + relative;
-      return point('journal_position', index.history[slot], { history: slot, budget: seq(b), recentRead: true });
+      return point('journal_position', at(slot), { history: slot, budget: seq(b), recentRead: true, ...windowInfo });
     }
     if (projected && relative >= historySize) {
       return exists(hookTail[relative - historySize], m) ? point('hook_tail', instructions) : point('unknown');
@@ -240,11 +282,12 @@ function inputSources(row, index) {
     const key = historyKey(m);
     const candidates = index.byVersion.get(key) ?? [];
     if (projected && relative >= 0 && relative < historySize &&
-        index.history[historyCount - 1]?.traceSeq < row.traceSeq && !(index.history[historyCount]?.traceSeq < row.traceSeq)) {
+        at(historyCount - 1)?.traceSeq < row.traceSeq && !(at(historyCount)?.traceSeq < row.traceSeq)) {
       const slot = start + relative;
-      const expected = index.history[slot];
+      if (slot < historyOffset) return point('outside_recording', undefined, { history: slot, historyOffset });
+      const expected = at(slot);
       if (key && expected && historyKey(expected.fields) === key)
-        return point('journal_position', expected, { history: slot, budget: seq(b) });
+        return point('journal_position', expected, { history: slot, budget: seq(b), ...windowInfo });
     }
     const prior = candidates.filter(c => c.traceSeq < row.traceSeq);
     return prior.length === 1 ? point('unique_version', prior[0])
@@ -435,8 +478,8 @@ function answerReceipt(row, entries) {
   return { ...result, state: changes.length ? 'answer_differs' : 'answer_matched', changes };
 }
 
-function makeRequests(events, reader) {
-  const origins = originIndex(events);
+function makeRequests(events, reader, offsets) {
+  const origins = { ...originIndex(events), offsets };
   const calls = group(events, row => row.modelCallId);
   const attempts = group(events, row => row.attemptId);
   const outputs = [], scans = new Map(), lookup = new Map();
@@ -1305,7 +1348,10 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const ofKind = type => events.filter(e => e.kind === type);
   const business = type => events.filter(e => e.kind === 'journal.link' && e.fields.type === type);
   const boundariesSeen = boundaryRows(events);
-  const { requests, scans, lookup, detached } = makeRequests(boundariesSeen, reader);
+  const suffixOK = partial || !bundle.overview.gaps?.some(g => ['corrupt','dropped','unavailable','unsupported'].includes(g));
+  const after = suffixOK && bundle.manifest.scope === 'session' ? bundle.manifest.range?.after : null;
+  const offsets = windowOrigins(events, after);
+  const { requests, scans, lookup, detached } = makeRequests(boundariesSeen, reader, offsets);
   const hooks = hookRuns(events);
   const actions = actionsOf(events, reader, requests, scans, hooks);
   markDeniedCopies(events, requests, actions);

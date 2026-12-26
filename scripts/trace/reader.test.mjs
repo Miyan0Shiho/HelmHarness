@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { asLines, readExport, sha, verify } from './format.mjs';
 import { diagnose } from './diagnose.mjs';
-import { build, snapshot, page } from './view.mjs';
+import { build, frameWindow, snapshot, page } from './view.mjs';
 
 const ref = n => 'h_' + n.toString(16).padStart(32, '0');
 const catalog = { version: ref(1), markers: [{ label: 'CHECK', chars: 5, literalId: ref(2) }], tags: [] };
@@ -375,6 +375,53 @@ test('identical history versions require a matching position and a complete pref
   const after = diagnose(b).requests[0].inputs;
   assert.deepEqual(after.map(i => i.kind), ['ambiguous', 'ambiguous']);
   assert.deepEqual(after.map(i => i.source), [null, null]);
+});
+
+test('recording a running session aligns only its contiguous history suffix after two independent counts', () => {
+  function data() {
+    const b = sample([hit, hit, hit, hit, hit, hit]);
+    const [u, b1, q1, v, b2, q2] = b.events;
+    b.manifest.through = b.overview.through = 16;
+    b.manifest.range = { after: 10, target: 56, next: 16 };
+    b.overview.gaps = ['window'];
+    for (const [i, e] of b.events.entries()) { e.traceSeq = 11 + i; e.step = i < 3 ? 0 : 1; }
+    for (const [i, e] of [u,v].entries()) {
+      e.kind = 'journal.link';
+      e.journalSeq = 12 + i;
+      e.fields = { type: 'message.user', role: 'user', content: hit };
+    }
+    for (const [i, e] of [b1,b2].entries()) {
+      e.kind = 'context.budget';
+      e.fields = { stage: 'before', historyRange: [0,3 + i], historyCandidates: 3 + i, countProjected: 3 + i };
+    }
+    for (const [i, e] of [q1,q2].entries())
+      e.fields = { messages: Array.from({ length: 3 + i }, () => ({ role: 'user', content: hit })) };
+    return b;
+  }
+  const b = data();
+  const first = diagnose(b, 13).requests[0];
+  const [again, second] = diagnose(b).requests;
+  assert.deepEqual(first.inputs, again.inputs);
+  assert(!first.inputs.some(i => i.kind === 'journal_position'));
+  assert.deepEqual(second.inputs.map(i => i.kind), ['outside_recording','outside_recording','journal_position','journal_position']);
+  assert.deepEqual(second.inputs.slice(2).map(i => [i.source,i.history,i.historyOffset]), [[11,2,2],[14,3,2]]);
+  assert.deepEqual(second.inputs.slice(0,2).map(i => i.source),[null,null]);
+  const cropped = frameWindow(b, 16).data;
+  assert.deepEqual(cropped.manifest.range, { after: 10 });
+  assert.deepEqual(diagnose(cropped).requests[1].inputs,second.inputs);
+  for (const mutate of [
+    b => { delete b.manifest.range; }, b => { b.manifest.scope = 'run'; },
+    b => { b.overview.gaps.push('corrupt'); },
+    b => { b.events[1].fields.historyCandidates = 4; },
+    b => { b.events[4].fields.historyRange[1] = 5; },
+    b => { b.events[3].journalSeq = 12; }, b => { b.events[0].traceSeq = 9; },
+    b => { b.events[3].traceId = ref(99); }, b => { b.events[3].kind = 'capture.gap'; },
+    b => { b.events[5].fields.messages[2].content = miss; },
+    b => { b.events[4].step = b.events[5].step = 0; },
+  ]) {
+    const changed = data(); mutate(changed);
+    assert.ok(!diagnose(changed).requests.at(-1).inputs.some(i => i.kind === 'journal_position'));
+  }
 });
 
 test('approval wall time, restart gaps and unfinished runs cannot be charged as active work', () => {

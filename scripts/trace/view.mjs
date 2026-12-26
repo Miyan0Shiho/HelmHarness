@@ -41,11 +41,14 @@ export function snapshot(bundle, limit) {
 export function frameWindow(bundle, through, after = 0) {
   const full = bundle.manifest.through;
   const restricted = through < full || after > 0;
+  // Only the lower boundary is safe to keep in a physical prefix.
+  const start = after || bundle.manifest.range?.after;
   const rows = bundle.events.filter(r => r.traceSeq > after && r.traceSeq <= through);
   const ids = referenceSet(rows);
   return { through, restricted, data: {
     // A single sentinel keeps the analyser in prefix mode without disclosing the future waterline.
-    manifest: { through: restricted ? through + 1 : full, scope: bundle.manifest.scope },
+    manifest: { through: restricted ? through + 1 : full, scope: bundle.manifest.scope,
+      ...(Number.isSafeInteger(start) && start > 0 ? { range: { after: start } } : {}) },
     overview: restricted ? {} : bundle.overview,
     events: rows, evidence: bundle.evidence.filter(item => ids.has(item.version)),
   } };

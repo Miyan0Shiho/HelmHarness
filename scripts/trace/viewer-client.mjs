@@ -107,7 +107,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     'session.opened': '会话开始', 'session.resume': '重启恢复', 'request.duplicate': '重复提交', 'control.changed': '控制状态',
     forwarded_input_changed: '转发输入变化，原因未记录', forwarding_conflict: '转发声明与实测不符',
     sdk_message_count_changed: 'SDK 消息条数变化', instruction_render: '运行指令', request_instructions: '请求指令',
-    summary_segment: '摘要分段', journal_position: '历史位置和版本一致', summary_slot: '仅知摘要位置',
+    summary_segment: '摘要分段', journal_position: '历史位置和版本一致', outside_recording: '早于本次录制', summary_slot: '仅知摘要位置',
     continuation_guide: '继续当前任务的提示', current_user: '本次任务的原始用户指令',
     summary_envelope: '已安装摘要与封装版本一致', hook_tail: 'Hook 附加', unique_version: '唯一匹配版本',
     ambiguous: '多个匹配版本', same_observed: '可比字段相符', normalized: '空白格式转换',
@@ -662,7 +662,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         p('这里只显示已审标记与已授权摘录。标记出现不能证明模型采纳了它。'),
         details('逐条追溯投影来源', ...q.inputs.map(m =>
           line('消息 ' + (m.position + 1), row(tag(tr(m.role)), tr(m.kind), m.recentRead ? tag('压缩后带回') : null, m.source ? link(m.source) : null,
-            m.journal ? tag('J' + m.journal) : null, m.envelope ? row('系统消息', link(m.envelope)) : null,
+            m.journal ? tag('J' + m.journal) : null,
+            m.historyOffset && m.kind !== 'outside_recording' ? tag('仅核对录制内后缀 · 前 ' + fmt(m.historyOffset) + ' 条未录') : null, m.envelope ? row('系统消息', link(m.envelope)) : null,
             m.budget ? row('预算', link(m.budget)) : null))),
           p('历史位置匹配要求消息角色、正文、调用和内容块版本一致。唯一版本仅为候选。私有推理未参与版本比较。')),
         details('按记录顺序看描述符与摘录', ...detailsOfMessages)),
