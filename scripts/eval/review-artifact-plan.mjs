@@ -1,14 +1,14 @@
 /** One new, isolated reading of explicit public study snapshots. No ambient client or filesystem. */
-import { createArtifactReview } from '../../packages/runtime/dist/index.js';
+import { createArtifactDerivation, createArtifactReview } from '../../packages/runtime/dist/index.js';
 import { safeInput } from './review-session.mjs';
 
 // JSON transport escapes the line-framed prompt a second time. Bound the actual body independently.
-export function artifactPlan(input) {
-  const review = createArtifactReview(input);
+export function artifactPlan(input, deriveFormat) {
+  const review = deriveFormat === undefined ? createArtifactReview(input) : createArtifactDerivation(input, deriveFormat);
   const projected = review.request();
   if (!projected || !safeInput(projected)) throw new Error('Unavailable review material.');
   const plan = Object.freeze({
-    id: 'review-artifact', files: Object.freeze({}), outputs: Object.freeze([]),
+    id: deriveFormat === undefined ? 'review-artifact' : 'derive-artifact', files: Object.freeze({}), outputs: Object.freeze([]),
     stages: Object.freeze([Object.freeze({ text: projected.user, writes: Object.freeze([]) })]),
     systemPrompt: projected.instructions,
     // runStudy accepts a nonempty upper bound. Empty path grants remove the last tool.

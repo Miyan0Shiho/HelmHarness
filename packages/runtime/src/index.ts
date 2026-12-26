@@ -108,9 +108,10 @@ export {
 export type { Clock, IdFactory } from './ports/clock.js';
 export { systemClock, systemIds } from './ports/clock.js';
 
-export { createArtifactReview } from './context/artifact-review.js';
+export type { ArtifactFormat, DifferenceLocation, DraftComparison } from './context/derived-diff.js';
+export { createArtifactDerivation, createArtifactReview } from './context/artifact-review.js';
 export type {
-  ArtifactReview, ArtifactReviewInput, ReviewDocument, ReviewFinding, ReviewInspection, ReviewVersion,
+  ArtifactDerivation, ArtifactReview, ArtifactReviewInput, ReviewDocument, ReviewFinding, ReviewInspection, ReviewVersion,
 } from './context/artifact-review.js';
 export { ReadIndex } from './context/read-index.js';
 export type { ReadEvidence, EvidenceSource } from './context/read-index.js';

@@ -60,3 +60,26 @@ test('rejects private-looking and unapproved input before preparing a review', (
   assert.throws(() => artifactPlan({ ...input(), task:'read token.txt' }), /Unavailable/);
   assert.throws(() => artifactPlan({ ...input(), authorize:() => false }), /Unavailable/);
 });
+
+test('a fresh drafting session never sends a copy of the candidate, two local variants share the same wire input', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'hh-draft-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const trial = n => artifactPlan({ ...input(), task:'Write bill.csv.',
+    artifact:{ label:'bill.csv', text:'unit,price\nbook,' + n + '\n' } }, 'csv');
+  const original = trial(23), bad = trial(32);
+  assert.deepEqual(original.plan, bad.plan);
+  const gate = offlineGate(original.plan, [['unit,price\nbook,23\n']]);
+  let observed = false;
+  gate.preflight = (meta, body) => {
+    observed = original.permits(meta,body) && bad.permits(meta,body)
+      && !/book,23|book,32|unit,price/.test(body);
+    return observed;
+  };
+  const result = await runStudy(original.plan, join(root,'session'), gate);
+  assert.equal(observed,true);
+  assert.equal(result.calls,1);
+  assert.equal(result.phases[0].status,'completed');
+  const reply = { content:result.phases[0].finalText, toolCalls:[], finishReason:'stop' };
+  assert.equal(original.inspect(reply).status,'same');
+  assert.deepEqual(bad.inspect(reply),{ status:'different', differences:1, locations:[{ record:2,column:2 }] });
+});
