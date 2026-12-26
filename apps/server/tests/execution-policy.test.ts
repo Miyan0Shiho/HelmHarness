@@ -20,6 +20,20 @@ test('ambient execution environment is an allowlist and every credential-like na
   assert.equal(explicit.NODE_OPTIONS, undefined);
 });
 
+test('Windows folds Path into one PATH and filters mixed-case loaders without changing explicit custom names', () => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  assert.ok(original);
+  try {
+    Object.defineProperty(process, 'platform', { ...original, value: 'win32' });
+    const source = { Path: 'host-tools', Node_Options: '--inspect', Bash_Env: 'startup.sh', userValue: 'explicit' };
+    assert.deepEqual(executionEnvironment(source), { PATH: 'host-tools' });
+    assert.deepEqual(executionEnvironment(source, true), { PATH: 'host-tools', userValue: 'explicit' });
+    assert.deepEqual(executionEnvironment({ ...source, PATH: 'override' }), { PATH: 'override' });
+    assert.deepEqual(executionEnvironment({ PATH: 'override', ...source }), { PATH: 'override' });
+    assert.equal(source.Path, 'host-tools');
+  } finally { Object.defineProperty(process, 'platform', original); }
+});
+
 test('shell and background process never inherit server secrets or arbitrary ambient variables', async () => {
   const { workspace } = createTestWorkspace();
   const keys = ['HELMHARNESS_EXECUTION_CANARY', 'HELMHARNESS_CUSTOM_API_KEY'];
@@ -43,6 +57,14 @@ test('shell and background process never inherit server secrets or arbitrary amb
   }
 });
 
+test('the launcher rejects sibling directories using the native separator before starting a process', () => {
+  const { workspace, protectedDir } = createTestWorkspace();
+  assert.throws(() => launchExecution({
+    command: 'exit 0', cwd: protectedDir, shellPath: '/bin/sh', environment: {},
+    policy: snapshotExecutionPolicy(workspace),
+  }), /cwd escapes the policy workspace/u);
+});
+
 test('unsupported OS sandbox fails closed before spawning, including full-access with network off', () => {
   const { workspace } = createTestWorkspace();
   const marker = join(workspace, 'must-not-exist');
@@ -50,6 +72,8 @@ test('unsupported OS sandbox fails closed before spawning, including full-access
     snapshotExecutionPolicy(workspace, { mode: 'read-only', network: 'off' }),
     snapshotExecutionPolicy(workspace, { mode: 'workspace-write', network: 'off' }),
     snapshotExecutionPolicy(workspace, { mode: 'full-access', network: 'off' }),
+    snapshotExecutionPolicy(workspace, { mode: 'full-access', network: 'on' }),
+    snapshotExecutionPolicy(workspace, undefined, [join(workspace, '.helmharness')]),
   ];
   const original = Object.getOwnPropertyDescriptor(process, 'platform');
   assert.ok(original);

@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, globSync, lstatSync, openSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, sep } from 'node:path';
 import { ToolInputError } from '@helmharness/runtime';
 import type { PathGuard } from './path-guard.ts';
 
@@ -62,14 +62,14 @@ export function assertGlobPattern(pattern: string): void {
   if (pattern.length > 4096) throw new ToolInputError('Glob pattern is too long.', ['pattern']);
   if (pattern.includes('\0')) throw new ToolInputError('Glob pattern must not contain NUL bytes.', ['pattern']);
   if (isAbsolute(pattern)) throw new ToolInputError('Glob pattern must be relative.', ['pattern']);
-  const segments = pattern.split('/');
+  const segments = pattern.replaceAll(sep, '/').split('/');
   if (segments.some(segment => segment === '..')) {
     throw new ToolInputError('Glob pattern must not escape the search root.', ['pattern']);
   }
 }
 
 function excluded(relative: string): boolean {
-  return relative.split('/').some(segment => EXCLUDED_SEGMENTS.has(segment));
+  return relative.replaceAll(sep, '/').split('/').some(segment => EXCLUDED_SEGMENTS.has(segment));
 }
 
 function safeGlob(base: string, pattern: string): string[] {
@@ -95,7 +95,7 @@ export function globWorkspace(
   for (const relative of candidates) {
     if (relative.length === 0 || excluded(relative)) continue;
     const absolute = join(base, relative);
-    if (guard.isProtected(absolute)) continue;
+    if (!guard.contains(absolute) || guard.isProtected(absolute)) continue;
     let directory = false;
     try {
       const info = lstatSync(absolute);
@@ -170,7 +170,7 @@ function candidateFiles(guard: PathGuard, base: string, isFile: boolean, include
     if (relative.length === 0 || excluded(relative)) continue;
     if (included !== null && !included.has(relative)) continue;
     const absolute = join(base, relative);
-    if (guard.isProtected(absolute)) continue;
+    if (!guard.contains(absolute) || guard.isProtected(absolute)) continue;
     let info;
     try {
       info = lstatSync(absolute);

@@ -133,8 +133,8 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     return new PathGuard(cwd, this.#protectedPaths);
   }
 
-  #mergeWorkerOptions(extra?: WorkerCallOptions): WorkerCallOptions {
-    return { ...this.#workerOptions, ...extra };
+  #mergeWorkerOptions(extra?: WorkerCallOptions, workspace?: string): WorkerCallOptions {
+    return { ...this.#workerOptions, ...extra, ...(workspace ? { workspace } : {}) };
   }
 
   async probeDependencies(options?: WorkerCallOptions): Promise<DependencyProbe> {
@@ -290,7 +290,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     const target = this.resolveReadableTarget(input);
     const data = await runDocWorker<Record<string, unknown>>(
       { op: 'inspect', path: target.absolutePath, format: target.format },
-      this.#mergeWorkerOptions(input.workerOptions),
+      this.#mergeWorkerOptions(input.workerOptions, input.cwd),
     );
     return { target: target.displayName, ...data };
   }
@@ -323,7 +323,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
         ...(input.ocr === undefined ? {} : { ocr: input.ocr }),
         ...(input.extractTables === undefined ? {} : { extractTables: input.extractTables }),
       },
-      this.#mergeWorkerOptions(input.workerOptions),
+      this.#mergeWorkerOptions(input.workerOptions, input.cwd),
     );
     return { target: target.displayName, ...data };
   }
@@ -362,7 +362,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
         ...(sourceAbsolute === undefined ? {} : { sourcePath: sourceAbsolute }),
         spec: input.spec ?? {},
       },
-      this.#mergeWorkerOptions(input.workerOptions),
+      this.#mergeWorkerOptions(input.workerOptions, input.cwd),
     );
 
     const artifact = await this.registerArtifact({
@@ -411,7 +411,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
         outputPath: out.absolutePath,
         spec: input.spec,
       },
-      this.#mergeWorkerOptions(input.workerOptions),
+      this.#mergeWorkerOptions(input.workerOptions, input.cwd),
     );
 
     const artifact = await this.registerArtifact({
@@ -450,7 +450,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     try {
       result = await runDocWorker<Record<string, unknown>>(
         { op: 'compile_latex', texPath: src.absolutePath, outDir: compileDir, engine: input.engine ?? 'pdflatex' },
-        this.#mergeWorkerOptions(input.workerOptions),
+        this.#mergeWorkerOptions(input.workerOptions, input.cwd),
       );
       const producedPdf = String(result['pdfPath']);
       mkdirSync(resolve(out.absolutePath, '..'), { recursive: true });
@@ -516,7 +516,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       try {
         const rendered = await runDocWorker<{ previewPages?: string[]; pdfPath?: string | null }>(
           { op: 'render_preview', path: canonical, outDir: previewDir, maxPages: 5 },
-          this.#mergeWorkerOptions(input.workerOptions),
+          this.#mergeWorkerOptions(input.workerOptions, input.cwd),
         );
         previewPages = rendered.previewPages ?? [];
         previewPdfPath = rendered.pdfPath ?? previewPdfPath;

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { ToolInputError } from '@helmharness/runtime';
 import { createLocalTools } from '../src/tools/local-tools.ts';
+import { hostGit } from '../src/execution/host-process.ts';
 import {
   callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, waitUntil, waitUntilDead,
 } from './tool-harness.ts';
@@ -12,6 +13,14 @@ afterEach(() => cleanupTestWorkspaces());
 
 function lines(...values: string[]): string {
   return values.join('\n') + '\n';
+}
+
+// The host-only gitPath override receives "apply" as its first argument.
+// Run a real Node child with that script name so its PID and cancellation
+// semantics are native on every platform, without a shebang or cmd shim.
+function fixtureGit(workspace: string, script: string): string {
+  writeFileSync(join(workspace, 'apply'), script);
+  return process.execPath;
 }
 
 test('apply_patch updates and adds multiple files in one patch', async () => {
@@ -39,6 +48,17 @@ test('apply_patch updates and adds multiple files in one patch', async () => {
   assert.match(result.content, /added new\.txt/);
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\nTWO\n');
   assert.equal(readFileSync(join(workspace, 'new.txt'), 'utf8'), 'created\n');
+});
+
+test('apply_patch preserves explicit CRLF and never treats a workspace file as the host Git executable', async () => {
+  const { workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'git.exe'), 'not an executable');
+  writeFileSync(join(workspace, 'a.txt'), 'one\r\ntwo\r\n');
+  const registry = createLocalTools({ workspace });
+  const patch = lines('--- a/a.txt', '+++ b/a.txt', '@@ -1,2 +1,2 @@', ' one\r', '-two\r', '+TWO\r');
+  const result = await callTool(registry, 'apply_patch', { patch });
+  assert.equal(result.isError, false, result.content);
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\r\nTWO\r\n');
 });
 
 test('apply_patch parses removed lines that start with -- inside a hunk', async () => {
@@ -81,15 +101,17 @@ test('apply_patch prepare never starts git and a pre-aborted execute changes not
   const { root, workspace } = createTestWorkspace();
   writeFileSync(join(workspace, 'a.txt'), 'one\n');
   const marker = join(root, 'git-marker');
-  const script = join(root, 'fake-git.sh');
-  writeFileSync(script, '#!/bin/sh\necho "$@" >> "$FAKE_GIT_MARKER"\nexec /usr/bin/git "$@"\n');
-  chmodSync(script, 0o755);
+  const script = fixtureGit(workspace, lines(
+    'const args = process.argv.slice(2);',
+    'require("node:fs").appendFileSync(process.env.FAKE_GIT_MARKER, JSON.stringify(args) + "\\n");',
+    'require("node:child_process").execFileSync(process.env.REAL_GIT, ["-c", "core.autocrlf=false", "apply", ...args]);',
+  ));
   const tempDir = join(root, 'patch-temp');
   const registry = createLocalTools({
     workspace,
     gitPath: script,
     tempDir,
-    environment: { ...process.env, FAKE_GIT_MARKER: marker },
+    environment: { ...process.env, FAKE_GIT_MARKER: marker, REAL_GIT: hostGit },
   });
   const patch = lines(
     '--- a/a.txt',
@@ -112,6 +134,8 @@ test('apply_patch prepare never starts git and a pre-aborted execute changes not
   const applied = await registry.execute(preparedAgain, context(preparedAgain.call.id));
   assert.equal(applied.isError, false, applied.content);
   assert.equal(existsSync(marker), true, 'execute must launch git after approval');
+  const phases = readFileSync(marker, 'utf8').trim().split('\n').map(line => JSON.parse(line).includes('--check'));
+  assert.deepEqual(phases, [true, false], 'validation must run first, then exactly one apply');
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'ONE\n');
   assert.deepEqual(readdirSync(tempDir), [], 'transient patch files must live under the configured tempDir and be removed');
 });
@@ -120,9 +144,11 @@ test('apply_patch cancellation during git --check waits for the killed process a
   const { root, workspace } = createTestWorkspace();
   writeFileSync(join(workspace, 'a.txt'), 'one\n');
   const pidFile = join(root, 'git-pid');
-  const script = join(root, 'slow-git.sh');
-  writeFileSync(script, '#!/bin/sh\necho $$ > "$FAKE_GIT_PID"\nsleep 30\n');
-  chmodSync(script, 0o755);
+  const script = fixtureGit(workspace, lines(
+    'const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"],',
+    '  { stdio: "inherit", windowsHide: true });',
+    'require("node:fs").writeFileSync(process.env.FAKE_GIT_PID, JSON.stringify([process.pid, child.pid]));',
+  ));
   const registry = createLocalTools({
     workspace,
     gitPath: script,
@@ -139,8 +165,12 @@ test('apply_patch cancellation during git --check waits for the killed process a
   assert.equal(result.isError, true);
   assert.match(result.content, /validation was cancelled before any write/i);
   assert.ok(Date.now() - started < 4000, 'cancellation should not wait for the command timeout');
-  const pid = Number(readFileSync(pidFile, 'utf8'));
-  assert.equal(await waitUntilDead(pid), true, 'cancelled git process should be dead');
+  const pids = JSON.parse(readFileSync(pidFile, 'utf8')) as number[];
+  assert.equal(pids.length, 2);
+  for (const pid of pids) {
+    assert.ok(Number.isInteger(pid) && pid > 0);
+    assert.equal(await waitUntilDead(pid), true, 'cancelled git and its child should be dead');
+  }
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
 });
 
@@ -148,17 +178,11 @@ test('apply_patch cancellation after git apply starts reports unverified disk st
   const { root, workspace } = createTestWorkspace();
   writeFileSync(join(workspace, 'a.txt'), 'one\n');
   const pidFile = join(root, 'git-pid');
-  const script = join(root, 'slow-apply.sh');
-  writeFileSync(script, [
-    '#!/bin/sh',
-    'case " $* " in',
-    '  *" --check "*) exit 0 ;;',
-    'esac',
-    'echo $$ > "$FAKE_GIT_PID"',
-    'sleep 30',
-    '',
-  ].join('\n'));
-  chmodSync(script, 0o755);
+  const script = fixtureGit(workspace, lines(
+    'if (process.argv.includes("--check")) process.exit(0);',
+    'require("node:fs").writeFileSync(process.env.FAKE_GIT_PID, String(process.pid));',
+    'setTimeout(() => {}, 30000);',
+  ));
   const registry = createLocalTools({
     workspace,
     gitPath: script,
@@ -180,19 +204,13 @@ test('apply_patch cancellation after git apply starts reports unverified disk st
 });
 
 test('a failed git apply does not claim a rollback it cannot prove', async () => {
-  const { root, workspace } = createTestWorkspace();
+  const { workspace } = createTestWorkspace();
   writeFileSync(join(workspace, 'a.txt'), 'one\n');
-  const script = join(root, 'failing-apply.sh');
-  writeFileSync(script, [
-    '#!/bin/sh',
-    'case " $* " in',
-    '  *" --check "*) exit 0 ;;',
-    'esac',
-    'echo "simulated apply failure" >&2',
-    'exit 1',
-    '',
-  ].join('\n'));
-  chmodSync(script, 0o755);
+  const script = fixtureGit(workspace, lines(
+    'if (process.argv.includes("--check")) process.exit(0);',
+    'console.error("simulated apply failure");',
+    'process.exit(1);',
+  ));
   const registry = createLocalTools({ workspace, gitPath: script });
   const patch = lines('--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-one', '+ONE');
   const result = await callTool(registry, 'apply_patch', { patch });

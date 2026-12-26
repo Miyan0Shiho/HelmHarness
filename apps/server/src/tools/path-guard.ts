@@ -130,9 +130,22 @@ export class PathGuard {
     return relative.split(sep).some(protectedSegment);
   }
 
+  /** For directory listings only. Callers must skip links and recheck
+   * individual targets through resolve() before using them. */
+  protectedChildren(directory: string): (name: string) => boolean {
+    this.assertInside(directory);
+    this.assertNotProtected(directory);
+    const key = comparable(directory);
+    const names = new Set(this.#protectedRoots
+      .filter(root => comparable(dirname(root)) === key)
+      .map(root => comparable(basename(root))));
+    return name => protectedSegment(name) || names.has(comparable(name));
+  }
+
+  /** Tool results, file receipts and checkpoint paths use a stable separator. */
   relativePath(canonical: string): string {
     const relative = relativePath(this.workspace, canonical);
-    return relative === '' ? '.' : relative;
+    return relative === '' ? '.' : relative.replaceAll(sep, '/');
   }
 
   private assertInside(canonical: string): void {

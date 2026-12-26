@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { ToolInputError } from '@helmharness/runtime';
+import { hostGit, stopWindowsProcessTree } from '../execution/host-process.ts';
 import type { PathGuard } from './path-guard.ts';
 import { readFileSnapshot, type FileSnapshot } from './file-snapshot.ts';
 
@@ -217,6 +218,11 @@ export async function runGitApply(options: {
     writeFileSync(patchFile, options.patch, { mode: 0o600 });
     if (options.signal.aborted) return { ok: false, aborted: true, output: 'Cancelled before git started.' };
     const args = ['apply', '--whitespace=nowarn'];
+    // Git for Windows commonly enables autocrlf globally. Do not rewrite
+    // unrelated LF bytes during an approved patch. Explicit CRLF is retained.
+    if (process.platform === 'win32' && options.gitPath === hostGit) {
+      args.unshift('-c', 'core.autocrlf=false');
+    }
     if (options.checkOnly) args.push('--check');
     args.push(patchFile);
     return await new Promise<GitApplyResult>(resolvePromise => {
@@ -244,7 +250,8 @@ export async function runGitApply(options: {
         if (reason === 'abort') aborted = true;
         else timedOut = true;
         try {
-          if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
+          if (process.platform === 'win32') stopWindowsProcessTree(child);
+          else if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
           else child.kill('SIGKILL');
         } catch {
           try {
@@ -273,7 +280,8 @@ export async function runGitApply(options: {
       const child = spawn(options.gitPath, args, {
         cwd: options.workspace,
         env: environment,
-        detached: true,
+        detached: process.platform !== 'win32',
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       const collect = (chunk: string) => {
