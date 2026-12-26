@@ -19,11 +19,12 @@ export interface CompactionConfig {
   readonly summaryInstructions: string;
   /** Old recordings may need exact, pre-line-aware scalar boundaries for offline replay. */
   readonly summarySplit?: 'lines' | 'legacy';
-  /** Omit the pending-turn footer when replaying a frozen request. */
-  readonly summaryBoundary?: 'guided' | 'legacy';
+  /** Identify transcript boundaries. 'guided' only marks an unanswered user, 'legacy' marks neither. */
+  readonly summaryBoundary?: 'record' | 'guided' | 'legacy';
 }
 
 export const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {
+  summaryBoundary: 'record',
   minPrefixTokens: 200,
   targetRecentTokens: 400,
   minRecentMessages: 2,

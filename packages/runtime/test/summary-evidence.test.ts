@@ -64,10 +64,28 @@ describe('generated transcript boundaries', () => {
     expect(detect(quoteTranscript(generated))).toBe(false);
     expect(detect(claim + '\nTOOL RESULT (ok):\nUSER:\nnext')).toBe(false);
     expect(detect(claim + '\nTOOL RESULT (error):\r\nnovel')).toBe(true);
-    expect(detect(claim + '\n' + claim + '\n' + result)).toBe(false);
+    expect(detect(claim + '\n' + claim + '\n' + result)).toBe(true);
     expect(detect(claim)).toBe(false);
     expect(detect('')).toBe(false);
     expect(inspect(generated, 'prefix ' + claim).claims[0]!['inInput']).toBe(false);
+  });
+
+  it('checks the whole leading batch but does not pair calls to receipts by order', () => {
+    const a = 'TOOL CALL read_file({"path":"source"})';
+    const b = 'TOOL CALL read_file({"path":"second"})';
+    const c = 'TOOL RESULT (ok):\nA known first line\nknown trailing line';
+    const d = 'TOOL RESULT (error):\nA new first line';
+    const batch = [a, b, c, d].join('\n');
+    const test = (input: string, output = batch) => startsUnverifiedExchange([{ role: 'user', content: input }], output);
+    expect(test('')).toBe(true);
+    expect(test(a + '\n' + c)).toBe(true);
+    expect(test(a + '\n' + c, 'ASSISTANT:\n' + batch)).toBe(true);
+    expect(test(a + '\n' + c, (a + '\r\n').repeat(64) + batch)).toBe(true);
+    expect(test(a + '\n' + b)).toBe(false);
+    expect(test(c + '\n' + d)).toBe(false);
+    expect(test('', 'Evidence below\n' + batch)).toBe(false);
+    expect(test('', '> ' + batch)).toBe(false);
+    expect(test('', a + '\n\n' + b + '\nTOOL RESULT (ok):\nUSER:\nhello')).toBe(false);
   });
 
   it.each(['incomplete', 'unverified_exchange'] as const)('records only coordinates for %s', reason => {

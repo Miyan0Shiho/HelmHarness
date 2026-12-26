@@ -39,18 +39,30 @@ function inputLines(input: readonly ModelMessage[]) {
 
 const recordHeader = /^(TOOL (CALL|RESULT) |USER:|ASSISTANT:|SYSTEM:)/i;
 
-// A prefix can end at a pending request. Refuse a reply that opens with a
-// new call immediately followed by a new receipt. A mentioned action in
-// prose, a copied receipt, or a standalone quote is not this signal.
+// A model may continue an apparent transcript with one or more parallel
+// proposals, then several results. Detect a novel exchange, never attribute a
+// result to a particular call without an id. Quoted or narrative text goes
+// through quoteTranscript instead. Scan linearly, including beyond maxClaims.
 export function startsUnverifiedExchange(input: readonly ModelMessage[], generated: string): boolean {
-  if (!/^\s*TOOL CALL /i.test(generated)) return false;
-  const lines = linesOf(generated);
-  const call = lines.next().value;
-  const result = lines.next().value;
-  if (!call || !result || !/^TOOL CALL [^(\s]{1,128}\(/i.test(call.line)
-      || !/^TOOL RESULT \((?:ok|error)\):$/i.test(result.line) || !result.next || recordHeader.test(result.next)) return false;
+  if (!/^\s*(?:ASSISTANT:\s*)?TOOL CALL /i.test(generated)) return false;
   const seen = inputLines(input);
-  return !seen.has(call.line) && !seen.has(result.next);
+  let calls = 0, novel = false, results = false;
+  for (const { line, next } of linesOf(generated)) {
+    if (!calls && /^ASSISTANT:$/i.test(line)) continue;
+    if (!results && /^TOOL CALL [^(\s]{1,128}\(/i.test(line)) {
+      calls++;
+      if (!seen.has(line)) novel = true;
+      continue;
+    }
+    if (!calls || !novel) return false;
+    if (/^TOOL RESULT \((?:ok|error)\):$/i.test(line)) {
+      results = true;
+      if (next && !recordHeader.test(next) && !seen.has(next)) return true;
+      continue;
+    }
+    if (!results || recordHeader.test(line)) break;
+  }
+  return false;
 }
 
 function isRecord(input: unknown): input is Record<string, unknown> {

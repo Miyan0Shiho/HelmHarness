@@ -203,7 +203,10 @@ export async function runStudy(plan, directory, gate) {
           return source.sessionId === sessionId && original.has(source.path) && !plan.outputs.includes(source.path)
             && source.sha256 === digest(original.get(source.path));
         } } } : {}),
-        runtimeConfig: { maxSteps: finalStep ?? plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
+        runtimeConfig: { maxSteps: finalStep ?? plan.steps, maxProviderRetries: 0,
+          // Historical study inputs retain the pending-user footer alone.
+          compaction: { summaryBoundary: plan.recordFromPhase != null && phase >= plan.recordFromPhase
+            ? 'record' : 'guided', ...plan.compaction },
           // Explicit legacy replays must retain their original read policy.
           readLoopPolicy: plan.readLoopPolicy ?? (legacyToolHints || legacyReadHeader ? 'off' : 'guard'),
           // Preserve historical study templates unless a new treatment is selected.

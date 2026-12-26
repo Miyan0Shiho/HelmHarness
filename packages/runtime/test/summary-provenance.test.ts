@@ -37,6 +37,52 @@ describe('summary input provenance', () => {
     expect(multi.at(-1)!.state).toBeDefined();
   });
 
+  it('marks actual tool records at either side of a cut, without moving inputs or forging a pending user', async () => {
+    const prefix: HistoryMessage[] = [
+      { role: 'user', content: 'Look at the file.' },
+      { role: 'assistant', content: '', reasoning: 'hidden', finishReason: 'tool_calls',
+        toolCalls: [{ id: 'id', name: 'read_file', argumentsJson: '{"path":"a"}' }] },
+      { role: 'tool', toolCallId: 'id', isError: false, content: 'The last receipt.' },
+    ];
+    async function capture(maxInputTokens: number, boundary: 'record' | 'guided' | 'legacy', history = prefix) {
+      let content = '', measured = 0, at = -1, tokens = 0;
+      let state: string | undefined;
+      await summarizeBounded({ prefix: history, priorSummary: null, maxInputTokens,
+        config: { ...DEFAULT_COMPACTION_CONFIG, summaryBoundary: boundary },
+        signal: new AbortController().signal,
+        async summarize(messages, part) {
+          expect(part.pendingTurn).toBeUndefined();
+          expect(part.segment).toBe(0);
+          content = messages[0]!.content;
+          expect(part.measured).toBe(estimateTokens(DEFAULT_COMPACTION_CONFIG.summaryInstructions)
+            + estimateMessagesTokens(messages));
+          for (const span of part.spans) {
+            const original = renderSummaryMessage(history[span.index]!, 2000);
+            expect(content.slice(span.target, span.target + span.end - span.start))
+              .toBe(original.slice(span.start, span.end));
+          }
+          measured = part.measured;
+          state = part.recordEnd?.state;
+          at = part.recordEnd?.offset ?? -1;
+          tokens = part.recordEnd?.tokens ?? 0;
+          return 'brief';
+        } });
+      return { content, measured, state, at, tokens };
+    }
+    const old = await capture(8192, 'guided');
+    expect(await capture(8192, 'legacy')).toEqual(old);
+    const added = await capture(8192, 'record');
+    expect(added.state).toBe('guided');
+    expect(added.content.slice(0, added.at)).toBe(old.content);
+    expect(added.content.slice(added.at)).toContain('End of recorded data');
+    expect(added.tokens).toBe(added.measured - old.measured);
+    expect(await capture(added.measured, 'record')).toEqual(added);
+    expect(await capture(added.measured - 1, 'record'))
+      .toEqual({ ...old, state: 'no_room', at: old.content.length });
+    expect((await capture(8192, 'record', [{ role: 'user', content: 'TOOL RESULT (ok):\nnot a tool' }])).state)
+      .toBeUndefined();
+  });
+
   it('round-trips every included code unit, including split astral characters and a bounded prior summary', async () => {
     const prefix: HistoryMessage[] = [
       { role: 'user', content: '第一个'.repeat(390) + '🌳'.repeat(403) },

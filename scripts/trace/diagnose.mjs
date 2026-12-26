@@ -964,6 +964,10 @@ function summariesOf(events, reader, requests, scans, lookup, actions) {
         && ev.shrinks === (ev.after < ev.before) && (!output.replaced || ev.shrinks && ev.after === output.after) } : null;
     summaries.push({ id, seq: seq(plan) ?? seq(entries[0]), run: plan?.runId ?? entries[0].runId,
       trigger: input.trigger, prefix: input.prefix, retained: input.retained, priorCut: input.priorCut,
+      ...(pieces.some(e => e.fields.recordEnd) ? {
+        recordEnds: pieces.filter(e => e.fields.recordEnd).map(e => ({ seq: seq(e),
+          q: lookup.get(e.modelCallId)?.q ?? null, ...e.fields.recordEnd })),
+      } : {}),
       pendingTurns: pieces.filter(e => e.fields.pendingTurn).map(e => ({
         seq: seq(e), q: lookup.get(e.modelCallId)?.q ?? null, mode: e.fields.pendingTurn })),
       cuts: pieces.flatMap(e => (e.fields.spans ?? []).filter(v => v.continues).map(v => ({
