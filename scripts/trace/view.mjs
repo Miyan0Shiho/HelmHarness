@@ -78,7 +78,7 @@ const chooser = `<section id="chooser">
   <p class="reader-note">数据只在本页处理，不会上传、请求模型或执行工具。打开后先看记录范围。完整性校验能发现文件改动，不能证明来源可信。</p>
 </section>`;
 export function page(frame) {
-  const engine = source('./diagnose.mjs').replace('export function diagnose(', 'function diagnose(');
+  const engine = source('./diagnose.mjs').replace(/^export function (diagnose|confirmedLocalStops)\(/gm, 'function $1(');
   if (/^\s*(import|export)\s/m.test(engine)) throw new Error('ANALYSER_NOT_STANDALONE');
   const picker = frame == null;
   const js = ('"use strict";\n' + engine + '\n' + (frame?.local ? localMatches.toString() + '\n' + literalPath.toString() + '\n' + identifierLeads.toString() + '\n' + historicalReasoning.toString() + '\n' + wholeReadBody.toString() + '\n' + localRevisions.toString() + '\n' + localTables.toString() + '\n' + localCitations.toString() + '\n' + localSplits.toString() + '\n' + localSplitTrail.toString() + '\n' + localInputHistory.toString() + '\n' + inputHistoryRange.toString() + '\n' + localReadDestinations.toString() + '\n' + readDestinationRange.toString() + '\n' + localReadCounts.toString() + '\n' + localSummaryClaims.toString() + '\n' + localSourceEvidence.toString() + '\n' + localReceiptAudit.toString() + '\n' + toolGuidance.toString() + '\n' : '') + mount.toString() + '\n' + (picker

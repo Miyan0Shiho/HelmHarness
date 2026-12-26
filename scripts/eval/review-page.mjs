@@ -5,6 +5,7 @@ import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bindLocalInputs } from '../trace/local-input.mjs';
+import { confirmedLocalStops } from '../trace/diagnose.mjs';
 import { readExport } from '../trace/format.mjs';
 import { localFrame } from '../trace/local-view.mjs';
 import { page } from '../trace/view.mjs';
@@ -16,6 +17,7 @@ export function reviewFrame(directory, { allowUnobservedTail = false } = {}) {
   const root = join(directory, 'local-only');
   const sent = new Map();
   const ends = bundle.events.filter(row => row.kind === 'provider.finished');
+  const stops = confirmedLocalStops(bundle.events, bundle.manifest.through);
   for (const row of bundle.events) {
     if (row.kind !== 'transport.forwarded') continue;
     if (sent.has(row.attemptId)) throw Error('AMBIGUOUS_FORWARD');
@@ -36,7 +38,15 @@ export function reviewFrame(directory, { allowUnobservedTail = false } = {}) {
   let size = 0;
   for (const [i, end] of ends.entries()) {
     if (end === tail && unobserved) continue;
-    if (end.fields.usageState === 'notDispatched' && !sent.has(end.attemptId)) continue;
+    if (end.fields.usageState === 'notDispatched' && !sent.has(end.attemptId)) {
+      // A saved candidate can predate a rejected reservation. It was not
+      // forwarded. Conversely the state label alone cannot excuse a missing input.
+      const preflight = end.fields.issue === 'preflight' && end.fields.dispatches === 0 && !end.dispatchId
+        && !bundle.events.some(e => e.kind.startsWith('transport.')
+          && (e.attemptId === end.attemptId || e.modelCallId === end.modelCallId));
+      if (!stops.has(end.traceSeq) && !preflight) throw Error('UNVERIFIED_LOCAL_STOP');
+      continue;
+    }
     const path = join(root, 'input-' + (i + 1) + '.json');
     const stat = lstatSync(path);
     if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw Error('INVALID_STUDY_INPUT');
