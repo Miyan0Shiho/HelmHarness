@@ -19,6 +19,7 @@ import { FileChangedError, readFileSnapshot, writeFileAtomicChecked } from './fi
 import { describePatchPlan, planPatch, runGitApply, type PatchPlan } from './patch-apply.ts';
 import { ProcessTaskManager, type ProcessTaskView, type TaskOutputPage } from './process-tasks.ts';
 import { killExecutionGroup, launchExecution } from '../execution/launcher.ts';
+import { hostGit } from '../execution/host-process.ts';
 import { describeExecutionPolicy, executionEnvironment, snapshotExecutionPolicy, type ExecutionPolicy, type ExecutionPolicySnapshot } from '../execution/policy.ts';
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
@@ -595,7 +596,7 @@ export class LocalToolRegistry implements ToolRegistry {
     this.#environment = executionEnvironment(options.environment ?? process.env, options.environment !== undefined);
     this.#executionPolicy = snapshotExecutionPolicy(this.#guard.workspace, options.executionPolicy, options.protectedPaths);
     this.#shellPath = options.shellPath ?? '/bin/sh';
-    this.#gitPath = options.gitPath ?? 'git';
+    this.#gitPath = options.gitPath ?? hostGit;
     this.#tempDir = options.tempDir ?? (options.dataDir === undefined ? null : join(options.dataDir, 'tmp'));
     const taskLogDir = options.taskLogDir
       ?? (options.dataDir === undefined ? null : join(options.dataDir, 'task-logs'));

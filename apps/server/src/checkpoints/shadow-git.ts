@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { hostGit } from '../execution/host-process.ts';
 
 const SHADOW_EXCLUDES = [
   ':(exclude)node_modules',
@@ -45,12 +46,14 @@ export class ShadowGitStore {
     const { gitDir, indexFile } = this.#paths(sessionId);
     if (!existsSync(gitDir)) {
       mkdirSync(gitDir, { recursive: true, mode: 0o700 });
-      execFileSync('git', ['init', '--bare', '-q', gitDir], {
+      execFileSync(hostGit, ['init', '--bare', '-q', gitDir], {
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 5_000,
       });
     }
-    return execFileSync('git', args, {
+    return execFileSync(hostGit, args, {
+      windowsHide: true,
       cwd,
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024,
@@ -105,7 +108,8 @@ export class ShadowGitStore {
     const { gitDir, indexFile } = this.#paths(sessionId);
     if (!existsSync(gitDir)) return null;
     try {
-      return execFileSync('git', ['show', `${treeSha}:${relPath}`], {
+      return execFileSync(hostGit, ['show', `${treeSha}:${relPath}`], {
+        windowsHide: true,
         cwd,
         maxBuffer: 25 * 1024 * 1024,
         timeout: 10_000,
