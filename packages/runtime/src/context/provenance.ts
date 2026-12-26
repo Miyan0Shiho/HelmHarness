@@ -15,6 +15,8 @@ import type { SummarySegment } from './summary-budget.js';
 
 export interface StepInput {
   readonly base: string;
+  readonly availableTools?: readonly string[];
+  readonly toolHints?: readonly string[];
   readonly instructions: string;
   readonly promptHook: string;
   readonly sources: readonly InstructionPart[];
@@ -25,9 +27,20 @@ export interface StepInput {
 export function noteSources(port: DiagnosticPort | undefined, scope: TraceScope, input: StepInput): void {
   observe(port, scope, 'context.sources', (e) => {
     let offset = input.base.length;
+    const hints: TraceFields[] = [];
+    const advice = (kind: string, names?: readonly string[]) => {
+      if (!names || !input.availableTools) return;
+      const offered = input.availableTools;
+      hints.push({ kind, named: names.map(name => e.tool(name)),
+        missing: names.filter(name => !offered.includes(name)).map(name => e.tool(name)) });
+    };
+    advice('base', input.toolHints);
     const sources = input.sources.map(part => {
       const start = part.text ? input.instructions.indexOf(part.text, offset) : -1;
-      if (start !== -1) offset = start + part.text.length;
+      if (start !== -1) {
+        offset = start + part.text.length;
+        advice(part.kind, part.toolHints);
+      }
       return {
         kind: part.kind,
         selection: start === -1 ? (part.text ? 'not_found' : part.selection ?? 'absent') : 'included',
@@ -46,6 +59,7 @@ export function noteSources(port: DiagnosticPort | undefined, scope: TraceScope,
     });
     return {
       stage: 'instructions', unit: 'utf16_code_unit', sources,
+      ...(hints.length ? { toolGuidance: { available: input.availableTools!.length, parts: hints } } : {}),
       base: e.text('instructions', input.base),
       rendered: e.text('instructions', input.instructions),
       ...(input.references ? { readLocations: {

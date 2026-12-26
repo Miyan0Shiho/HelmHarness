@@ -224,16 +224,59 @@ test('a reserved step delivers the handoff but the journal, request and report r
   assert.equal(run.phases[0].status,'failed');
   const wire = JSON.parse(readFileSync(join(dir,'local-only','input-2.json'),'utf8')).body;
   assert.equal(wire.tools,undefined);
+  assert.match(wire.messages[0].content,/No tools are available/);
+  assert.doesNotMatch(wire.messages[0].content,/artifact_publish|ask_user|doc_inspect/);
   assert.equal(wire.messages[1].content,reportNotice);
   const { data } = reviewFrame(dir);
   const report = diagnose(data);
   assert.deepEqual(report.requests.at(-1).inputs.map(i => i.kind),
     ['instruction_render','final_report_guide','journal_position','journal_position','journal_position']);
+  assert.deepEqual(report.requests.map(q => q.guidance.available),[1,0]);
   assert.equal(report.runs[0].reason,'max_steps');
   assert.equal(report.runs[0].finish,'stop');
   assert.equal(report.runs[0].error,'TOOL_LOOP_LIMIT');
   assert.equal(report.budgets.at(-1).reportOnly,true);
   assert.equal(report.budgets.at(-1).action,'fits');
+});
+
+test('the visible catalog follows stage permissions and a forbidden proposal gets no effect', async t => {
+  const plan = custodyPlan(), dir = join(temp(t),'local');
+  const target = 'mid.json';
+  assert(plan.outputs.includes(target));
+  const note = 'Do not send memory_note or doc_read as a command. Marker {{ memory_summary }}';
+  plan.note = note;
+  plan.stages = [{ text:'Only read.',writes:[] },{ text:'Now writing is allowed.',writes:[target] }];
+  const write = [['write_file',{path:target,content:'ok'}]];
+  const result = await runStudy(plan,dir,offlineGate(plan,[[write,'declined'], [write,'saved']]));
+  assert.equal(result.stopped,null);
+  assert.equal(result.calls,4);
+  assert.deepEqual(result.phases.map(p => p.files),[{}, {[target]:'ok'}]);
+  const {data} = reviewFrame(dir);
+  const report = diagnose(data);
+  assert.deepEqual(report.requests.map(q => q.guidance.available),[1,1,2,2]);
+  assert.ok(report.requests.every(q => !q.guidance.missing.length));
+  assert.equal(data.events.filter(e => e.kind === 'tool.executing').length,1);
+  const original = JSON.parse(readFileSync(join(dir,'local-only','input-1.json'),'utf8')).body;
+  assert.ok(original.messages[0].content.includes(note));
+  assert.ok(!original.tools.some(t => t.function.name === 'write_file'));
+  // Recreate an attested old hint and check the earliest verifiable request.
+  const q = report.requests[0];
+  const base = data.events.find(e => e.traceSeq === q.guidance.source).fields.toolGuidance.parts[0];
+  base.named.push('ask_user');
+  const issues = through => diagnose(data,through).anomalies.filter(e => e.code === 'unavailable_tool_hint');
+  assert.deepEqual(issues(),[]); // competing evidence
+  base.missing.push('ask_user');
+  assert.deepEqual(issues(q.seq-1),[]);
+  assert.deepEqual(issues(q.seq),[{code:'unavailable_tool_hint',seq:q.seq,evidence:[q.guidance.source]}]);
+  const request = data.events.find(e => e.traceSeq === q.seq);
+  request.fields.instructions.version = 'different';
+  assert.deepEqual(issues(),[]);
+});
+
+test('legacy tool advice is unavailable in the real study path', async t => {
+  const plan = { ...corePlan(),legacyToolHints:true };
+  await assert.rejects(runStudy(plan,join(temp(t),'live-denied'), {live:true,replay:{live:false}}));
+  await assert.rejects(runStudy(plan,join(temp(t),'no-prefix'), {live:false}));
 });
 
 test('a denied sibling read stays a tool error, preserves usage, and lets the valid read reach the next request', async t => {

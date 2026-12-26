@@ -2,6 +2,10 @@
 
 本模块实现 HelmHarness v0.3.0 M1 长期记忆系统，架构与提示词参考 OpenAI Codex `codex-rs/memories/`（Apache-2.0，见 `NOTICE.md`），并按 HelmHarness 的边界补齐项目/身份隔离、worktree 归并、删除传播与会话可追溯审计。
 
+## 受限会话中的记忆提示
+
+若本步有完整的 `memory_read`、`memory_search` 和 `memory_note`，宿主使用原模板。只读或受限工具快照只引导已提供的操作，托管的收尾步骤也按零工具处理。先确定模板，再原样代入同一份受预算限制的摘要与笔记。不可用工具的名字可能出现在用户自己的笔记中，宿主不会按名称改写历史。即使提示不允许写记忆，实际工具仍须独立校验会话、策略和输入。历史离线复测可固定旧模板，工具权限保持不变。
+
 ## 模块边界
 
 - **独立于 Runtime 内核**：`packages/runtime` 不依赖本模块。读路径通过已有的 `InstructionSource.load(...)` 注入，工具通过 `ToolRegistry` 组合，写入与巩固由 `apps/server` 拥有。

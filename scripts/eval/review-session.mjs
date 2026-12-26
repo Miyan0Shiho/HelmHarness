@@ -164,6 +164,10 @@ function grant(sessionId, expiresAt, plan) {
 
 /** A real tool loop with approval, restart, source immutability and no network tools. */
 export async function runStudy(plan, directory, gate) {
+  // Preserve the historical catalog and prompt only for explicitly pinned
+  // byte comparisons. A new run, including a dry run, uses current guidance.
+  const legacyToolHints = plan.legacyToolHints === true;
+  if (legacyToolHints) assert(gate.live === false && gate.replay?.live === false);
   const dir = fixture(plan);
   const { workspace, dataDir } = dir;
   const sessionId = randomUUID(), expiresAt = Date.now() + 3600_000;
@@ -185,9 +189,10 @@ export async function runStudy(plan, directory, gate) {
           HELMHARNESS_CONTEXT_WINDOW: String(plan.inputBudget + plan.outputTokens + 512),
           HELMHARNESS_MAX_OUTPUT_TOKENS: String(plan.outputTokens),
         } }),
-        instructions: { userSkillDirectories: [], userInstructionFiles: [] },
+        instructions: { userSkillDirectories: [], userInstructionFiles: [], legacyToolHints },
         executionPolicy: { network: 'off', mode: 'full-access' },
         providerFactory: () => study.provider, toolAllowlist: plan.allowed,
+        toolAvailable: name => legacyToolHints || name !== 'write_file' || activeWrites.length > 0,
         toolInputAllowed: (name, args) => permittedTarget(name, args, paths, activeWrites),
         trace: { review: grant(sessionId, expiresAt, plan) },
         runtimeConfig: { maxSteps: finalStep ?? plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},

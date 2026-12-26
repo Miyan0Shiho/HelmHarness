@@ -44,7 +44,7 @@ export async function checkHandoffs(text, license, root, dest) {
     const directory = join(dest,id);
     let finalCalls = 0;
     const run = await runStudy({
-      ...plan, captureToolIds: true, compaction: { summarySplit: 'legacy' }, preserveRecentReads: q !== 11,
+      ...plan, legacyToolHints: true, captureToolIds: true, compaction: { summarySplit: 'legacy' }, preserveRecentReads: q !== 11,
       stages: [plan.stages[0], { ...plan.stages[1], reportAtStep: steps[q] }],
     }, directory, {
       live: false, replay,

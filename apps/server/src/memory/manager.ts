@@ -295,6 +295,7 @@ export class MemoryManager implements MemoryManagementApi {
     readonly cwd: string;
     readonly identity?: MemoryIdentity;
     readonly onSelection?: (selection: MemorySelection) => void;
+    readonly availableTools?: readonly string[];
   }): RenderedMemoryInjection | null {
     if (this.#closed) return null;
     const scope = this.scopeForCwd(input.cwd, input.identity);
@@ -304,6 +305,7 @@ export class MemoryManager implements MemoryManagementApi {
       sessionId: input.sessionId,
       scope,
       ...(input.onSelection ? { onSelection: input.onSelection } : {}),
+      ...(input.availableTools ? { availableTools: input.availableTools } : {}),
     });
     if (rendered !== null) {
       const dedupeKey = input.sessionId + ':' + input.runId + ':' + rendered.summaryHash;

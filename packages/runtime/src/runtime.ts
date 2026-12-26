@@ -773,6 +773,7 @@ export class AgentRuntime {
 
   private async runLoop(run: ActiveRun, snapshot: SessionSnapshot): Promise<void> {
     const tools = this.tools.list();
+    const names = Object.freeze(tools.map(t => t.name));
     const history: HistoryMessage[] = [...snapshot.messages];
     let checkpoint = snapshot.checkpoint;
     // This snapshot already includes the new submission. Steering is appended during the run.
@@ -796,10 +797,15 @@ export class AgentRuntime {
       await this.applySteering(run, history);
       // Take one snapshot for both the hard budget and this request. A skill
       // activated by the preceding tool is visible immediately on the next step.
+      const reportOnly = this.reserveFinalReport && tools.length > 0 && step > 0 && step === this.config.maxSteps - 1;
+      const allowed = reportOnly ? [] : tools;
+      const availableTools = reportOnly ? Object.freeze([]) : names;
+      const rendered = this.instructions?.base?.(availableTools);
+      const base = rendered?.text ?? this.config.systemPrompt;
       const sources: InstructionPart[] = [];
       const additional = await this.instructions?.load({
         sessionId: run.sessionId, runId: run.runId, signal: run.abort.signal, step,
-        report: part => { sources.push(part); },
+        availableTools, report: part => { sources.push(part); },
       });
       if (run.stopRequested) {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
@@ -812,16 +818,15 @@ export class AgentRuntime {
         ? locations : undefined;
       const extraParts = [additional, promptHookBlock, references?.text].filter((p): p is string => Boolean(p && p.trim() !== ''));
       const instructions = extraParts.length > 0
-        ? `${this.config.systemPrompt}\n\n${extraParts.join('\n\n')}`
-        : this.config.systemPrompt;
+        ? `${base}\n\n${extraParts.join('\n\n')}`
+        : base;
       // Capture exactly one snapshot of dynamic instruction and hook inputs.
       const tail: ModelMessage[] = run.toolHookContexts.length > 0
         ? [{ role: 'system', content: `[Hook context]\n${run.toolHookContexts.join('\n')}` }] : [];
-      const input: StepInput = { base: this.config.systemPrompt, instructions, promptHook: promptHookBlock, sources, tail,
+      const input: StepInput = { base, instructions, promptHook: promptHookBlock, sources, tail, availableTools,
+        ...(rendered ? { toolHints: rendered.toolHints } : {}),
         ...(references ? { references } : {}) };
       noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
-      const reportOnly = this.reserveFinalReport && tools.length > 0 && step > 0 && step === this.config.maxSteps - 1;
-      const allowed = reportOnly ? [] : tools;
       const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly);
       checkpoint = checked.checkpoint;
       const budget = checked.budget;
@@ -906,7 +911,7 @@ export class AgentRuntime {
       ? inputIdentity(this.config.model, c?.checkpointId ?? null, instructions, tools, [...continuation, ...tail]) : '';
     const current = currentAt(checkpoint?.cutIndex ?? 0);
     const identity = layout(checkpoint, current.messages);
-    const raw = this.measureContextBudget(history, checkpoint, tools, instructions, tailTokens, current.messages);
+    const raw = this.measureContextBudget(history, checkpoint, tools, input, tailTokens, current.messages);
     const correction = this.calibration?.take(run.sessionId, identity, history, raw, tailTokens);
     const budget = correction ? { ...raw, projectionTokens: raw.projectionTokens + correction.correction,
       inputTokens: raw.inputTokens + correction.correction } : raw;
@@ -917,7 +922,7 @@ export class AgentRuntime {
       const final = forFinalReport(request);
       const continuation = recent?.state === 'carried'
         ? [...final.messages, ...history.slice(recent.start, recent.end)] : final.messages;
-      const measured = this.measureContextBudget(history, at, [], instructions, tailTokens, continuation);
+      const measured = this.measureContextBudget(history, at, [], input, tailTokens, continuation);
       noteBudget(this.diagnostics, scope, at === checkpoint ? 'before' : 'after', measured, history, at, tail,
         { ...settings, includeAllReasoning: false }, null, final, recent);
       if (measured.inputTokens > measured.availableInputTokens)
@@ -948,7 +953,7 @@ export class AgentRuntime {
       currentAt,
     );
     const resumed = currentAt(next.cutIndex);
-    const base = this.measureContextBudget(history, next, tools, instructions, tailTokens, resumed.messages);
+    const base = this.measureContextBudget(history, next, tools, input, tailTokens, resumed.messages);
     const recent = this.preserveRecentReads && resumed.state === 'carried' && tools.some(t => t.name === 'read_file')
       ? recentReads(history, requestStart, next.cutIndex, base.availableInputTokens - base.inputTokens) : undefined;
     if (reportOnly) return close(next, resumed, recent);
@@ -957,7 +962,7 @@ export class AgentRuntime {
     // This continuation is never journalled and is deliberately excluded from
     // subsequent steps. Include it in the calibration identity for that reason.
     const after = continuation === resumed.messages ? base
-      : this.measureContextBudget(history, next, tools, instructions, tailTokens, continuation);
+      : this.measureContextBudget(history, next, tools, input, tailTokens, continuation);
     noteBudget(this.diagnostics, scope, 'after', after, history, next, tail, settings, null, resumed, recent);
     if (after.inputTokens > after.availableInputTokens) {
       throw this.budgetError('still_over', after, {
@@ -976,7 +981,7 @@ export class AgentRuntime {
     history: readonly HistoryMessage[],
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
-    instructions: string,
+    input: StepInput,
     tailTokens: number,
     continuation: readonly ModelMessage[],
   ): ContextBudget {
@@ -987,8 +992,8 @@ export class AgentRuntime {
       includeAllReasoning,
       imageTokensPerImage: this.imageTokensPerImage(),
     });
-    const instructionTokens = estimateTokens(instructions);
-    const baseSystemTokens = estimateTokens(this.config.systemPrompt);
+    const instructionTokens = estimateTokens(input.instructions);
+    const baseSystemTokens = estimateTokens(input.base);
     const additionalInstructionTokens = Math.max(0, instructionTokens - baseSystemTokens);
     const toolTokens = estimateToolDefinitionsTokens(tools);
     const inputTokens = projectionTokens + instructionTokens + toolTokens;

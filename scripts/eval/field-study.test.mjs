@@ -133,8 +133,14 @@ test('offline 60-file tour runs every tool and approval, opens two fresh hosts, 
   assert.ok(analysis.actions.find(a => a.approval === 'denied').deniedCopies.length > 0);
   for (const meta of gate.seen.filter(s => s.purpose === 'answer')) {
     const body = read(join(dir, 'local-only', 'input-' + meta.q + '.json')).body;
-    assert.deepEqual(body.tools.map(t => t.function.name).sort(), ['read_file', 'write_file']);
+    const expected = plan.stages[meta.phase - 1].writes.length ? ['read_file','write_file'] : ['read_file'];
+    assert.deepEqual(body.tools.map(t => t.function.name).sort(), expected);
+    const guidance = analysis.requests[meta.q - 1].guidance;
+    assert.equal(guidance.available,expected.length);
+    assert.deepEqual(guidance.missing,[]);
+    assert.deepEqual(guidance.parts.map(p => [p.kind,p.named]),[['base',[]],['memory',[]]]);
     const system = body.messages[0].content;
+    assert.doesNotMatch(system,/\b(?:memory_(?:read|note|search)|ask_user|artifact_publish|list_session_files|doc_(?:inspect|read|edit|generate)|latex_compile)\b/);
     assert.equal(system.includes('MINT-K3'), meta.phase < 3);
     assert.equal(system.includes('NOVA-F9'), meta.phase >= 3);
   }

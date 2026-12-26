@@ -24,7 +24,7 @@ export async function checkReleaseLine(text, license, dir, dest) {
     const replay = archivePrefix(dir, through);
     const out = join(dest, legacy ? 'old' : 'new');
     const offline = offlineGate(plan, [[], ['INERT_CONTROL']]);
-    const result = await runStudy({ ...plan, captureToolIds: true,
+    const result = await runStudy({ ...plan, legacyToolHints: true, captureToolIds: true,
       stages: plan.stages.slice(0,2), compaction: legacy ? { summarySplit: 'legacy' } : {} }, out,
       { live: false, replay, send: offline.send });
     assert.ok(replay.copied === through && result.stopped === null && result.calls === 16);

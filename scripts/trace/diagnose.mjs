@@ -383,6 +383,27 @@ function memoryShifts(events, requests) {
   }
   return shifts;
 }
+// Only compare declared names in a verified host render. No user text, skill
+// text or recalled content is inspected. The provider's wire is a separate boundary.
+function hostGuidance(row, inputs, sources) {
+  const first = inputs[0], tools = row.fields.tools;
+  if (row.purpose !== 'answer' || first?.kind !== 'instruction_render' || !Array.isArray(tools)) return;
+  const v = sources.get(first.source)?.fields.toolGuidance;
+  if (!v || !Array.isArray(v.parts) || !v.parts.length || v.available !== tools.length) return;
+  const offered = new Set(tools.map(t => t?.tool));
+  if (offered.size !== tools.length || !tools.every(t => typeof t?.tool === 'string')) return;
+  const parts = [];
+  for (const p of v.parts) {
+    if (!p || typeof p.kind !== 'string' || !Array.isArray(p.named) || !Array.isArray(p.missing)
+      || !p.named.every(t => typeof t === 'string' && t.length > 0)) return;
+    const missing = p.named.filter(t => !offered.has(t));
+    if (missing.length !== p.missing.length || missing.some((t,i) => p.missing[i] !== t)) return;
+    parts.push({kind: p.kind, named: p.named, missing});
+  }
+  return { source: first.source, available: offered.size, parts,
+    missing: uniq(parts.flatMap(p => p.missing)) };
+}
+
 function originIndex(events) {
   const history = events.filter(r => r.kind === 'journal.link'
     && ['message.user', 'message.assistant', 'tool.finished'].includes(r.fields.type));
@@ -391,6 +412,7 @@ function originIndex(events) {
     history, byVersion: group(history, r => historyKey(r.fields)),
     budgets: events.filter(e => e.kind === 'context.budget'),
     instructions: events.filter(e => e.kind === 'context.sources'),
+    sourceBySeq: new Map(events.filter(e => e.kind === 'context.sources').map(e => [seq(e), e])),
     segments: new Map(stage('segment').map(e => [e.modelCallId, e])),
     envelopes: new Map(stage('shrink_check').map(e => [e.compactionId, e])),
     checkpoints: new Map(events.filter(e => e.kind === 'journal.link' && e.fields.type === 'compaction.completed')
@@ -519,6 +541,8 @@ function makeRequests(events, reader, offsets) {
       delivery: answerReceipt(row, connected),
       output: tries.at(-1)?.output ?? [], outputVersion: tries.at(-1)?.outputVersion ?? null,
     };
+    const guidance = hostGuidance(row, item.inputs, origins.sourceBySeq);
+    if (guidance) item.guidance = guidance;
     outputs.push(item);
     // Version matches remain useful without opt-in text or labels.
     const parts = (blocked || last && !sent ? [] : messageParts(last ?? row)).filter(p => p.content?.version);
@@ -1572,6 +1596,12 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const files = fileHistory(actions, restores, requests, effects);
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)).sort((a, b) => a - b) });
+  const mismatch = new Set();
+  for (const q of requests) if (q.guidance?.missing.length) {
+    const key = JSON.stringify([q.run, q.guidance.missing]);
+    if (!mismatch.has(key)) flag('unavailable_tool_hint', q.seq, [q.guidance.source]);
+    mismatch.add(key);
+  }
   const revisits = readbackRevisits(requests, actions, events);
   for (const r of revisits) flag('reads_after_verified_write', r.trigger,
     [r.first, ...r.writes.flatMap(w => [w.change,w.read])]);

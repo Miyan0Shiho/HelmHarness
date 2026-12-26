@@ -36,7 +36,7 @@ import { BrowserSessionManager, type BrowserSessionManagerOptions } from './brow
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
-import { reportEvidenceInstruction, reportPathsInstruction, restoreSessionSkills } from './session-instructions.ts';
+import { attachmentGuide, sessionBase, restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
 import {
@@ -70,6 +70,8 @@ export interface CreateServiceOptions {
   readonly runtimeConfig?: RuntimeConfigOverrides;
   /** Optional host restriction. An empty list exposes no tools. Never overrides review or approval policy. */
   readonly toolAllowlist?: readonly string[];
+  /** Optional additional restriction by name, e.g. a read-only stage of a local study. */
+  readonly toolAvailable?: (name: string) => boolean;
   /** Optional host restriction on effective arguments. Pure, synchronous and deny-only. */
   readonly toolInputAllowed?: (name: string, input: unknown) => boolean;
   /** Local host only. Excludes background memory, sibling sessions and ordinary exports. */
@@ -88,6 +90,8 @@ export interface CreateServiceOptions {
   /** Explicit user locations; project rules and skills are discovered in the session's project. */
   readonly instructions?: {
     readonly userInstructionFiles?: readonly string[];
+    /** Compatibility for exact offline input replays. Does not grant tool access. */
+    readonly legacyToolHints?: boolean;
     readonly userSkillDirectories?: readonly string[];
   };
   readonly memory?: {
@@ -135,8 +139,10 @@ async function finishRecording(local: NonNullable<CreateServiceOptions['localRec
 export function createHarnessService(options: CreateServiceOptions): HarnessService {
   const { store, settings } = options;
   const allowed = options.toolAllowlist === undefined ? null : new Set(options.toolAllowlist);
+  const permitted = (name: string) => (!allowed || allowed.has(name)) &&
+    (!options.toolAvailable || options.toolAvailable(name) === true);
   const checkTool = (name: string, input: unknown) => {
-    if (allowed && !allowed.has(name)) throw new Error('Tool unavailable in this session.');
+    if (!permitted(name)) throw new Error('Tool unavailable in this session.');
     if (options.toolInputAllowed && options.toolInputAllowed(name, input) !== true) {
       throw new Error('Tool input not permitted in this session.');
     }
@@ -371,7 +377,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             list() {
               mcp.publishReadyTurn(id);
               const tools = selected.list();
-              return allowed === null ? tools : tools.filter(tool => allowed.has(tool.name));
+              return allowed === null && !options.toolAvailable ? tools : tools.filter(tool => permitted(tool.name));
             },
             async prepare(call, input) {
               checkTool(call.name, input);
@@ -389,49 +395,58 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             throw new ServiceFailure('RESOURCE_CLOSE_FAILED', 'Session tools could not all be closed.', 500);
           }
         },
-        instructions: { async load(context) {
-          const text = await instructions.load(context);
-          const active = skills.activated();
-          const unavailable = unavailableSkills.filter(previous => !active.some(current =>
-            current.name === previous.name && (previous.source === undefined || current.source === previous.source)));
-          const notice = unavailable.length === 0 ? ''
-            : 'Previously activated skills are unavailable in the current configuration: '
-              + unavailable.map(skill => skill.name).join(', ') + '. Their instructions are not loaded.';
-          let selection: import('./memory/read-path.ts').MemorySelection | undefined;
-          const injected = memory.instructionForSession({
-            ...(context.report ? { onSelection: value => { selection = value; } } : {}),
-            sessionId: id,
-            runId: context.runId,
-            cwd: record.cwd,
-          });
-          const memoryBlock = injected?.text ?? '';
-          const uploadedFiles = files.listFiles(id);
-          const filesBlock = uploadedFiles.length === 0
-            ? ''
-            : [
-                '<session_files>',
-                'The user has attached/referenced the following files in this session. Use `doc_inspect`/`doc_read` with `fileId` (or `list_session_files`) to inspect or read them directly:',
-                ...uploadedFiles.map(f =>
-                  `- fileId=${f.fileId} name="${f.originalName}" format=${f.format} mime=${f.mimeType} size=${f.sizeBytes}B${f.workspaceRelPath ? ` path="${f.workspaceRelPath}"` : ''}`,
-                ),
-                '</session_files>',
-              ].join('\n');
-          context.report?.({
-            kind: 'skill_notice', text: notice,
-            items: unavailable.map(skill => ({ id: skill.name })),
-          });
-          context.report?.({
-            kind: 'files', text: filesBlock,
-            items: uploadedFiles.map(file => ({ id: file.fileId, bytes: file.sizeBytes })),
-          });
-          context.report?.({
-            kind: 'memory', text: memoryBlock, selection: injected ? 'included'
-              : selection?.state === 'disabled' || selection?.state === 'session_disabled' ? 'disabled' : 'absent',
-            ...(selection ? { memory: selection } : {}),
-            items: injected ? [{ id: injected.summaryHash, bytes: injected.bytes }] : [],
-          });
-          return [text, notice, filesBlock, memoryBlock].filter(Boolean).join('\n\n');
-        } },
+        instructions: {
+          ...(options.runtimeConfig?.systemPrompt !== undefined ? {} : {
+            base: (names: readonly string[]) => sessionBase(record.cwd, options.instructions?.legacyToolHints ? undefined : names),
+          }),
+          async load(context) {
+            const availableTools = options.instructions?.legacyToolHints ? undefined : context.availableTools;
+            const text = await instructions.load(context);
+            const active = skills.activated();
+            const unavailable = unavailableSkills.filter(previous => !active.some(current =>
+              current.name === previous.name && (previous.source === undefined || current.source === previous.source)));
+            const notice = unavailable.length === 0 ? ''
+              : 'Previously activated skills are unavailable in the current configuration: '
+                + unavailable.map(skill => skill.name).join(', ') + '. Their instructions are not loaded.';
+            let selection: import('./memory/read-path.ts').MemorySelection | undefined;
+            const injected = memory.instructionForSession({
+              ...(availableTools ? { availableTools } : {}),
+              ...(context.report ? { onSelection: value => { selection = value; } } : {}),
+              sessionId: id,
+              runId: context.runId,
+              cwd: record.cwd,
+            });
+            const memoryBlock = injected?.text ?? '';
+            const uploadedFiles = files.listFiles(id);
+            const guide = attachmentGuide(availableTools);
+            const filesBlock = uploadedFiles.length === 0
+              ? ''
+              : [
+                  '<session_files>',
+                  guide.text,
+                  ...uploadedFiles.map(f =>
+                    `- fileId=${f.fileId} name="${f.originalName}" format=${f.format} mime=${f.mimeType} size=${f.sizeBytes}B${f.workspaceRelPath ? ` path="${f.workspaceRelPath}"` : ''}`,
+                  ),
+                  '</session_files>',
+                ].join('\n');
+            context.report?.({
+              kind: 'skill_notice', text: notice,
+              items: unavailable.map(skill => ({ id: skill.name })),
+            });
+            context.report?.({
+              kind: 'files', text: filesBlock, toolHints: guide.toolHints,
+              items: uploadedFiles.map(file => ({ id: file.fileId, bytes: file.sizeBytes })),
+            });
+            context.report?.({
+              kind: 'memory', text: memoryBlock, selection: injected ? 'included'
+                : selection?.state === 'disabled' || selection?.state === 'session_disabled' ? 'disabled' : 'absent',
+              ...(selection ? { memory: selection } : {}),
+              ...(injected ? { toolHints: injected.toolHints } : {}),
+              items: injected ? [{ id: injected.summaryHash, bytes: injected.bytes }] : [],
+            });
+            return [text, notice, filesBlock, memoryBlock].filter(Boolean).join('\n\n');
+          },
+        },
       };
       resources.set(id, extensions);
     }
@@ -481,20 +496,6 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ...(isReview ? {} : { hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }) }),
       permissions: permissions.createRuntimeGate(id, diagnostics),
       config: {
-        systemPrompt: [
-          'You are HelmHarness, a local general-purpose autonomous agent powered by DeepSeek.',
-          `Active workspace directory: ${record.cwd}`,
-          'Execution principles:',
-          '- Use tools proactively to inspect real files, code, documents, web sources, and command outputs before making claims. Never fabricate tool success or file contents.',
-          '- When the user attaches or pastes files/images, inspect them directly (images are provided visually when supported, and all uploaded files are listed under <session_files> or via list_session_files / doc_inspect / doc_read).',
-          '- When producing deliverable documents, charts, PDFs, reports, or images in the workspace, publish them with artifact_publish (or doc_generate/doc_edit/latex_compile) so the user can preview and export them cleanly.',
-          '- When requirements are ambiguous and multiple choices exist, use ask_user to clarify concisely instead of guessing.',
-          reportEvidenceInstruction,
-          reportPathsInstruction,
-          '- Keep responses clear, well-structured, and concise.',
-          '- Honor exact output constraints. Return only the requested value, acknowledgement or format, without extra labels or commentary.',
-          '- All assistant text is user-visible, including preambles and notes. Context compaction runs separately. Never append an internal handoff or repeat data the user asks you to withhold.',
-        ].join('\n'),
         maxProviderRetries: options.demo ? 0 : 2,
         ...(view.provider.fastModel ? { compactionModel: view.provider.fastModel } : {}),
         ...options.runtimeConfig,
@@ -511,7 +512,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       effort: view.provider.reasoningEffort, window: view.provider.contextWindow,
       maxOutput: view.provider.maxOutputTokens, customProvider: !!options.providerFactory,
       mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on',
-      toolsRestricted: allowed !== null || !!options.toolInputAllowed, profile: isReview ? 'review' : 'standard',
+      toolsRestricted: allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
     }));
     const entry: RuntimeEntry = {
       runtime, revision, compaction: null,
