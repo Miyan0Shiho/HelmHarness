@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
-import { DEEPSEEK_MODELS, findDeepSeekModelSpec } from '@helmharness/contracts';
+import { DEEPSEEK_MODELS, findDeepSeekModelSpec, type TraceBundle, type TraceQuery } from '@helmharness/contracts';
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
   linkJournal, type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
@@ -73,7 +73,14 @@ export interface CreateServiceOptions {
   /** Optional host restriction on effective arguments. Pure, synchronous and deny-only. */
   readonly toolInputAllowed?: (name: string, input: unknown) => boolean;
   /** Local host only. Excludes background memory, sibling sessions and ordinary exports. */
-  readonly localRecording?: { readonly sessionId: string; readonly wrap: (provider: Provider) => Provider };
+  readonly localRecording?: {
+    readonly sessionId: string;
+    readonly wrap: (provider: Provider) => Provider;
+    /** Last read after normal cancellation. Only the granted session remains addressable. */
+    readonly beforeTraceClose?: (
+      read: (range: Pick<TraceQuery, 'after' | 'through'>) => Promise<TraceBundle>, signal: AbortSignal,
+    ) => Promise<void>;
+  };
   readonly executionPolicy?: ExecutionPolicy;
   readonly worktreeRoot?: string;
   readonly browser?: Omit<BrowserSessionManagerOptions, 'artifactsRoot'>;
@@ -96,6 +103,32 @@ export interface CreateServiceOptions {
   readonly providerFactory?: (configuration: {
     readonly provider: ProviderSettings; readonly apiKey: string | undefined;
   }) => Provider;
+}
+
+// Exporting through the public service is no longer possible once close() has
+// fenced new requests. Keep this final read scoped, bounded and best effort.
+async function finishRecording(local: NonNullable<CreateServiceOptions['localRecording']>, store: SqliteStore, traces: TraceStore) {
+  if (!local.beforeTraceClose) return;
+  const { sessionId } = local;
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = new Promise<void>(resolve => {
+      timer = setTimeout(() => { controller.abort(); resolve(); }, 2500);
+    });
+    const finished = local.beforeTraceClose(async ({ after, through }) => {
+      signal.throwIfAborted();
+      const journal = await store.lastEventSeq(sessionId);
+      signal.throwIfAborted();
+      return traces.export({ sessionId, ...(after === undefined ? {} : { after }),
+        ...(through === undefined ? {} : { through }) }, journal);
+    }, signal);
+    await Promise.race([finished, timeout]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
 }
 
 /** One runtime owns both runs and compaction in each session. Storage owns durable state. */
@@ -1196,7 +1229,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         .map(s => hooks.fireSessionEnd({ sessionId: s.sessionId, cwd: s.cwd })));
       const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close(), hooks.close()]);
       for (const id of entries.keys()) noteBoundary(id, 'closed');
-      traces.close();
+      try {
+        if (diagnostics && options.localRecording) await finishRecording(options.localRecording, store, traces);
+      } catch { /* A failed private report cannot veto normal shutdown. */ }
+      finally { traces.close(); }
       files.close();
       checkpoints.close();
       questions.close();

@@ -65,6 +65,11 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     try {
       const result = await rebuildRecording(args[0], args[1], { includePartial: args[2] === '--include-partial' });
       console.log('仅限本机阅读，含原文，请勿分享。');
+      if (result.gaps && args.length === 2) {
+        console.log('默认不展示中断片段。若要另行核对，可在刚才的命令末尾加 --include-partial。只有与诊断匹配的已保存片段能恢复。');
+      } else if (result.prefixes) {
+        console.log('可核对的中断片段仍计入缺口，不附输入，不能据此确认完整答复或费用。');
+      }
       console.log(JSON.stringify(result));
     } catch (e) {
       // Filesystem and JSON parser errors can include paths and snippets of private content.

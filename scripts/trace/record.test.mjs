@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDeepSeekProvider } from '../../packages/runtime/dist/index.js';
 import { createApplication } from '../../apps/server/src/application.ts';
 import { recording, parseRecording } from './record.mjs';
+import { rebuildRecording } from './local-rebuild.mjs';
 
 function sandbox(t) {
   const root = mkdtempSync(join(tmpdir(), 'hh-record-test-'));
@@ -184,5 +187,120 @@ test('a newly created Web session can inspect an ask_user proposal while the app
   } finally {
     await stop();
     await app.close();
+  }
+});
+
+test('host shutdown seals the stream first, then reports cancellation and offers explicit prefix recovery', { timeout: 20_000 }, async t => {
+  const root = sandbox(t), dataDir = join(root, "fixture's data"), workspace = join(root, 'ws');
+  mkdirSync(workspace);
+  const sessionId = randomUUID(), logs = [];
+  let calls = 0, release;
+  const adapter = createDeepSeekProvider({
+    apiKey: 'fixture-key', baseURL: 'https://example.invalid', maxRetries: 0,
+    fetch: async (_url, init) => {
+      calls++;
+      const encode = delta => new TextEncoder().encode('data: ' + JSON.stringify({ choices: [{ index: 0, delta }] }) + '\n\n');
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encode({ reasoning_content: 'SYNTHETIC-FIRST' }));
+          release = () => controller.close();
+          init.signal.addEventListener('abort', () => controller.error(new Error('fixture cancelled')), { once: true });
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const options = { dataDir, workspace, webRoot: root, authToken: 'fixture', environment: {}, providerFactory: () => adapter,
+    instructions: { userInstructionFiles: [], userSkillDirectories: [] } };
+  const host = recording({ sessionId, includeInputs: true, log: s => logs.push(s) });
+  const app = await createApplication({ ...options, localRecording: host.open(dataDir, root) });
+  const stop = host.watch(app.service);
+  try {
+    await app.service.createSession({ sessionId, title: 'fixture' });
+    await app.service.submit({ sessionId, text: 'SYNTHETIC-USER', requestId: randomUUID() });
+    for (let n = 0; n < 250; n++) {
+      if ((await app.service.exportTrace({ sessionId })).events.some(e => e.kind === 'provider.progress')) break;
+      await delay(10);
+    }
+    const events = (await app.service.exportTrace({ sessionId })).events;
+    assert.ok(events.some(e => e.kind === 'provider.progress'));
+    assert.ok(!events.some(e => e.kind === 'provider.finished'));
+  } finally {
+    // This is the same order as the CLI's SIGINT/SIGTERM handler.
+    await stop('shutdown');
+    try { await app.close(); }
+    finally { try { release?.(); } catch { /* normal cancellation already closed the stream */ } }
+  }
+  assert.equal(calls, 1);
+  const frame = unpack(host.output), [record] = frame.recording.records;
+  const end = frame.data.events.find(e => e.kind === 'provider.finished');
+  assert.equal(end?.fields.issue, 'cancelled');
+  assert.equal(end?.fields.validTerminal, false);
+  assert.equal(record.seq, end.traceSeq);
+  assert.equal(record.status, 'closed');
+  assert.deepEqual(frame.local, {});
+  assert.deepEqual(frame.prefixes, {});
+  assert.ok(logs.some(s => s.includes('有效终态 0 次') && s.includes('未核对到收口 0 次')));
+  assert.doesNotMatch(JSON.stringify([frame,logs]), /SYNTHETIC-FIRST|SYNTHETIC-USER/);
+
+  const reopened = await createApplication(options);
+  const directory = dirname(host.output), file = join(directory, 'trace.json');
+  try {
+    const trace = await reopened.service.exportTrace({ sessionId });
+    assert.equal(frame.through, trace.manifest.through);
+    assert.ok(!trace.overview.gaps.includes('interrupted'));
+    writeFileSync(file, JSON.stringify(trace));
+  } finally { await reopened.close(); }
+  const quote = s => "'" + s.replaceAll("'", process.platform === 'win32' ? "''" : "'\\''") + "'";
+  const expected = 'node scripts/trace/local-rebuild.mjs ' + quote(file) + ' ' + quote(directory);
+  assert.ok(logs.includes(expected) && logs.includes(expected + ' --include-partial'));
+  const cli = spawnSync(process.execPath, ['scripts/trace/local-rebuild.mjs', file, directory], {
+    cwd: fileURLToPath(new URL('../..', import.meta.url)), windowsHide: true, encoding: 'utf8', timeout: 10_000,
+  });
+  assert.equal(cli.status, 0);
+  assert.match(cli.stdout, /--include-partial/);
+  const normal = JSON.parse(cli.stdout.trim().split('\n').at(-1));
+  assert.deepEqual([normal.attached, normal.prefixes, normal.gaps], [0,0,1]);
+  const partial = await rebuildRecording(file, directory, { includePartial: true });
+  assert.deepEqual([partial.attached, partial.prefixes, partial.gaps], [0,1,1]);
+  const [verified] = Object.values(unpack(partial.output).prefixes);
+  assert.equal(verified.reasoning_content, 'SYNTHETIC-FIRST');
+  assert.equal(verified.inputs, undefined);
+  assert.doesNotMatch(cli.stdout + cli.stderr + JSON.stringify(unpack(normal.output)), /SYNTHETIC-FIRST|SYNTHETIC-USER/);
+});
+
+test('a throwing or stalled private finalizer cannot hold the service open or keep a live reader', { timeout: 15_000 }, async t => {
+  for (const mode of ['throw','stall']) {
+    const root = sandbox(t), workspace = join(root, 'ws'), dataDir = join(root, 'data');
+    mkdirSync(workspace);
+    const sessionId = randomUUID(), other = randomUUID();
+    const options = { dataDir, workspace, webRoot: root, environment: {}, authToken: 'fixture',
+      instructions: { userInstructionFiles: [], userSkillDirectories: [] } };
+    let probe, reader, signal;
+    const app = await createApplication({ ...options, localRecording: { sessionId, wrap: p => p,
+      async beforeTraceClose(read, scope) {
+        reader = read;
+        signal = scope;
+        probe = await read({ after: 0 });
+        if (mode === 'throw') throw Error('synthetic write failure');
+        await new Promise(() => {});
+      },
+    } });
+    let chosen, sibling;
+    try {
+      await app.service.createSession({ sessionId, title: 'chosen' });
+      await app.service.createSession({ sessionId: other, title: 'sibling' });
+      chosen = await app.service.getTrace({ sessionId });
+      sibling = await app.service.getTrace({ sessionId: other });
+    } finally { await app.close(); }
+    assert.equal(probe.overview.traceId, chosen.traceId);
+    assert.notEqual(probe.overview.traceId, sibling.traceId);
+    assert.ok(signal.aborted);
+    await assert.rejects(reader({ after: 0 }), { name: 'AbortError' });
+    const reopened = await createApplication(options);
+    try {
+      for (const id of [sessionId, other]) {
+        assert.ok(!(await reopened.service.getTrace({ sessionId: id })).gaps.includes('interrupted'));
+      }
+    } finally { await reopened.close(); }
   }
 });
