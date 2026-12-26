@@ -273,6 +273,65 @@ test('a forward reuses only the verified projection for this dispatch and exact 
   } finally { store.close(); }
 });
 
+test('partial and capped wire inventories cannot borrow a cached manifest or conceal usage', async () => {
+  const dir = sandbox();
+  const store = new TraceStore(dir);
+  const call = { id: 'sample', name: 'read_file', argumentsJson: JSON.stringify({ path: secret }) };
+  const assistant = { role: 'assistant' as const, content: '', reasoning: secret,
+    toolCalls: [call], finishReason: 'tool_calls' as const };
+  const wire = { role: 'assistant', content: null, reasoning_content: secret,
+    tool_calls: [{ id: call.id, function: { name: call.name, arguments: call.argumentsJson } }] };
+  const counts = [65, 65, 2200, 65];
+  let partialBytes = 0;
+  try {
+    start(store);
+    for (const [step, count] of counts.entries()) {
+      const request = { model: 'deepseek-flash', instructions: '', tools: [],
+        messages: Array.from({ length: count }, () => assistant) };
+      const body = JSON.stringify({ model: request.model, messages: Array.from({ length: count }, () => wire) });
+      const provider: Provider = { id: 'local', async *stream(_, { observer }) {
+        observer!.dispatch(body, 'custom');
+        const forwarded = step === 1 ? body.slice(0, -1) : body;
+        observer!.forwarded!(forwarded, 'replay', 'unchanged');
+        if (step === 1) {
+          partialBytes = Buffer.byteLength(forwarded);
+          observer!.headers(400);
+          return;
+        }
+        observer!.headers(200);
+        yield { type: 'turn', usage: { promptTokens: 10, completionTokens: 1, totalTokens: 11 },
+          message: { role: 'assistant', content: 'done', reasoning: '', toolCalls: [], finishReason: 'stop' } };
+      } };
+      const scope = { ...run, step, purpose: 'answer' as const, modelCallId: randomUUID() };
+      for await (const _ of observeModel(store, scope, provider, request, new AbortController().signal)) { /* drain */ }
+    }
+  } finally { store.close(); }
+  const reader = new TraceStore(dir, { enabled: false });
+  try {
+    const { events, overview } = reader.export(run, 0);
+    const totals = overview.overall;
+    assert.deepEqual([totals.modelCalls, totals.dispatches, totals.forwardedDispatches, totals.replayedDispatches], [4, 4, 4, 4]);
+    assert.deepEqual([totals.totalTokens, totals.settled, totals.missing, totals.pending], [33, 3, 1, 0]);
+    assert.equal(overview.dropped + overview.removed, 0);
+    assert.ok(overview.gaps.includes('capped'));
+    const requested = events.filter(e => e.kind === 'model.requested');
+    const dispatched = events.filter(e => e.kind === 'transport.dispatched');
+    const forwarded = events.filter(e => e.kind === 'transport.forwarded');
+    assert.equal(requested[2]!.fields['messageCount'], 2200);
+    for (const list of [requested, dispatched, forwarded]) {
+      assert.equal((list[0]!.fields['messages'] as unknown[]).length, 65);
+      assert.equal(list[2]!.fields['manifestOmitted'], true);
+      assert.equal(list[2]!.fields['messages'], undefined);
+      assert.deepEqual(list[3]!.fields['messages'], list[0]!.fields['messages']);
+    }
+    assert.deepEqual(dispatched[1]!.fields['messages'], dispatched[0]!.fields['messages']);
+    assert.equal(forwarded[1]!.fields['format'], 'unrecognized');
+    assert.equal(forwarded[1]!.fields['messages'], undefined);
+    assert.equal(forwarded[1]!.fields['bytes'], partialBytes);
+    assert.ok(!JSON.stringify(events).includes(secret));
+  } finally { reader.close(); }
+});
+
 test('a wire snapshot detaches its tail, refuses a different dispatch and preserves policy failures', () => {
   const store = new TraceStore(sandbox());
   const first = { ...run, dispatchId: randomUUID() };
