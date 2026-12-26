@@ -175,7 +175,7 @@ export function localRevisions(rows, report, current) {
   // Count the whole lines containing each identifier, independent of their
   // order. A different line is a review lead, never a semantic judgement.
   function index(text) {
-    const words = /(?<![A-Za-z0-9_-])[A-Z]{2,8}(?:-[A-Z]{0,4})?\d{1,8}(?![A-Za-z0-9_-])/g;
+    const words = /(?<![A-Za-z0-9_-])(?:[A-Z]{2,8}(?:-[A-Z]{0,4})?\d{1,8}|[A-Z]\d{3,8})(?![A-Za-z0-9_-])/g;
     const codes = new Map();
     let hits = 0;
     for (const line of text.split(/\r?\n/)) {

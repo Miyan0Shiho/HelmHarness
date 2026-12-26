@@ -108,7 +108,7 @@ export function literalPath(rows) {
 export function identifierLeads(rows) {
   const known = new Set(), listed = new Set(), leads = [];
   let gaps = 0, covered = 0, limited = false;
-  const words = /(?<![A-Za-z0-9_-])[A-Z]{2,8}(?:-[A-Z]{0,4})?\d{1,8}(?![A-Za-z0-9_-])/g;
+  const words = /(?<![A-Za-z0-9_-])(?:[A-Z]{2,8}(?:-[A-Z]{0,4})?\d{1,8}|[A-Z]\d{3,8})(?![A-Za-z0-9_-])/g;
   function visit(value, accept) {
     if (typeof value !== 'string' || !value.length) return;
     words.lastIndex = 0;
@@ -170,7 +170,7 @@ export function historicalReasoning(rows, term = null) {
   if (term !== null && (typeof term !== 'string' || !term.length || term.length > 256)) throw Error('INVALID_LITERAL');
   const prior = new Map(), instructions = new Map(), groups = new Map();
   let covered = 0, gaps = 0, limited = false, hits = 0;
-  const words = /(?<![A-Za-z0-9_-])[A-Z]{2,8}(?:-[A-Z]{0,4})?\d{1,8}(?![A-Za-z0-9_-])/g;
+  const words = /(?<![A-Za-z0-9_-])(?:[A-Z]{2,8}(?:-[A-Z]{0,4})?\d{1,8}|[A-Z]\d{3,8})(?![A-Za-z0-9_-])/g;
   function visit(value, accept) {
     if (typeof value !== 'string' || !value.length) return;
     if (term !== null) {

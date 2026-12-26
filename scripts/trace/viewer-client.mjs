@@ -1,5 +1,5 @@
 /** Compiled into the offline reader as a single function. No imports or dynamic evaluation. */
-export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, historyScan) {
+export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, historyScan, scanRevisions) {
   'use strict';
   const $ = id => document.getElementById(id);
   const fmt = x => typeof x === 'number' ? x.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '未知';
@@ -398,6 +398,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   if (frame.local) {
     $('scan-ids').onclick = showLeads;
     $('scan-history').onclick = showCarriedIds;
+    $('scan-revisions').onclick = () => { $('follow').open = false; go('w', 2); };
     $('locate').onsubmit = event => { event.preventDefault(); literal = $('literal').value; showLiteral(); };
     $('locate').onreset = () => { autoLiteral = false; literal = ''; $('id-leads').replaceChildren(); showLiteral(); };
     $('literal').oninput = () => { autoLiteral = false; if (literal) { literal = ''; showLiteral(); } };
@@ -862,6 +863,35 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   function readLabel(scope) {
     return ({ whole: '全文', selection: '部分行', past_end: '超出末尾', clipped: '字符截断', lossy: '解码有损' })[scope] ?? '读取范围未知';
   }
+  function revisionView() {
+    if (!frame.local || typeof scanRevisions !== 'function') return null;
+    const result = scanRevisions(pastRows(revealedAttempts()), report, current);
+    if (!(result.covered || result.skipped || result.gaps || result.limited)) return null;
+    const detail = (label, v) => el(
+      row(tag(label), qLink(v.q), '工具槽 ' + v.slot, link(v.seq), bytes(v.bytes), '写入', link(v.effect), '回执', link(v.receipt)),
+      row(v.readback ? row('同版完整回读', link(v.readback)) : tag('未确认同版完整回读'),
+        v.input ? row(v.boundary === 'sdk' ? 'SDK 输入逐字一致' : '转交输入逐字一致', link(v.input)) : tag('未确认回读全文进入输入')));
+    function findIn(code, version) {
+      $('follow').open = true;
+      locateHit(code, version.seq);
+      $('follow').scrollIntoView({ block: 'start' });
+    }
+    const chips = (label, terms, version) => terms.length
+      ? line(label + '（' + terms.length + '）', row(...terms.map(t => btn(t, () => findIn(t, version), 'link'))))
+      : null;
+    return box('两次写入之间的编号变化',
+      p('按同一文件的相邻版本比对。本页核对了 ' + result.covered + ' 次写入，另跳过 ' + result.skipped
+        + ' 次未执行提案。无法确认的项目 ' + result.gaps + ' 处。' + (result.limited ? '触及分析容量上限，结果不完整。' : '')),
+      p('文字来自与执行效果关联的提案。点编号查看出现位置。“所在行变化”也包括同一行里的其他文字发生变化。'
+        + '删掉编号不一定删错，需核对原始依据和最新要求。'),
+      !result.pairs.length ? p('当前未找到可比较的两次写入。须提前授权保存输入，且在本页能核对两个连续版本的实际变更。') : null,
+      ...result.pairs.map(pair => e('section', 'revision-pair',
+        e('h4', '', pair.path), detail('前一版', pair.before), detail('后一版', pair.after),
+        chips('消失', pair.removed, pair.before), chips('新增', pair.added, pair.after),
+        chips('所在行变化', pair.changed, pair.after),
+        pair.limited ? tag('超过编号展示上限，清单不完整', 'amber') : null,
+        !(pair.removed.length || pair.added.length || pair.changed.length) ? p('未检出编号差异，其他文字仍可能变化。') : null)));
+  }
   function fileOverview() {
     const measured = report.workload.reads;
     const write = version => {
@@ -886,6 +916,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     return [
       title('全程概览  /  文件', '读回与覆盖', tag(report.files.length + ' 个变更路径')),
       p('每一版都保留实际观测的位置。两次写入同一路径之间的读取可能只读到片段，外部改动也可能没有记录。'),
+      revisionView(),
       ...report.files.map(f => box(f.labels.join(' / ') || short(f.pathId),
         ...f.versions.map(write), f.restores.length ? line('恢复相关', row(f.restores.map(link))) : null)),
       report.changedReads.length ? box('相同参数，回执改变',

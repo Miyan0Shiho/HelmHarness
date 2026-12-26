@@ -208,3 +208,6 @@ dialog::backdrop { background: #1528407d }
   #tabs button { font-size: 12px; padding: 10px 6px }
   header { flex-wrap: wrap }
 }
+.revision-pair { padding: 12px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.revision-pair h4 { margin: 0 0 8px; font: 650 14px/1.5 ui-monospace, monospace; }
+.revision-pair .row { row-gap: 5px; }

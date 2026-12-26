@@ -137,6 +137,14 @@ test('an explicitly allowed effect can be compared without asserting a readback'
   assert.equal(pair.after.boundary, null);
 });
 
+test('single-letter rule codes survive CSV comparison without treating ordinal numbers as rules', () => {
+  const { run } = fixture(['A006,NAME\nE501,-\nQ1 R23','A006,RENAMED\nF405,-\nQ2 R24']);
+  const [pair] = run().pairs;
+  assert.deepEqual(pair.removed, ['E501']);
+  assert.deepEqual(pair.added, ['F405']);
+  assert.deepEqual(pair.changed, ['A006']);
+});
+
 test('count all lines for repeated identifiers and never interpret their semantics', () => {
   const { run } = fixture([
     'AB12 here\nCD90 YES\nZZ33 moved\nAB12 also\nKQ70 same\nKQ70 same\nLIFT-XY43\nAB12_other',
