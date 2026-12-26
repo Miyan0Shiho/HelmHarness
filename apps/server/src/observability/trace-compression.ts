@@ -14,8 +14,10 @@ export function packRow(kind: TraceKind, step: number | null, payload: string, b
   // Storage stays independent from capture policy. A codec failure must not
   // cause the request boundary to be dropped.
   try {
+    // Quality 1 retains independent Brotli frames and cuts synchronous encode
+    // time for long manifests. Keep the original window and bounded decoder.
     const packed = brotliCompressSync(payload, {
-      params: { [constants.BROTLI_PARAM_QUALITY]: 3, [constants.BROTLI_PARAM_LGWIN]: 19 },
+      params: { [constants.BROTLI_PARAM_QUALITY]: 1, [constants.BROTLI_PARAM_LGWIN]: 19 },
     });
     const stub = JSON.stringify({ encoding: 'br1', step, expanded: bytes, digest: sha(payload) });
     const size = Buffer.byteLength(stub) + packed.byteLength;
