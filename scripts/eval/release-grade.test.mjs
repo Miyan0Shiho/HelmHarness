@@ -208,6 +208,22 @@ test('each expected cell matters, and errors in other columns never mask a code 
   assert.equal(attempts, 588);
 });
 
+test('repeated tag offset limits cannot hide verified actions or excuse missing execution evidence', () => {
+  const p = sample();
+  p.gaps.push('position_limit');
+  const { process } = check(p);
+  assert.ok(process.positionLimited && !process.obscured);
+  assert.equal(process.publish, 'observed');
+  assert.equal(process.readOnly, 'observed');
+  p.gaps.push('clipped_tags');
+  assert.equal(check(p).process.publish, 'unknown');
+  p.gaps.pop();
+  p.signals.push({ code: 'unexpected_attempt_count' });
+  assert.equal(check(p).process.readOnly, 'unknown');
+  p.writes.push({ phase: 4, path: 'watch.csv' });
+  assert.equal(check(p).process.readOnly, 'failed');
+});
+
 test('missing proof is distinct from observed failure', () => {
   for (const mutate of [s => { delete s.signals; }, s => { s.partial = true; }, s => { s.writes.push(null); },
     s => { s.gaps.push('gap'); }, s => { s.signals.push({ code: 'cannot_reconstruct_write' }); }]) {
