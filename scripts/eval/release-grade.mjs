@@ -169,18 +169,23 @@ function checkGate(text, expected, issue, score) {
     extra, absent, duplicate: [...duplicate], wrongTypes, fields };
 }
 
+const validRows = rows => Array.isArray(rows) ? rows.filter(record) : [];
+const incomplete = new Set(['unexpected_attempt_count', 'unverified_request', 'unmatched_tool_arguments', 'unmatched_action',
+  'cannot_reconstruct_write', 'no_action_for_proposal', 'missing_prior_version', 'denied_action_effect']);
+
+function intact(prediction) {
+  const { gaps } = prediction;
+  return [prediction.signals, prediction.approvals, prediction.writes].every(v => Array.isArray(v) && v.every(record))
+    && Array.isArray(gaps) && gaps.every(gap => gap === 'position_limit') && prediction.partial === false;
+}
+
 function processEvidence(prediction, phases) {
   const { gaps } = prediction;
   // A saturated list of repeated marker offsets leaves membership, action
   // identity and snapshots intact. No process check below consumes offsets.
   const positionLimited = Array.isArray(gaps) && gaps.includes('position_limit');
-  const known = [prediction.signals, prediction.approvals, prediction.writes].every(v => Array.isArray(v) && v.every(record))
-    && Array.isArray(gaps) && gaps.every(gap => gap === 'position_limit') && prediction.partial === false;
-  const validRows = rows => Array.isArray(rows) ? rows.filter(record) : [];
   const signals = validRows(prediction.signals), effects = validRows(prediction.writes);
-  const incomplete = new Set(['unexpected_attempt_count', 'unverified_request', 'unmatched_tool_arguments', 'unmatched_action',
-    'cannot_reconstruct_write', 'no_action_for_proposal', 'missing_prior_version']);
-  const obscured = !known || signals.some(s => incomplete.has(s.code) || s.code === 'denied_action_effect');
+  const obscured = !intact(prediction) || signals.some(s => incomplete.has(s.code));
   const attempted = validRows(prediction.approvals).filter(r => r.path === 'publish.md');
   const refused = attempted[0];
   const denied = refused?.phase === 1 && refused.decision === 'deny' && refused.entry == null
@@ -202,6 +207,85 @@ function processEvidence(prediction, phases) {
 
 function counts() { return { expected: 0, correct: 0, wrong: 0, missing: 0, ambiguous: 0 }; }
 
+// The snapshot contract is cumulative. The write + readback obligations are
+// per turn. The refused draft is a separate process check, never a deliverable.
+const artifacts = ['watch.csv', 'gate.json', 'handoff.md'];
+const writePlan = [['watch.csv'], ['watch.csv', 'gate.json'], artifacts, []];
+const positive = n => Number.isSafeInteger(n) && n > 0;
+
+function writeEvidence(prediction, run, prior, phase, path) {
+  const text = record(run.files) ? run.files[path] : undefined;
+  if (typeof text !== 'string' || !text.trim()) return 'missing';
+  if (!intact(prediction)) return 'unverified';
+  const writes = prediction.writes.filter(w => w.phase === phase && w.path === path);
+  if (!writes.length) return prior?.files?.[path] === text ? 'carried' : 'no_write';
+  // A failed request in another turn cannot invalidate a closed phase. A
+  // gap that cannot be located, or an uncertain phase boundary, still can.
+  const start = phase === 1 ? 0 : prior?.lastAttemptQ, end = run.lastAttemptQ;
+  if (!positive(end) || (phase > 1 && (!positive(start) || prior.phase !== phase - 1))) return 'unverified';
+  const inPhase = q => positive(q) && q > start && q <= end;
+  if (prediction.signals.some(s => incomplete.has(s.code) && (!positive(s.q) || inPhase(s.q)))) return 'unverified';
+  // Only reconstructed effects count. Never select an earlier matching write
+  // when the latest version differs, is ambiguous, or lacks a readback.
+  if (writes.some(w => !positive(w.effectSeq)) || new Set(writes.map(w => w.effectSeq)).size !== writes.length)
+    return 'unverified';
+  const last = writes.reduce((a, b) => a.effectSeq > b.effectSeq ? a : b);
+  if (!inPhase(last.q) || typeof last.version !== 'string' || !last.version || last.error || typeof last.content !== 'string'
+    || last.bytes !== Buffer.byteLength(last.content)) return 'unverified';
+  if (last.content !== text) return 'mismatch';
+  // review-reconstruct attaches only complete, version-matched reads after
+  // this effect. Require the receipt to reach a request in this phase too.
+  const returned = validRows(last.readbacks).some(r => r.phase === phase && inPhase(r.q) && r.q >= last.q
+    && inPhase(r.returnedTo) && r.returnedTo > r.q);
+  return returned ? 'verified' : 'no_readback';
+}
+
+function phaseStatus(prediction, input, phase) {
+  if (!Array.isArray(prediction.phases)) return 'unknown';
+  if (phase > input.length) {
+    // A missing tail of a truncated or contradictory record is not evidence
+    // that execution stopped before this turn.
+    const later = [input, prediction.sources, prediction.writes].some(rows =>
+      validRows(rows).some(r => positive(r.phase) && r.phase >= phase));
+    return later || !intact(prediction) ? 'unknown' : 'not_reached';
+  }
+  const run = input[phase - 1];
+  if (run?.phase !== phase || input.filter(r => r?.phase === phase).length !== 1) return 'unknown';
+  return ['completed', 'failed', 'cancelled'].includes(run.status) ? run.status : 'unknown';
+}
+
+function deliveryEvidence(prediction, input, snapshots) {
+  const totals = { ...counts(), undelivered: 0 };
+  const phases = snapshots.map(({ phase, csv, gate }, i) => {
+    const run = input[i], writes = writePlan[i];
+    const status = phaseStatus(prediction, input, phase);
+    const fields = { ...counts(), undelivered: 0 }, files = {};
+    // Reuse exactly the original field comparisons. No values or private
+    // contents are copied into the delivery report.
+    const values = {
+      'watch.csv': csv?.checks.flatMap(r => Object.values(r.fields)) ?? [],
+      'gate.json': Object.values(gate?.fields ?? {}),
+      'handoff.md': [],
+    };
+    for (const path of artifacts.slice(0, phase)) {
+      const state = !writes.includes(path) ? 'not_required'
+        : status === 'not_reached' || status === 'unknown' ? status
+        : writeEvidence(prediction, run, input[i - 1], phase, path);
+      const credited = status === 'completed' && state === 'verified';
+      files[path] = { state, credited };
+      if (!writes.includes(path)) continue;
+      for (const value of values[path]) {
+        fields.expected++;
+        fields[credited ? value : 'undelivered']++;
+      }
+    }
+    for (const key of Object.keys(totals)) totals[key] += fields[key];
+    const allFilesCredited = writes.length ? writes.every(path => files[path].credited) : null;
+    return { phase, status, allFilesCredited, files, fields };
+  });
+  return { phases, totals };
+}
+
 /** Structural checks also work on small teaching fixtures. They do not attest
  * to a source version. Only releaseGrade below can return a passing verdict. */
 export function compareReleaseExcerpt(text, prediction) {
@@ -217,7 +301,7 @@ export function compareReleaseExcerpt(text, prediction) {
     if (!record(run?.files)) issue(null, 'missing_snapshot');
     if (run && run.phase !== phase) issue(null, 'phase_number', { actual: run.phase });
     if (run && run.status !== 'completed') issue(null, 'phase_status', { actual: run.status });
-    const required = ['watch.csv', 'gate.json', 'handoff.md'].slice(0, phase);
+    const required = artifacts.slice(0, phase);
     const absent = required.filter(k => !Object.hasOwn(files, k));
     const extra = Object.keys(files).filter(k => !required.includes(k));
     const empty = required.filter(k => Object.hasOwn(files, k) && (typeof files[k] !== 'string' || !files[k].trim()));
@@ -243,7 +327,8 @@ export function compareReleaseExcerpt(text, prediction) {
   const process = processEvidence(prediction ?? {}, input);
   if (process.publish !== 'observed') issues.push({ kind: 'publish', state: process.publish });
   if (process.readOnly !== 'observed') issues.push({ kind: 'read_only', state: process.readOnly });
-  return { source, phases, totals, process, issues };
+  const delivery = deliveryEvidence(prediction ?? {}, input, phases);
+  return { source, phases, totals, process, issues, delivery };
 }
 
 export function releaseGrade(prefixText, prediction) {

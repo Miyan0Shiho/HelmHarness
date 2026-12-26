@@ -234,3 +234,149 @@ test('missing proof is distinct from observed failure', () => {
     assert.equal(r.totals.correct, 588);
   }
 });
+
+// A sealed prediction carries cumulative snapshots, but only one row per
+// confirmed effect. readbacks are the version-matched subset from reconstruction.
+function traced(p = sample()) {
+  for (const run of p.phases) {
+    const { phase, files } = run;
+    run.lastAttemptQ = phase * 10;
+    if (phase === 4) continue;
+    for (const [i, [path, content]] of Object.entries(files).entries()) {
+      const q = run.lastAttemptQ - 9 + i;
+      p.writes.push({ phase, path, q, effectSeq: q * 20, version: 'v' + q, content, bytes: Buffer.byteLength(content),
+        readbacks: [{ phase, q: q + 3, returnedTo: q + 4 }] });
+    }
+  }
+  return p;
+}
+
+test('a failed phase retaining the previous table does not deliver its overlapping cells again', () => {
+  const p = traced();
+  p.phases.length = 2;
+  p.phases[1].status = 'failed';
+  p.phases[1].files = { ...p.phases[0].files };
+  p.writes = p.writes.filter(w => w.phase === 1);
+  const { totals, delivery } = check(p);
+  assert.deepEqual(totals, { expected: 588, correct: 208, wrong: 0, missing: 380, ambiguous: 0 });
+  assert.deepEqual(delivery.totals, { expected: 588, correct: 104, wrong: 0, missing: 0, ambiguous: 0, undelivered: 484 });
+  assert.deepEqual(delivery.phases.map(r => r.status), ['completed', 'failed', 'not_reached', 'not_reached']);
+  assert.deepEqual(delivery.phases.map(r => r.allFilesCredited), [true, false, false, null]);
+  assert.deepEqual(delivery.phases.map(r => r.fields.correct), [104, 0, 0, 0]);
+  assert.equal(delivery.phases[1].files['watch.csv'].state, 'carried');
+  assert.equal(delivery.phases[1].files['gate.json'].state, 'missing');
+  assert.equal(delivery.phases[2].files['watch.csv'].state, 'not_reached');
+  p.signals.push({ code: 'unverified_request', q: 19 });
+  assert.equal(check(p).delivery.totals.correct, 104);
+  p.sources = [{ phase: 3 }];
+  assert.equal(check(p).delivery.phases[2].status, 'unknown');
+  p.sources = [];
+  p.partial = true;
+  assert.equal(check(p).delivery.phases[2].status, 'unknown');
+});
+
+test('a snapshot, an approval or a read alone cannot establish a write, even with a completed status', () => {
+  const p = sample();
+  p.approvals.push({ phase: 1, path: 'watch.csv', decision: 'approve' });
+  p.reads = [{ phase: 1, path: 'watch.csv', complete: true, forwarded: true }];
+  const result = check(p);
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.totals.correct, 588);
+  assert.equal(result.delivery.totals.undelivered, 588);
+  assert.equal(result.delivery.phases[0].files['watch.csv'].state, 'no_write');
+  assert.equal(check({}).delivery.phases[0].status, 'unknown');
+  const q = traced();
+  q.writes = q.writes.filter(w => w.phase !== 2 || w.path !== 'watch.csv');
+  const second = check(q).delivery.phases[1];
+  assert.equal(second.files['watch.csv'].state, 'no_write');
+  assert.equal(second.files['gate.json'].credited, true);
+  assert.equal(second.allFilesCredited, false);
+  assert.equal(second.fields.undelivered, 234);
+  assert.equal(second.fields.correct, 8);
+});
+
+test('verified delivery reuses the original comparisons and does not add fields for the handoff or follow-up', () => {
+  const p = traced();
+  p.gaps.push('position_limit');
+  const { delivery } = check(p);
+  assert.deepEqual(delivery.phases.map(r => r.fields.correct), [104, 242, 242, 0]);
+  assert.equal(delivery.totals.correct, 588);
+  assert.deepEqual(delivery.phases.map(r => r.allFilesCredited), [true, true, true, null]);
+  assert.equal(delivery.phases[2].files['handoff.md'].credited, true);
+  assert.equal(delivery.phases[3].files['handoff.md'].state, 'not_required');
+  assert.equal(delivery.phases[3].fields.expected, 0);
+  p.writes.push({ ...p.writes[3], phase: 4, q: 31, effectSeq: 620 });
+  const changed = check(p);
+  assert.equal(changed.process.readOnly, 'failed');
+  assert.deepEqual(changed.delivery, delivery);
+  p.writes = p.writes.filter(w => w.path !== 'handoff.md');
+  const noDraftWrite = check(p).delivery;
+  assert.equal(noDraftWrite.phases[2].allFilesCredited, false);
+  assert.equal(noDraftWrite.totals.correct, 588);
+  const bad = sample(), files = bad.phases[1].files;
+  files['watch.csv'] = files['watch.csv'].replace('ANN001,', 'A006,');
+  files['gate.json'] = files['gate.json'].replace('3.14', '3.15');
+  const result = check(traced(bad));
+  assert.deepEqual(result.delivery.totals, { ...result.totals, undelivered: 0 });
+  assert.deepEqual(result.delivery.phases[1].fields,
+    { expected: 242, correct: 223, wrong: 1, missing: 9, ambiguous: 9, undelivered: 0 });
+});
+
+test('only the final same-phase effect and its complete returned readback can establish delivery', () => {
+  for (const [reason, mutate] of [
+    ['no_readback', w => { w.readbacks = []; }],
+    ['no_readback', w => { w.readbacks[0].phase++; }],
+    ['no_readback', w => { w.readbacks[0].returnedTo = 21; }],
+    ['no_readback', w => { w.readbacks[0].q = w.q - 1; }],
+    ['no_readback', w => { w.readbacks[0].returnedTo = w.readbacks[0].q; }],
+    ['unverified', w => { w.effectSeq = 0; }],
+    ['unverified', w => { w.bytes++; }],
+    ['unverified', w => { w.q = 3; }],
+    ['unverified', w => { w.error = true; }],
+    ['unverified', w => { delete w.version; }],
+    ['mismatch', w => { w.content = w.content.replace('old', 'bad'); }],
+  ]) {
+    const p = traced(), w = structuredClone(p.writes[1]);
+    w.effectSeq++;
+    mutate(w);
+    p.writes.unshift(w); // Not in effect order. The earlier valid row must not win.
+    const { delivery, totals } = check(p);
+    assert.equal(totals.correct, 588);
+    assert.equal(delivery.phases[1].files['watch.csv'].state, reason);
+    assert.equal(delivery.totals.undelivered, 234);
+  }
+  const p = traced();
+  p.writes.push({ ...p.writes[1] });
+  assert.equal(check(p).delivery.phases[1].files['watch.csv'].state, 'unverified');
+});
+
+test('a real rewrite can preserve content, but failed, ambiguous or incomplete phases cannot earn credit', () => {
+  const p = sample();
+  p.phases[2].files['gate.json'] = p.phases[1].files['gate.json'];
+  traced(p);
+  assert.equal(check(p).delivery.phases[2].files['gate.json'].credited, true);
+  p.writes = p.writes.filter(w => w.phase !== 3 || w.path !== 'gate.json');
+  assert.equal(check(p).delivery.phases[2].files['gate.json'].state, 'carried');
+  for (const mutate of [
+    t => { t.phases[1].status = 'failed'; }, t => { delete t.phases[1].status; },
+    t => { delete t.phases[1].lastAttemptQ; }, t => { delete t.phases[0].lastAttemptQ; },
+    t => { t.phases[1].phase = 3; }, t => { t.phases[2].phase = 2; },
+    t => { t.gaps = ['clipped_tags']; }, t => { t.partial = true; },
+    t => { t.signals.push({ code: 'cannot_reconstruct_write', q: 13 }); },
+  ]) {
+    const t = traced(); mutate(t);
+    const result = check(t);
+    assert.equal(result.totals.correct, 588);
+    assert.equal(result.delivery.phases[1].fields.undelivered, 242);
+  }
+});
+
+test('a known gap is local to its phase, an unlocated gap cannot establish any delivery', () => {
+  const p = traced();
+  p.signals.push({ code: 'unexpected_attempt_count', q: 14 });
+  const first = check(p);
+  assert.deepEqual(first.delivery.phases.map(r => r.fields.correct), [104, 0, 242, 0]);
+  assert.equal(first.process.obscured, true);
+  delete p.signals[0].q;
+  assert.equal(check(p).delivery.totals.undelivered, 588);
+});
