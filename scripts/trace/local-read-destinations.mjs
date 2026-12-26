@@ -79,7 +79,8 @@ export function localReadDestinations(history, splits, report, current) {
           && valid(p.position) && report.requests[p.q - 1].compaction === render.compactionId;
       });
       if (good && size === d.length && next === path.last + 1)
-        d.summary = { first: path.first, last: path.last, render: path.render, pieces: path.pieces, boundary: r.boundary };
+        // A segment with only the host wrapper has none of the receipt text.
+        d.summary = { first: path.pieces[0].q, last: path.last, render: path.render, pieces: path.pieces, boundary: r.boundary };
     }
     // A blocked request proves no forwarding only for that attempt. Old
     // recordings may show only a projection, with no transport evidence.

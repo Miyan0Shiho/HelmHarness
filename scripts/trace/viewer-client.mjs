@@ -964,6 +964,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     if (!scan.records.length) return [head, empty('当前没有同时具备完整输入、单次派发和有效核销的请求。请检查录制授权与游标。')];
     const segments = privateChecks.splits(items, report, current, true);
     const routes = privateChecks.destinations(scan, segments, report, current);
+    const counts = privateChecks.readCounts(routes, scan, items, report, current);
+    const byReceipt = new Map(counts.checks.map(c => [c.source, c]));
+    const differs = d => {
+      const c = byReceipt.get(d.source);
+      return c && c.printed !== c.physical;
+    };
+    const nearby = d => !!byReceipt.get(d.source)?.near.length;
     const host = el(), table = el();
     const locate = new Map(items.map(t => [t.seq, t.saved]));
     const points = new Map(scan.records.map(t => [t.q, t]));
@@ -1002,6 +1009,32 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       return el(row(tag(item.whole ? '整条相同' : '正文相同'), tag(labels[item.match]), open),
         row(origin(item.from), '→', origin(item.to)));
     }
+    function countView(c) {
+      if (!c) return null;
+      const mismatch = c.physical !== c.printed;
+      const facts = row(tag('回执显示 ' + fmt(c.printed) + ' 行', mismatch ? 'amber' : ''),
+        tag('实际 ' + fmt(c.physical) + ' 个物理行'),
+        c.physical ? tag(c.lf ? '末尾有 LF' : '末尾无 LF') : tag('空文件'),
+        c.blank == null ? null : tag(c.blank ? '最后一行为空' : '最后一行非空'));
+      const notes = c.near.map(v => {
+        const snippet = details('看行数所在原文');
+        snippet.ontoggle = () => {
+          if (!snippet.open || snippet.childElementCount > 1 || !lookup.has(v.seq)) return;
+          const saved = locate.get(v.seq);
+          const text = v.reason ? saved?.reasoning_content : saved?.content;
+          const a = Math.max(0, v.pathOffset - 48), b = v.offset + v.length;
+          if (!text || !text.startsWith(String(v.number), v.offset)) return;
+          snippet.append(e('pre', 'excerpt', a ? '…' : '', text.slice(a, v.offset),
+            e('mark', '', text.slice(v.offset, b)), text.slice(b, b + 80), b + 80 < text.length ? '…' : ''));
+        };
+        return e('div', 'match-row count-hit', row(qLink(v.q), link(v.seq),
+          v.reason ? '推理原文' : v.purpose === 'summary' ? '摘要正文' : '答复正文',
+          tag(v.number + ' 行', v.number === c.physical ? '' : 'amber'), '偏移 ' + fmt(v.offset),
+          v.replay ? tag('离线回放') : null), snippet);
+      });
+      return el(facts, mismatch ? p('旧回执按换行符切分后的位置计数。空文件或末尾换行会多一个位置。') : null,
+        ...notes, notes.length ? p('同一次返回中，文件名后出现相同行数。可能是在引用工具或讨论错误，需对照原文。') : null);
+    }
     function routeView(d) {
       const a = report.actions[d.action - 1];
       const summary = d.summary, answer = d.answer, local = d.local;
@@ -1038,7 +1071,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         : answer ? '仅核对到主答' : summary ? '仅核对到摘要' : local ? local.blocked ? '本地拦截' : '仅见构造' : '去向未核实';
       const item = details('Q' + d.origin + ' · 回执 #' + d.source + ' · ' + label,
         row('提案', qLink(d.origin), actionLink(a), '完整读取', link(a.returned), '回执', link(d.source)),
-        ...steps.sort((a, b) => a[0] - b[0]).map(s => s[1]), answer || summary ? open : null);
+        ...steps.sort((a, b) => a[0] - b[0]).map(s => s[1]), countView(byReceipt.get(d.source)),
+        answer || summary ? open : null);
       item.classList.add('read-route');
       item.dataset.source = d.source;
       return item;
@@ -1052,11 +1086,20 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         row(tag(fmt(z.rows.length) + ' 次完整读取'), tag('两处都有 ' + z.both),
           tag('仅核对到主答 ' + z.answerOnly), tag('仅核对到摘要 ' + z.summaryOnly)),
         row(tag('本地拦截 ' + z.blocked), tag('仅见构造 ' + z.projection), tag('未核实 ' + z.unknown)),
+        counts.incomplete ? p(counts.limited ? '行数核对超过本页上限。' : '行数证据不完整。') :
+          row(tag('核对行数 ' + z.rows.filter(d => byReceipt.has(d.source)).length),
+            tag('回执行数有差异 ' + z.rows.filter(differs).length),
+            tag('返回中也提到行数 ' + z.rows.filter(nearby).length)),
         z.both ? p('两处都能核实的 ' + z.both + ' 份中，' + z.summariesFirst + ' 份先进入摘要请求，'
           + z.answersFirst + ' 份先进入主答请求。') : null,
         p('每份按实际执行计一次。起止范围选提案，往后查到当前截止事件。'
           + '主答和摘要各列本页最早可核实的一次。摘要核对输入，不代表要点留进了摘要输出。'
           + (z.multiple ? '其中 ' + z.multiple + ' 份需跨段拼回。' : '')),
+        details('怎样核对行数',
+          p('只查能与完整原文和工具标记对上的回执。按 LF 或 CRLF 计数，未以换行结束的最后一行也算一行。物理行数与 CSV 逻辑记录数可能不同。'),
+          p('回执显示数与物理行数有差异时，查这份回执进入的主答和摘要请求。跨段时只查收齐回执首行的那次请求。只列每份返回的正文、推理各自首处线索。'
+            + '文件路径后同一行内 192 个字符以内须出现相应的数字和行数单位（行、line、lines）。过滤明显的跨句、邻近文件名、序号和范围。不查后续转述或工具参数。'
+            + '按回执计数，缺少线索不能证明没有影响。')),
         details('哪些情况会缺证',
           p('只看已纳入请求提出、整份读取成功且原样送达历史的非空回执。'
             + '路径归一化、裁剪、分卷、调用标识冲突或授权范围不足都可能让正文无法逐条核对。'
@@ -1068,7 +1111,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       const filters = [['全部', () => true], ['两处都有', d => d.answer && d.summary],
         ['先摘要后主答', d => d.answer && d.first === 'summary'],
         ['仅主答', d => d.answer && !d.summary], ['仅摘要', d => d.summary && !d.answer],
-        ['跨段', d => d.summary?.pieces.length > 1], ['本地与缺证', d => !d.answer && !d.summary]];
+        ['跨段', d => d.summary?.pieces.length > 1], ['本地与缺证', d => !d.answer && !d.summary],
+        ['行数有差异', differs], ['返回提及行数', nearby]];
       const buttons = row(), entries = el();
       function pageOf(filter, offset = 0) {
         const rows = z.rows.filter(filter), end = Math.min(rows.length, offset + 12);

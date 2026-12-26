@@ -13,6 +13,7 @@ import { localSplitTrail } from '../trace/local-split-trail.mjs';
 import { localMatches } from '../trace/local-search.mjs';
 import { localInputHistory, inputHistoryRange } from '../trace/local-input-history.mjs';
 import { localReadDestinations, readDestinationRange } from '../trace/local-read-destinations.mjs';
+import { localReadCounts } from '../trace/local-read-counts.mjs';
 import { localRevisions } from '../trace/local-revisions.mjs';
 import { localTables } from '../trace/local-tables.mjs';
 import { localCitations } from '../trace/local-citations.mjs';
@@ -54,7 +55,8 @@ export function examine(frame, through) {
   const citations = localCitations(rows, report, events);
   const history = localInputHistory(rows, report, events);
   const destinations = localReadDestinations(history, splits, report, events);
-  return { report, splits, revisions, trails, tables, citations, history, destinations };
+  const lines = localReadCounts(destinations, history, rows, report, events);
+  return { report, splits, revisions, trails, tables, citations, history, destinations, lines };
 }
 
 export function verifyCursor(frame, through) {
@@ -195,6 +197,13 @@ function afterReadback(report, frame) {
 
 function carryAt(s, at, frame) {
   const { revisits, anomalies } = s.report;
+  const count = s.lines.checks.find(c => c.source === 937);
+  check(!s.lines.incomplete && !!count === (at >= 952), 'R07_RECEIPT');
+  if (count) {
+    check(count.printed === 28 && count.physical === 27 && count.lf && !count.blank, 'R07_LINES');
+    check(same(count.near.map(h => [h.q, h.seq, h.reason, h.offset, h.number]), at < 1071 ? [] :
+      [[19, 1071, false, 2399, 28], [19, 1071, true, 533, 28]]), 'R07_OUTPUT');
+  }
   check(revisits.length === Number(at >= 1181), 'R06_EARLY');
   const flags = anomalies.filter(x => x.code === 'reads_after_verified_write');
   check(flags.length === revisits.length, 'R06_FLAG');
@@ -208,6 +217,10 @@ function carryAt(s, at, frame) {
         && z.summariesFirst === 8 && z.answersFirst === 17 && z.projection === 0
         && same(z.rows.filter(d => d.summary?.pieces.length > 1).map(d => d.source), [1374, 1691]),
         'R06_ROUTES');
+      const later = new Set(z.rows.map(d => d.source));
+      const counts = s.lines.checks.filter(c => later.has(c.source));
+      check(counts.length === 72 && counts.filter(c => c.near.length).length === 13
+        && !counts.find(c => c.source === 1376)?.near.length, 'R07_VERIFIED');
     }
     if (at >= 2095) {
       afterReadback(s.report, frame);
@@ -301,7 +314,7 @@ const cases = new Map([
   ['ruff-control', [[818, 824, 830, 831, 833, 834, 839, 844, 845, 900, 909, 927, 929, 930, 979,
     980, 993, 999, 1000], controlAt]],
   ['ruff-heal', [[2435, 2436, 2829, 2835, 2836, 2837], blockedAt]],
-  ['ruff-carry', [[939, 946, 1180, 1181, 2094, 2095], carryAt]],
+  ['ruff-carry', [[939, 946, 951, 952, 1070, 1071, 1180, 1181, 2094, 2095], carryAt]],
 ]);
 
 function withdraw(frame) {
@@ -310,7 +323,7 @@ function withdraw(frame) {
   const all = examine(frame, frame.through);
   for (const candidate of [none, outputs]) {
     check(same(all.report, candidate.report), 'PUBLIC_DEPENDS_ON_LOCAL_BODY');
-    check(!candidate.history.records.length && !candidate.destinations.reads.length
+    check(!candidate.history.records.length && !candidate.destinations.reads.length && !candidate.lines.checks.length
       && !candidate.splits.splits.length && !candidate.trails.length
       && !candidate.revisions.covered && !candidate.citations.mismatches.length
       && !candidate.tables.covered, 'INVENTED_MATERIAL');
