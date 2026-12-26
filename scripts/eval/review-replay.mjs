@@ -27,6 +27,8 @@ export function replayResponse(directory, end, nextMessages = []) {
     { choices: [{ index: 0, delta, finish_reason: f.finish }] },
     { choices: [], usage: {
       prompt_tokens: u.promptTokens, completion_tokens: u.completionTokens, total_tokens: u.totalTokens,
+      ...(u.cachedPromptTokens != null ? { prompt_cache_hit_tokens: u.cachedPromptTokens } : {}),
+      ...(u.cacheMissPromptTokens != null ? { prompt_cache_miss_tokens: u.cacheMissPromptTokens } : {}),
       ...(u.reasoningTokens != null ? { completion_tokens_details: { reasoning_tokens: u.reasoningTokens } } : {}),
     } },
   ];
