@@ -53,6 +53,7 @@ export async function openHost(dir: ReturnType<typeof fixture>, provider: Provid
       } }),
       providerFactory: () => provider,
       ...(full ? {} : { toolAllowlist: toolsFor(task) }),
+      ...(historicalPrompt ? { instructions: { legacyToolHints: true } } : {}),
       runtimeConfig: {
         maxSteps, maxProviderRetries: 0,
         ...(historicalPrompt ? { systemPrompt: historicalPrompt, calibrateInputTokens: false, preserveActiveRequest: false } : {}),
