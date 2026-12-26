@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { createDeepSeekProvider, observeModel } from '../../packages/runtime/dist/index.js';
 import { TraceStore } from '../../apps/server/src/observability/trace-store.ts';
 import { localOutputs, readLocalOutput } from './local-output.mjs';
-import { literalPath, localMatches } from './local-search.mjs';
+import { identifierLeads, literalPath, localMatches } from './local-search.mjs';
 import { bindLocalInputs, localInput } from './local-input.mjs';
 import { localFrame, writeLocalPage } from './local-view.mjs';
 import { page, snapshot } from './view.mjs';
@@ -224,6 +224,41 @@ test('literal changes compare like inputs and distinguish summary, answer and un
     { kind:'removed', from:2, at:4 }, { kind:'reasoning', at:4 }, { kind:'returned', from:5, at:6 },
     { kind:'removed', from:11, at:12 }, { kind:'tools', at:12 },
   ]);
+});
+
+test('identifier leads find a proposal before it recurs in history, never consult a future answer or imply guilt', () => {
+  const capture = (seq, text, saved = {}) => ({
+    seq, purpose:'answer', saved:{
+      state:'ended', inputs: text != null ? [{ source:'forwarded', body:JSON.stringify({
+        messages:[{ role:'tool',content:text },{ role:'assistant',reasoning_content:'SRC01',
+          tool_calls:[{ function:{ name:'lookup',arguments:'{"x":"DOC42"}' } }] }],
+        tools:[{ type:'function', function:{ name:'TOOL89' } }],
+      }) }] : [], content:'', tools:[], ...saved,
+    },
+  });
+  const rows = [
+    capture(9,'sheet 39 receipt RV25', { content:'RV39 = RV25. SRC01 TOOL89 DOC42 RV3900000000',
+      reasoning_content:'RV39',tools:[{ arguments:'{"x":"RV39"}' }] }),
+    capture(17,'RV39', { tools:[{ arguments:'{"x":"CASE-AB42"}' }] }),
+    capture(21,null,{content:'RV67'}),
+    { ...capture(25,'CASE-AB42', { content:'RV67 RV25',reasoning_content:'REV66' }), purpose:'summary' },
+  ];
+  assert.deepEqual(identifierLeads([]), { leads:[],gaps:0,covered:0,limited:false });
+  assert.deepEqual(identifierLeads(rows), {
+    leads:[
+      { id:'RV39',seq:9,purpose:'answer',field:'content',gaps:0 },
+      { id:'CASE-AB42',seq:17,purpose:'answer',field:'arguments',gaps:0 },
+      { id:'REV66',seq:25,purpose:'summary',field:'reasoning',gaps:1 },
+    ],gaps:1,covered:3,limited:false,
+  });
+  assert.deepEqual(identifierLeads(rows.slice(0,1)).leads, identifierLeads(rows).leads.slice(0,1));
+  const many = Array.from({ length:8200 }, (_,i) => 'REF'+i).join(' ');
+  const limited = identifierLeads([capture(1,'x',{content:many})]);
+  assert(limited.limited);
+  assert.equal(limited.leads.length,64);
+  const capped = identifierLeads([capture(1,many,{content:'REF8198'})]);
+  assert(capped.limited);
+  assert.deepEqual(capped.leads,[]);
 });
 
 test('unsupported input, inline images and excessive size are explicit gaps, not silent substitutions', async t => {

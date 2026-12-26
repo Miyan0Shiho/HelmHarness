@@ -1,5 +1,5 @@
 /** Compiled into the offline reader as a single function. No imports or dynamic evaluation. */
-export function mount(frame, analyse, matchLocal, traceLiteral) {
+export function mount(frame, analyse, matchLocal, traceLiteral, scanIds) {
   'use strict';
   const $ = id => document.getElementById(id);
   const fmt = x => typeof x === 'number' ? x.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '未知';
@@ -235,16 +235,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral) {
     return details(name + ' · ' + tr(d.state) + (transform ? ' · ' + tr(transform) : ''), ...info);
   }
   let literal = '';
-  function showLiteral() {
-    if (!frame.local || typeof matchLocal !== 'function') return;
-    const list = $('local-rows'), label = $('local-count'), path = $('local-path');
-    path.replaceChildren();
-    list.replaceChildren();
-    label.textContent = '';
-    if (!literal) return;
-    let total = 0, matches = 0, attached = 0;
-    const columns = [['input', '输入'], ['reasoning', '推理'], ['content', '正文'], ['tools', '工具']];
-    const words = { unknown: '未录', absent: '未命中', found: '有', empty: '无文字', partial: '不完整' };
+  function revealedAttempts() {
     const attempts = [], listed = new Set();
     for (const q of report.requests) {
       if (!['answer', 'summary'].includes(q.purpose)) continue;
@@ -262,6 +253,52 @@ export function mount(frame, analyse, matchLocal, traceLiteral) {
       attempts.push({ seq, purpose, partial: !end.fields.validTerminal || end.fields.finish === 'length',
         label: '#' + seq, tab: 's', key: seq });
     }
+    return attempts;
+  }
+  let autoLiteral = false;
+  function showLeads() {
+    const list = $('id-leads');
+    list.replaceChildren();
+    const rows = revealedAttempts().filter(r => lookup.has(r.seq)).sort((a,b) => a.seq - b.seq);
+    const bySeq = new Map(rows.map(r => [r.seq,r]));
+    const result = scanIds(rows.map(r => ({ ...r, saved: lookup.get(r.seq)?.kind === 'provider.finished'
+      ? frame.local[r.seq] : undefined })));
+    const fields = { reasoning: '推理', arguments: '工具参数', content: '正文' };
+    list.append(p('有单份可查输入 ' + result.covered + ' 次。缺口或不完整尝试 ' + result.gaps + ' 次。'
+      + (result.limited ? '触及扫描上限，后面的记录未继续比较。' : '')
+      + ' 仅检查本页已显示的消息、工具定义和参数。匹配大写字母加数字的编号。生成新编号可能符合任务要求。'));
+    if (!result.leads.length) {
+      list.append(p(result.covered ? '在上述范围内未发现候选。' : '当前没有可核对的输入，无法作此比较。'));
+      return;
+    }
+    list.append(row(...result.leads.map(lead => {
+      const r = bySeq.get(lead.seq);
+      const label = lead.id + ' · ' + r.label + ' ' + tr(lead.purpose) + fields[lead.field]
+        + (lead.gaps ? '（有缺口）' : '');
+      return btn(label, () => {
+        autoLiteral = true;
+        literal = $('literal').value = lead.id;
+        showLiteral();
+        const at = [...$('local-rows').children][revealedAttempts().findIndex(x => x.seq === lead.seq)];
+        const detail = at?.querySelector('details');
+        if (!detail) return;
+        detail.open = true;
+        at.querySelector('button').focus({ preventScroll:true });
+        $('local-rows').scrollTop += at.getBoundingClientRect().top - $('local-rows').getBoundingClientRect().top;
+      }, 'link');
+    })));
+  }
+  function showLiteral() {
+    if (!frame.local || typeof matchLocal !== 'function') return;
+    const list = $('local-rows'), label = $('local-count'), path = $('local-path');
+    path.replaceChildren();
+    list.replaceChildren();
+    label.textContent = '';
+    if (!literal) return;
+    let total = 0, matches = 0, attached = 0;
+    const columns = [['input', '输入'], ['reasoning', '推理'], ['content', '正文'], ['tools', '工具']];
+    const words = { unknown: '未录', absent: '未命中', found: '有', empty: '无文字', partial: '不完整' };
+    const attempts = revealedAttempts();
     for (const item of attempts) {
       const end = lookup.get(item.seq);
       // A later request may repeat previously hidden text. Do not search even
@@ -315,9 +352,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral) {
     label.textContent = '命中 ' + matches + ' 次　·　已附原文 ' + attached + ' / ' + total + ' 次尝试　·　仅统计答复和压缩';
   }
   if (frame.local) {
+    $('scan-ids').onclick = showLeads;
     $('locate').onsubmit = event => { event.preventDefault(); literal = $('literal').value; showLiteral(); };
-    $('locate').onreset = () => { literal = ''; showLiteral(); };
-    $('literal').oninput = () => { if (literal) { literal = ''; showLiteral(); } };
+    $('locate').onreset = () => { autoLiteral = false; literal = ''; $('id-leads').replaceChildren(); showLiteral(); };
+    $('literal').oninput = () => { autoLiteral = false; if (literal) { literal = ''; showLiteral(); } };
   }
   function localInputView(input) {
     const why = { nontext: '含图片或非文本块', size: '超过录制限额', format: '格式无法核对' };
@@ -1003,6 +1041,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral) {
     $('full').setAttribute('aria-pressed', String(!walk));
     screen();
     showRecording();
+    if (frame.local) {
+      $('id-leads').replaceChildren();
+      if (autoLiteral) {
+        autoLiteral = false;
+        literal = $('literal').value = '';
+      }
+    }
     showLiteral();
     if (target && groups[target.tab]?.some(r => r.key === String(target.key))) go(target.tab, target.key);
     else if (current.length) go('s', current.at(-1).traceSeq);

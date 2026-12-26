@@ -101,3 +101,60 @@ export function literalPath(rows) {
   }
   return steps;
 }
+
+/** Suggest identifiers not observed in the text fields of the current or
+ * earlier captured inputs. No oracle, similarity metric or automatic verdict.
+ * The caller supplies only attempts visible at the current replay cursor. */
+export function identifierLeads(rows) {
+  const known = new Set(), listed = new Set(), leads = [];
+  let gaps = 0, covered = 0, limited = false;
+  const words = /(?<![A-Za-z0-9_-])[A-Z]{2,8}(?:-[A-Z]{0,4})?\d{1,8}(?![A-Za-z0-9_-])/g;
+  function visit(value, accept) {
+    if (typeof value !== 'string' || !value.length) return;
+    words.lastIndex = 0;
+    let m;
+    while (!limited && (m = words.exec(value))) accept(m[0]);
+  }
+  function remember(id) {
+    known.add(id);
+    if (known.size > 8192) limited = true;
+  }
+  for (const { seq, purpose, saved, partial } of rows) {
+    if (limited) break;
+    if (!['answer','summary'].includes(purpose)) continue;
+    const inputs = saved?.inputs ?? [];
+    const whole = inputs.length === 1 && !!inputs[0].body;
+    if (whole) covered++;
+    if (!whole || partial || saved?.state !== 'ended') gaps++;
+    for (const input of inputs) {
+      if (!input.body) continue;
+      const request = JSON.parse(input.body);
+      for (const m of request.messages) {
+        visit(m.content, remember);
+        visit(m.reasoning_content, remember);
+        for (const c of m.tool_calls ?? []) {
+          visit(c.function.name, remember);
+          visit(c.function.arguments, remember);
+        }
+      }
+      for (const tool of request.tools ?? []) visit(JSON.stringify(tool), remember);
+    }
+    // If this attempt has no unambiguous input we can only remember its
+    // outputs. Never treat their reappearance as a fresh first occurrence.
+    function inspect(field, text) {
+      visit(text, id => {
+        if (known.has(id) || listed.has(id)) return;
+        listed.add(id);
+        if (listed.size > 8192) { limited = true; return; }
+        if (!whole) return;
+        if (leads.length === 64) { limited = true; return; }
+        leads.push({ id, seq, purpose, field, gaps });
+      });
+    }
+    if (!saved) continue;
+    inspect('content', saved.content);
+    for (const slot of saved.tools) inspect('arguments', slot.arguments);
+    inspect('reasoning', saved.reasoning_content);
+  }
+  return { leads, gaps, covered, limited };
+}
