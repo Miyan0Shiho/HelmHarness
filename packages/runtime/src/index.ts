@@ -109,7 +109,7 @@ export type { Clock, IdFactory } from './ports/clock.js';
 export { systemClock, systemIds } from './ports/clock.js';
 
 export type { ArtifactFormat, DifferenceLocation, DraftComparison } from './context/derived-diff.js';
-export { createArtifactDerivation, createArtifactReview } from './context/artifact-review.js';
+export { compareArtifactVersions, createArtifactDerivation, createArtifactReview } from './context/artifact-review.js';
 export type {
   ArtifactDerivation, ArtifactReview, ArtifactReviewInput, ReviewDocument, ReviewFinding, ReviewInspection, ReviewVersion,
 } from './context/artifact-review.js';

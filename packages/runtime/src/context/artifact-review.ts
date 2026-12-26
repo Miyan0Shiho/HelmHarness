@@ -150,7 +150,30 @@ function frame(input: ArtifactReviewInput, format?: ArtifactFormat) {
   };
   const signature = hash(JSON.stringify([instructions, user, versions]));
   const request = () => allowed() ? Object.freeze({ instructions, user }) : null;
-  return { signature, bytes, request, allowed, docs, artifact, submitted };
+  return { signature, bytes, request, allowed, docs, artifact, submitted, versions };
+}
+
+/**
+ * Local-only disagreement signal for two bounded snapshots selected by the
+ * host. Require byte-identical tasks, source versions in the same order and
+ * the same public output label. A previous run is not an answer key.
+ */
+export function compareArtifactVersions(
+  current: ArtifactReviewInput, previous: ArtifactReviewInput, format: ArtifactFormat,
+): DraftComparison {
+  if (format !== 'csv' && format !== 'json') invalid();
+  const a = frame(current, format);
+  const b = frame(previous, format);
+  // Check both grants after taking the snapshots and before exposing even
+  // a comparison status. Line framing normalizes CRLF and the last newline,
+  // so equal projected prompts alone cannot establish a common source.
+  if (!a.allowed() || !b.allowed()) return failed('revoked');
+  const sameSources = a.versions.length === b.versions.length && a.versions.every((v, i) => {
+    const other = b.versions[i]!;
+    return v.role === other.role && v.label === other.label && (v.role === 'artifact' || v.sha256 === other.sha256);
+  });
+  if (!sameSources) return failed('incompatible');
+  return compareDraft(a.submitted, b.submitted, format);
 }
 
 export function createArtifactReview(input: ArtifactReviewInput): ArtifactReview {

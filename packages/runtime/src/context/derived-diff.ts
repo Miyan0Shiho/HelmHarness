@@ -5,7 +5,7 @@ export type DifferenceLocation =
   | { readonly pointer: string };
 
 export interface DraftComparison {
-  readonly status: 'revoked' | 'incomplete' | 'insufficient' | 'invalid' | 'invalid_target' | 'same' | 'different';
+  readonly status: 'revoked' | 'incomplete' | 'insufficient' | 'invalid' | 'invalid_target' | 'incompatible' | 'same' | 'different';
   readonly differences: number;
   /** First 128 differences. JSON pointers may contain private field names. */
   readonly locations: readonly DifferenceLocation[];

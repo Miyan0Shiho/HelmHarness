@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createArtifactDerivation } from '../src/context/artifact-review.js';
+import { compareArtifactVersions, createArtifactDerivation } from '../src/context/artifact-review.js';
 import { compareDraft } from '../src/context/derived-diff.js';
 import { toolCall } from './support/scripted-provider.js';
 
@@ -10,6 +10,52 @@ const config = (text: string) => ({
   authorize: () => true, maxBytes:16_384,
 });
 const answer = (content: string) => ({ content, finishReason:'stop' as const, toolCalls:[] });
+
+describe('cross-run observations for the same source versions', () => {
+  const a = () => config('kind,start,end,state\nitem,01:47,02:47,active\n');
+  const b = () => config('kind,start,end,state\nitem,02:47,03:47,pending\n');
+
+  it('locates an uncorrected disagreement without choosing a winner or returning cell values', () => {
+    const result = compareArtifactVersions(a(), b(), 'csv');
+    expect(result).toEqual({ status:'different', differences:3, locations:[
+      {record:2,column:2}, {record:2,column:3}, {record:2,column:4},
+    ] });
+    expect(compareArtifactVersions(b(), a(), 'csv')).toEqual(result);
+    expect(compareArtifactVersions(a(), a(), 'csv')).toEqual({status:'same',differences:0,locations:[]});
+    expect(compareArtifactVersions(a(),config('a,b\nc'), 'csv').status).toBe('invalid');
+    expect(compareArtifactVersions(config('a,b\nc'),a(), 'csv').status).toBe('invalid_target');
+  });
+
+  it('won’t mix revisions even when numbered messages would match after normalization', () => {
+    const left = a(), right = a();
+    right.sources[0]!.text = left.sources[0]!.text.replace('\n','\r\n');
+    expect(createArtifactDerivation(left,'csv').request()).toEqual(createArtifactDerivation(right,'csv').request());
+    const incompatible = {status:'incompatible',differences:0,locations:[]};
+    for (const alt of [
+      right, {...left,task:left.task + '\n'}, {...left,task:left.task + ' updated'},
+      {...left,artifact:{...left.artifact,label:'unrelated.csv'}},
+      {...left,sources:[{ label:'copy', text:left.sources[0]!.text }]},
+      {...left,sources:[...left.sources, { label:'more', text:'extra' }]},
+    ]) expect(compareArtifactVersions(left,alt,'csv')).toEqual(incompatible);
+    const docs = [...left.sources,{label:'second', text:'extra'}];
+    expect(compareArtifactVersions({...left,sources:docs},{...left,sources:[...docs].reverse()},'csv')).toEqual(incompatible);
+  });
+
+  it('requires both permissions even for identical bytes and protects private JSON paths', () => {
+    let granted = true;
+    const left = {...config('{"private/label":1}'),authorize:() => granted};
+    const right = config('{"private/label":2}');
+    expect(compareArtifactVersions(left,right,'json')).toEqual({
+      status:'different', differences:1, locations:[{pointer:'/private~1label'}],
+    });
+    granted = false;
+    const denied = {status:'revoked', differences:0, locations:[]};
+    expect(compareArtifactVersions(left,right,'json')).toEqual(denied);
+    expect(compareArtifactVersions(right,left,'json')).toEqual(denied);
+    expect(compareArtifactVersions(right,{...right,task:'changed',authorize:()=>{throw Error('offline')}},'json')).toEqual(denied);
+    expect(compareArtifactVersions(right,{...right,authorize:v=>v.role!=='source'},'json')).toEqual(denied);
+  });
+});
 
 describe('source-first artifact derivation', () => {
   it('seals different local targets but never reveals either body or its digest to the drafting model', () => {
