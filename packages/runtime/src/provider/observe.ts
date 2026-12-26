@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { TraceFields, TracePurpose } from '@helmharness/contracts';
 import { observe, transportBlockReasons, type DiagnosticPort, type EvidenceEncoder, type ProtocolIssue, type TraceScope, type TransportObserver } from '../diagnostics.js';
 import { assistant, describeRequest, describeWire } from '../context/diagnostics.js';
@@ -49,6 +49,68 @@ const providerCodes = [
   'provider_auth', 'provider_quota', 'provider_rate_limit', 'provider_bad_request', 'provider_network',
   'provider_unavailable', 'provider_aborted', 'provider_protocol', 'provider_unknown',
 ];
+
+// Only canonical JSON with a top-level messages array can be shortened.
+// Re-encoding rules out duplicate keys and ambiguous property spellings.
+function canonicalMessages(body: string, seed = false) {
+  const marker = '"messages":[';
+  const at = body.indexOf(marker);
+  if (at < 0) return;
+  const start = at + marker.length;
+  if (seed && (body.lastIndexOf(']') - start) * 2 < body.length) return;
+  try {
+    const root = JSON.parse(body);
+    if (Array.isArray(root?.messages) && JSON.stringify(root) === body
+        && Array.isArray(JSON.parse(body.slice(0, start) + ']}')?.messages)) {
+      return { start, rows: root.messages as unknown[] };
+    }
+  } catch { /* Use the normal wire projection. */ }
+}
+
+function describeDispatch(e: EvidenceEncoder, body: unknown): TraceFields {
+  if (!e.metadataPrefix || !e.metadataChunk || typeof body !== 'string' || body.length * 3 < 8192) return describeWire(e, body);
+  const bytes = Buffer.byteLength(body);
+  if (bytes < 8192 || bytes > 1024 * 1024) return describeWire(e, body);
+  const { metadataWire, metadataPrefix: prefix, ...plain } = e;
+  const { start, end } = prefix;
+  const separator = body[end];
+  // Include the root preamble. Only a verified boundary can split the
+  // array. Copy the hash to preserve the ordinary full-body identity for
+  // dispatch-to-forward reuse, including unmatched UTF-16 surrogates.
+  const hash = end > start && (separator === ',' || separator === ']')
+    ? createHash('sha256').update(body.slice(0, end), 'utf16le') : undefined;
+  const project = (): TraceFields => {
+    const saved = hash && prefix.read(hash.copy().digest('hex'));
+    const shorter = saved && body.slice(0, start) + body.slice(end + Number(separator === ','));
+    const rest = shorter && canonicalMessages(shorter);
+    // Removing the prefix must not make a trailing comma appear valid.
+    const hit = saved && rest && rest.start === start && (separator === ']' || rest.rows.length > 0)
+      && saved.length + rest.rows.length <= 2048;
+    const direct = hit ? describeWire({ ...plain, metadataChunk: (kind, offset, material, render) =>
+      plain.metadataChunk!(kind, saved.length + offset, material, render) }, shorter) : describeWire(plain, body);
+    if (!Array.isArray(direct['messages'])) return direct;
+    const tail = direct['messages'] as readonly TraceFields[];
+    const messages = hit ? saved.concat(tail) : tail;
+    if (tail.length >= 32 && messages.length <= 2048) {
+      const complete = tail.length - tail.length % 32;
+      prefix.offer(messages.slice(0, messages.length - tail.length + complete), () => {
+        const eligible = hit ? rest : canonicalMessages(body, true);
+        if (!eligible) return;
+        const size = JSON.stringify(eligible.rows.slice(0, complete)).length - 2;
+        const next = (hit ? end + 1 : eligible.start) + size;
+        // Large tool descriptions can dominate a small message history.
+        if ((next - eligible.start) * 2 < body.length) return;
+        const digest = (hit ? hash.copy() : createHash('sha256'))
+          .update(body.slice(hit ? end : 0, next), 'utf16le').digest('hex');
+        return { start: eligible.start, end: next, digest };
+      });
+    }
+    return hit ? { ...direct, bytes, messages } : direct;
+  };
+  if (!metadataWire) return project();
+  const digest = (hash?.copy() ?? createHash('sha256')).update(hash ? body.slice(end) : body, 'utf16le').digest('hex');
+  return metadataWire(digest, project);
+}
 
 /** A single observer per invocation. No global active request, no writes to
  * ProviderRequest and no trace data in any future prompt. */
@@ -131,7 +193,7 @@ async function* stream(
       status = null;
       headersMs = null;
       observe(port, dispatch, 'transport.dispatched', (e) => ({
-        ...describeWire(e, body), route, dispatchedAt, dispatchIndex: dispatches - 1, retryOf, elapsedMs: elapsed(),
+        ...describeDispatch(e, body), route, dispatchedAt, dispatchIndex: dispatches - 1, retryOf, elapsedMs: elapsed(),
       }));
     },
     forwarded(body, source, transform) {

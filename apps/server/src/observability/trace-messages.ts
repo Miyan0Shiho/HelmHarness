@@ -23,6 +23,47 @@ export class MessageMemo {
 
   #observedForward = false;
   #wire: { tag: string; fields: TraceFields } | undefined;
+  #prefix: { start: number; end: number; tag: string; rows: readonly TraceFields[] } | undefined;
+  #retryAfter = 0;
+
+  #transportPrefix(key: Buffer): EvidenceEncoder['metadataPrefix'] {
+    // Rapidly changing fronts should pay for the ordinary projection only.
+    // This defers a cache probe, never a projection, event or commit.
+    if (this.#retryAfter) { this.#retryAfter--; return; }
+    const previous = this.#prefix;
+    const tag = (digest: string) => fingerprint(key, 'prefix\0' + digest);
+    let matched = false;
+    return {
+      start: previous?.start ?? 0, end: previous?.end ?? 0,
+      read: digest => {
+        if (!previous || this.#prefix !== previous || previous.tag !== tag(digest)) return;
+        matched = true;
+        return previous.rows;
+      },
+      offer: (rows, identify) => {
+        if (previous && !matched) {
+          this.#prefix = undefined;
+          this.#retryAfter = 16;
+          return;
+        }
+        if (!Array.isArray(rows) || !rows.length || rows.length > 2048 || rows.length % 32) return;
+        // Own the array, keeping only the exact objects detached and checked
+        // by this transport's chunk encoder at these positions.
+        const owned: TraceFields[] = [];
+        for (let i = 0; i < rows.length; i += 32) {
+          const chunk = this.#chunks.get('transport/' + i);
+          if (!chunk || !chunk.rows.every((row, j) => row === rows[i + j])) return;
+          owned.push(...chunk.rows);
+        }
+        // Ineligible blocks (e.g. attachments) never trigger an extra parse.
+        const identity = identify();
+        if (!identity) { this.#retryAfter = 16; return; }
+        const { start, end, digest } = identity;
+        if (!Number.isInteger(start) || !Number.isInteger(end) || start <= 0 || start >= end || end > 1024 * 1024) return;
+        this.#prefix = { start, end, tag: tag(digest), rows: Object.freeze(owned) };
+      },
+    };
+  }
 
   // Reuse already detached, validated chunks. Copy only the wrapper, tools and
   // unshared tail. Never retain arbitrary callback objects, even if frozen.
@@ -119,9 +160,11 @@ export class MessageMemo {
       if (refs.size) return direct;
       freeze(rows);
       for (const row of rows) this.checked.add(row);
+      if (kind === 'transport' && this.#prefix && offset < this.#prefix.rows.length) this.#prefix = undefined;
       this.#chunks.set(slot, { key: tag, rows, encoded: Buffer.from(body.slice(1, -1) + ',') });
       return rows;
     };
-    return { ...encoder, ...(reuseWire ? { metadataWire } : {}), metadataChunk };
+    const metadataPrefix = event === 'transport.dispatched' ? this.#transportPrefix(key) : undefined;
+    return { ...encoder, ...(reuseWire ? { metadataWire } : {}), metadataChunk, ...(metadataPrefix ? { metadataPrefix } : {}) };
   }
 }
