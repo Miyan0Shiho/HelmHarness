@@ -8,6 +8,9 @@ export function localSplits(pastRows, report, current, trackReceipts = false) {
   if (trackReceipts) result.receipts = [];
   const head = 'Existing summary (may be bounded):\n';
   const marker = '\n[... message continues in the next summary segment ...]\n';
+  const recordFooter = '\n\n[End of recorded data. Return a brief factual handoff in your own words. '
+    + 'Keep exact IDs and source locations, confirmed effects, denials and unresolved questions. '
+    + 'A proposal alone proves no execution. Do not continue the task, simulate actions or reproduce a tool transcript.]';
   const encoder = new TextEncoder();
   const bytes = s => encoder.encode(s).length;
   const number = n => Number.isSafeInteger(n) && n >= 0;
@@ -149,10 +152,46 @@ export function localSplits(pastRows, report, current, trackReceipts = false) {
     return { q, plan, piece, f, text, projected, changed, link };
   }
 
+  // summary-budget appends a host instruction *after* the optional continuation
+  // marker. Never trim by searching file content for a delimiter. Require the
+  // declared SDK offset, the complete unchanged wire text and actual tool history.
+  function transcriptEnd({ plan, f, projected, text, changed }) {
+    if (!Object.hasOwn(f, 'recordEnd')) return projected.chars;
+    const end = f.recordEnd;
+    if (!end || Object.hasOwn(f, 'pendingTurn') || !number(end.offset) || !number(end.tokens)
+      || !number(f.measured) || f.measured <= end.tokens || !f.spans.some(s => {
+        const src = plan.sources.get(s.historyIndex)?.src;
+        const row = history[s.historyIndex - historyOffset], entry = row?.fields;
+        if (!src || !entry || row.traceId !== plan.row.traceId || row.traceSeq >= plan.row.traceSeq
+          || historyOffset && !(positions.get(s.historyIndex) < plan.row.traceSeq)
+          || src.role !== entry.role || !same(src.content, entry.content)) return false;
+        if (src.role === 'tool') return entry.type === 'tool.finished' && !!src.call && src.call === entry.call
+          && typeof src.error === 'boolean' && src.error === entry.error;
+        return src.role === 'assistant' && entry.type === 'message.assistant' && src.calls?.length > 0
+          && src.calls.length === entry.calls?.length && src.calls.every((c, i) => c.call && c.call === entry.calls[i].call
+            && c.tool === entry.calls[i].tool && same(c.arguments, entry.calls[i].arguments));
+      })) return null;
+    if (end.state === 'no_room') return end.tokens === 0 && end.offset === projected.chars ? end.offset : null;
+    if (end.state !== 'guided' || changed || end.offset + recordFooter.length !== projected.chars
+      || !text.endsWith(recordFooter)) return null;
+    // The ASCII-only suffix leaves the estimator's non-ASCII term unchanged.
+    // Rounding the combined text can add a different cost than rounding the suffix.
+    let ascii = 0;
+    for (let i = 0; i < end.offset; i++) if (text.charCodeAt(i) <= 127) ascii++;
+    const delta = Math.ceil((ascii + recordFooter.length) / 4) - Math.ceil(ascii / 4);
+    return end.tokens === delta ? end.offset : null;
+  }
+
   function validate(p) {
-    const { plan, piece, f, projected, text, changed } = p;
+    const { plan, piece, f, projected, changed } = p;
     if (!Array.isArray(f.spans) || !f.spans.length) return false;
     if ((spans += f.spans.length) > 65536) cap();
+    const end = transcriptEnd(p);
+    if (end === null) return false;
+    // Only this scan's local view is shortened. Span and receipt positions
+    // continue to index the original, unmodified request.
+    if (end !== projected.chars) p.text = p.text.slice(0, end);
+    const text = p.text;
     const first = f.spans[0], last = f.spans.at(-1);
     const continuation = first.from[0] ? ' (continues a prior message)' : '';
     const suffix = '\n\nConversation segment ' + (f.segment + 1) + continuation + ':\n';
@@ -162,14 +201,14 @@ export function localSplits(pastRows, report, current, trackReceipts = false) {
       || !text.startsWith(head) || !text.startsWith(suffix, start)
       || !size(text.slice(head.length, start), f.bounded) || first.to[0] !== header
       || (last.continues && !text.endsWith(marker))
-      || last.to[1] + (last.continues ? marker.length : 0) !== projected.chars) return false;
+      || last.to[1] + (last.continues ? marker.length : 0) !== end) return false;
     const [lo, hi] = plan.row.fields.prefix;
     let prev;
     for (const s of f.spans) {
       const record = plan.sources.get(s.historyIndex), src = record?.src;
       if (!src || record.render >= piece.traceSeq || !number(s.index) || s.index !== src.index
         || s.historyIndex !== lo + s.index || s.historyIndex >= hi || !number(src.rendered?.chars)
-        || !interval(s.from, src.rendered.chars) || !interval(s.to, projected.chars)
+        || !interval(s.from, src.rendered.chars) || !interval(s.to, end)
         || s.from[1] - s.from[0] !== s.to[1] - s.to[0] || s.continues !== (s.from[1] < src.rendered.chars)
         || (s.continues && s !== last) || (s.from[0] > 0 && s !== first)) return false;
       if (prev && (s.index !== prev.index + 1 || s.to[0] !== prev.to[1] + 2

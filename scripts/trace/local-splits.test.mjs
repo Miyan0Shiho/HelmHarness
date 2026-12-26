@@ -6,6 +6,9 @@ import { localSplits } from './local-splits.mjs';
 
 const unit = 'utf16_code_unit';
 const marker = '\n[... message continues in the next summary segment ...]\n';
+const recordFooter = '\n\n[End of recorded data. Return a brief factual handoff in your own words. '
+  + 'Keep exact IDs and source locations, confirmed effects, denials and unresolved questions. '
+  + 'A proposal alone proves no execution. Do not continue the task, simulate actions or reproduce a tool transcript.]';
 const prelude = 'private source 🍃\nsource_line,code,value\n';
 const body = prelude + '812,CD202,do-not-display';
 const intro = 'TOOL RESULT (ok):\n';
@@ -13,7 +16,7 @@ const intro = 'TOOL RESULT (ok):\n';
 // The first compaction sees an intact copy of the same tool result. A later
 // compaction splits it. The forwarded left input may shorten a preceding unit.
 function fixture({ value = body, at = prelude.length + 1, extraCuts = [], normalize = false,
-  boundary = 'forwarded', role = 'tool' } = {}) {
+  boundary = 'forwarded', role = 'tool', recordEnd } = {}) {
   const events = [], rows = [], texts = new Map();
   let serial = 0;
   const id = () => 'h_' + (++serial).toString(16).padStart(32, '0');
@@ -60,6 +63,13 @@ function fixture({ value = body, at = prelude.length + 1, extraCuts = [], normal
     if (spans.at(-1).continues) text += marker;
     const segment = push('context.segment', { stage: 'segment', unit, segment: number, spans,
       bounded: mark(prior), prior: mark(prior), omitted: [] }, context);
+    if (recordEnd) {
+      const asciiTokens = s => Math.ceil(s.replace(/[^\x00-\x7f]/g, '').length / 4);
+      const offset = text.length, before = asciiTokens(text);
+      if (recordEnd === 'guided') text += recordFooter;
+      segment.fields.recordEnd = { state: recordEnd, offset, tokens: asciiTokens(text) - before };
+      segment.fields.measured = 64 + asciiTokens(text);
+    }
     const prompt = 'summarize';
     const req = push('model.requested', { segment: number, instructions: mark(prompt),
       messages: [{ role: 'user', content: mark(text) }] }, context);
@@ -160,6 +170,80 @@ test('a token spanning three adjacent inputs cannot be attributed to a pair', ()
   const f = fixture({ extraCuts: [prelude.length + 2] });
   assert.equal(f.run().checked, 2);
   assert.deepEqual(f.run().splits, []);
+});
+
+test('an explicit record end excludes only the host footer, preserving all original UTF-16 receipt coordinates', () => {
+  const embedded = runInNewContext('(' + localSplits.toString() + ')', { TextEncoder });
+  // Even a literal copy in the file must survive, including in legacy data.
+  const value = body + recordFooter;
+  for (const boundary of ['sdk', 'forwarded']) for (const recordEnd of [undefined, 'no_room', 'guided']) {
+    const f = fixture({ value, boundary, recordEnd, at: prelude.length, extraCuts: [prelude.length + 1] });
+    const before = JSON.stringify(f.rows);
+    const args = [f.rows, diagnose(f.data), f.events, true];
+    const result = localSplits(...args);
+    assert.deepEqual(JSON.parse(JSON.stringify(embedded(...args))), result);
+    assert.equal(result.gaps, 0);
+    assert.equal(result.splits.length, 1);
+    assert.equal(result.splits[0].coverage.count, 3);
+    assert.equal(result.splits[0].left.offset, f.middle[0].spans[0].to[1]);
+    assert.equal(result.splits[0].right.offset, f.right.spans[0].to[0]);
+    assert.equal(result.receipts.length, 2);
+    for (const receipt of result.receipts) {
+      const reconstructed = receipt.pieces.map(p => {
+        const packet = JSON.parse(f.rows[p.q - 1].saved.inputs[0].body);
+        return packet.messages[p.position - 1].content.slice(p.from, p.to);
+      }).join('');
+      assert.equal(reconstructed, value);
+    }
+    assert.equal(JSON.stringify(f.rows), before);
+    assert.equal(f.run(f.right.end.traceSeq - 1).splits.length, 0);
+    assert.doesNotMatch(JSON.stringify(result), /recorded data|private source|do-not-display/);
+  }
+});
+
+test('a forged record end or continuation must not certify even an otherwise intact adjacent cut', () => {
+  for (const edit of [
+    ({ left }) => { left.segment.fields.recordEnd.offset--; },
+    ({ right }) => { right.segment.fields.recordEnd.offset++; },
+    ({ left }) => { left.segment.fields.recordEnd.offset -= marker.length; },
+    ({ right }) => { right.segment.fields.recordEnd.tokens++; },
+    ({ right }) => { right.segment.fields.recordEnd.state = 'no_room'; },
+    ({ left }) => { left.segment.fields.recordEnd.state = 'unknown'; },
+    ({ left }) => { left.segment.fields.pendingTurn = 'guided'; },
+    ({ left }) => { left.segment.fields.measured = 0; },
+    ({ left }) => { delete left.segment.fields.recordEnd; },
+    ({ right }) => { right.segment.fields.recordEnd = null; },
+    ({ left }) => { left.spans.at(-1).to[1]++; },
+    ({ middle }) => { middle[0].segment.fields.recordEnd.offset++; },
+    ({ middle }) => {
+      const input = middle[0].row.saved.inputs[0];
+      input.body = input.body.replace('recorded data', 'recorded DATA');
+    },
+    ({ left }) => {
+      const input = left.row.saved.inputs[0];
+      input.body = input.body.replace('next summary', 'next sUmmary');
+    },
+    ({ right }) => {
+      const input = right.row.saved.inputs[0];
+      input.body = input.body.replace('tool transcript.]', 'tool transcript.]!');
+    },
+    ({ right }) => { right.sdk.fields.messages[1].content.chars--; },
+  ]) {
+    const f = fixture({ recordEnd: 'guided', extraCuts: [prelude.length + 10] });
+    edit(f);
+    const result = localSplits(f.rows, diagnose(f.data), f.events, true);
+    assert(result.gaps > 0, String(edit));
+    assert.deepEqual(result.splits, [], String(edit));
+    assert(!result.receipts.some(r => r.source === f.source.traceSeq), String(edit));
+  }
+  for (const options of [{ role: 'user' }, { role: 'assistant' }, { normalize: true }]) {
+    const f = fixture({ ...options, recordEnd: 'guided' });
+    assert(f.run().gaps > 0);
+    assert.deepEqual(f.run().splits, []);
+  }
+  const old = fixture({ recordEnd: 'no_room' });
+  old.left.segment.fields.recordEnd.tokens = 1;
+  assert.deepEqual(old.run().splits, []);
 });
 
 test('re-anchor a normalized tail only when the reconstructed unit matches an intact copy exactly', () => {
