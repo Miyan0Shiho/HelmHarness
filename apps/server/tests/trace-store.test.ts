@@ -7,6 +7,7 @@ import { afterEach, test } from 'node:test';
 import Database from 'better-sqlite3';
 import type { TraceFields } from '@helmharness/contracts';
 import { observeModel, type DiagnosticPort, type Provider } from '@helmharness/runtime';
+import { enforceCapacity, openTraceDatabase, prepareWrites } from '../src/observability/trace-database.ts';
 import { checkFields } from '../src/observability/trace-policy.ts';
 import { TraceStore } from '../src/observability/trace-store.ts';
 
@@ -731,6 +732,33 @@ test('a rolled-back batch keeps every session loss until a successful commit', (
     assert.deepEqual(two.events.slice(1).map(e => e.fields['index']), [5]);
     assert.ok(one.events[1]!.traceSeq < two.events[1]!.traceSeq && two.events[1]!.traceSeq < one.events[2]!.traceSeq);
   } finally { reader.close(); }
+});
+
+test('a capacity check distinguishes the session from the global total and requires both accounts', () => {
+  const db = openTraceDatabase(sandbox(), false)!;
+  try {
+    const writes = prepareWrites(db);
+    const append = (trace: string, payload: string) => {
+      writes.touch.run(trace, 'writer', 0, 0, 0);
+      writes.append.run(trace, randomUUID(), null, null, null, 'session.opened', 1,
+        null, payload, null, null, Buffer.byteLength(payload));
+    };
+    const check = db.transaction((trace: string, perSession: number, total: number) =>
+      enforceCapacity(db, writes, trace, { perSession, total, metadataDays: 30, detailDays: 7 }));
+    const remaining = () => db.prepare('SELECT trace FROM observations ORDER BY seq').pluck().all();
+    append('older', '{}');
+    append('current', '{"step":1}');
+    check('current', 10, 12);
+    assert.deepEqual(remaining(), ['older', 'current']);
+    check('current', 10, 11);
+    assert.deepEqual(remaining(), ['current']);
+    append('newest', '{"step":22}');
+    check('newest', 10, 21);
+    assert.deepEqual(remaining(), ['current']);
+    assert.throws(() => check('missing', 10, 10), /accounting unavailable/);
+    db.prepare('DELETE FROM capacity').run();
+    assert.throws(() => check('current', 10, 10), /accounting unavailable/);
+  } finally { db.close(); }
 });
 
 test('capacity and time limits evict old rows, explicitly marking incomplete coverage', () => {
