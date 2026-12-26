@@ -46,7 +46,7 @@ import { readLocations } from './context/read-locations.js';
 import type { ReadEvidence } from './context/read-index.js';
 import { recallEvidence } from './context/read-evidence.js';
 import { recentReads } from './context/recent-reads.js';
-import { activeRequest, forFinalReport, type ActiveRequest } from './context/active-request.js';
+import { activeRequest, closingReminder, forFinalReport, type ActiveRequest } from './context/active-request.js';
 import { buildModelMessages, summaryMessage } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
 import { noteSummaryOutput, quoteTranscript, startsUnverifiedExchange } from './context/summary-evidence.js';
@@ -102,6 +102,8 @@ export interface RuntimeConfigOverrides {
   readonly preserveRecentReads?: boolean;
   /** Opt in to a tool-free handoff on the last step of a multi-step tool run. */
   readonly reserveFinalReport?: boolean;
+  /** Reinforce the transition from a tool receipt to a terminal reply. Disable for historical replay. */
+  readonly remindAfterTools?: boolean;
   /** Observe actual local reader results. Use 'guide' for intentional polling or 'off' for exact legacy playback. */
   readonly readLoopPolicy?: ReadPolicy;
   /** Offer evidence checks after failed lookups or a verified readback. Set false for older projections. */
@@ -289,6 +291,7 @@ export class AgentRuntime {
   private readonly preserveActiveRequest: boolean;
   private readonly preserveRecentReads: boolean;
   private readonly reserveFinalReport: boolean;
+  private readonly remindAfterTools: boolean;
   private readonly readLoopPolicy: ReadPolicy;
   private readonly contextualReadAdvice: boolean;
   private readonly readEvidence: ReadEvidence | undefined;
@@ -320,6 +323,7 @@ export class AgentRuntime {
     this.preserveActiveRequest = overrides.preserveActiveRequest ?? true;
     this.preserveRecentReads = overrides.preserveRecentReads === true;
     this.reserveFinalReport = overrides.reserveFinalReport === true;
+    this.remindAfterTools = overrides.remindAfterTools ?? true;
     this.readLoopPolicy = overrides.readLoopPolicy ?? 'guard';
     this.contextualReadAdvice = overrides.contextualReadAdvice ?? true;
     this.readEvidence = deps.readEvidence;
@@ -996,10 +1000,13 @@ export class AgentRuntime {
             || request.state !== 'retained' && request.state !== 'carried',
           evidence: this.contextEvidence === 'recover' ? this.readEvidence : undefined })
         : undefined;
-      const extra = progressCost + (recall?.tokens ?? 0);
+      const reminder = reportOnly && this.remindAfterTools && visible < history.length && history.at(-1)?.role === 'tool'
+        ? closingReminder(room - progressCost) : undefined;
+      const extra = progressCost + (recall?.tokens ?? 0) + (reminder?.tokens ?? 0);
       const notes: ModelMessage[] = [];
       if (read?.guide) notes.push({ role: 'system', content: read.guide });
       if (recall?.guide) notes.push({ role: 'system', content: recall.guide });
+      if (reminder?.message) notes.push(reminder.message);
       // Post-tool hooks keep the final slot and their original precedence.
       const actualTail = notes.length ? [...notes, ...tail] : tail;
       const add = (b: ContextBudget) => !extra ? b : { ...b, projectionTokens: b.projectionTokens + extra,
@@ -1013,7 +1020,7 @@ export class AgentRuntime {
         messages[slot] = projected;
       }
       messages.push(...actualTail);
-      noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample, request, recent, read, recall);
+      noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample, request, recent, read, recall, reminder);
       const scoped = recall?.state === 'lines' || recall?.state === 'locations';
       // The comparison key covers the stable projection (including hooks
       // and carried turns). Optional, fully measured material expires here.

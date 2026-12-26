@@ -17,6 +17,25 @@ export interface ActiveRequest {
   readonly reportGuide?: string;
 }
 
+/**
+ * A history ending in a tool receipt can invite one more action even after the
+ * model has lost all tool definitions. Reinforce the switch to a user answer
+ * immediately after the transcript. Keep the preamble if this note cannot fit.
+ */
+const closingMessage: SystemMessage = Object.freeze({
+  role: 'system',
+  content: 'End of recorded actions. Reply directly to the user now, in their language and requested format. '
+    + 'Tools are closed. Do not output a tool call, including one written as text or markup. '
+    + 'Give the supported result first. State any specific missing evidence or unfinished work briefly. '
+    + 'A planned action has not happened unless a result confirms it.',
+});
+const closingTokens = estimateMessagesTokens([closingMessage]);
+export function closingReminder(room: number) {
+  return room >= closingTokens + 32
+    ? { state: 'included', tokens: closingTokens, message: closingMessage } as const
+    : { state: 'no_room', tokens: 0 } as const;
+}
+
 const lastResponse = 'This is the last available response in this run. Give the user a useful handoff now, without requesting tools. Separate the work confirmed by recorded results from anything incomplete or uncertain. Do not claim an action or fact without supporting evidence. A response limit does not mean the task is complete.';
 
 /** Reserve a single system slot outside durable history. Merge with the
