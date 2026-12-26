@@ -44,7 +44,7 @@ import {
 } from './context/compaction.js';
 import { readLocations } from './context/read-locations.js';
 import type { ReadEvidence } from './context/read-index.js';
-import { recallEvidence } from './context/read-evidence.js';
+import { closingReadHistory, recallEvidence } from './context/read-evidence.js';
 import { recentReads } from './context/recent-reads.js';
 import { activeRequest, closingReminder, forFinalReport, type ActiveRequest } from './context/active-request.js';
 import { buildModelMessages, summaryMessage } from './context/projection.js';
@@ -1011,11 +1011,19 @@ export class AgentRuntime {
       const confirmed = canReportWrites && !run.stopRequested && !this.hasPendingSteering(run)
         && (request.state === 'retained' || request.state === 'carried')
         ? progress?.writeNotice(visible, reportOnly, room - reserved) : undefined;
-      const extra = reserved + (confirmed?.tokens ?? 0);
+      const afterWrites = reserved + (confirmed?.tokens ?? 0);
+      const priorReads = reportOnly && withReads && this.contextEvidence === 'recover'
+        ? closingReadHistory({ sessionId: run.sessionId, history, start: requestStart, visible,
+          room: room - afterWrites, evidence: this.readEvidence,
+          blocked: run.stopRequested || this.hasPendingSteering(run) || !!run.steeringIds.size
+            || request.state !== 'retained' && request.state !== 'carried' })
+        : undefined;
+      const extra = afterWrites + (priorReads?.tokens ?? 0);
       const notes: ModelMessage[] = [];
       if (read?.guide) notes.push({ role: 'system', content: read.guide });
       if (recall?.guide) notes.push({ role: 'system', content: recall.guide });
       if (confirmed?.guide) notes.push({ role: 'system', content: confirmed.guide });
+      if (priorReads?.guide) notes.push({ role: 'system', content: priorReads.guide });
       if (reminder?.message) notes.push(reminder.message);
       // Post-tool hooks keep the final slot and their original precedence.
       const actualTail = notes.length ? [...notes, ...tail] : tail;
@@ -1031,8 +1039,8 @@ export class AgentRuntime {
       }
       messages.push(...actualTail);
       noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample,
-        request, recent, read, recall, reminder, confirmed);
-      const scoped = recall?.state === 'lines' || recall?.state === 'locations';
+        request, recent, read, recall, reminder, confirmed, priorReads);
+      const scoped = recall?.state === 'lines' || recall?.state === 'locations' || priorReads?.state === 'included';
       // The comparison key covers the stable projection (including hooks
       // and carried turns). Optional, fully measured material expires here.
       return { checkpoint: at, budget: final, raw: add(unadjusted), messages, scoped,

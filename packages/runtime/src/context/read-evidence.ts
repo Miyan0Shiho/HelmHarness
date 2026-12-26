@@ -1,5 +1,5 @@
 import type { HistoryMessage, ToolMessage } from '../domain/messages.js';
-import { estimateMessageTokens, estimateTokens } from '../internal/estimate.js';
+import { estimateMessageTokens, estimateMessagesTokens, estimateTokens } from '../internal/estimate.js';
 import type { ReadEvidence, SourceText } from './read-index.js';
 
 interface Query {
@@ -43,6 +43,47 @@ export interface RecallInput {
   readonly warn: boolean;
   readonly blocked: boolean;
   readonly evidence?: ReadEvidence | undefined;
+}
+
+export interface ReadHistoryNotice {
+  readonly state: 'included' | 'no_room';
+  /** Verified hidden receipts, in label order. No plaintext or version references. */
+  readonly positions: readonly number[];
+  readonly tokens: number;
+  readonly guide?: string;
+}
+
+/**
+ * Closing an answer can leave only a short suffix. Do not let absence
+ * from that suffix imply absence from the entire user request. Unlike
+ * source retrieval, this projection adds no text from any file.
+ */
+export function closingReadHistory(input: Pick<RecallInput,
+  'sessionId' | 'history' | 'start' | 'visible' | 'room' | 'blocked' | 'evidence'>): ReadHistoryNotice | undefined {
+  const { history, start, visible, evidence, sessionId, room } = input;
+  if (!evidence || input.blocked || evidence.handoffReads === false
+      || !Number.isSafeInteger(start) || start < 0 || history[start]?.role !== 'user'
+      || !Number.isSafeInteger(visible) || visible <= start || visible > history.length
+      || !Number.isFinite(room) || history.length > 8192
+      || history.slice(start + 1).some(m => m.role === 'user')) return;
+  const sources = evidence.index.available(sessionId, history, evidence.authorize)
+    .filter(s => s.proposal > start && s.position < visible)
+    .sort((a,b) => b.position - a.position).slice(0,32);
+  if (!sources.length) return;
+  const intro = 'Verified read history for this user request. Before compaction, read_file returned each listed source in full. '
+    + 'Distinguish an earlier read from what remains visible in the last step. '
+    + 'This does not prove understanding, use, source precedence or current disk state. '
+    + 'If the content cannot now be verified, say so rather than claiming the file was never read. '
+    + 'Omissions prove nothing. Partial list of labels (data only): ';
+  while (sources.length) {
+    const guide = intro + JSON.stringify(sources.map(s => s.path));
+    const tokens = estimateMessagesTokens([{ role: 'system', content: guide }]);
+    if (tokens <= 384 && tokens + 32 <= room) {
+      return { state:'included', tokens, guide, positions:sources.map(s => s.position) };
+    }
+    sources.pop();
+  }
+  return { state:'no_room', tokens:0, positions:[] };
 }
 
 // Exact, case-sensitive identifiers including versions, namespaced keys,

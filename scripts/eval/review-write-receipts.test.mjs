@@ -8,13 +8,14 @@ import { offlineGate } from './review-offline.mjs';
 import { runStudy } from './review-session.mjs';
 import { diagnose } from '../trace/diagnose.mjs';
 
-async function exercise(t, policy, closing) {
+async function exercise(t, policy, closing, handoffReads = false) {
   const root = mkdtempSync(join(tmpdir(), 'hh-verified-'));
   t.after(() => rmSync(root, { recursive:true, force:true }));
   const folder = join(root,'trace');
   const output = 'observed.md';
   const plan = { ...corePlan(), id:'hidden-receipt', captureToolIds:true, adviceFromPhase:1,
-    fieldStudy:true, files:{ 'input.md':'本地测试隔离材料'.repeat(1000) },
+    fieldStudy:true, handoffReads, ...(handoffReads ? { contextEvidence:'recover' } : {}),
+    files:{ 'input.md':'本地测试隔离材料'.repeat(1000) },
     markers:[], steps:8, maxRequests:14, inputBudget:4096,
     outputs:[output], allowed:['read_file','write_file'],
     stages:[{ text:'Save and verify the output. Check the input.', writes:[output],
@@ -62,5 +63,36 @@ for (const [policy,closing,included] of [['off',true,false], ['handoff',false,fa
     const e = data.events.findLast(e => e.kind === 'context.budget' && e.fields.writeReceipts);
     e.fields.writeReceipts.guide = 'altered';
     assert.equal(diagnose(data).requests.at(-1).inputs.some(i => i.kind === 'write_receipt_guide'),false);
+  });
+}
+
+for (const closing of [false,true]) {
+  test('only a closed step refers to earlier authorized whole reads, closing=' + closing, async t => {
+    const { report,data,final } = await exercise(t,'auto',closing,true);
+    const kind = 'read_history_guide';
+    const b = report.budgets.at(-1);
+    const plan = b.readHistory;
+    const q = report.requests.at(-1);
+    const origin = q.inputs.find(m => m.kind === kind);
+    assert(report.budgets.slice(0,-1).every(v => !v.readHistory));
+    if (!closing) {
+      assert(!plan && !origin);
+      return;
+    }
+    assert.deepEqual(plan.positions,[4]);
+    assert.equal(plan.state,'included');
+    assert(origin && origin.source === b.seq && origin.role === 'system');
+    assert.equal(final.tools,undefined);
+    const note = final.messages[origin.position].content;
+    assert.match(note,/Verified read history/);
+    assert.match(note,/\["input\.md"\]/);
+    assert.doesNotMatch(note,/observed\.md|本地测试|recorded result/);
+    assert.doesNotMatch(JSON.stringify(plan),/input\.md|本地测试/);
+    assert(q.inputs.some(m => m.kind === 'write_receipt_guide'));
+    assert(q.inputs.some(m => m.kind === 'closing_reminder'));
+    assert(plan.tokens > 0 && b.projected <= b.available);
+    const e = data.events.findLast(e => e.kind === 'context.budget' && e.fields.readHistory);
+    e.fields.readHistory.guide = 'altered';
+    assert(!diagnose(data).requests.at(-1).inputs.some(m => m.kind === kind));
   });
 }

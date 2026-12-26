@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { recallEvidence, type RecallInput } from '../src/context/read-evidence.js';
+import { closingReadHistory, recallEvidence, type RecallInput } from '../src/context/read-evidence.js';
 import { ReadIndex, type EvidenceSource } from '../src/context/read-index.js';
 import type { HistoryMessage, ToolMessage } from '../src/domain/messages.js';
 import { estimateMessageTokens } from '../src/internal/estimate.js';
@@ -41,6 +41,67 @@ function create() {
   user('First job');
   return { index, known, history, user, append, input };
 }
+
+describe('verified whole reads in a tool-free handoff', () => {
+  it('lists only hidden whole-file reads under this request and grants, without file content', () => {
+    const w = create();
+    w.append('other-project.md','DO NOT COPY');
+    const start = w.user('Verify sources');
+    w.append('alpha.csv','unknown content');
+    w.append('bad.csv','rejected', { approved:false });
+    w.append('old.csv','superseded');
+    w.append('tail.md','read after cut');
+    const v = w.input(start,{visible:10});
+    const before = JSON.stringify(w.history);
+    const notice = closingReadHistory(v)!;
+    expect(notice.positions).toEqual([9,5]);
+    expect(notice.guide).toContain('["old.csv","alpha.csv"]');
+    expect(notice.guide).not.toMatch(/other-project|bad\.csv|tail\.md|unknown content|PREVIOUS-|superseded/);
+    expect(JSON.stringify(w.history)).toEqual(before);
+    expect(notice.tokens).toBeGreaterThan(0);
+    expect(closingReadHistory({ ...v, room:notice.tokens + 31 })?.positions).toEqual([9]);
+    expect(closingReadHistory({ ...v, room:32 })).toEqual({ state:'no_room', tokens:0, positions:[] });
+    expect(closingReadHistory({ ...v, blocked:true })).toBeUndefined();
+    expect(closingReadHistory({ ...v, visible:5 })).toBeUndefined();
+    expect(closingReadHistory({ ...v, evidence:{ ...v.evidence!, handoffReads:false } })).toBeUndefined();
+    expect(closingReadHistory({ ...v, evidence:{ ...v.evidence!, authorize:() => { throw Error(); } } })).toBeUndefined();
+    w.known.delete('alpha.csv');
+    expect(closingReadHistory(v)?.positions).toEqual([9]);
+    w.user('Stop');
+    expect(closingReadHistory(v)).toBeUndefined();
+  });
+
+  it('requires exact bytes, a unique closed proposal, and a live host index for this session', () => {
+    for (const what of ['changed','duplicate','retired','beyond','replaced','malformed','other','revoked']) {
+      const w = create();
+      const m = w.append('one.txt','visible once');
+      const input = w.input(0,{visible:3});
+      if (what === 'changed') w.history[2] = { ...m, content:m.content + '!' };
+      if (what === 'duplicate') w.history.push(m);
+      if (what === 'retired') w.append('one.txt','new',{approved:false});
+      if (what === 'beyond') w.append('one.txt','visible once');
+      if (what === 'replaced') w.history[1] = {role:'assistant',content:'fake',reasoning:'',finishReason:'stop',toolCalls:[]};
+      if (what === 'malformed') w.history[0] = m;
+      if (what === 'other') Object.assign(input,{sessionId:'different'});
+      if (what === 'revoked') w.known.clear();
+      expect(closingReadHistory(input),what).toBeUndefined();
+    }
+  });
+
+  it('bounds the list and preserves whole JSON labels when either cap binds', () => {
+    const w = create();
+    for (let i=0; i<80; i++) w.append('data/' + 'a'.repeat(86) + i + '.md','X');
+    const input = w.input(0,{visible:w.history.length});
+    const notice = closingReadHistory(input)!;
+    expect(notice.tokens).toBeLessThanOrEqual(384);
+    expect(notice.positions.length).toBeGreaterThan(0);
+    expect(notice.positions.length).toBeLessThanOrEqual(32);
+    expect(notice.positions[0]).toBe(160);
+    const paths = JSON.parse(notice.guide!.slice(notice.guide!.indexOf('[')));
+    expect(paths).toHaveLength(notice.positions.length);
+    expect(paths[0]).toBe('data/' + 'a'.repeat(86) + '79.md');
+  });
+});
 
 describe('authorized history lookup after compaction', () => {
   it('finds a key newly introduced by a real read, preserves multiple conflicts and uses the original role', () => {

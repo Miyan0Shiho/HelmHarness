@@ -112,6 +112,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     forwarded_input_changed: '转发输入变化，原因未记录', forwarding_conflict: '转发声明与实测不符',
     sdk_message_count_changed: 'SDK 消息条数变化', instruction_render: '运行指令', request_instructions: '请求指令',
     summary_segment: '摘要分段', journal_position: '历史位置和版本一致', outside_recording: '早于本次录制', summary_slot: '仅知摘要位置',
+    read_history_guide: '本轮较早的完整读取',
     closing_reminder: '工具阶段结束提示', write_receipt_guide: '已核对的写入回执',
     supplemented_read: '工具回执另附历史摘录', source_guide: '历史来源提示',
     read_progress_guide: '重复读取提示', final_report_guide: '最后一步的交接提示', continuation_guide: '继续当前任务的提示', current_user: '本次任务的原始用户指令',
@@ -907,13 +908,14 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       budget.length ? box('输入预算 · 本地估算', ...budget.map(b => el(
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
         b.reportOnly ? line('最后一步', row(tag('只生成交接'), '本次预算不含工具。交接正文不能证明任务完成。')) : null,
-        ...[[b.writeReceipts,'write_receipt_guide'],[b.closingReminder,'closing_reminder']].map(([notice,kind]) => {
+        ...[[b.writeReceipts,'write_receipt_guide'],[b.readHistory,'read_history_guide'],[b.closingReminder,'closing_reminder']].map(([notice,kind]) => {
           if (!notice) return null;
           const found = q.inputs.find(m => m.kind === kind && m.source === b.seq);
-          return line(tr(kind),row(tag(found ? '消息 ' + found.position + ' 与记录一致' :
+          return line(tr(kind),row(tag(found ? '消息 ' + (found.position + 1) + ' 与记录一致' :
             notice.state === 'no_room' ? '空间不足' : '未核对',found ? '' : 'amber'),
             fmt(notice.tokens) + ' 个估算 Token',
-            frame.local && kind === 'write_receipt_guide' && privateChecks?.writes
+            kind === 'read_history_guide' && Array.isArray(notice.positions) ? tag(notice.positions.length + ' 条原读回执') : null,
+            frame.local && ['write_receipt_guide','read_history_guide'].includes(kind) && privateChecks?.writes
               ? btn('交付核验', () => go('w', 7), 'link') : null));
         }),
         evidenceView(b, q),
@@ -1610,7 +1612,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       effects.length ? box('较早写入的凭据何时重新出现', ...effects.map(b => {
         const dest = report.requests[b.q - 1]?.inputs.find(m => m.kind === 'write_receipt_guide' && m.source === b.seq);
         const w = b.writeReceipts;
-        return row(qLink(b.q), link(b.seq), tag(dest ? '消息 ' + dest.position + ' 已核对' :
+        return row(qLink(b.q), link(b.seq), tag(dest ? '消息 ' + (dest.position + 1) + ' 已核对' :
           w.state === 'no_room' ? '空间不足，未附上' : '仅见投影', dest ? '' : 'amber'),
           '历史位置按写入 → 读回排列', (Array.isArray(w.pairs) ? w.pairs : []).slice(0,8)
             .filter(pair => Array.isArray(pair) && pair.length === 2 && pair.every(Number.isSafeInteger))

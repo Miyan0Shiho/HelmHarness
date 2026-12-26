@@ -241,6 +241,7 @@ export async function runStudy(plan, directory, gate) {
         trace: { review: grant(sessionId, expiresAt, plan) },
         ...(index ? { readEvidence: { index,
           // Earlier study templates only match intact identifiers. Reopen at the treatment boundary.
+          handoffReads: plan.handoffReads === true,
           phrases: plan.phrasesFromPhase != null && phase >= plan.phrasesFromPhase,
           authorize(source) {
             return source.sessionId === sessionId && original.has(source.path) && !plan.outputs.includes(source.path)

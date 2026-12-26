@@ -9,6 +9,7 @@ import type { CompactionPlan, CompactionPlanSuccess, RenderRanges } from './comp
 import { describeMessage } from './diagnostics.js';
 import type { RecentReads } from './recent-reads.js';
 import type { ReadDecision } from '../loop/read-progress.js';
+import type { ReadHistoryNotice } from './read-evidence.js';
 import type { WriteNotice } from '../loop/write-checks.js';
 import type { Recall } from './read-evidence.js';
 import type { ReadLocations } from './read-locations.js';
@@ -82,7 +83,7 @@ export function noteBudget(
   settings: { includeAllReasoning: boolean; imageTokensPerImage: number; memoryTokens: number },
   calibration?: Calibration | null, current?: ActiveRequest, recent?: RecentReads,
   reads?: { decision: ReadDecision; guide?: string }, recall?: Recall, reminder?: ReturnType<typeof closingReminder>,
-  confirmed?: WriteNotice,
+  confirmed?: WriteNotice, priorReads?: ReadHistoryNotice,
 ) {
   observe(port, scope, 'context.budget', (e) => {
     const cut = checkpoint?.cutIndex ?? 0;
@@ -125,6 +126,8 @@ export function noteBudget(
       } } : {}),
       ...(confirmed ? { writeReceipts: { state: confirmed.state, pairs: confirmed.pairs.map(pair => [...pair]),
         tokens: confirmed.tokens, ...(confirmed.guide ? { guide: e.ref(confirmed.guide) } : {}) } } : {}),
+      ...(priorReads ? { readHistory: { state: priorReads.state, positions: [...priorReads.positions],
+        tokens: priorReads.tokens, ...(priorReads.guide ? { guide: e.ref(priorReads.guide) } : {}) } } : {}),
       ...(reminder ? { closingReminder: { state: reminder.state, tokens: reminder.tokens,
         ...(reminder.message ? { guide: e.ref(reminder.message.content) } : {}) } } : {}),
       ...(current?.reportGuide ? { reportGuide: e.ref(current.reportGuide) } : {}),

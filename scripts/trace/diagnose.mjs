@@ -201,6 +201,7 @@ function inputSources(row, index) {
   const evidence = budget.readEvidence;
   const guides = [[readGuide, 'read_progress_guide'], [evidence?.guide, 'source_guide'],
     [budget.writeReceipts?.state === 'included' && budget.writeReceipts.guide, 'write_receipt_guide'],
+    [budget.reportGuide && budget.readHistory?.state === 'included' && budget.readHistory.guide, 'read_history_guide'],
     [budget.reportGuide && budget.closingReminder?.state === 'included' && budget.closingReminder.guide,
       'closing_reminder']].filter(([id]) => id);
   const anchor = evidence?.state === 'lines' && evidence.anchor;
@@ -1651,6 +1652,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       ...(v.readEvidence ? { readEvidence: v.readEvidence } : {}),
       ...(v.writeReceipts ? { writeReceipts: v.writeReceipts } : {}),
       ...(v.reportGuide ? { reportOnly: true } : {}),
+      ...(v.reportGuide && v.readHistory ? { readHistory: v.readHistory } : {}),
       ...(v.reportGuide && v.closingReminder ? { closingReminder: v.closingReminder } : {}),
       ...(v.activeRequest ? { active: { state: v.activeRequest.state, tokens: v.activeRequest.tokens,
         limit: v.activeRequest.limit, count: v.activeRequest.positions?.length } } : {}),
