@@ -98,6 +98,15 @@ test('missing inputs, clipped sources and mismatched read identities cannot borr
     assert.equal(r.reads[0].summary, null);
     assert.equal(r.reads[0].answer.q, 2);
   }
+  for (const kind of ['tool.executing', 'tool.returned', 'journal.link']) {
+    const r = restrict(b => {
+      const a = b.report.actions[read.action - 1];
+      const seq = kind === 'tool.executing' ? a.entered : kind === 'tool.returned' ? a.returned : a.observedAt;
+      b.events.find(e => e.traceSeq === seq).fields.tool = 'other';
+    });
+    assert.equal(r.reads.length, 1);
+    assert.equal(r.reads[0].source, tally.rows[1].source);
+  }
   const shortened = structuredClone(frame);
   const event = shortened.data.events.find(e => e.traceSeq === summary.render);
   event.fields.sources.find(s => s.historyIndex === summary.historyIndex).omitted = [[0, 2]];

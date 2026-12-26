@@ -39,7 +39,7 @@ export function localReadDestinations(history, splits, report, current) {
       const row = events.get(a.observedAt), f = row.fields;
       const match = (n, kind) => {
         const e = events.get(n);
-        return e?.kind === kind && e.runId === a.run && e.traceId === row.traceId && e.fields.call === a.call;
+        return e?.kind === kind && e.runId === a.run && e.traceId === row.traceId && e.fields.call === a.call && e.fields.tool === a.tool;
       };
       if (!match(a.entered, 'tool.executing') || !match(a.returned, 'tool.returned')
         || !match(a.observedAt, 'journal.link') || row.journalSeq !== a.journalResult
