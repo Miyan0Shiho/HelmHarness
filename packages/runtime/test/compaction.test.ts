@@ -255,7 +255,8 @@ describe('context compaction', () => {
       provider.enqueueEvents(textEvents('The deadline is', { finishReason }));
       const outcome = await (await runtime.compact({ sessionId: 's1', requestId: 'partial' })).done;
       expect(outcome).toMatchObject({
-        status: 'failed', error: { code: 'provider_protocol', details: { finishReason } },
+        status: 'failed', error: { code: 'provider_protocol',
+          message: 'Summary did not finish normally (' + finishReason + '). Previous context retained.', details: { finishReason } },
       });
       expect(provider.requests).toHaveLength(1);
       expect(store.eventsOfType('compaction.completed')).toHaveLength(0);

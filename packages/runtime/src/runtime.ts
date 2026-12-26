@@ -2143,7 +2143,7 @@ export class AgentRuntime {
     if (terminal.finishReason !== 'stop') {
       noteSummaryOutput(this.diagnostics, scope, segment, messages, terminal.content, null, 'incomplete');
       throw new ProviderError('provider_protocol',
-        'Summary did finish normally (' + terminal.finishReason + '). Previous context retained.',
+        'Summary did not finish normally (' + terminal.finishReason + '). Previous context retained.',
         { details: { finishReason: terminal.finishReason } });
     }
     if (startsUnverifiedExchange(messages, terminal.content)) {
