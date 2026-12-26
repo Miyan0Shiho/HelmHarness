@@ -990,6 +990,65 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
             + (m.kind === 'withHeaders' ? '逐份计入表头' : '整组只计一次表头') + '的结果一致。请核对它们各自在说什么。'))),
         details('查看材料与输入位置', ...list));
     }
+    let verified;
+    function followSplit(cut) {
+      const { left, right } = cut, [tail, code] = right.text.split(',');
+      const whole = left.text + tail, isId = cut.kind === 'identifier';
+      if (!code && !isId) return p('没有能对应到这一行的编号，不用孤立的尾数推断后续引用。');
+      const panel = e('div', 'split-trail');
+      const open = btn('核对切口后的返回与写入', () => {
+        verified ??= scanRevisions(items, report, current, true);
+        const trail = privateChecks.trail(cut, items, report, current, verified);
+        if (!trail.applicable) {
+          panel.replaceChildren(p(trail.limited ? '核对超过本地上限。' : '当前记录不能核对后续位置。'));
+          return;
+        }
+        const target = trail.installed;
+        const title = v => v.field === 'write' ? '写入文件 · 工具槽 ' + v.slot : v.field === 'reason'
+          ? '推理原文' : v.purpose === 'summary' ? '摘要正文' : '答复正文';
+        const label = isId ? '只查完整编号，不用孤立片段推断。'
+          : '以 ' + code + ' 为线索，在同一行附近分别查找 ' + whole + ' 和 ' + tail
+            + '。文件只查已核实写入的简单 CSV 编号行和行号列。';
+        function show(v) {
+          const term = v.form === 'original' ? whole : tail;
+          const excerpt = details('就地看这一处原文');
+          excerpt.ontoggle = () => {
+            if (!excerpt.open || excerpt.childElementCount !== 1 || !lookup.has(v.seq)) return;
+            const saved = frame.local?.[v.seq];
+            const value = v.field === 'reason' ? saved?.reasoning_content : v.field === 'content' ? saved?.content
+              : JSON.parse(saved.tools.find(t => t.index + 1 === v.slot).arguments).content;
+            const end = v.offset + term.length;
+            if (value?.slice(v.offset, end) !== term) return;
+            const start = Math.max(0, Math.min(v.offset, v.codeOffset ?? v.offset) - 44);
+            const stop = Math.max(end, (v.codeOffset ?? 0) + (code?.length ?? 0)) + 44;
+            excerpt.append(e('pre','excerpt', start ? '…' : '', value.slice(start, v.offset),
+              e('mark','',term), value.slice(end, stop), stop < value.length ? '…' : ''));
+          };
+          return e('div','match-row trail-hit',
+            row(qLink(v.q), link(v.seq), title(v), v.replay ? tag('离线回放') : null,
+              tag(term, v.form === 'suffix' ? 'amber' : ''), '第 ' + v.line + ' 行',
+              v.column ? '第 ' + v.column + ' 列' : null, '偏移 ' + fmt(v.offset)),
+            v.carried ? row('完整摘要出现在', v.carried.boundary === 'sdk' ? 'SDK 派发' : '转交',
+              link(v.carried.seq), '消息 ' + (v.carried.position + 1), '偏移 ' + fmt(v.carried.offset)) : null,
+            v.effect ? row('变更', link(v.effect), '回执', link(v.receipt),
+              v.readback ? row('同版完整回读', link(v.readback)) : tag('未核实完整回读'),
+              v.input ? row(v.boundary === 'sdk' ? '后续 SDK 输入' : '后续转交输入', link(v.input)) : null) : null,
+            excerpt);
+        }
+        panel.replaceChildren(
+          p(label + '同现不能证明含义相同或采用了某段推理。只查同轮与同次压缩的返回，跨轮须核对已安装摘要的原文。'),
+          target ? row('最终摘要', qLink(target.q), link(target.generated), '已安装', link(target.seq))
+            : p('未核实完整生成文本原样安装。'),
+          trail.firstCarry ? row('首次可证的完整带回', qLink(trail.firstCarry.q),
+            trail.firstCarry.boundary === 'sdk' ? 'SDK 派发' : '转交', link(trail.firstCarry.seq),
+            '消息 ' + (trail.firstCarry.position + 1), '对应收口', link(trail.firstCarry.end)) : null,
+          ...trail.hits.map(show),
+          p('已查 ' + fmt(trail.checked) + ' 次完整返回，' + fmt(trail.hits.length) + ' 处线索。'
+            + '另有 ' + fmt(trail.gaps) + ' 处缺口，' + fmt(trail.writeGaps ?? 0) + ' 项写入证据或表格结构不适用。未命中不能证明没有影响。'));
+      });
+      panel.append(open);
+      return panel;
+    }
     function splitEvidence(c) {
       const { left, right, reference } = c;
       const whole = left.text + right.text;
@@ -1007,7 +1066,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           qLink(c.coverage.first.q), '至', qLink(c.coverage.last.q)) : null,
         reference ? location('同版完整记录', reference) : p('未找到更早的同版完整输入。'),
         row(reference ? evidenceLink(whole, reference.seq, '查完整输入') : null,
-          evidenceLink(right.text, right.seq, '查后段原文')));
+          evidenceLink(right.text, right.seq, '查后段原文')),
+        followSplit(c));
     }
     function mismatch(m) {
       const source = (label, s) => line(label, row(s.path, s.line ? 'CSV 文件第 ' + s.line + ' 行' : null,

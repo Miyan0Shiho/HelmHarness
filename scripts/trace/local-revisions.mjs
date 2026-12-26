@@ -3,8 +3,11 @@
  * demand inside the private viewer. All three arguments are from one cursor.
  * Neither the path nor the identifier lists belong in a public report.
  */
-export function localRevisions(rows, report, current) {
+export function localRevisions(rows, report, current, includeEffects = false) {
   const result = { pairs: [], covered: 0, skipped: 0, gaps: 0, limited: false };
+  // Optional private-page join. Export position evidence only, never the
+  // parsed proposal, path or text. The default pair comparison is unchanged.
+  if (includeEffects === true) result.effects = [];
   const cap = () => { result.limited = true; return null; };
   const one = (list, filter) => {
     if (!Array.isArray(list)) return null;
@@ -261,6 +264,7 @@ export function localRevisions(rows, report, current) {
         if (!checkReads(entry, item, byReturn)) { result.gaps++; prior = null; continue; }
         if (result.limited) return;
         result.covered++;
+        if (result.effects) result.effects.push({ ...item.version });
         if (prior) {
           const lo = prior.a.entered, hi = a.observedAt;
           const overlaps = w => w.traceSeq !== prior.a.entered && w.traceSeq !== a.entered
