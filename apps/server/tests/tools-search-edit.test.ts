@@ -36,6 +36,8 @@ test('glob finds files by pattern and blocks escaping patterns', async () => {
   assert.match(limited.content, /1 more matches omitted/);
 
   await assert.rejects(callTool(registry, 'glob', { pattern: '../**/*.ts' }), ToolInputError);
+  await assert.rejects(callTool(registry, 'glob', { pattern: join('..', '**', '*.ts') }), ToolInputError);
+  await assert.rejects(callTool(registry, 'grep', { pattern: 'outside', include: join('..', '*.ts') }), ToolInputError);
   await assert.rejects(callTool(registry, 'glob', { pattern: '/etc/*' }), ToolInputError);
   writeFileSync(join(workspace, 'plain.txt'), 'x');
   await assert.rejects(callTool(registry, 'glob', { pattern: '*', path: 'plain.txt' }), ToolInputError);
@@ -85,11 +87,15 @@ test('edit replaces one unique match atomically and detects concurrent changes',
   const file = join(workspace, 'note.txt');
   writeFileSync(file, 'alpha\nbeta\nalpha\n');
   chmodSync(file, 0o640);
+  // Windows exposes the read-only bit through chmod. Compare the exact
+  // on-disk mode across replacement and keep the POSIX 0640 requirement.
+  const initialMode = statSync(file).mode & 0o777;
+  if (process.platform !== 'win32') assert.equal(initialMode, 0o640);
 
   const edited = await callTool(registry, 'edit', { path: 'note.txt', oldText: 'beta', newText: '$&X' });
   assert.equal(edited.isError, false);
   assert.equal(readFileSync(file, 'utf8'), 'alpha\n$&X\nalpha\n');
-  assert.equal(statSync(file).mode & 0o777, 0o640);
+  assert.equal(statSync(file).mode & 0o777, initialMode);
   assert.equal(noTemporaryFiles(workspace), true);
 
   await assert.rejects(

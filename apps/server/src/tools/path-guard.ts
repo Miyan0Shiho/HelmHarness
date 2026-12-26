@@ -130,9 +130,10 @@ export class PathGuard {
     return relative.split(sep).some(protectedSegment);
   }
 
+  /** Tool results, file receipts and checkpoint paths use a stable separator. */
   relativePath(canonical: string): string {
     const relative = relativePath(this.workspace, canonical);
-    return relative === '' ? '.' : relative;
+    return relative === '' ? '.' : relative.replaceAll(sep, '/');
   }
 
   private assertInside(canonical: string): void {

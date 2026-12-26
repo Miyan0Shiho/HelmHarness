@@ -1,7 +1,7 @@
 import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, resolve, sep } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
 import { ShadowGitStore } from './shadow-git.ts';
 import { CheckpointStore } from './store.ts';
@@ -88,7 +88,8 @@ function removeEmptyParents(filePath: string, workspaceRoot: string): void {
   let root: string;
   try { root = realpathSync(workspaceRoot); } catch { root = resolve(workspaceRoot); }
   let dir = dirname(resolve(filePath));
-  while (dir !== root && dir.startsWith(root + '/')) {
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  while (dir !== root && dir.startsWith(prefix)) {
     try {
       if (readdirSync(dir).length > 0) break;
       rmdirSync(dir);
@@ -425,7 +426,8 @@ export class CheckpointManager implements CheckpointManagementApi {
       ? (() => {
           if (!input.path) throw new CheckpointError('INVALID_INPUT', 'Single-file restore requires path.', 400);
           const allFiles = this.#store.listFileEntries(stage.checkpointId);
-          const matched = allFiles.find(f => f.relPath === input.path);
+          const requestedPath = input.path.replaceAll(sep, '/');
+          const matched = allFiles.find(f => f.relPath === requestedPath);
           if (matched === undefined) {
             throw new CheckpointError('CHECKPOINT_FILE_NOT_FOUND', `File "${input.path}" was not modified in this checkpoint.`, 404);
           }
