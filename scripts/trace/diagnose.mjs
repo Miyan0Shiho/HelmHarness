@@ -1158,12 +1158,23 @@ function repeatedBlockedWrites(actions, requests, events) {
     const prep = a.decisions.filter(d => d.stage === 'prepare' && d.outcome === 'rejected');
     const hooks = a.decisions.filter(d => d.stage === 'pre_hook');
     const denied = a.approval === 'denied' && a.resolved;
-    if (hooks.length !== 1 || hooks[0].changed !== false || hooks[0].outcome !== 'allow') continue;
-    if (!denied && (a.approval || prep.length !== 1)) continue;
-    const decision = denied || prep[0].seq;
+    const checks = a.decisions.filter(d => d.stage === 'validate');
+    let decision, kind;
+    if (checks.length === 1 && checks[0].outcome === 'rejected') {
+      // Rejected before any hooks, permissions or preparation. A disabled
+      // tool and invalid arguments are both possible at this boundary.
+      if (a.approval || a.decisions.some(d => !['validate','delivery'].includes(d.stage))) continue;
+      decision = checks[0].seq;
+      kind = 'validate';
+    } else {
+      if (checks.length > 1 || checks.some(d => d.outcome !== 'valid')
+        || hooks.length !== 1 || hooks[0].changed !== false || hooks[0].outcome !== 'allow') continue;
+      if (denied ? prep.length : a.approval || prep.length !== 1) continue;
+      decision = denied || prep[0].seq;
+      kind = denied ? 'denied' : 'prepare';
+    }
     if (!(a.seq < decision && decision < a.observedAt)) continue;
-    const detail = { q: a.originQ, call: a.call, seq: a.seq, decision, kind: denied ? 'denied' : 'prepare',
-      receipt: a.observedAt };
+    const detail = { q: a.originQ, call: a.call, seq: a.seq, decision, kind, receipt: a.observedAt };
     const id = key(a.run, a.proposedVersion), prior = seen.get(id);
     const q = requests[a.originQ - 1];
     if (prior && prior.call !== a.call && prior.receipt < q?.seq && q.seq < a.seq

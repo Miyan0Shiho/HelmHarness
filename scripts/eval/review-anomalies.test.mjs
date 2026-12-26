@@ -124,8 +124,28 @@ test('plain rechecks before a later cut and a serial rejection with changed argu
   assert.deepEqual(a.blockedWrites, []);
 });
 
+test('identical calls of an unavailable tool fail validation before hooks or preparation', async t => {
+  const b = await run(t,[deny,deny]);
+  const a = diagnose(b);
+  assert.equal(a.blockedWrites.length,1);
+  const [pair] = a.blockedWrites;
+  assert.deepEqual([pair.before.kind,pair.after.kind],['validate','validate']);
+  assert.ok(a.actions.every(x => x.entered == null && x.error === true && x.disk === 'no_invocation'));
+  assert.ok(a.actions.every(x => !x.decisions.some(d => d.stage === 'pre_hook' || d.stage === 'prepare')));
+  assert.deepEqual(pair.direct.map(x => x.q),[2]);
+  assert.deepEqual(diagnose(b,pair.after.receipt-1).blockedWrites,[]);
+  const missing = structuredClone(b);
+  missing.events = missing.events.filter(e => e.traceSeq !== pair.before.decision);
+  assert.deepEqual(diagnose(missing).blockedWrites,[]);
+  const conflict = structuredClone(b);
+  conflict.events.find(e => e.traceSeq === pair.after.decision).fields.outcome = 'unknown';
+  assert.deepEqual(diagnose(conflict).blockedWrites,[]);
+});
+
 test('identical write rejections need two complete linked outcomes, and direct delivery is a separate check', async t => {
-  const b = await run(t, [deny, deny]);
+  // The tool is offered for a different path. Both a.md writes reach preparation.
+  const config = { outputs:['report.md'], stages:[{text:'只允许写报告。',writes:['report.md']}] };
+  const b = await run(t, [deny, deny],470,config);
   const a = diagnose(b);
   assert.equal(a.blockedWrites.length, 1);
   const [p] = a.blockedWrites;
@@ -143,6 +163,6 @@ test('identical write rejections need two complete linked outcomes, and direct d
   const hooked = structuredClone(b);
   hooked.events.find(e => e.traceSeq === a.actions[1].decisions.find(i => i.stage === 'pre_hook').seq).fields.changed = true;
   assert.deepEqual(diagnose(hooked).blockedWrites, []);
-  const sameTurn = diagnose(await run(t, [[...deny, ...deny]]));
+  const sameTurn = diagnose(await run(t, [[...deny, ...deny]],470,config));
   assert.deepEqual(sameTurn.blockedWrites, []);
 });

@@ -610,7 +610,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     function point(label, item) {
       const action = report.actions.find(a => a.seq === item.seq && a.call === item.call);
       return line(label, row(qLink(item.q), action ? actionLink(action) : link(item.seq),
-        tag(item.kind === 'denied' ? '审批拒绝' : '准备阶段拦截', 'amber'), link(item.decision), '回执', link(item.receipt)));
+        tag(item.kind === 'denied' ? '审批拒绝' : item.kind === 'validate' ? '校验阶段拦截' : '准备阶段拦截', 'amber'), link(item.decision), '回执', link(item.receipt)));
     }
     return box('两次写入请求都被拦截',
       row('同一轮任务', tag('write_file'), tag('原始参数版本一致'), tag(short(r.version))),
