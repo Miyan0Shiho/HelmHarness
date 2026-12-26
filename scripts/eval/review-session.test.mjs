@@ -101,6 +101,64 @@ test('admission, reservation, transfer and settlement keep distinct boundaries f
   assert.deepEqual(order, Array.from({ length: 4 }, () => ['approval','reservation','transport','settlement']).flat());
 });
 
+test('an unaccounted dispatch stops synchronously without replacing the original typed failure', async t => {
+  const root = temp(t);
+  for (const variant of ['disconnect', 'settlement_crash', 'broken_stream']) {
+    const dir = join(root,variant);
+    let sends = 0, settlements = 0;
+    const run = await runStudy(corePlan(),dir,{
+      live: false,
+      send() {
+        sends++;
+        if (variant === 'broken_stream')
+          return new Response('data: {"choices":[{"index":0,"delta":{"content":"begin"}}]}\n\n',
+            { headers: { 'content-type': 'text/event-stream' } });
+        throw Object.assign(new TypeError('network private text'), { code: 'ECONNRESET' });
+      },
+      settle() {
+        settlements++;
+        if (variant === 'settlement_crash') throw new Error('settlement private text');
+        return { stopped: 'unknown_usage' };
+      },
+    });
+    const snapshot = JSON.parse(readFileSync(join(dir,'local-only','result.json'),'utf8'));
+    const { data: { events } } = reviewFrame(dir, { allowUnobservedTail: true });
+    const terminal = events.find(e => e.kind === 'provider.finished').fields;
+    const call = snapshot.calls[0];
+    assert.deepEqual([sends, settlements, snapshot.calls.length], [1,1,1]);
+    assert.equal(call.settlementIssue, variant === 'settlement_crash' ? 'settlement_failed' : 'unknown_usage');
+    assert.equal(call.usage, null);
+    assert.equal(terminal.usageState, 'missing');
+    assert.equal(terminal.errorCode, call.streamFailure.code);
+    assert.equal(run.phases[0].error, call.streamFailure.code);
+    if (variant === 'broken_stream') {
+      assert.equal(call.status, 200);
+      assert.equal(terminal.errorCode, 'provider_protocol');
+      assert.ok(terminal.frames > 0);
+    } else {
+      assert.equal(call.status, null);
+      assert.equal(run.stopped, 'network_error');
+      assert.equal(terminal.errorCode, 'provider_network');
+      assert.equal(events.find(e => e.kind === 'transport.failure').fields.remoteAccepted, null);
+    }
+    assert.doesNotMatch(JSON.stringify([snapshot,events]), /private text/);
+    assert.equal(events.filter(e => e.kind === 'transport.forwarded').length, 1);
+    assert.ok(!events.some(e => e.kind === 'transport.blocked'));
+  }
+});
+
+test('a settlement failure after a valid stream prevents execution of any proposed tools', async t => {
+  const root = temp(t);
+  for (const [i, settle] of [() => { throw Error('sensitive settlement'); }, async () => { throw Error('delayed'); }].entries()) {
+    const plan = corePlan(), dir = join(root,'close-' + i);
+    const run = await runStudy(plan,dir,{ ...offlineGate(plan), settle });
+    assert.equal(run.stopped, 'settlement_failed');
+    assert.equal(run.calls, 1);
+    const { data: { events } } = reviewFrame(dir, { allowUnobservedTail: true });
+    assert.ok(!events.some(e => e.kind === 'tool.executing'));
+  }
+});
+
 const meta = { attemptId: 'a', cap: 8192, bytes: 64000 };
 const usage = { promptTokens: 20, completionTokens: 10, totalTokens: 30, cachedPromptTokens: 10 };
 const finished = { finishReason: 'stop', usage };

@@ -129,13 +129,32 @@ export function startStudy(plan, directory, gate, workspace, sessionId, expiresA
           return route.send(url, init, admitted);
         },
       });
+      let failed = false;
       try {
         yield* wrap(provider).stream(request, options);
+      } catch (error) {
+        failed = true;
+        throw error;
       } finally {
         if (replayed && prefix.stopped) budget.stopped ??= 'replay_failed';
         if (sent) {
-          const meter = route.settle?.(attempt, calls[q - 1], budget.stopped);
-          if (meter?.stopped) budget.stop(meter.stopped);
+          // Settlement is mandatory. A second stop must not mask the original
+          // typed transport or protocol failure during generator unwinding.
+          const call = calls[q - 1];
+          let issue;
+          try {
+            const meter = route.settle?.(attempt, call, budget.stopped);
+            if (typeof meter?.then === 'function') {
+              Promise.resolve(meter).catch(() => {});
+              issue = 'settlement_failed';
+            } else if (meter?.stopped) issue = ['unknown_usage', 'cost_reserve_exceeded'].includes(meter.stopped)
+              ? meter.stopped : 'settlement_stop';
+          } catch { issue = 'settlement_failed'; }
+          if (issue) {
+            call.settlementIssue = issue;
+            budget.stopped ??= issue;
+            if (!failed) budget.stop(issue);
+          }
         }
       }
     },

@@ -44,6 +44,7 @@ export type Call = {
   bodyBytes: number; toolBytes: number; messageBytes: number; tools: number;
   status: number | null; elapsedMs: number; usage: TokenUsage | null; estimatedPeakCny: number | null;
   finishReason?: FinishReason; outputEmpty?: boolean;
+  settlementIssue?: 'unknown_usage' | 'cost_reserve_exceeded' | 'settlement_stop' | 'settlement_failed';
   streamFailure?: {
     code: ProviderErrorCode | 'unclassified'; content: boolean; reasoning: boolean; tool: boolean;
     lastReportedUsage: TokenUsage | null;
@@ -245,8 +246,10 @@ export function guardedProvider(options: {
       call.status = response.status;
       if (!response.ok) budget.stopped = 'http_' + response.status;
       return response;
-    } catch {
-      return budget.stop('network_error');
+    } catch (error) {
+      // Let the adapter classify the transport error without exporting its text.
+      budget.stopped ??= 'network_error';
+      throw error;
     } finally {
       call.elapsedMs = Date.now() - started;
     }
