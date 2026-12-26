@@ -203,7 +203,7 @@ test('wire metering requires a complete end and independent agreement on cache, 
   }
 });
 
-test('a refused reservation is a local decision with no forward, charge, input or subsequent step', async t => {
+test('a refused reservation retains only a private candidate with no forward, charge or subsequent step', async t => {
   const dir = join(temp(t), 'declined'), plan = fieldPlan();
   const gate = fieldGate(plan);
   let accepted = 0;
@@ -214,10 +214,19 @@ test('a refused reservation is a local decision with no forward, charge, input o
   assert.equal(result.calls, 0);
   assert.equal(accepted, 0);
   assert.equal(gate.seen.length, 0);
-  assert.equal(existsSync(join(dir, 'local-only', 'input-1.json')), false);
-  const bundle = read(join(dir, 'trace.json'));
-  assert.equal(bundle.events.filter(e => e.kind === 'transport.forwarded').length, 0);
-  assert.equal(bundle.events.find(e => e.kind === 'provider.finished').fields.usageState, 'notDispatched');
+  // The candidate is persisted before reservation, so a full disk cannot charge the caller.
+  // A saved candidate must never be treated as evidence that the request crossed the boundary.
+  const candidate = read(join(dir, 'local-only', 'input-1.json'));
+  const frame = reviewFrame(dir);
+  const { events } = frame.data;
+  assert.equal(events.filter(e => e.kind === 'transport.forwarded').length, 0);
+  const ends = events.filter(e => e.kind === 'provider.finished');
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].attemptId, candidate.meta.attemptId);
+  assert.equal(ends[0].fields.usageState, 'notDispatched');
+  assert.equal(frame.local[ends[0].traceSeq].inputs?.length ?? 0, 0);
+  assert.equal(read(join(dir, 'local-only', 'assessment.json'))[0].state, 'not_dispatched');
+  assert.equal(reconstruct(frame).calls, 0);
 });
 
 test('study cap preserves the paid prefix, labels the final local refusal and still produces the private report', async t => {

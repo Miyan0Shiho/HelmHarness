@@ -31,6 +31,13 @@ test('the ordinary recorder matches every masked SDK exchange across withdrawal 
     assert.ok(result.matched.every(r => r.sdk < r.wire && r.wire < r.end));
     assert.deepEqual(result.phases.map(s => s.status), ['completed', 'completed']);
   }
+  // The ordinary input recorder and the independent witness also compare the original tool call IDs.
+  for (const { id } of plans) {
+    const [first, second] = Object.values(reviewFrame(join(parent, id)).local);
+    const callId = first.tools[0].id;
+    assert.ok(typeof callId === 'string' && callId.length);
+    assert.equal(JSON.parse(second.inputs[0].body).messages.at(-1).tool_call_id, callId);
+  }
   assert.equal(results[0].shifts.length, 1);
   assert.equal(results[0].shifts[0].retained.length, 2);
   assert.equal(results[1].shifts.length, 0);

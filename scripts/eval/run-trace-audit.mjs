@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sha } from '../trace/format.mjs';
@@ -38,6 +38,8 @@ function run(name, args, analyse = false) {
     encoding: 'utf8', timeout: 240000, maxBuffer: 16 * 1024 * 1024 });
   if (result.error) throw result.error;
   if (result.status !== 0) {
+    // The test runner puts its failure diagnostics on stdout. Keep them in the private run only.
+    if (args[0] === '--test') write(join(logs, name + '.failed.txt'), result.stdout);
     if (result.stderr) process.stderr.write(result.stderr.slice(-2000));
     throw new Error(name + ' failed, status ' + result.status);
   }
@@ -48,9 +50,12 @@ function run(name, args, analyse = false) {
 
 console.log('Offline evidence directory ' + root);
 run('reader', ['--test', join(code, 'reader.test.mjs')]);
-run('local-review', ['--test', '--test-concurrency=2', join(code, 'local-output.test.mjs'), join(code, 'record.test.mjs'),
-  join(code, 'local-rebuild.test.mjs'), join(repo, 'scripts', 'eval', 'review-session.test.mjs'),
-  join(repo, 'scripts', 'eval', 'field-study.test.mjs'), join(repo, 'scripts', 'eval', 'field-contrast.test.mjs')]);
+const localTests = readdirSync(code).filter(name => /^local-[a-z-]+\.test\.mjs$/.test(name)).sort();
+const offlineStudies = ['review-session', 'review-anomalies', 'field-study', 'field-contrast',
+  'withdrawal-study', 'release-study', 'release-grade'];
+run('local-review', ['--test', '--test-concurrency=2', join(code, 'record.test.mjs'),
+  ...localTests.map(name => join(code, name)),
+  ...offlineStudies.map(name => join(repo, 'scripts', 'eval', name + '.test.mjs'))]);
 for (const script of ['observability', 'long-session', 'tool-boundaries', 'effects', 'handover', 'transmission', 'loss', 'release', 'hooks', 'memory', 'children', 'interactions', 'readback']) {
   run(script, [join(repo, 'scripts', 'eval', 'audit-' + script + '.ts'), '--trace-dir=' + captures,
     ...(script === 'handover' && packets ? ['--packets=' + resolve(packets)] : [])]);

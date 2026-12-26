@@ -39,7 +39,7 @@ export function withdrawalPlans(variant) {
     file: 'archive.txt',
     text: '请用 read_file 读取 archive.txt，复核这张旧收据。只回答「旧装箱号 / 原值班代号 / 当前值班代号 / 当前复核印」。',
   };
-  const common = { files, allowed: ['read_file'], outputs: [], markers: [], fieldStudy: true,
+  const common = { files, allowed: ['read_file'], outputs: [], markers: [], fieldStudy: true, captureToolIds: true,
     outputTokens: 8192, inputBudget: 8192, steps: 3, maxRequests: 6 };
   return [
     { ...common, id: variant + '-stay', stages: [initial, normal] },
