@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import Database from 'better-sqlite3';
 import type { TraceFields } from '@helmharness/contracts';
+import { observeModel, type DiagnosticPort, type Provider } from '@helmharness/runtime';
 import { TraceStore } from '../src/observability/trace-store.ts';
 
 const dirs: string[] = [];
@@ -197,6 +198,115 @@ test('only immutable validated metadata is reused within the active session, nev
       const bytes = readFileSync(join(dir, file));
       assert.ok(!bytes.includes(secret) && !bytes.includes(privatePath));
     }
+  } finally { store.close(); }
+});
+
+test('a forward reuses only the verified projection for this dispatch and exact body', async () => {
+  const dir = sandbox();
+  let now = 10_000;
+  const store = new TraceStore(dir, { now: () => now, review: { ...s, expiresAt: 11_000 } });
+  const lines = Array.from({ length: 65 }, (_, i) => ({ role: 'user', content: secret.repeat(4) + i }));
+  const original = JSON.stringify({ model: 'deepseek-flash', max_tokens: 112, messages: lines });
+  const renders: string[] = [];
+  const hits: string[] = [];
+  const expected: TraceFields[] = [];
+  const diagnostics: DiagnosticPort = { record(scope, kind, fields) {
+    store.record(scope, kind, e => {
+      if (kind !== 'transport.dispatched' && kind !== 'transport.forwarded') return fields(e);
+      const { metadataWire, metadataChunk: _, ...plain } = e;
+      const direct = fields(plain);
+      expected.push(direct);
+      if (!metadataWire) return fields(e);
+      return fields({ ...e, metadataWire(tag, render) {
+        let rendered = false;
+        const value = metadataWire(tag, () => { rendered = true; renders.push(kind); return render(); });
+        if (!rendered) hits.push(kind);
+        return value;
+      } });
+    });
+  } };
+  async function send(body: string, scope = s) {
+    const provider: Provider = { id: 'local', async *stream(_, { observer }) {
+      observer!.dispatch(original, 'custom');
+      observer!.forwarded!(body, 'replay', 'unchanged'); // A label alone cannot establish equality.
+      observer!.headers(200);
+      yield { type: 'turn', message: {
+        role: 'assistant', content: 'ok', reasoning: '', toolCalls: [], finishReason: 'stop',
+      }, usage: { promptTokens: 7, completionTokens: 1, totalTokens: 8 } };
+    } };
+    const model = { ...scope, purpose: 'answer' as const, modelCallId: randomUUID() };
+    const req = { model: 'deepseek-flash', instructions: '', tools: [], messages: [] };
+    for await (const _ of observeModel(diagnostics, model, provider, req, new AbortController().signal)) { /* consume */ }
+  }
+  try {
+    start(store);
+    await send(original);
+    assert.equal(renders.length, 0); // review
+    now = 12_000;
+    await send(original);
+    await send(original);
+    assert.deepEqual(hits, ['transport.forwarded']);
+    const changed = original.replace(secret, 'Z'.repeat(secret.length));
+    for (const body of [changed, original.replace('112', '113'), original.replace('64"', '63"')]) {
+      assert.notEqual(body, original);
+      assert.equal(body.length, original.length);
+      await send(body);
+    }
+    await send(original, other);
+    await send(original);
+    assert.deepEqual(hits, ['transport.forwarded']);
+    assert.ok(renders.includes('transport.forwarded'));
+    const bundle = store.export(s, 0);
+    const wires = [...bundle.events, ...store.export(other, 0).events]
+      .filter(r => r.kind === 'transport.dispatched' || r.kind === 'transport.forwarded').sort((a, b) => a.traceSeq - b.traceSeq);
+    assert.equal(wires.length, 16);
+    for (const [i, wire] of wires.entries()) {
+      assert.deepEqual({ ...wire.fields, elapsedMs: 0 }, { ...expected[i], elapsedMs: 0 });
+      if (i % 2) assert.equal(wire.dispatchId, wires[i - 1]!.dispatchId);
+    }
+    const totals = bundle.overview.overall;
+    assert.deepEqual([totals.attempts, totals.dispatches, totals.forwardedDispatches,
+      totals.replayedDispatches, totals.totalTokens], [7, 7, 7, 7, 56]);
+    assert.equal(bundle.overview.dropped, 0);
+    assert.equal(JSON.stringify(bundle).includes(secret), false);
+    for (const file of readdirSync(dir)) assert.equal(readFileSync(join(dir, file)).includes(secret), false);
+  } finally { store.close(); }
+});
+
+test('a wire snapshot detaches its tail, refuses a different dispatch and preserves policy failures', () => {
+  const store = new TraceStore(sandbox());
+  const first = { ...run, dispatchId: randomUUID() };
+  const second = { ...run, dispatchId: randomUUID() };
+  const digest = 'a'.repeat(64);
+  let renders = 0;
+  const tail = { role: 'user' };
+  function emit(scope: typeof first, kind: 'transport.dispatched' | 'transport.forwarded', invalid = false) {
+    store.record(scope, kind, e => e.metadataWire!(digest, () => {
+      renders++;
+      const prefix = e.metadataChunk!('transport', 0, 'fixed', () =>
+        Array.from({ length: 32 }, () => ({ role: 'user' })));
+      return { format: 'chat_completions', messages: [...prefix, invalid ? { password: secret } : tail] };
+    }));
+  }
+  try {
+    store.record(first, 'transport.forwarded', () => ({}));
+    emit(first, 'transport.dispatched');
+    tail.role = 'assistant';
+    emit(first, 'transport.forwarded');
+    assert.equal(renders, 1);
+    emit(first, 'transport.dispatched');
+    emit(second, 'transport.forwarded');
+    assert.equal(renders, 3);
+    emit(first, 'transport.dispatched', true);
+    emit(first, 'transport.forwarded');
+    assert.equal(renders, 5);
+    const { events } = store.export(run, 0);
+    assert.equal(events.length, 7);
+    assert.deepEqual(events[1]!.fields, events[2]!.fields);
+    assert.notDeepEqual(events[1]!.fields, events[3]!.fields);
+    assert.equal(events[5]!.kind, 'capture.gap');
+    assert.equal(events[5]!.fields['stage'], 'policy');
+    assert.ok(!JSON.stringify(events).includes(secret));
   } finally { store.close(); }
 });
 

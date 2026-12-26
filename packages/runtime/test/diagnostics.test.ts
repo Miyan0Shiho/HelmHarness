@@ -344,6 +344,24 @@ describe('metadata message chunk identity', () => {
     expect(JSON.stringify(seen)).not.toContain('NEVER-LEAVE');
   });
 
+  it('uses a transient exact-string digest for bounded wire reuse only', () => {
+    const seen: string[] = [];
+    const cached: EvidenceEncoder = { ...encoder, metadataWire(digest, render) {
+      seen.push(digest);
+      return render();
+    } };
+    const body = (tail: string) => '{"messages":[{"role":"user","content":"' + 'x'.repeat(8300) + tail + '"}]}';
+    // Distinct lone surrogates have the same UTF-8 replacement bytes.
+    for (const input of [body('\ud800'), body('\ud800'), body('\ud801'), body('\ufffd')]) {
+      expect(describeWire(cached, input)).toEqual(describeWire(encoder, input));
+    }
+    expect(seen[0]).toBe(seen[1]);
+    expect(new Set(seen).size).toBe(3);
+    expect(seen.every(d => /^[a-f0-9]{64}$/.test(d))).toBe(true);
+    for (const input of [undefined, '{}', body('x'.repeat(1024 * 1024))]) describeWire(cached, input);
+    expect(seen).toHaveLength(4);
+  });
+
   it('keeps wire order and empty versus absent content, skipping attachment and oversize blocks', () => {
     const { source, cached, seen } = track();
     const history = Array.from({ length: 31 }, (_, i) => ({ role: 'tool', content: 'ok', tool_call_id: String(i) }));

@@ -169,7 +169,7 @@ export class TraceStore implements DiagnosticPort {
       const versions = new Set<string>();
       const encoder = encoderFor(key, grant, evidence);
       const reuse = !grant && (kind === 'model.requested' || kind === 'transport.dispatched' || kind === 'transport.forwarded');
-      const input = fields(reuse ? memo.attach(encoder, key) : encoder);
+      const input = fields(reuse ? memo.attach(encoder, key, kind, scope.dispatchId) : encoder);
       const data = kind === 'provider.finished' ? { ...input, price: priceSnapshot(input) } : input;
       stage = 'policy';
       checkFields(data, versions, 0, reuse ? memo.checked : undefined);
