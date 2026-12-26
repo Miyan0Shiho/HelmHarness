@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
-import { ShadowGitStore } from './shadow-git.ts';
+import { ShadowGitStore, type ShadowTree } from './shadow-git.ts';
 import { CheckpointStore } from './store.ts';
 import {
   CheckpointError,
@@ -131,17 +131,17 @@ export class CheckpointManager implements CheckpointManagementApi {
   constructor(options: { readonly dataDir: string; readonly protectedPaths?: readonly string[]; readonly diagnostics?: DiagnosticPort }) {
     this.#diagnostics = options.diagnostics;
     this.#store = new CheckpointStore(options.dataDir);
-    this.#shadow = new ShadowGitStore(options.dataDir);
+    this.#shadow = new ShadowGitStore(options.dataDir, options.protectedPaths);
     this.#protectedPaths = [resolve(options.dataDir), ...(options.protectedPaths ?? [])];
   }
 
   captureEvidence(
     context: { readonly sessionId: string; readonly runId: string; readonly toolCallId: string },
     tool: string, stage: 'before' | 'checkpoint_error' | 'uncaptured', snapshots: readonly PreEditSnapshot[],
-    shadow: string | null,
+    shadow: ShadowTree | null,
   ): void {
     observe(this.#diagnostics, { sessionId: context.sessionId, runId: context.runId }, 'tool.effect', e => ({
-      stage, call: e.ref(context.toolCallId), tool: e.tool(tool), shadow: shadow ? e.ref(shadow) : null,
+      stage, call: e.ref(context.toolCallId), tool: e.tool(tool), shadow: shadow ? e.ref(shadow.sha) : null,
       targets: snapshots.map(snap => ({
         path: e.text('path', snap.relPath.replaceAll('\\', '/')), exists: snap.exists,
         version: snap.sha256 ? e.ref(snap.sha256) : null, bytes: snap.data?.length ?? null,
@@ -163,7 +163,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     }));
   }
 
-  captureShadowBefore(sessionId: string, cwd: string): string | null {
+  captureShadowBefore(sessionId: string, cwd: string): ShadowTree | null {
     return this.#shadow.captureTree(sessionId, cwd);
   }
 
@@ -173,22 +173,30 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly runId: string;
     readonly toolCallId: string;
     readonly toolName: string;
-    readonly beforeTree: string;
+    readonly beforeTree: ShadowTree;
   }): boolean {
-    const unavailable = (issue: 'after_tree_unavailable' | 'diff_unavailable' | 'before_blob_unavailable' | 'unsafe_path', path?: string) => {
+    const unavailable = (issue: 'after_tree_unavailable' | 'diff_unavailable' | 'before_blob_unavailable' | 'unsafe_path' | 'already_present', path?: string) => {
       observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
         stage: 'checkpoint_error', source: 'shadow', issue, call: e.ref(input.toolCallId),
-        tool: e.tool(input.toolName), shadow: e.ref(input.beforeTree),
+        tool: e.tool(input.toolName), shadow: e.ref(input.beforeTree.sha),
         ...(path === undefined ? {} : { path: e.text('path', path) }),
       }));
       return false;
     };
     const afterTree = this.#shadow.captureTree(input.sessionId, input.cwd);
     if (afterTree === null) return unavailable('after_tree_unavailable');
-    if (afterTree === input.beforeTree) return true;
-    const changes = this.#shadow.diffTrees(input.sessionId, input.cwd, input.beforeTree, afterTree);
+    const before = input.beforeTree;
+    let complete = true;
+    for (const path of afterTree.links) {
+      if (!before.links.has(path)) complete = unavailable('unsafe_path', path);
+    }
+    for (const path of before.links) {
+      if (!afterTree.links.has(path)) complete = unavailable('unsafe_path', path);
+    }
+    if (afterTree.sha === before.sha) return complete;
+    const changes = this.#shadow.diffTrees(input.sessionId, input.cwd, before.sha, afterTree.sha);
     if (changes === null) return unavailable('diff_unavailable');
-    if (changes.length === 0) return true;
+    if (changes.length === 0) return complete;
 
     const guard = this.#guard(input.cwd);
     const now = Date.now();
@@ -199,8 +207,12 @@ export class CheckpointManager implements CheckpointManagementApi {
       now,
     });
 
-    let complete = true;
     for (const change of changes) {
+      // Removing a gitignore rule can make a pre-existing file look new.
+      if (change.status === 'A' && before.mayHaveExisted(change.path)) {
+        complete = unavailable('already_present', change.path);
+        continue;
+      }
       if (change.status === 'unsupported') {
         complete = unavailable('unsafe_path', change.path);
         continue;
@@ -215,7 +227,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       const relPath = guard.relativePath(canonical);
       const beforeData = change.status === 'A'
         ? null
-        : this.#shadow.readBlobAtTree(input.sessionId, input.cwd, input.beforeTree, change.path);
+        : this.#shadow.readBlobAtTree(input.sessionId, input.cwd, before.sha, change.path);
       // Only Git's explicit addition status authorizes deletion on restore.
       // A missing or oversized blob must never turn a modification into an add.
       if (change.status !== 'A' && beforeData === null) {

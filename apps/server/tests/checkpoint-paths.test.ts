@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { CheckpointManager } from '../src/checkpoints/index.ts';
+import { hostGit } from '../src/execution/host-process.ts';
 import { cleanupTestWorkspaces, createTestWorkspace } from './tool-harness.ts';
 
 afterEach(cleanupTestWorkspaces);
@@ -18,6 +20,114 @@ function fixture() {
   writeFileSync(join(target, 'file.txt'), 'unchanged');
   return { manager, scope, call, target, alias, dataDir };
 }
+
+test('private shadow objects exclude protected roots, the service store, environment files and linked directories', () => {
+  const { workspace: cwd, protectedDir: external } = createTestWorkspace();
+  const dataDir = join(cwd, '.service');
+  const privateDir = join(cwd, 'nested', 'literal[abc]');
+  mkdirSync(privateDir, { recursive: true });
+  const manager = new CheckpointManager({ dataDir, protectedPaths: [privateDir] });
+  const gitDir = join(dataDir, 'checkpoints', 'shadow', 'test.git');
+  const git = (args: string[], input?: string) => execFileSync(hostGit, ['--git-dir', gitDir, ...args], {
+    cwd, encoding: 'utf8', input, windowsHide: true,
+  });
+  try {
+    const marker = 'synthetic private marker';
+    for (const path of [
+      join(cwd, '.env.fake'),
+      join(cwd, 'nested', '.env'),
+      join(privateDir, 'private.txt'),
+      join(dataDir, 'internal.txt'),
+      join(external, 'outside.txt'),
+    ]) writeFileSync(path, marker);
+    symlinkSync(external, join(cwd, 'alias'), 'junction');
+    writeFileSync(join(cwd, '.env.example'), 'example');
+    writeFileSync(join(cwd, '.gitignore'), 'node_modules/\n.helmharness/\n.service/\n.env*\n!.env.example\n!nested/.env\n/generated/\n/生成/\n');
+    for (const name of ['node_modules', '.helmharness', 'generated', '生成']) {
+      mkdirSync(join(cwd, name));
+      writeFileSync(join(cwd, name, 'marker'), marker);
+    }
+    mkdirSync(join(cwd, 'nested', 'generated'));
+    writeFileSync(join(cwd, 'nested', 'generated', 'public.txt'), 'public');
+    writeFileSync(join(cwd, 'nested', 'visible.txt'), 'visible');
+    writeFileSync(join(cwd, 'nested', 'literala'), 'also visible');
+    const before = manager.captureShadowBefore('test', cwd);
+    assert.ok(before);
+    const files = git(['ls-tree', '--name-only', '-r', '-z', before.sha]).split('\0').filter(Boolean);
+    assert.deepEqual(files, ['.env.example', '.gitignore', 'nested/generated/public.txt', 'nested/literala', 'nested/visible.txt']);
+    const markerId = git(['hash-object', '--stdin'], marker).trim();
+    const objects = git(['cat-file', '--batch-all-objects', '--batch-check=%(objectname)']).trim().split(/\s+/u);
+    assert.equal(objects.includes(markerId), false);
+  } finally { manager.close(); }
+});
+
+test('an ignored directory stays protected when root rules change, including across the next call', () => {
+  const { manager, scope, call } = fixture();
+  const ignore = join(scope.cwd, '.gitignore');
+  const old = join(scope.cwd, 'original', 'file.txt');
+  try {
+    writeFileSync(ignore, '/original/\n');
+    const beforeTree = manager.captureShadowBefore(scope.sessionId, scope.cwd);
+    assert.ok(beforeTree);
+    assert.equal(manager.captureShadowBefore(scope.sessionId, scope.cwd)?.sha, beforeTree.sha);
+    writeFileSync(ignore, '# track everything now\n');
+    assert.equal(manager.recordShadowAfter({ ...call, beforeTree }), false);
+    const stage = manager.listCheckpoints(scope.sessionId, scope.cwd)[0]!;
+    assert.deepEqual(stage.files.map(f => f.relPath), ['.gitignore']);
+    const next = manager.captureShadowBefore(scope.sessionId, scope.cwd);
+    assert.ok(next);
+    writeFileSync(old, 'tracked');
+    assert.equal(manager.recordShadowAfter({ ...call, toolCallId: 'next', beforeTree: next }), true);
+    manager.restore({ ...scope, checkpointId: stage.checkpointId, scope: 'stage' });
+    assert.equal(readFileSync(old, 'utf8'), 'unchanged');
+    assert.equal(readFileSync(ignore, 'utf8'), '/original/\n');
+  } finally { manager.close(); }
+});
+
+test('a narrower policy after restart rebuilds only the private index and stops capturing the protected path', () => {
+  const { workspace: cwd, protectedDir: dataDir } = createTestWorkspace();
+  const selected = join(cwd, 'hidden');
+  mkdirSync(selected);
+  writeFileSync(join(selected, 'internal.txt'), 'previously permitted');
+  writeFileSync(join(cwd, 'public.txt'), 'visible');
+  const initial = new CheckpointManager({ dataDir });
+  try {
+    const before = initial.captureShadowBefore('test', cwd);
+    assert.ok(before);
+  } finally { initial.close(); }
+  const guarded = new CheckpointManager({ dataDir, protectedPaths: [selected] });
+  try {
+    const current = guarded.captureShadowBefore('test', cwd);
+    assert.ok(current);
+    const gitDir = join(dataDir, 'checkpoints', 'shadow', 'test.git');
+    const visible = execFileSync(hostGit, ['--git-dir', gitDir, 'ls-tree', '--name-only', '-r', '-z', current.sha],
+      { cwd, encoding: 'utf8', windowsHide: true });
+    assert.equal(visible, 'public.txt\0');
+    assert.equal(readFileSync(join(selected, 'internal.txt'), 'utf8'), 'previously permitted');
+  } finally { guarded.close(); }
+});
+
+test('loosening ignore rules cannot turn a previously ignored file into a restorable addition', () => {
+  const { manager, scope, call } = fixture();
+  const ignore = join(scope.cwd, '.gitignore');
+  const ignored = join(scope.cwd, 'original', 'ignored.log');
+  const created = join(scope.cwd, 'original', 'created.txt');
+  try {
+    writeFileSync(ignore, '*.log\n');
+    writeFileSync(ignored, 'pre-existing');
+    const beforeTree = manager.captureShadowBefore(scope.sessionId, scope.cwd);
+    assert.ok(beforeTree);
+    unlinkSync(ignore);
+    writeFileSync(created, 'genuinely new');
+    assert.equal(manager.recordShadowAfter({ ...call, beforeTree }), false);
+    const stage = manager.listCheckpoints(scope.sessionId, scope.cwd)[0]!;
+    assert.deepEqual(stage.files.map(f => f.relPath).sort(), ['.gitignore', 'original/created.txt']);
+    manager.restore({ ...scope, checkpointId: stage.checkpointId, scope: 'stage', force: true });
+    assert.equal(readFileSync(ignored, 'utf8'), 'pre-existing');
+    assert.equal(readFileSync(ignore, 'utf8'), '*.log\n');
+    assert.equal(existsSync(created), false);
+  } finally { manager.close(); }
+});
 
 test('a shadow addition through a link must never authorize removal of the original file', () => {
   const { manager, scope, call, target, alias } = fixture();
