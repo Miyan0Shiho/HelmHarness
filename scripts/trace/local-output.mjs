@@ -1,52 +1,133 @@
 /** Host-only opt-in for one DeepSeek session. Never pass these files to an export or a model. */
 import { createHash } from 'node:crypto';
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { localInput } from './local-input.mjs';
+import { fileLimit, format, maxAttempts, recordingFormat, uuid } from './local-files.mjs';
 
-const uuid = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
-const format = 'helmharness-local-deepseek-1';
-const limit = 16 * 1024 * 1024;
+export { readLocalOutput } from './local-read.mjs';
+
 function requireTrue(ok) { if (!ok) throw Error('INVALID_LOCAL_OUTPUT'); }
 
-// Create once; the caller can reuse the wrapper factory when reopening the same session.
 // No auto-discovery, global setting, command line credential or fallback to the standard log.
-export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved, includeInputs = false }) {
+// The launcher passes a grant. Keep the original sealed-only format for isolated evaluation fixtures.
+export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved, onStarted, includeInputs = false, grant }) {
   requireTrue(typeof sessionId === 'string' && sessionId.length && Number.isSafeInteger(expiresAt)
-    && expiresAt > Date.now() && typeof onError === 'function' && typeof includeInputs === 'boolean');
+    && expiresAt > Date.now() && typeof onError === 'function' && typeof includeInputs === 'boolean'
+    && (!grant || (grant.inputs === includeInputs && grant.expiresAt === expiresAt)));
   mkdirSync(directory, { mode: 0o700 });
-  return provider => {
+  const active = new Set();
+  const until = performance.now() + (expiresAt - Date.now());
+  let stopped = false, used = 0;
+  function expired(now = Date.now()) {
+    if (now >= expiresAt || performance.now() >= until || (grant && now < grant.startedAt)) stopped = true;
+    return stopped;
+  }
+  const wrap = provider => {
     requireTrue(provider.id === 'deepseek-chat-completions');
     return {
       id: provider.id, capabilities: provider.capabilities,
       async *stream(request, options) {
         const key = options.observer?.localAttempt?.(sessionId);
-        if (!key || Date.now() >= expiresAt) { yield* provider.stream(request, options); return; }
-        let fd, size = 0, buffer = [], fragments = 0, state = 'interrupted';
-        const hash = createHash('sha256');
-        function fail(reason) {
-          if (fd !== undefined) { try { closeSync(fd); } catch {} fd = undefined; }
-          buffer = [];
-          try { onError(reason); } catch {} // preserve the original provider outcome
+        const start = Date.now();
+        if (key && grant && !stopped && (grant.attempts.size >= maxAttempts || used + 512 + 256 * active.size > 1024 ** 3)) {
+          stopped = true;
+          try { onError(grant.attempts.size >= maxAttempts ? 'limit' : 'quota'); } catch { /* capture is optional */ }
         }
-        function write(row, final = false) {
+        if (!key || expired(start)) {
+          yield* provider.stream(request, options);
+          return;
+        }
+        let fd, timer, drain, lastAt = start, size = 0, buffer = [], chars = 0, state = 'interrupted';
+        const hash = createHash('sha256');
+        const channels = new Set();
+        function warn(reason) {
+          try { onError(reason); } catch {} // never affect the original provider outcome
+        }
+        function finish(reason) {
+          clearTimeout(timer);
+          clearTimeout(drain);
+          active.delete(stop);
+          buffer = [];
+          if (fd !== undefined) {
+            // A late trailer contains no new content. Reserve space for it before each data row.
+            try {
+              const last = { state: reason ? 'interrupted' : state, ...(reason ? { reason } : {}) };
+              if (grant) hash.update(JSON.stringify(last));
+              last.sha256 = hash.digest('hex');
+              const footer = JSON.stringify(last) + '\n';
+              writeFileSync(fd, footer);
+              used += Buffer.byteLength(footer);
+              fsyncSync(fd);
+            } catch { reason = 'close'; }
+            try { closeSync(fd); } catch { reason = 'close'; }
+            fd = undefined;
+            if (!reason) {
+              try { onSaved?.(key.attemptId); } catch { /* optional local reader */ }
+            }
+          }
+          if (reason) warn(reason);
+        }
+        function write(row, header = false) {
+          const at = Date.now();
+          if (expired(at) || at < lastAt) return finish('expired');
+          lastAt = at;
+          if (!header && grant) {
+            // Each complete line seals the header and every byte up to this checkpoint.
+            // Recovery never accepts a torn last line, even when there is no final trailer.
+            row.at = at;
+            row.sha256 = hash.copy().update(JSON.stringify(row)).digest('hex');
+          }
           const encoded = JSON.stringify(row) + '\n';
-          size += Buffer.byteLength(encoded);
-          if (size > limit) return fail('size');
+          const bytes = Buffer.byteLength(encoded);
+          if (size + bytes + 256 > fileLimit) return finish('size');
+          if (grant && used + bytes + 256 * active.size > 1024 ** 3) return finish('quota');
+          if (expired()) return finish('expired');
           writeFileSync(fd, encoded);
-          if (!final) hash.update(encoded);
+          hash.update(encoded);
+          size += bytes;
+          used += bytes;
         }
         function flush() {
+          clearTimeout(drain);
+          drain = undefined;
           if (!buffer.length || fd === undefined) return;
-          if (Date.now() >= expiresAt) return fail('expired');
           write({ fragments: buffer });
           buffer = [];
+          chars = 0;
+        }
+        function stop(reason = 'closed') {
+          if (fd === undefined) return;
+          try {
+            if (reason !== 'expired' && !expired()) flush();
+            if (fd !== undefined) finish(reason);
+          } catch { finish('write'); }
+        }
+        function push(part) {
+          if (part[0] === 'tool') {
+            requireTrue(Number.isSafeInteger(part[1]) && part[1] >= 0 && (part[2] === null || typeof part[2] === 'string')
+              && typeof part[3] === 'string');
+          } else requireTrue(typeof part[1] === 'string');
+          buffer.push(part);
+          chars += part[0] === 'tool' ? (part[2]?.length ?? 0) + part[3].length : part[1].length;
+          // Persist the first sign of every channel alongside runtime provider.progress.
+          if (!channels.has(part[0]) || buffer.length >= 64 || chars >= 16 * 1024 || expiresAt - Date.now() < 1000) {
+            channels.add(part[0]);
+            flush();
+          } else if (!drain && grant) {
+            drain = setTimeout(() => { try { flush(); } catch { finish('write'); } }, 500).unref();
+          }
         }
         try {
-          requireTrue(uuid.test(key.attemptId) && ['answer', 'summary'].includes(key.purpose));
+          requireTrue(typeof key.attemptId === 'string' && uuid.test(key.attemptId) && ['answer', 'summary'].includes(key.purpose));
+          grant?.begin(key.attemptId, key.purpose, start);
           fd = openSync(join(directory, key.attemptId + '.jsonl'), 'wx', 0o600);
-          write({ format, attemptId: key.attemptId, purpose: key.purpose, ...(includeInputs ? { inputs: true } : {}) });
-        } catch { fail('open'); }
+          active.add(stop);
+          timer = setTimeout(() => stop('expired'), Math.max(1, expiresAt - Date.now())).unref();
+          write({ format: grant ? recordingFormat : format, attemptId: key.attemptId, purpose: key.purpose, ...(includeInputs ? { inputs: true } : {}),
+            ...(grant ? { recording: grant.id, start } : {}) }, true);
+          try { onStarted?.(); } catch { /* only requests an optional metadata watermark */ }
+        } catch { finish('open'); }
         // Keep the SDK observer attached to its original invocation. Never mutate
         // the user's observer, inspect fetch options or replace the actual request.
         let remaining = 2 * 1024 * 1024;
@@ -57,29 +138,25 @@ export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved
             original.dispatch(body, source);
             if (fd === undefined) return;
             try {
-              if (Date.now() >= expiresAt) return fail('expired');
+              if (expired()) return finish('expired');
               const input = localInput(body, remaining);
               if (input.body) remaining -= Buffer.byteLength(input.body);
               write({ input });
-            } catch { fail('input'); }
+            } catch { finish('input'); }
           },
         };
         try {
           for await (const event of provider.stream(request, includeInputs ? { ...options, observer } : options)) {
             if (fd !== undefined) {
               try {
-                if (Date.now() >= expiresAt) fail('expired');
+                if (expired()) finish('expired');
                 else if (event.type === 'turn' || event.type === 'usage') flush();
-                else {
-                  if (event.type === 'reasoning') buffer.push(['reasoning_content', event.delta]);
-                  if (event.type === 'content') buffer.push(['content', event.delta]);
-                  if (event.type === 'tool_call_delta') {
-                    buffer.push(['tool', event.index, event.name ?? null, event.argumentsDelta ?? '']);
-                  }
-                  // Keep the first fragment even across a forced kill. Each write is a complete line.
-                  if (++fragments === 1 || buffer.length >= 64) flush();
+                else if (event.type === 'reasoning') push(['reasoning_content', event.delta]);
+                else if (event.type === 'content') push(['content', event.delta]);
+                else if (event.type === 'tool_call_delta') {
+                  push(['tool', event.index, event.name ?? null, event.argumentsDelta ?? '']);
                 }
-              } catch { fail('write'); }
+              } catch { finish('write'); }
             }
             yield event;
           }
@@ -91,67 +168,16 @@ export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved
           if (fd !== undefined) {
             try {
               flush();
-              if (fd !== undefined) write({ state, sha256: hash.digest('hex') }, true);
-              if (fd !== undefined) {
-                fsyncSync(fd); closeSync(fd); fd = undefined;
-                try { onSaved?.(key.attemptId); } catch { /* never affect the provider */ }
-              }
-            } catch { fail('close'); }
+              if (fd !== undefined) finish(expired() ? 'expired' : undefined);
+            } catch { finish('close'); }
           }
         }
       },
     };
   };
-}
-
-/** Join by runtime attempt ID and compare each observed channel. Never join by step or by time. */
-export function readLocalOutput(directory, end) {
-  const { attemptId, fields: f } = end;
-  requireTrue(end.kind === 'provider.finished' && uuid.test(attemptId) && ['answer', 'summary'].includes(end.purpose));
-  const file = join(directory, attemptId + '.jsonl');
-  const stat = lstatSync(file);
-  requireTrue(stat.isFile() && stat.size <= limit);
-  const text = readFileSync(file, 'utf8');
-  requireTrue(text.endsWith('\n'));
-  const lines = text.slice(0, -1).split('\n');
-  const last = JSON.parse(lines.pop());
-  requireTrue(['ended', 'failed', 'interrupted'].includes(last.state)
-    && last.sha256 === createHash('sha256').update(lines.join('\n') + '\n').digest('hex'));
-  const key = JSON.parse(lines.shift());
-  requireTrue(key.format === format && key.attemptId === attemptId && key.purpose === end.purpose);
-  const tools = new Map(), inputs = [];
-  let reasoning = '', content = '';
-  for (const line of lines) {
-    const row = JSON.parse(line);
-    if (row.input) {
-      requireTrue(key.inputs === true && !row.fragments);
-      inputs.push(row.input);
-      continue;
-    }
-    for (const part of row.fragments) {
-      requireTrue(Array.isArray(part));
-      const [kind, v, name, arg] = part;
-      if (kind === 'tool') {
-        requireTrue(Number.isSafeInteger(v) && v >= 0 && (name === null || typeof name === 'string') && typeof arg === 'string');
-        const slot = tools.get(v) ?? { index: v, name, arguments: '' };
-        slot.name ??= name;
-        slot.arguments += arg;
-        tools.set(v, slot);
-      } else {
-        requireTrue(typeof v === 'string' && (kind === 'reasoning_content' || kind === 'content'));
-        if (kind === 'reasoning_content') reasoning += v;
-        else content += v;
-      }
-    }
-  }
-  requireTrue(f.opaqueChars === reasoning.length && f.contentChars === content.length
-    && !f.slotsTruncated && f.slots.length === tools.size && (!f.validTerminal || last.state === 'ended'));
-  for (const slot of f.slots) {
-    const saved = tools.get(slot.index);
-    requireTrue(saved && saved.arguments.length === slot.argumentChars
-      && (!slot.tool || slot.tool.startsWith('h_') || slot.tool === saved.name));
-  }
-  if (key.inputs) requireTrue(inputs.length === f.dispatches);
-  return { state: last.state, reasoning_content: reasoning, content, tools: [...tools.values()],
-    ...(inputs.length ? { inputs } : {}) };
+  wrap.close = (reason = 'closed') => {
+    for (const stop of active) stop(reason === 'expired' ? 'expired' : 'closed');
+    stopped = true;
+  };
+  return wrap;
 }

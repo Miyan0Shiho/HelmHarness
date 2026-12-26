@@ -109,12 +109,15 @@ pre { padding: 14px; white-space: pre-wrap; overflow: auto; font: 13px/1.65 ui-m
 .model-output summary { color: #065a51; font-weight: 650 }
 .model-output .excerpt { white-space: pre-wrap; line-height: 1.75; overflow-wrap: anywhere; font: inherit; max-height: 28rem; color: #142e3a; background: #fff; tab-size: 4 }
 .model-output > p { font-size: 13px; color: #62543d }
-#follow { background: #fff; margin: 12px 0; padding: 13px 16px; font-size: 14px }
-#follow > summary { font-weight: 650; color: #075c55 }
+#recording, #follow { background: #fff; margin: 12px 0; padding: 13px 16px; font-size: 14px }
+#recording > summary, #follow > summary { font-weight: 650; color: #075c55 }
 #locate { display: flex; gap: 8px; flex-wrap: wrap }
 #literal { flex: 1 1 180px }
 #local-count, #follow p { font-size: 13px; color: var(--mute) }
-#local-rows { max-height: 44vh; overflow: auto }
+#recording p { margin: 8px 0; color: var(--mute) }
+#recorded .row { padding: 5px 0 }
+#volumes a { display: inline-block; padding: 4px 0 }
+#recorded, #volumes, #local-rows { max-height: 44vh; overflow: auto }
 #local-rows:empty, #local-count:empty { display: none }
 .match-row { border-top: 1px solid var(--line); padding: 9px 3px }
 .match-line { display: grid; grid-template-columns: minmax(125px, 1.25fr) repeat(4, 1fr); align-items: center; gap: 7px }

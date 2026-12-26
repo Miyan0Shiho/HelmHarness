@@ -30,8 +30,14 @@ export function snapshot(bundle, limit) {
   const full = bundle.manifest.through;
   const through = limit ?? full;
   if (!Number.isSafeInteger(through) || through < 0 || through > full) throw new Error('INVALID_CURSOR');
-  const restricted = through < full;
-  const rows = bundle.events.filter(r => r.traceSeq <= through);
+  return frameWindow(bundle, through);
+}
+
+// Call only on a verified snapshot. A private volume must never claim session-wide accounting.
+export function frameWindow(bundle, through, after = 0) {
+  const full = bundle.manifest.through;
+  const restricted = through < full || after > 0;
+  const rows = bundle.events.filter(r => r.traceSeq > after && r.traceSeq <= through);
   const ids = referenceSet(rows);
   return { through, restricted, data: {
     // A single sentinel keeps the analyser in prefix mode without disclosing the future waterline.
@@ -39,6 +45,18 @@ export function snapshot(bundle, limit) {
     overview: restricted ? {} : bundle.overview,
     events: rows, evidence: bundle.evidence.filter(item => ids.has(item.version)),
   } };
+}
+
+function unpackPacket() {
+  const encoded = document.getElementById('packet').textContent;
+  let bytes;
+  if (typeof Uint8Array.fromBase64 === 'function') bytes = Uint8Array.fromBase64(encoded);
+  else {
+    const binary = atob(encoded);
+    bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
 }
 
 function hash(text) { return createHash('sha256').update(text).digest('base64'); }
@@ -64,7 +82,7 @@ export function page(frame) {
   const picker = frame == null;
   const js = ('"use strict";\n' + engine + '\n' + (frame?.local ? localMatches.toString() + '\n' : '') + mount.toString() + '\n' + (picker
     ? portableFormat.toString() + '\n' + chooseFile.toString() + '\nchooseFile(mount,diagnose,portableFormat());\n'
-    : 'mount(JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(document.getElementById("packet").textContent),c=>c.charCodeAt(0)))),diagnose,typeof localMatches === "function" ? localMatches : null);\n'
+    : unpackPacket.toString() + '\nmount(unpackPacket(),diagnose,typeof localMatches === "function" ? localMatches : null);\n'
   )).replaceAll('\r\n', '\n');
   const css = source('./viewer.css');
   if (/<\/script/i.test(js) || /<\/style/i.test(css)) throw new Error('INVALID_LOCAL_UI_SOURCE');
@@ -85,6 +103,7 @@ ${picker ? chooser : ''}
 <div class="toplinks"><span class="local">本地只读</span>${picker ? '<button id="new-file">换文件</button>' : ''}<button id="overview">全程概览</button><button id="scope">来源与限制</button></div></header>
 <main>
 ${frame?.local ? '<aside class="private-banner">仅限本机阅读　·　此页含模型原文、工具参数及另行授权的输入。请勿转发。</aside>' : ''}
+${frame?.recording ? '<details id="recording" class="expand"><summary id="coverage"></summary><div id="volumes"></div><div id="recorded"></div></details>' : ''}
 <div class="heading"><div><h1 tabindex="-1" id="headline">读取证据</h1><p id="subhead"></p></div>
 <div class="mode"><button id="report" title="只含当前已揭示部分的分析，可能包含获准标记">保存分析</button><button id="walk">逐步揭示</button><button id="full">全部记录</button></div></div>
 <div id="stats"></div>
