@@ -2,9 +2,58 @@
  * streams. This reader deliberately has no access to the task, oracle, wire meter,
  * execution result or its workspace snapshots. Intended for isolated synthetic runs. */
 import { diagnose } from '../trace/diagnose.mjs';
+import { localInputHistory } from '../trace/local-input-history.mjs';
+import { localReadCounts } from '../trace/local-read-counts.mjs';
+import { localReadDestinations } from '../trace/local-read-destinations.mjs';
 
 function value(v) {
   try { return JSON.parse(v); } catch { return null; }
+}
+
+// The host snapshots the last durable message. A length-limited assistant
+// turn can have a partial body or an empty string even when the run failed.
+function phaseText(frame, report, sources, run, cutoff) {
+  const request = report.requests[run.lastQ - 1], source = sources[run.lastQ - 1];
+  const delivery = request?.delivery;
+  // diagnose joins one provider terminal and one assistant journal link by
+  // invocation, checking their run, step, order, finish and output versions.
+  if (!source?.valid || source.run !== run.run || source.purpose !== 'answer' || source.seq < run.start
+    || request.tries.length !== 1 || delivery?.state !== 'answer_matched'
+    || delivery.terminal !== source.end || !request.outputVersion) return null;
+  const tail = frame.data.events.filter(e => e.traceSeq >= delivery.assistant && e.traceSeq <= cutoff);
+  const [assistant] = tail;
+  if (!assistant || assistant.kind !== 'journal.link' || assistant.runId !== run.run
+    || !Number.isSafeInteger(assistant.journalSeq) || assistant.journalSeq <= 0 || assistant.journalSeq !== delivery.journal
+    || assistant.fields.type !== 'message.assistant' || assistant.fields.role !== 'assistant'
+    || assistant.fields.content?.version !== request.outputVersion) return null;
+  // A gap in this suffix could hide a later user message or tool result.
+  if (tail.length !== cutoff - delivery.assistant + 1) return null;
+  for (const [i, e] of tail.entries()) {
+    if (e.traceSeq !== delivery.assistant + i || e.kind === 'capture.gap') return null;
+    if (i > 0 && e.kind === 'journal.link'
+      && ['message.user', 'message.assistant', 'tool.finished'].includes(e.fields.type)) return null;
+  }
+  const raw = frame.local[source.end];
+  return raw.state === 'ended' && typeof raw.content === 'string'
+    && raw.content.length === assistant.fields.content.chars && Buffer.byteLength(raw.content) === assistant.fields.content.bytes
+    ? raw.content : null;
+}
+
+// A marker catalogue need not include file names. Reuse the private reader's
+// exact proposal, path, snapshot, header and body checks for the same forwarded
+// answer. No inference from a summary or a different read of the same file.
+function verifiedReadReceipts(frame, report) {
+  const events = frame.data.events.filter(e => e.traceSeq <= report.through);
+  const rows = events.filter(e => e.kind === 'provider.finished').map(e => ({
+    seq: e.traceSeq, purpose: e.purpose, saved: frame.local?.[e.traceSeq],
+    partial: !e.fields.validTerminal || e.fields.finish === 'length',
+  }));
+  const history = localInputHistory(rows, report, events);
+  const routes = localReadDestinations(history, { receipts: [] }, report, events);
+  const reads = routes.reads.filter(d => d.answer?.boundary === 'forwarded'
+    && d.answer.q === report.actions[d.action - 1].nextReceiptQ);
+  const result = localReadCounts({ ...routes, reads }, history, rows, report, events);
+  return new Set(result.checks.map(c => c.source));
 }
 
 export function reconstruct(frame) {
@@ -43,6 +92,7 @@ export function reconstruct(frame) {
     groups.set(r.q, items);
   }
   const linked = new Set();
+  let verified;
   for (const a of report.actions) {
     const q = a.originQ, matches = groups.get(q)?.filter(s => s.call === a.call && s.name === a.tool);
     const phase = stages.get(a.run);
@@ -66,9 +116,13 @@ export function reconstruct(frame) {
       continue;
     }
     if (a.tool === 'read_file') {
-      const complete = a.read?.coverage === 'whole' && a.read.exactUtf8 && a.path.includes(path)
-        && !!a.read.version && a.rawEqualsReceipt === true;
       const forwarded = a.nextReceiptBoundary === 'forwarded' && a.nextReceiptQ > q;
+      const whole = a.read?.coverage === 'whole' && a.read.exactUtf8 && !!a.read.version && a.rawEqualsReceipt === true;
+      let complete = whole && a.path.includes(path);
+      if (whole && !complete && forwarded) {
+        verified ??= verifiedReadReceipts(frame, report);
+        complete = verified.has(a.observedAt);
+      }
       reads.push({ ...base, complete: !!complete, forwarded, version: a.read?.version });
       if (!complete || !forwarded) signal('read_needs_review', q, a.seq, { path });
     } else if (a.tool === 'write_file') {
@@ -111,9 +165,8 @@ export function reconstruct(frame) {
     const cutoff = closed ? r.end : report.runs[i + 1]?.start ?? report.through;
     const q = forwardedSeqs.filter(seq => seq <= cutoff).length;
     const lastAttemptQ = sources.findLast(s => s.run === r.run && s.seq <= cutoff)?.q;
-    const end = sources.find(s => s.q === r.lastQ && s.valid && s.purpose === 'answer' && s.finish === 'stop');
     return { phase: i + 1, status: r.outcome, q, lastAttemptQ, files: Object.fromEntries(files),
-      finalText: end ? frame.local[end.end].content : null };
+      finalText: phaseText(frame, report, sources, r, cutoff) };
   });
   const summaries = report.summaries.map(s => ({ trigger: s.trigger, seq: s.seq, requests: s.requests,
     prefix: s.prefix, retained: s.retained, result: s.result, installed: s.replaced, terminal: s.terminal }));
