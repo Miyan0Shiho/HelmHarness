@@ -15,6 +15,7 @@ import { tasksFor } from './harness-bench.ts';
 import { toolsFor } from './cases.ts';
 import { Budget, guardedProvider, type Call } from './transport.ts';
 import { fixture, idle, openHost } from './run-case.ts';
+import { historicalDisplay } from './historical-paths.ts';
 import { archivedPrompt } from './archived-instructions.ts';
 import { buildTrace } from './trace.ts';
 import { saveTrace } from './trace-fixtures.ts';
@@ -112,8 +113,10 @@ async function exercise(task: Task, historical: Guest, contrast: Contrast) {
         usageFrame(failure.lastReportedUsage)]);
     } });
   const paths = [...new Set([...Object.keys(task.files), ...task.outputs])];
+  const display = (a: Action) => historicalDisplay(a.name, a.args, a.output, paths);
+  const projectedPaths = actions.filter(a => display(a) !== a.output).length;
   const journal = code === '246';
-  const texts = journal ? [task.prompt, ...turns.map(t => t.content), ...actions.map(a => a.output)] : [];
+  const texts = journal ? [task.prompt, ...turns.map(t => t.content), ...actions.map(display)] : [];
   const review = { sessionId, expiresAt: Date.now() + 3600_000,
     markers: paths.map((path, i) => ({ label: /^[\w.-]+$/.test(path) ? path : 'source-' + i, literal: path })),
     publicText: texts, publicArtifacts: journal ? writes.map(w => w.body) : [] };
@@ -160,7 +163,7 @@ async function exercise(task: Task, historical: Guest, contrast: Contrast) {
           assert.equal(current.args, a.args);
           assert.equal(current.error, a.error);
           assert.equal(current.approval, a.approval);
-          assert.equal(current.output, a.output);
+          assert.equal(current.output, display(a));
         }
       }
       const files = readdirSync(dir.workspace, { recursive: true, withFileTypes: true });
@@ -176,13 +179,13 @@ async function exercise(task: Task, historical: Guest, contrast: Contrast) {
       const label = 'historical-' + code + (contrast === 'observed' ? '' : '-' + contrast);
       const control = { contrast, code, prefixOnly, status: prefixOnly ? 'running' : historical.status, actual,
         approved: turns.length, approvals: historical.approvals, unmodifiedInputs: Object.keys(task.files).length,
-        tools: actions.map(a => ({ name: a.name, bytes: Buffer.byteLength(a.output), error: a.error, approval: a.approval })),
+        tools: actions.map(a => ({ name: a.name, bytes: Buffer.byteLength(display(a)), error: a.error, approval: a.approval })),
         changes: writes.map(w => ({ bytes: Buffer.byteLength(w.body), sha256: sha(w.body) })),
         artifacts: Object.keys(historical.artifacts).length, missing: historical.missing,
         prior: historical.calls.map(c => ({ bodyBytes: c.bodyBytes, finish: c.finishReason ?? null, confirmed: !!c.usage,
           tokens: (c.usage ?? c.streamFailure!.lastReportedUsage!).totalTokens })) };
       saveTrace(label, bundle, control);
-      return { label, prefixOnly, priorTurns: turns.length, actions: actions.length, replayCalls: actual.length,
+      return { label, prefixOnly, projectedPaths, priorTurns: turns.length, actions: actions.length, replayCalls: actual.length,
         effects: writes.length, artifacts: control.artifacts, rows: bundle.events.length };
     } finally { close?.(); await host.close(); }
   } finally { dir.dispose(); }
