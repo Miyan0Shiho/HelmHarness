@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fieldPlan } from './field-plan.mjs';
@@ -10,6 +10,9 @@ import { accountableSSE, observeSSE } from './review-wire.mjs';
 import { ledger } from './review-ledger.mjs';
 import { runStudy } from './review-session.mjs';
 import { Budget, fieldLimits } from './transport.ts';
+import { predict } from './review-predict.mjs';
+import { verifyPrediction } from './review-verify.mjs';
+import { reconstruct } from './review-reconstruct.mjs';
 import { reviewFrame } from './review-page.mjs';
 import { diagnose } from '../trace/diagnose.mjs';
 
@@ -89,6 +92,18 @@ test('offline 60-file tour runs every tool and approval, opens two fresh hosts, 
     assert.equal(system.includes('MINT-K3'), meta.phase < 3);
     assert.equal(system.includes('NOVA-F9'), meta.phase >= 3);
   }
+  const copy = join(temp(t), 'blind');
+  const inference = predict(dir, copy);
+  assert.equal(inference.writes, 9);
+  assert.equal(inference.forwarded, result.calls);
+  assert.equal(existsSync(join(copy, 'local-only', 'result.json')), false);
+  const checked = verifyPrediction(dir, copy, inference.digest);
+  assert.equal(checked.total, 47);
+  assert.equal(checked.fileMatches, 28);
+  assert.deepEqual(checked.differences, []);
+  assert.throws(() => verifyPrediction(dir, copy, '0'.repeat(64)), /PREDICTION_CHANGED/);
+  writeFileSync(join(copy, 'local-only', 'input-1.json'), '{}');
+  assert.throws(() => verifyPrediction(dir, copy, inference.digest), /EVIDENCE_CHANGED/);
   const marks = gradeField(plan, result);
   assert.equal(marks.totals.states.total, 48);
   assert.equal(marks.totals.receipts.total, 144);
@@ -142,6 +157,36 @@ test('a refused reservation is a local decision with no forward, charge, input o
   const bundle = read(join(dir, 'trace.json'));
   assert.equal(bundle.events.filter(e => e.kind === 'transport.forwarded').length, 0);
   assert.equal(bundle.events.find(e => e.kind === 'provider.finished').fields.usageState, 'notDispatched');
+});
+
+test('study cap preserves the paid prefix, labels the final local refusal and still produces the private report', async t => {
+  const dir = join(temp(t), 'cap'), plan = fieldPlan();
+  plan.maxRequests = 2;
+  const gate = fieldGate(plan);
+  const result = await runStudy(plan, dir, gate);
+  assert.equal(result.stopped, 'study_limit');
+  assert.equal(result.calls, 2);
+  assert.equal(gate.seen.length, 2);
+  assert.equal(existsSync(join(dir, 'local-only', 'input-3.json')), false);
+  const frame = reviewFrame(dir);
+  const events = frame.data.events;
+  assert.equal(events.filter(e => e.kind === 'transport.forwarded').length, 2);
+  assert.equal(events.find(e => e.kind === 'transport.blocked').fields.reason, 'request_limit');
+  const end = events.filter(e => e.kind === 'provider.finished').at(-1);
+  assert.equal(end.fields.usageState, 'notDispatched');
+  assert.equal(read(join(dir, 'local-only', 'assessment.json'))[2].state, 'not_dispatched');
+  assert.equal(existsSync(join(dir, 'local.html')), true);
+  const p = reconstruct(frame);
+  assert.equal(p.sources.length, 3);
+  assert.equal(p.calls, 2);
+  assert.equal(p.phases[0].q, 2);
+  assert.equal(p.phases[0].status, 'failed');
+  assert.equal(p.signals.some(s => s.code === 'read_needs_review'), true);
+  // A partial record for a transmitted step must remain a hard error.
+  const store = join(dir, 'local-only');
+  const real = events.filter(e => e.kind === 'provider.finished')[1];
+  rmSync(join(store, real.attemptId + '.jsonl'));
+  assert.throws(() => reviewFrame(dir, { allowUnobservedTail: true }));
 });
 
 test('a blocked first dispatch keeps the reason and does not manufacture a paid request or local input', async t => {

@@ -164,6 +164,8 @@ export function guardedProvider(options: {
   transport: Transport; key: string; onAttempt?: () => void;
   // Durable admission uses the exact projected bytes and precedes even the dispatch observation.
   beforeDispatch?: (body: string) => void;
+  /** A study plan may narrow, never raise, the transport counter. */
+  caseLimit?: number;
 }): Provider {
   const { budget, calls, allowed, workspace, key, transport } = options;
   const transportFor = (observer?: TransportObserver): Transport => async (input, init) => {
@@ -195,6 +197,11 @@ export function guardedProvider(options: {
     if (names.some(name => !allowed.includes(name))) {
       block('unexpected_tool', bytes);
       budget.stop('unexpected_tool');
+    }
+    if (options.caseLimit !== undefined &&
+        (!Number.isSafeInteger(options.caseLimit) || calls.length >= options.caseLimit)) {
+      block('request_limit', bytes);
+      budget.stop('study_limit');
     }
     try { budget.admit(calls.length, options.taskId); }
     catch (error) { block('request_limit', bytes); throw error; }

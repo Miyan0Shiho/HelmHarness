@@ -66,7 +66,8 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
     async *stream(request, options) {
       if (budget.stopped || Date.now() >= expiresAt) budget.stop('study_stopped');
       const q = calls.length + 1;
-      if (q > plan.maxRequests) budget.stop('study_limit');
+      // Admit inside the observed transport so the first denied step has an
+      // explicit request_limit, zero forwards and a closed local recording.
       const invocation = options.observer?.localAttempt?.(sessionId);
       if (!invocation) budget.stop('missing_attempt');
       const replayed = !!replay && q <= replay.through;
@@ -74,7 +75,7 @@ function startStudy(plan, directory, gate, workspace, sessionId, expiresAt) {
       const attempt = { ...invocation, q, phase, cap: outputTokens, study: plan.id, replayed };
       let sent = false, admitted;
       const provider = guardedProvider({
-        budget: replayed ? prefix : budget, calls, allowed, workspace, taskId: plan.id,
+        budget: replayed ? prefix : budget, calls, allowed, workspace, taskId: plan.id, caseLimit: plan.maxRequests,
         // The real transport binds its own key after the offline input checks.
         key: 'inert-evaluation-transport',
         beforeDispatch(encoded) {

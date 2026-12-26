@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Rebuild a private page only from the existing synthetic study. No provider or model imports. */
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bindLocalInputs } from '../trace/local-input.mjs';
@@ -11,10 +11,9 @@ import { page } from '../trace/view.mjs';
 
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 
-export function reviewFrame(directory) {
+export function reviewFrame(directory, { allowUnobservedTail = false } = {}) {
   const { bundle } = readExport(join(directory, 'trace.json'));
   const root = join(directory, 'local-only');
-  const frame = localFrame(bundle, root);
   const sent = new Map();
   const ends = bundle.events.filter(row => row.kind === 'provider.finished');
   for (const row of bundle.events) {
@@ -22,8 +21,21 @@ export function reviewFrame(directory) {
     if (sent.has(row.attemptId)) throw Error('AMBIGUOUS_FORWARD');
     sent.set(row.attemptId, row);
   }
+  // A legacy study could hit its host cap before installing the wrapper.
+  // Keep the failed attempt visible as unknown. Never discard a dispatched,
+  // partially captured or non-final attempt to make the other records open.
+  const tail = ends.at(-1), f = tail?.fields;
+  const unobserved = allowUnobservedTail && ends.length > 1 && f?.issue === 'stream'
+    && f.usageState === 'missing' && !f.validTerminal && f.dispatches === 0 && f.blocks === 0
+    && f.finish === null && f.status === null && f.frames === 0 && f.reports === 0
+    && f.opaqueChars === 0 && f.contentChars === 0 && f.slots?.length === 0
+    && /^[a-f0-9-]{36}$/.test(tail.attemptId)
+    && !bundle.events.some(row => row.attemptId === tail.attemptId && row.kind.startsWith('transport.'))
+    && !existsSync(join(root, tail.attemptId + '.jsonl')) && !existsSync(join(root, 'input-' + ends.length + '.json'));
+  const frame = localFrame(bundle, root, unobserved ? new Set(ends.slice(0, -1).map(e => e.attemptId)) : undefined);
   let size = 0;
   for (const [i, end] of ends.entries()) {
+    if (end === tail && unobserved) continue;
     if (end.fields.usageState === 'notDispatched' && !sent.has(end.attemptId)) continue;
     const path = join(root, 'input-' + (i + 1) + '.json');
     const stat = lstatSync(path);
@@ -47,14 +59,20 @@ export function reviewFrame(directory) {
   return frame;
 }
 
-export function writeReviewPage(directory, target) {
+export function writeReviewPage(directory, target, options) {
   if (!target?.endsWith('.html')) throw Error('LOCAL_HTML_REQUIRED');
-  const frame = reviewFrame(directory);
+  const frame = reviewFrame(directory, options);
   writeFileSync(target, page(frame), { flag: 'wx', mode: 0o600 });
   return Object.keys(frame.local).length;
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  if (process.argv.length !== 4) throw Error('Usage: node scripts/eval/review-page.mjs study-dir private.html');
-  console.log('Private page with original inputs and outputs. Attempts:', writeReviewPage(...process.argv.slice(2)));
+  const args = process.argv.slice(2);
+  const allowUnobservedTail = args.length === 3 && args[2] === '--allow-unobserved-tail';
+  if (args.length !== 2 && !allowUnobservedTail) {
+    throw Error('Usage: node scripts/eval/review-page.mjs study-dir private.html [--allow-unobserved-tail]');
+  }
+  const visible = writeReviewPage(args[0], args[1], { allowUnobservedTail });
+  console.log('Private page with original inputs and outputs. Recorded attempts:', visible);
+  if (allowUnobservedTail) console.log('Any unobserved final attempt remains unknown.');
 }
