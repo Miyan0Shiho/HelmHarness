@@ -26,7 +26,7 @@ function parse(directory, end, grant, boundaries) {
   let expected = grant?.attempts.get(attemptId);
   if (grant) requireTrue(expected?.purpose === purpose && end.traceId === grant.traceId);
   const file = join(directory, attemptId + '.jsonl');
-  const text = readPrivate(file, fileLimit, !!boundaries);
+  const text = readPrivate(file, fileLimit, boundaries ? 'prefix' : 'sealed');
   const hash = createHash('sha256'), tools = new Map(), inputs = [];
   let content = '', reasoning = '', key, last, seen = 0, prefix;
   const channels = () => ({ reasoning_content: reasoning, content,

@@ -27,7 +27,7 @@ export function privateDirectory(path, webRoot = fileURLToPath(new URL('../../ap
 function sameFile(a, b) { return a.dev === b.dev && a.ino === b.ino; }
 
 // Bound reads even if a concurrent writer appends after lstat. Do not follow a substituted link.
-export function readPrivate(file, limit, wholeLines = false) {
+export function readPrivate(file, limit, mode = 'text') {
   const before = lstatSync(file);
   check(before.isFile() && before.size <= limit && before.nlink === 1);
   const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -41,7 +41,10 @@ export function readPrivate(file, limit, wholeLines = false) {
       check(n > 0);
       offset += n;
     }
-    const bytes = wholeLines ? data.subarray(0, data.lastIndexOf(10) + 1) : data;
+    // A torn UTF-8 code point in an unfinished last line must not invalidate
+    // preceding verified lines. Never repair a complete line or the strict reader.
+    if (mode === 'sealed' && data.at(-1) !== 10) throw Error('LOCAL_UNSEALED');
+    const bytes = mode === 'prefix' ? data.subarray(0, data.lastIndexOf(10) + 1) : data;
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } finally { closeSync(fd); }
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -298,6 +298,81 @@ test('a live session larger than the ordinary export limit uses a fixed cursor a
   assert.equal(Object.values(first.local)[0].reasoning_content, 'FIRST-WINDOW');
   assert.doesNotMatch(JSON.stringify(first.local), /LAST-WINDOW/);
   assert.ok(h.logs.some(v => v.includes('2 / 2')));
+});
+
+test('a torn multibyte suffix does not suppress an earlier verified checkpoint when a finish event survives', async t => {
+  const h = await fixture(t, true);
+  await h.send('EARLY-PROVED', { mid: 'LATE-LOST', tail: 'FINAL-LOST' });
+  await h.stop();
+  const trace = h.trace(), end = trace.events.find(v => v.kind === 'provider.finished');
+  const file = join(h.directory, end.attemptId + '.jsonl');
+  const lines = readFileSync(file, 'utf8').split('\n').slice(0, 3);
+  writeFileSync(file, Buffer.concat([Buffer.from(lines.join('\n') + '\n'), Buffer.from([0xe2, 0x82])]));
+  assert.throws(() => localFrame(trace, h.directory));
+  const result = await rebuildRecording(h.save(trace), h.directory, { includePartial: true });
+  assert.equal(result.prefixes, 1);
+  assert.equal(result.attached, 0);
+  const frame = packet(result.output);
+  assert.equal(frame.recording.records[0].status, 'unsealed');
+  assert.equal(frame.prefixes[end.traceSeq].reasoning_content, 'EARLY-PROVED');
+  assert.doesNotMatch(JSON.stringify(frame), /LATE-LOST|FINAL-LOST|INPUT-PRIVATE/);
+});
+
+test('recomputed portable hashes never authorize a duplicate end, a changed process, or a disconnected input', async t => {
+  const h = await fixture(t, true);
+  await h.send('MUST-WITHHOLD');
+  await h.send('GOOD-SIBLING');
+  await h.stop();
+  for (const scenario of ['duplicate', 'process', 'dispatch', 'length']) {
+    const data = h.trace();
+    const end = data.events.find(v => v.kind === 'provider.finished');
+    const wire = data.events.find(v => v.kind === 'transport.dispatched');
+    if (scenario === 'duplicate') {
+      data.events.push({ ...end, eventId: randomUUID(), traceSeq: ++data.overview.through });
+      data.overview.rows++;
+      data.manifest.through = data.overview.through;
+    } else if (scenario === 'process') end.processInstanceId = randomUUID();
+    else if (scenario === 'dispatch') wire.dispatchId = randomUUID();
+    else end.fields.opaqueChars++;
+    const body = JSON.stringify({ overview: data.overview, events: data.events, evidence: data.evidence });
+    data.manifest.sha256 = sha(body);
+    data.manifest.size = Buffer.byteLength(body);
+    assert.throws(() => localFrame(data, h.directory));
+    const result = await rebuildRecording(h.save(data), h.directory, { includePartial: true });
+    assert.equal(result.gaps, 1);
+    assert.equal(result.prefixes, 0);
+    const frame = packet(result.output);
+    assert.deepEqual(Object.values(frame.local).map(v => v.reasoning_content), ['GOOD-SIBLING']);
+    assert.doesNotMatch(JSON.stringify(frame), /MUST-WITHHOLD/);
+  }
+});
+
+test('private trailer edits, substituted hardlinks and a corrupt grant fail closed', async t => {
+  const h = await fixture(t);
+  await h.send('LOCAL-PROTECTED');
+  await h.stop();
+  const trace = h.trace(), input = h.save(trace);
+  const end = trace.events.find(v => v.kind === 'provider.finished');
+  const file = join(h.directory, end.attemptId + '.jsonl');
+  const bytes = readFileSync(file, 'utf8');
+  const blocked = async () => {
+    assert.throws(() => localFrame(trace, h.directory));
+    const result = await rebuildRecording(input, h.directory, { includePartial: true });
+    assert.equal(result.attached + result.prefixes, 0);
+    assert.doesNotMatch(JSON.stringify(packet(result.output)), /LOCAL-PROTECTED/);
+  };
+  writeFileSync(file, bytes.replace('"state":"ended"', '"state":"failed"'));
+  await blocked();
+  writeFileSync(file, bytes);
+  const link = join(h.root, 'foreign.jsonl');
+  linkSync(file, link);
+  await blocked();
+  unlinkSync(link);
+  const ledger = join(h.directory, 'recording.meta');
+  writeFileSync(ledger, readFileSync(ledger, 'utf8').replace('"inputs":false', '"inputs":true'));
+  const before = readdirSync(h.directory);
+  await assert.rejects(rebuildRecording(input, h.directory), /INVALID_LOCAL_RECORDING/);
+  assert.deepEqual(readdirSync(h.directory), before);
 });
 
 // Run explicitly with node scripts/trace/local-rebuild.test.mjs --verify-ui on a host with Chrome.
