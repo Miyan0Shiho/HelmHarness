@@ -499,20 +499,22 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const isReview = profiles.get(id).kind === 'review';
     const evidence = options.readEvidence;
     const runtime = createRuntime({
-      ...(evidence ? { readEvidence: { index: evidence.index, authorize(source) {
-        if (source.sessionId !== id || !permitted('read_file')) return false;
-        // The authority applies to complete source files. A sliced permission,
-        // an approval prompt or an active hook cannot authorize this reuse.
-        const policy = hooks.getConfig();
-        if (policy.enabled && (policy.userRules.some(rule => rule.enabled)
-          || Object.keys(policy.trustedProjects).length)) return false;
-        for (const input of [{ path: source.path }, { path: source.path, offset: 0, limit: 2000 }]) {
-          checkTool('read_file', input);
-          if (permissions.evaluate({ sessionId: id, toolName: 'read_file', input, definitionRequiresApproval: false })
-            .kind !== 'allow') return false;
-        }
-        return evidence.authorize(source) === true && extensions.acceptsEvidencePath(source.path);
-      } } } : {}),
+      ...(evidence ? { readEvidence: { index: evidence.index, ...(evidence.phrases === false ? { phrases: false } : {}),
+        authorize(source) {
+          if (source.sessionId !== id || !permitted('read_file')) return false;
+          // The authority applies to complete source files. A sliced permission,
+          // an approval prompt or an active hook cannot authorize this reuse.
+          const policy = hooks.getConfig();
+          if (policy.enabled && (policy.userRules.some(rule => rule.enabled)
+            || Object.keys(policy.trustedProjects).length)) return false;
+          for (const input of [{ path: source.path }, { path: source.path, offset: 0, limit: 2000 }]) {
+            checkTool('read_file', input);
+            if (permissions.evaluate({ sessionId: id, toolName: 'read_file', input, definitionRequiresApproval: false })
+              .kind !== 'allow') return false;
+          }
+          return evidence.authorize(source) === true && extensions.acceptsEvidencePath(source.path);
+        },
+      } } : {}),
       ...(diagnostics ? { diagnostics } : {}),
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
       ...(isReview ? {} : { hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }) }),

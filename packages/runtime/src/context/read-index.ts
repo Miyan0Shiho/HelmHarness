@@ -10,6 +10,8 @@ export interface EvidenceSource {
 }
 export interface ReadEvidence {
   readonly index: ReadIndex;
+  /** Disable unsegmented-script matching only to reproduce an earlier projection. */
+  readonly phrases?: boolean;
   /** Synchronous and deny by default. Must check current session, version and effective permissions. */
   readonly authorize: (source: EvidenceSource) => boolean;
 }

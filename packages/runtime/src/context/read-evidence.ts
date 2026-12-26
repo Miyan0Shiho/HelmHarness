@@ -6,6 +6,7 @@ interface Query {
   readonly term: string;
   readonly at: number;
   readonly priority: number;
+  readonly phrase?: true;
   readonly start: number;
 }
 interface Hit {
@@ -61,13 +62,28 @@ function terms(text: string, limit = 128): Map<string, number> {
 const score = (term: string) => /[\p{N}]/u.test(term) ? 4
   : /[.:/+-]/.test(term) ? 3 : /\p{Lu}/u.test(term) ? 2 : 1;
 
-function queries(user: string, start: number, sources: readonly SourceText[]): Query[] {
+// A contiguous run of letters can include a whole clause in some scripts.
+// Use literal triples in the current user's text only. Never split numbers
+// or Latin identifiers. Offsets stay in UTF-16.
+const runs = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{3,}/gu;
+function* triples(text: string): Generator<readonly [string, number]> {
+  for (const m of text.matchAll(runs)) {
+    const chars = Array.from(m[0]);
+    let offset = m.index;
+    for (let i = 0; i + 2 < chars.length; i++) {
+      yield [chars[i]! + chars[i + 1]! + chars[i + 2]!, offset];
+      offset += chars[i]!.length;
+    }
+  }
+}
+
+function queries(user: string, start: number, sources: readonly SourceText[], phrases: boolean): Query[] {
   const keys = new Map<string, Query>();
   const byPriority = (a: Query, b: Query) => b.priority - a.priority;
   const add = (text: string, at: number, direct: boolean, offset = 0) => {
     const entries = terms(text);
     // A large document is evidence, not an implicit search for all its words.
-    if (entries.size > (direct ? 96 : 32)) return;
+    if (entries.size > (direct ? 96 : 32)) return false;
     const identifiers = [...entries.keys()].filter(term => score(term) === 4).length;
     // Prefer specific keys from focused instructions to paths or incidental
     // text. Large lists of unrelated keys must not drown out shorter requests.
@@ -76,17 +92,32 @@ function queries(user: string, start: number, sources: readonly SourceText[]): Q
       const priority = score(term) * 64 + weight;
       if ((keys.get(term)?.priority ?? -1) < priority) keys.set(term, { term, at, priority, start: index + offset });
     }
+    return true;
   };
-  add(user, start, true);
+  const focused = add(user, start, true);
   for (const src of sources.slice().reverse()) {
     if (src.position <= start || src.body.length > 4096) continue;
     add(src.body, src.position, false, src.bodyAt);
   }
-  return [...keys.values()].sort(byPriority).slice(0,128);
+  const ranked = [...keys.values()].sort(byPriority).slice(0, 128);
+  if (!phrases || !focused || user.length > 4096) return ranked;
+  // One clause can produce dozens of overlapping triples. Keep a separate
+  // bound so common phrases cannot push precise identifiers out of the query.
+  const direct = new Map<string, number>();
+  for (const [term, offset] of triples(user)) {
+    if (!direct.has(term)) direct.set(term, offset);
+    if (direct.size > 512) return ranked;
+  }
+  const combined = new Map(ranked.map(q => [q.term, q]));
+  for (const [term, offset] of direct) {
+    combined.set(term, { term, at: start, priority: score(term) * 64 + 40, start: offset, phrase: true });
+  }
+  return [...combined.values()];
 }
 
 function matches(query: readonly Query[], sources: readonly SourceText[], visible: number) {
   const byTerm = new Map(query.map(q => [q.term, { q, hits: [] as Hit[], links: new Set<string>() }]));
+  const phrases = query.some(q => q.phrase);
   for (const s of sources) {
     if (s.position >= visible) continue;
     let offset = s.bodyAt, line = 0;
@@ -94,7 +125,11 @@ function matches(query: readonly Query[], sources: readonly SourceText[], visibl
       const text = raw.endsWith('\r') ? raw.slice(0,-1) : raw;
       line++;
       let first: string | undefined;
-      for (const [term, termStart] of terms(text, Number.MAX_SAFE_INTEGER)) {
+      const candidates = terms(text, Number.MAX_SAFE_INTEGER);
+      if (phrases) for (const [term, at] of triples(text)) {
+        if (byTerm.get(term)?.q.phrase && !candidates.has(term)) candidates.set(term, at);
+      }
+      for (const [term, termStart] of candidates) {
         const group = byTerm.get(term);
         if (!group || group.q.at === s.position) continue;
         // Merge intersecting groups even when one has already overflowed.
@@ -164,7 +199,8 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
   if (request?.role !== 'user' || request.contentBlocks?.length || request.content.length > 8192 ||
       history.slice(start + 1).some(m => m.role === 'user')) return;
   const sources = evidence ? evidence.index.available(sessionId, history, evidence.authorize) : [];
-  const groups = sources.length ? matches(queries(request.content, start, sources), sources, visible) : [];
+  const groups = sources.length ? matches(queries(request.content, start, sources, evidence?.phrases !== false),
+    sources, visible) : [];
   const fallback = (omitted: number): Recall | undefined => {
     const note = warn && history.slice(Math.max(0, visible - 2048), visible).some(m => m.role === 'tool');
     if (!note && !evidence) return;

@@ -199,10 +199,14 @@ export async function runStudy(plan, directory, gate) {
         toolAvailable: name => legacyToolHints || name !== 'write_file' || activeWrites.length > 0,
         toolInputAllowed: (name, args) => permittedTarget(name, args, paths, activeWrites),
         trace: { review: grant(sessionId, expiresAt, plan) },
-        ...(index ? { readEvidence: { index, authorize(source) {
-          return source.sessionId === sessionId && original.has(source.path) && !plan.outputs.includes(source.path)
-            && source.sha256 === digest(original.get(source.path));
-        } } } : {}),
+        ...(index ? { readEvidence: { index,
+          // Earlier study templates only match intact identifiers. Reopen at the treatment boundary.
+          phrases: plan.phrasesFromPhase != null && phase >= plan.phrasesFromPhase,
+          authorize(source) {
+            return source.sessionId === sessionId && original.has(source.path) && !plan.outputs.includes(source.path)
+              && source.sha256 === digest(original.get(source.path));
+          },
+        } } : {}),
         runtimeConfig: { maxSteps: finalStep ?? plan.steps, maxProviderRetries: 0,
           // Historical study inputs retain the pending-user footer alone.
           compaction: { summaryBoundary: plan.recordFromPhase != null && phase >= plan.recordFromPhase

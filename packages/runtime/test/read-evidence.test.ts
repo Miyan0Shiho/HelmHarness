@@ -88,6 +88,50 @@ describe('authorized history lookup after compaction', () => {
     expect(recallEvidence(w.input(at))?.state).toBe('no_match');
   });
 
+  it('matches literal phrases inside unsegmented text only for the current user, with exact UTF-16 positions', () => {
+    const w = create();
+    const src = '前文\r\n前缀𠀀織工房開業 X-11\n🏷 払込先番号は台帳に\n별도통행권을 확인\n';
+    w.append('sources.md', src);
+    const user = '值班表。请查𠀀織工房的地址。確認払込先番号。통행권발급。';
+    const at = w.user(user);
+    const request = w.input(at);
+    const locations = recallEvidence(request)!;
+    expect(locations.state).toBe('locations');
+    expect(locations.items.map(h => h.line).sort()).toEqual([2,3,4]);
+    expect(locations.guide).not.toMatch(/工房|番号|통행권|11/);
+    for (const h of locations.items) {
+      expect(h.query).toBe(at);
+      const piece = h.text.slice(h.termStart, h.termStart + h.termChars);
+      expect(Array.from(piece)).toHaveLength(3);
+      expect(user.slice(h.queryStart, h.queryStart + h.termChars)).toBe(piece);
+    }
+    expect(locations.items.find(h => h.line === 2)!.termChars).toBe(4);
+    expect(recallEvidence({ ...request, evidence: { ...request.evidence!, phrases: false } })?.items).toEqual([]);
+    w.append('help.md', 'read this form');
+    expect(recallEvidence(w.input(at))!.anchor!.projected.content).toContain('前缀𠀀織工房開業 X-11');
+    expect(recallEvidence(w.input(at, { room: 40 }))?.items).toEqual([]);
+    w.known.delete('sources.md');
+    expect(recallEvidence(w.input(at))?.items).toEqual([]);
+  });
+
+  it('keeps conflicting phrases together, without expanding Latin keys, short text or old document queries', () => {
+    const w = create();
+    w.append('older.md', '原版起航点是北岸。 Code-99 older');
+    w.append('newer.md', '现行起航点为南岸。');
+    const other = w.user('Code-9 或者航点');
+    w.append('latest.md', '新起航点另查');
+    expect(recallEvidence(w.input(other))!.items).toEqual([]);
+    const at = w.user('查明确的起航点和依据');
+    const refs = recallEvidence(w.input(at))!;
+    expect(refs.items.map(h => h.path)).toEqual(['older.md', 'newer.md', 'latest.md']);
+    expect(recallEvidence(w.input(at, { room: 155 }))?.items.length).not.toBe(1);
+    // Dense user prose must not lose a late match due to the identifier budget.
+    const long = w.user(Array.from({ length: 260 }, (_, i) => String.fromCharCode(0x5600 + i)).join('') + '。要找起航点。');
+    expect(recallEvidence(w.input(long))!.items).toHaveLength(3);
+    const paste = w.user('要找起航点。' + Array.from({ length: 560 }, (_, i) => String.fromCharCode(0x5600 + i)).join(''));
+    expect(recallEvidence(w.input(paste))!.items).toEqual([]);
+  });
+
   it('verifies literal boundaries across scripts, casing and punctuation', () => {
     const w = create();
     w.append('catalog.dat', 'z-11\nz-110\nz-11.1\nZ-11\nΔείγμα\nΩΔ-42\n値段表\n');
