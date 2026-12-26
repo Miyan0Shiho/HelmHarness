@@ -26,6 +26,9 @@ export interface EvidenceEncoder {
    * string is transient input like text(), never itself a diagnostic field. */
   metadataChunk?(kind: 'request' | 'transport', offset: number, identity: string,
     render: () => readonly TraceFields[]): readonly TraceFields[];
+  /** Optional exact-body reuse from SDK dispatch to the next forward. The digest
+   * is transient. The host must never retain the body or a rendering callback. */
+  metadataWire?(digest: string, render: () => TraceFields): TraceFields;
 }
 export type TraceFieldsFactory = (encoder: EvidenceEncoder) => TraceFields;
 export interface DiagnosticPort {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { TraceFields } from '@helmharness/contracts';
 import type { EvidenceClass, EvidenceEncoder } from '../diagnostics.js';
 import type { AssistantMessage, ModelMessage, ToolCall } from '../domain/messages.js';
@@ -99,6 +100,16 @@ export function describeWire(e: EvidenceEncoder, body: unknown): TraceFields {
   if (typeof body !== 'string') return { format: 'unavailable' };
   const bytes = Buffer.byteLength(body);
   if (bytes > 16 * 1024 * 1024) return { format: 'too_large', bytes };
+  // Neither the observer's transform label nor matching lengths prove equality.
+  // UTF-16 distinguishes unpaired surrogates from the replacement character.
+  if (e.metadataWire && bytes >= 8192 && bytes <= 1024 * 1024) {
+    const digest = createHash('sha256').update(body, 'utf16le').digest('hex');
+    return e.metadataWire(digest, () => projectWire(e, body, bytes));
+  }
+  return projectWire(e, body, bytes);
+}
+
+function projectWire(e: EvidenceEncoder, body: string, bytes: number): TraceFields {
   let root: Record<string, unknown>;
   try { root = object(JSON.parse(body)); } catch { return { format: 'unrecognized', bytes }; }
   if (!Array.isArray(root.messages)) return { format: 'unrecognized', bytes };

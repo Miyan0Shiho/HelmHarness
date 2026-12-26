@@ -75,7 +75,7 @@ export class TraceStore implements DiagnosticPort {
   readonly #deleted = new Set<string>();
   readonly #steps = new Map<string, Map<string, number | null>>();
   #db: TraceDatabase | undefined;
-  #writes: ReturnType<typeof prepareWrites> | undefined;
+  #commit: ((batch: readonly Change[]) => Set<string>) | undefined;
   #key = Buffer.from(randomBytes(32));
   // Cache one scope derivation, never message text.
   #scope: { sessionId: string; id: string; key: Buffer; memo: MessageMemo } | undefined;
@@ -96,7 +96,7 @@ export class TraceStore implements DiagnosticPort {
         if (!identity || identity.secret.length !== 32) throw new Error('Invalid diagnostic identity');
         this.#key = Buffer.from(identity.secret);
         this.#expire(true);
-        if (this.#enabled) this.#writes = prepareWrites(this.#db);
+        if (this.#enabled) this.#commit = this.#prepareCommit(this.#db);
       }
     } catch (error) {
       this.#fault = error instanceof Error && error.message === 'Unsupported diagnostic schema' ? 'unsupported' : 'unavailable';
@@ -129,7 +129,7 @@ export class TraceStore implements DiagnosticPort {
   // Host callbacks (permissions, checkpoints, async hooks) carry a call
   // identity, not the loop counter. Never attribute by clock or "last step".
   #linkedStep(trace: string, runId: string | null, supplied: number | null, data: TraceFields) {
-    if (!runId) return { step: supplied };
+    if (!runId || (typeof data['call'] !== 'string' && typeof data['approval'] !== 'string')) return { step: supplied };
     const key = trace + '/' + runId;
     const refs = [data['call'], data['approval']].map((v, i) =>
       typeof v === 'string' && /^h_[a-f0-9]{32}$/.test(v) ? i + '/' + v : '');
@@ -169,7 +169,7 @@ export class TraceStore implements DiagnosticPort {
       const versions = new Set<string>();
       const encoder = encoderFor(key, grant, evidence);
       const reuse = !grant && (kind === 'model.requested' || kind === 'transport.dispatched' || kind === 'transport.forwarded');
-      const input = fields(reuse ? memo.attach(encoder, key) : encoder);
+      const input = fields(reuse ? memo.attach(encoder, key, kind, scope.dispatchId) : encoder);
       const data = kind === 'provider.finished' ? { ...input, price: priceSnapshot(input) } : input;
       stage = 'policy';
       checkFields(data, versions, 0, reuse ? memo.checked : undefined);
@@ -183,7 +183,7 @@ export class TraceStore implements DiagnosticPort {
         attemptId: publicId(key, scope.attemptId), dispatchId: publicId(key, scope.dispatchId),
         journalSeq: scope.journalSeq ?? null, fields: data,
       };
-      let payload = JSON.stringify(row);
+      let payload = (reuse ? memo.serialize(row) : undefined) ?? JSON.stringify(row);
       let bytes = Buffer.byteLength(payload);
       const capped = bytes > maxRowBytes;
       if (capped) {
@@ -214,41 +214,48 @@ export class TraceStore implements DiagnosticPort {
     }
   }
 
+  // The prepared statements and the transaction wrapper belong to this
+  // connection. Only clear losses after this batch commits successfully.
+  #prepareCommit(db: TraceDatabase) {
+    const writes = prepareWrites(db);
+    return db.transaction((batch: readonly Change[]) => {
+      const touched = new Set<string>();
+      for (const item of batch) {
+        const { row } = item;
+        const trace = row.traceId;
+        if (!touched.has(trace)) {
+          const dropped = this.#lost.get(trace) ?? 0;
+          writes.touch.run(
+            trace, this.#owner, Number(row.kind === 'session.forked'),
+            Number(!['session.opened', 'session.forked'].includes(row.kind) && row.purpose !== 'memory'), dropped,
+          );
+          touched.add(trace);
+        }
+        const result = writes.append.run(trace, row.eventId, row.runId, row.attemptId, row.purpose, row.kind, row.recordedAt,
+          row.journalSeq, item.payload, item.meter, item.refs, item.bytes);
+        if (!result.changes) continue;
+        if (item.packed) writes.packed.run(result.lastInsertRowid, item.expanded, item.packed);
+        if (item.capped) db.prepare('UPDATE sessions SET capped=1 WHERE trace=?').run(trace);
+        if (row.kind === 'session.resume') db.prepare('UPDATE sessions SET interrupted=1 WHERE trace=?').run(trace);
+        if (row.kind === 'capture.gap') db.prepare('UPDATE sessions SET dropped=dropped+1 WHERE trace=?').run(trace);
+        for (const detail of item.evidence.values()) {
+          const body = JSON.stringify(detail);
+          writes.detail.run(trace, detail.version, detail.expiresAt, body, result.lastInsertRowid, Buffer.byteLength(body));
+        }
+      }
+      for (const trace of touched) enforceCapacity(db, writes, trace, this.#retention);
+      return touched;
+    });
+  }
+
   #flush(): void {
-    const db = this.#db;
-    const writes = this.#writes;
-    if (!db || !writes || !this.#pending.length) return;
+    const commit = this.#commit;
+    if (!commit || !this.#pending.length) return;
     const batch = this.#pending.splice(0);
     this.#bytes = 0;
-    const touched = new Set<string>();
     try {
       this.#expire();
-      db.transaction(() => {
-        for (const item of batch) {
-          const { row } = item;
-          const trace = row.traceId;
-          const dropped = this.#lost.get(trace) ?? 0;
-          if (!touched.has(trace)) {
-            writes.touch.run(
-              trace, this.#owner, Number(row.kind === 'session.forked'),
-              Number(!['session.opened', 'session.forked'].includes(row.kind) && row.purpose !== 'memory'), dropped,
-            );
-            touched.add(trace);
-          }
-          const result = writes.append.run(trace, row.eventId, row.runId, row.attemptId, row.purpose, row.kind, row.recordedAt,
-            row.journalSeq, item.payload, item.meter, item.refs, item.bytes);
-          if (!result.changes) continue;
-          if (item.packed) writes.packed.run(result.lastInsertRowid, item.expanded, item.packed);
-          if (item.capped) db.prepare('UPDATE sessions SET capped=1 WHERE trace=?').run(trace);
-          if (row.kind === 'session.resume') db.prepare('UPDATE sessions SET interrupted=1 WHERE trace=?').run(trace);
-          if (row.kind === 'capture.gap') db.prepare('UPDATE sessions SET dropped=dropped+1 WHERE trace=?').run(trace);
-          for (const detail of item.evidence.values()) {
-            const body = JSON.stringify(detail);
-            writes.detail.run(trace, detail.version, detail.expiresAt, body, result.lastInsertRowid, Buffer.byteLength(body));
-          }
-        }
-        for (const trace of touched) enforceCapacity(db, writes, trace, this.#retention);
-      })();
+      const touched = commit(batch);
       for (const trace of touched) { this.#lost.delete(trace); this.#touched.add(trace); }
     } catch {
       for (const item of batch) this.#drop(item.row.traceId);
@@ -317,7 +324,7 @@ export class TraceStore implements DiagnosticPort {
     this.#scope = undefined;
     const db = this.#db;
     this.#db = undefined;
-    this.#writes = undefined;
+    this.#commit = undefined;
     if (!db) return;
     try {
       db.transaction(() => {
