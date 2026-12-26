@@ -71,7 +71,11 @@ try {
     assert.match(await panel.innerText(), /246/);
     const record = panel.locator('details.hh-trace-recording');
     await record.locator('summary').click();
-    assert.equal(await record.locator('code').innerText(), 'pnpm trace:record --session ' + sessionId + ' --minutes 60');
+    assert.deepEqual(await record.locator('code').allTextContents(), [
+      'pnpm trace:record --session ' + sessionId + ' --minutes 60',
+      '--include-inputs',
+    ]);
+    await record.getByText(/可能包含录制开始前的历史内容/).waitFor();
     await record.getByText(/文件需自行保管/).waitFor();
     await record.screenshot({ path: join(root, 'single-session.png') });
     await record.locator('summary').click();
