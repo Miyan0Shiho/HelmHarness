@@ -7,6 +7,7 @@ import { afterEach, test } from 'node:test';
 import Database from 'better-sqlite3';
 import type { TraceFields } from '@helmharness/contracts';
 import { observeModel, type DiagnosticPort, type Provider } from '@helmharness/runtime';
+import { checkFields } from '../src/observability/trace-policy.ts';
 import { TraceStore } from '../src/observability/trace-store.ts';
 
 const dirs: string[] = [];
@@ -56,6 +57,27 @@ test('metadata is per session and private on disk, including sensitive low entro
   } finally { store.close(); }
   const reopened = new TraceStore(dir);
   try { assert.equal(reopened.overview(s, 0).dropped, 2); } finally { reopened.close(); }
+});
+
+test('descriptor literals never authorize an adjacent key, an arbitrary string or an invalid reference', () => {
+  const version = 'h_' + 'a'.repeat(32), catalog = 'h_' + 'b'.repeat(32), detail = 'h_' + 'c'.repeat(32);
+  const seen = new Set<string>();
+  checkFields({
+    calls: [{ tool: 'read_file', arguments: { version, catalog, detail, state: 'reviewed' } }],
+    content: { version, chars: 0, bytes: 0, state: 'not_captured' },
+    ['x'.repeat(64)]: 'a_'.repeat(70),
+  }, seen);
+  assert.deepEqual([...seen], [catalog, detail]);
+
+  for (const name of ['headers', 'COOKIE', '__proto__', 'tool.', 'x'.repeat(65)]) {
+    assert.throws(() => checkFields({ [name]: 'read_file' }, new Set()), /Unsafe trace key/);
+  }
+  for (const value of ['browser_cookies', 'not_captured_secret', 'read_file/private_key', 'a_'.repeat(70) + 'z']) {
+    assert.throws(() => checkFields({ content: value }, new Set()), /Unsafe diagnostic value/);
+  }
+  assert.throws(() => checkFields({ version, state: 'positions', detail: 'reviewed' }, new Set()),
+    /Invalid diagnostic reference/);
+  assert.throws(() => checkFields({ state: 'not_captured' }, new Set(), 16), /Trace depth exceeded/);
 });
 
 test('built-in browser tool names do not erase requests, unsafe values leave a scoped diagnostic gap', () => {

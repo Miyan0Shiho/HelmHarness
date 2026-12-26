@@ -115,15 +115,29 @@ export function encoderFor(key: Buffer, grant: TraceReviewGrant | undefined, evi
 }
 
 const forbidden = /^(?:__proto__|constructor|prototype|authorization|headers|api[_-]?key|reasoning(?:_content)?|password|secret|environment|raw|token|cookie|base64)$/i;
+const safeName = (name: string) => !forbidden.test(name) && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name);
+const safeWord = (word: string) => /^[a-zA-Z0-9._/-]*$/u.test(word) && !sensitive.test(word);
+
+// Check fixed descriptor names and vocabulary once with the same restrictions
+// as dynamic fields. Neither set is populated from a request or stored event.
+const descriptorNames: ReadonlySet<string> = new Set([
+  'version', 'chars', 'bytes', 'state', 'catalog', 'detail', 'role', 'content', 'contentKind',
+  'opaqueChars', 'opaqueEstimate', 'calls', 'call', 'tool', 'arguments', 'error', 'parts',
+].filter(safeName));
+const descriptorWords: ReadonlySet<string> = new Set([
+  ...knownTools, 'not_captured', 'redacted', 'reviewed', 'positions', 'truncated',
+  'user', 'system', 'assistant', 'tool', 'text', 'null', 'parts', 'missing', 'image', 'resource', 'other',
+].filter(safeWord));
+
 /** A final deny gate on typed fields. Never serialize an error object or a generic SDK object. */
 export function checkFields(value: TraceField, versions: Set<string>, depth = 0, checked?: WeakSet<object>): void {
   if (depth > 16) throw new Error('Trace depth exceeded');
   if (value === null || typeof value === 'boolean') return;
   if (typeof value === 'number' && Number.isFinite(value)) return;
   if (typeof value === 'string') {
-    // Only exact, fixed-format references and UUIDs bypass general text scanning.
+    // Only exact references and UUIDs are exempt from the text policy.
     if (versionPattern.test(value) || generated.test(value)) return;
-    if (value.length <= 140 && /^[a-zA-Z0-9._/-]*$/u.test(value) && !sensitive.test(value)) return;
+    if (value.length <= 140 && (descriptorWords.has(value) || safeWord(value))) return;
     throw new Error('Unsafe diagnostic value');
   }
   if (Array.isArray(value)) {
@@ -143,7 +157,7 @@ export function checkFields(value: TraceField, versions: Set<string>, depth = 0,
   }
   for (const name of Object.keys(data)) {
     const field = data[name]!;
-    if (forbidden.test(name) || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) throw new Error('Unsafe trace key');
+    if (name.length > 64 || (!descriptorNames.has(name) && !safeName(name))) throw new Error('Unsafe trace key');
     // This is an exact, built-in tool identifier. Its arguments and output
     // still go through the usual redaction. Never allow arbitrary cookie text.
     if (name === 'tool' && field === 'browser_cookies') continue;
