@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { homedir } from 'node:os';
-import { DEFAULT_COMPACTION_CONFIG, observeModel } from '../../packages/runtime/dist/index.js';
+import { DEFAULT_COMPACTION_CONFIG, observeModel, ReadIndex } from '../../packages/runtime/dist/index.js';
 import { TraceStore } from '../../apps/server/src/observability/trace-store.ts';
 import { createHarnessService } from '../../apps/server/src/service.ts';
 import { reportPathsInstruction } from '../../apps/server/src/session-instructions.ts';
@@ -174,6 +174,8 @@ export async function runStudy(plan, directory, gate) {
   const sessionId = randomUUID(), expiresAt = Date.now() + 3600_000;
   let host, study;
   const original = new Map(Object.entries(plan.files));
+  const recovery = plan.contextEvidence === 'recover' || plan.evidenceFromPhase != null;
+  const index = recovery ? new ReadIndex(sessionId) : null;
   const paths = new Set([...original.keys(), ...plan.outputs]);
   const approvals = [], phases = [];
   let duplicate = null, activeNote, activeWrites = [];
@@ -197,9 +199,16 @@ export async function runStudy(plan, directory, gate) {
         toolAvailable: name => legacyToolHints || name !== 'write_file' || activeWrites.length > 0,
         toolInputAllowed: (name, args) => permittedTarget(name, args, paths, activeWrites),
         trace: { review: grant(sessionId, expiresAt, plan) },
+        ...(index ? { readEvidence: { index, authorize(source) {
+          return source.sessionId === sessionId && original.has(source.path) && !plan.outputs.includes(source.path)
+            && source.sha256 === digest(original.get(source.path));
+        } } } : {}),
         runtimeConfig: { maxSteps: finalStep ?? plan.steps, maxProviderRetries: 0, compaction: plan.compaction ?? {},
           // Explicit legacy replays must retain their original read policy.
           readLoopPolicy: plan.readLoopPolicy ?? (legacyToolHints || legacyReadHeader ? 'off' : 'guard'),
+          // Preserve historical study templates unless a new treatment is selected.
+          contextEvidence: plan.evidenceFromPhase != null ? (phase >= plan.evidenceFromPhase ? 'recover' : 'off')
+            : plan.contextEvidence ?? 'off',
           ...(finalStep != null ? { reserveFinalReport: true } : {}),
           ...(preserve == null ? {} : { preserveActiveRequest: preserve }),
           ...(plan.preserveRecentReads === true ? { preserveRecentReads: true } : {}),

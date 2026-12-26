@@ -9,6 +9,7 @@ import type { CompactionPlan, CompactionPlanSuccess, RenderRanges } from './comp
 import { describeMessage } from './diagnostics.js';
 import type { RecentReads } from './recent-reads.js';
 import type { ReadDecision } from '../loop/read-progress.js';
+import type { Recall } from './read-evidence.js';
 import type { ReadLocations } from './read-locations.js';
 import type { ActiveRequest } from './active-request.js';
 import type { Calibration } from './input-calibration.js';
@@ -79,7 +80,7 @@ export function noteBudget(
   history: readonly HistoryMessage[], checkpoint: CompactionCheckpoint | null, tail: readonly ModelMessage[],
   settings: { includeAllReasoning: boolean; imageTokensPerImage: number; memoryTokens: number },
   calibration?: Calibration | null, current?: ActiveRequest, recent?: RecentReads,
-  reads?: { decision: ReadDecision; guide?: string },
+  reads?: { decision: ReadDecision; guide?: string }, recall?: Recall,
 ) {
   observe(port, scope, 'context.budget', (e) => {
     const cut = checkpoint?.cutIndex ?? 0;
@@ -109,6 +110,16 @@ export function noteBudget(
         ...(reads.guide ? { guide: e.ref(reads.guide), tokens: estimateMessagesTokens([{
           role: 'system', content: reads.guide,
         }]) } : {}),
+      } } : {}),
+      ...(recall ? { readEvidence: {
+        state: recall.state, tokens: recall.tokens, room: recall.room, omitted: recall.omitted,
+        items: recall.items.map(h => ({ proposal: h.proposal, receipt: h.position, line: h.line,
+          query: h.query, queryStart: h.queryStart, termStart: h.termStart, termChars: h.termChars,
+          range: [h.offset, h.offset + h.text.length], version: e.ref(h.text) })),
+        ...(recall.guide ? { guide: e.ref(recall.guide) } : {}),
+        ...(recall.anchor ? { anchor: { position: recall.anchor.position,
+          base: e.ref(recall.anchor.original.content), projected: e.ref(recall.anchor.projected.content),
+          start: recall.anchor.original.content.length, end: recall.anchor.projected.content.length } } : {}),
       } } : {}),
       ...(current?.reportGuide ? { reportGuide: e.ref(current.reportGuide) } : {}),
       ...(current && current.state !== 'retained' ? { activeRequest: {

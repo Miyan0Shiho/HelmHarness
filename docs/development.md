@@ -193,6 +193,10 @@ node scripts/verification/trace-ui.ts
 
 ## 长流程与观测边界的离线核对
 
+压缩后的来源匹配可用 `pnpm --filter @helmharness/runtime test read-evidence` 验证。构建后再运行 `node --test scripts/eval/review-source-evidence.test.mjs`，通过服务重开、真实文件、受控 SSE 事件与私密浏览器数据核对触发词、回执和附注三者的关系。[配置与限制](trace.md#压缩后的历史原行)也适用于自建宿主。
+
+本机已有获准的旧录制时，`node scripts/eval/mechanism-replay.mjs <旧归档根目录> scope <新建输出目录>` 在禁网下固定旧响应，对比同一步的输入。`loop` 检查旧循环，`tour` 检查旧巡展。只有前缀逐字节相同才算精确回放，后续只观察在旧动作序列下机制改变了什么。请求用途、阶段或工具集变化时停止配对。旧录制和新目录都含私密原文，只在受控本地目录使用，不随仓库分发。
+
 新增运行时行为可用 `pnpm --filter @helmharness/runtime test read-progress` 验证。先构建，再用 `node --test scripts/eval/review-anomalies.test.mjs` 通过真实本地文件工具和受控模型流复核。重复采样与历史回放的策略见[诊断记录](trace.md#重复读取的运行时处理)。
 
 已安装依赖时从仓库根目录运行以下命令。先构建两个包，确保服务端加载当前源码对应的产物。

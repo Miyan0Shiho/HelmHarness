@@ -1,0 +1,125 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { corePlan } from './review-plans.mjs';
+import { runStudy } from './review-session.mjs';
+import { offlineGate } from './review-offline.mjs';
+import { diagnose } from '../trace/diagnose.mjs';
+import { reviewFrame } from './review-page.mjs';
+import { localSourceEvidence } from '../trace/local-source-evidence.mjs';
+
+const read = path => ['read_file', { path }];
+const packet = path => JSON.parse(readFileSync(path, 'utf8'));
+const expected = 'W-712 amber';
+async function exercise(t, contextEvidence, follow = 'Look at the supplement.', compactAgain = false) {
+  const root = mkdtempSync(join(tmpdir(), 'helm-history-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const out = join(root, 'study');
+  const plan = { ...corePlan(), id: 'recall', contextEvidence, maxRequests: 8, captureToolIds: true,
+    markers: ['W-712', 'init.txt', 'supplement.txt', 'new.txt'],
+    files: { 'init.txt': 'unrelated record\n'.repeat(60) + expected + '\n' },
+    stages: [{ text: 'Read the first record.', writes: [], compact: true, reopen: true },
+      { text: follow, writes: [], compact: compactAgain, add: { 'supplement.txt': 'Include W-712 now.\n' } }] };
+  const result = await runStudy(plan, out, offlineGate(plan, [
+    [[read('init.txt')], 'First stage finished.'],
+    [[read('supplement.txt')], 'Second stage finished.'],
+  ]));
+  assert.equal(result.stopped, null);
+  assert.equal(result.phases[0].summaryInstalled, true);
+  assert.equal(result.phases[0].duplicate, true);
+  assert.equal(result.phases.length, 2);
+  assert.equal(result.phases[1].status, 'completed');
+  const data = packet(join(out, 'trace.json'));
+  const report = diagnose(data);
+  const saved = number => packet(join(out, 'local-only', 'input-' + number + '.json'));
+  const local = reviewFrame(out).local;
+  const rows = data.events.filter(e => e.kind === 'provider.finished')
+    .map(e => ({ seq: e.traceSeq, saved: local[e.traceSeq], purpose: e.purpose }));
+  return { report, rows, data, final: saved(result.calls), entry: saved(result.calls - 1) };
+}
+
+test('newly read terms recover missing source lines without changing the durable result or inventing a call', async t => {
+  const { report, data, final, entry } = await exercise(t, 'recover');
+  const input = final.body.messages;
+  assert.ok(!JSON.stringify(entry.body).includes(expected));
+  assert.equal(input.filter(m => m.role === 'tool').length, 1);
+  assert.equal(input.filter(m => m.content?.includes(expected)).length, 1);
+  const anchor = input.find(m => m.role === 'tool');
+  assert.ok(anchor.content.startsWith('supplement.txt — lines 1-1 of 1\nInclude W-712 now.\n'));
+  assert.ok(anchor.content.includes(JSON.stringify(['init.txt',61,expected])));
+  assert.ok(!JSON.stringify(input).includes('LOCAL_ONLY_RESPONSE_1'));
+  assert.equal(report.actions.length, 2);
+  assert.equal(report.actions[1].rawEqualsReceipt, true);
+  const b = report.budgets.at(-1);
+  assert.equal(b.readEvidence.state, 'lines');
+  assert.equal(b.readEvidence.items[0].receipt, 2);
+  assert.equal(b.readEvidence.items[0].line, 61);
+  assert.ok(b.readEvidence.room >= b.readEvidence.tokens);
+  const q = report.requests.at(-1);
+  assert.equal(q.inputs.at(-1).kind, 'supplemented_read');
+  assert.equal(report.actions[1].nextReceiptQ, null);
+  assert.deepEqual(report.actions[1].withEvidence, { q: q.q, boundary: 'forwarded' });
+  assert.equal(q.inputs.at(-1).source, report.actions[1].observedAt);
+  assert.equal(q.inputs.at(-1).version, b.readEvidence.anchor.projected);
+  const corrupt = structuredClone(data);
+  corrupt.events.find(e => e.traceSeq === b.seq).fields.readEvidence.anchor.base = 'tampered';
+  assert.equal(diagnose(corrupt).requests.at(-1).inputs.at(-1).kind, 'unknown');
+});
+
+test('a private cursor can verify old text, trigger and exact wire position without looking ahead', async t => {
+  const { data, report, rows } = await exercise(t, 'recover');
+  const check = (view, saved = rows, events = data.events) => localSourceEvidence(saved, view, events);
+  const evidence = check(report);
+  assert.equal(evidence.requests.length, 1);
+  const hit = evidence.requests[0].items[0];
+  assert.equal(hit.lineMatches, true);
+  assert.equal(hit.queryMatches, true);
+  assert.equal(hit.term, 'W-712');
+  assert.equal(hit.line, 61);
+  assert.equal(hit.priorQ, 2);
+  assert.equal(hit.queryQ, 5);
+  assert.equal(evidence.incomplete, false);
+  const last = report.requests.at(-1);
+  for (const at of [last.seq, last.wire, last.tries[0].end - 1]) {
+    const earlier = diagnose(data, at);
+    assert.equal(check(earlier).requests.length, 0);
+  }
+  for (const key of ['termStart', 'queryStart', 'proposal', 'receipt', 'line']) {
+    const view = structuredClone(report);
+    view.budgets.at(-1).readEvidence.items[0][key]++;
+    assert.equal(check(view).incomplete, true, key);
+  }
+  const changed = structuredClone(rows);
+  changed.at(-1).saved.inputs[0].body = changed.at(-1).saved.inputs[0].body.replace('W-712 amber','W-712 other');
+  assert.equal(check(report, changed).incomplete, true);
+  const remaining = rows.filter(r => r.seq !== rows[1].seq && r.seq !== rows[2].seq);
+  assert.ok(check(report, remaining).incomplete);
+});
+
+test('a later summary with the original receipt does not erase an earlier projected copy', async t => {
+  const { data, report, rows } = await exercise(t, 'recover', undefined, true);
+  assert.equal(report.requests.at(-1).purpose, 'summary');
+  const check = r => localSourceEvidence(rows, r, data.events);
+  const before = check(diagnose(data, report.requests.at(-2).tries[0].end));
+  assert.equal(before.requests[0].items[0].queryQ, 5);
+  assert.equal(before.incomplete, false);
+  assert.deepEqual(check(report), before);
+});
+
+test('without an eligible current tool slot, include only verified coordinates', async t => {
+  const { entry, report } = await exercise(t, 'recover', 'Look up W-712.');
+  assert.ok(entry.body.messages.some(m => m.content?.includes('["init.txt",61]')));
+  assert.ok(!JSON.stringify(entry.body).includes(expected));
+  assert.equal(report.requests.at(-2).inputs.at(-1).kind, 'source_guide');
+});
+
+test('an ordinary ungranted run warns without copying any old data and the pinned replay stays unchanged', async t => {
+  for (const policy of ['notice','off']) {
+    const { entry, final, report } = await exercise(t, policy);
+    for (const sample of [entry,final]) assert.ok(!JSON.stringify(sample.body).includes(expected));
+    assert.equal(report.requests.at(-2).inputs.at(-1).kind, policy === 'notice' ? 'source_guide' : 'journal_position');
+    assert.equal(report.requests.at(-1).inputs.at(-1).kind, 'journal_position');
+  }
+});

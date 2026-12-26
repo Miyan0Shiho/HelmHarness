@@ -111,6 +111,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     forwarded_input_changed: '转发输入变化，原因未记录', forwarding_conflict: '转发声明与实测不符',
     sdk_message_count_changed: 'SDK 消息条数变化', instruction_render: '运行指令', request_instructions: '请求指令',
     summary_segment: '摘要分段', journal_position: '历史位置和版本一致', outside_recording: '早于本次录制', summary_slot: '仅知摘要位置',
+    supplemented_read: '工具回执另附历史摘录', source_guide: '历史来源提示',
     read_progress_guide: '重复读取提示', final_report_guide: '最后一步的交接提示', continuation_guide: '继续当前任务的提示', current_user: '本次任务的原始用户指令',
     summary_envelope: '已安装摘要与封装版本一致', hook_tail: 'Hook 附加', unique_version: '唯一匹配版本',
     ambiguous: '多个匹配版本', same_observed: '可比字段相符', normalized: '空白格式转换',
@@ -735,6 +736,45 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       point('再一次', r.after),
       p('两次均未进入执行器。核对重新提交前是否有新指示，之后的交接或答复是否区分了尝试次数和落盘次数。'));
   }
+  let checkedReport, checkedSources;
+  function evidenceView(b, q) {
+    const v = b.readEvidence;
+    if (!v) return null;
+    const label = ({ notice: '仅提醒证据可能缺失', locations: '只给出原件位置', lines: '在工具消息内补入原行',
+      no_room: '未选出可完整带入的材料', no_match: '无可用匹配', withheld: '本次不使用历史资料' })[v.state] ?? '未知';
+    const slot = q.inputs.find(m => m.kind === 'supplemented_read' && m.budget === b.seq
+      || m.kind === 'source_guide' && m.source === b.seq);
+    const matches = Array.isArray(v.items) ? v.items.length : 0;
+    const head = line('压缩后查证', row(tag(label), '估计 ' + fmt(v.tokens) + ' / ' + fmt(v.room) + ' Token',
+      matches ? matches + ' 处' : null, v.omitted ? '略过 ' + fmt(v.omitted) + ' 组' : null,
+      slot ? tag('投影第 ' + (slot.position + 1) + ' 条消息') : null));
+    if (!matches || !frame.local || !privateChecks?.evidence) return head;
+    if (checkedReport !== report) {
+      checkedSources = privateChecks.evidence(pastRows(revealedAttempts()), report, current);
+      checkedReport = report;
+    }
+    const proof = checkedSources.requests.find(item => item.q === q.q && item.seq === b.seq);
+    if (!proof) return el(head, p('当前游标内缺少匹配的私密输入或已确认的传输与终态。'));
+    const checked = proof.items.filter(item => item.queryMatches).length;
+    return el(head, details('原行与检索来源 · 已核对 ' + checked + ' / ' + matches + ' 处',
+      row(flag(proof.boundary), link(proof.wire), '消息 ' + (proof.position + 1), proof.replay ? flag('replay') : null),
+      p(proof.full ? '按工具消息的原始长度把回执和附注分开，再用更早的主答或摘要输入逐行比对。'
+        : '只核对文件位置。定位信息没有附上该行内容。'),
+      ...proof.items.map(item => {
+        const cite = item.mention;
+        return line('物理行 ' + item.line,
+          row(item.term ? btn(item.term, () => locateHit(item.term, proof.end), 'link')
+            : tag(item.lineMatches ? '缺检索来源' : '缺可核实的原行'),
+          item.source ? row('来源', link(item.source)) : null,
+          item.priorQ && item.priorQ < q.q ? qLink(item.priorQ) : null,
+          item.query ? row('触发', link(item.query)) : null),
+          cite ? row(cite.reasoning != null ? tag('推理 +' + cite.reasoning) : null,
+            cite.text != null ? tag('答复 +' + cite.text) : null,
+            ...cite.arguments.map((at, i) => at != null ? tag('工具槽 ' + i + ' +' + at) : null),
+            cite.reasoning == null && cite.text == null && cite.arguments.every(x => x == null) ? '本次返回未见字面值' : null) : null);
+      }),
+      p('偏移从零开始，以 UTF-16 计。点检索词查本机原文。字面重复只能说明出现过，是否采用仍需核对工具执行及交付。')));
+  }
   function requestView(q) {
     const run = report.runs.find(r => r.run === q.run);
     const related = report.actions.filter(a => a.originQ === q.q);
@@ -774,6 +814,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       budget.length ? box('输入预算 · 本地估算', ...budget.map(b => el(
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
         b.reportOnly ? line('最后一步', row(tag('只生成交接'), '本次预算不含工具。交接正文不能证明任务完成。')) : null,
+        evidenceView(b, q),
         b.readProgress ? line('上一组读取', row(
           tag(({ new: '新观测', changed: '版本变化', repeat: '全部重复', boundary: '操作或证据边界',
             steering: '用户追加指令', capacity: '已达记忆上限' })[b.readProgress.state] ?? '未知'),
@@ -791,6 +832,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           b.recentReads.state === 'carried' ? tag('请求构造清单核对到 ' + q.inputs.filter(i => i.recentRead && i.role === 'tool').length + ' 份') : null)) : null,
         b.correction ? line('历史估算修正', row(b.previousQ ? qLink(b.previousQ) : tag('缺少上次请求'),
           '上次估计 ' + fmt(b.previousRaw) + '，实报 ' + fmt(b.previousActual) +
+          (b.previousTransient ? '，其中 ' + fmt(b.previousTransient) + ' 为上次临时补充，不随历史放大' : '') +
           '。本次原估 ' + fmt(b.rawInput) + '，补入 ' + fmt(b.correction) + ' Token。')) : null,
         fields([['窗口', fmt(b.window)], ['预留输出', fmt(b.output)], ['剩余', fmt(b.headroom)],
           ['记忆', fmt(b.memory)], ['后置输入', fmt(b.tail)], ['不透明部分', fmt(b.opaque)]])))) : null,
@@ -901,7 +943,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           !a.read.exactUtf8 ? tag('解码有损', 'amber') : null)) : null,
         a.rawEqualsReceipt == null ? null : p(a.rawEqualsReceipt ? '原始结果和交付版本一致。' : '工具返回和实际交付的版本不同。'),
         a.nextReceiptQ ? line('原样再现', row(qLink(a.nextReceiptQ), flag(a.nextReceiptBoundary))) :
-          !a.transformedReceipt ? p('当前未找到调用 ID 与回执版本均一致的后续输入。') : null,
+          !a.transformedReceipt && !a.withEvidence ? p('当前未找到调用 ID 与回执版本均一致的后续输入。') : null,
+        a.withEvidence ? line('另附历史摘录', row(qLink(a.withEvidence.q), flag(a.withEvidence.boundary),
+          '已核对附加版本。原回执与历史摘录需分开判断。')) : null,
         a.transformedReceipt ? el(
           line('转交内容发生变化', row(qLink(a.transformedReceipt.q), '第 ' + (a.transformedReceipt.position + 1) + ' 条消息',
             'SDK', link(a.transformedReceipt.sdk), bytes(a.transformedReceipt.originalBytes),

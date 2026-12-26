@@ -33,6 +33,10 @@ export class ReadBatch {
     };
   }
 
+  snapshot(call: ToolCall): ReadSnapshot | null | undefined {
+    return this.snapshots.get(call);
+  }
+
   delivered(call: ToolCall, message: ToolMessage, position: number): void {
     if (call.name === 'write_file' && !message.isError) {
       this.writes++;

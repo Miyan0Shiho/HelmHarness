@@ -198,6 +198,18 @@ function inputSources(row, index) {
   const instructions = index.instructions.findLast(sameStep);
   const hookTail = fields(instructions).hookTail ?? [];
   const readGuide = budget.readProgress?.action === 'guide' && budget.readProgress.guide;
+  const evidence = budget.readEvidence;
+  const guides = [[readGuide, 'read_progress_guide'], [evidence?.guide, 'source_guide']].filter(([id]) => id);
+  const anchor = evidence?.state === 'lines' && evidence.anchor;
+  // A projected receipt with attached source excerpts has its own version.
+  // Preserve its source without calling it an exact journal message.
+  const supplemented = (slot, s, m) => !!(anchor && anchor.position === slot && evidence.items?.length
+    && s?.fields.type === 'tool.finished' && s.fields.error === false && s.fields.role === 'tool'
+    && m?.role === 'tool' && eq(m.call, s.fields.call) && !m.error
+    && eq(m.content?.version, anchor.projected) && eq(s.fields.content?.version, anchor.base)
+    && s.fields.content?.chars === anchor.start && m.content?.chars === anchor.end && anchor.end > anchor.start
+    && s.traceSeq < b.traceSeq && s.runId === row.runId);
+  const agrees = (slot, s, m) => !!historyKey(m) && (historyKey(s.fields) === historyKey(m) || supplemented(slot, s, m));
   const prefix = msgs.length - v.messages.length;
   const historySize = historyCount - start;
   const summarySlot = budget.checkpoint && budget.summary?.chars ? 1 : 0;
@@ -216,7 +228,7 @@ function inputSources(row, index) {
     for (let i = 0; i < batch; i++) {
       const s = at(read.start + i), observed = msgs[prefix + summarySlot + extra + i];
       if (!observed || s?.runId !== row.runId || !(s.traceSeq < b.traceSeq)
-        || !historyKey(observed) || historyKey(observed) !== historyKey(s.fields)) return false;
+        || !agrees(read.start + i, s, observed)) return false;
       if (!i) {
         if (s.fields.type !== 'message.assistant' || s.fields.calls?.length !== batch - 1) return false;
         for (const c of s.fields.calls) {
@@ -234,14 +246,14 @@ function inputSources(row, index) {
     if (!Number.isSafeInteger(historySize) || historySize < 0 || historySize > msgs.length) return false;
     for (let i = Math.max(start,historyOffset); i < historyCount; i++) {
       const s = at(i), m = msgs[prefix + summarySlot + extra + batch + i - start];
-      if (!s || !(s.traceSeq < b.traceSeq) || !m || !historyKey(m) || historyKey(s.fields) !== historyKey(m)) return false;
+      if (!s || !(s.traceSeq < b.traceSeq) || !m || !agrees(i, s, m)) return false;
     }
     return true;
   };
   const projected = budget.countProjected === v.messages.length && aligned() &&
     (read?.state !== 'carried' || matches()) &&
     positions.every((p,i) => Number.isSafeInteger(p) && p >= carry.start && p < start && (!i || p > positions[i-1])) &&
-    prefix + summarySlot + extra + batch + historySize + hookTail.length + Number(!!readGuide) === msgs.length;
+    prefix + summarySlot + extra + batch + historySize + hookTail.length + guides.length === msgs.length;
   const exists = (s, m) => s && eq(s.version, m.content?.version);
   return msgs.map((m, position) => {
     const item = { position, role: m.role, version: m.content?.version, call: m.call };
@@ -280,14 +292,19 @@ function inputSources(row, index) {
       return point('unknown');
     }
     const relative = inBlock - extra - batch;
+    if (projected && relative >= -batch && relative < historySize && !(at(historyCount)?.traceSeq < row.traceSeq)
+        && supplemented(start + relative, at(start + relative), m)) {
+      return point('supplemented_read', at(start + relative), { history: start + relative,
+        budget: seq(b), base: anchor.base, extra: [anchor.start, anchor.end], recentRead: relative < 0, ...windowInfo });
+    }
     if (projected && relative < 0 && relative >= -batch && !(at(historyCount)?.traceSeq < row.traceSeq)) {
       const slot = start + relative;
       return point('journal_position', at(slot), { history: slot, budget: seq(b), recentRead: true, ...windowInfo });
     }
-    if (projected && readGuide && relative === historySize + hookTail.length)
-      return m.role === 'system' && eq(readGuide, m.content?.version) ? point('read_progress_guide', b) : point('unknown');
     if (projected && relative >= historySize) {
-      return exists(hookTail[relative - historySize], m) ? point('hook_tail', instructions) : point('unknown');
+      const note = guides[relative - historySize];
+      if (note) return m.role === 'system' && eq(note[0], m.content?.version) ? point(note[1], b) : point('unknown');
+      return exists(hookTail[relative - historySize - guides.length], m) ? point('hook_tail', instructions) : point('unknown');
     }
     const key = historyKey(m);
     const candidates = index.byVersion.get(key) ?? [];
@@ -727,6 +744,11 @@ function actionsOf(events, reader, requests, scans, hooks) {
     const path = fields(start).path ?? fields(prepared).path;
     const exact = delivered && !conflict ? requests.find(r => r.seq > seq(delivered) && scans.get(r.q).parts
       .some(m => m.role === 'tool' && eq(m.call, p.call) && eq(m.content.version, receipt.content?.version))) : null;
+    const supplemented = delivered && !conflict && p.tool === 'read_file' ? requests.find(r =>
+      r.seq > seq(delivered) && ['sdk', 'forwarded'].includes(r.origin) && r.inputs.some(m =>
+        m.kind === 'supplemented_read' && m.source === seq(delivered) && eq(m.call, p.call)
+        && eq(m.base, receipt.content?.version) && scans.get(r.q).parts.some(part => part.index === m.position
+          && part.role === 'tool' && eq(part.call, p.call) && eq(part.content.version, m.version)))) : null;
     const previousStage = related.find(e => e.fields.stage === 'before');
     const target = previousStage?.fields.targets?.find(t => eq(t.path?.version, path?.version));
     const disk = changes.length ? 'change_observed' : notStarted ? 'no_invocation'
@@ -752,6 +774,7 @@ function actionsOf(events, reader, requests, scans, hooks) {
         ? readCoverage(returned.read) : null,
       rawEqualsReceipt: returned.rawResult && receipt.content ? eq(returned.rawResult.version, receipt.content.version) : null,
       nextMatchedMarkerQ: next?.q ?? null, nextReceiptQ: exact?.q ?? null, nextReceiptBoundary: exact?.origin ?? null,
+      ...(supplemented ? { withEvidence: { q: supplemented.q, boundary: supplemented.origin } } : {}),
       transformedReceipt: (!conflict && !p.child && delivered && transformed.get(seq(delivered))) || null,
       elapsedMs: returned.elapsedMs ?? null,
       returnToJournalMs: marks.returnToJournalMs ?? null, readyToJournalMs: marks.readyToJournalMs ?? null,
@@ -1515,11 +1538,13 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       tailCounted: v.tailCounted, memory: v.memoryTokens, headroom: v.headroom, q: answer?.q ?? null,
       ...(v.recentReads ? { recentReads: v.recentReads } : {}),
       ...(v.readProgress ? { readProgress: v.readProgress } : {}),
+      ...(v.readEvidence ? { readEvidence: v.readEvidence } : {}),
       ...(v.reportGuide ? { reportOnly: true } : {}),
       ...(v.activeRequest ? { active: { state: v.activeRequest.state, tokens: v.activeRequest.tokens,
         limit: v.activeRequest.limit, count: v.activeRequest.positions?.length } } : {}),
       ...(v.calibration ? { correction: v.calibration.correction, rawInput: v.calibration.rawInput,
         previousActual: v.calibration.previousActual, previousRaw: v.calibration.previousRaw,
+        ...(v.calibration.previousTransient ? { previousTransient: v.calibration.previousTransient } : {}),
         previousQ: lookup.get(v.calibration.previousCallId)?.q ?? null } : {}),
       prior: v.checkpoint, window: v.contextWindowTokens, output: v.reservedOutputTokens };
   });

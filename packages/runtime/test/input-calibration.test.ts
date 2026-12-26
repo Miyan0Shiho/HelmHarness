@@ -37,6 +37,19 @@ describe('prompt calibration using the preceding request', () => {
     expect(seed().take('s', identity, [anchor], budget(4300), 0)).toBeNull();
   });
 
+  it('uses the total residual while excluding temporary advice from the growing prefix', () => {
+    const guard = new InputCalibration();
+    const raw = budget(4417);
+    guard.record('s', identity, 0, anchor, 'added', raw, 32, 4517, 200);
+    const result = guard.take('s', identity, [anchor], budget(5080), 32);
+    expect(result).toMatchObject({ previousRaw: 4417, previousActual: 4517, previousHistory: 3600,
+      previousTransient: 200, correction: Math.ceil(100 * (5080 - 585 - 32) / 3600) });
+    for (const invalid of [-1, 9999, 0.2, NaN]) {
+      guard.record('s', identity, 0, anchor, 'invalid', raw, 32, 4517, invalid);
+      expect(guard.take('s', identity, [anchor], budget(5080), 32)).toBeNull();
+    }
+  });
+
   it('never reduces the static estimate or extrapolates an extreme mismatch', () => {
     for (const n of [null, -1, 4400, 4417, 9000, NaN]) {
       expect(seed(n).take('s', identity, [anchor], budget(5080), 0)).toBeNull();

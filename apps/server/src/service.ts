@@ -5,7 +5,7 @@ import { DEEPSEEK_MODELS, findDeepSeekModelSpec, type TraceBundle, type TraceQue
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
   linkJournal, type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
-  type RuntimeConfigOverrides, type ToolContentBlock, type ToolRegistry,
+  type ReadEvidence, type RuntimeConfigOverrides, type ToolContentBlock, type ToolRegistry,
 } from '@helmharness/runtime';
 import { createCompositeTools, createImageTools, createLocalTools } from './tools/index.ts';
 import type { ProcessTaskManager } from './tools/process-tasks.ts';
@@ -68,6 +68,8 @@ export interface CreateServiceOptions {
   readonly demo?: boolean;
   readonly protectedPaths?: readonly string[];
   readonly runtimeConfig?: RuntimeConfigOverrides;
+  /** Host-only authority for immutable, non-private source versions. Not a file access grant. */
+  readonly readEvidence?: ReadEvidence;
   /** Frozen offline studies only. Independent of tool definitions and instructions. */
   readonly legacyReadHeader?: boolean;
   /** Optional host restriction. An empty list exposes no tools. Never overrides review or approval policy. */
@@ -493,7 +495,22 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ? options.localRecording.wrap(baseProvider) : baseProvider;
     const extensions = await resourcesFor(record);
     const isReview = profiles.get(id).kind === 'review';
+    const evidence = options.readEvidence;
     const runtime = createRuntime({
+      ...(evidence ? { readEvidence: { index: evidence.index, authorize(source) {
+        if (source.sessionId !== id || !permitted('read_file')) return false;
+        // The authority applies to complete source files. A sliced permission,
+        // an approval prompt or an active hook cannot authorize this reuse.
+        const policy = hooks.getConfig();
+        if (policy.enabled && (policy.userRules.some(rule => rule.enabled)
+          || Object.keys(policy.trustedProjects).length)) return false;
+        for (const input of [{ path: source.path }, { path: source.path, offset: 0, limit: 2000 }]) {
+          checkTool('read_file', input);
+          if (permissions.evaluate({ sessionId: id, toolName: 'read_file', input, definitionRequiresApproval: false })
+            .kind !== 'allow') return false;
+        }
+        return evidence.authorize(source) === true;
+      } } } : {}),
       ...(diagnostics ? { diagnostics } : {}),
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
       ...(isReview ? {} : { hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }) }),

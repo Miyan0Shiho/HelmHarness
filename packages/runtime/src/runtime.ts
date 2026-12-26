@@ -43,6 +43,8 @@ import {
   type CompactionConfig, type CompactionPlanSuccess,
 } from './context/compaction.js';
 import { readLocations } from './context/read-locations.js';
+import type { ReadEvidence } from './context/read-index.js';
+import { recallEvidence } from './context/read-evidence.js';
 import { recentReads } from './context/recent-reads.js';
 import { activeRequest, forFinalReport, type ActiveRequest } from './context/active-request.js';
 import { buildModelMessages, summaryMessage } from './context/projection.js';
@@ -102,6 +104,8 @@ export interface RuntimeConfigOverrides {
   readonly reserveFinalReport?: boolean;
   /** Observe actual local reader results. Use 'guide' for intentional polling or 'off' for exact legacy playback. */
   readonly readLoopPolicy?: ReadPolicy;
+  /** Opaque historical tools need source verification. Only a host grant can also recover text. */
+  readonly contextEvidence?: 'off' | 'notice' | 'recover';
   /** Optional host allowlist of immutable, non-private sources. Empty by default.
    * This does not grant tool access or expose anything from the diagnostics store. */
   readonly immutableReadReferences?: readonly string[];
@@ -181,6 +185,8 @@ export interface RuntimeDeps {
   readonly clock?: Clock;
   readonly ids?: IdFactory;
   readonly config?: RuntimeConfigOverrides;
+  /** Explicit, in-memory host authority for public, immutable sources. Never configured by a model. */
+  readonly readEvidence?: ReadEvidence;
 }
 
 interface Deferred<T> {
@@ -249,6 +255,16 @@ interface CompactionState extends CompactionEventState {
 }
 
 type ContextBudget = ContextBudgetSnapshot;
+interface BudgetedCall {
+  readonly checkpoint: CompactionCheckpoint | null;
+  readonly budget: ContextBudget;
+  readonly raw: ContextBudget;
+  readonly identity: string;
+  readonly tailTokens: number;
+  readonly transientTokens: number;
+  readonly messages: readonly ModelMessage[];
+  readonly scoped: boolean;
+}
 
 /**
  * Owns every run's lifecycle: reserve/dedupe, provider streaming, tool
@@ -272,6 +288,8 @@ export class AgentRuntime {
   private readonly preserveRecentReads: boolean;
   private readonly reserveFinalReport: boolean;
   private readonly readLoopPolicy: ReadPolicy;
+  private readonly readEvidence: ReadEvidence | undefined;
+  private readonly contextEvidence: 'off' | 'notice' | 'recover';
   private readonly immutableReadReferences: ReadonlySet<string>;
 
   private readonly runs = new Map<string, ActiveRun>();
@@ -300,7 +318,10 @@ export class AgentRuntime {
     this.preserveRecentReads = overrides.preserveRecentReads === true;
     this.reserveFinalReport = overrides.reserveFinalReport === true;
     this.readLoopPolicy = overrides.readLoopPolicy ?? 'guard';
-    this.immutableReadReferences = new Set(overrides.immutableReadReferences ?? []);
+    this.readEvidence = deps.readEvidence;
+    this.contextEvidence = overrides.contextEvidence ?? (deps.readEvidence ? 'recover' : 'notice');
+    // Never let the older, path-only hint bypass a current version grant.
+    this.immutableReadReferences = new Set(this.readEvidence ? [] : overrides.immutableReadReferences ?? []);
     this.fitShortTails = overrides.compaction?.maxToolResultChars === undefined;
     this.calibration = (overrides.calibrateInputTokens ?? (this.provider.id === 'deepseek-chat-completions'))
       ? new InputCalibration() : undefined;
@@ -837,7 +858,9 @@ export class AgentRuntime {
         ...(rendered ? { toolHints: rendered.toolHints } : {}),
         ...(references ? { references } : {}) };
       noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
-      const checked = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly, progress);
+      const project = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly, progress);
+      // Check authority after *all* compaction awaits, immediately before use.
+      const checked = project();
       checkpoint = checked.checkpoint;
       const budget = checked.budget;
       const messages = checked.messages;
@@ -849,10 +872,10 @@ export class AgentRuntime {
           messages,
           tools: allowed,
         },
-        { step, budget, reportOnly },
+        { step, budget, reportOnly, scoped: checked.scoped },
       );
       if (!reportOnly) this.calibration?.record(run.sessionId, checked.identity, history.length, turn.message, turn.callId,
-        checked.raw, checked.tailTokens, turn.actual);
+        checked.raw, checked.tailTokens, turn.actual, checked.transientTokens);
       history.push(turn.message);
 
       if (turn.message.toolCalls.length === 0) {
@@ -882,12 +905,12 @@ export class AgentRuntime {
 
       // Reject even unsolicited calls on a closed step using normal validation
       // and durable error receipts. Never dispatch against the original tools.
-      const batch = progress ? new ReadBatch() : undefined;
+      const batch = progress || this.readEvidence ? new ReadBatch() : undefined;
       const beforeHooks = run.toolHookContexts.length;
       await this.executeToolGroup(run, turn.message, allowed, history, existingToolCallIds, batch);
       if (batch) {
         if (run.toolHookContexts.length !== beforeHooks) batch.uncertain = true;
-        progress!.accept(batch, turn.message.toolCalls.length);
+        progress?.accept(batch, turn.message.toolCalls.length);
       }
       if (stalled && !this.hasPendingSteering(run) && !run.stopRequested) {
         const error = new RuntimeError('TOOL_LOOP_LIMIT', 'Tools are unavailable during a read loop handoff.',
@@ -919,8 +942,7 @@ export class AgentRuntime {
     requestStart: number,
     reportOnly: boolean,
     progress?: ReadProgress,
-  ): Promise<{ checkpoint: CompactionCheckpoint | null; budget: ContextBudget; raw: ContextBudget;
-    identity: string; tailTokens: number; messages: readonly ModelMessage[] }> {
+  ): Promise<() => BudgetedCall> {
     const { instructions, tail } = input;
     const tailTokens = estimateMessagesTokens(tail);
     const scope = { sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null, purpose: 'answer' as const };
@@ -931,8 +953,8 @@ export class AgentRuntime {
     };
     const currentAt = (cut: number) => activeRequest(history, requestStart, cut,
       this.summaryInputBudget(), this.preserveActiveRequest);
-    const layout = (c: CompactionCheckpoint | null, continuation: readonly ModelMessage[], actualTail = tail) => this.calibration
-      ? inputIdentity(this.config.model, c?.checkpointId ?? null, instructions, tools, [...continuation, ...actualTail]) : '';
+    const layout = (c: CompactionCheckpoint | null, continuation: readonly ModelMessage[]) => this.calibration
+      ? inputIdentity(this.config.model, c?.checkpointId ?? null, instructions, tools, [...continuation, ...tail]) : '';
     const current = currentAt(checkpoint?.cutIndex ?? 0);
     const identity = layout(checkpoint, current.messages);
     const raw = this.measureContextBudget(history, checkpoint, tools, input, tailTokens, current.messages);
@@ -945,7 +967,7 @@ export class AgentRuntime {
     const complete = (
       at: CompactionCheckpoint | null, request: ActiveRequest, measured: ContextBudget, unadjusted: ContextBudget,
       continuation: readonly ModelMessage[], recent?: ReturnType<typeof recentReads>,
-    ) => {
+    ) => (): BudgetedCall => {
       const stage = at === checkpoint ? 'before' : 'after';
       const sample = !reportOnly && stage === 'before' ? correction : null;
       const context = reportOnly ? { ...settings, includeAllReasoning: false } : settings;
@@ -960,17 +982,40 @@ export class AgentRuntime {
       const visible = recent?.state === 'carried' ? recent.start : at?.cutIndex ?? 0;
       const guideCost = (content: string) => estimateMessagesTokens([{ role: 'system', content }]);
       const read = progress?.project(visible, text => guideCost(text) + 32 <= room, reportOnly);
-      const extra = read?.guide ? guideCost(read.guide) : 0;
-      const actualTail: readonly ModelMessage[] = read?.guide ? [...tail, { role: 'system', content: read.guide }] : tail;
+      const progressCost = read?.guide ? guideCost(read.guide) : 0;
+      const withReads = tools.some(t => t.name === 'read_file');
+      const recall = this.contextEvidence !== 'off' && withReads && !reportOnly
+        ? recallEvidence({ sessionId: run.sessionId, history, start: requestStart, visible,
+          room: room - progressCost, available: measured.availableInputTokens,
+          warn: stage === 'after' || run.currentStep === 0,
+          blocked: run.stopRequested || this.hasPendingSteering(run) || !!run.steeringIds.size
+            || request.state !== 'retained' && request.state !== 'carried',
+          evidence: this.contextEvidence === 'recover' ? this.readEvidence : undefined })
+        : undefined;
+      const extra = progressCost + (recall?.tokens ?? 0);
+      const notes: ModelMessage[] = [];
+      if (read?.guide) notes.push({ role: 'system', content: read.guide });
+      if (recall?.guide) notes.push({ role: 'system', content: recall.guide });
+      // Post-tool hooks keep the final slot and their original precedence.
+      const actualTail = notes.length ? [...notes, ...tail] : tail;
       const add = (b: ContextBudget) => !extra ? b : { ...b, projectionTokens: b.projectionTokens + extra,
         inputTokens: b.inputTokens + extra };
       const final = add(measured);
-      noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample, request, recent, read);
       const messages = buildModelMessages(history, at, continuation);
+      if (recall?.anchor) {
+        const { position, original, projected } = recall.anchor;
+        const slot = messages.length - history.length + position;
+        if (messages[slot] !== original) throw new RuntimeError('INTERNAL', 'Read evidence projection is misaligned.');
+        messages[slot] = projected;
+      }
       messages.push(...actualTail);
-      return { checkpoint: at, budget: final, raw: add(unadjusted), messages, tailTokens: tailTokens + extra,
-        identity: reportOnly ? '' : at === checkpoint && actualTail === tail
-          ? identity : layout(at, continuation, actualTail) };
+      noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample, request, recent, read, recall);
+      const scoped = recall?.state === 'lines' || recall?.state === 'locations';
+      // The comparison key covers the stable projection (including hooks
+      // and carried turns). Optional, fully measured material expires here.
+      return { checkpoint: at, budget: final, raw: add(unadjusted), messages, scoped,
+        tailTokens, transientTokens: extra,
+        identity: reportOnly ? '' : at === checkpoint ? identity : layout(at, continuation) };
     };
     const close = (at: CompactionCheckpoint | null, request: ActiveRequest, recent?: ReturnType<typeof recentReads>) => {
       const final = forFinalReport(request, progress?.stalled);
@@ -1293,7 +1338,7 @@ export class AgentRuntime {
   private async consumeProvider(
     run: ActiveRun,
     request: ProviderRequest,
-    telemetry: { readonly step: number; readonly budget: ContextBudget; readonly reportOnly: boolean },
+    telemetry: { readonly step: number; readonly budget: ContextBudget; readonly reportOnly: boolean; readonly scoped: boolean },
   ): Promise<{ readonly message: AssistantMessage; readonly callId: string; readonly actual: number | null }> {
     const modelCallId = randomUUID();
     run.currentCallId = modelCallId;
@@ -1361,7 +1406,8 @@ export class AgentRuntime {
         }
       } catch (error) {
         await iterator.return?.().catch(() => undefined);
-        const canRetry = !telemetry.reportOnly && !emittedOutput
+        // A later attempt could fall outside a short-lived source grant.
+        const canRetry = !telemetry.scoped && !telemetry.reportOnly && !emittedOutput
           && !run.stopRequested
           && !run.abort.signal.aborted
           && attempt < this.config.maxProviderRetries
@@ -1425,6 +1471,8 @@ export class AgentRuntime {
     reads?: ReadBatch,
   ): Promise<void> {
     const timing = this.toolObservation(run);
+    const proposal = history.length - 1;
+    const excluded = new Set<ToolCall>();
     const validation = validateToolCalls(assistant.toolCalls, tools, existingToolCallIds);
     for (const call of assistant.toolCalls) {
       timing.decision(call, 'validate', validation.fatal ? 'fatal' : validation.invalid.has(call.id) ? 'rejected' : 'valid');
@@ -1457,6 +1505,10 @@ export class AgentRuntime {
       timing.delivered(call, stored?.seq);
       if (!run.terminal) {
         reads?.delivered(call, message, history.length);
+        if (this.readEvidence && reads && call.name === 'read_file') {
+          this.readEvidence.index.record(run.sessionId, proposal, history.length, call, message, reads.snapshot(call),
+            !excluded.has(call) && !run.stopRequested && !this.hasPendingSteering(run));
+        }
         history.push(message);
       }
     };
@@ -1495,7 +1547,10 @@ export class AgentRuntime {
       const children = new Set<Promise<ToolResult>>();
       timing.start(prepared, effectiveInput, approvalId, batch);
       const onRead = timing.fileRead(item.call);
-      if (reads && approvalId !== null && item.call.name !== 'write_file') reads.uncertain = true;
+      if (reads && approvalId !== null && item.call.name !== 'write_file') {
+        reads.uncertain = true;
+        excluded.add(item.call);
+      }
       try {
         result = await this.tools.execute(prepared, {
           runId: run.runId,
@@ -1515,6 +1570,7 @@ export class AgentRuntime {
             }).catch(() => {});
           },
           invokeTool: (name, input, options) => {
+            excluded.add(item.call);
             if (reads) reads.uncertain = true;
             if (childAdmissionClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
               return Promise.reject(new Error('Parent tool is no longer accepting calls.'));
@@ -1585,6 +1641,7 @@ export class AgentRuntime {
           feedback: !!post.feedback, extraChars: post.additionalContext?.length ?? 0,
         });
         this.addHookContext(run, post.additionalContext);
+        if (post.additionalContext || post.feedback) excluded.add(item.call);
         if (typeof post.feedback === 'string' && post.feedback.trim() !== '') {
           if (reads) reads.uncertain = true;
           result = {
@@ -1623,6 +1680,7 @@ export class AgentRuntime {
           sessionId: run.sessionId, runId: run.runId, toolCallId: item.call.id,
           parentToolCallId: null, toolName: item.call.name, input: effectiveInput, signal: run.abort.signal,
         });
+        if (gate.updatedInput !== undefined || gate.additionalContext || gate.permissionDecision) excluded.add(item.call);
         if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
         hookPerm = gate.permissionDecision;
         timing.decision(item.call, 'pre_hook', gate.decision, {

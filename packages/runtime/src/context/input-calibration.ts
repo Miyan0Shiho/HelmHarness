@@ -9,6 +9,7 @@ export interface Calibration {
   readonly previousActual: number;
   readonly previousHistory: number;
   readonly correction: number;
+  readonly previousTransient?: number;
 }
 
 interface Sample {
@@ -19,6 +20,7 @@ interface Sample {
   readonly raw: number;
   readonly actual: number;
   readonly history: number;
+  readonly transient: number;
 }
 
 function digest(fields: unknown[]) {
@@ -56,17 +58,20 @@ export class InputCalibration {
   private readonly samples = new Map<string, Sample>();
 
   record(session: string, identity: string, index: number, anchor: AssistantMessage,
-    call: string, raw: ContextBudgetSnapshot, tailTokens: number, actual: number | null) {
+    call: string, raw: ContextBudgetSnapshot, tailTokens: number, actual: number | null, transient = 0) {
     this.samples.delete(session);
     if (actual === null || !Number.isSafeInteger(actual) || !['stop', 'tool_calls'].includes(anchor.finishReason)) return;
-    const history = raw.projectionTokens - tailTokens;
+    // Already counted in raw.inputTokens. These projection-only additions
+    // need not recur on the next step, so never scale their cost with history.
+    if (!Number.isSafeInteger(transient) || transient < 0) return;
+    const history = raw.projectionTokens - tailTokens - transient;
     const excess = actual - raw.inputTokens;
     // Never reduce a safety estimate. Discard extreme outliers (more than double
     // the history estimate), rather than treating a tiny prefix as a stable ratio.
     if (excess <= 0 || history <= 0 || excess > history) return;
     if (this.samples.size >= 128) this.samples.delete(this.samples.keys().next().value!);
     this.samples.set(session, { identity, index, anchor: assistantKey(anchor), call, history,
-      raw: raw.inputTokens, actual });
+      raw: raw.inputTokens, actual, transient });
   }
 
   take(session: string, identity: string, history: readonly HistoryMessage[],
@@ -82,6 +87,6 @@ export class InputCalibration {
     const correction = Math.ceil((prior.actual - prior.raw) * projected / prior.history);
     if (!Number.isSafeInteger(correction) || correction <= 0 || !Number.isSafeInteger(raw.inputTokens + correction)) return null;
     return { previousCallId: prior.call, previousRaw: prior.raw, previousActual: prior.actual,
-      previousHistory: prior.history, correction };
+      previousHistory: prior.history, correction, ...(prior.transient ? { previousTransient: prior.transient } : {}) };
   }
 }
