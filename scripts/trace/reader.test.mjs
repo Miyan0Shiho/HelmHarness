@@ -801,6 +801,13 @@ test('same path alone cannot verify the last file, reveal a later change or turn
   assert.equal(checks()[0].same, true);
   assert.equal(checks()[0].coverage, 'selection');
   assert.equal(checks()[0].receiptPreserved, false);
+  const read = () => diagnose(b).actions.find(a => a.read)?.read;
+  assert.equal(read().physicalLines, undefined);
+  Object.assign(end.fields.read, { physicalLines: 2, endsWithLf: true, lastPhysicalLineEmpty: false });
+  assert.deepEqual([read().lines, read().physicalLines, read().endsWithLf, read().lastPhysicalLineEmpty], [3,2,true,false]);
+  end.fields.read.physicalLines = 3;
+  assert.equal(read().physicalLines, undefined);
+  assert.equal(read().coverage, 'selection');
   end.fields.read.fileVersion = ref(97);
   assert.equal(checks()[0].same, false);
   assert.ok(diagnose(b).anomalies.some(a => a.code === 'readback_changed'));

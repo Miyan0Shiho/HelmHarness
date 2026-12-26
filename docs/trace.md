@@ -44,7 +44,7 @@
 
 ## 文件、控制和中断
 
-本地 `read_file` 从**同一次读取**的字节取得版本。`tool.returned.read` 同时记录源版本、字节数、是否可按 UTF-8 无损往返、总行数、所选行区间和裁剪前后字符数。行区间是从 0 开始的左闭右开区间。`actions[].read` 和 `files[].versions[].readbacks` 将读取与检查点做两种独立核对。
+本地 `read_file` 从**同一次读取**的字节取得版本。`tool.returned.read` 同时记录源版本、字节数、是否可按 UTF-8 无损往返、可定位行数、所选行区间和裁剪前后字符数。行区间是从 0 开始的左闭右开区间。`lines` 是 LF 分割后的位置数。完整文件的 `physicalLines`、`endsWithLf`、`lastPhysicalLineEmpty` 单列，末尾的一个换行符不会增加物理行，空文件为 0、false、null。只有 LF 或 CRLF 的一行才算空行。老记录缺字段时保留未知。例子中，带末尾 LF 的表头加 26 条单行记录有 28 个行位置、27 个物理行，不能直接拿任一数字当数据行数。`actions[].read` 和 `files[].versions[].readbacks` 将读取与检查点做两种独立核对。
 
 - `same` 比较源文件与之前记录的版本。若为 false，只能证明读取时观察到了不同的内容。没有额外证据就无法确定修改者、修改时刻或变化的行。
 - `coverage` 按越过末行、字符裁剪、部分选行、有损解码、完整返回的顺序判定为 `past_end`、`clipped`、`selection`、`lossy`、`whole`。旧回执没有源证据时保持未知。还须看 `nextReceiptQ` 和对应请求的派发层级，才能说明哪个版本的回执到达哪一层。完整返回也无法证明模型采纳了内容。

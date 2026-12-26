@@ -752,8 +752,11 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       box('工具回执', row(a.observedAt ? link(a.observedAt) : tag('待确认'), a.receipt ? tag(tr(a.receipt)) : null,
         a.error == null ? null : tag(a.error ? '错误回执' : '正常回执', a.error ? 'red' : 'green')),
         rawContent ? referenced(rawContent, '原始结果') : null, receipt ? referenced(receipt, '交付结果') : null,
-        a.read ? line('源文件', row(tag(readLabel(a.read.coverage)), bytes(a.read.bytes), '共 ' + fmt(a.read.lines) + ' 行',
-          '选取 [' + a.read.start + ', ' + a.read.end + ') 行，正文返回 ' + fmt(a.read.returnedChars) + ' / ' + fmt(a.read.selectedChars) + ' 字符',
+        a.read ? line('源文件', row(tag(readLabel(a.read.coverage)), bytes(a.read.bytes), '共 ' + fmt(a.read.lines) + ' 个行位置',
+          a.read.physicalLines == null ? null : tag(a.read.physicalLines === 0 ? '空文件' :
+            fmt(a.read.physicalLines) + ' 个物理行，' + (a.read.endsWithLf ? '以换行符结尾' : '末尾无换行符')
+            + (a.read.lastPhysicalLineEmpty ? '，最后一行为空行' : '，最后一行非空')),
+          '选取位置 [' + a.read.start + ', ' + a.read.end + ')，正文返回 ' + fmt(a.read.returnedChars) + ' / ' + fmt(a.read.selectedChars) + ' 字符',
           !a.read.exactUtf8 ? tag('解码有损', 'amber') : null)) : null,
         a.rawEqualsReceipt == null ? null : p(a.rawEqualsReceipt ? '原始结果和交付版本一致。' : '工具返回和实际交付的版本不同。'),
         a.nextReceiptQ ? line('原样再现', row(qLink(a.nextReceiptQ), flag(a.nextReceiptBoundary))) :

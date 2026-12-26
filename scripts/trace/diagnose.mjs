@@ -572,6 +572,19 @@ function hookRuns(events) {
   return rows.sort((a, b) => a.seq - b.seq);
 }
 
+// Preserve old adapters' position counts. Do not infer trailing records from
+// line positions or a possibly partial, transformed receipt.
+function physicalLines(v) {
+  if (typeof v.endsWithLf !== 'boolean' || v.lines - 1 > v.bytes) return {};
+  if (v.bytes === 0) {
+    if (v.lines !== 1 || v.endsWithLf || v.physicalLines !== 0 || v.lastPhysicalLineEmpty !== null) return {};
+  } else if (v.physicalLines !== v.lines - Number(v.endsWithLf) || v.physicalLines < 1
+    || typeof v.lastPhysicalLineEmpty !== 'boolean'
+    || (!v.endsWithLf && v.lastPhysicalLineEmpty)
+    || (!v.lastPhysicalLineEmpty && v.bytes < v.lines)) return {};
+  return { physicalLines: v.physicalLines, endsWithLf: v.endsWithLf, lastPhysicalLineEmpty: v.lastPhysicalLineEmpty };
+}
+
 function readCoverage(v) {
   if (!v?.fileVersion || !v.path?.version || typeof v.exactUtf8 !== 'boolean'
     || ![v.lines, v.start, v.end, v.bytes, v.returnedChars, v.selectedChars].every(x => Number.isSafeInteger(x) && x >= 0)
@@ -580,7 +593,7 @@ function readCoverage(v) {
   const coverage = v.start === v.lines ? 'past_end' : v.returnedChars < v.selectedChars ? 'clipped'
     : v.start > 0 || v.end < v.lines ? 'selection' : !v.exactUtf8 ? 'lossy' : 'whole';
   return { pathId: v.path.version, version: v.fileVersion, coverage, bytes: v.bytes, exactUtf8: v.exactUtf8,
-    lines: v.lines, start: v.start, end: v.end, selectedChars: v.selectedChars, returnedChars: v.returnedChars };
+    lines: v.lines, ...physicalLines(v), start: v.start, end: v.end, selectedChars: v.selectedChars, returnedChars: v.returnedChars };
 }
 
 // A forwarded error can differ from the durable receipt (for example a
