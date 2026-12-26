@@ -9,6 +9,10 @@ export const reportPathsInstruction =
 export const reportEvidenceInstruction =
   '- Check explanations as well as totals against evidence. Distinguish when a record first appeared from when its status changed.';
 
+export const reportTimelineInstruction =
+  '- Before describing changes over time, trace each effective event in order, including user decisions and temporary reversals. '
+  + 'Equal snapshots alone cannot establish continuous status. State the limits of partial evidence. Keep record IDs distinct from row numbers.';
+
 const SkillActivation = z.object({
   name: z.string().min(1).max(64),
   source: z.enum(['user', 'project', 'custom']).optional(),
