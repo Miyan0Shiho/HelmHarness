@@ -504,6 +504,8 @@ function formatTaskPage(view: ProcessTaskView, page: TaskOutputPage): string {
 
 export interface CreateLocalToolsOptions {
   readonly workspace: string;
+  /** Host-only switch for frozen offline replays. Never a read_file argument. */
+  readonly legacyReadHeader?: boolean;
   /** Service data directories, credential files and other paths the file tools must never touch. */
   readonly protectedPaths?: readonly string[];
   readonly environment?: NodeJS.ProcessEnv;
@@ -544,6 +546,7 @@ export interface CreateLocalToolsOptions {
  */
 export class LocalToolRegistry implements ToolRegistry {
   readonly #guard: PathGuard;
+  readonly #legacyReadHeader: boolean;
   readonly #environment: NodeJS.ProcessEnv;
   readonly #executionPolicy: ExecutionPolicySnapshot;
   readonly #shellPath: string;
@@ -556,6 +559,7 @@ export class LocalToolRegistry implements ToolRegistry {
   readonly #prepared = new Map<string, PreparedState>();
 
   constructor(options: CreateLocalToolsOptions) {
+    this.#legacyReadHeader = options.legacyReadHeader === true;
     const defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000;
     const maxTimeoutMs = options.maxTimeoutMs ?? 300_000;
     const maxOutputBytes = options.maxOutputBytes ?? 1_048_576;
@@ -1406,22 +1410,26 @@ export class LocalToolRegistry implements ToolRegistry {
     }
     const text = buffer.toString('utf8');
     const lines = text.split('\n');
+    // Selection still addresses LF split positions. The empty position after a
+    // final LF is addressable but must not be advertised as another line.
+    const endsWithLf = buffer.at(-1) === 0x0a;
+    const physicalLines = buffer.length === 0 ? 0 : lines.length - Number(endsWithLf);
+    const total = this.#legacyReadHeader ? lines.length : physicalLines;
+    const countLabel = total + (total === 1 && !this.#legacyReadHeader ? ' line' : ' lines');
+    const path = this.#guard.relativePath(canonical);
     // No second filesystem read. Measure exactly the adapter input and how
     // much of its decoded text made it past line selection and the char cap.
     const measure = (count: number, chars: number) => {
       if (!onRead) return;
       try {
         const start = Math.min(offset, lines.length);
-        // LF bytes survive lossy UTF-8 decoding. The final split position
-        // after a terminator is addressable, but adds no physical line.
-        const endsWithLf = buffer.at(-1) === 0x0a;
-        const physicalLines = buffer.length === 0 ? 0 : lines.length - Number(endsWithLf);
         const terminatorBytes = endsWithLf ? (buffer.at(-2) === 0x0d ? 2 : 1) : 0;
         const contentEnd = buffer.length - terminatorBytes;
         const lastPhysicalLineEmpty = physicalLines === 0 ? null : contentEnd === 0 || buffer[contentEnd - 1] === 0x0a;
         onRead({
-          relativePath: this.#guard.relativePath(canonical), sha256: createHash('sha256').update(buffer).digest('hex'),
+          relativePath: path, sha256: createHash('sha256').update(buffer).digest('hex'),
           bytes: buffer.length, exactUtf8: buffer.equals(Buffer.from(text)), lines: lines.length,
+          headerMode: this.#legacyReadHeader ? 'positions' : 'physical',
           physicalLines, endsWithLf, lastPhysicalLineEmpty,
           start, end: start + count, selectedChars: chars, returnedChars: Math.min(chars, MAX_READ_CHARS),
         });
@@ -1430,7 +1438,7 @@ export class LocalToolRegistry implements ToolRegistry {
     if (offset >= lines.length) {
       measure(0, 0);
       return {
-        content: this.#guard.relativePath(canonical) + ': offset ' + offset + ' is past the end (' + lines.length + ' lines).',
+        content: path + ': offset ' + offset + ' is past the end (' + countLabel + ').',
         isError: false,
       };
     }
@@ -1440,7 +1448,8 @@ export class LocalToolRegistry implements ToolRegistry {
     if (body.length > MAX_READ_CHARS) {
       body = body.slice(0, MAX_READ_CHARS) + '\n... (output truncated)';
     }
-    const header = this.#guard.relativePath(canonical) + ' — lines ' + (offset + 1) + '-' + (offset + selected.length) + ' of ' + lines.length;
+    const header = offset === total ? path + ' — EOF (' + countLabel + ')'
+      : path + ' — lines ' + (offset + 1) + '-' + Math.min(total, offset + selected.length) + ' of ' + total;
     return { content: header + '\n' + body, isError: false };
   }
 

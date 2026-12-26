@@ -164,10 +164,11 @@ function grant(sessionId, expiresAt, plan) {
 
 /** A real tool loop with approval, restart, source immutability and no network tools. */
 export async function runStudy(plan, directory, gate) {
-  // Preserve the historical catalog and prompt only for explicitly pinned
-  // byte comparisons. A new run, including a dry run, uses current guidance.
+  // Preserve old instructions and read receipts independently, only for
+  // explicitly pinned offline comparisons. Dry runs use current defaults.
   const legacyToolHints = plan.legacyToolHints === true;
-  if (legacyToolHints) assert(gate.live === false && gate.replay?.live === false);
+  const legacyReadHeader = plan.legacyReadHeader === true;
+  if (legacyToolHints || legacyReadHeader) assert(gate.live === false && gate.replay?.live === false);
   const dir = fixture(plan);
   const { workspace, dataDir } = dir;
   const sessionId = randomUUID(), expiresAt = Date.now() + 3600_000;
@@ -190,6 +191,7 @@ export async function runStudy(plan, directory, gate) {
           HELMHARNESS_MAX_OUTPUT_TOKENS: String(plan.outputTokens),
         } }),
         instructions: { userSkillDirectories: [], userInstructionFiles: [], legacyToolHints },
+        legacyReadHeader,
         executionPolicy: { network: 'off', mode: 'full-access' },
         providerFactory: () => study.provider, toolAllowlist: plan.allowed,
         toolAvailable: name => legacyToolHints || name !== 'write_file' || activeWrites.length > 0,

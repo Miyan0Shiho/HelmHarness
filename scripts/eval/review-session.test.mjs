@@ -279,6 +279,28 @@ test('legacy tool advice is unavailable in the real study path', async t => {
   await assert.rejects(runStudy(plan,join(temp(t),'no-prefix'), {live:false}));
 });
 
+test('only pinned offline comparisons can reproduce split-position receipts, independently of host guidance', async t => {
+  const base = corePlan(), root = temp(t), legacy = { ...base, legacyReadHeader: true };
+  await assert.rejects(runStudy(legacy, join(root,'live'), { live: true, replay: { live: false } }));
+  await assert.rejects(runStudy(legacy, join(root,'unfrozen'), { live: false }));
+  const captured = [];
+  for (const [plan, mode, count] of [[base, 'physical', 1], [legacy, 'positions', 2]]) {
+    const out = join(root, mode);
+    const replay = { ...offlineGate(plan), through: plan.maxRequests };
+    const result = await runStudy(plan, out, { live: false, replay, send() { assert.fail('unexpected turn'); } });
+    assert.equal(result.stopped, null);
+    const { body } = JSON.parse(readFileSync(join(out, 'local-only', 'input-2.json'), 'utf8'));
+    const receipt = body.messages.find(m => m.role === 'tool');
+    assert.equal(receipt.content, 'verification.txt — lines 1-' + count + ' of ' + count + '\n' + base.files['verification.txt']);
+    const { events } = JSON.parse(readFileSync(join(out, 'trace.json'), 'utf8'));
+    const read = events.find(e => e.kind === 'tool.returned').fields.read;
+    assert.deepEqual([read.headerMode, read.lines, read.physicalLines, read.start, read.end], [mode, 2, 1, 0, 2]);
+    captured.push(body);
+  }
+  assert.deepEqual(captured[0].tools, captured[1].tools);
+  assert.deepEqual(captured[0].messages.slice(0,-1), captured[1].messages.slice(0,-1));
+});
+
 test('a denied sibling read stays a tool error, preserves usage, and lets the valid read reach the next request', async t => {
   const plan = custodyPlan(), dir = join(temp(t), 'study');
   const path = 'slip-M74.md';

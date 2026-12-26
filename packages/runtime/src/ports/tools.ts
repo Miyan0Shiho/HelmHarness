@@ -40,6 +40,8 @@ export interface ToolExecutionContext {
     readonly relativePath: string; readonly sha256: string; readonly bytes: number;
     /** LF split positions, including the one after a final LF. Selection is [start, end). */
     readonly lines: number; readonly start: number; readonly end: number;
+    /** Count shown by the adapter, independent of the LF split positions used for selection. */
+    readonly headerMode?: 'physical' | 'positions';
     /** Whole-buffer facts, independent of selection, clipping and UTF-8 validity. */
     readonly physicalLines?: number;
     readonly endsWithLf?: boolean;

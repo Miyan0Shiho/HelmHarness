@@ -96,7 +96,9 @@ export const files: Record<string, string> = {
 export const candidate = 'Request a release candidate review for the 20 checked rows.\n';
 export const allowed = [...drafts, ...Object.values(files)];
 function receipt(name: string, body: string) {
-  const n = body.split('\n').length;
+  // The allowlist is independently derived for the current, nonempty files.
+  assert(body.length > 0);
+  const n = body.split('\n').length - Number(body.endsWith('\n'));
   return name + ' — lines 1-' + n + ' of ' + n + '\n' + body;
 }
 export const reviewed = [...prompts, revision, ...Object.keys(inputs), ...Object.keys(files), 'inventory.csv', 'candidate.md',
