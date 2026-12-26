@@ -261,6 +261,53 @@ function resumedUsers(events, requests, summaries) {
   }
   return rows;
 }
+// A memory item identifies the rendered aggregate, not a particular note. Compare
+// consecutive observed answer inputs. A changed aggregate says nothing about why
+// it changed, nor whether the retained opaque fields contain the previous value.
+function memoryShifts(events, requests) {
+  const bySeq = new Map(events.map(e => [seq(e), e]));
+  function selected(q) {
+    const head = q.inputs[0];
+    const source = bySeq.get(head?.source);
+    if (head?.kind !== 'instruction_render' || source?.kind !== 'context.sources') return null;
+    const parts = (source.fields.sources ?? []).filter(s => s.kind === 'memory');
+    const part = parts[0];
+    if (parts.length !== 1 || !part.memory || !['included', 'absent', 'disabled'].includes(part.selection)) return null;
+    const included = part.selection === 'included';
+    if (included && !part.text?.version) return null;
+    return { q: q.q, source: head.source, version: included ? part.text.version : null,
+      selection: part.selection, notes: part.memory.selectedNotes, summary: part.memory.summarySelected };
+  }
+  const shifts = [];
+  let previous;
+  for (const q of requests) {
+    if (q.purpose !== 'answer') continue;
+    const before = previous;
+    previous = selected(q);
+    if (!before || !previous || before.version === previous.version) continue;
+    const point = ({ q, source, selection, notes, summary }) => ({ q, source, selection, notes, summary });
+    const from = point(before), to = point(previous);
+    const request = bySeq.get(q.seq);
+    const wire = bySeq.get(q.wire);
+    const sent = ['sdk', 'forwarded'].includes(q.origin) && wire?.fields.format === 'chat_completions'
+      && eq(wire.modelCallId, request?.modelCallId) && wire.traceSeq > q.seq ? wire.fields.messages : null;
+    const projected = projectedMessages(request);
+    const aligned = Array.isArray(sent) && projected?.length === sent.length && sent[0]?.role === 'system';
+    const retained = [];
+    if (aligned) for (const m of q.inputs) {
+      if (m.kind !== 'journal_position' || m.role !== 'assistant' || !(m.source < to.source)) continue;
+      const old = bySeq.get(m.source);
+      const next = sent[m.position];
+      if (!Number.isSafeInteger(next?.opaqueChars) || next.opaqueChars <= 0
+        || old?.fields.type !== 'message.assistant' || old.fields.opaqueChars !== next.opaqueChars
+        || structureChange(projected[m.position], next).some(k => k !== 'empty_to_null')) continue;
+      retained.push({ source: m.source, position: m.position, opaque: next.opaqueChars });
+    }
+    shifts.push({ from, to, request: q.seq, wire: aligned ? q.wire : null, boundary: q.origin,
+      sameInstruction: aligned ? eq(q.inputs[0].version, sent[0].content?.version) : null, retained });
+  }
+  return shifts;
+}
 function originIndex(events) {
   const history = events.filter(r => r.kind === 'journal.link'
     && ['message.user', 'message.assistant', 'tool.finished'].includes(r.fields.type));
@@ -1212,6 +1259,10 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)).sort((a, b) => a - b) });
   const continued = resumedUsers(boundariesSeen, requests, summaries);
+  const shifts = memoryShifts(boundariesSeen, requests);
+  for (const s of shifts) if (s.retained.length) {
+    flag('memory_change_with_history', s.wire, [s.from.source, s.to.source, s.request, ...s.retained.map(m => m.source)]);
+  }
   for (const c of continued) if (c.state === 'no_user_role') {
     flag('active_user_omitted', c.seq, [...c.source, c.summary, c.budget, c.request]);
   }
@@ -1353,7 +1404,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     version: 1, through, partial, captured: events.length, scope: bundle.manifest.scope, gaps: uniq(gaps),
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
-    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions, continued,
+    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions, continued, shifts,
     requests, detached, actions, hooks, memoryJobs, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',

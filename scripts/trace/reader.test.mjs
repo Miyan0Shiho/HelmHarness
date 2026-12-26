@@ -231,6 +231,68 @@ test('same marker set with a different first message never becomes a verified fo
   assert.equal(diagnose(b).anomalies[0].code, 'forwarding_conflict');
 });
 
+function memoryTimeline() {
+  const b = sample(Array(7).fill(hit));
+  const [first, before, old, source, budget, answer, sent] = b.events;
+  const previous = { role: 'assistant', content: hit, opaqueChars: 51 };
+  for (const [injection, q, text] of [[first, before, hit], [source, answer, miss]]) {
+    injection.kind = 'context.sources';
+    injection.step = q.step;
+    injection.fields = { rendered: text, sources: [{ kind: 'memory', selection: 'included', text,
+      memory: { selectedNotes: 1, summarySelected: false } }] };
+    q.fields.instructions = text;
+    q.fields.nonBlankInstructions = true;
+  }
+  old.kind = 'journal.link';
+  old.fields = { type: 'message.assistant', ...previous };
+  budget.kind = 'context.budget';
+  budget.step = answer.step;
+  budget.fields = { historyRange: [0, 1], historyCandidates: 1, countProjected: 1 };
+  answer.fields.messages = [previous];
+  sent.kind = 'transport.dispatched';
+  sent.modelCallId = answer.modelCallId;
+  sent.fields = { format: 'chat_completions', messages: [{ role: 'system', content: miss }, { ...previous }] };
+  return b;
+}
+
+test('an aggregate memory change points to retained historical opaque fields only after dispatch', () => {
+  const b = memoryTimeline();
+  const [first,, old, source,, answer, sent] = b.events;
+  const shifts = cursor => diagnose(b, cursor).shifts;
+  assert.deepEqual(shifts(source.traceSeq), []);
+  assert.deepEqual(shifts(answer.traceSeq)[0].retained, []);
+  const [shift] = shifts();
+  assert.equal(shift.from.source, first.traceSeq);
+  assert.equal(shift.to.source, source.traceSeq);
+  assert.equal(shift.sameInstruction, true);
+  assert.deepEqual(shift.retained, [{ source: old.traceSeq, position: 1, opaque: 51 }]);
+  assert.equal('version' in shift.from, false);
+  const issue = diagnose(b).anomalies.find(x => x.code === 'memory_change_with_history');
+  assert.deepEqual(issue.evidence, [first, old, source, answer].map(e => e.traceSeq));
+  sent.fields.messages[0].content = hit;
+  assert.equal(shifts()[0].sameInstruction, false);
+  source.fields.sources[0].selection = 'disabled';
+  assert.equal(shifts()[0].to.selection, 'disabled');
+  source.fields.sources[0] = first.fields.sources[0];
+  assert.deepEqual(shifts(), []);
+});
+
+test('incomplete history, missing memory and mismatched transport cannot identify an old reasoning field', () => {
+  for (const mutate of [
+    e => e[0].fields.sources.pop(), e => e[3].fields.sources.pop(), e => e[3].fields.sources.push(e[3].fields.sources[0]),
+    e => { e[4].fields.historyCandidates = 2; }, e => { e[6].fields.messages[1].opaqueChars = 50; },
+    e => { e[6].fields.messages[1].content = miss; }, e => { e[6].fields.messages.shift(); },
+    e => { e[6].kind = 'transport.blocked'; }, e => { e[2].fields.opaqueChars = 52; },
+    e => { e[5].fields.instructions = hit; },
+  ]) {
+    const b = memoryTimeline();
+    mutate(b.events);
+    const a = diagnose(b);
+    assert.deepEqual(a.shifts.flatMap(s => s.retained), []);
+    assert.equal(a.anomalies.some(x => x.code === 'memory_change_with_history'), false);
+  }
+});
+
 test('identical history versions require a matching position and a complete prefix', () => {
   const b = sample([hit, hit, hit, hit]);
   const [u, v, budget, r] = b.events;

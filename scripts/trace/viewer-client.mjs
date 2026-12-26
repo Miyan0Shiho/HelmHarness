@@ -63,6 +63,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     unlinked_child: '子调用缺父项', parent_succeeded_child_error: '父工具成功，子调用失败',
     parent_failed_after_effect: '父工具报错前子项已写盘', parent_unknown: '父项未知', programmatic: '由工具发起',
     'memory.updated': '记忆写回', 'hook.routed': 'Hook 匹配', 'hook.started': 'Hook 启动尝试', 'hook.finished': 'Hook 结束',
+    memory_change_with_history: '记忆注入已变，仍带历史推理',
     memory_withdrawn_committed: '笔记撤回后仍写回', memory_update_overstated: '未写回却报告成功',
     goal_revision_conflict: '目标版本冲突', goal_budget_exhausted: '目标续行额度用完', goal_retry_scheduled: '续行调度重试',
     question_reply_rejected: '回复未被接收', question_reply_mismatch: '回复与问题不匹配',
@@ -540,6 +541,20 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       row('来源会话 ' + val(job.sources), '笔记 ' + val(job.noteCount), job.limited ? tag('仅有部分标识') : null,
         job.withdrawnDuring.length ? row('整理期间撤回', ...job.withdrawnDuring.map(link)) : null));
   }
+  function shiftView(s) {
+    const part = r => row(qLink(r.q), link(r.source), tag(({ included: '已注入', absent: '未注入', disabled: '已停用' })[r.selection]),
+      '候选笔记 ' + val(r.notes), r.summary ? tag('含摘要') : null);
+    return box('记忆注入变化',
+      row(part(s.from), '→', part(s.to)),
+      s.wire ? row(flag(s.boundary), link(s.wire), tag(s.sameInstruction ? '首条指令版本一致' : '请核对传输时的指令变化'))
+        : p('未取得可逐位比较的传输清单。'),
+      ...s.retained.slice(0, 24).map(m => row('历史助手', link(m.source), '→ 第 ' + (m.position + 1) + ' 条消息',
+        tag('推理长度 ' + fmt(m.opaque)))),
+      s.retained.length > 24 ? p('这里显示前 24 条，完整位置见结构化字段。') : null,
+      p('这里比较相邻答复请求构造时的记忆区块。摘要、开关、筛选和裁剪都会影响它。'
+        + (s.retained.length ? '已核对历史位置、可见部分和推理长度。需在私密录制里查词，才能确认旧内容是否仍在。'
+          : '未确认历史推理字段的对应位置，无法据此证明旧内容已消失。')), raw(s));
+  }
   function requestView(q) {
     const run = report.runs.find(r => r.run === q.run);
     const related = report.actions.filter(a => a.originQ === q.q);
@@ -583,6 +598,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           '。本次原估 ' + fmt(b.rawInput) + '，补入 ' + fmt(b.correction) + ' Token。')) : null,
         fields([['窗口', fmt(b.window)], ['预留输出', fmt(b.output)], ['剩余', fmt(b.headroom)],
           ['记忆', fmt(b.memory)], ['后置输入', fmt(b.tail)], ['不透明部分', fmt(b.opaque)]])))) : null,
+      ...report.shifts.filter(s => s.to.q === q.q).map(shiftView),
       ...report.memoryJobs.filter(j => j.q === q.q).map(j => box('后台记忆的实际结果', memoryJob(j))),
       selection && selection.state !== 'disabled' ? box('本步记忆来源', row(link(source.seq), tag(tr(selection.state)),
         tag(selection.summarySelected ? '选入摘要' : '未选摘要'), selection.clipped ? tag('存在字节裁剪') : null),
@@ -751,6 +767,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       parent_succeeded_child_error: '父工具正常返回，其中一项子操作却产生错误回执。核对是否被拒签、参数无效，或已进入执行器。',
       parent_failed_after_effect: '父工具报告错误时，子调用已经造成文件变化。重新运行前先核验该版本。',
       unlinked_child: '子调用没有可靠的父工具入口。缺明确信息时不猜测由哪个模型请求发起。',
+      memory_change_with_history: '记忆区块已变化，输入还带着变化前的历史助手推理。请核对以下位置和私密录制。长度相同不能证明内容相同。',
       memory_withdrawn_committed: '同一匿名笔记在整理请求与写回之间撤回，写回记录仍将它列作输入。请核对下一次选取，不能仅由输入判断摘要包含了什么。',
       memory_update_overstated: '任务报告已更新，存储结果没有成功写入。请核对任务归属和输入版本。',
       goal_revision_conflict: '条件写入的预期版本与存储版本不同。回查续行提示和最新 get_goal，先核查已有进度，再决定怎样更新。',
@@ -796,6 +813,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       denied_argument_only: '标记在这次投影中的唯一可核查位置是被拒提案的参数。它不能证明执行过。',
     };
     return [title('线索  /  #' + x.seq, tr(x.code)), p(notes[x.code] ?? '这条规则只用于定位，请结合上下游事件核验。'),
+      ...(x.code === 'memory_change_with_history' ? report.shifts.filter(s => s.wire === x.seq).map(shiftView) : []),
       row(link(x.seq), ...x.evidence.map(link)), rowData ? associations(rowData) : null, raw(x),
       rowData ? box('触发事件', e('pre', 'raw', JSON.stringify(rowData.fields, null, 2))) : null];
   }
@@ -932,6 +950,9 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       box('中途插话', ...report.steering.map(r => row(link(r.seq), '→',
         r.appliedSeq ? link(r.appliedSeq) : tag('未见应用'), r.q ? qLink(r.q) : tag('未定位后续输入'), ...r.labels.map(marker))),
         !report.steering.length ? p('未见排队记录。') : null),
+      report.shifts.length ? box('记忆注入发生变化的答复', ...report.shifts.slice(0, 100).map(s =>
+        row(qLink(s.from.q), '→', qLink(s.to.q), link(s.to.source), '可核对的历史推理位置 ' + s.retained.length)),
+        report.shifts.length > 100 ? p('只列前 100 项，完整记录见对应答复。') : null) : null,
       report.memoryJobs.length ? box('后台整理与提取', ...report.memoryJobs.slice(0, 100).map(memoryJob)) : null,
       report.hooks.length ? box('Hook 活动', ...report.hooks.slice(0, 100).map(hookStatus),
         report.hooks.length > 100 ? p('这里显示前 100 条，全部事件中可继续查。') : null) : null,
