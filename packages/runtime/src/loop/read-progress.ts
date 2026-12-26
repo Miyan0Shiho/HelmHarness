@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { JsonValue } from '../domain/json.js';
 import { WriteChecks, type WriteStamp } from './write-checks.js';
 import type { ToolCall, ToolMessage } from '../domain/messages.js';
-import type { ToolExecutionContext } from '../ports/tools.js';
+import type { PreparedToolCall, ToolExecutionContext } from '../ports/tools.js';
 import { readSnapshot, type ReadSnapshot } from './read-receipt.js';
 
 export type ReadPolicy = 'off' | 'guide' | 'guard';
@@ -30,8 +30,8 @@ export class ReadBatch {
 
   constructor(private readonly checks?: WriteChecks) {}
 
-  executing(call: ToolCall, effectiveInput: JsonValue): void {
-    try { this.checks?.start(call, effectiveInput); }
+  executing(call: ToolCall, effectiveInput: JsonValue, adapter?: PreparedToolCall): void {
+    try { this.checks?.start(call, effectiveInput, adapter?.backslashSeparates === true); }
     catch { this.uncertain = true; }
   }
 

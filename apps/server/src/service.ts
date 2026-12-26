@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { isNativeError } from 'node:util/types';
 import { dirname, join, resolve } from 'node:path';
 import { DEEPSEEK_MODELS, findDeepSeekModelSpec, type TraceBundle, type TraceQuery } from '@helmharness/contracts';
 import {
@@ -262,6 +263,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       if (!view.hasApiKey) return null;
       const credentials = settings.credentials();
       return providerMemoryModel(createDeepSeekProvider({
+        legacyErrorBrand: isNativeError,
         apiKey: credentials.apiKey,
         baseURL: credentials.provider.baseUrl,
         reasoningEffort: credentials.provider.reasoningEffort,
@@ -494,6 +496,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ?? (() => {
         const credentials = settings.credentials();
         return createDeepSeekProvider({
+          legacyErrorBrand: isNativeError,
           apiKey: credentials.apiKey, baseURL: credentials.provider.baseUrl,
           reasoningEffort: credentials.provider.reasoningEffort,
           maxOutputTokens: credentials.provider.maxOutputTokens,

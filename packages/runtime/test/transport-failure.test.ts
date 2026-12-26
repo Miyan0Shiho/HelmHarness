@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { checkedFailureKind, classifyTransportFailure } from '../src/ports/transport-failure.js';
+import { isNativeError } from 'node:util/types';
+import { runInNewContext } from 'node:vm';
+import { checkedFailureKind, classifyTransportFailure as classify } from '../src/ports/transport-failure.js';
+
+const classifyTransportFailure = (value: unknown, aborted: boolean) => classify(value, aborted, isNativeError);
 
 const coded = (code: unknown) => Object.assign(new Error('PRIVATE-MESSAGE'), { code });
 const wrap = (cause: unknown) => new TypeError('PRIVATE-FETCH-ERROR', { cause });
@@ -31,6 +35,19 @@ describe('transport failure evidence', () => {
     expect(classifyTransportFailure(nested, false)).toBe('reset');
     expect(classifyTransportFailure(nested, true)).toBe('cancelled');
     expect(classifyTransportFailure(coded('UND_ERR_SOCKET'), false)).toBe('unknown');
+  });
+
+  it('uses a real error brand across realms and never walks a lookalike or proxy', () => {
+    const other = runInNewContext("Object.assign(new Error(), {code:'ECONNRESET'})") as unknown;
+    expect(classifyTransportFailure(other, false)).toBe('reset');
+    expect(classify(other, false)).toBe('isError' in Error ? 'reset' : 'unknown');
+    const trap = vi.fn(() => { throw new Error('must not enter proxy'); });
+    for (const value of [
+      Object.assign(Object.create(Error.prototype) as object, { code:'ECONNRESET' }),
+      new Proxy(coded('ECONNRESET'), { get:trap, getPrototypeOf:trap, getOwnPropertyDescriptor:trap }),
+      { code:'ECONNRESET', [Symbol.toStringTag]:'Error' },
+    ]) expect(classifyTransportFailure(value, false)).toBe('unknown');
+    expect(trap).not.toHaveBeenCalled();
   });
 
   it('ignores accessors, forged errors, sensitive strings, cycles and coercions', () => {

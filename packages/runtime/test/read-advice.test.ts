@@ -52,6 +52,26 @@ describe('evidence advice independent of repeat protection', () => {
     expect(g.stalled).toBe(false);
   });
 
+  it('uses the writer adapter separator for submitted names, independent of the runtime OS', () => {
+    const windows = '.\\relative\\daily.txt';
+    const check = (path: string, backslashSeparates?: boolean) => {
+      const g = new ReadProgress('guard');
+      const batch = g.batch();
+      const input = { path, content: contents };
+      const call = toolCall('local', 'write_file', input);
+      batch.executing(call, input, backslashSeparates === undefined ? undefined : { call, input, backslashSeparates });
+      batch.delivered(call, { role: 'tool', toolCallId: call.id, content: 'ok', isError: false }, 2);
+      g.accept(batch, 1);
+      return read(g)?.decision.readbacks;
+    };
+    expect(check(windows, true)).toEqual([[7, 2]]);
+    expect(check(windows, false)).toBeUndefined();
+    expect(check(windows)).toBeUndefined();
+    expect(check('..\\relative\\daily.txt', true)).toBeUndefined();
+    expect(check('C:\\relative\\daily.txt', true)).toBeUndefined();
+    expect(check('./' + target, false)).toEqual([[7, 2]]);
+  });
+
   it('does not certify a proposal, rejection, conflicting write, changed version or untrusted read', () => {
     for (const setup of ['failed', 'unknown', 'ambiguous', 'steering', 'legacy'] as const) {
       const g = new ReadProgress('guard', setup !== 'legacy');

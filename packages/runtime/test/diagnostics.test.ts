@@ -1,3 +1,4 @@
+import { isNativeError } from 'node:util/types';
 import { describe, expect, it, vi } from 'vitest';
 import type { TraceFields, TraceKind } from '@helmharness/contracts';
 import type { DiagnosticPort, EvidenceEncoder, TraceScope } from '../src/diagnostics.js';
@@ -37,7 +38,8 @@ function response(...chunks: unknown[]) {
   return new Response(stream, { headers: { 'Content-Type': 'text/event-stream', 'x-sensitive': 'PRIVATE-HEADER' } });
 }
 function fake(fetch: typeof globalThis.fetch, config: { maxRetries?: number; maxRequestBytes?: number } = {}) {
-  return createDeepSeekProvider({ apiKey: 'PRIVATE-SECRET', baseURL: 'http://invalid.example/v1', fetch, ...config });
+  return createDeepSeekProvider({ apiKey: 'PRIVATE-SECRET', baseURL: 'http://invalid.example/v1',
+    fetch, legacyErrorBrand: isNativeError, ...config });
 }
 const normal = [contentChunk('hello'), finishChunk('stop'), usageChunk(100, 23)];
 const half = [

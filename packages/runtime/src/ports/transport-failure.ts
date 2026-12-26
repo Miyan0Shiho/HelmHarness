@@ -1,4 +1,7 @@
-import { isNativeError } from 'node:util/types';
+/** Hosts running without the native Error.isError intrinsic may supply
+ * their equivalent built-in brand check. Never infer it from the prototype. */
+export type ErrorBrand = (value: unknown) => value is Error;
+const errorBrand = (Error as ErrorConstructor & { isError?: ErrorBrand }).isError;
 
 const kinds = ['dns', 'reset', 'refused', 'timeout', 'tls', 'cancelled', 'unknown'] as const;
 export type TransportFailureKind = typeof kinds[number];
@@ -59,9 +62,13 @@ function dataField(error: Error, name: 'code' | 'cause'): unknown {
 
 /** Inspect at most the thrown Error and three Error causes. No coercion,
  * inherited properties, accessors, message parsing or exception retention. */
-export function classifyTransportFailure(error: unknown, callerAborted: boolean): TransportFailureKind {
+export function classifyTransportFailure(
+  error: unknown, callerAborted: boolean, legacyBrand?: ErrorBrand,
+): TransportFailureKind {
   if (callerAborted === true) return 'cancelled';
   try {
+    const isNativeError = errorBrand ?? legacyBrand;
+    if (typeof isNativeError !== 'function') return 'unknown';
     const seen = new Set<Error>();
     let current = error;
     for (let depth = 0; depth < 4 && isNativeError(current) && !seen.has(current); depth++) {

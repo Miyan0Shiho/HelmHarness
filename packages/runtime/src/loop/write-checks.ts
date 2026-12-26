@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { sep } from 'node:path';
 import { estimateMessagesTokens } from '../internal/estimate.js';
 import type { JsonValue } from '../domain/json.js';
 import type { ToolCall, ToolMessage } from '../domain/messages.js';
@@ -30,7 +29,7 @@ const safeLabel = (s: string) => s.length <= 96 && s.split(/[\\/]/u)
   .every(component => /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(component));
 
 const sha = (content: string) => createHash('sha256').update(content).digest('hex');
-const key = (path: string) => path.split(sep).join('/').replace(/^\.\//, '');
+const key = (path: string) => path.replace(/^\.\//, '');
 
 /**
  * Advisory only. A matching full receipt corroborates a reported write's
@@ -41,12 +40,12 @@ export class WriteChecks {
   private readonly submitted = new WeakMap<ToolCall, Stamp>();
   private readonly waiting = new Map<string, TrackedWrite>();
 
-  start(call: ToolCall, input: JsonValue): void {
+  start(call: ToolCall, input: JsonValue, backslashSeparates: boolean): void {
     if (call.name !== 'write_file' || !input || typeof input !== 'object' || Array.isArray(input)) return;
     const { path, content } = input as Record<string, unknown>;
     if (typeof path !== 'string' || !path || path.length > 512 || typeof content !== 'string'
         || !content || content.length > 65_536 || /[\0\r\n]/.test(path)) return;
-    const name = key(path);
+    const name = key(backslashSeparates ? path.replaceAll('\\', '/') : path);
     if (!name || /^(\/|[a-z]:)/i.test(name) || name.split('/').some(p => !p || p === '..' || p === '.')) return;
     this.submitted.set(call, { path: name, version: sha(content) });
   }

@@ -15,7 +15,7 @@ import type {
 } from '../domain/messages.js';
 import { base64DecodedBytes, renderToolContentText } from '../domain/tool-content.js';
 import type { ProtocolIssue, TransportObserver } from '../diagnostics.js';
-import { classifyTransportFailure } from '../ports/transport-failure.js';
+import { classifyTransportFailure, type ErrorBrand } from '../ports/transport-failure.js';
 import { ProviderError, isAbortError } from '../domain/errors.js';
 import { assertAssistantMessage } from '../domain/assistant-turn.js';
 import {
@@ -48,6 +48,8 @@ export interface DeepSeekProviderConfig {
   readonly maxRetries?: number;
   /** Per-client transport for isolated hosts and wire-level tests. */
   readonly fetch?: typeof globalThis.fetch;
+  /** Trusted host brand check, only used for diagnostics if Error.isError is absent. */
+  readonly legacyErrorBrand?: ErrorBrand;
   readonly timeoutMs?: number;
   /** Explicit thinking effort; defaults to "low" instead of the provider's "high". */
   readonly reasoningEffort?: DeepSeekReasoningEffort;
@@ -76,6 +78,7 @@ const ConfigSchema = z.object({
   apiKey: z.string().min(1),
   baseURL: z.url(),
   maxRetries: z.number().int().min(0).optional(),
+  legacyErrorBrand: z.custom<ErrorBrand>(value => typeof value === 'function').optional(),
   fetch: z.custom<typeof globalThis.fetch>(value => typeof value === 'function').optional(),
   timeoutMs: z.number().int().positive().optional(),
   reasoningEffort: ReasoningEffortSchema.optional(),
@@ -224,7 +227,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
               // The SDK also aborts its own signal on deadline. Keep that bit
               // separate from an explicit cancellation by the caller.
               try {
-                observer.failed(init?.signal?.aborted === true, classifyTransportFailure(error, options.signal.aborted));
+                observer.failed(init?.signal?.aborted === true, classifyTransportFailure(error, options.signal.aborted, parsedConfig.legacyErrorBrand));
               } catch { /* A broken observer cannot replace the fetch rejection. */ }
               throw error;
             }

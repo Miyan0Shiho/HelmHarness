@@ -17,6 +17,10 @@ export interface ToolDefinition {
 
 export interface PreparedToolCall {
   readonly call: ToolCall;
+  /** Local file adapter hint. Backslashes in submitted paths are literal
+   * characters unless the adapter resolves them as separators. Read snapshots
+   * always use '/' between path components. Not part of the model input. */
+  readonly backslashSeparates?: boolean;
   /** Parsed and schema-validated arguments passed to the executor. */
   readonly input: JsonValue;
 }

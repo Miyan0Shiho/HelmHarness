@@ -36,7 +36,15 @@ try {
     async *stream(request) {
       const step = calls++;
       if (step > 0) {
-        const last = request.messages.at(-1);
+        // A verified full read after a successful write adds a transient
+        // reminder to this request only. Do not confuse it with a receipt.
+        const firstCheck = step === 2;
+        const tail = request.messages.at(-1);
+        if (firstCheck) {
+          assert.ok(tail?.role === 'system');
+          assert.match(tail.content, /full read matched the bytes/u);
+        }
+        const last = request.messages.at(firstCheck ? -2 : -1);
         assert.ok(last?.role === 'tool');
         assert.equal(last.toolCallId, 'action' + step);
         replies.push(last.content);

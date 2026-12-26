@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
+import { isNativeError } from 'node:util/types';
 import {
   createDeepSeekProvider, ProviderError, type ProviderErrorCode, type FinishReason, type Provider, type TokenUsage, type TransportObserver,
 } from '../../packages/runtime/dist/index.js';
@@ -258,6 +259,7 @@ export function guardedProvider(options: {
     id: 'deepseek-chat-completions',
     async *stream(request, opts) {
       const provider = createDeepSeekProvider({
+        legacyErrorBrand: isNativeError,
         apiKey: 'verification-transport', baseURL: origin, reasoningEffort: 'low', maxRetries: 0,
         maxOutputTokens: budget.profile.outputTokens, timeoutMs: budget.profile.timeoutMs, fetch: transportFor(opts.observer),
       });

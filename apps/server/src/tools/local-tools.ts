@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, closeSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { z } from 'zod';
 import type {
   JsonObject,
@@ -699,7 +699,7 @@ export class LocalToolRegistry implements ToolRegistry {
         this.#prepared.set(call.id, {
           tool: 'write_file', source: parsed.path, canonical, content: parsed.content,
         });
-        return { call, input: { path: parsed.path, content: parsed.content } };
+        return { call, input: { path: parsed.path, content: parsed.content }, backslashSeparates: sep === '\\' };
       }
       case 'shell': {
         const parsed = parseToolInput(ShellInput, 'shell', input);

@@ -1576,7 +1576,7 @@ export class AgentRuntime {
       const childAbort = new AbortController();
       const children = new Set<Promise<ToolResult>>();
       timing.start(prepared, effectiveInput, approvalId, batch);
-      reads?.executing(item.call, effectiveInput);
+      reads?.executing(item.call, effectiveInput, prepared);
       const onRead = timing.fileRead(item.call);
       if (reads && approvalId !== null && item.call.name !== 'write_file') {
         reads.uncertain = true;
