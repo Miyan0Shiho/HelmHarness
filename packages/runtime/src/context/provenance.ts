@@ -11,7 +11,7 @@ import type { RecentReads } from './recent-reads.js';
 import type { ReadDecision } from '../loop/read-progress.js';
 import type { Recall } from './read-evidence.js';
 import type { ReadLocations } from './read-locations.js';
-import type { ActiveRequest } from './active-request.js';
+import type { ActiveRequest, closingReminder } from './active-request.js';
 import type { Calibration } from './input-calibration.js';
 import type { SummarySegment } from './summary-budget.js';
 
@@ -80,7 +80,7 @@ export function noteBudget(
   history: readonly HistoryMessage[], checkpoint: CompactionCheckpoint | null, tail: readonly ModelMessage[],
   settings: { includeAllReasoning: boolean; imageTokensPerImage: number; memoryTokens: number },
   calibration?: Calibration | null, current?: ActiveRequest, recent?: RecentReads,
-  reads?: { decision: ReadDecision; guide?: string }, recall?: Recall,
+  reads?: { decision: ReadDecision; guide?: string }, recall?: Recall, reminder?: ReturnType<typeof closingReminder>,
 ) {
   observe(port, scope, 'context.budget', (e) => {
     const cut = checkpoint?.cutIndex ?? 0;
@@ -121,6 +121,8 @@ export function noteBudget(
           base: e.ref(recall.anchor.original.content), projected: e.ref(recall.anchor.projected.content),
           start: recall.anchor.original.content.length, end: recall.anchor.projected.content.length } } : {}),
       } } : {}),
+      ...(reminder ? { closingReminder: { state: reminder.state, tokens: reminder.tokens,
+        ...(reminder.message ? { guide: e.ref(reminder.message.content) } : {}) } } : {}),
       ...(current?.reportGuide ? { reportGuide: e.ref(current.reportGuide) } : {}),
       ...(current && current.state !== 'retained' ? { activeRequest: {
         start: current.start, state: current.state, limit: current.limit, tokens: current.tokens,

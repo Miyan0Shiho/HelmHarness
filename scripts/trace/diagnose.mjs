@@ -199,7 +199,9 @@ function inputSources(row, index) {
   const hookTail = fields(instructions).hookTail ?? [];
   const readGuide = budget.readProgress?.action === 'guide' && budget.readProgress.guide;
   const evidence = budget.readEvidence;
-  const guides = [[readGuide, 'read_progress_guide'], [evidence?.guide, 'source_guide']].filter(([id]) => id);
+  const guides = [[readGuide, 'read_progress_guide'], [evidence?.guide, 'source_guide'],
+    [budget.reportGuide && budget.closingReminder?.state === 'included' && budget.closingReminder.guide,
+      'closing_reminder']].filter(([id]) => id);
   const anchor = evidence?.state === 'lines' && evidence.anchor;
   // A projected receipt with attached source excerpts has its own version.
   // Preserve its source without calling it an exact journal message.
@@ -1621,6 +1623,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
       ...(v.readProgress ? { readProgress: v.readProgress } : {}),
       ...(v.readEvidence ? { readEvidence: v.readEvidence } : {}),
       ...(v.reportGuide ? { reportOnly: true } : {}),
+      ...(v.reportGuide && v.closingReminder ? { closingReminder: v.closingReminder } : {}),
       ...(v.activeRequest ? { active: { state: v.activeRequest.state, tokens: v.activeRequest.tokens,
         limit: v.activeRequest.limit, count: v.activeRequest.positions?.length } } : {}),
       ...(v.calibration ? { correction: v.calibration.correction, rawInput: v.calibration.rawInput,

@@ -200,8 +200,12 @@ describe('read-only convergence in a real runtime', () => {
     expect(requests).toHaveLength(7);
     expect(tools.executions).toHaveLength(6);
     expect(requests.map(r => r.tools.length)).toEqual([2,2,2,2,2,2,0]);
-    expect(requests.map(r => r.messages.filter(m => m.role === 'system').length)).toEqual([0,0,0,1,1,1,1]);
+    expect(requests.map(r => r.messages.filter(m => m.role === 'system').length)).toEqual([0,0,0,1,1,1,2]);
     expect(requests.at(-1)?.messages[0]?.content).toContain('verification gaps');
+    expect(requests.at(-1)?.messages.at(-2)?.role).toBe('tool');
+    expect(requests.at(-1)?.messages.at(-1)?.content).toContain('Tools are closed');
+    expect(rows[6]?.['closingReminder']).toMatchObject({ state:'included', tokens:expect.any(Number) });
+    expect(JSON.stringify(rows)).not.toContain('Tools are closed');
     expect(JSON.stringify(rows)).not.toMatch(/internal\.txt|requested|aaa{20}|unchanged/);
     expect(rows[3]?.['readProgress']).toMatchObject({ action: 'guide', consecutive: 2, pairs: [[6, 4, 4]] });
     expect(rows[6]?.['readProgress']).toMatchObject({ action: 'handoff', consecutive: 5, guided: 3 });

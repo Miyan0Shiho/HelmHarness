@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { closingReminder } from '../src/context/active-request.js';
 import { ProviderError, RuntimeError } from '../src/domain/errors.js';
 import type { HistoryMessage } from '../src/domain/messages.js';
 import { DEFAULT_RUNTIME_CONFIG, createRuntime, type RuntimeConfigOverrides } from '../src/runtime.js';
@@ -104,6 +105,8 @@ describe('optional last-step handoff', () => {
     const guide = request.messages.filter(m => m.role === 'system' && m.content.includes('last available response'));
     expect(guide).toHaveLength(1);
     expect(guide[0]?.content.includes('Do not repeat')).toBe(large);
+    expect(request.messages.at(-1)?.content.includes('Tools are closed')).toBe(!large);
+    expect(JSON.stringify(store.messagesOf('s1'))).not.toContain('End of recorded actions');
     expect(store.messagesOf('s1')).toHaveLength(4);
     expect(store.messagesOf('s1').at(-1)?.content).toContain('unverified');
     expect(store.eventsOfType('message.assistant').at(-1)?.budget?.toolTokens).toBe(0);
@@ -111,6 +114,22 @@ describe('optional last-step handoff', () => {
     expect((await next.done).status).toBe('completed');
     expect(provider.requests.at(-1)?.tools).toHaveLength(1);
     expect(JSON.stringify(provider.requests.at(-1))).not.toContain('last available response');
+  });
+
+  it('keeps the original projection without the optional closing reminder on replay or with no room', async () => {
+    const reminder = closingReminder(10_000);
+    expect(reminder.state).toBe('included');
+    expect(closingReminder(reminder.tokens + 31)).toEqual({ state:'no_room', tokens:0 });
+    expect(closingReminder(reminder.tokens + 32)).toEqual(reminder);
+    const { runtime, tools, provider } = setup({ ...config, remindAfterTools:false }, {
+      main:i => !i ? read() : assistantText('Only the log was inspected.'),
+    });
+    tools.add('read_file', { run:() => ({ content:'receipt', isError:false }) });
+    expect((await (await runtime.submit(submit)).done).error?.code).toBe('TOOL_LOOP_LIMIT');
+    const req = provider.requests.at(-1)!;
+    expect(req.messages.at(-1)?.role).toBe('tool');
+    expect(req.messages[0]?.content).toContain('last available response');
+    expect(req.tools).toEqual([]);
   });
 
   it('closes unsolicited proposals with error receipts and never prepares a second operation', async () => {

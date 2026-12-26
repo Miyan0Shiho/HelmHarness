@@ -253,6 +253,8 @@ export async function runStudy(plan, directory, gate) {
             ? 'record' : 'guided', ...plan.compaction },
           // Explicit legacy replays must retain their original read policy.
           readLoopPolicy: plan.readLoopPolicy ?? (legacyToolHints || legacyReadHeader ? 'off' : 'guard'),
+          // Older snapshots predate the optional terminal message after tool receipts.
+          remindAfterTools: plan.remindAfterTools === true,
           contextualReadAdvice: plan.adviceFromPhase != null && phase >= plan.adviceFromPhase,
           // Preserve historical study templates unless a new treatment is selected.
           contextEvidence: plan.evidenceFromPhase != null ? (phase >= plan.evidenceFromPhase ? 'recover' : 'off')

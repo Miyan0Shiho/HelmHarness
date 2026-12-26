@@ -307,6 +307,32 @@ test('a reserved step delivers the handoff but the journal, request and report r
   assert.equal(report.budgets.at(-1).action,'fits');
 });
 
+test('a tool-free handoff includes a measured closing boundary after the last tool, never a fake user turn', async t => {
+  const plan = corePlan(), dir = join(temp(t),'closing');
+  plan.remindAfterTools = true;
+  plan.stages[0].reportAtStep = 2;
+  const run = await runStudy(plan,dir,offlineGate(plan));
+  assert.equal(run.calls,2);
+  assert.equal(run.phases[0].error,'TOOL_LOOP_LIMIT');
+  const wire = JSON.parse(readFileSync(join(dir,'local-only','input-2.json'),'utf8')).body;
+  assert.equal(wire.tools,undefined);
+  assert.deepEqual(wire.messages.map(m => m.role), ['system','system','user','assistant','tool','system']);
+  assert.equal(wire.messages[1].content,reportNotice);
+  assert.match(wire.messages.at(-1).content,/Do not output a tool call/);
+  const { data } = reviewFrame(dir);
+  const report = diagnose(data);
+  const budget = report.budgets.at(-1);
+  assert.equal(budget.closingReminder.state,'included');
+  assert.equal(budget.tail, budget.closingReminder.tokens);
+  assert.ok(budget.tail > 0);
+  assert.equal(report.requests.at(-1).inputs.at(-1).kind,'closing_reminder');
+  assert.equal(report.requests.at(-1).inputs.at(-2).kind,'journal_position');
+  assert(!JSON.stringify(data).includes('End of recorded actions'));
+  const e = data.events.find(e => e.kind === 'context.budget' && e.fields.closingReminder);
+  e.fields.closingReminder.guide = e.fields.reportGuide;
+  assert.equal(diagnose(data).requests.at(-1).inputs.at(-1).kind,'unknown');
+});
+
 test('the visible catalog follows stage permissions and a forbidden proposal gets no effect', async t => {
   const plan = custodyPlan(), dir = join(temp(t),'local');
   const target = 'mid.json';
