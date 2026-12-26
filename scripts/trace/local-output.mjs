@@ -11,9 +11,10 @@ function requireTrue(ok) { if (!ok) throw Error('INVALID_LOCAL_OUTPUT'); }
 
 // No auto-discovery, global setting, command line credential or fallback to the standard log.
 // The launcher passes a grant. Keep the original sealed-only format for isolated evaluation fixtures.
-export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved, onStarted, includeInputs = false, grant }) {
+export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved, onStarted, includeInputs = false, includeToolIds = false, grant }) {
   requireTrue(typeof sessionId === 'string' && sessionId.length && Number.isSafeInteger(expiresAt)
     && expiresAt > Date.now() && typeof onError === 'function' && typeof includeInputs === 'boolean'
+    && typeof includeToolIds === 'boolean' && (!grant || !includeToolIds || includeInputs)
     && (!grant || (grant.inputs === includeInputs && grant.expiresAt === expiresAt)));
   mkdirSync(directory, { mode: 0o700 });
   const active = new Set();
@@ -40,7 +41,7 @@ export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved
         }
         let fd, timer, drain, lastAt = start, size = 0, buffer = [], chars = 0, state = 'interrupted';
         const hash = createHash('sha256');
-        const channels = new Set();
+        const channels = new Set(), bindings = new Map();
         function warn(reason) {
           try { onError(reason); } catch {} // never affect the original provider outcome
         }
@@ -109,7 +110,7 @@ export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved
               && typeof part[3] === 'string');
           } else requireTrue(typeof part[1] === 'string');
           buffer.push(part);
-          chars += part[0] === 'tool' ? (part[2]?.length ?? 0) + part[3].length : part[1].length;
+          chars += part[0] === 'tool' ? (part[2]?.length ?? 0) + part[3].length + (part[4]?.length ?? 0) : part[1].length;
           // Persist the first sign of every channel alongside runtime provider.progress.
           if (!channels.has(part[0]) || buffer.length >= 64 || chars >= 16 * 1024 || expiresAt - Date.now() < 1000) {
             channels.add(part[0]);
@@ -125,6 +126,7 @@ export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved
           active.add(stop);
           timer = setTimeout(() => stop('expired'), Math.max(1, expiresAt - Date.now())).unref();
           write({ format: grant ? recordingFormat : format, attemptId: key.attemptId, purpose: key.purpose, ...(includeInputs ? { inputs: true } : {}),
+            ...(includeToolIds ? { toolIds: true } : {}),
             ...(grant ? { recording: grant.id, start } : {}) }, true);
           try { onStarted?.(); } catch { /* only requests an optional metadata watermark */ }
         } catch { finish('open'); }
@@ -154,7 +156,17 @@ export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved
                 else if (event.type === 'reasoning') push(['reasoning_content', event.delta]);
                 else if (event.type === 'content') push(['content', event.delta]);
                 else if (event.type === 'tool_call_delta') {
-                  push(['tool', event.index, event.name ?? null, event.argumentsDelta ?? '']);
+                  const item = ['tool', event.index, event.name ?? null, event.argumentsDelta ?? ''];
+                  if (includeToolIds && event.id != null) {
+                    const prior = bindings.get(event.index);
+                    requireTrue(typeof event.id === 'string' && /^[\x21-\x7e]{1,512}$/.test(event.id)
+                      && (prior === undefined || prior === event.id));
+                    if (prior === undefined) {
+                      bindings.set(event.index, event.id);
+                      item.push(event.id);
+                    }
+                  }
+                  push(item);
                 }
               } catch { finish('write'); }
             }

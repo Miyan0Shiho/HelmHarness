@@ -165,6 +165,7 @@ test('a newly created Web session can inspect an ask_user proposal while the app
     const [proposal] = Object.values(waiting.local);
     assert.equal(proposal.reasoning_content, 'WAITING-PRIVATE');
     assert.equal(proposal.tools[0].name, 'ask_user');
+    assert.equal(proposal.tools[0].id, 'fixture-question');
     assert.match(proposal.tools[0].arguments, /WHICH-PRIVATE-ITEM/);
     assert.equal(proposal.inputs[0].source, 'sdk');
     app.service.questions.resolve(question.questionId,

@@ -25,7 +25,7 @@ export function recording({ sessionId, minutes = 60, log = console.error, includ
       directory = join(parent, 'private-review-' + randomUUID());
       latest = join(directory, 'private.html');
       grant = recordingGrant(directory, start, expiresAt, includeInputs);
-      wrap = localOutputs({ directory, sessionId, expiresAt, includeInputs, grant, onSaved: () => changed(), onStarted: () => started(),
+      wrap = localOutputs({ directory, sessionId, expiresAt, includeInputs, includeToolIds: includeInputs, grant, onSaved: () => changed(), onStarted: () => started(),
         onError(reason) {
           changed();
           log('本机采集未完成，原有应用继续运行。原因 ' + reason);
@@ -33,7 +33,7 @@ export function recording({ sessionId, minutes = 60, log = console.error, includ
       });
       grant.init();
       log('仅此会话的 DeepSeek 返回原文和工具参数将以明文保存在本机，可能含私人文件内容。请勿分享。');
-      if (includeInputs) log('另存新请求的完整纯文本输入，包括系统指令、回执、工具定义与本次携带的历史内容，可能早于录制开始。');
+      if (includeInputs) log('另存响应工具调用 ID 和新请求的完整纯文本输入，包括系统指令、回执、工具定义与本次携带的历史内容，可能早于录制开始。');
       log('采集截止 ' + new Date(expiresAt).toISOString() + '。到期停止采集，文件不会自动删除。');
       log('首次调用收口后可打开，刷新查看后续记录 ' + latest);
       log('异常中断可导出同一会话的诊断记录，再运行 node scripts/trace/local-rebuild.mjs <诊断导出> "' + directory + '"');

@@ -102,6 +102,32 @@ test('admission, reservation, transfer and settlement keep distinct boundaries f
 const meta = { attemptId: 'a', cap: 8192, bytes: 64000 };
 const usage = { promptTokens: 20, completionTokens: 10, totalTokens: 30, cachedPromptTokens: 10 };
 const finished = { finishReason: 'stop', usage };
+test('immediate summarization does not force fabricated identifiers into a future branch', async t => {
+  const plan = { ...corePlan(), captureToolIds: true };
+  const dir = join(temp(t),'bindings');
+  const samples = [];
+  const mock = offlineGate(plan);
+  const result = await runStudy(plan, dir, { live: false, async send(...args) {
+    const response = await mock.send(...args);
+    const body = (await response.text()).replaceAll('offline-1-0','call-private-01');
+    const observed = observeSSE(new Response(body,{ headers: response.headers }));
+    samples.push(observed);
+    return observed.response;
+  } });
+  assert.equal(result.stopped, null);
+  const frame = reviewFrame(dir);
+  const end = frame.data.events.find(e => e.kind === 'provider.finished');
+  const local = join(dir,'local-only'), wire = samples[0].result();
+  assert.equal(frame.local[end.traceSeq].tools[0].id, 'call-private-01');
+  assert.ok(!JSON.stringify(frame.data).includes('call-private-01'));
+  assert.ok(!JSON.stringify(wire).includes('call-private-01'));
+  assert.ok(compareSSE(local, end, wire));
+  const replayed = replayResponse(local, end);
+  assert.ok((await replayed.text()).includes('call-private-01'));
+  wire.slots[0][3] = 'different';
+  assert.equal(compareSSE(local, end, wire), false);
+});
+
 test('the two existing evaluation profiles stay fixed, true comparison reserves are shared and fail closed', t => {
   assert.equal(new Budget('real_model', 1).profile.outputTokens, 512);
   assert.equal(new Budget('real_model', { workflows: 4 }).profile.bytes, 32000);

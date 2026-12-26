@@ -30,7 +30,8 @@ function parse(directory, end, grant, boundaries) {
   const hash = createHash('sha256'), tools = new Map(), inputs = [];
   let content = '', reasoning = '', key, last, seen = 0, prefix;
   const channels = () => ({ reasoning_content: reasoning, content,
-    tools: Array.from(tools.values(), ({ index, name, arguments: args }) => ({ index, name, arguments: args })) });
+    tools: Array.from(tools.values(), ({ index, name, arguments: args, id }) =>
+      ({ index, name, arguments: args, ...(id && !boundaries ? { id } : {}) })) });
   // Only exact cumulative checkpoints in this export may reveal a prefix.
   // A later event or a longer companion cannot move the selected waterline.
   const cuts = new Map();
@@ -53,12 +54,12 @@ function parse(directory, end, grant, boundaries) {
     if (!key) {
       key = row;
       requireTrue(key.attemptId === attemptId && key.purpose === purpose
-        && (key.inputs === undefined || key.inputs === true));
+        && (key.inputs === undefined || key.inputs === true) && (key.toolIds === undefined || key.toolIds === true));
       if (key.format === recordingFormat) {
         grant ??= readGrant(directory);
         expected ??= grant.attempts.get(attemptId);
         requireTrue(expected?.purpose === purpose && end.traceId === grant.traceId && key.recording === grant.id
-          && key.start === expected.start && !!key.inputs === grant.inputs);
+          && key.start === expected.start && !!key.inputs === grant.inputs && (!key.toolIds || grant.inputs));
         previous = key.start;
       } else requireTrue(!grant && key.format === format && key.recording === undefined && key.start === undefined);
       hash.update(line + '\n');
@@ -93,8 +94,13 @@ function parse(directory, end, grant, boundaries) {
       requireTrue(Array.isArray(part));
       const [kind, v, name, arg] = part;
       if (kind === 'tool') {
-        requireTrue(part.length === 4 && count(v) && (name === null || typeof name === 'string') && typeof arg === 'string');
+        requireTrue(count(v) && (name === null || typeof name === 'string') && typeof arg === 'string');
         const slot = tools.get(v) ?? { index: v, name, arguments: '', parts: 0 };
+        if (part.length !== 4) {
+          requireTrue(key.toolIds === true && part.length === 5 && typeof part[4] === 'string'
+            && /^[\x21-\x7e]{1,512}$/.test(part[4]) && slot.id === undefined);
+          slot.id = part[4];
+        }
         slot.name ??= name;
         slot.arguments += arg;
         slot.parts++;
@@ -122,6 +128,10 @@ function parse(directory, end, grant, boundaries) {
   if (last.reason) throw Error('LOCAL_' + last.reason.toUpperCase());
   requireTrue(typeof fields.validTerminal === 'boolean' && channelsMatch(fields, reasoning, content, tools)
     && (!fields.validTerminal || last.state === 'ended'));
+  if (key.toolIds && fields.validTerminal) {
+    const ids = [...tools.values()].map(t => t.id);
+    requireTrue(ids.every(Boolean) && new Set(ids).size === tools.size);
+  }
   if (key.inputs) requireTrue(inputs.length === fields.dispatches);
   return { state: last.state, ...channels(), ...(inputs.length ? { inputs } : {}) };
 }

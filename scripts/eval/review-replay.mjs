@@ -1,6 +1,7 @@
 /** Reconstitute a controlled study turn for the offline leg only. Not a raw SSE replay:
  * frame boundaries/timings differ. Validate the original three channels and tool order.
- * Tool IDs are recovered from the next model input, or explicitly local if none was sent. */
+ * Prefer privately captured protocol IDs. Older runs can recover them from a
+ * subsequent input. Otherwise use a local-only placeholder barred by the live gate. */
 import assert from 'node:assert/strict';
 import { readLocalOutput } from '../trace/local-output.mjs';
 
@@ -9,8 +10,9 @@ export function replayResponse(directory, end, nextMessages = []) {
   const { reasoning_content, content, tools } = readLocalOutput(directory, end);
   assert.ok(f.validTerminal && f.usage && ['stop', 'tool_calls', 'length'].includes(f.finish));
   assert.equal(tools.length > 0, f.finish === 'tool_calls');
+  const saved = tools.length && tools.every(t => t.id != null);
   const ids = nextMessages.findLast(m => m.role === 'assistant')?.toolCalls;
-  if (tools.length && ids) {
+  if (tools.length && ids && !saved) {
     assert.equal(ids.length, tools.length);
     assert.ok(ids.every((item, i) => item.name === tools[i].name && item.argumentsJson === tools[i].arguments));
   }
@@ -18,7 +20,7 @@ export function replayResponse(directory, end, nextMessages = []) {
     ...(reasoning_content ? { reasoning_content } : {}),
     ...(content ? { content } : {}),
     ...(tools.length ? { tool_calls: tools.map((s, i) => ({
-      index: s.index, id: ids?.[i]?.id ?? 'offline-' + end.traceSeq + '-' + i, type: 'function',
+      index: s.index, id: saved ? s.id : ids?.[i]?.id ?? 'offline-' + end.traceSeq + '-' + i, type: 'function',
       function: { name: s.name, arguments: s.arguments },
     })) } : {}),
   };

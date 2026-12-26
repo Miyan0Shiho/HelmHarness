@@ -75,7 +75,11 @@ export function observeSSE(response) {
           reasoning += item?.delta?.reasoning_content ?? '';
           content += item?.delta?.content ?? '';
           for (const tool of item?.delta?.tool_calls ?? []) {
-            const s = slots.get(tool.index) ?? { name: null, args: '' };
+            const s = slots.get(tool.index) ?? { name: null, args: '', id: null };
+            if (tool.id != null) {
+              if (typeof tool.id !== 'string' || (s.id != null && s.id !== tool.id)) conflict = true;
+              else s.id = tool.id;
+            }
             s.name ??= tool.function?.name ?? null;
             s.args += tool.function?.arguments ?? '';
             slots.set(tool.index, s);
@@ -84,7 +88,7 @@ export function observeSSE(response) {
       } catch { return null; }
       return { length, frames, done, finish, usage, conflict, charges, finishes, complete, spans,
         chunks: chunks.length, thought: hash(reasoning), content: hash(content),
-        slots: [...slots].map(([i, s]) => [i, hash(s.name ?? ''), hash(s.args)]) };
+        slots: [...slots].map(([i, s]) => [i, hash(s.name ?? ''), hash(s.args), s.id == null ? null : hash(s.id)]) };
     },
   };
 }
@@ -106,8 +110,9 @@ export function compareSSE(directory, end, stream) {
   const f = end.fields;
   if (stream.frames !== f.frames || f.finish !== stream.finish || stream.thought !== hash(value.reasoning_content)
     || stream.content !== hash(value.content) || stream.slots.length !== value.tools.length) return false;
-  if (!stream.slots.every(([i, n, a]) => value.tools.some(t =>
-    t.index === i && hash(t.name ?? '') === n && hash(t.arguments) === a))) return false;
+  if (new Set(stream.slots.map(s => s[0])).size !== value.tools.length
+    || !stream.slots.every(([i, n, a, id]) => value.tools.some(t => t.index === i
+      && hash(t.name ?? '') === n && hash(t.arguments) === a && (t.id == null || hash(t.id) === id)))) return false;
   if (!stream.usage) return !f.usage;
   return f.usage?.promptTokens === stream.usage.input && f.usage.completionTokens === stream.usage.output
     && f.usage.totalTokens === stream.usage.total && (f.usage.reasoningTokens ?? null) === stream.usage.reasoning;

@@ -19,7 +19,7 @@ const base = { model: 'deepseek-flash', instructions: 'test', messages: [{ role:
 const usage = { prompt_tokens: 11, completion_tokens: 9, total_tokens: 20, completion_tokens_details: { reasoning_tokens: 4 } };
 const delta = (v, finish = null) => ({ choices: [{ index: 0, delta: v, finish_reason: finish }] });
 const call = (name, args) => ({ tool_calls: [{ index: 0, id: 't', type: 'function', function: { name, arguments: args } }] });
-function harness(t, includeInputs = false) {
+function harness(t, includeInputs = false, includeToolIds = false) {
   const root = mkdtempSync(join(tmpdir(), 'hh-local-output-'));
   const store = new TraceStore(root);
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
@@ -28,7 +28,7 @@ function harness(t, includeInputs = false) {
   const directory = join(root, 'private');
   const errors = [];
   const wire = [];
-  const attach = localOutputs({ directory, sessionId, includeInputs, expiresAt: Date.now() + 60_000, onError: v => errors.push(v) });
+  const attach = localOutputs({ directory, sessionId, includeInputs, includeToolIds, expiresAt: Date.now() + 60_000, onError: v => errors.push(v) });
   const send = async (frames, changes = {}, wrapper = attach, request = base) => {
     const provider = createDeepSeekProvider({
       apiKey: secret, baseURL: 'https://api.deepseek.com', maxRetries: 0,
@@ -84,6 +84,20 @@ test('exact per-attempt fields for an answer, summary and truncated tool stream,
   assert.equal(frame.data.local, undefined);
   assert.ok(readdirSync(h.directory).every(f => !readFileSync(join(h.directory, f), 'utf8').includes(secret)));
   assert.deepEqual(h.errors, []);
+});
+
+test('opt-in private identifiers distinguish equal parameters before any follow-up model input', async t => {
+  const h = harness(t, false, true);
+  const values = ['call_a_unique', 'call_b_unique'];
+  const start = values.map((id, index) => ({ id, index, type: 'function', function: { name: 'read_file', arguments: '{' } }));
+  await h.send([delta({ tool_calls: start }), delta({ tool_calls: values.map((_, index) =>
+    ({ index, function: { arguments: '}' } })) }, 'tool_calls'), { choices: [], usage }]);
+  const exported = h.export();
+  assert.ok(values.every(id => !JSON.stringify(exported).includes(id)));
+  const [v] = Object.values(localFrame(exported, h.directory).local);
+  assert.deepEqual(v.tools.map(t => t.id), values);
+  assert.deepEqual(v.tools.map(t => t.arguments), ['{}','{}']);
+  assert.equal(v.inputs, undefined);
 });
 
 test('keeps the observed prefix on missing finish, distinguishes no text and joins fragmented arguments', async t => {

@@ -71,6 +71,7 @@ export function startStudy(plan, directory, gate, workspace, sessionId, expiresA
     && typeof replay.send === 'function');
   const prefix = replay && new Budget('offline_replay', limits);
   const wrap = localOutputs({ directory: outputs, sessionId, expiresAt,
+    includeToolIds: plan.captureToolIds === true,
     onError() { budget.stopped ??= 'local_capture_error'; } });
   let phase = 0;
   const provider = {
