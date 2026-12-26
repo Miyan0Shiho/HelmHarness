@@ -141,8 +141,10 @@ export function prepareWrites(db: TraceDatabase) {
     packed: db.prepare('INSERT INTO packed_observations(seq, expanded, body) VALUES(?,?,?)'),
     detail: db.prepare(`INSERT INTO evidence(trace,version,expires,body,last_seq,bytes)
       VALUES(?,?,?,?,?,?) ON CONFLICT(trace,version) DO UPDATE SET last_seq=excluded.last_seq`),
-    size: db.prepare<[string], { own: number; total: number }>(
-      'SELECT sessions.bytes AS own, capacity.bytes AS total FROM sessions, capacity WHERE trace=? AND capacity.id=1'),
+    // Keep this read inside every write transaction. The two fixed columns
+    // need no per-row mapping from SQLite's column names to JS properties.
+    size: db.prepare<[string], [own: number, total: number]>(
+      'SELECT sessions.bytes AS own, capacity.bytes AS total FROM sessions, capacity WHERE trace=? AND capacity.id=1').raw(),
   };
 }
 
@@ -152,8 +154,9 @@ export function enforceCapacity(db: TraceDatabase, writer: ReturnType<typeof pre
   for (;;) {
     const size = writer.size.get(trace);
     if (!size) throw new Error('Diagnostic accounting unavailable');
-    const own = size.own > retention.perSession;
-    if (!own && size.total <= retention.total) break;
+    const [sessionBytes, totalBytes] = size;
+    const own = sessionBytes > retention.perSession;
+    if (!own && totalBytes <= retention.total) break;
     const oldest = own ? { trace } : db.prepare<[], { trace: string }>(
       'SELECT trace FROM observations ORDER BY seq LIMIT 1').get();
     if (!oldest) break;

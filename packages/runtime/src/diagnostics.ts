@@ -29,6 +29,17 @@ export interface EvidenceEncoder {
   /** Optional exact-body reuse from SDK dispatch to the next forward. The digest
    * is transient. The host must never retain the body or a rendering callback. */
   metadataWire?(digest: string, render: () => TraceFields): TraceFields;
+  /** Optional reuse of a previously verified wire prefix during dispatch.
+   * Offsets count UTF-16 code units. Retain only a scoped tag and detached,
+   * immutable metadata rows, never input text, digests or callbacks. */
+  readonly metadataPrefix?: {
+    readonly start: number;
+    readonly end: number;
+    read(digest: string): readonly TraceFields[] | undefined;
+    offer(rows: readonly TraceFields[], identify: () => {
+      start: number; end: number; digest: string;
+    } | undefined): void;
+  };
 }
 export type TraceFieldsFactory = (encoder: EvidenceEncoder) => TraceFields;
 export interface DiagnosticPort {
