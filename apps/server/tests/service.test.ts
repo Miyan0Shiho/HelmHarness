@@ -39,12 +39,14 @@ function response(content: string, toolCalls: readonly ToolCall[] = []): Step {
 }
 async function until(service: HarnessService, sessionId: string, condition: (view: SessionView) => boolean | Promise<boolean>, timeoutMs = 1500): Promise<SessionView> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  for (;;) {
+    // A busy event loop can resume a pending poll after the deadline. Observe
+    // the completed projection before deciding whether another wait is allowed.
     const view = await service.getSession({ sessionId });
     if (await condition(view)) return view;
+    if (Date.now() >= deadline) throw new Error('Timed out waiting for service projection.');
     await delay(5);
   }
-  throw new Error('Timed out waiting for service projection.');
 }
 async function fixture(overrides: Partial<CreateServiceOptions> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'helmharness-service-'));
