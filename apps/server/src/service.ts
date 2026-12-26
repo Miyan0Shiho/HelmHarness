@@ -52,6 +52,7 @@ interface RuntimeEntry {
 
 interface SessionResources {
   createTools(): ToolRegistry;
+  acceptsEvidencePath(relative: string): boolean;
   readonly instructions: InstructionSource;
   readonly agents: AgentsResolver;
   readonly skills: SkillLibrary;
@@ -347,6 +348,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         agents,
         skills,
         tasks: local.tasks,
+        acceptsEvidencePath: path => local.acceptsEvidencePath(path),
         createTools() {
           // A new Runtime gets the current endpoint, while durable session
           // resources remain alive. Pending approvals keep their old registry.
@@ -509,7 +511,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           if (permissions.evaluate({ sessionId: id, toolName: 'read_file', input, definitionRequiresApproval: false })
             .kind !== 'allow') return false;
         }
-        return evidence.authorize(source) === true;
+        return evidence.authorize(source) === true && extensions.acceptsEvidencePath(source.path);
       } } } : {}),
       ...(diagnostics ? { diagnostics } : {}),
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,

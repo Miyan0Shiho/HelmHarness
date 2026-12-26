@@ -626,6 +626,15 @@ export class LocalToolRegistry implements ToolRegistry {
     return this.#guard.workspace;
   }
 
+  /** Revalidate a historical path against this registry's current workspace.
+   * Metadata only. No capability is minted and file bytes are never loaded. */
+  acceptsEvidencePath(relative: string): boolean {
+    try {
+      const path = this.#guard.resolve(relative);
+      return this.#guard.relativePath(path) === relative && statSync(path).isFile();
+    } catch { return false; }
+  }
+
   get tasks(): ProcessTaskManager {
     return this.#tasks;
   }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import { test } from 'node:test';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens,
+import { ReadIndex, type EvidenceSource, estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens,
   type AssistantMessage, type Provider, type ProviderEvent, type ProviderRequest, type ToolCall } from '@helmharness/runtime';
 import { SettingsStore } from '../src/settings.ts';
 import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
@@ -64,6 +65,55 @@ async function fixture(overrides: Partial<CreateServiceOptions> = {}) {
     await service.close(); db.close(); rmSync(directory, { recursive: true, force: true });
   } };
 }
+
+test('reopening with a protected source revokes both historical locations and lines despite a version grant', async () => {
+  const sessionId = 'evidence-reopen', path = 'source.csv', text = 'X72 historical-marker\n' + 'unrelated\n'.repeat(64);
+  const version = createHash('sha256').update(text).digest('hex');
+  const readEvidence = { index: new ReadIndex(sessionId), authorize: (s: EvidenceSource) =>
+    s.sessionId === sessionId && (s.path === path ? s.sha256 === version : s.path === 'request.txt' &&
+      s.sha256 === createHash('sha256').update('Check X72\n').digest('hex')) };
+  const options: Partial<CreateServiceOptions> = {
+    readEvidence, instructions: { userInstructionFiles: [], userSkillDirectories: [] },
+    toolAllowlist: ['read_file'], runtimeConfig: {
+      compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 0 },
+    },
+  };
+  const read = (id: string, filename: string) => response('', [{
+    id, name: 'read_file', argumentsJson: JSON.stringify({ path: filename }),
+  }]);
+  const f = await fixture(options);
+  try {
+    writeFileSync(join(f.directory, path), text);
+    writeFileSync(join(f.directory, 'request.txt'), 'Check X72\n');
+    await f.service.createSession({ sessionId });
+    f.provider.steps.push(read('initial', path), response('First stage'), response('Incomplete note'));
+    await f.service.submit({ sessionId, requestId: 'first', text: 'Examine the original.' });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.ok(JSON.stringify(f.provider.requests[1]).includes('historical-marker'));
+    await f.service.compact({ sessionId, requestId: 'compact' });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle' && !!view.checkpoint);
+    await f.service.close();
+    f.db.close();
+    for (const restricted of [true, false]) {
+      const db = await openHarnessStore({ dataDir: f.dataDir });
+      const provider = new ScriptedProvider();
+      const next = createHarnessService({
+        store: db.store, dataDir: f.dataDir, defaultWorkspace: f.directory,
+        settings: new SettingsStore({ dataDir: f.dataDir, environment: {} }),
+        providerFactory: () => provider, ...options,
+        protectedPaths: restricted ? [join(f.directory, path)] : [],
+      });
+      try {
+        provider.steps.push(read('current-' + restricted, 'request.txt'), response('Finished'));
+        await next.submit({ sessionId, requestId: 'resume-' + restricted, text: 'Verify X72' });
+        await until(next, sessionId, view => view.activity.kind === 'idle');
+        assert.equal(provider.requests.length, 2);
+        assert.equal(JSON.stringify(provider.requests[0]?.messages).includes(path), !restricted);
+        assert.equal(JSON.stringify(provider.requests[1]?.messages).includes('historical-marker'), !restricted);
+      } finally { await next.close(); db.close(); }
+    }
+  } finally { await f.close(); }
+});
 
 test('real service discovers scoped rules, activates skills and retains them across provider replacement and compaction', async () => {
   const userDirectory = mkdtempSync(join(tmpdir(), 'helmharness-user-instructions-'));
