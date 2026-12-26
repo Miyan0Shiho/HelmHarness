@@ -22,6 +22,11 @@ export const reviewLimits = {
 export const fieldLimits = {
   ...reviewLimits, bytes: 96_000, outputTokens: 8_192, perCase: 120, maxBatch: 240, timeoutMs: 180_000, reserveCny: 0.28,
 } as const;
+// Release review compares the ordinary host window with the same workflow
+// under pressure. Its wire ceiling and ledger are independent of earlier runs.
+export const releaseLimits = {
+  ...fieldLimits, bytes: 240_000, perCase: 60, maxBatch: 120, reserveCny: 0.60,
+} as const;
 // Peak tariff, CNY per million tokens. This estimates charges, it cannot cap the provider's bill.
 export const pricing = {
   input: 2, cached: 0.04, output: 8, checked: '2026-12-24',
@@ -55,10 +60,16 @@ export class Budget {
   stopped: string | null = null;
 
   readonly paired: boolean;
-  readonly profile: typeof limits | typeof workflowLimits | typeof fieldLimits | (Omit<typeof reviewLimits, 'outputTokens'> & { outputTokens: 2048 | 8192 });
-  constructor(mode: Mode, cases: number | { pairs: number } | { workflows: number } | { review: 2048 | 8192 } | { field: 8192 }, recheck = false) {
+  readonly profile: typeof limits | typeof workflowLimits | typeof fieldLimits | typeof releaseLimits | (Omit<typeof reviewLimits, 'outputTokens'> & { outputTokens: 2048 | 8192 });
+  constructor(mode: Mode, cases: number | { pairs: number } | { workflows: number } | { review: 2048 | 8192 } | { field: 8192 } | { release: 8192 }, recheck = false) {
     this.mode = mode;
     this.paired = typeof cases !== 'number' && 'pairs' in cases;
+    if (typeof cases !== 'number' && 'release' in cases) {
+      if (recheck || cases.release !== releaseLimits.outputTokens) throw new Error('Invalid release cap');
+      this.profile = releaseLimits;
+      this.maxRequests = this.taskLimit = releaseLimits.perCase;
+      return;
+    }
     if (typeof cases !== 'number' && 'field' in cases) {
       if (recheck || cases.field !== fieldLimits.outputTokens) throw new Error('Invalid field cap');
       this.profile = fieldLimits;

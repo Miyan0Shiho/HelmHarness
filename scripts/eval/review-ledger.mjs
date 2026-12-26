@@ -1,7 +1,7 @@
 /** One durable reservation before each outbound call across all contexts and output arms. */
 import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { estimateCny, fieldLimits, reviewLimits } from './transport.ts';
+import { estimateCny, fieldLimits, releaseLimits, reviewLimits } from './transport.ts';
 
 function check(ok, code) { if (!ok) throw Error(code); }
 const money = n => +n.toFixed(8);
@@ -15,10 +15,10 @@ function measured(usage, cap) {
 }
 
 export function ledger(directory, previous, upperBound, priorAttempts = 0, profile = 'review') {
-  check(profile === 'review' || profile === 'field', 'UNKNOWN_PROFILE');
-  const limits = profile === 'field' ? fieldLimits : reviewLimits;
+  check(profile === 'review' || profile === 'field' || profile === 'release', 'UNKNOWN_PROFILE');
+  const limits = profile === 'release' ? releaseLimits : profile === 'field' ? fieldLimits : reviewLimits;
   const reserve = limits.reserveCny;
-  const max = profile === 'field' ? fieldLimits.maxBatch : reviewLimits.perCase;
+  const max = limits.maxBatch ?? limits.perCase;
   check(Number.isSafeInteger(priorAttempts) && priorAttempts >= 0 && priorAttempts <= max,
     'INVALID_PRIOR_COUNT');
   check(lstatSync(directory).isDirectory() && Number.isFinite(upperBound) && Number.isFinite(previous) && previous >= 0

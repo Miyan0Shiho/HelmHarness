@@ -49,7 +49,8 @@ export function startStudy(plan, directory, gate, workspace, sessionId, expiresA
   assert.ok(!gate.live || (typeof gate.reserve === 'function' && typeof gate.settle === 'function'));
   mkdirSync(directory, { mode: 0o700 });
   const outputs = join(directory, 'local-only');
-  const limits = plan.fieldStudy ? { field: outputTokens } : { review: outputTokens };
+  const limits = plan.releaseStudy ? { release: outputTokens }
+    : plan.fieldStudy ? { field: outputTokens } : { review: outputTokens };
   const budget = new Budget(gate.live ? 'real_model' : 'offline_replay', limits);
   const calls = [];
   // An offline prefix can exercise real tools and checkpoints but cannot invoke
@@ -149,7 +150,7 @@ export async function runStudy(plan, directory, gate) {
     try {
       const service = createHarnessService({
         dataDir, store: db.store, defaultWorkspace: workspace,
-        settings: new SettingsStore({ dataDir, environment: {
+        settings: new SettingsStore({ dataDir, environment: plan.useServiceWindow === true ? {} : {
           HELMHARNESS_CONTEXT_WINDOW: String(plan.inputBudget + plan.outputTokens + 512),
           HELMHARNESS_MAX_OUTPUT_TOKENS: String(plan.outputTokens),
         } }),
