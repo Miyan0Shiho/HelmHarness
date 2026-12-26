@@ -72,6 +72,33 @@ test('Phase 3: Shadow-Git captures shell file mutations and restores them cleanl
   manager.close();
 });
 
+test('shadow checkpoints restore raw CJK and CRLF bytes without applying workspace Git attributes', () => {
+  const dataDir = tempDir('hh-shadow-bytes-');
+  const cwd = tempDir('hh-shadow-ws-');
+  const sessionId = 'ses-raw';
+  const attributes = '*.txt text eol=lf ident\n';
+  const raw = Buffer.from('原始文本\r\n$Id: literal $\r\n');
+  const path = join(cwd, '中文 file.txt');
+  git(cwd, 'init');
+  writeFileSync(path, raw);
+  writeFileSync(join(cwd, '.gitattributes'), attributes);
+  git(cwd, 'add', '--', '.gitattributes');
+  const realIndex = readFileSync(join(cwd, '.git', 'index'));
+  const manager = new CheckpointManager({ dataDir });
+  try {
+    const beforeTree = manager.captureShadowBefore(sessionId, cwd);
+    assert.ok(beforeTree);
+    writeFileSync(path, 'changed\n');
+    manager.recordShadowAfter({ sessionId, cwd, runId: 'r', toolCallId: 'c', toolName: 'shell', beforeTree });
+    const stage = manager.listCheckpoints(sessionId, cwd)[0]!;
+    assert.deepEqual(stage.files.map(file => file.relPath), ['中文 file.txt']);
+    manager.restore({ sessionId, cwd, checkpointId: stage.checkpointId, scope: 'stage' });
+    assert.deepEqual(readFileSync(path), raw);
+    assert.equal(readFileSync(join(cwd, '.gitattributes'), 'utf8'), attributes);
+    assert.deepEqual(readFileSync(join(cwd, '.git', 'index')), realIndex);
+  } finally { manager.close(); }
+});
+
 test('nested checkpoints keep a single identity and conflict hash across native and displayed paths after restart', () => {
   const dataDir = tempDir('hh-nested-data-');
   const cwd = tempDir('hh-nested-ws-');

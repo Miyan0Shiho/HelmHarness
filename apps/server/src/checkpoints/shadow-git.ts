@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostGit } from '../execution/host-process.ts';
 
@@ -44,13 +44,24 @@ export class ShadowGitStore {
 
   #run(sessionId: string, cwd: string, args: readonly string[]): string {
     const { gitDir, indexFile } = this.#paths(sessionId);
-    if (!existsSync(gitDir)) {
+    if (!existsSync(join(gitDir, 'HEAD'))) {
       mkdirSync(gitDir, { recursive: true, mode: 0o700 });
-      execFileSync(hostGit, ['init', '--bare', '-q', gitDir], {
+      execFileSync(hostGit, ['init', '--bare', '--template=', '-q', gitDir], {
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 5_000,
       });
+    }
+    const attributes = join(gitDir, 'info', 'attributes');
+    if (!existsSync(attributes)) {
+      // Only the private repository gets this highest-priority override.
+      // git add must capture the original bytes even when .gitattributes
+      // requests clean filters, re-encoding, ident expansion or LF storage.
+      mkdirSync(join(gitDir, 'info'), { recursive: true, mode: 0o700 });
+      // A pre-upgrade index can still point at normalized blobs for files
+      // whose size/mtime have not changed. Rebuild that cache once.
+      rmSync(indexFile, { force: true });
+      writeFileSync(attributes, '* -text -filter -ident -working-tree-encoding\n', { flag: 'wx', mode: 0o600 });
     }
     return execFileSync(hostGit, args, {
       windowsHide: true,
@@ -108,7 +119,7 @@ export class ShadowGitStore {
     const { gitDir, indexFile } = this.#paths(sessionId);
     if (!existsSync(gitDir)) return null;
     try {
-      return execFileSync(hostGit, ['show', `${treeSha}:${relPath}`], {
+      return execFileSync(hostGit, ['cat-file', 'blob', `${treeSha}:${relPath}`], {
         windowsHide: true,
         cwd,
         maxBuffer: 25 * 1024 * 1024,
