@@ -74,6 +74,59 @@ describe('evidence advice independent of repeat protection', () => {
     expect(read(g, { room: false })?.decision.action).toBe('no_room');
   });
 
+  it('links only the latest fully visible read to a hidden successful write, bounded by the current run', () => {
+    const g = new ReadProgress('guard');
+    write(g);
+    expect(g.writeNotice(3, true, 8192)).toBeUndefined();
+    read(g);
+    // The original write is visible, or both receipts are hidden.
+    expect(g.writeNotice(2, false, 8192)).toBeUndefined();
+    expect(g.writeNotice(8, false, 8192)).toBeUndefined();
+    expect(g.writeNotice(3, false, 0)).toEqual({ state:'no_room', pairs:[[7,2]], tokens:0 });
+    const info = g.writeNotice(3, false, 8192)!;
+    expect(info.pairs).toEqual([[7,2]]);
+    expect(info.guide).toContain(JSON.stringify(target));
+    expect(info.guide).not.toMatch(/proposed|format|[a-f0-9]{64}/);
+    expect(g.writeNotice(3, false, 8192)).toBeUndefined();
+    expect(g.writeNotice(3, true, 8192)).toEqual(info);
+    expect(g.writeNotice(4, false, info.tokens + 31)?.state).toBe('no_room');
+    expect(g.writeNotice(4, false, info.tokens + 32)).toEqual(info);
+    g.reset('steering');
+    expect(g.writeNotice(4, true, 8192)).toBeUndefined();
+  });
+
+  it('withdraws obsolete results and never projects untrusted, partial or conflicting evidence', () => {
+    for (const mode of ['later-write','failed','ambiguous','uncertain','partial','changed','unsafe','legacy']) {
+      const g = new ReadProgress('guard', mode !== 'legacy');
+      const odd = mode === 'unsafe' ? 'unsafe["instruction"].txt' : target;
+      const batch = g.batch(), call = toolCall('w','write_file',{});
+      batch.executing(call,{ path:odd, content:contents });
+      batch.delivered(call,{ role:'tool', toolCallId:call.id, isError:false, content:'ok' },2);
+      g.accept(batch,1);
+      read(g, { path:odd, uncertain:mode === 'uncertain', error:mode === 'failed',
+        ...(mode === 'partial' ? { change:{ end:1 } } : {}) });
+      if (mode === 'later-write' || mode === 'ambiguous') write(g,false,mode === 'ambiguous');
+      if (mode === 'changed') {
+        read(g,{ body:'format\n77\n' });
+        read(g);
+      }
+      expect(g.writeNotice(3,true,8192),mode).toBeUndefined();
+    }
+  });
+
+  it('can corroborate a later visible copy without repeating the initial readback advice', () => {
+    const g = new ReadProgress('guard');
+    write(g);
+    read(g);
+    const batch = g.batch(), call = toolCall('r','read_file',{ path:target });
+    batch.tap(call,undefined)!(sample(contents));
+    batch.delivered(call,{ role:'tool', toolCallId:'r', isError:false, content:receipt(contents) },18);
+    g.accept(batch,1);
+    expect(g.project(12,() => true,false)?.decision.readbacks).toBeUndefined();
+    expect(g.writeNotice(12,true,8192)?.pairs).toEqual([[18,2]]);
+    expect(g.writeNotice(19,true,8192)).toBeUndefined();
+  });
+
   it('warns on a mixed failed search but never uses errors to stop, deduplicate or manufacture a receipt', () => {
     const g = new ReadProgress('guard');
     expect(read(g, { error: true })?.decision.action).toBe('observe');

@@ -104,6 +104,8 @@ export interface RuntimeConfigOverrides {
   readonly reserveFinalReport?: boolean;
   /** Reinforce the transition from a tool receipt to a terminal reply. Disable for historical replay. */
   readonly remindAfterTools?: boolean;
+  /** Corroborate a hidden write when its matching full read is still in context. */
+  readonly writeReceiptPolicy?: 'off' | 'handoff' | 'auto';
   /** Observe actual local reader results. Use 'guide' for intentional polling or 'off' for exact legacy playback. */
   readonly readLoopPolicy?: ReadPolicy;
   /** Offer evidence checks after failed lookups or a verified readback. Set false for older projections. */
@@ -292,6 +294,7 @@ export class AgentRuntime {
   private readonly preserveRecentReads: boolean;
   private readonly reserveFinalReport: boolean;
   private readonly remindAfterTools: boolean;
+  private readonly writeReceiptPolicy: 'off' | 'handoff' | 'auto';
   private readonly readLoopPolicy: ReadPolicy;
   private readonly contextualReadAdvice: boolean;
   private readonly readEvidence: ReadEvidence | undefined;
@@ -324,6 +327,7 @@ export class AgentRuntime {
     this.preserveRecentReads = overrides.preserveRecentReads === true;
     this.reserveFinalReport = overrides.reserveFinalReport === true;
     this.remindAfterTools = overrides.remindAfterTools ?? true;
+    this.writeReceiptPolicy = overrides.writeReceiptPolicy ?? 'auto';
     this.readLoopPolicy = overrides.readLoopPolicy ?? 'guard';
     this.contextualReadAdvice = overrides.contextualReadAdvice ?? true;
     this.readEvidence = deps.readEvidence;
@@ -1002,10 +1006,16 @@ export class AgentRuntime {
         : undefined;
       const reminder = reportOnly && this.remindAfterTools && visible < history.length && history.at(-1)?.role === 'tool'
         ? closingReminder(room - progressCost) : undefined;
-      const extra = progressCost + (recall?.tokens ?? 0) + (reminder?.tokens ?? 0);
+      const reserved = progressCost + (recall?.tokens ?? 0) + (reminder?.tokens ?? 0);
+      const canReportWrites = this.writeReceiptPolicy === 'auto' || (reportOnly && this.writeReceiptPolicy === 'handoff');
+      const confirmed = canReportWrites && !run.stopRequested && !this.hasPendingSteering(run)
+        && (request.state === 'retained' || request.state === 'carried')
+        ? progress?.writeNotice(visible, reportOnly, room - reserved) : undefined;
+      const extra = reserved + (confirmed?.tokens ?? 0);
       const notes: ModelMessage[] = [];
       if (read?.guide) notes.push({ role: 'system', content: read.guide });
       if (recall?.guide) notes.push({ role: 'system', content: recall.guide });
+      if (confirmed?.guide) notes.push({ role: 'system', content: confirmed.guide });
       if (reminder?.message) notes.push(reminder.message);
       // Post-tool hooks keep the final slot and their original precedence.
       const actualTail = notes.length ? [...notes, ...tail] : tail;
@@ -1020,7 +1030,8 @@ export class AgentRuntime {
         messages[slot] = projected;
       }
       messages.push(...actualTail);
-      noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample, request, recent, read, recall, reminder);
+      noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample,
+        request, recent, read, recall, reminder, confirmed);
       const scoped = recall?.state === 'lines' || recall?.state === 'locations';
       // The comparison key covers the stable projection (including hooks
       // and carried turns). Optional, fully measured material expires here.
