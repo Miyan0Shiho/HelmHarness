@@ -101,7 +101,8 @@ test('a different path, partial proof or merely similar number cannot create a f
     + 'vol-02.csv: 14 lines, 4 records, 1.4 lines. ' + ' '.repeat(195) + '4 lines. '
     + ['vol-02.csv 读过了，b.csv 4 行', '前vol-02.csv 4 行', 'vol-02.csv 第 4 行', 'vol-02.csv 2-4行',
       'vol-02.csv X4 lines', 'vol-02.csv\u2028 4 行', 'vol-02.csv 004 行', 'vol-02.csv: +4 行',
-      'vol-02.csv ok. Something else has 4 lines', 'vol-02.csv 4 行号'].join('\n');
+      'vol-02.csv ok. Something else has 4 lines', 'vol-02.csv 4 行号',
+      'vol-02.csv 第2/4行', 'vol-02.csv 文件 2 / 4 行', 'vol-02.csv 第2、4行'].join('\n');
   replace(target.answer.q, 'reasoning_content', other);
   replace(target.summary.last, 'content', other);
   replace(target.summary.last, 'reasoning_content', other);
@@ -123,6 +124,7 @@ test('a different path, partial proof or merely similar number cannot create a f
     v => { v.ctx.report.requests[1].tries[0].finish = 'content_filter'; },
     v => { v.ctx.events.find(e => e.traceSeq === v.ctx.rows[1].seq).fields.finish = null; },
     v => { v.action.read.headerMode = 'physical'; },
+    v => { v.ctx.report.requests[1].tries[0].source = 'unattributed'; },
     v => { v.ctx.rows[v.target.answer.q - 1].saved.inputs[0].body =
       v.ctx.rows[v.target.answer.q - 1].saved.inputs[0].body.replace('1-4 of 4', '1-3 of 3'); },
     v => { v.target.summary.pieces[0].from++; },

@@ -58,6 +58,7 @@ export function localInputHistory(rows, report, current) {
     const start = events.get(q.seq), end = events.get(t.end), wire = events.get(q.wire);
     const row = saved.get(t.end), value = row?.saved;
     if (!t.terminal || t.state !== 'settled' || t.dispatches.length !== 1 || route.blocked
+      || !['official', 'guarded', 'replay'].includes(t.source)
       || start?.kind !== 'model.requested' || end?.kind !== 'provider.finished' || !end.fields.validTerminal
       || !end.modelCallId || end.modelCallId !== start.modelCallId || end.purpose !== q.purpose
       || !wire || wire.fields.format !== 'chat_completions' || !Array.isArray(wire.fields.messages)

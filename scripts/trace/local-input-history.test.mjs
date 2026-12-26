@@ -102,6 +102,7 @@ test('missing, unverified or malformed rows do not seed future matches, includin
     b => { b.report.requests[0].tries.push(b.report.requests[0].tries[0]); },
     b => { b.report.requests[0].tries[0].dispatches[0].blocked = 6; },
     b => { b.report.requests[0].tries[0].state = 'provisional'; },
+    b => { b.report.requests[0].tries[0].source = 'unattributed'; },
     b => { b.report.requests[0].tries[0].usage.totalTokens = 134; },
     b => { b.events[1].dispatchId = 'wrong'; },
     b => { b.events[2].attemptId = 'wrong'; },

@@ -29,7 +29,7 @@ export function localReadCounts(routes, history, rows, report, current) {
     const q = report.requests[n - 1], t = q?.tries[0], v = saved.get(p.end);
     const start = events.get(q?.seq), end = events.get(p.end);
     const value = v?.saved, data = value?.inputs?.[0];
-    if (q?.q !== n || p.wire !== q.wire || p.purpose !== q.purpose || v?.purpose !== q.purpose
+    if (!['official', 'guarded', 'replay'].includes(t?.source) || q?.q !== n || p.wire !== q.wire || p.purpose !== q.purpose || v?.purpose !== q.purpose
       || q.tries.length !== 1 || t.end !== p.end || t.state !== 'settled' || !t.terminal
       || t.finish !== end?.fields.finish || value?.state !== 'ended' || value.inputs?.length !== 1
       || data?.seq !== p.wire || data.source !== p.boundary || !start?.modelCallId || start.kind !== 'model.requested'
@@ -51,14 +51,14 @@ export function localReadCounts(routes, history, rows, report, current) {
   function locate(path, physical, printed, n, result) {
     const { p, value, searchable } = packet(n);
     if (!searchable) return;
-    const units = /\d{1,9}[ \t]{0,4}(?:lines?\b|行(?!号))/giu;
+    const units = /(\d{1,9})[ \t]{0,4}(?:lines?\b|行(?!号))/giu;
     for (const field of ['content', 'reasoning_content']) {
       const text = value[field];
       if ((scanned -= text.length) < 0) throw limit;
       if (!text.includes(path)) continue;
       for (const m of text.matchAll(units)) {
         const number = parseInt(m[0], 10);
-        if (number !== physical && number !== printed || !m[0].startsWith(String(number))) continue;
+        if (number !== physical && number !== printed || m[1] !== String(number)) continue;
         const left = Math.max(0, m.index - 192 - path.length);
         const window = text.slice(left, m.index);
         const at = window.lastIndexOf(path);
@@ -68,7 +68,7 @@ export function localReadCounts(routes, history, rows, report, current) {
         // ordinal line numbers, ranges, decimals, signs and zero padding.
         if (!gap || /^[a-z0-9_./\\-]/i.test(gap)
           || /[\r\n\u2028\u2029。！？!?]|\.(?:\s|$)|[\p{L}\p{N}_-]+\.[a-z][a-z0-9]{0,10}\b/iu.test(gap)
-          || /(?:第[ \t]*|[+−\-–—~～至到][ \t]*|\b(?:line|lines|to)[ \t]*|[\w.,])$/iu.test(gap)) continue;
+          || /(?:第[ \t]*|\d[ \t]*[/、][ \t]*|[+−\-–—~～至到][ \t]*|\b(?:line|lines|to)[ \t]*|[\w.,])$/iu.test(gap)) continue;
         if (++hits > 512) throw limit;
         result.push({ q: n, seq: p.end, replay: p.replay, purpose: p.purpose, reason: field !== 'content',
           number, offset: m.index, length: m[0].length, pathOffset: left + at });
@@ -158,7 +158,7 @@ export function localReadCounts(routes, history, rows, report, current) {
     const blank = physical === 0 ? null : end === 0 || body[end - 1] === '\n';
     const printed = a.read.headerMode === 'physical' ? physical : a.read.lines;
     const near = [];
-    if (printed !== physical) for (const n of returns) locate(path, physical, printed, n, near);
+    if (printed !== physical) for (const n of [...returns].sort((a, b) => a - b)) locate(path, physical, printed, n, near);
     checks.push({ source: d.source, physical, printed, lf, blank, near });
   }
   try {
