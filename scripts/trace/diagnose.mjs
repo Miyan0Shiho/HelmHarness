@@ -899,12 +899,13 @@ function summariesOf(events, reader, requests, scans, lookup, actions) {
       && ['message.user', 'message.assistant', 'tool.finished'].includes(r.fields.type));
     const positions = before.length === input.durableCount
       ? new Map(before.map((r, index) => [r.traceSeq, index])) : new Map();
-    const outputs = entries.filter(e => e.kind === 'context.segment' && e.fields.stage === 'summary_output').map(row => {
+    const outputs = entries.filter(e => e.kind === 'context.segment' && ['summary_output', 'summary_discarded'].includes(e.fields.stage)).map(row => {
       const v = row.fields;
+      const discarded = v.stage === 'summary_discarded';
       const claims = (v.claims ?? []).map(item => {
         if (item.form === 'result') return { form: item.form, range: item.range, inInput: item.inInput,
           firstLineInInput: item.firstLineInInput, outcome: item.outcome };
-        const matching = actions.filter(a => a.seq < row.traceSeq && a.tool === item.tool &&
+        const matching = discarded ? [] : actions.filter(a => a.seq < row.traceSeq && a.tool === item.tool &&
           (eq(a.proposedVersion, item.argumentsId) || (eq(a.intendedFile, item.fileVersion) && eq(a.pathId, item.path?.version))));
         const links = matching.map(a => {
           const index = positions.get(a.seq);
@@ -924,7 +925,8 @@ function summariesOf(events, reader, requests, scans, lookup, actions) {
       });
       return { seq: seq(row), q: lookup.get(row.modelCallId)?.q, segment: v.segment, quoted: v.quoted,
         detected: v.transcriptSyntax, limited: v.truncated, generated: v.generated?.version, candidate: v.candidate?.version,
-        installed: output.replaced === true && eq(v.candidate?.version, output.summary?.version),
+        ...(discarded ? { discarded: true, reason: v.reason, chars: v.generatedChars } : {}),
+        installed: !discarded && output.replaced === true && eq(v.candidate?.version, output.summary?.version),
         beforeTokens: v.generatedTokens, afterTokens: v.candidateTokens, claims };
     });
     const final = calls.at(-1);
@@ -936,6 +938,8 @@ function summariesOf(events, reader, requests, scans, lookup, actions) {
         && ev.shrinks === (ev.after < ev.before) && (!output.replaced || ev.shrinks && ev.after === output.after) } : null;
     summaries.push({ id, seq: seq(plan) ?? seq(entries[0]), run: plan?.runId ?? entries[0].runId,
       trigger: input.trigger, prefix: input.prefix, retained: input.retained, priorCut: input.priorCut,
+      pendingTurns: pieces.filter(e => e.fields.pendingTurn).map(e => ({
+        seq: seq(e), q: lookup.get(e.modelCallId)?.q ?? null, mode: e.fields.pendingTurn })),
       cuts: pieces.flatMap(e => (e.fields.spans ?? []).filter(v => v.continues).map(v => ({
         seq: seq(e), q: lookup.get(e.modelCallId)?.q ?? null, history: v.historyIndex,
         offset: v.from?.[1], boundary: v.boundary ?? 'unknown' }))),
@@ -1780,6 +1784,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   for (const summary of summaries) for (const out of summary.outputs) {
     if (!out.detected) continue;
     flag('summary_transcript_syntax', out.seq);
+    if (out.discarded && out.reason === 'unverified_exchange') flag('summary_exchange_refused', out.seq);
     for (const item of out.claims) {
       if (item.form !== 'call') continue;
       if (item.inInput === false) flag('summary_new_tool_line', out.seq, item.links.map(l => l.proposal));

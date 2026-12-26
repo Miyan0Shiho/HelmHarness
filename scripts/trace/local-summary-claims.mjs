@@ -25,7 +25,11 @@ export function localSummaryClaims(q, report, current, rows) {
     const history = localInputHistory(matches, report, current);
     if (history.incomplete || history.records.length !== 1 || history.records[0].q !== q) return null;
     const start = current.find(e => e.traceSeq === request.seq), [route] = attempt.dispatches;
-    if (!start?.modelCallId || !request.compaction || !attempt.id || !route.id) return null;
+    // Independent, guarded one-step forks have a complete transport chain
+    // but no runtime phase or compaction. Never attach them to a checkpoint.
+    const isolated = request.compaction == null && request.run == null && report.requests.length === 1
+      && report.runs.length === 0 && request.origin === 'forwarded' && attempt.source === 'guarded';
+    if (!start?.modelCallId || !request.compaction && !isolated || !attempt.id || !route.id) return null;
     const forward = request.origin === 'forwarded', events = new Map();
     const kinds = ['model.requested', 'provider.attempted', 'transport.dispatched',
       'transport.forwarded', 'transport.blocked', 'provider.finished'];

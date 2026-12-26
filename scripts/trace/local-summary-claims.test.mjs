@@ -97,6 +97,15 @@ test('uses the final forwarded request, including length terminals without an in
   }
 });
 
+test('accepts a single guarded fork with no run, never a broken compaction in a live run', () => {
+  for (const [route, runId, allowed] of [['guarded', null, true], ['guarded', 'run', false], ['official', null, false]]) {
+    const b = fixture({ route });
+    for (const e of b.events) { e.compactionId = null; e.runId = runId; }
+    b.report = diagnose(b.bundle);
+    assert.equal(!!inspect(b), allowed);
+  }
+});
+
 test('keeps message boundaries and never reads another request to fill the selected input', () => {
   const b = fixture({ extra: true, instruction: call.slice(0, 14), received: call.slice(14),
     output: call + '\n' + ok + '\n \t' });

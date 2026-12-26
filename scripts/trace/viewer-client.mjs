@@ -56,6 +56,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     denied_arguments_retained: '拒签后参数仍在后续输入中',
     active_user_omitted: '压缩后的首个请求没有用户角色消息',
     removed_before_summary: '进入摘要前被裁剪', denied_argument_only: '唯一出处为被拒提案',
+    summary_exchange_refused: '已拦截摘要开头的新调用与回执',
     summary_new_tool_line: '摘要新增工具样式行', summary_transcript_syntax: '摘要仿写了对话记录',
     summary_conflicts_with_denial: '摘要成功提示与拒签冲突', summary_size_inconsistent: '压缩估算不符',
     provider_missing_arguments: '工具流没有参数', provider_incomplete_arguments: '工具参数残缺',
@@ -249,10 +250,17 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         c.kept.map(([a, b]) => '[' + a + ', ' + b + ')').join(' ') + ' / ' + c.original, '来自', link(c.sourceSeq));
       blocks.push(el(heading, removed.length ? markers(removed) : p('未记录被切掉的已审标记。')));
     }
+    for (const turn of s.pendingTurns ?? []) {
+      const label = { guided: '已加结束提醒', legacy: '历史请求格式', no_room: '预算不足，未加提醒' };
+      blocks.push(line('用户请求与工具批次分开', row(link(turn.seq), turn.q ? qLink(turn.q) : null,
+        tag(label[turn.mode] ?? '未知'))));
+    }
     for (const out of s.outputs) {
+      if (out.discarded) blocks.push(line('摘要已丢弃', row(link(out.seq), tag(out.reason === 'unverified_exchange'
+        ? '开头的调用与回执未能核实' : '结束状态不完整', 'amber'), fmt(out.chars) + ' 字符')));
       if (!out.detected) continue;
       blocks.push(e('div', 'attention', row(link(out.seq), e('b', '', '摘要中出现仿工具记录'),
-        tag(out.quoted ? '已加转述提示' : '没有转述提示', out.quoted ? 'green' : 'amber')),
+        tag(out.discarded ? '未用作摘要' : out.quoted ? '已加转述提示' : '没有转述提示', out.quoted ? 'green' : 'amber')),
         p('生成内容和原始执行记录分列。相同的回执文字不能锁定同一版文件。')));
       for (const item of out.claims.filter(t => t.form === 'call')) {
         blocks.push(row(tag(item.tool), flag(item.observation),
@@ -459,6 +467,34 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       details('完整请求体 · 按字段排版', pre(JSON.stringify(request, null, 2))),
       details('原始 JSON 字符串', pre(input.body)));
   }
+  function summaryClaims(end, saved, body) {
+    if (end.purpose !== 'summary' || !privateChecks?.claims || !saved.content) return null;
+    const attempts = revealedAttempts();
+    const q = attempts.find(r => r.tab === 'q' && r.seq === end.traceSeq)?.key;
+    const result = privateChecks.claims(q, report, current, pastRows(attempts));
+    if (!result || !result.hits.length && !result.limited) return null;
+    const label = present => present === true ? '有同一行' : present === false ? '未找到' : '不可比';
+    const jumps = result.hits.map((hit, i) => {
+      const action = () => {
+        if (!body.isConnected || !lookup.has(end.traceSeq)) return;
+        const stop = hit.offset + hit.length;
+        const mark = e('mark', '', saved.content.slice(hit.offset, stop));
+        body.replaceChildren(saved.content.slice(0, hit.offset), mark, saved.content.slice(stop));
+        mark.scrollIntoView({ block: 'center' });
+      };
+      const isCall = hit.form === 'call';
+      return row(btn('第 ' + (i + 1) + ' 处 · ' + (isCall ? '调用' : '返回') + ' @' + hit.offset, action, 'link'),
+        tag('标题行 ' + label(hit.inInput), hit.inInput === false ? 'amber' : ''),
+        isCall ? null : tag('正文首行 ' + label(hit.firstLineInInput), hit.firstLineInInput === false ? 'amber' : ''));
+    });
+    return e('section', 'attention summary-claims',
+      row(h('摘要里的工具样式文字'), tag(result.partial ? '截断片段' : '已收正文'), tag('实际工具槽 0')),
+      p('对照 Q' + q + ' 本次输入，' + result.calls + ' 条调用中 ' + result.missingCalls + ' 条未找到相同整行，'
+        + result.results + ' 条返回中 ' + result.missingFirstLines + ' 条未找到相同正文首行。'),
+      p('仅核对去掉行首尾空白的整行。是否执行要看工具事件，是否采用要看压缩结果。'
+        + (result.limited ? '数量或长度超限，统计不完整。' : '')),
+      details('定位正文 · ' + jumps.length + ' 处', ...jumps));
+  }
   function localOutput(a) {
     // Only an observed end row may reveal its output, including while scrubbing backwards.
     const end = lookup.get(a.end);
@@ -470,11 +506,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const transcript = details('DeepSeek 思考原文　·　' + fmt(thought.length) + ' 字符',
       thought ? pre(thought) : p('本次未收到 reasoning_content 文本片段。'));
     transcript.open = !!thought;
+    const response = pre(saved.content);
     return e('section', 'model-output',
       partial ? p('本次输出不完整。这里只展示已经收到的片段。') : null,
+      summaryClaims(end, saved, response),
       transcript,
       ...(saved.inputs ?? []).map(localInputView),
-      saved.content ? el(h('对外正文'), pre(saved.content)) : p('本次没有对外正文。'),
+      saved.content ? el(h(end.purpose === 'summary' ? '摘要生成正文' : '对外正文'), response) : p('本次没有对外正文。'),
       ...saved.tools.map(slot => el(h('工具槽 ' + slot.index + '　·　' + val(slot.name, '名称未收到')),
         slot.arguments ? pre(slot.arguments) : p('未收到参数。'))),
       saved.tools.length ? p('工具槽只反映接口输出。实际审批、执行与文件变化请核对动作记录。') : null);
@@ -931,6 +969,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       incomplete_summary: '摘要达到输出上限。请核对压缩失败事件和旧检查点。即使已有部分文字，运行时也不会将截断的摘要写入检查点。',
       provider_missing_arguments: '收到工具片段但没有参数，需继续核对是否生成可执行提案。',
       removed_before_summary: '原始结果中的已审标记落在裁剪区间内。核对摘要的实际输入，其他来源可能仍包含相同内容。',
+      summary_exchange_refused: '摘要以未能从本段输入核实的调用与返回开头。运行时已丢弃这段生成内容，未将它送入下段或安装成检查点。',
       summary_new_tool_line: '生成的摘要含原输入没有的工具调用整行。该行不能作为实际执行的证据。',
       summary_conflicts_with_denial: '关联提案被拒绝。即使文字像成功回执，也要查执行器和版本变化。',
       summary_transcript_syntax: '摘要里的角色或工具样式行属于模型生成内容，需回到原始事件交叉核验。',
