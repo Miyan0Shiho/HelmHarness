@@ -1,6 +1,6 @@
 import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
 import { ShadowGitStore, type ShadowTree } from './shadow-git.ts';
@@ -27,6 +27,7 @@ export interface PreEditSnapshot {
   readonly sha256: string | null;
   readonly mode: number | null;
   readonly data: Buffer | null;
+  readonly missingParents?: readonly string[];
 }
 
 function hashBuffer(data: Buffer): string {
@@ -93,20 +94,20 @@ function writeAtomic(targetPath: string, data: Buffer, mode: number | null): voi
   renameSync(tmp, targetPath);
 }
 
-function removeEmptyParents(filePath: string, workspaceRoot: string): void {
-  let root: string;
-  try { root = realpathSync(workspaceRoot); } catch { root = resolve(workspaceRoot); }
-  let dir = dirname(resolve(filePath));
-  const prefix = root.endsWith(sep) ? root : root + sep;
-  while (dir !== root && dir.startsWith(prefix)) {
-    try {
-      if (readdirSync(dir).length > 0) break;
-      rmdirSync(dir);
-      dir = dirname(dir);
-    } catch {
-      break;
-    }
+function missingParents(guard: PathGuard, file: string, present: (dir: string) => boolean): string[] {
+  const result: string[] = [];
+  for (let dir = dirname(file); guard.contains(dir) && guard.relativePath(dir) !== '.'; dir = dirname(dir)) {
+    if (present(dir)) break;
+    result.push(dir);
   }
+  return result;
+}
+
+function directoryIdentity(path: string): string | null {
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isDirectory() || stat.ino === 0n) return null;
+  // Some POSIX filesystems expose a changing ctime as birthtime.
+  return [stat.dev, stat.ino, process.platform === 'win32' ? stat.birthtimeNs : 0n].join('/');
 }
 
 export interface CheckpointManagementApi {
@@ -127,6 +128,9 @@ export class CheckpointManager implements CheckpointManagementApi {
   readonly #diagnostics: DiagnosticPort | undefined;
   readonly #shadow: ShadowGitStore;
   readonly #protectedPaths: readonly string[];
+  // Cleanup is optional. Never infer ownership from an empty directory or
+  // from a historical file-only checkpoint after the service has restarted.
+  readonly #createdParents = new Map<string, { sessionId: string; checkpointId: string; identity: string }>();
 
   constructor(options: { readonly dataDir: string; readonly protectedPaths?: readonly string[]; readonly diagnostics?: DiagnosticPort }) {
     this.#diagnostics = options.diagnostics;
@@ -271,6 +275,9 @@ export class CheckpointManager implements CheckpointManagementApi {
         updatedAt: now,
       };
       this.#store.upsertFileEntry(entry);
+      if (!beforeExists && afterExists) {
+        this.#observeParents(entry, missingParents(guard, canonical, dir => before.mayHaveExisted(guard.relativePath(dir))));
+      }
       this.#fileEvidence(entry, existingEntry?.entryId ?? entry.entryId, 'shadow', afterData);
     }
     return complete;
@@ -279,6 +286,34 @@ export class CheckpointManager implements CheckpointManagementApi {
   deleteSession(sessionId: string): void {
     this.#store.deleteSession(sessionId);
     this.#shadow.deleteSession(sessionId);
+    for (const [path, proof] of this.#createdParents) {
+      if (proof.sessionId === sessionId) this.#createdParents.delete(path);
+    }
+  }
+
+  #observeParents(entry: FileCheckpointEntry, parents: readonly string[]) {
+    for (const path of parents) {
+      try {
+        const identity = directoryIdentity(path);
+        if (identity === null) break;
+        this.#createdParents.set(path, { sessionId: entry.sessionId, checkpointId: entry.checkpointId, identity });
+      } catch { break; }
+    }
+  }
+
+  #removeEmptyParents(file: string, guard: PathGuard, checkpoints: ReadonlySet<string>) {
+    for (let dir = dirname(file); guard.contains(dir) && guard.relativePath(dir) !== '.'; dir = dirname(dir)) {
+      const proof = this.#createdParents.get(dir);
+      if (!proof || !checkpoints.has(proof.checkpointId)) break;
+      try {
+        if (guard.resolve(dir) !== dir || directoryIdentity(dir) !== proof.identity) {
+          this.#createdParents.delete(dir);
+          break;
+        }
+        rmdirSync(dir); // Non-recursive. Concurrent additions keep the directory intact.
+        this.#createdParents.delete(dir);
+      } catch { break; }
+    }
   }
 
   #guard(cwd: string): PathGuard {
@@ -310,7 +345,10 @@ export class CheckpointManager implements CheckpointManagementApi {
         const sha256 = this.#store.saveBlob(data);
         snapshots.push({ relPath, canonicalPath: canonical, exists: true, sha256, mode: stat.mode, data });
       } else {
-        snapshots.push({ relPath, canonicalPath: canonical, exists: false, sha256: null, mode: null, data: null });
+        snapshots.push({
+          relPath, canonicalPath: canonical, exists: false, sha256: null, mode: null, data: null,
+          missingParents: missingParents(guard, canonical, existsSync),
+        });
       }
     }
     return snapshots;
@@ -378,6 +416,7 @@ export class CheckpointManager implements CheckpointManagementApi {
         updatedAt: now,
       };
       this.#store.upsertFileEntry(entry);
+      if (afterExists && snap.missingParents) this.#observeParents(entry, snap.missingParents);
       this.#fileEvidence(entry, existingEntry?.entryId ?? entry.entryId, 'direct', afterData);
     }
   }
@@ -413,9 +452,20 @@ export class CheckpointManager implements CheckpointManagementApi {
     }));
   }
 
-  #inspectDisk(guard: PathGuard, relPath: string): { readonly exists: boolean; readonly sha256: string | null; readonly unsafe?: true } {
+  #restoreTarget(guard: PathGuard, entry: FileCheckpointEntry): string {
+    const canonical = checkpointPath(guard, entry.relPath);
+    const parent = dirname(canonical);
+    const proof = this.#createdParents.get(parent);
+    if (proof?.checkpointId === entry.checkpointId && existsSync(parent)
+      && directoryIdentity(parent) !== proof.identity) {
+      throw new CheckpointError('CHECKPOINT_CONFLICT', 'Checkpoint parent was replaced.', 409);
+    }
+    return canonical;
+  }
+
+  #inspectDisk(guard: PathGuard, entry: FileCheckpointEntry): { readonly exists: boolean; readonly sha256: string | null; readonly unsafe?: true } {
     try {
-      const canonical = checkpointPath(guard, relPath);
+      const canonical = this.#restoreTarget(guard, entry);
       if (!existsSync(canonical)) {
         return { exists: false, sha256: null };
       }
@@ -431,7 +481,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     return stages.map(stage => {
       const entries = this.#store.listFileEntries(stage.checkpointId);
       const files: FileCheckpointView[] = entries.map(entry => {
-        const disk = this.#inspectDisk(guard, entry.relPath);
+        const disk = this.#inspectDisk(guard, entry);
         const latest = this.#store.latestTrackedHash(sessionId, entry.relPath);
         const externallyModified = disk.unsafe || disk.sha256 !== (latest.found ? latest.sha256 : entry.afterSha256);
         return {
@@ -499,7 +549,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     // Pre-flight external concurrent edit detection across ALL target files before touching disk!
     const conflicts: RestoreConflict[] = [];
     for (const entry of targets) {
-      const disk = this.#inspectDisk(guard, entry.relPath);
+      const disk = this.#inspectDisk(guard, entry);
       const latest = this.#store.latestTrackedHash(input.sessionId, entry.relPath);
       const expected = latest.found ? latest.sha256 : entry.afterSha256;
       if (disk.unsafe || (!input.force && disk.sha256 !== expected)) {
@@ -541,14 +591,15 @@ export class CheckpointManager implements CheckpointManagementApi {
     };
     const restored: string[] = [];
     const skipped: string[] = [];
+    const checkpoints = new Set(targets.map(entry => entry.checkpointId));
     const now = Date.now();
 
     for (const entry of targets) {
-      const canonical = checkpointPath(guard, entry.relPath);
+      const canonical = this.#restoreTarget(guard, entry);
       if (!entry.beforeExists) {
         if (existsSync(canonical)) {
           unlinkSync(canonical);
-          removeEmptyParents(canonical, input.cwd);
+          this.#removeEmptyParents(canonical, guard, checkpoints);
         }
         this.#store.recordTrackedHash(input.sessionId, entry.relPath, null, now);
         restored.push(entry.relPath);
@@ -585,6 +636,7 @@ export class CheckpointManager implements CheckpointManagementApi {
   }
 
   close(): void {
+    this.#createdParents.clear();
     this.#store.close();
   }
 }

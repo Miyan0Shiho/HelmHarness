@@ -172,3 +172,71 @@ test('restore refuses a replaced ancestor even for identical bytes and force, be
     }
   } finally { manager.close(); }
 });
+
+for (const source of ['direct', 'shadow'] as const) {
+  test(source + ' rollback removes only newly created empty directories and keeps existing empty ancestors', () => {
+    const { manager, scope, call } = fixture();
+    const existing = join(scope.cwd, 'parent', 'empty');
+    mkdirSync(existing, { recursive: true });
+    const paths = ['parent/empty/new/a.txt', 'parent/empty/new/b.txt', 'other/add.txt'];
+    try {
+      const beforeTree = source === 'shadow' ? manager.captureShadowBefore(scope.sessionId, scope.cwd) : null;
+      const snapshots = source === 'direct' ? manager.captureBefore({ cwd: scope.cwd, paths }) : [];
+      mkdirSync(join(existing, 'new'));
+      mkdirSync(join(scope.cwd, 'other'));
+      for (const path of paths) writeFileSync(join(scope.cwd, path), 'created');
+      if (source === 'shadow') {
+        assert.ok(beforeTree);
+        assert.equal(manager.recordShadowAfter({ ...call, beforeTree }), true);
+      } else {
+        manager.recordAfter({ ...call, toolName: 'write_file', snapshots });
+      }
+      writeFileSync(join(scope.cwd, 'other', 'user.txt'), 'keep');
+      const stage = manager.listCheckpoints(scope.sessionId, scope.cwd)[0]!;
+      const result = manager.restore({ ...scope, checkpointId: stage.checkpointId, scope: 'stage' });
+      assert.deepEqual([...result.restored].sort(), [...paths].sort());
+      assert.equal(existsSync(join(existing, 'new')), false);
+      assert.equal(existsSync(existing), true);
+      assert.equal(readFileSync(join(scope.cwd, 'other', 'user.txt'), 'utf8'), 'keep');
+    } finally { manager.close(); }
+  });
+}
+
+for (const mode of ['replaced', 'replaced-empty', 'reopened'] as const) {
+  test(mode + ' parent without matching creation evidence stays in place during file rollback', () => {
+    const fixtureData = fixture();
+    const { scope, call, dataDir } = fixtureData;
+    let manager = fixtureData.manager;
+    const parent = join(scope.cwd, 'created');
+    const file = join(parent, 'child.txt');
+    try {
+      const snapshots = manager.captureBefore({ cwd: scope.cwd, paths: ['created/child.txt'] });
+      mkdirSync(parent);
+      writeFileSync(file, 'created');
+      manager.recordAfter({ ...call, toolName: 'write_file', snapshots });
+      if (mode !== 'reopened') {
+        renameSync(parent, join(scope.cwd, 'old'));
+        mkdirSync(parent);
+        if (mode === 'replaced') writeFileSync(file, 'created');
+      } else {
+        manager.close();
+        manager = new CheckpointManager({ dataDir });
+      }
+      const stage = manager.listCheckpoints(scope.sessionId, scope.cwd)[0]!;
+      const request = { ...scope, checkpointId: stage.checkpointId, scope: 'file' as const, path: 'created/child.txt' };
+      if (mode !== 'reopened') {
+        assert.equal(stage.files[0]?.externallyModified, true);
+        for (const force of [false, true]) {
+          assert.throws(() => manager.restore({ ...request, force }), { code: 'CHECKPOINT_CONFLICT' });
+        }
+        if (mode === 'replaced') assert.equal(readFileSync(file, 'utf8'), 'created');
+        else assert.equal(existsSync(file), false);
+        assert.equal(readFileSync(join(scope.cwd, 'old', 'child.txt'), 'utf8'), 'created');
+      } else {
+        assert.deepEqual(manager.restore(request).restored, ['created/child.txt']);
+        assert.equal(existsSync(file), false);
+      }
+      assert.equal(existsSync(parent), true);
+    } finally { manager.close(); }
+  });
+}
