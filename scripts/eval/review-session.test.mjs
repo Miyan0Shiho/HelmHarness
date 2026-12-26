@@ -139,7 +139,17 @@ test('an unaccounted dispatch stops synchronously without replacing the original
       assert.equal(call.status, null);
       assert.equal(run.stopped, 'network_error');
       assert.equal(terminal.errorCode, 'provider_network');
-      assert.equal(events.find(e => e.kind === 'transport.failure').fields.remoteAccepted, null);
+      const failure = events.find(e => e.kind === 'transport.failure');
+      assert.equal(failure.fields.remoteAccepted, null);
+      const packet = reviewFrame(dir,{ allowUnobservedTail: true });
+      const fault = through => diagnose(packet.data, through).requests[0].tries[0].dispatches[0].failure;
+      assert.equal(fault(failure.traceSeq - 1), undefined);
+      assert.deepEqual(fault(), { seq:failure.traceSeq, kind:'reset', remoteAccepted:null });
+      const detail = packet.data.events.find(e => e.kind === 'transport.failure').fields;
+      delete detail.failureKind;
+      assert.equal(fault().kind,null);
+      detail.failureKind = 'never raw';
+      assert.equal(fault().kind,'unknown');
     }
     assert.doesNotMatch(JSON.stringify([snapshot,events]), /private text/);
     assert.equal(events.filter(e => e.kind === 'transport.forwarded').length, 1);

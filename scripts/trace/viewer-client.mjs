@@ -664,6 +664,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         d.forwarded ? row('→', link(d.forwarded), bytes(d.bytes)) : null, flag(d.route))),
         line('请求参数', row(tag(val(d.model)), tag(val(d.effort, '强度未知')), '输出上限 ' + fmt(d.maxOutput))),
         line('响应头', d.header ? row(link(d.header), 'HTTP ' + val(d.status)) : p('当前没有可核对的响应头。')));
+      if (d.failure) {
+        const faults = { dns: '域名解析失败', reset: '连接重置', refused: '连接被拒绝', timeout: '连接或传输超时',
+          tls: 'TLS 握手或证书异常', cancelled: '传输取消', unknown: '类别未知' };
+        info.push(line('传输错误', row(link(d.failure.seq), tag(d.failure.kind == null
+          ? '这份记录未采集具体类别' : faults[d.failure.kind] ?? faults.unknown))),
+          p(d.route === 'replay' ? '错误来自回放路径。' : '缺少响应头，无法据此判断对端是否已接收或计费。'));
+      }
       if (d.blocked) info.push(line('守卫拦截', row(link(d.blocked), flag(d.reason), d.checkedBytes != null ? bytes(d.checkedBytes) : null)),
         p(d.header || d.forwarded ? '存在冲突证据。请检查是否实际转发。' : '已观察到拦截记录。尚不能证明整次尝试都没有转交。'));
       if (d.route === 'replay') info.push(p('这里的响应由本地样本提供。时延反映本机运行，Token 是随样本回放的计数。'));

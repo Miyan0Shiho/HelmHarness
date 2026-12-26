@@ -515,10 +515,22 @@ function attemptDetails(entries, start, row, projected, reader) {
     const effective = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.forwarded');
     const refusal = entries.find(e => eq(e.dispatchId, d.dispatchId) && e.kind === 'transport.blocked');
     const rejected = refusal && !effective && !response;
+    const failures = entries.filter(e => e.kind === 'transport.failure' && eq(e.dispatchId, d.dispatchId));
+    const [failed] = failures;
+    const failure = failures.length === 1 && !refusal && !response && d.dispatchId && !d.fields.manifestOmitted
+      && eq(failed.modelCallId,d.modelCallId) && eq(failed.attemptId,d.attemptId)
+      && failed.processInstanceId === d.processInstanceId && failed.fields.remoteAccepted === null
+      && entries.filter(e => e.kind === 'transport.dispatched' && e.dispatchId === d.dispatchId).length === 1
+      && seq(d) < seq(failed) && (!end || seq(failed) < seq(end))
+      && (!effective || (seq(d) < seq(effective) && seq(effective) < seq(failed)))
+      ? { seq: seq(failed), kind: !Object.hasOwn(failed.fields,'failureKind') ? null
+        : ['dns','reset','refused','timeout','tls','cancelled','unknown'].includes(failed.fields.failureKind)
+          ? failed.fields.failureKind : 'unknown', remoteAccepted: null } : null;
     const payload = (effective ?? d).fields;
     const observed = reader.scan(messageParts(effective ?? d));
     return { seq: seq(d), id: d.dispatchId, header: seq(response), status: fields(response).status ?? null,
       sdkBytes: d.fields.bytes ?? null, forwarded: seq(effective),
+      ...(failure ? { failure } : {}),
       blocked: seq(refusal), reason: fields(refusal).reason ?? null, checkedBytes: fields(refusal).bytes ?? null,
       bytes: rejected ? null : payload.bytes ?? null, route: rejected ? 'blocked' : payload.route ?? null, retryOf: d.fields.retryOf,
       effort: payload.effort, maxOutput: payload.maxOutputTokens, visible: rejected ? [] : observed.visible,
