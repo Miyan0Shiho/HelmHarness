@@ -93,6 +93,31 @@ test('ordinary SDK recording proves a three-part source and keeps tables, propos
   }
 });
 
+test('a fixed wrong answer cannot imply an input cut, even when both arms save it to disk', async () => {
+  const old = await sdkRecording({ writeAfter: true, splitRow: 'legacy' });
+  const current = await sdkRecording({ writeAfter: true, splitRow: 'lines' });
+  const inspect = sample => {
+    const { frame, rows, calls, connections, shortenedOnDisk } = sample;
+    assert.equal(connections, 0);
+    assert.equal(calls, 8);
+    assert.equal(shortenedOnDisk, true);
+    const report = diagnose(frame.data, frame.through);
+    const cuts = localSplits(rows, report, frame.data.events);
+    assert.equal(cuts.checked, 1);
+    assert.equal(cuts.gaps, 0);
+    const [a, b] = rows.slice(4, 6).map(r => JSON.parse(r.saved.inputs[0].body).messages[1].content);
+    return { a, b, cuts: cuts.splits };
+  };
+  const a = inspect(old), b = inspect(current);
+  assert.deepEqual(a.cuts.map(c => [c.left.text, c.right.text]), [['8', '12,CD202']]);
+  assert.deepEqual(b.cuts, []);
+  const boundary = a.cuts[0];
+  const before = boundary.left.offset - 1, after = boundary.right.offset;
+  assert.equal(a.a.slice(0, before) + a.a.slice(before + 1), b.a);
+  assert.equal(a.b.slice(0, after) + '8' + a.b.slice(after), b.b);
+  assert.equal(old.rows[6].saved.tools[0].arguments, current.rows[6].saved.tools[0].arguments);
+});
+
 test('an existing session keeps absolute indices and refuses an unverified missing prefix', async () => {
   const { frame, rows, trace, connections, calls } = await sdkRecording({ existing: true });
   assert.equal(connections, 0);

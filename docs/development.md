@@ -176,6 +176,10 @@ pnpm trace:record --session session-01 --minutes 30 --include-inputs
 
 打开命令打印的本机 `private.html`。第一条单独记录接口实际返回的字段。第二条还会在当前请求里记录过去的对话、工具内容与历史推理，须明确接受这些数据被保存在本机。文件可能含密钥、个人信息或未公开的工作材料。不要上传、提交、外发或作为下一个模型的默认输入。正常使用模型仍会产生费用。
 
+### 在宿主中比较上下文选项
+
+直接嵌入 [createApplication](../apps/server/src/application.ts) 的宿主可以传入与服务层相同的 `runtimeConfig`。例如在相同录制环境先保留默认配置，再传 `{ compaction: { summarySplit: 'legacy' } }` 对照旧切分方式。见[选项与限制](trace.md)及[SDK 离线对照](../scripts/trace/local-splits-sdk.test.mjs)。仅由可信启动方配置，不从浏览器请求读取覆盖值。模型、窗口、输出上限和安全余量仍以服务的会话设置与固定配置为准。
+
 ### 在不调用模型的情况下检查本轮复盘
 
 ```bash

@@ -21,6 +21,8 @@ export interface ApplicationOptions {
   readonly authToken?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly providerFactory?: CreateServiceOptions['providerFactory'];
+  /** Trusted host settings only. No runtime overrides are accepted over HTTP. */
+  readonly runtimeConfig?: CreateServiceOptions['runtimeConfig'];
   readonly localRecording?: CreateServiceOptions['localRecording'];
   readonly instructions?: CreateServiceOptions['instructions'];
   readonly worktreeRoot?: string;
@@ -56,6 +58,7 @@ export async function createApplication(options: ApplicationOptions) {
       settings,
       dataDir,
       defaultWorkspace: resolve(options.workspace),
+      ...(options.runtimeConfig ? { runtimeConfig: options.runtimeConfig } : {}),
       ...(options.localRecording && !options.demo ? { localRecording: options.localRecording } : {}),
       demo: options.demo ?? false,
       trace: { enabled: (options.environment ?? process.env).HELMHARNESS_TRACE !== 'off' },

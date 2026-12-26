@@ -30,10 +30,11 @@ async function idle(service, sessionId) {
   throw Error('OFFLINE_RUN_TIMEOUT');
 }
 
-export async function sdkRecording({ existing = false, includeInputs = true, writeAfter = false } = {}) {
+export async function sdkRecording({ existing = false, includeInputs = true, writeAfter = false, splitRow } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hh-summary-cut-')), sessionId = randomUUID();
   const dataDir = join(root, 'data'), workspace = join(root, 'ws');
   const options = { dataDir, workspace, webRoot: root, worktreeRoot: join(root, 'branches'),
+    ...(splitRow === 'legacy' ? { runtimeConfig: { compaction: { summarySplit: 'legacy' } } } : {}),
     environment: { HELMHARNESS_API_KEY: 'offline-fixture-only' },
     instructions: { userInstructionFiles: [], userSkillDirectories: [] } };
   const target = 'CD202 vol-02.csv 第 812 行';
@@ -45,7 +46,8 @@ export async function sdkRecording({ existing = false, includeInputs = true, wri
     { content: 'Data 3 rows or 5 rows\n' + target },
     { content: 'recent remainder' },
     ...(writeAfter ? [
-      { content: 'summary' }, { content: 'summary' }, { content: 'Recorded value 12 for CD202.' },
+      { content: 'summary' }, ...(!splitRow ? [{ content: 'summary' }] : []),
+      { content: 'Recorded value 12 for CD202.' },
       { tool_calls: [{ ...call(0, 'write_file', { path: 'selection.csv', content: shortened }), id: 'offline-selection' }] },
       { content: 'Saved the selection.' },
     ] : []),
@@ -67,9 +69,12 @@ export async function sdkRecording({ existing = false, includeInputs = true, wri
     };
     mkdirSync(workspace);
     const head = 'source_line,code,value\n';
-    // One physical row exceeds the next segment's 1,112 ASCII characters.
-    // The header, the first digit, and the remainder land in three requests.
-    writeFileSync(join(workspace, 'vol-01.csv'), head + '812,CD202,' + 'x'.repeat(1100) + ':812:' + 'y'.repeat(385));
+    // By default one physical row spans three requests and the torn number
+    // is in a value. In the two-request contrast put a labelled source row
+    // across the old scalar boundary. Both arms have identical file bytes.
+    const body = splitRow ? '813,CD203,' + 'x'.repeat(928) + '\n812,CD202,' + 'y'.repeat(551)
+      : '812,CD202,' + 'x'.repeat(1100) + ':812:' + 'y'.repeat(385);
+    writeFileSync(join(workspace, 'vol-01.csv'), head + body);
     writeFileSync(join(workspace, 'vol-02.csv'), head + '824,CD233,y\n825,CD244,z');
 
     async function send(text) {
