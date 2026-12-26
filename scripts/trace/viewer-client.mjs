@@ -920,6 +920,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const items = pastRows(revealedAttempts());
     const counts = privateChecks.tables(items, report, current);
     const volumes = privateChecks.citations(items, report, current);
+    const cuts = privateChecks.splits(items, report, current);
     const facts = t => p('跳过 ' + fmt(t.skipped) + ' 项，另有 ' + fmt(t.gaps) + ' 处无法核对。'
       + (t.limited ? '触及扫描上限，结果不完整。' : '未检出线索不能证明没有错误。'));
     function table(g) {
@@ -944,6 +945,23 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
             + (m.kind === 'withHeaders' ? '逐份计入表头' : '整组只计一次表头') + '的结果一致。请核对它们各自在说什么。'))),
         details('查看材料与输入位置', ...list));
     }
+    function splitEvidence(c) {
+      const { left, right, reference } = c;
+      const whole = left.text + right.text;
+      const location = (label, a) => line(label, row(
+        qLink(a.q), '分段', link(a.segment), a.boundary === 'forwarded' ? '转交' : 'SDK', link(a.input),
+        a.route === 'replay' ? tag('离线回放') : null,
+        '消息 ' + (a.position + 1) + ' · 偏移 ' + fmt(a.offset), '收口', link(a.seq)));
+      return e('section', 'revision-pair summary-split',
+        e('h4', '', (c.kind === 'number' ? '数字' : '编号') + '在这里断开'),
+        row(tag(left.text, 'amber'), '│', tag(right.text, 'amber'), '拼接后', e('b', '', whole)),
+        row('原消息', link(c.source), '历史位置 ' + c.historyIndex, '渲染', link(c.render),
+          '渲染偏移 ' + fmt(c.offset) + ' · 正文偏移 ' + fmt(c.contentOffset)),
+        location('前段结束', left), location('后段开始', right),
+        reference ? location('同版完整记录', reference) : p('未找到更早的同版完整输入。'),
+        row(reference ? evidenceLink(whole, reference.seq, '查完整输入') : null,
+          evidenceLink(right.text, right.seq, '查后段原文')));
+    }
     function mismatch(m) {
       const source = (label, s) => line(label, row(s.path, s.line ? 'CSV 文件第 ' + s.line + ' 行' : null,
         qLink(s.q), '提案', link(s.proposal), '返回', link(s.returned), '回执', link(s.receipt),
@@ -955,8 +973,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         source('文中所引', m.cited), source('原行所在', m.actual));
     }
     return [
-      title('全程概览  /  私密录制', '核对材料、数字和引用'),
+      title('全程概览  /  私密录制', '核对材料、数字和摘要切口'),
       p('只读到当前游标。核对依赖提前录制的输入、输出和执行记录。缺失的原文无法补录。'),
+      box('摘要切口 · ' + cuts.splits.length + ' 处数字或编号被切开',
+        p('已对齐 ' + fmt(cuts.checked) + ' 处消息跨段边界。按实际输入核对两侧。切开只能证明输入分段，是否误读须另查后续推理、摘要与文件。'),
+        ...cuts.splits.map(splitEvidence),
+        cuts.splits.length ? p('消息从第 1 条算起。历史位置与 UTF-16 偏移从 0 算起。前段偏移在最后一个字符之后。') : null,
+        facts(cuts)),
       box('分卷引用 · ' + volumes.mismatches.length + ' 处不一致',
         p('核实了 ' + fmt(volumes.checked) + ' 处明确卷名和源行的引用。比较同组同表头的完整材料。写入提案仍须单独核对执行结果。'),
         ...volumes.mismatches.map(mismatch), facts(volumes)),

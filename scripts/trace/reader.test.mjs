@@ -255,6 +255,16 @@ test('HTML compiles untrusted content as inert data and authorises only the loca
   assert.equal((html.match(/<script/g) ?? []).length, 2);
 });
 
+test('only private pages embed the input material checks', () => {
+  const frame = snapshot(sample());
+  const ordinary = page(frame), chooser = page(), privatePage = page({ ...frame, local: {} });
+  for (const name of ['localSplits', 'localTables', 'localCitations']) {
+    const token = 'function ' + name + '(';
+    assert.ok(privatePage.includes(token));
+    assert.ok(!ordinary.includes(token) && !chooser.includes(token));
+  }
+});
+
 test('same marker set with a different first message never becomes a verified forwarding match', () => {
   const b = sample([hit, hit, hit, hit]);
   const [r, a, d, f] = b.events;
