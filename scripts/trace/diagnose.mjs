@@ -1014,6 +1014,86 @@ function rereadsAfterCuts(events, requests, summaries, actions) {
   }
   return episodes;
 }
+// Look for complete read batches after an approved write batch was read back.
+// This is a navigation aid. A repeated check may be intentional, and matching
+// bytes cannot establish whether the work satisfies the user.
+function readbackRevisits(requests, actions, events) {
+  const byQ = group(actions, a => a.originQ);
+  const gaps = events.filter(e => e.kind === 'capture.gap').map(seq);
+  const results = [];
+  for (const [run, turns] of group(requests, q => q.run)) {
+    const previous = new Map();
+    let state, last = 0;
+    for (const q of turns) {
+      if (q.purpose !== 'answer') continue;
+      const batch = byQ.get(q.q) ?? [], t = q.tries.at(-1);
+      const complete = t?.terminal && t?.finish === 'tool_calls' && q.delivery?.state === 'answer_matched'
+        && Array.isArray(t.slots) && t.slots.length > 0 && t.slots.length === batch.length && last < q.seq
+        && new Set(batch.map(a => a.call)).size === batch.length
+        && batch.every(a => a.run === run && a.pathId && !a.child && a.originState === 'answer_matched'
+          && a.execution === 'returned' && a.error === false && a.seq === q.delivery.assistant
+          && a.call && t.slots.some(s => s.call === a.call && s.tool === a.tool)
+          && a.seq < a.entered && a.entered < a.returned && a.returned < a.observedAt);
+      if (!complete) { state = undefined; previous.clear(); continue; }
+      const end = Math.max(...batch.map(a => a.observedAt));
+      if (gaps.some(at => at > last && at <= end)) { state = undefined; previous.clear(); last = end; continue; }
+      last = end;
+      if (batch.every(a => a.tool === 'write_file' && a.approval === 'approved' && a.disk === 'change_observed'
+        && a.changes.length === 1 && a.changes[0].match && a.changes[0].exists
+        && eq(a.changes[0].after,a.intendedFile) && eq(a.pathId,a.changes[0].pathId)
+        && a.entered < a.changes[0].seq && a.changes[0].seq < a.returned)
+        && new Set(batch.map(a => a.pathId)).size === batch.length) {
+        const writes = batch.map(a => ({ path: a.path, pathId: a.pathId, change: a.changes[0].seq,
+          version: a.changes[0].after, bytes: a.changes[0].bytes }));
+        for (const w of writes) previous.delete(w.pathId);
+        state = { run, writeQ: q.q, writes, checkedQ: null, groups: [], streak: 0 };
+        continue;
+      }
+      if (!batch.every(a => a.tool === 'read_file' && !a.changes.length && a.read?.coverage === 'whole'
+        && eq(a.read.pathId,a.pathId) && a.read.exactUtf8 && a.read.version && a.rawEqualsReceipt)) {
+        state = undefined; previous.clear(); continue;
+      }
+      const items = batch.map(a => {
+        const prior = previous.get(a.pathId);
+        const repeated = prior && prior.observedAt < a.entered && eq(prior.read.version,a.read.version);
+        return { pathId: a.pathId, read: a.observedAt, prior: repeated ? prior.observedAt : null, bytes: a.read.bytes };
+      });
+      for (const a of batch) previous.set(a.pathId,a);
+      if (!state) continue;
+      let changed = false;
+      for (const a of batch) {
+        const w = state.writes.find(w => w.pathId === a.pathId);
+        if (!w) continue;
+        if (w.version !== a.read.version || w.bytes !== a.read.bytes) { changed = true; break; }
+        w.read ??= a.observedAt;
+      }
+      if (changed) { state = undefined; continue; }
+      const ready = state.checkedQ != null;
+      const repeated = items.filter(i => i.prior);
+      state.groups.push({ q: q.q, end, items, repeats: repeated.length });
+      if (!ready && state.writes.every(w => w.read)) state.checkedQ = q.q;
+      state.streak = ready && repeated.length === batch.length ? state.streak + 1 : 0;
+      if (!state.trigger && state.streak === 2) {
+        state.trigger = end;
+        state.first = state.groups.at(-2).end;
+        results.push(state);
+      }
+    }
+  }
+  return results.map(({ streak, ...s }) => {
+    const lastQ = s.groups.at(-1).q;
+    const interval = requests.slice(s.checkedQ, lastQ).filter(q => q.run === s.run);
+    const legs = interval.flatMap(q => q.tries);
+    const settled = legs.filter(t => t.state === 'settled' && t.terminal && t.usage);
+    const counts = [...group(settled,t => t.source)].map(([source, tries]) => ({
+      source, calls: tries.length, tokens: tries.reduce((sum,t) => sum + t.tokens,0),
+    }));
+    const after = s.groups.filter(g => g.q > s.checkedQ).flatMap(g => g.items);
+    return { ...s, lastQ, counts, other: legs.length - settled.length, reads: after.length,
+      repeats: count(after, i => i.prior != null), summaries: count(interval,q => q.purpose === 'summary') };
+  });
+}
+
 // Join only serial, byte-identical write proposals in the same run. A
 // rejected preparation and a human denial are distinct. Neither proves that
 // retrying was unreasonable or that the model used the available response.
@@ -1474,6 +1554,9 @@ export function diagnose(bundle, through = bundle.manifest.through) {
   const files = fileHistory(actions, restores, requests, effects);
   const anomalies = [];
   const flag = (code, where, related = []) => anomalies.push({ code, seq: where, evidence: uniq(related.filter(x => x != null)).sort((a, b) => a - b) });
+  const revisits = readbackRevisits(requests, actions, events);
+  for (const r of revisits) flag('reads_after_verified_write', r.trigger,
+    [r.first, ...r.writes.flatMap(w => [w.change,w.read])]);
   const blockedWrites = repeatedBlockedWrites(actions, requests, events);
   for (const r of blockedWrites) flag('same_write_blocked_twice', r.after.receipt,
     [r.before.seq, r.before.decision, r.before.receipt, r.direct[0]?.wire, r.after.seq, r.after.decision]);
@@ -1633,7 +1716,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     version: 1, through, partial, captured: events.length, scope: bundle.manifest.scope, gaps: uniq(gaps),
     reviewed: reader.labels.length, inherited: ofKind('session.forked').length > 0, processes,
     outcome: final?.outcome ?? summaries.at(-1)?.result ?? 'unknown',
-    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions, continued, shifts, rereads, blockedWrites,
+    runs, totals, counts, workload: load, files, resume, boundaries, duplicate, steering, budgets, instructions, goals, questions, continued, shifts, rereads, blockedWrites, revisits,
     requests, detached, actions, hooks, memoryJobs, clips, rolling, summaries, markers, argumentOnly, restores, repeats, changedReads,
     anomalies: anomalies.sort((a, b) => a.seq - b.seq),
     limitations: ['no_inference_about_private_reasoning', 'no_remote_effect_guarantee', 'no_billing_confirmation',

@@ -68,6 +68,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     summary_mid_line: '摘要在长行内切分',
     same_write_blocked_twice: '相同写入提案两次被拦截',
     batch_reread_after_cut: '压缩后成批重读同版文件',
+    reads_after_verified_write: '核验写入后连续重读',
     memory_change_with_history: '记忆注入已变，仍带历史推理',
     memory_withdrawn_committed: '笔记撤回后仍写回', memory_update_overstated: '未写回却报告成功',
     goal_revision_conflict: '目标版本冲突', goal_budget_exhausted: '目标续行额度用完', goal_retry_scheduled: '续行调度重试',
@@ -579,6 +580,26 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         + '在下一次压缩之前又整份读回 ' + bytes(r.bytes) + '，每个路径计一次。摘要仍可能保留相关事实，核验性重读也可能必要。'),
       details('逐个核对读取、压缩和重读', ...positions));
   }
+  function revisitView(r) {
+    const checks = r.writes.map(w => line(w.path.join(' / ') || short(w.pathId),
+      row('写入变更', link(w.change), '完整读回相同版本', link(w.read), bytes(w.bytes))));
+    const first = r.groups.find(g => g.end === r.first);
+    const last = r.groups.find(g => g.end === r.trigger);
+    const routes = r.counts.map(k => row(tag(routeTitle[k.source] ?? tr(k.source)), fmt(k.calls) + ' 次',
+      tag(fmt(k.tokens) + ' Token')));
+    return box('写入并核验后，仍有 ' + fmt(r.repeats) + ' 次同版读取',
+      row('写入', qLink(r.writeQ), '→ 读回全部目标', qLink(r.checkedQ), '→ 连续两批同版读取',
+        qLink(first.q), qLink(last.q), link(r.trigger)), ...checks,
+      p('截至 Q' + r.lastQ + '，完成上述核验后又完整读取 ' + fmt(r.reads) + ' 次。'
+        + '同一路径和版本仅与本轮更早的完整读取比较。核验文件字节不代表任务正确或已经完成。'),
+      ...routes,
+      p('用量区间从核验后的第一条请求到最后一组读取提案，含 ' + fmt(r.summaries) + ' 次摘要。'
+        + (r.other ? '另有 ' + fmt(r.other) + ' 次不在已核算范围。' : '') + '不能把区间总量都视为可以节省的成本。'),
+      details('逐批查看读回与先前版本', ...r.groups.map(g => details(
+        'Q' + g.q + ' · 同版 ' + g.repeats + ' / ' + g.items.length,
+        row(qLink(g.q), '本批最后回执', link(g.end)), ...g.items.map(i =>
+          row(link(i.read), bytes(i.bytes), i.prior ? row('同版前次', link(i.prior)) : tag('未见相同版本')))))));
+  }
   function blockedWriteView(r) {
     function point(label, item) {
       const action = report.actions.find(a => a.seq === item.seq && a.call === item.call);
@@ -641,6 +662,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         fields([['窗口', fmt(b.window)], ['预留输出', fmt(b.output)], ['剩余', fmt(b.headroom)],
           ['记忆', fmt(b.memory)], ['后置输入', fmt(b.tail)], ['不透明部分', fmt(b.opaque)]])))) : null,
       ...report.shifts.filter(s => s.to.q === q.q).map(shiftView),
+      ...report.revisits.filter(r => [r.writeQ,r.checkedQ,r.lastQ].includes(q.q)
+        || r.groups.some(g => g.q === q.q && g.end === r.trigger)).map(revisitView),
       ...report.rereads.filter(r => r.before === q.q || r.after === q.q || r.summaries.includes(q.q)).map(rereadView),
       ...report.blockedWrites.filter(r => r.before.q === q.q || r.after.q === q.q).map(blockedWriteView),
       ...report.memoryJobs.filter(j => j.q === q.q).map(j => box('后台记忆的实际结果', memoryJob(j))),
@@ -819,6 +842,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       parent_succeeded_child_error: '父工具正常返回，其中一项子操作却产生错误回执。核对是否被拒签、参数无效，或已进入执行器。',
       parent_failed_after_effect: '父工具报告错误时，子调用已经造成文件变化。重新运行前先核验该版本。',
       unlinked_child: '子调用没有可靠的父工具入口。缺明确信息时不猜测由哪个模型请求发起。',
+      reads_after_verified_write: '最近一批写入经过完整读回。随后连续两批读取都曾在本轮读到同一版本。请检查是否还有必要核验的事实，以及用户是否已经收到交付。',
       batch_reread_after_cut: '本轮压缩之前刚读到的材料，在续答里又按原版读了一批。可结合当时余量和摘要原文判断哪些重读可以避免。',
       summary_mid_line: '当前片段装不下一整行，也没有找到靠近切口的分隔符。请对照前一段末尾和后一段开头，检查数字或编号是否被断开。仅由行内切分不能证明生成错误。',
       same_write_blocked_twice: '同一轮任务里发生了两次可核对的写入拦截，适合与交接说明对照。',
@@ -869,6 +893,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     };
     return [title('线索  /  #' + x.seq, tr(x.code)), p(notes[x.code] ?? '这条规则只用于定位，请结合上下游事件核验。'),
       ...(x.code === 'batch_reread_after_cut' ? report.rereads.filter(r => r.trigger === x.seq).map(rereadView) : []),
+      ...(x.code === 'reads_after_verified_write' ? report.revisits.filter(r => r.trigger === x.seq).map(revisitView) : []),
       ...(x.code === 'same_write_blocked_twice' ? report.blockedWrites.filter(r => r.after.receipt === x.seq).map(blockedWriteView) : []),
       ...(x.code === 'memory_change_with_history' ? report.shifts.filter(s => s.wire === x.seq).map(shiftView) : []),
       row(link(x.seq), ...x.evidence.map(link)), rowData ? associations(rowData) : null, raw(x),
@@ -959,6 +984,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         row('原消息', link(c.source), '历史位置 ' + c.historyIndex, '渲染', link(c.render),
           '渲染偏移 ' + fmt(c.offset) + ' · 正文偏移 ' + fmt(c.contentOffset)),
         location('前段结束', left), location('后段开始', right),
+        c.coverage?.count > 2 ? row('完整消息跨 ' + fmt(c.coverage.count) + ' 段',
+          qLink(c.coverage.first.q), '至', qLink(c.coverage.last.q)) : null,
         reference ? location('同版完整记录', reference) : p('未找到更早的同版完整输入。'),
         row(reference ? evidenceLink(whole, reference.seq, '查完整输入') : null,
           evidenceLink(right.text, right.seq, '查后段原文')));
@@ -977,7 +1004,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       title('全程概览  /  私密录制', '核对材料、数字和摘要切口'),
       p('只读到当前游标。核对依赖提前录制的输入、输出和执行记录。缺失的原文无法补录。'),
       box('摘要切口 · ' + cuts.splits.length + ' 处数字或编号被切开',
-        p('已对齐 ' + fmt(cuts.checked) + ' 处消息跨段边界。按实际输入核对两侧。切开只能证明输入分段，是否误读须另查后续推理、摘要与文件。'),
+        p('已对齐 ' + fmt(cuts.checked) + ' 处消息正文切口。按实际输入核对两侧。切开只能证明输入分段，是否误读须另查后续推理、摘要与文件。'),
         ...cuts.splits.map(splitEvidence),
         cuts.splits.length ? p('消息从第 1 条算起。历史位置与 UTF-16 偏移从 0 算起。前段偏移在最后一个字符之后。') : null,
         facts(cuts)),
@@ -1042,6 +1069,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     return [
       title('全程概览  /  文件', '读回与覆盖', tag(report.files.length + ' 个变更路径')),
       p('每一版都保留实际观测的位置。两次写入同一路径之间的读取可能只读到片段，外部改动也可能没有记录。'),
+      ...report.revisits.map(revisitView),
       ...report.blockedWrites.map(blockedWriteView),
       revisionView(),
       ...report.rereads.map(rereadView),

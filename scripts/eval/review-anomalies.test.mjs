@@ -54,6 +54,43 @@ test('a cut followed by the same two whole-file versions is visible only after t
   assert.equal(diagnose(changed).rereads[0].items.length, 1);
 });
 
+test('two later batches of identical reads require a complete equal-version readback and settled cost boundaries', async t => {
+  const file = 'result.csv';
+  const write = [['write_file', { path: file, content: 'n\n874\n' }]];
+  const check = [['read_file', { path: file }]];
+  const config = { outputs: [file], stages: [{ text: '核验并再查原件。', writes: [file] }] };
+  const b = await run(t, [two,write,check,two,two,two], 12, config);
+  const report = diagnose(b);
+  assert.equal(report.revisits.length,1);
+  const [r] = report.revisits;
+  assert.deepEqual([r.writeQ,r.checkedQ,r.lastQ,r.reads,r.repeats,r.summaries],[2,3,6,6,6,0]);
+  assert.deepEqual(r.counts,[{ source: 'replay', calls: 3, tokens:180 }]);
+  assert.equal(r.writes[0].change,report.actions[2].changes[0].seq);
+  assert.equal(r.writes[0].read,report.actions[3].observedAt);
+  assert.equal(r.trigger,r.groups[2].end);
+  assert.equal(report.anomalies.find(v => v.code === 'reads_after_verified_write').seq,r.trigger);
+  assert.deepEqual(diagnose(b,r.trigger-1).revisits,[]);
+  const at = diagnose(b,r.trigger).revisits[0];
+  assert.equal(at.lastQ,5);
+  assert.equal(at.repeats,4);
+  assert.equal(at.counts[0].tokens,120);
+  assert.equal(at.groups.flatMap(g => g.items).every(i => i.read <= r.trigger),true);
+  const missing = structuredClone(b);
+  missing.events = missing.events.filter(e => e.traceSeq !== r.writes[0].change);
+  assert.deepEqual(diagnose(missing).revisits,[]);
+  const first = report.actions[3];
+  for (const change of [{ returnedChars:1 }, { fileVersion:'other' }, { exactUtf8:false }, { start:1 }]) {
+    const altered = structuredClone(b);
+    const row = altered.events.find(e => e.traceSeq === first.returned);
+    Object.assign(row.fields.read,change);
+    assert.deepEqual(diagnose(altered).revisits,[]);
+  }
+  const noReadback = await run(t,[two,write,two,two,two],12,config);
+  assert.deepEqual(diagnose(noReadback).revisits,[]);
+  const interrupted = await run(t,[two,write,check,two,deny,two],12,config);
+  assert.deepEqual(diagnose(interrupted).revisits,[]);
+});
+
 test('an opted-in automatic cut can carry the entire last read batch once without new executions', async t => {
   const b = await run(t, [two, two, deny, deny], 310, { preserveRecentReads: true });
   const a = diagnose(b);
