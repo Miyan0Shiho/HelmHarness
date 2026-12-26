@@ -910,8 +910,17 @@ test('same path alone cannot verify the last file, reveal a later change or turn
   assert.equal(checks()[0].receiptPreserved, false);
   const read = () => diagnose(b).actions.find(a => a.read)?.read;
   assert.equal(read().physicalLines, undefined);
+  assert.equal(read().headerMode, undefined);
   Object.assign(end.fields.read, { physicalLines: 2, endsWithLf: true, lastPhysicalLineEmpty: false });
   assert.deepEqual([read().lines, read().physicalLines, read().endsWithLf, read().lastPhysicalLineEmpty], [3,2,true,false]);
+  for (const mode of ['physical', 'positions']) {
+    end.fields.read.headerMode = mode;
+    assert.equal(read().headerMode, mode);
+  }
+  end.fields.read.headerMode = 'not-a-mode';
+  assert.equal(read(), undefined);
+  assert.doesNotMatch(JSON.stringify(diagnose(b)), /not-a-mode/);
+  delete end.fields.read.headerMode;
   end.fields.read.physicalLines = 3;
   assert.equal(read().physicalLines, undefined);
   assert.equal(read().coverage, 'selection');

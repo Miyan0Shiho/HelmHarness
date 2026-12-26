@@ -1,3 +1,5 @@
+import { wholeReadBody } from './local-read-receipt.mjs';
+
 /**
  * Compare only adjacent, independently observed write_file effects. Runs on
  * demand inside the private viewer. All three arguments are from one cursor.
@@ -167,9 +169,10 @@ export function localRevisions(rows, report, current, includeEffects = false) {
       if (!hit) continue;
       const field = sent.manifest[hit.position], value = sent.messages[hit.position];
       if (field?.role !== 'tool' || value?.role !== 'tool' || field.call !== action.call || field.content?.version !== action.content) continue;
-      const lines = action.read.lines;
-      const expected = path + ' — lines 1-' + lines + ' of ' + lines + '\n' + content;
-      if (value.content !== expected || field.content.chars !== expected.length || field.content.bytes !== bytes(expected)) return false;
+      const returned = events.get(read.returned)?.fields;
+      if (wholeReadBody(path, value.content, action.read, returned?.read) !== content
+        || field.content.chars !== value.content.length || field.content.bytes !== bytes(value.content)
+        || returned.rawResult?.chars !== field.content.chars || returned.rawResult.bytes !== field.content.bytes) return false;
       if (!version.input) Object.assign(version, { readback: read.returned, input: sent.seq, boundary: sent.boundary });
     }
     return true;

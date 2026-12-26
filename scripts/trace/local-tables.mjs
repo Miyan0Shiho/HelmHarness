@@ -1,7 +1,9 @@
+import { wholeReadBody } from './local-read-receipt.mjs';
+
 /**
  * Count CSV records in verified read_file receipts that reappear in a private
  * input. Use one revealed cursor. No filesystem, network, raw reasoning, DOM
- * or public export. This function must be self-contained for the local page.
+ * or public export. Embedded alongside wholeReadBody for the local page.
  */
 export function localTables(rows, report, current) {
   const empty = () => ({ groups: [], covered: 0, skipped: 0, gaps: 0, limited: false });
@@ -171,8 +173,7 @@ export function localTables(rows, report, current) {
       || start.fields.path?.version !== a.pathId || !exact(start.fields.path, p.path)
       || !authorized(a, start.fields)) return null;
     const mark = finish.fields.read;
-    if (mark?.path?.version !== a.pathId || mark.fileVersion !== read.version || !exact(mark.path, p.path)
-      || ['start','end','lines','selectedChars','returnedChars','bytes','exactUtf8'].some(k => mark[k] !== read[k])) return null;
+    if (!exact(mark?.path, p.path)) return null;
     const q = report.requests[a.nextReceiptQ - 1], sent = input(q);
     if (!sent || q.q !== a.nextReceiptQ || q.q <= a.originQ || !(a.observedAt < q.seq)
       || sent.boundary !== a.nextReceiptBoundary || gaps.some(s => p.seq < s && s < sent.end)) return null;
@@ -191,14 +192,10 @@ export function localTables(rows, report, current) {
     const echo = before.tool_calls?.[calls.indexOf(call)];
     if (echo?.type !== 'function' || echo.id !== msg.tool_call_id || echo.function?.name !== 'read_file'
       || echo.function.arguments !== p.raw) return null;
-    const header = p.path + ' — lines 1-' + read.lines + ' of ' + read.lines + '\n';
-    if (!msg.content.startsWith(header) || a.bytes !== a.rawBytes || a.bytes !== bytes(msg.content)
+    if (a.bytes !== a.rawBytes || a.bytes !== bytes(msg.content)
       || [meta.content, receipt.fields.content, finish.fields.rawResult].some(v => v?.version !== a.content || !exact(v, msg.content))) return null;
-    const body = msg.content.slice(header.length);
-    let lines = 1;
-    for (let i = body.indexOf('\n'); i >= 0; i = body.indexOf('\n', i + 1)) lines++;
-    if (body.length !== read.returnedChars || bytes(body) !== read.bytes || lines !== read.lines
-      || /[\x00\ud800-\udfff]/u.test(body)) return null;
+    const body = wholeReadBody(p.path, msg.content, read, mark);
+    if (body === null) return null;
     receipts.set(a.observedAt, { call: a.call, version: a.content, id: msg.tool_call_id, text: msg.content });
     const edge = { q: a.originQ, seq: p.seq, slot: p.slot, returned: a.returned, receipt: a.observedAt,
       nextQ: q.q, nextEnd: sent.end, input: sent.seq, message: hit.position + 1, boundary: sent.boundary };

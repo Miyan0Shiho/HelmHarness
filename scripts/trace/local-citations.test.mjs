@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { diagnose } from './diagnose.mjs';
+import { wholeReadBody } from './local-read-receipt.mjs';
 import { localCitations } from './local-citations.mjs';
 
 const heading = 'source_line,code,label';
@@ -106,10 +107,23 @@ test('link a source identifier to the right volume and physical row in a write p
       { ...common, q: 3, kind: 'answer', seq: final.end.traceSeq, proposal: final.proposal.traceSeq,
         receipt: null, slot: null, line: 1 },
     ] });
-    const standalone = runInNewContext('(' + localCitations.toString() + ')', { TextEncoder });
+    const standalone = runInNewContext(wholeReadBody.toString() + '\n(' + localCitations.toString() + ')', { TextEncoder });
     assert.deepEqual(JSON.parse(JSON.stringify(standalone(rows, diagnose(data), events))), result);
     assert.doesNotMatch(JSON.stringify(result), /草稿|leaf|report\.md|source_line/);
   }
+});
+
+test('an invalid header or missing physical facts cannot support a cross-volume citation', () => {
+  const f = fixture(), mark = f.reads[0].meta, original = f.run();
+  Object.assign(mark, { headerMode: 'physical', physicalLines: 3, endsWithLf: true, lastPhysicalLineEmpty: false });
+  assert.equal(f.run().mismatches.length, 0);
+  for (const row of f.rows) {
+    const input = row.saved.inputs[0];
+    input.body = input.body.replace('lines 1-4 of 4', 'lines 1-3 of 3');
+  }
+  assert.deepEqual(f.run(), original);
+  delete mark.endsWithLf;
+  assert.equal(f.run().mismatches.length, 0);
 });
 
 test('the cursor never borrows a future receipt, proposal, answer or local row', () => {

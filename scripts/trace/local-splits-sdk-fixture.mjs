@@ -30,7 +30,8 @@ async function idle(service, sessionId) {
   throw Error('OFFLINE_RUN_TIMEOUT');
 }
 
-export async function sdkRecording({ existing = false, includeInputs = true, writeAfter = false, splitRow } = {}) {
+export async function sdkRecording({ existing = false, includeInputs = true, writeAfter = false, splitRow,
+  trailingTerminators = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hh-summary-cut-')), sessionId = randomUUID();
   const dataDir = join(root, 'data'), workspace = join(root, 'ws');
   const options = { dataDir, workspace, webRoot: root, worktreeRoot: join(root, 'branches'),
@@ -74,8 +75,8 @@ export async function sdkRecording({ existing = false, includeInputs = true, wri
     // across the old scalar boundary. Both arms have identical file bytes.
     const body = splitRow ? '813,CD203,' + 'x'.repeat(928) + '\n812,CD202,' + 'y'.repeat(551)
       : '812,CD202,' + 'x'.repeat(1100) + ':812:' + 'y'.repeat(385);
-    writeFileSync(join(workspace, 'vol-01.csv'), head + body);
-    writeFileSync(join(workspace, 'vol-02.csv'), head + '824,CD233,y\n825,CD244,z');
+    writeFileSync(join(workspace, 'vol-01.csv'), head + body + (trailingTerminators ? '\n' : ''));
+    writeFileSync(join(workspace, 'vol-02.csv'), head + '824,CD233,y\n825,CD244,z' + (trailingTerminators ? '\r\n' : ''));
 
     async function send(text) {
       await app.service.submit({ sessionId, text, requestId: randomUUID() });

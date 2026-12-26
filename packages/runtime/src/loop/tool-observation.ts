@@ -25,6 +25,20 @@ function fileInput(e: import('../diagnostics.js').EvidenceEncoder, name: string,
 }
 
 type ReadSnapshot = Parameters<NonNullable<ToolExecutionContext['onFileRead']>>[0];
+
+// Validate and copy at the adapter boundary. A bad field must not become
+// free text in metadata or look like a missing field from an older reader.
+function readSnapshot(input: ReadSnapshot): ReadSnapshot | null {
+  const v = { ...input };
+  if (typeof v.relativePath !== 'string' || typeof v.sha256 !== 'string' || typeof v.exactUtf8 !== 'boolean'
+    || ![v.bytes, v.lines, v.start, v.end, v.selectedChars, v.returnedChars].every(n => Number.isSafeInteger(n) && n >= 0)
+    || v.headerMode !== undefined && v.headerMode !== 'physical' && v.headerMode !== 'positions'
+    || v.physicalLines !== undefined && (!Number.isSafeInteger(v.physicalLines) || v.physicalLines < 0)
+    || v.endsWithLf !== undefined && typeof v.endsWithLf !== 'boolean'
+    || v.lastPhysicalLineEmpty != null && typeof v.lastPhysicalLineEmpty !== 'boolean') return null;
+  return v;
+}
+
 interface ClockMarks {
   start: number;
   read?: ReadSnapshot | null;
@@ -96,7 +110,8 @@ export class ToolObservation {
       const mark = this.#marks.get(call.id);
       if (!mark || mark.returned !== undefined) return;
       // Multiple buffers for the same call cannot prove a unique version.
-      mark.read = mark.read === undefined ? input : null;
+      try { mark.read = mark.read === undefined ? readSnapshot(input) : null; }
+      catch { mark.read = null; }
     };
   }
 
