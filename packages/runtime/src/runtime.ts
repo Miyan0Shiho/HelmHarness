@@ -104,6 +104,8 @@ export interface RuntimeConfigOverrides {
   readonly reserveFinalReport?: boolean;
   /** Observe actual local reader results. Use 'guide' for intentional polling or 'off' for exact legacy playback. */
   readonly readLoopPolicy?: ReadPolicy;
+  /** Offer evidence checks after failed lookups or a verified readback. Set false for older projections. */
+  readonly contextualReadAdvice?: boolean;
   /** Opaque historical tools need source verification. Only a host grant can also recover text. */
   readonly contextEvidence?: 'off' | 'notice' | 'recover';
   /** Optional host allowlist of immutable, non-private sources. Empty by default.
@@ -288,6 +290,7 @@ export class AgentRuntime {
   private readonly preserveRecentReads: boolean;
   private readonly reserveFinalReport: boolean;
   private readonly readLoopPolicy: ReadPolicy;
+  private readonly contextualReadAdvice: boolean;
   private readonly readEvidence: ReadEvidence | undefined;
   private readonly contextEvidence: 'off' | 'notice' | 'recover';
   private readonly immutableReadReferences: ReadonlySet<string>;
@@ -318,6 +321,7 @@ export class AgentRuntime {
     this.preserveRecentReads = overrides.preserveRecentReads === true;
     this.reserveFinalReport = overrides.reserveFinalReport === true;
     this.readLoopPolicy = overrides.readLoopPolicy ?? 'guard';
+    this.contextualReadAdvice = overrides.contextualReadAdvice ?? true;
     this.readEvidence = deps.readEvidence;
     this.contextEvidence = overrides.contextEvidence ?? (deps.readEvidence ? 'recover' : 'notice');
     // Never let the older, path-only hint bypass a current version grant.
@@ -812,7 +816,7 @@ export class AgentRuntime {
     const locationLimit = Math.min(512, Math.floor(this.summaryInputBudget() / 16));
     const existingToolCallIds = collectHistoricalToolCallIds(history);
     const progress = this.readLoopPolicy !== 'off' && names.includes('read_file')
-      ? new ReadProgress(this.readLoopPolicy) : undefined;
+      ? new ReadProgress(this.readLoopPolicy, this.contextualReadAdvice) : undefined;
 
     for (let step = 0; step < this.config.maxSteps; step += 1) {
       run.currentStep = step;
@@ -905,7 +909,7 @@ export class AgentRuntime {
 
       // Reject even unsolicited calls on a closed step using normal validation
       // and durable error receipts. Never dispatch against the original tools.
-      const batch = progress || this.readEvidence ? new ReadBatch() : undefined;
+      const batch = progress?.batch() ?? (this.readEvidence ? new ReadBatch() : undefined);
       const beforeHooks = run.toolHookContexts.length;
       await this.executeToolGroup(run, turn.message, allowed, history, existingToolCallIds, batch);
       if (batch) {
@@ -1546,6 +1550,7 @@ export class AgentRuntime {
       const childAbort = new AbortController();
       const children = new Set<Promise<ToolResult>>();
       timing.start(prepared, effectiveInput, approvalId, batch);
+      reads?.executing(item.call, effectiveInput);
       const onRead = timing.fileRead(item.call);
       if (reads && approvalId !== null && item.call.name !== 'write_file') {
         reads.uncertain = true;

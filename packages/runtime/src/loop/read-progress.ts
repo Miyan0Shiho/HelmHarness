@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import type { JsonValue } from '../domain/json.js';
+import { WriteChecks, type WriteStamp } from './write-checks.js';
 import type { ToolCall, ToolMessage } from '../domain/messages.js';
 import type { ToolExecutionContext } from '../ports/tools.js';
 import { readSnapshot, type ReadSnapshot } from './read-receipt.js';
@@ -22,6 +24,16 @@ export class ReadBatch {
   readonly results: Reading[] = [];
   uncertain = false;
   writes = 0;
+  failedReads = 0;
+  readonly saved: WriteStamp[] = [];
+  readonly readbacks: [number, number][] = [];
+
+  constructor(private readonly checks?: WriteChecks) {}
+
+  executing(call: ToolCall, effectiveInput: JsonValue): void {
+    try { this.checks?.start(call, effectiveInput); }
+    catch { this.uncertain = true; }
+  }
 
   tap(call: ToolCall, observer: ToolExecutionContext['onFileRead']): ToolExecutionContext['onFileRead'] {
     if (call.name !== 'read_file') return observer;
@@ -40,8 +52,11 @@ export class ReadBatch {
   delivered(call: ToolCall, message: ToolMessage, position: number): void {
     if (call.name === 'write_file' && !message.isError) {
       this.writes++;
+      const stamp = this.checks?.saved(call, position);
+      if (stamp) this.saved.push(stamp);
       return;
     }
+    if (call.name === 'read_file' && message.isError) this.failedReads++;
     const file = this.snapshots.get(call);
     if (!file || message.isError || message.contentBlocks?.length || message.structuredContent !== undefined
         || !file.relativePath || !/^[a-f0-9]{64}$/.test(file.sha256) || !file.exactUtf8
@@ -49,6 +64,8 @@ export class ReadBatch {
       this.uncertain = true;
       return;
     }
+    const earlier = this.checks?.check(file, message);
+    if (earlier !== undefined) this.readbacks.push([position, earlier]);
     // Different requests returning the same selection (e.g. a limit
     // beyond EOF) are equivalent. Changed text is new even for one version.
     const key = createHash('sha256').update(JSON.stringify([
@@ -74,6 +91,11 @@ export interface ReadDecision {
   readonly hidden: number;
   /** Distinct selections checked again for the first time after being hidden. */
   readonly firstRechecks?: number;
+  /** Failures in consecutive read groups. Never count these as identical observations. */
+  readonly failedReads?: number;
+  readonly recentFailures?: number;
+  /** [whole read receipt, matching successful write receipt]. No names or digest values. */
+  readonly readbacks?: readonly (readonly [number, number])[];
   readonly action: 'observe' | 'guide' | 'no_room' | 'handoff';
 }
 
@@ -85,6 +107,13 @@ const visibleGuide = 'The recent file checks returned the same versions and sele
 const hiddenGuide = 'Repeated file checks have returned unchanged data. Some receipts did not reach an answer in full after compaction. '
   + 'A summary cannot establish absence. If evidence is missing, request a smaller, targeted range or a different source. '
   + 'If there is no remaining gap, answer now.';
+const unavailableGuide = 'Multiple read attempts failed. Check the instructions, available context and existing receipts first. '
+  + 'Use only authorized paths established by the task, tool schema or actual observations. Do not guess filenames, '
+  + 'search for private configuration or work around a denial. If a necessary source is unavailable, identify that gap.';
+const verifyGuide = 'A full read matched the bytes submitted in an earlier successful write. '
+  + 'Before reporting correctness, independently check the conclusions against original inputs and user requirements. '
+  + 'Recompute derived values, resolve conflicting records and verify field assignments. '
+  + 'Respect any restrictions on edits. If verification is incomplete, say what remains uncertain.';
 const warning = ' Repeating only these unchanged reads again may end this run with an unverified handoff.';
 
 /**
@@ -100,13 +129,20 @@ export class ReadProgress {
   private matching = 0;
   private consecutive = 0;
   private guided = 0;
-  private last: Pick<ReadDecision, 'state' | 'fresh' | 'repeated' | 'pairs' | 'firstRechecks'> | undefined;
+  private last: Pick<ReadDecision, 'state' | 'fresh' | 'repeated' | 'pairs' | 'firstRechecks'
+    | 'failedReads' | 'recentFailures' | 'readbacks'> | undefined;
+  private readonly checks: WriteChecks | undefined;
 
-  constructor(private readonly policy: Exclude<ReadPolicy, 'off'>) {}
+  constructor(private readonly policy: Exclude<ReadPolicy, 'off'>, contextual = true) {
+    if (contextual) this.checks = new WriteChecks();
+  }
+
+  batch(): ReadBatch { return new ReadBatch(this.checks); }
 
   private clear(): void {
     this.seen.clear();
     this.versions.clear();
+    this.checks?.reset();
     this.epoch = this.matching = this.consecutive = this.guided = 0;
     this.last = undefined;
     this.pending = [];
@@ -120,7 +156,15 @@ export class ReadProgress {
 
   accept(batch: ReadBatch, count: number): void {
     const reads = batch.results;
+    if (this.checks && batch.failedReads && reads.length + batch.failedReads === count) {
+      const recentFailures = batch.failedReads + (this.last?.recentFailures ?? 0);
+      this.clear();
+      this.last = { state: 'boundary', fresh: 0, repeated: 0, pairs: [],
+        failedReads: batch.failedReads, recentFailures };
+      return;
+    }
     if (!batch.uncertain && count > 0 && batch.writes === count) {
+      this.checks?.commit(batch.saved, count);
       // Keep comparison stamps solely for an advisory after rechecking the
       // versions. A write always opens a new epoch for automatic stopping.
       this.epoch++;
@@ -174,6 +218,7 @@ export class ReadProgress {
     else this.consecutive++;
     this.pending = reads;
     this.last = { state: changed ? 'changed' : fresh ? 'new' : 'repeat', fresh, repeated: pairs.length, pairs,
+      ...(batch.readbacks.length ? { readbacks: batch.readbacks.slice(0, 32) } : {}),
       ...(firstRechecks.size ? { firstRechecks: firstRechecks.size } : {}) };
   }
 
@@ -192,6 +237,13 @@ export class ReadProgress {
     }
     const stats = { ...this.last, total: this.pending.length, matching: this.matching,
       consecutive: this.consecutive, guided: this.guided, hidden };
+    // Evidence reminders do not add to the number of delivered stall warnings.
+    const hint = (this.last.recentFailures ?? 0) >= 2 ? unavailableGuide
+      : this.last.readbacks?.length ? verifyGuide : null;
+    if (!closing && hint && this.consecutive < 2) {
+      if (!fits(hint)) return { decision: { ...stats, action: 'no_room' } };
+      return { decision: { ...stats, action: 'guide' }, guide: hint };
+    }
     if (closing || this.matching < 2)
       return { decision: { ...stats, action: closing && this.stalled ? 'handoff' : 'observe' } };
     const missing = hidden > 0 || this.last.pairs.some(p => p[2] === null);
