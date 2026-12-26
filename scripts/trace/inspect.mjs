@@ -3,6 +3,7 @@
  * No HTTP, SQLite or project imports. Untrusted content stays inside JSON. */
 import { pathToFileURL } from 'node:url';
 import { readTimeline } from './unpack.mjs';
+import { referencedEvidence } from './format.mjs';
 import { diagnose } from './diagnose.mjs';
 
 const size = value => Buffer.byteLength(JSON.stringify(value));
@@ -111,16 +112,7 @@ function select(d, bundle, key) {
   // Never expose a later event, even if its exact id was supplied as a selector.
   const event = id <= through && bundle.events.find(e => e.traceSeq === id);
   if (!event) return;
-  const refs = new Set(), stack = [event.fields];
-  while (stack.length) {
-    const value = stack.pop();
-    if (!value || typeof value !== 'object') continue;
-    if (value.catalog) refs.add(value.catalog);
-    if (value.detail) refs.add(value.detail);
-    else if (value.version && ['positions', 'reviewed', 'truncated'].includes(value.state)) refs.add(value.version);
-    for (const v of Object.values(value)) if (v && typeof v === 'object') stack.push(v);
-  }
-  return { event, evidence: bundle.evidence.filter(e => refs.has(e.version)) };
+  return { event, evidence: referencedEvidence([event], bundle.evidence) };
 }
 
 // Split arrays at element boundaries, preserving their original offsets.

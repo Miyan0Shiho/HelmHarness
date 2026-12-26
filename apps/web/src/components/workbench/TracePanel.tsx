@@ -5,6 +5,7 @@ import { describeError } from '../../api/client.ts';
 import { fetchTraceBundle, fetchTraceOverview, fetchTracePage } from '../../api/endpoints.ts';
 import type { RunObservabilityTrace } from '../../api/types.ts';
 import { comparison, gapLabel, numberText, purposes, rowSummary, sections } from '../../lib/trace-labels.ts';
+import { rowEvidence } from '../../lib/trace-evidence.ts';
 import { collectTraceArchive } from '../../lib/trace-archive.ts';
 import './TracePanel.css';
 
@@ -53,8 +54,7 @@ function RecordLine({ row, evidence }: { row: TraceRow; evidence: readonly Trace
   const [expanded, setExpanded] = useState(false);
   const { name, brief, alert } = rowSummary(row);
   const details = expanded ? JSON.stringify(row, null, 2) : '';
-  const refs = expanded ? evidence.filter(entry => !entry.markers && details.includes(entry.version)) : [];
-  const catalog = expanded ? evidence.find(entry => entry.markers && details.includes(entry.version)) : null;
+  const { refs, catalogs } = expanded ? rowEvidence(row.fields, evidence) : { refs: [], catalogs: [] };
   return (
     <div className="hh-trace-event" data-cursor={row.traceSeq}>
       <button type="button" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>
@@ -68,10 +68,10 @@ function RecordLine({ row, evidence }: { row: TraceRow; evidence: readonly Trace
       </button>
       {expanded && <div>
         <p>{new Date(row.recordedAt).toLocaleString('zh-CN', { hour12: false })} · 业务序号 {row.journalSeq ?? '—'}</p>
-        {catalog?.markers?.length ? <details>
+        {catalogs.map(catalog => catalog.markers?.length ? <details key={catalog.version}>
           <summary>本条已检查 {catalog.markers.length} 个指定标记</summary>
           <p>{catalog.markers.map(m => m.label).join(' · ')}</p>
-        </details> : null}
+        </details> : null)}
         {refs.map(ref => <div key={ref.version} className="hh-trace-tags">
           {ref.tags.map((tag, i) => <span key={i}>{tag.label} [{tag.start}, {tag.end})</span>)}
           {ref.clipped && <span>标记过多，已截断</span>}

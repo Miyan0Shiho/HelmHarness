@@ -83,6 +83,41 @@ test('a non-contiguous global cursor is valid and forward-only analysis cannot s
   assert.equal(diagnose(bundle, 0).markers.length, 0);
 });
 
+test('legacy entries with identical versions keep each occurrence within its own grant', async () => {
+  const { inspect } = await import('./inspect.mjs');
+  const common = { version: ref(8), chars: 5 };
+  const none = { ...common, state: 'not_captured' };
+  const allow = { ...common, state: 'reviewed', catalog: ref(1) };
+  const positions = { ...allow, state: 'positions' };
+  const suppressed = { ...common, state: 'redacted', catalog: ref(1) };
+  const proof = { version: ref(8), publicText: 'CHECK', tags: detail.tags };
+  for (const pair of [[none, allow], [allow, none]]) {
+    const b = sample([...pair, suppressed, miss], [catalog, proof]);
+    verify(b);
+    const r = diagnose(b);
+    const index = pair.indexOf(none);
+    assert.deepEqual(r.requests[index].visible, []);
+    assert.deepEqual(r.requests[index].unavailable, ['CHECK']);
+    assert.deepEqual(r.requests[1 - index].visible, ['CHECK']);
+    assert.deepEqual(r.requests[2].visible, []);
+    assert.deepEqual(r.requests[2].unavailable, []);
+    assert.deepEqual(diagnose(b, 1).requests[0].visible, r.requests[0].visible);
+    assert.equal(snapshot(b, 1).data.evidence.some(e => e.publicText), index === 1);
+  }
+  const mixed = sample([positions, allow], [catalog, proof]);
+  assert.deepEqual(diagnose(mixed, 1).requests[0].visible, ['CHECK']);
+  const before = snapshot(mixed, 1).data.evidence.find(e => e.version === common.version);
+  assert.deepEqual(inspect(mixed, ['s1']).blocks[0].value.evidence.at(-1), before);
+  assert.equal(inspect(mixed, ['s4']).blocks[0].value.evidence.at(-1).publicText, 'CHECK');
+  assert.deepEqual(before.tags, detail.tags);
+  assert.equal(before.publicText, undefined);
+  assert.equal(snapshot(mixed).data.evidence.at(-1).publicText, 'CHECK');
+  const malformed = sample([{ ...hit, state: 'not_captured' }, { ...hit, state: 'reviewed' }],
+    [catalog, { ...detail, publicText: 'CHECK' }]);
+  assert.equal(snapshot(malformed, 1).data.evidence.some(e => e.publicText), false);
+  assert.deepEqual(diagnose(malformed).requests[0].visible, []);
+});
+
 test('unreviewed, expired, clipped or redefined labels never imply absence', () => {
   const unreviewed = { version: ref(6), state: 'not_captured', chars: 12 };
   const clipped = { ...hit, state: 'truncated', detail: ref(7) };
@@ -244,7 +279,7 @@ test('prefix files physically omit outcomes, full identifiers, later labels, fut
 
 test('HTML compiles untrusted content as inert data and authorises only the local script and style by hash', () => {
   const payload = '</script><img src=https://invalid.example/ onerror=alert(0)>';
-  const b = sample([hit], [catalog, { ...detail, publicText: payload }]);
+  const b = sample([{ ...hit, state: 'reviewed' }], [catalog, { ...detail, publicText: payload }]);
   const html = page(snapshot(b));
   assert.ok(html.includes("connect-src 'none'"));
   assert.ok(!html.includes(payload));

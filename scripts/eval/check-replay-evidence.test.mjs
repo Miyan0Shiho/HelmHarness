@@ -21,11 +21,11 @@ test('a physical prefix cannot contain a future response, totals or unused evide
       manifest: { scope: 'session', through: 12, range: { after: 3, before: 13 } },
       overview: { through: 12, rows: 3, totals: 'future_1' },
       events: [
-        { traceSeq: 4, kind: 'provider.finished', fields: { detail: 'shared' } },
+        { traceSeq: 4, kind: 'provider.finished', fields: { version: 'content', state: 'positions', detail: 'shared' } },
         { traceSeq: 7, kind: 'transport.dispatched', fields: {} },
-        { traceSeq: 12, kind: 'provider.finished', fields: { detail: 'future_2' } },
+        { traceSeq: 12, kind: 'provider.finished', fields: { version: 'next', state: 'reviewed', detail: 'future_2' } },
       ],
-      evidence: [{ version: 'shared' }, { version: 'future_2' }],
+      evidence: [{ version: 'shared', contentVersion: 'content' }, { version: 'future_2', contentVersion: 'next' }],
     },
     local: { 4: { content: 'present' }, 7: { content: 'future_3' }, 12: { content: 'future_4' } },
     recording: { records: [{ seq: 12, payload: 'future_5' }] },
@@ -34,7 +34,7 @@ test('a physical prefix cannot contain a future response, totals or unused evide
   assert.ok(cut.restricted);
   assert.deepEqual(cut.data.overview, {});
   assert.deepEqual(cut.data.manifest.range, { after: 3 });
-  assert.deepEqual(cut.data.evidence, [{ version: 'shared' }]);
+  assert.deepEqual(cut.data.evidence, [{ version: 'shared', contentVersion: 'content' }]);
   assert.deepEqual(Object.keys(cut.local), ['4']);
   assert.doesNotMatch(JSON.stringify(cut), /future_/);
   source.data.events[0].fields.detail = 'changed';

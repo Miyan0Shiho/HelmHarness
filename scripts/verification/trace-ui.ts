@@ -129,10 +129,41 @@ try {
       await page.setViewportSize({ width, height: 840 });
       assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     }
+    // Show identical content versions on one page, as seen with older v1
+    // dictionaries. Only the explicitly reviewed occurrence may show text.
+    await panel.getByRole('button', { name: '收起时间线' }).click();
+    const id = (n: number) => 'h_' + n.toString().padStart(32, '0');
+    const descriptors = [
+      { version: id(1), state: 'not_captured' },
+      { version: id(1), state: 'positions', catalog: id(2) },
+      { version: id(1), state: 'reviewed', catalog: id(2) },
+      { version: id(4), state: 'reviewed', detail: id(3) },
+      { version: id(1), state: 'truncated', detail: id(3) },
+      { version: id(1), state: 'redacted', catalog: id(2) },
+    ];
+    const proof = { tags: [{ label: 'MATCH', start: 0, end: 5 }], publicText: 'MATCH approved',
+      expiresAt: Date.now() + 60_000, clipped: false };
+    await page.route(u => u.origin === new URL(url).origin && u.pathname.endsWith('/trace/events'), r => r.fulfill({
+      json: { schemaVersion: 1, through: descriptors.length, traceId: id(5), next: null, gaps: [],
+        events: descriptors.map((content, i) => ({ ...body.events[0], traceSeq: i + 1, kind: 'model.requested',
+          fields: { messages: [{ role: 'user', content }] } })),
+        evidence: [{ ...proof, version: id(1) }, { version: id(2), tags: [],
+          markers: [{ label: 'MATCH', chars: 5, literalId: id(6) }] },
+        { ...proof, version: id(3), contentVersion: id(1), clipped: true }] },
+    }));
+    await panel.getByRole('button', { name: '展开时间线' }).click();
+    for (const [i, [labels, excerpts, catalogs]] of [[0,0,0], [1,0,1], [1,1,1], [0,0,0], [1,1,0], [0,0,1]].entries()) {
+      const row = panel.locator('[data-cursor="' + (i + 1) + '"]');
+      await row.getByRole('button').click();
+      await row.locator('pre[tabindex]').waitFor();
+      assert.equal(await row.locator('.hh-trace-tags').count(), labels);
+      assert.equal(await row.getByText(proof.publicText, { exact: true }).count(), excerpts);
+      assert.equal(await row.locator('summary').count(), catalogs);
+    }
     assert.equal(requests, 3);
     assert.deepEqual(blocked, []);
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ source: 'offline', requests, downloaded: body.events.length, blocked, errors }));
+    console.log(JSON.stringify({ source: 'offline', grants: descriptors.length, requests, downloaded: body.events.length, blocked, errors }));
   } catch (error) {
     await page.screenshot({ path: join(root, 'failure.png') });
     throw error;

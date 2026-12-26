@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { asLines, portableFormat, readExport, sha, verify } from './format.mjs';
+import { asLines, portableFormat, readExport, referencedEvidence, sha, verify } from './format.mjs';
 import { diagnose } from './diagnose.mjs';
 import { chooseFile, mount } from './viewer-client.mjs';
 import { toolGuidance } from './local-guidance.mjs';
@@ -15,20 +15,6 @@ import { localSplits } from './local-splits.mjs';
 import { localSplitTrail } from './local-split-trail.mjs';
 import { localRevisions } from './local-revisions.mjs';
 import { historicalReasoning, identifierLeads, literalPath, localMatches } from './local-search.mjs';
-
-function referenceSet(rows) {
-  const ids = new Set();
-  const pending = rows.map(r => r.fields);
-  while (pending.length) {
-    const v = pending.pop();
-    if (!v || typeof v !== 'object') continue;
-    if (v.catalog) ids.add(v.catalog);
-    if (v.detail) ids.add(v.detail);
-    else if (v.version && ['positions', 'reviewed', 'truncated'].includes(v.state)) ids.add(v.version);
-    for (const child of Object.values(v)) if (child && typeof child === 'object') pending.push(child);
-  }
-  return ids;
-}
 
 // Physical slicing is a publishing boundary. A partial HTML must not contain
 // later events, unused evidence, final state, global totals or names of sources.
@@ -47,13 +33,12 @@ export function frameWindow(bundle, through, after = 0) {
   // Only the lower boundary is safe to keep in a physical prefix.
   const start = after || bundle.manifest.range?.after;
   const rows = bundle.events.filter(r => r.traceSeq > after && r.traceSeq <= through);
-  const ids = referenceSet(rows);
   return { through, restricted, data: {
     // A single sentinel keeps the analyser in prefix mode without disclosing the future waterline.
     manifest: { through: restricted ? through + 1 : full, scope: bundle.manifest.scope,
       ...(Number.isSafeInteger(start) && start > 0 ? { range: { after: start } } : {}) },
     overview: restricted ? {} : bundle.overview,
-    events: rows, evidence: bundle.evidence.filter(item => ids.has(item.version)),
+    events: rows, evidence: referencedEvidence(rows, bundle.evidence),
   } };
 }
 

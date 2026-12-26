@@ -151,7 +151,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   const detail = d => {
     if (!d || !['positions', 'reviewed', 'truncated'].includes(d.state)) return null;
     const item = dict.get(d.detail ?? d.version);
-    return d.detail && d.version !== item?.contentVersion ? null : item;
+    if (!item || item.markers || d.detail && d.version !== item.contentVersion) return null;
+    if (item.publicText != null && d.state !== 'reviewed' && !(d.detail && d.state === 'truncated'))
+      return { ...item, publicText: undefined };
+    return item;
   };
   function markers(labels, fallback = '没有可展示的匹配') {
     if (!labels.length) return p(fallback);

@@ -39,8 +39,11 @@ function evidenceReader(bundle) {
     if (!value || typeof value.version !== 'string') return { hits: [], checked: null, empty: false };
     if (value.chars === 0) return { hits: [], checked: null, empty: true };
     const catalog = scopes.get(value.catalog);
-    const detail = items.get(value.detail ?? value.version);
-    if (value.detail && (!detail || !eq(detail.contentVersion, value.version))) {
+    // v1 used the same dictionary key for identical text, including
+    // occurrences outside a review lease. Permission belongs to this row.
+    const eligible = ['positions', 'reviewed', 'truncated'].includes(value.state);
+    const detail = eligible ? items.get(value.detail ?? value.version) : null;
+    if (eligible && value.detail && (!detail || !eq(detail.contentVersion, value.version))) {
       warnings.add('detail_unavailable');
       return { hits: [], checked: null };
     }
@@ -1476,8 +1479,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     const visit = v => {
       if (!v || typeof v !== 'object') return;
       if (v.catalog) relevant.add(v.catalog);
-      if (v.detail) relevant.add(v.detail);
-      if (v.version && !v.detail && ['positions', 'reviewed', 'truncated'].includes(v.state)) relevant.add(v.version);
+      if (v.version && ['positions', 'reviewed', 'truncated'].includes(v.state)) relevant.add(v.detail ?? v.version);
       for (const child of Object.values(v)) visit(child);
     };
     for (const row of events) visit(row.fields);

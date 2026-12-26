@@ -87,6 +87,32 @@ export function portableFormat() {
 
 const format = portableFormat();
 
+// A v1 dictionary can reuse a content version across review leases. A
+// prefix with only marker permission must not embed another row's text.
+export function referencedEvidence(rows, evidence) {
+  const byId = new Map(evidence.map(x => [x.version, x]));
+  const used = new Set(), text = new Set();
+  const pending = rows.map(r => r.fields);
+  while (pending.length) {
+    const v = pending.pop();
+    if (!v || typeof v !== 'object') continue;
+    if (v.catalog && byId.get(v.catalog)?.markers) used.add(v.catalog);
+    if (v.version && ['positions', 'reviewed', 'truncated'].includes(v.state)) {
+      const item = byId.get(v.detail ?? v.version);
+      if (item && !item.markers && (!v.detail || item.contentVersion === v.version)) {
+        used.add(item.version);
+        if (v.state === 'reviewed' || v.detail && v.state === 'truncated') text.add(item.version);
+      }
+    }
+    for (const child of Object.values(v)) if (child && typeof child === 'object') pending.push(child);
+  }
+  return evidence.filter(item => used.has(item.version)).map(item => {
+    if (item.publicText == null || text.has(item.version)) return item;
+    const { publicText, ...positions } = item;
+    return positions;
+  });
+}
+
 export function asLines({ manifest, overview, events, evidence }) {
   const row = (type, value) => JSON.stringify({ type, value });
   return [row('manifest', manifest), row('overview', overview),
