@@ -293,7 +293,7 @@ test('HTML compiles untrusted content as inert data and authorises only the loca
 test('only private pages embed the input material checks', () => {
   const frame = snapshot(sample());
   const ordinary = page(frame), chooser = page(), privatePage = page({ ...frame, local: {} });
-  for (const name of ['localSplits', 'localSplitTrail', 'localTables', 'localCitations', 'localInputHistory', 'inputHistoryRange']) {
+  for (const name of ['localSplits', 'localSplitTrail', 'localTables', 'localCitations', 'localInputHistory', 'inputHistoryRange', 'localReadDestinations', 'readDestinationRange']) {
     const token = 'function ' + name + '(';
     assert.ok(privatePage.includes(token));
     assert.ok(!ordinary.includes(token) && !chooser.includes(token));

@@ -11,6 +11,7 @@ import { toolGuidance } from './local-guidance.mjs';
 import { localTables } from './local-tables.mjs';
 import { localCitations } from './local-citations.mjs';
 import { localInputHistory, inputHistoryRange } from './local-input-history.mjs';
+import { localReadDestinations, readDestinationRange } from './local-read-destinations.mjs';
 import { localSplits } from './local-splits.mjs';
 import { localSplitTrail } from './local-split-trail.mjs';
 import { localRevisions } from './local-revisions.mjs';
@@ -75,9 +76,9 @@ export function page(frame) {
   const engine = source('./diagnose.mjs').replace('export function diagnose(', 'function diagnose(');
   if (/^\s*(import|export)\s/m.test(engine)) throw new Error('ANALYSER_NOT_STANDALONE');
   const picker = frame == null;
-  const js = ('"use strict";\n' + engine + '\n' + (frame?.local ? localMatches.toString() + '\n' + literalPath.toString() + '\n' + identifierLeads.toString() + '\n' + historicalReasoning.toString() + '\n' + localRevisions.toString() + '\n' + localTables.toString() + '\n' + localCitations.toString() + '\n' + localSplits.toString() + '\n' + localSplitTrail.toString() + '\n' + localInputHistory.toString() + '\n' + inputHistoryRange.toString() + '\n' + toolGuidance.toString() + '\n' : '') + mount.toString() + '\n' + (picker
+  const js = ('"use strict";\n' + engine + '\n' + (frame?.local ? localMatches.toString() + '\n' + literalPath.toString() + '\n' + identifierLeads.toString() + '\n' + historicalReasoning.toString() + '\n' + localRevisions.toString() + '\n' + localTables.toString() + '\n' + localCitations.toString() + '\n' + localSplits.toString() + '\n' + localSplitTrail.toString() + '\n' + localInputHistory.toString() + '\n' + inputHistoryRange.toString() + '\n' + localReadDestinations.toString() + '\n' + readDestinationRange.toString() + '\n' + toolGuidance.toString() + '\n' : '') + mount.toString() + '\n' + (picker
     ? portableFormat.toString() + '\n' + chooseFile.toString() + '\nchooseFile(mount,diagnose,portableFormat());\n'
-    : unpackPacket.toString() + '\nmount(unpackPacket(),diagnose,typeof localMatches === "function" ? localMatches : null,typeof literalPath === "function" ? literalPath : null,typeof identifierLeads === "function" ? identifierLeads : null,typeof historicalReasoning === "function" ? historicalReasoning : null,typeof localRevisions === "function" ? localRevisions : null,typeof localTables === "function" ? {tables:localTables,citations:localCitations,splits:localSplits,trail:localSplitTrail,guidance:toolGuidance,history:localInputHistory,range:inputHistoryRange} : null);\n'
+    : unpackPacket.toString() + '\nmount(unpackPacket(),diagnose,typeof localMatches === "function" ? localMatches : null,typeof literalPath === "function" ? literalPath : null,typeof identifierLeads === "function" ? identifierLeads : null,typeof historicalReasoning === "function" ? historicalReasoning : null,typeof localRevisions === "function" ? localRevisions : null,typeof localTables === "function" ? {tables:localTables,citations:localCitations,splits:localSplits,trail:localSplitTrail,guidance:toolGuidance,history:localInputHistory,range:inputHistoryRange,destinations:localReadDestinations,readRange:readDestinationRange} : null);\n'
   )).replaceAll('\r\n', '\n');
   const css = source('./viewer.css');
   if (/<\/script/i.test(js) || /<\/style/i.test(css)) throw new Error('INVALID_LOCAL_UI_SOURCE');

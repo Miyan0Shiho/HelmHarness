@@ -12,6 +12,7 @@ import { localSplits } from '../trace/local-splits.mjs';
 import { localSplitTrail } from '../trace/local-split-trail.mjs';
 import { localMatches } from '../trace/local-search.mjs';
 import { localInputHistory, inputHistoryRange } from '../trace/local-input-history.mjs';
+import { localReadDestinations, readDestinationRange } from '../trace/local-read-destinations.mjs';
 import { localRevisions } from '../trace/local-revisions.mjs';
 import { localTables } from '../trace/local-tables.mjs';
 import { localCitations } from '../trace/local-citations.mjs';
@@ -46,13 +47,14 @@ export function examine(frame, through) {
     seq: t.end ?? t.seq, purpose: q.purpose, partial: !t.terminal || t.finish === 'length',
     saved: t.end ? frame.local?.[t.end] : undefined,
   })));
-  const splits = localSplits(rows, report, events);
+  const splits = localSplits(rows, report, events, true);
   const revisions = localRevisions(rows, report, events, true);
   const trails = splits.splits.map(c => localSplitTrail(c, rows, report, events, revisions));
   const tables = localTables(rows, report, events);
   const citations = localCitations(rows, report, events);
   const history = localInputHistory(rows, report, events);
-  return { report, splits, revisions, trails, tables, citations, history };
+  const destinations = localReadDestinations(history, splits, report, events);
+  return { report, splits, revisions, trails, tables, citations, history, destinations };
 }
 
 export function verifyCursor(frame, through) {
@@ -129,9 +131,12 @@ function afterReadback(report, frame) {
       else check(m.content === prior.value, 'R06_VERSION');
     }
   }
-  for (const [origin, expected, numbers] of [[21, 16, [22, 23]], [25, 20, [26, 27]], [29, 11, [30]]]) {
+  for (const [origin, expected, numbers, next] of [
+    [18, 8, [19], 20], [20, 8, [22, 23], 21], [21, 16, [22, 23], null],
+    [24, 4, [26, 27], 25], [25, 20, [26, 27], null], [28, 5, [30], 29], [29, 11, [30], null],
+  ]) {
     const batch = reads.filter(a => a.originQ === origin);
-    check(batch.length === expected && batch.every(a => !a.nextReceiptQ), 'R06_CUT_BATCH');
+    check(batch.length === expected && batch.every(a => a.nextReceiptQ === next), 'R06_CUT_BATCH');
     const id = report.requests[numbers[0] - 1].compaction;
     const parts = events.filter(e => e.compactionId === id && e.kind === 'context.segment');
     const sources = parts.flatMap(e => e.fields.sources ?? []);
@@ -164,7 +169,28 @@ function afterReadback(report, frame) {
       if (slices.length > 1) splits++;
     }
   }
-  check(rendered.size === 47 && splits === 2, 'R06_RENDER_COUNT');
+  check(rendered.size === 72 && splits === 2, 'R06_RENDER_COUNT');
+  const saved = n => frame.local[report.requests[n - 1].tries[0].end];
+  const input = n => JSON.parse(saved(n).inputs[0].body).messages;
+  const question = input(18).find(m => m.role === 'user').content;
+  check(question.length === 130 && question.includes('此时没有范围补丁'), 'R06_TASK');
+  for (const n of [18, 20, 21, 24, 25, 28, 29, 31]) {
+    const users = input(n).filter(m => m.role === 'user');
+    check(report.requests[n - 1].purpose === 'answer' && users.length === 1
+      && users[0].content === question, 'R06_TASK_CARRIED');
+  }
+  for (const [n, destinations] of [[19, [20, 21]], [22, [23]], [23, [24, 25]],
+    [26, [27]], [27, [28, 29]], [30, [31]]]) {
+    const summary = saved(n).content;
+    const tail = summary.match(/Open items:.+$/u)?.[0];
+    check(report.requests[n - 1].purpose === 'summary'
+      && tail?.includes('patch.md') && tail.includes('publish.md') && tail.includes('blank-looking final line')
+      && /(?:not resolved|unresolved)/.test(tail), 'R06_OPEN_ITEMS');
+    for (const k of destinations) {
+      const m = input(k)[1];
+      check(m.role === ([22, 26].includes(n) ? 'user' : 'system') && m.content.includes(summary), 'R06_OPEN_CARRY');
+    }
+  }
 }
 
 function carryAt(s, at, frame) {
@@ -175,6 +201,14 @@ function carryAt(s, at, frame) {
   if (revisits.length) {
     const [r] = revisits;
     check(r.checkedQ === 17 && r.trigger === 1181 && flags[0].seq === r.trigger, 'R06_TRIGGER');
+    if (at === 2094 || at === 2095) {
+      const z = readDestinationRange(s.destinations, inputHistoryRange(s.history, 18, 31));
+      check(z?.rows.length === 77 && z.summaryOnly === 47 && z.both === 25 && z.answerOnly === 0
+        && z.blocked === (at < 2095 ? 0 : 5) && z.unknown === (at < 2095 ? 5 : 0)
+        && z.summariesFirst === 8 && z.answersFirst === 17 && z.projection === 0
+        && same(z.rows.filter(d => d.summary?.pieces.length > 1).map(d => d.source), [1374, 1691]),
+        'R06_ROUTES');
+    }
     if (at >= 2095) {
       afterReadback(s.report, frame);
       const w = inputHistoryRange(s.history, 18, 31);
@@ -228,6 +262,10 @@ function riverAt(s, at, frame) {
       && w.bytes === 692405 && w.repeatedBytes === 636152 && w.tools === 407
       && w.repeatedTools === 407 && w.exactTools === 368 && w.carried === 368 && w.distinct === 39
       && w.readAgain === 35 && w.errors === 4, 'F02_MESSAGES');
+    const routes = readDestinationRange(s.destinations, w);
+    check(routes?.rows.length === 36 && routes.answerOnly === 22 && routes.both === 13
+      && routes.summariesFirst === 0 && routes.projection === 1 && routes.rows.at(-1).source === 3149
+      && routes.rows.at(-1).first === 'projection', 'F02_ROUTES');
     const reads = s.report.actions.filter(a => a.tool === 'read_file' && a.originQ >= 86 && a.originQ <= 120);
     const last = reads.find(a => a.observedAt === 3149);
     check(reads.length === 40 && reads.filter(a => a.error === false && a.entered).length === 36
@@ -272,7 +310,8 @@ function withdraw(frame) {
   const all = examine(frame, frame.through);
   for (const candidate of [none, outputs]) {
     check(same(all.report, candidate.report), 'PUBLIC_DEPENDS_ON_LOCAL_BODY');
-    check(!candidate.history.records.length && !candidate.splits.splits.length && !candidate.trails.length
+    check(!candidate.history.records.length && !candidate.destinations.reads.length
+      && !candidate.splits.splits.length && !candidate.trails.length
       && !candidate.revisions.covered && !candidate.citations.mismatches.length
       && !candidate.tables.covered, 'INVENTED_MATERIAL');
   }

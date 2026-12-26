@@ -138,8 +138,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
   let report, current, lookup, count, groups, selected, mode, pageStart, activeRows;
   const pageSize = 65;
   const doc = $('focus');
-  const go = (tab, key) => {
-    selected = { tab, key: String(key) };
+  const go = (tab, key, range) => {
+    selected = { tab, key: String(key), range };
     $('find').value = '';
     draw(true);
   };
@@ -962,13 +962,15 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const head = title('全程概览  /  输入复用', '模型反复收到哪些内容');
     if (scan.incomplete) return [head, empty(scan.limited ? '可核对输入超过本页检查上限。' : '事件范围或请求顺序不完整，无法比较。')];
     if (!scan.records.length) return [head, empty('当前没有同时具备完整输入、单次派发和有效核销的请求。请检查录制授权与游标。')];
+    const segments = privateChecks.splits(items, report, current, true);
+    const routes = privateChecks.destinations(scan, segments, report, current);
     const host = el(), table = el();
     const locate = new Map(items.map(t => [t.seq, t.saved]));
     const points = new Map(scan.records.map(t => [t.q, t]));
     const why = { boundary: '派发或有效终态', recording: '录制与授权', format: '输入格式', attempt: '尝试次数', usage: '用量' };
     const first = e('input'), last = e('input'), playback = e('input');
-    first.value = '1';
-    last.value = String(report.requests.length);
+    first.value = selected.range?.[0] ?? '1';
+    last.value = selected.range?.[1] ?? String(report.requests.length);
     for (const input of [first, last]) {
       input.type = 'number';
       input.min = '1';
@@ -1000,6 +1002,90 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       return el(row(tag(item.whole ? '整条相同' : '正文相同'), tag(labels[item.match]), open),
         row(origin(item.from), '→', origin(item.to)));
     }
+    function routeView(d) {
+      const a = report.actions[d.action - 1];
+      const summary = d.summary, answer = d.answer, local = d.local;
+      const describe = type => type === 'sdk' ? 'SDK 派发' : '转交';
+      const steps = [];
+      if (answer) steps.push([answer.q, row(tag('主答 · ' + describe(answer.boundary)), qLink(answer.q),
+        link(answer.wire), '消息 ' + answer.position)]);
+      if (summary) steps.push([summary.first, el(row(tag('摘要 · ' + describe(summary.boundary)),
+        '压缩材料', link(summary.render), summary.pieces.length > 1 ? tag('跨 ' + summary.pieces.length + ' 段') : null),
+        ...summary.pieces.map(t => row(qLink(t.q), link(t.wire), '消息 ' + t.position, '[' + t.from + ', ' + t.to + ')')))]);
+      if (local) steps.push([local.q, row(tag(local.blocked ? '本地拦截' : '仅见构造', 'amber'),
+        qLink(local.q), link(local.seq), local.blocked ? link(local.stop) : null, link(local.end))]);
+      const open = btn(answer && summary ? '对照两处正文' : '看输入中的回执', () => {
+        const direct = answer && message(answer);
+        const texts = summary?.pieces.map(t => {
+          const part = message(t);
+          return part?.role === 'user' && typeof part.content === 'string' && part.content.length >= t.to
+            ? part.content.slice(t.from, t.to) : null;
+        });
+        const combined = texts?.join('');
+        if (answer && (direct?.role !== 'tool' || direct.content?.length !== d.length)
+          || summary && (texts.includes(null) || combined.length !== d.length)) {
+          open.replaceWith(empty('正文不可核对。'));
+          return;
+        }
+        const both = answer && summary;
+        const match = both && direct.content === combined;
+        open.replaceWith(el(both ? tag(match ? '两处逐字相同' : '内容不一致，需复查', match ? '' : 'amber') : null,
+          answer ? el(p('主答输入 · 工具消息'), pre(direct.content)) : null,
+          summary ? el(p('摘要请求 · 按上面区间拼回的正文'),
+            match ? p('与上文相同，不再重复显示。') : pre(combined)) : null));
+      });
+      const label = answer && summary ? d.first === 'summary' ? '先摘要，后主答' : '先主答，后摘要'
+        : answer ? '仅核对到主答' : summary ? '仅核对到摘要' : local ? local.blocked ? '本地拦截' : '仅见构造' : '去向未核实';
+      const item = details('Q' + d.origin + ' · 回执 #' + d.source + ' · ' + label,
+        row('提案', qLink(d.origin), actionLink(a), '完整读取', link(a.returned), '回执', link(d.source)),
+        ...steps.sort((a, b) => a[0] - b[0]).map(s => s[1]), answer || summary ? open : null);
+      item.classList.add('read-route');
+      item.dataset.source = d.source;
+      return item;
+    }
+    function showRoutes(stats) {
+      const z = privateChecks.readRange(routes, stats);
+      if (!z) return empty('去向所需的材料不完整或超过上限。');
+      if (!z.rows.length) return null;
+      const list = el();
+      const group = box('完整读取之后，回执去了哪里',
+        row(tag(fmt(z.rows.length) + ' 次完整读取'), tag('两处都有 ' + z.both),
+          tag('仅核对到主答 ' + z.answerOnly), tag('仅核对到摘要 ' + z.summaryOnly)),
+        row(tag('本地拦截 ' + z.blocked), tag('仅见构造 ' + z.projection), tag('未核实 ' + z.unknown)),
+        z.both ? p('两处都能核实的 ' + z.both + ' 份中，' + z.summariesFirst + ' 份先进入摘要请求，'
+          + z.answersFirst + ' 份先进入主答请求。') : null,
+        p('每份按实际执行计一次。起止范围选提案，往后查到当前截止事件。'
+          + '主答和摘要各列本页最早可核实的一次。摘要核对输入，不代表要点留进了摘要输出。'
+          + (z.multiple ? '其中 ' + z.multiple + ' 份需跨段拼回。' : '')),
+        details('哪些情况会缺证',
+          p('只看已纳入请求提出、整份读取成功且原样送达历史的非空回执。'
+            + '路径归一化、裁剪、分卷、调用标识冲突或授权范围不足都可能让正文无法逐条核对。'
+            + '仅见构造不能证明没有出站。本地拦截只对该次尝试成立。'),
+          p('只列主答与摘要输入中可定位到该次回执的完整正文。坐标为消息正文内的 UTF-16 半开区间。'
+            + '每条去向标明派发或转交，回放只能证明重放路径。')),
+        list);
+      group.classList.add('read-routes');
+      const filters = [['全部', () => true], ['两处都有', d => d.answer && d.summary],
+        ['先摘要后主答', d => d.answer && d.first === 'summary'],
+        ['仅主答', d => d.answer && !d.summary], ['仅摘要', d => d.summary && !d.answer],
+        ['跨段', d => d.summary?.pieces.length > 1], ['本地与缺证', d => !d.answer && !d.summary]];
+      const buttons = row(), entries = el();
+      function pageOf(filter, offset = 0) {
+        const rows = z.rows.filter(filter), end = Math.min(rows.length, offset + 12);
+        buttons.replaceChildren(...filters.filter(([, test]) => z.rows.some(test)).map(([label, test]) => {
+          const button = btn(label, () => pageOf(test));
+          button.setAttribute('aria-pressed', String(test === filter));
+          return button;
+        }));
+        entries.replaceChildren(row('回执 ' + (offset + 1) + ' – ' + end + ' / ' + rows.length,
+          offset ? btn('上一组回执', () => pageOf(filter, offset - 12)) : null,
+          end < rows.length ? btn('下一组回执', () => pageOf(filter, end)) : null),
+          ...rows.slice(offset, end).map(routeView));
+      }
+      list.append(buttons, entries);
+      pageOf(filters[0][1]);
+      return group;
+    }
     function messageRow(r) {
       const bar = e('meter');
       bar.max = r.bytes;
@@ -1017,6 +1103,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       return item;
     }
     function drawRange() {
+      const requested = [first.value, last.value];
+      selected.range = requested.every(v => /^[0-9]{1,6}$/.test(v)) ? requested : undefined;
+      // Opening a range must preserve a time boundary, even at the last event.
+      if (selected.range && !frame.stepwise) {
+        const head = mode === 'walk' ? '#at' + report.through + '-' : '#';
+        try { history.replaceState(null, '', head + 'w6-' + requested.join('-')); } catch { /* optional local anchor */ }
+      }
       const stats = privateChecks.range(scan, first.valueAsNumber, last.valueAsNumber, playback.checked);
       table.replaceChildren();
       if (!stats || last.valueAsNumber > report.requests.length) {
@@ -1049,6 +1142,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           p('在来自另一回执的 ' + fmt(stats.distinct) + ' 条中，' + fmt(stats.readAgain) + ' 条可核实为同一路径、同版文件的另一次完整读取，'
             + fmt(stats.errors) + ' 条来自错误回执。这里数的是输入里的消息，每条回执可能被带入多次。')));
       }
+      const trail = showRoutes(stats);
+      if (trail) host.append(trail);
       function chunk(start) {
         const end = Math.min(data.length, start + 24);
         table.replaceChildren(row('按请求查看 · ' + (start + 1) + ' – ' + end + ' / ' + data.length,
@@ -1489,6 +1584,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const nodes = match ? viewers[tab](match.data) : [empty('当前没有记录可看。可以调整游标或切换复盘角度。')];
     doc.replaceChildren(...nodes.filter(v => v != null));
     doc.scrollTop = 0;
+    if (match && tab === 'w' && match.key === '6' && selected.range && !frame.stepwise) return;
     if (match && count === all.length && mode === 'full') {
       try { history.replaceState(null, '', '#' + tab + encodeURIComponent(match.key)); } catch { /* optional local anchor */ }
     } else if (mode === 'walk' && !frame.stepwise) {
@@ -1562,7 +1658,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       }
     }
     showLiteral();
-    if (target && groups[target.tab]?.some(r => r.key === String(target.key))) go(target.tab, target.key);
+    if (target && groups[target.tab]?.some(r => r.key === String(target.key))) go(target.tab, target.key, target.range);
     else if (current.length) go('s', current.at(-1).traceSeq);
     else go('s', '');
     $('notes').replaceChildren(...notes.filter(m => m.through <= through).map(m => el(tag('#' + m.through), pre(m.note))));
@@ -1577,6 +1673,12 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     return true;
   }
   function openLocation() {
+    const scope = frame.local && /^#(?:at([0-9]{1,16})-)?w6-([0-9]{1,6})-([0-9]{1,6})$/.exec(location.hash);
+    if (scope) {
+      const target = { tab: 'w', key: '6', range: scope.slice(2) };
+      if (!scope[1]) return reveal(all.length, target, false);
+      if (atEvent(Number(scope[1]), target)) return;
+    }
     if (!location.hash.startsWith('#at')) return showAll();
     const match = /^#at([0-9]{1,16})(?:-([qasxw])([0-9]{1,16}))?$/.exec(location.hash);
     if (match && atEvent(Number(match[1]), match[2] ? { tab: match[2], key: Number(match[3]) } : null)) return;

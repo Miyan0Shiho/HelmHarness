@@ -90,7 +90,7 @@ export function localInputHistory(rows, report, current) {
       cached: valid(cache) && cache <= usage.promptTokens ? cache : null,
       messages: messages.length, bytes: 0, repeated: 0, repeatedBytes: 0,
       tools: 0, repeatedTools: 0, exactTools: 0,
-      carried: 0, distinct: 0, errors: 0, readAgain: 0, examples: [],
+      carried: 0, distinct: 0, errors: 0, readAgain: 0, examples: [], receipts: [],
     };
     // Don't mix observed SDK dispatches and controlled forwards.
     if (!groups.has(q.origin)) groups.set(q.origin, { seen: new Map(), receipts: new Map() });
@@ -117,6 +117,7 @@ export function localInputHistory(rows, report, current) {
         record.tools++;
         point.receipt = typeof m.tool_call_id === 'string' && rawIds.get(m.tool_call_id) === 1
           ? receiptAt(q, i, v, unique) : null;
+        if (point.receipt) record.receipts.push(point);
         const source = previous ?? receipts.get(receipt);
         if (source) {
           record.repeatedTools++;

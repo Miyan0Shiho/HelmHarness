@@ -3,8 +3,9 @@
  * Inspect adjacent summary inputs, never a response or a reasoning channel.
  * A boundary inside a token is a review lead, not evidence of a model error.
  */
-export function localSplits(pastRows, report, current) {
+export function localSplits(pastRows, report, current, trackReceipts = false) {
   const result = { splits: [], checked: 0, skipped: 0, gaps: 0, limited: false };
+  if (trackReceipts) result.receipts = [];
   const head = 'Existing summary (may be bounded):\n';
   const marker = '\n[... message continues in the next summary segment ...]\n';
   const encoder = new TextEncoder();
@@ -203,6 +204,23 @@ export function localSplits(pastRows, report, current) {
   function intact(value, ref) {
     return value.startsWith(ref.prefix) && size(value, ref.src.rendered) && !/[\ud800-\udfff]/u.test(value);
   }
+  // For the private receipt view, retain only coordinates in validated
+  // summary inputs. Strip the rendered tool header, including one split
+  // over multiple segments. Never count an incomplete set of slices.
+  function receipt(ref, chain, parts) {
+    if (!trackReceipts || ref.src.role !== 'tool' || !ref.src.content.chars) return;
+    const pieces = [];
+    let total = 0;
+    for (const [i, { p, s }] of chain.entries()) {
+      const { start, end } = parts[i];
+      const from = start + Math.max(0, ref.prefix.length - s.from[0]);
+      if (from >= end) continue;
+      pieces.push({ q: p.link.q, wire: p.link.input, position: p.link.position + 1, from, to: end });
+      total += end - from;
+    }
+    if (total !== ref.src.content.chars) return;
+    result.receipts.push({ ...ref.location, pieces, first: chain[0].p.link.q, last: chain.at(-1).p.link.q });
+  }
   function remember(p) {
     if (p.changed) return;
     for (const s of p.f.spans) {
@@ -211,6 +229,7 @@ export function localSplits(pastRows, report, current) {
       if (!ref) continue;
       const value = p.text.slice(...s.to);
       if (!intact(value, ref)) continue;
+      if (trackReceipts) receipt(ref, [{ p, s }], [{ start: s.to[0], end: s.to[1] }]);
       const old = originals.get(ref.key);
       const link = { ...p.link, ...ref.location, offset: s.to[0] };
       originals.set(ref.key, old === null || old && old.value !== value ? null : { value, link });
@@ -277,6 +296,7 @@ export function localSplits(pastRows, report, current) {
     if (pieces.some(piece => !piece)) return false;
     const value = pieces.map(part => part.text).join('');
     if (!intact(value, ref) || proof === null || proof && proof.value !== value) return false;
+    receipt(ref, chain, pieces);
     for (let i = 1; i < chain.length; i++) {
       const a = chain[i - 1], b = chain[i], x = pieces[i - 1], y = pieces[i];
       const cut = a.s.from[1], contentOffset = cut - ref.prefix.length;

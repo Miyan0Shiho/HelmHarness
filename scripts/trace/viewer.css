@@ -91,6 +91,10 @@ article > * + *, .block > * + *, .expand[open] > * + *, .band > * + *, dialog > 
 .history-sample summary .row { max-width: 94%; vertical-align: middle }
 .history-sample pre { max-height: 260px; overflow: auto }
 .history-totals { margin-block: 12px; font-variant-numeric: tabular-nums }
+.read-routes .row { margin-block: 6px }
+.read-routes button[aria-pressed=true] { background: var(--green); color: #fff }
+.read-route summary { overflow-wrap: anywhere; font-variant-numeric: tabular-nums }
+.read-route pre { max-height: 240px; overflow: auto }
 .tag, .link, .marker { background: #edf2f6; color: #445b70; border: none; padding: 3px 8px; border-radius: 5px; font-size: 12px; font-weight: 550; max-width: 100%; overflow-wrap: anywhere }
 .tag.green { background: #def4eb; color: var(--green) }
 .tag.amber { background: #fff1d6; color: var(--amber) }
