@@ -64,7 +64,7 @@ export class ReadBatch {
       this.uncertain = true;
       return;
     }
-    const earlier = this.checks?.check(file, message);
+    const earlier = this.checks?.check(file, message, position);
     if (earlier !== undefined) this.readbacks.push([position, earlier]);
     // Different requests returning the same selection (e.g. a limit
     // beyond EOF) are equivalent. Changed text is new even for one version.
@@ -138,6 +138,10 @@ export class ReadProgress {
   }
 
   batch(): ReadBatch { return new ReadBatch(this.checks); }
+
+  writeNotice(firstVisible: number, closing: boolean, room: number) {
+    return this.checks?.project(firstVisible, closing, room);
+  }
 
   private clear(): void {
     this.seen.clear();
