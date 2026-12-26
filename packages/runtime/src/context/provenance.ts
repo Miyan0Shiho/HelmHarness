@@ -7,6 +7,7 @@ import { estimateMessagesTokens, estimateTokens } from '../internal/estimate.js'
 import type { InstructionPart } from '../ports/instructions.js';
 import type { CompactionPlan, CompactionPlanSuccess, RenderRanges } from './compaction.js';
 import { describeMessage } from './diagnostics.js';
+import type { RecentReads } from './recent-reads.js';
 import type { ReadLocations } from './read-locations.js';
 import type { ActiveRequest } from './active-request.js';
 import type { Calibration } from './input-calibration.js';
@@ -62,11 +63,11 @@ export function noteBudget(
   port: DiagnosticPort | undefined, scope: TraceScope, stage: 'before' | 'after', budget: ContextBudgetSnapshot,
   history: readonly HistoryMessage[], checkpoint: CompactionCheckpoint | null, tail: readonly ModelMessage[],
   settings: { includeAllReasoning: boolean; imageTokensPerImage: number; memoryTokens: number },
-  calibration?: Calibration | null, current?: ActiveRequest,
+  calibration?: Calibration | null, current?: ActiveRequest, recent?: RecentReads,
 ) {
   observe(port, scope, 'context.budget', (e) => {
     const cut = checkpoint?.cutIndex ?? 0;
-    const values = history.slice(cut);
+    const values = history.slice(recent?.state === 'carried' ? recent.start : cut);
     let opaqueEstimate = 0;
     for (const m of values) {
       if (m.role === 'assistant' && (settings.includeAllReasoning || m.toolCalls.length)) opaqueEstimate += estimateTokens(m.reasoning);
@@ -85,6 +86,7 @@ export function noteBudget(
       historyRange: [cut, history.length], covered: [0, cut],
       historyCandidates: history.length, countProjected: values.length + (checkpoint ? 1 : 0)
         + (current?.messages.length ?? 0) + tail.length,
+      ...(recent ? { recentReads: { ...recent } } : {}),
       ...(current && current.state !== 'retained' ? { activeRequest: {
         start: current.start, state: current.state, limit: current.limit, tokens: current.tokens,
         positions: [...current.positions],

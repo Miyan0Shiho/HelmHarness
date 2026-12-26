@@ -623,6 +623,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         row(link(b.seq), tag(tr(b.stage)), tag(tr(b.action)), '预计 ' + fmt(b.projected) + ' / 可用 ' + fmt(b.available)),
         b.active ? line('当前用户消息', row(tag(({ carried: '带入原话', disabled: '本次关闭', attachments: '涉及附件', over_limit: '超过保留上限' })[b.active.state] ?? '无法判断'),
           '带入 ' + fmt(b.active.count) + ' 条，估算 ' + fmt(b.active.tokens) + ' / ' + fmt(b.active.limit) + ' Token')) : null,
+        b.recentReads ? line('本次压缩前的最后一组读取', row(tag(({ carried: '整组带入一次', no_room: '余量不足', ineligible: '无适用的完整读取组' })[b.recentReads.state] ?? '未知'),
+          b.recentReads.state !== 'ineligible' ? fmt(b.recentReads.end - b.recentReads.start - 1) + ' 份回执，估算 '
+            + fmt(b.recentReads.tokens) + ' Token，另留 ' + fmt(b.recentReads.allowance) + '，可用 ' + fmt(b.recentReads.room) : null,
+          b.recentReads.state === 'carried' ? tag('请求构造清单核对到 ' + q.inputs.filter(i => i.recentRead && i.role === 'tool').length + ' 份') : null)) : null,
         b.correction ? line('历史估算修正', row(b.previousQ ? qLink(b.previousQ) : tag('缺少上次请求'),
           '上次估计 ' + fmt(b.previousRaw) + '，实报 ' + fmt(b.previousActual) +
           '。本次原估 ' + fmt(b.rawInput) + '，补入 ' + fmt(b.correction) + ' Token。')) : null,
@@ -649,7 +653,7 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         q.unavailable.length ? details('有 ' + q.unavailable.length + ' 个标记无法判定', markers(q.unavailable)) : null,
         p('这里只显示已审标记与已授权摘录。标记出现不能证明模型采纳了它。'),
         details('逐条追溯投影来源', ...q.inputs.map(m =>
-          line('消息 ' + (m.position + 1), row(tag(tr(m.role)), tr(m.kind), m.source ? link(m.source) : null,
+          line('消息 ' + (m.position + 1), row(tag(tr(m.role)), tr(m.kind), m.recentRead ? tag('压缩后带回') : null, m.source ? link(m.source) : null,
             m.journal ? tag('J' + m.journal) : null, m.envelope ? row('系统消息', link(m.envelope)) : null,
             m.budget ? row('预算', link(m.budget)) : null))),
           p('历史位置匹配要求消息角色、正文、调用和内容块版本一致。唯一版本仅为候选。私有推理未参与版本比较。')),

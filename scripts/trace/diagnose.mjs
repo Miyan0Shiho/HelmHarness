@@ -169,9 +169,33 @@ function inputSources(row, index) {
   const carry = budget.activeRequest;
   const positions = carry?.state === 'carried' && Array.isArray(carry.positions) ? carry.positions : [];
   const extra = positions.length ? positions.length + 1 : 0;
+  const read = budget.recentReads;
+  // Re-exposed tool exchanges are ordinary journal positions, but precede
+  // this checkpoint. Validate the entire group before assigning even one slot.
+  const batch = read?.state === 'carried' ? read.end - read.start : 0;
+  const matches = () => {
+    if (budget.stage !== 'after' || !extra || start !== historyCount || read.end !== start
+      || !Number.isSafeInteger(read.start) || read.start <= positions.at(-1)
+      || batch < 2 || batch > 33 || !summarySlot) return false;
+    const calls = new Set();
+    for (let i = 0; i < batch; i++) {
+      const s = index.history[read.start + i], observed = msgs[prefix + summarySlot + extra + i];
+      if (!observed || s?.runId !== row.runId || !(s.traceSeq < b.traceSeq)
+        || !historyKey(observed) || historyKey(observed) !== historyKey(s.fields)) return false;
+      if (!i) {
+        if (s.fields.type !== 'message.assistant' || s.fields.calls?.length !== batch - 1) return false;
+        for (const c of s.fields.calls) {
+          if (c.tool !== 'read_file' || !c.call || calls.has(c.call)) return false;
+          calls.add(c.call);
+        }
+      } else if (s.fields.type !== 'tool.finished' || s.fields.error !== false || !calls.delete(s.fields.call)) return false;
+    }
+    return !calls.size;
+  };
   const projected = budget.countProjected === v.messages.length &&
+    (read?.state !== 'carried' || matches()) &&
     positions.every((p,i) => Number.isSafeInteger(p) && p >= carry.start && p < start && (!i || p > positions[i-1])) &&
-    prefix + summarySlot + extra + historySize + hookTail.length === msgs.length;
+    prefix + summarySlot + extra + batch + historySize + hookTail.length === msgs.length;
   const exists = (s, m) => s && eq(s.version, m.content?.version);
   return msgs.map((m, position) => {
     const item = { position, role: m.role, version: m.content?.version, call: m.call };
@@ -205,7 +229,11 @@ function inputSources(row, index) {
       }
       return point('unknown');
     }
-    const relative = inBlock - extra;
+    const relative = inBlock - extra - batch;
+    if (projected && relative < 0 && relative >= -batch && !(index.history[historyCount]?.traceSeq < row.traceSeq)) {
+      const slot = start + relative;
+      return point('journal_position', index.history[slot], { history: slot, budget: seq(b), recentRead: true });
+    }
     if (projected && relative >= historySize) {
       return exists(hookTail[relative - historySize], m) ? point('hook_tail', instructions) : point('unknown');
     }
@@ -1287,6 +1315,7 @@ export function diagnose(bundle, through = bundle.manifest.through) {
     return { seq: seq(row), run: row.runId, step: row.step, stage: v.stage, action: v.action, input: v.inputTokens,
       available: v.availableInputTokens, projected: v.projectedInput, tail: v.tailTokens, opaque: v.opaqueEstimate, history: v.historyRange,
       tailCounted: v.tailCounted, memory: v.memoryTokens, headroom: v.headroom, q: answer?.q ?? null,
+      ...(v.recentReads ? { recentReads: v.recentReads } : {}),
       ...(v.activeRequest ? { active: { state: v.activeRequest.state, tokens: v.activeRequest.tokens,
         limit: v.activeRequest.limit, count: v.activeRequest.positions?.length } } : {}),
       ...(v.calibration ? { correction: v.calibration.correction, rawInput: v.calibration.rawInput,

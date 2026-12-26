@@ -10,14 +10,14 @@ import { diagnose } from '../trace/diagnose.mjs';
 
 const two = [['read_file', { path: 'a.md' }], ['read_file', { path: 'b.md' }]];
 const deny = [['write_file', { path: 'a.md', content: 'wrong' }]];
-async function run(t, steps, lines = 470) {
+async function run(t, steps, lines = 470, overrides = {}) {
   const root = mkdtempSync(join(tmpdir(), 'helm-anomalies-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, 'private');
   const plan = { ...corePlan(), id: 'repetition', allowed: ['read_file','write_file'],
     files: { 'a.md': 'A页真实条目。'.repeat(lines), 'b.md': 'B页真实条目。'.repeat(lines) },
     markers: ['a.md', 'b.md'], steps: 12, maxRequests: 22, calibrateInputTokens: false,
-    stages: [{ text: '核对两个文件并汇报。', writes: [] }] };
+    stages: [{ text: '核对两个文件并汇报。', writes: [] }], ...overrides };
   const result = await runStudy(plan, dir, offlineGate(plan, [[...steps, 'done']]));
   assert.equal(result.stopped, null);
   return JSON.parse(readFileSync(join(dir, 'trace.json'), 'utf8'));
@@ -52,6 +52,31 @@ test('a cut followed by the same two whole-file versions is visible only after t
   const receipt = changed.events.find(e => e.traceSeq === returned);
   receipt.fields.read.fileVersion = 'other';
   assert.equal(diagnose(changed).rereads[0].items.length, 1);
+});
+
+test('an opted-in automatic cut can carry the entire last read batch once without new executions', async t => {
+  const b = await run(t, [two, two, deny, deny], 310, { preserveRecentReads: true });
+  const a = diagnose(b);
+  const lifted = a.budgets.filter(x => x.recentReads?.state === 'carried');
+  assert.equal(lifted.length, 1);
+  const step = lifted[0], hints = step.recentReads;
+  assert.ok(hints.allowance + hints.tokens <= hints.room);
+  assert.equal(step.headroom, hints.room - hints.tokens);
+  const q = a.requests[step.q - 1];
+  const copies = q.inputs.filter(m => m.recentRead);
+  assert.deepEqual(copies.map(i => i.role), ['assistant','tool','tool']);
+  assert.deepEqual(copies.slice(1).map(i => i.source), a.actions.slice(2,4).map(i => i.observedAt));
+  assert.equal(a.actions.filter(i => i.tool === 'read_file').length, 4);
+  assert.ok(a.actions.slice(2,4).every(i => i.nextReceiptQ === q.q));
+  assert.equal(a.continued[0].state, 'matched');
+  assert.ok(!a.requests.slice(step.q).flatMap(q => q.inputs).some(i => i.recentRead));
+  const mismatch = structuredClone(b);
+  mismatch.events.find(e => e.traceSeq === step.seq).fields.recentReads.start++;
+  assert.ok(!diagnose(mismatch).requests[step.q - 1].inputs.some(i => i.recentRead));
+  const noRoom = diagnose(await run(t, [two, two], 470, { preserveRecentReads: true }));
+  assert.equal(noRoom.rereads.length, 1);
+  assert.ok(noRoom.budgets.some(x => x.recentReads?.state === 'no_room'));
+  assert.ok(!noRoom.requests.flatMap(q => q.inputs).some(i => i.recentRead));
 });
 
 test('plain rechecks before a later cut and a serial rejection with changed arguments have no batch warning', async t => {
