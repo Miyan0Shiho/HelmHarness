@@ -137,7 +137,7 @@ test('Phase 4: TaskLog preserves rolling tail past cap and stripAnsi cleans esca
   }
 });
 
-test('Phase 4: doc_worker generates CJK + XML-escaped PDF and reads leading-slash XLSX cleanly', async () => {
+test('Phase 4: generated PDF preserves Chinese headings, body, table cells and XML metacharacters', async () => {
   const ws = tempDir('hh-p4-doc-');
   const pdfOut = join(ws, 'cjk-report.pdf');
   const gen = await runDocWorker<{ format: string; sizeBytes: number }>({
@@ -155,7 +155,36 @@ test('Phase 4: doc_worker generates CJK + XML-escaped PDF and reads leading-slas
   });
   assert.equal(gen.format, 'pdf');
   assert.ok(existsSync(pdfOut) && gen.sizeBytes > 100);
+  // Read the PDF bytes back. A file signature or a font name alone cannot
+  // establish that the original text survived ReportLab's font mapping.
+  // A local pypdf install can verify generation independently of the full
+  // PyMuPDF + Tesseract acceptance path, which still runs in files.test.ts.
+  const python = documentPythonCommand(ws);
+  const raw = execFileSync(python.file, [...python.args, '-c', `
+import json, sys
+try:
+    from pypdf import PdfReader
+except ImportError:
+    try:
+        import pymupdf as pdf
+    except ImportError:
+        import fitz as pdf
+    with pdf.open(sys.argv[1]) as document:
+        text = document[0].get_text("text")
+else:
+    text = PdfReader(sys.argv[1]).pages[0].extract_text()
+print(json.dumps(text))
+`, pdfOut], { encoding: 'utf8', timeout: 30_000 });
+  const text: unknown = JSON.parse(raw);
+  assert.equal(typeof text, 'string');
+  for (const expected of ['测试报告', '<A & B>', '第一部分', 'A < B & C > D', '这是一段包含中文和特殊符号',
+    '<script>&amp;', '项目', '状态', '中文支持', '通过 <OK>']) {
+    assert.ok(String(text).includes(expected), 'Missing text in generated PDF: ' + expected);
+  }
+});
 
+test('Phase 4: XLSX with leading-slash worksheet targets is readable', async () => {
+  const ws = tempDir('hh-p4-xlsx-');
   // Build an XLSX with leading-slash Target="/xl/worksheets/sheet1.xml" (Excel/LibreOffice style)
   const xlsxOut = join(ws, 'leading-slash.xlsx');
   const python = documentPythonCommand(ws);

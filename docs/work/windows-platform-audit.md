@@ -65,3 +65,18 @@ node --test --test-concurrency=1 apps/server/tests/files-batch.test.ts apps/serv
 ```
 
 `0eede33` 的九个测试文件由同一次 Node 测试命令串行运行，合计 49 项通过，0 项失败，1 项沿用原有 macOS 沙箱条件跳过。`pnpm typecheck`、`pnpm check:architecture` 和 `pnpm check:docs` 分别通过。未在后两次代码提交上重复全量检查，集成结果需以实际集成提交为准。
+
+## 文档能力复核
+
+`921ff83` 基于 `b4b7522` 与 `88b0a9e` 的本地合并版本 `7ab19a2`。同一 Windows 主机与 CPython 3.12.16 上，临时禁用 `pdftoppm` 后获取真实依赖探测结果。旧版只对 PDF 识别列出 `tesseract` 和 `pymupdf`，修正后同时列出 `pdftoppm`。回归会逐一核对每个缺失项影响的全部操作。依赖探测不验证字体、OCR 语言包或转换结果。
+
+`document-roundtrip.test.ts` 的 DOCX 和 XLSX 正向验收必须实际生成并重新打开文件。缺少模块的行为另用受控负例验证。重开管理器后核对登记、下载字节数、SHA-256 及磁盘原件，再检查修改痕迹、单元格、公式和图表数量。独立 PDF 回归验证下载和 Poppler 生成的 PNG 页面在重开后仍可读取。
+
+中文 PDF 的标题、正文、表格文字与 XML 特殊字符经 pypdf 6.21.4 从文件重新提取，未做字形或版式目视验收。没有 pypdf 时，该用例可使用完整验收要求的 PyMuPDF。另用本地 pdfplumber 0.11.9 检查同规格的合成 PDF，读回两行 `ColA / ColB` 与 `Row1 / 42`。这项独立核对只确认输入存在可提取的表格。产品的 PyMuPDF 表格提取和 Tesseract OCR 仍须通过 `files.test.ts` 中的真实断言。
+
+`pnpm check:documents` 返回非零，仍缺前述五项依赖。以下五个测试文件合计 21 项通过、2 项 M3 正向验收失败，零跳过。Server 类型、架构和文档检查分别通过，未重跑整仓检查。
+
+```powershell
+pnpm check:documents
+node --test --test-concurrency=1 apps/server/tests/document-roundtrip.test.ts apps/server/tests/document-worker.test.ts apps/server/tests/document-output.test.ts apps/server/tests/files.test.ts apps/server/tests/phase4-v050.test.ts
+```

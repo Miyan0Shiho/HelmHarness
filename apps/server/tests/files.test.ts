@@ -369,9 +369,11 @@ test('M3 acceptance: XLSX formulas+chart, PPTX generate+edit+render, PDF OCR+tab
       },
     });
     const pdfRead = await manager.readDocument({ sessionId: 's1', cwd: workspace, path: 'sample.pdf', ocr: true, extractTables: true });
-    const pages = pdfRead['pages'] as Array<{ text: string; ocrText: string | null }>;
+    const pages = pdfRead['pages'] as Array<{ text: string; ocrText: string | null; tables: string[][][] }>;
     assert.ok(pages[0]?.text.includes('HELLO OCR TOKEN 2026'));
     assert.ok((pages[0]?.ocrText ?? '').includes('2026'), 'Tesseract OCR should read rendered page text');
+    assert.deepEqual(pages[0]?.tables[0], [['ColA', 'ColB'], ['Row1', '42']],
+      'PyMuPDF must extract the generated PDF grid, including its header and data cells');
 
     // 5. Image processing + pasted image upload (reuse real rendered PNG bytes)
     const pngBytes = readFileSync(xlsxGen.artifact.previewPages[0]!);
