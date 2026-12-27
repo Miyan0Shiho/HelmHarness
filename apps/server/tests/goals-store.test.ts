@@ -118,6 +118,9 @@ test('pause, resume, blocker and completion transitions are durable and completi
       sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision,
       action: { kind: 'resume' },
     }), (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_TRANSITION_INVALID');
+    assert.throws(() => f.store.setBudget({
+      sessionId: 'session-a', goalId: goal.goalId, expectedRevision: goal.revision, maxRounds: 8,
+    }), (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_TRANSITION_INVALID');
 
     f.store.close();
     const reopened = GoalStore.open({ dataDir: f.directory });
@@ -133,6 +136,46 @@ test('pause, resume, blocker and completion transitions are durable and completi
     try { f.store.close(); } catch { /* already closed for reopen */ }
     rmSync(f.directory, { recursive: true, force: true });
   }
+});
+
+test('cancelled goals reject budget changes and tool edits even after a replacement is created', async () => {
+  const f = fixture();
+  try {
+    let goal = create(f.store);
+    const { sessionId, goalId } = goal;
+    const ref = { sessionId, goalId };
+    for (const action of [{ kind: 'pause' }, { kind: 'blocked', reason: 'Awaiting input' }] as const) {
+      goal = f.store.update({ ...ref, expectedRevision: goal.revision, action });
+      const adjusted = f.store.setBudget({ ...ref, expectedRevision: goal.revision, maxRounds: goal.maxRounds + 1 });
+      assert.equal(adjusted.maxRounds, goal.maxRounds + 1);
+      assert.equal(adjusted.status, goal.status);
+      assert.equal(adjusted.blockedReason, goal.blockedReason);
+      goal = adjusted;
+    }
+    const cancelled = f.store.update({ ...ref, expectedRevision: goal.revision, action: { kind: 'cancel', reason: 'Abandoned' } });
+    const replacement = create(f.store);
+    const input = { ...ref, expectedRevision: cancelled.revision };
+    let notifications = 0;
+    f.store.subscribe(() => { notifications++; });
+    assert.throws(() => f.store.setBudget({ ...ref, expectedRevision: goal.revision, maxRounds: 7 }),
+      (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_REVISION_CONFLICT');
+    assert.throws(() => f.store.setBudget({ ...input, maxRounds: 7 }),
+      (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_TRANSITION_INVALID'
+        && error.details['status'] === 'cancelled');
+    assert.throws(() => f.store.recordRound(input),
+      (error: unknown) => error instanceof GoalStoreError && error.code === 'GOAL_TRANSITION_INVALID');
+    const registry = createGoalTools(f.store);
+    for (const action of [{ action: 'edit', objective: 'Change abandoned objective' }, { action: 'resume' }] as const) {
+      const args = { goalId, expectedRevision: cancelled.revision, ...action };
+      const prepared = await registry.prepare(call('update_goal', args), args);
+      const result = await registry.execute(prepared, context(sessionId));
+      assert.equal(result.isError, true);
+      assert.equal(JSON.parse(result.content).error.code, 'GOAL_TRANSITION_INVALID');
+    }
+    assert.equal(notifications, 0);
+    assert.deepEqual(f.store.get(sessionId, goalId), cancelled);
+    assert.deepEqual(f.store.getOpen(sessionId), replacement);
+  } finally { f.close(); }
 });
 
 test('round budget is recorded with CAS, is visible, adjustable and exhausts', () => {

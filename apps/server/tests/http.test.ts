@@ -138,6 +138,32 @@ test('goal REST validates scope, revisions and local origin without implicitly a
   } finally { await f.close(); }
 });
 
+test('goal REST rejects budget and resume requests for a cancelled goal without changing its record or driver', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const path = '/api/sessions/' + sessionId + '/goal';
+    const { goal } = await f.service.createGoal({ sessionId, objective: 'Check cancellation', maxRounds: 4 });
+    assert.ok(goal);
+    const { goalId } = goal;
+    const url = path + '/control';
+    const response = await f.app.inject({ method: 'POST', url, payload: { action: 'cancel', goalId, reason: 'Abandoned' } });
+    assert.equal(response.statusCode, 200);
+    const cancelled = response.json();
+    assert.equal(cancelled.goal.status, 'cancelled');
+    assert.equal(cancelled.driver.armed, false);
+    for (const payload of [
+      { action: 'resume', goalId },
+      { action: 'budget', goalId, expectedRevision: cancelled.goal.revision, maxRounds: 7 },
+    ]) {
+      const denied = await f.app.inject({ method: 'POST', url, payload });
+      assert.equal(denied.statusCode, 409);
+      assert.equal(denied.json().error.code, 'GOAL_TRANSITION_INVALID');
+      assert.deepEqual((await f.app.inject({ url: path })).json(), cancelled);
+    }
+  } finally { await f.close(); }
+});
+
 test('unknown /api/* routes return JSON 404 without falling through to frontend, and authToken guards API routes', async () => {
   let forwarded = 0;
   const frontend: FrontendTransport = {

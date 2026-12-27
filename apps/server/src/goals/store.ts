@@ -391,12 +391,7 @@ export class GoalStore {
     const at = parsed.at ?? this.#clock();
     const record = this.#db.transaction((): GoalRecord => {
       const row = this.#readRow(parsed.sessionId, parsed.goalId);
-      this.#assertRevision(row, parsed.expectedRevision);
-      if (row.status === 'complete' || row.status === 'cancelled') {
-        throw new GoalStoreError('GOAL_TRANSITION_INVALID', `A ${row.status} goal cannot be changed.`, {
-          goalId: row.goal_id, status: row.status,
-        });
-      }
+      this.#assertWritable(row, parsed.expectedRevision);
       const action: GoalUpdateAction = parsed.action;
       let status: GoalStatus = goalStatus(row.status);
       let objective = row.objective;
@@ -463,7 +458,7 @@ export class GoalStore {
     const at = parsed.at ?? this.#clock();
     const record = this.#db.transaction((): GoalRecord => {
       const row = this.#readRow(parsed.sessionId, parsed.goalId);
-      this.#assertRevision(row, parsed.expectedRevision);
+      this.#assertWritable(row, parsed.expectedRevision);
       if (row.status !== 'active') {
         throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'Only an active goal can consume a continuation round.', {
           goalId: row.goal_id, status: row.status,
@@ -493,12 +488,7 @@ export class GoalStore {
     const at = parsed.at ?? this.#clock();
     const record = this.#db.transaction((): GoalRecord => {
       const row = this.#readRow(parsed.sessionId, parsed.goalId);
-      this.#assertRevision(row, parsed.expectedRevision);
-      if (row.status === 'complete') {
-        throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'A completed goal has no continuation budget.', {
-          goalId: row.goal_id, status: row.status,
-        });
-      }
+      this.#assertWritable(row, parsed.expectedRevision);
       this.#write(row, {
         status: goalStatus(row.status), objective: row.objective,
         progress: parseProgress(row.progress_json), blockers: parseBlockers(row.blockers_json),
@@ -538,10 +528,15 @@ export class GoalStore {
     return row;
   }
 
-  #assertRevision(row: GoalRow, expectedRevision: number): void {
+  #assertWritable(row: GoalRow, expectedRevision: number): void {
     if (row.revision !== expectedRevision) {
       throw new GoalStoreError('GOAL_REVISION_CONFLICT', 'The goal changed since it was read; fetch it again.', {
         goalId: row.goal_id, expectedRevision, currentRevision: row.revision,
+      });
+    }
+    if (row.status === 'complete' || row.status === 'cancelled') {
+      throw new GoalStoreError('GOAL_TRANSITION_INVALID', `A ${row.status} goal cannot be changed.`, {
+        goalId: row.goal_id, status: row.status,
       });
     }
   }
