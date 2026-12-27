@@ -1,11 +1,8 @@
 import type { CompactionCheckpoint, CompactionSkipReason } from '../domain/compaction.js';
 import { quoteTranscript } from './summary-evidence.js';
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
-import {
-  estimateHistoryTokens,
-  estimateMessagesTokens,
-} from '../internal/estimate.js';
-import { buildModelMessages } from './projection.js';
+import { estimateMessageTokens } from '../internal/estimate.js';
+import { checkpointMessage } from './projection.js';
 
 export interface CompactionConfig {
   /** Do not compact unless the removed prefix is at least this large. */
@@ -129,40 +126,40 @@ export function planCompaction(
   const { boundaries, incomplete } = findClosedBoundaries(messages, from);
   if (incomplete) return { ok: false, reason: 'history_incomplete' };
 
-  const effective = messages.slice(from);
-  if (effective.length < 2) {
+  const visibleCount = messages.length - from;
+  if (visibleCount < 2) {
     return { ok: false, reason: 'not_enough_history' };
   }
-  if (options.allowEmptyTail !== true && effective.length < config.minRecentMessages + 1) {
+  if (options.allowEmptyTail !== true && visibleCount < config.minRecentMessages + 1) {
     return { ok: false, reason: 'not_enough_history' };
   }
 
-  let selected: { cutIndex: number; prefix: HistoryMessage[]; retained: HistoryMessage[] } | null = null;
+  // Estimates are additive per message. Measure each visible body once, then
+  // check every closed cut without copying or re-rendering growing slices.
+  const prefixTokens = [0];
+  let total = 0;
+  for (let i = from; i < messages.length; i++) {
+    total += estimateMessageTokens(messages[i]!, estimateOptions);
+    prefixTokens.push(total);
+  }
+  let selected: number | null = null;
+  let fallback: number | null = null;
   for (const boundary of boundaries) {
     if (boundary <= from) continue;
-    const prefix = messages.slice(from, boundary);
-    const retained = messages.slice(boundary);
-    if (retained.length < config.minRecentMessages) continue;
-    if (estimateHistoryTokens(prefix, estimateOptions) < config.minPrefixTokens) continue;
-    if (estimateHistoryTokens(retained, estimateOptions) < config.targetRecentTokens) continue;
-    if (
-      options.maxRetainedTokens !== undefined
-      && estimateHistoryTokens(retained, estimateOptions) > options.maxRetainedTokens
-    ) {
-      continue;
-    }
-    selected = { cutIndex: boundary, prefix, retained };
+    const prefix = prefixTokens[boundary - from]!;
+    if (prefix < config.minPrefixTokens) continue;
+    fallback = boundary;
+    if (messages.length - boundary < config.minRecentMessages) continue;
+    const suffix = total - prefix;
+    if (suffix < config.targetRecentTokens) continue;
+    if (options.maxRetainedTokens !== undefined && suffix > options.maxRetainedTokens) continue;
+    selected = boundary;
   }
 
   if (selected === null && options.allowEmptyTail === true) {
     // Budget fallback: keep the newest closed boundary (often the end of
     // durable history) so the summary can absorb a single huge tool result.
-    for (const boundary of boundaries) {
-      if (boundary <= from) continue;
-      const prefix = messages.slice(from, boundary);
-      if (estimateHistoryTokens(prefix, estimateOptions) < config.minPrefixTokens) continue;
-      selected = { cutIndex: boundary, prefix, retained: messages.slice(boundary) };
-    }
+    selected = fallback;
   }
 
   if (selected === null) {
@@ -172,18 +169,19 @@ export function planCompaction(
     };
   }
 
-  const beforeProjection = buildModelMessages(messages, checkpoint);
+  const envelope = checkpointMessage(checkpoint);
+  const suffix = total - prefixTokens[selected - from]!;
   return {
     ok: true,
-    cutIndex: selected.cutIndex,
-    prefix: selected.prefix,
-    retained: selected.retained,
+    cutIndex: selected,
+    prefix: messages.slice(from, selected),
+    retained: messages.slice(selected),
     priorSummary: checkpoint ? quoteTranscript(checkpoint.summary) : null,
-    estimatedTokensBefore: estimateMessagesTokens(beforeProjection, estimateOptions),
+    estimatedTokensBefore: total + (envelope === null ? 0 : estimateMessageTokens(envelope, estimateOptions)),
     // Conservative placeholder: a future summary has non-zero size; the
     // runtime computes the real after-size and rejects a non-shrinking summary.
-    estimatedTokensAfterSummaryPlaceholder: estimateHistoryTokens(selected.retained, estimateOptions),
-    estimatedSuffixTokens: estimateHistoryTokens(selected.retained, estimateOptions),
+    estimatedTokensAfterSummaryPlaceholder: suffix,
+    estimatedSuffixTokens: suffix,
   };
 }
 
