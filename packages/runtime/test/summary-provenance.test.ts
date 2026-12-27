@@ -2,9 +2,56 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_COMPACTION_CONFIG, renderSummaryMessage } from '../src/context/compaction.js';
 import { summarizeBounded } from '../src/context/summary-budget.js';
 import type { HistoryMessage } from '../src/domain/messages.js';
-import { estimateMessagesTokens, estimateTokens } from '../src/internal/estimate.js';
+import { estimateMessagesTokens, estimateTokens, measureTokenPrefix, takeTokenSuffix } from '../src/internal/estimate.js';
 
 describe('summary input provenance', () => {
+  it('matches whole-string scalar slicing across exact, underfilled and overflowing token limits', () => {
+    // Include solitary surrogates as well as valid pairs, including at both ends.
+    for (const text of ['', 'A'.repeat(43), '🌱ab✈️中文👩‍🔬🌟', 'a\uD83D b\uDC00🌱\uD800\uD801\uDC01', '🌱'.repeat(11)]) {
+      const chars = [...text];
+      const pieces = Array.from({ length: chars.length + 1 }, (_, i) => ({
+        prefix: chars.slice(0, i).join(''), suffix: chars.slice(chars.length - i).join(''),
+      }));
+      for (let budget = 0; budget <= estimateTokens(text) + 1; budget += 0.5) {
+        const prefix = pieces.filter(item => estimateTokens(item.prefix) <= budget).at(-1)!.prefix;
+        const suffix = pieces.filter(item => estimateTokens(item.suffix) <= budget).at(-1)!.suffix;
+        const measured = measureTokenPrefix(text, budget);
+        expect(text.slice(0, measured.end)).toBe(prefix);
+        expect(Math.ceil(measured.cost)).toBe(estimateTokens(prefix));
+        expect(takeTokenSuffix(text, budget)).toBe(suffix);
+      }
+    }
+  });
+
+  it('preserves the measured boundaries of mixed short messages at adjacent budgets', async () => {
+    const prefix: HistoryMessage[] = Array.from({ length: 39 }, (_, i) => ({
+      role: 'user', content: 'a'.repeat(i % 8) + '中'.repeat(i % 3) + '🌱',
+    }));
+    // Pre-optimization whole-body scans. Rounding each message before adding
+    // its cost would shift the second cut and corrupt the following offsets.
+    for (const [maxInputTokens, expected] of [
+      [160, [[12, 12, 152], [24, 8, 151], [37, 14, 156], [38, 16, 87]]],
+      [161, [[12, 12, 152], [25, 10, 157], [37, 14, 150], [38, 16, 87]]],
+      [220, [[22, 15, 211], [38, 16, 175]]],
+    ] as const) {
+      const observed: number[][] = [];
+      await summarizeBounded({
+        prefix, priorSummary: null, maxInputTokens, config: DEFAULT_COMPACTION_CONFIG, signal: new AbortController().signal,
+        async summarize(messages, part) {
+          const last = part.spans.at(-1)!;
+          observed.push([last.index, last.end, part.measured]);
+          for (const span of part.spans) {
+            const original = renderSummaryMessage(prefix[span.index]!, 2000);
+            expect(messages[0]!.content.slice(span.target, span.target + span.end - span.start))
+              .toBe(original.slice(span.start, span.end));
+          }
+          return 'short ' + part.segment;
+        },
+      });
+      expect(observed).toEqual(expected);
+    }
+  });
+
   it('marks a pending final turn only in spare space and preserves each recorded coordinate', async () => {
     const content = 'begin ' + 'fact '.repeat(300) + 'continue';
     async function capture(maxInputTokens: number, pendingRequest: boolean, legacy = false) {

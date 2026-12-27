@@ -80,6 +80,12 @@ AGENTS 与 Skill 正文是当前有效指令，不是普通聊天。每个模型
 
 摘要的停止原因也是提交条件。推理和可见输出共享模型的输出预算。若收到 `length`，模型可能只做了推理，也可能写出半句结论。字数变少无法说明信息完整。每段先由 [Runtime](../packages/runtime/src/runtime.ts) 的 `summarizeOne` 检查正常结束，再由外层验证新摘要是否值得保存。中间一段失败就不再滚动更新，自动压缩无法满足预算时也不会拿半条摘要继续。可对照[压缩测试](../packages/runtime/test/compaction.test.ts)和[预算测试](../packages/runtime/test/context-budget.test.ts)复现。
 
+### 压缩前为何会在本地等很久
+
+旧规划器在每个可用切点重新切片并估算前后两段。等长短消息逐条闭合时，正文扫描量随消息数平方增长。现在每条可见消息只估算一次，保留累计量供所有候选查询。摘要分段还有一处相似开销，每追加一条短消息就重新扫描已拼好的整段文字。这里不能直接累加取整后的估算，因为四段单个 ASCII 字符各自估为 1，拼在一起却只估为 1。实现先保留四分之一 Token 的精度，按原边界取整。长消息从两端按需扫描完整 Unicode 码点，避免将整段拆成字符数组后反复拼接。
+
+运行 `pnpm --filter @helmharness/runtime build` 后用 `node scripts/verification/profile-compaction.mjs` 做[合成测量](../scripts/verification/profile-compaction.mjs)。每组预热一次，记录随后三次耗时及中位数。优先核对正文读取次数、切点、估算量和片段覆盖，再比较相同主机与 Node 版本的时间。[边界对照](../packages/runtime/test/compaction-planner.test.ts)和[分段对照](../packages/runtime/test/summary-provenance.test.ts)分别检查工具组、图片、旧摘要、多语言坐标和相邻预算。这里没有实际推理、磁盘读写或网络请求，不能从这两段本地优化推算整轮提速、模型效果或费用变化。
+
 磁盘前缀缓存只减少重复计算，不减少发送历史和上下文长度；DeepSeek Responses 的兼容接口也不能假定支持上游的 context_management。当前本地压缩与提供方缓存分别建模，避免传一个被忽略的字段就宣称完成压缩。
 
 可追问：日志为什么不能直接删除旧消息？快照与增量之间怎样避免丢洞？缓存、截断、摘要和服务端不透明压缩项有何区别？估算 token 能证明什么，不能证明什么？
