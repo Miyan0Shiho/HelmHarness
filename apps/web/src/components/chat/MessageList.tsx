@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   ChevronLeft,
@@ -991,8 +991,6 @@ function StreamingTurnLeaf({
   knownSkills,
   onOpenFile,
   onOpenSkill,
-  stickBottomRef,
-  bottomRef,
 }: {
   readonly activity: SessionActivity;
   readonly hasPendingQuestion: boolean;
@@ -1000,8 +998,6 @@ function StreamingTurnLeaf({
   readonly knownSkills: ReadonlySet<string>;
   readonly onOpenFile?: (relPath: string, line?: number | null) => void;
   readonly onOpenSkill?: (skillName: string) => void;
-  readonly stickBottomRef: React.MutableRefObject<boolean>;
-  readonly bottomRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const streamingContent = useSessionsStore(s => s.streamingContent);
   const streamingReasoning = useSessionsStore(s => s.streamingReasoning);
@@ -1022,12 +1018,6 @@ function StreamingTurnLeaf({
         subcalls: entry.subcalls,
       }));
   }, [activity, liveTools, attachedToolIds]);
-
-  useEffect(() => {
-    if (stickBottomRef.current && (streamingContent || streamingReasoning || orphanLiveNodes.length > 0)) {
-      bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-    }
-  }, [streamingContent, streamingReasoning, orphanLiveNodes.length, stickBottomRef, bottomRef]);
 
   if (!streamingReasoning && !streamingContent && orphanLiveNodes.length === 0 && !isRunning) {
     return null;
@@ -1112,7 +1102,7 @@ export function MessageList({
   const cursor = useSessionsStore(s => s.activity.kind === 'idle' ? s.lastSeq : null);
   const knownSkills = useMemo(() => new Set(sessionSkills), [sessionSkills]);
 
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
@@ -1134,11 +1124,28 @@ export function MessageList({
     observability,
   }), [messages, messageRunIds, checkpoint, stageCheckpoints, liveTools, observability]);
 
-  useEffect(() => {
-    if (stickBottomRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-    }
-  }, [messages.length]);
+  useLayoutEffect(() => {
+    const viewport = containerRef.current;
+    const content = contentRef.current;
+    if (!viewport || !content) return;
+    // Stream tokens can leave the layout unchanged. Conversely, deferred
+    // Markdown, images and the composer can resize it with no new tokens.
+    // Observe both boxes and only move the conversation's own viewport.
+    const follow = () => {
+      if (stickBottomRef.current) {
+        viewport.scrollTop = viewport.scrollHeight;
+      } else {
+        const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+        stickBottomRef.current = distance < 96;
+        setShowScrollBtn(distance > 180);
+      }
+    };
+    const observer = new ResizeObserver(follow);
+    observer.observe(content);
+    observer.observe(viewport);
+    follow();
+    return () => observer.disconnect();
+  }, [sessionId]);
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -1151,7 +1158,8 @@ export function MessageList({
   const scrollToBottom = () => {
     stickBottomRef.current = true;
     setShowScrollBtn(false);
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const viewport = containerRef.current;
+    viewport?.scrollTo({ top: viewport.scrollHeight, behavior: 'smooth' });
   };
 
   const openRewindModal = useCallback((target: TurnRewindInfo, startIndex: number) => {
@@ -1217,7 +1225,7 @@ export function MessageList({
         data-message-list
         className="flex-1 overflow-y-auto px-4 sm:px-6 py-5"
       >
-        <div className={clsx('mx-auto w-full max-w-[800px]', density === 'compact' ? 'space-y-4' : 'space-y-6')}>
+        <div ref={contentRef} className={clsx('mx-auto w-full max-w-[800px]', density === 'compact' ? 'space-y-4' : 'space-y-6')}>
           {/* Zero-Session Welcome State */}
           {!sessionId && !loadingSession && (
             <div className="pt-24 pb-8 flex flex-col items-center text-center hh-animate-in">
@@ -1341,8 +1349,6 @@ export function MessageList({
             knownSkills={knownSkills}
             onOpenFile={sessionId ? handleOpenFile : undefined}
             onOpenSkill={handleOpenSkill}
-            stickBottomRef={stickBottomRef}
-            bottomRef={bottomRef}
           />
 
           {/* Inline Session Deliverables */}
@@ -1401,7 +1407,7 @@ export function MessageList({
             </div>
           )}
 
-          <div ref={bottomRef} className="h-2" />
+          <div className="h-2" />
         </div>
       </div>
 
