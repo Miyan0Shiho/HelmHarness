@@ -31,6 +31,11 @@ const provider: Provider = {
       argumentsJson: JSON.stringify({
         path: prompt === 'write' ? 'approved.txt' : 'blocked.txt', content: 'explicit approval only\n',
       }),
+    } : prompt === 'show-shell' || prompt === 'compound-shell' ? {
+      id: 'preview-' + calls, name: 'shell',
+      argumentsJson: JSON.stringify({
+        command: prompt === 'show-shell' ? 'git status --short' : 'git status && git diff',
+      }),
     } : prompt === 'question' ? {
       id: 'ask-' + calls, name: 'ask_user',
       argumentsJson: JSON.stringify({ questions: [{
@@ -124,6 +129,23 @@ try {
       assert.equal(unexpectedApprovals, 0, 'Ctrl+Enter inside the composer must never authorize a tool');
       assert.equal((await app.service.getSession({ sessionId: a.sessionId })).approvals.length, 1);
       assert.ok(!existsSync(controlledFile));
+      const approveSession = page.locator('[data-approval-approve-session]');
+      const approveRule = page.locator('[data-approval-approve-rule]');
+      const grantDialog = page.getByRole('dialog');
+      const confirmRule = page.locator('[data-approval-rule-confirm]');
+      const cancelRule = page.locator('[data-approval-rule-cancel]');
+      await approveRule.click();
+      await grantDialog.waitFor();
+      assert.match(await grantDialog.innerText(), /所有会话和工作区/);
+      assert.match(await grantDialog.innerText(), /整个工具/);
+      assert.match(await grantDialog.innerText(), /write_file/);
+      await confirmRule.press('Control+Enter');
+      await paint();
+      assert.equal(unexpectedApprovals, 0, 'a preview or modified Enter must not grant any permission');
+      assert.equal((await app.service.getPermissions({ sessionId: a.sessionId })).persistentRules.length, 0);
+      await cancelRule.click();
+      await grantDialog.waitFor({ state: 'detached' });
+      checks.push('persistent-approval-requires-explicit-confirmation');
       await page.unroute(approvalUrl);
       await page.locator('[data-approval-approve]').click();
       await idle.waitFor();
@@ -150,8 +172,11 @@ try {
         await stop.click();
         const request = await sentStop;
         assert.deepEqual(request.postDataJSON(), { target: { kind: 'run', runId: previousActivity.run.runId } });
+        await approveSession.click();
+        await grantDialog.waitFor();
         await app.service.cancel({ sessionId: a.sessionId });
         await idle.waitFor();
+        await grantDialog.waitFor({ state: 'detached' });
         await app.service.submit({ sessionId: a.sessionId, requestId: 'other-client', text: 'pending' });
         await approval.waitFor();
         assert.notEqual(await approval.getAttribute('data-approval-id'), previousApproval);
@@ -164,6 +189,27 @@ try {
       assert.equal((await app.service.getSession({ sessionId: a.sessionId })).approvals.length, 0);
       assert.ok(!existsSync(join(workspace, 'blocked.txt')));
       checks.push('stale-stop-and-current-approval');
+
+      // Inspect both built-in shell rule shapes without executing the commands.
+      for (const prompt of ['show-shell', 'compound-shell']) {
+        await submit(prompt);
+        await approval.waitFor();
+        if (prompt === 'show-shell') {
+          await approveSession.click();
+          await grantDialog.waitFor();
+          assert.equal(await grantDialog.locator('[data-approval-rule-scope="command"] pre').innerText(), 'git status');
+          assert.match(await grantDialog.innerText(), /后续参数可以不同/);
+          await cancelRule.click();
+        } else {
+          await page.locator('[data-approval-once-only]').waitFor();
+          assert.equal(await approveSession.count(), 0);
+          assert.equal(await approveRule.count(), 0);
+        }
+        await stop.click();
+        await idle.waitFor();
+      }
+      assert.equal((await app.service.getPermissions({ sessionId: a.sessionId })).sessionRules.length, 0);
+      checks.push('shell-scope-and-composite-command');
 
       await submit('question');
       const option = page.locator('[data-question-option="scope:0"]');
@@ -337,6 +383,24 @@ try {
       assert.equal(await editor.inputValue(), 'explicit approval only\n');
       await preview.getByRole('button', { name: '取消编辑' }).click();
       checks.push('failed-preview-isolation-and-retry');
+
+      // Confirm an actual session-wide grant in the isolated second workspace.
+      await select(b);
+      await submit('write');
+      await approveSession.click();
+      await grantDialog.waitFor();
+      assert.match(await grantDialog.innerText(), /只在本会话生效/);
+      assert.match(await grantDialog.innerText(), /整个工具/);
+      assert.ok(!existsSync(join(other, 'approved.txt')));
+      await confirmRule.click();
+      await idle.waitFor();
+      assert.equal(readFileSync(join(other, 'approved.txt'), 'utf8'), 'explicit approval only\n');
+      const granted = await app.service.getPermissions({ sessionId: b.sessionId });
+      assert.equal(granted.sessionRules.length, 1);
+      assert.equal(granted.sessionRules[0]?.tool, 'write_file');
+      assert.equal(granted.sessionRules[0]?.pattern, undefined);
+      assert.equal((await app.service.getPermissions({ sessionId: a.sessionId })).sessionRules.length, 0);
+      checks.push('explicit-session-grant');
 
       assert.deepEqual(errors, []);
       assert.equal(external, 0);

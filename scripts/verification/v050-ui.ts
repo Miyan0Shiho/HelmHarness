@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { chromium } from 'playwright';
@@ -134,7 +134,8 @@ function makeControlledProvider(): Provider {
 }
 
 async function main() {
-  const tempRoot = mkdtempSync(join(tmpdir(), 'helm-v050-ui-'));
+  const base = realpathSync(tmpdir());
+  const tempRoot = mkdtempSync(join(base, 'helm-v050-ui-'));
   const dataDir = join(tempRoot, 'data');
   const workspace = join(tempRoot, 'workspace');
   const samplePngPath = join(tempRoot, 'sample.png');
@@ -155,6 +156,9 @@ async function main() {
     workspace,
     webRoot,
     demo: true,
+    environment: {},
+    instructions: {},
+    worktreeRoot: join(tempRoot, 'worktrees'),
     providerFactory: () => makeControlledProvider(),
   });
   const url = await app.listen(0);
@@ -167,6 +171,11 @@ async function main() {
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
+    await page.route('**/*', route => {
+      if (new URL(route.request().url()).origin === url) return route.continue();
+      pageErrors.push('Unexpected external request from controlled UI.');
+      return route.abort();
+    });
     page.on('console', msg => {
       if (msg.type() === 'error') {
         const text = msg.text();
@@ -231,7 +240,10 @@ async function main() {
     await page.locator('[data-hook-save-rule]').click();
     await page.getByText('v050 试运行规则').waitFor();
     await page.locator('[data-hook-test-btn]').first().click();
-    await page.locator('[data-hook-test-result]').getByText('v050-hook-ok').first().waitFor();
+    const hookResult = page.locator('[data-hook-test-result]');
+    await hookResult.waitFor();
+    assert.doesNotMatch(await hookResult.innerText(), /^错误：/m, 'Hook execution failed');
+    await hookResult.getByText('v050-hook-ok').first().waitFor();
     checks.hooksUserCrudAndDryRun = true;
 
     // Return to chat & create session
@@ -256,6 +268,12 @@ async function main() {
     await page.locator('[data-approval-approve-session]').waitFor();
     await page.locator('[data-approval-approve-rule]').waitFor();
     await page.locator('[data-approval-approve-session]').click();
+    const scope = page.locator('[data-approval-rule-scope="tool"]');
+    await scope.waitFor();
+    assert.match(await scope.innerText(), /write_file/);
+    assert.match(await scope.innerText(), /整个工具/);
+    assert.equal(existsSync(join(workspace, 'first.txt')), false);
+    await page.locator('[data-approval-rule-confirm]').click();
     await page.getByText('工具执行完毕').first().waitFor({ timeout: 10_000 });
     assert.equal(readFileSync(join(workspace, 'first.txt'), 'utf8'), 'first-content\n');
 
@@ -383,7 +401,9 @@ async function main() {
   } finally {
     await browser.close();
     await app.close();
-    rmSync(tempRoot, { recursive: true, force: true });
+    if (dirname(tempRoot) === base && realpathSync(tempRoot) === tempRoot) {
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   }
 }
 
