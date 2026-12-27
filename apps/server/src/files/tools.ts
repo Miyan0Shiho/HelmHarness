@@ -13,6 +13,7 @@ import {
   type ToolResult,
 } from '@helmharness/runtime';
 import type { FileArtifactManager } from './manager.ts';
+import { publicArtifact, publicDocument } from './public.ts';
 import { FileProcessingError } from './types.ts';
 
 const InspectSchema = z.object({
@@ -210,10 +211,11 @@ function okJson(data: unknown): ToolResult {
 
 function errResult(error: unknown): ToolResult {
   if (error instanceof FileProcessingError) {
+    const { logTail: _log, ...detail } = error.detail ?? {};
     return {
       content: `${error.code}: ${error.message}`,
       isError: true,
-      structuredContent: { code: error.code, message: error.message, ...(error.detail ? { detail: error.detail as JsonObject } : {}) },
+      structuredContent: { code: error.code, message: error.message, ...(error.detail ? { detail: detail as JsonObject } : {}) },
     };
   }
   return {
@@ -327,7 +329,7 @@ export function createFileTools(options: {
               ...(args.renderPreview === undefined ? {} : { renderPreview: args.renderPreview }),
               workerOptions: { signal: context.signal },
             });
-            return okJson(data);
+            return okJson(publicDocument(data));
           }
           case 'doc_edit': {
             const args = EditSchema.parse(prepared.input);
@@ -346,7 +348,7 @@ export function createFileTools(options: {
               ...(args.renderPreview === undefined ? {} : { renderPreview: args.renderPreview }),
               workerOptions: { signal: context.signal },
             });
-            return okJson(data);
+            return okJson(publicDocument(data));
           }
           case 'latex_compile': {
             const args = CompileLatexSchema.parse(prepared.input);
@@ -361,7 +363,7 @@ export function createFileTools(options: {
               ...(args.title === undefined ? {} : { title: args.title }),
               workerOptions: { signal: context.signal },
             });
-            return okJson(data);
+            return okJson(publicDocument(data));
           }
           case 'artifact_publish': {
             const args = PublishArtifactSchema.parse(prepared.input);
@@ -376,7 +378,7 @@ export function createFileTools(options: {
               renderPreview: true,
               workerOptions: { signal: context.signal },
             });
-            return okJson({ artifact });
+            return okJson({ artifact: publicArtifact(artifact) });
           }
           default:
             return { content: `Unknown file tool: ${prepared.call.name}`, isError: true };

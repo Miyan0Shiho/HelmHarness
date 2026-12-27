@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ServiceFailure } from '../service-contract.ts';
 import type { FileArtifactManagementApi } from './manager.ts';
+import { publicArtifact, publicFile } from './public.ts';
 import { FileProcessingError } from './types.ts';
 
 const SessionParams = z.object({ id: z.string().min(1).max(256) });
@@ -83,7 +84,7 @@ export function registerFileRoutes(
     const { id } = SessionParams.parse(request.params);
     await requireCwd(id);
     return {
-      files: options.manager.listFiles(id),
+      files: options.manager.listFiles(id).map(publicFile),
       modelSupportsVision: options.supportsVision(),
     };
   });
@@ -105,7 +106,7 @@ export function registerFileRoutes(
           })),
     });
     options.onFilesChanged?.(id);
-    return { files: created };
+    return { files: created.map(publicFile) };
   });
 
   app.get('/api/sessions/:id/files/:fileId/content', async (request, reply) => {
@@ -140,7 +141,7 @@ export function registerFileRoutes(
   app.get('/api/sessions/:id/artifacts', async request => {
     const { id } = SessionParams.parse(request.params);
     await requireCwd(id);
-    return { artifacts: options.manager.listArtifacts(id) };
+    return { artifacts: options.manager.listArtifacts(id).map(publicArtifact) };
   });
 
   app.post('/api/sessions/:id/artifacts', async request => {
@@ -156,7 +157,7 @@ export function registerFileRoutes(
       ...(body.renderPreview === undefined ? {} : { renderPreview: body.renderPreview }),
     });
     options.onArtifactsChanged?.(id);
-    return { artifact };
+    return { artifact: publicArtifact(artifact) };
   });
 
   app.get('/api/sessions/:id/artifacts/:artifactId/download', async (request, reply) => {
@@ -180,18 +181,15 @@ export function registerFileRoutes(
     const artifact = options.manager.getArtifact(id, artifactId);
     if (artifact === null) throw new FileProcessingError('FILE_NOT_FOUND', 'Artifact not found.', 404);
     const hasPdf = options.manager.hasPdfPreview(cwd, artifact);
+    const view = publicArtifact(artifact);
     return {
       artifactId: artifact.artifactId,
       format: artifact.format,
       mimeType: artifact.mimeType,
       pageCount: artifact.previewPages.length,
       hasPdf,
-      pages: artifact.previewPages.map((_, index) =>
-        `/api/sessions/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/preview/${String(index + 1)}`,
-      ),
-      pdfUrl: hasPdf
-        ? `/api/sessions/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/preview/pdf`
-        : null,
+      pages: view.previewPages,
+      pdfUrl: hasPdf ? view.previewPdfPath : null,
     };
   });
 
