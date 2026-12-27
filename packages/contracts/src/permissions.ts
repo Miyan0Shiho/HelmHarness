@@ -92,7 +92,16 @@ export function isSimplePermissionCommand(command: string): boolean {
 
 const multiVerbPrograms = new Set(['git', 'pnpm', 'npm', 'cargo', 'python3', 'python', 'go']);
 
+/** A model proposal to start, redirect or re-arm autonomous work needs fresh consent. */
+export function needsGoalConsent(toolName: string, input: unknown): boolean {
+  if (toolName === 'create_goal') return true;
+  if (toolName !== 'update_goal' || !input || typeof input !== 'object') return false;
+  const action = Reflect.get(input, 'action');
+  return action === 'resume' || action === 'edit';
+}
+
 export function getApprovalRuleScope(toolName: string, input: unknown): ApprovalRuleScope {
+  if (needsGoalConsent(toolName, input)) return { kind: 'unsupported' };
   if (!toolName || toolName.length > 128 || /[*?]/u.test(toolName)) return { kind: 'unsupported' };
   const target = permissionTarget(toolName, input);
   if (toolName === 'shell' || toolName === 'task_start') {

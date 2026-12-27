@@ -152,7 +152,9 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 正常会话工具目录包含 `lsp_definition`、`lsp_references`、`lsp_implementation`、`lsp_hover`，位置为0起始UTF-16行列。首次查询才启动应用安装的TypeScript语言服务或Pyright，不依赖全局语言服务器。内置TypeScript固定使用应用编译器并关闭自动类型获取；路径和读取保护与会话工作目录一致，切换模型保留进程，退出服务释放。Pyright未声明实现查询能力时返回不支持，不以文本搜索冒充语义结果。
 
-用户明确要求跨回合持续推进时，Agent可调用 `create_goal`；普通问题不创建目标。每个会话最多一个未完成目标，默认续行预算20轮，最大1000轮；暂停仍占用当前目标位置。状态、进展、阻塞与完成证据保存在数据目录 `goals.sqlite`，与完整聊天历史并存。创建或显式恢复目标会激活本进程driver，等当前回合完成后继续；完成需要结果说明和证据。普通停止会暂停目标并阻止自动续跑；服务重启后保留目标且默认不激活。
+每个会话最多一个未完成的持续目标，默认可自动续行 20 轮，最多 1000 轮。模型调用 `create_goal` 或要求 `update_goal` 的 `resume`、`edit` 时，正式服务需要用户针对本次提案确认。允许规则、自动模式和 Hook 不能代替确认，Plan 仍阻止写入。用户在界面上主动发起的目标控制操作按原有路径执行。批准自动续行可能产生额外费用。轮数上限不等于金额上限。
+
+模型填写的 `userRequest` 是对请求的转述，不能作为授权凭据。进展、阻塞、完成说明和依据存入 `goals.sqlite`。完成条件检查结构和是否提供依据，未独立核验模型所说的测试或产物。暂停会保留目标位置，停止会暂停自动续行。服务重启后保留记录并等待显式恢复。
 
 控制接口：`GET /api/sessions/:id/goal`返回当前未完成目标（或最近完成目标）及driver状态，读取不启动工作。`POST /api/sessions/:id/goal/control`接受`{goalId, action:"resume"|"pause"|"stop"}`；修改预算用`{goalId, action:"budget", expectedRevision, maxRounds}`，旧revision返回409。接口沿用本地Origin/Host准入和会话隔离。DSH 会话 header 的“目标”入口展示状态、预算与证据，支持暂停、恢复与停止；合并后的完整 UI 验收范围见工作状态。
 

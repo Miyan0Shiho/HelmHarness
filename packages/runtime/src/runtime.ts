@@ -1655,9 +1655,11 @@ export class AgentRuntime {
       timing.decision(call, 'permission', 'deny', { source: 'policy' });
       return reject('Tool execution denied by permission policy: ' + policy.reason);
     }
-    const permission = hookPerm ?? policy?.kind ?? (definition.requiresApproval ? 'ask' : 'allow');
+    // A policy may reserve this decision to the user even when a trusted hook allows it.
+    const userOnly = policy?.kind === 'ask' && policy.userOnly === true;
+    const permission = userOnly ? 'ask' : hookPerm ?? policy?.kind ?? (definition.requiresApproval ? 'ask' : 'allow');
     timing.decision(call, 'permission', permission, {
-      source: hookPerm ? 'hook' : this.permissions ? 'policy' : 'definition',
+      source: !userOnly && hookPerm ? 'hook' : this.permissions ? 'policy' : 'definition',
     });
     if (stopped()) return this.cancelTool(run, item, timing);
     try {
@@ -1667,7 +1669,7 @@ export class AgentRuntime {
       }
       timing.decision(call, 'prepare', 'ready', { input: prepared.input });
       if (stopped()) return this.cancelTool(run, item, timing);
-      return { item, effectiveInput, prepared, ask: permission === 'ask', allowedByHook: hookPerm === 'allow' };
+      return { item, effectiveInput, prepared, ask: permission === 'ask', allowedByHook: !userOnly && hookPerm === 'allow' };
     } catch (error) {
       timing.decision(call, 'prepare', 'rejected');
       return reject('Tool call was rejected before execution: ' + messageOf(error));
@@ -1779,7 +1781,7 @@ export class AgentRuntime {
       // The journal may yield or synchronously notify a subscriber that stops
       // the run. A committed intent does not authorize a now-stale dispatch.
       if (superseded()) return cancelled(item).result;
-      const denied = this.recheckPermission(run, item, effectiveInput, approvalId !== null || entry.allowedByHook);
+      const denied = this.recheckPermission(run, item, effectiveInput, approvalId !== null, entry.allowedByHook);
       if (denied) return { content: denied, isError: true };
 
       let result: ToolResult;
@@ -2057,7 +2059,7 @@ export class AgentRuntime {
       timing.decision(call, 'admission', this.hasPendingSteering(run) ? 'superseded' : 'cancelled');
       return finish({ content: 'Programmatic tool call cancelled or superseded before execution.', isError: true });
     }
-    const denied = this.recheckPermission(run, item, effectiveInput, approvalId !== null || entry.allowedByHook);
+    const denied = this.recheckPermission(run, item, effectiveInput, approvalId !== null, entry.allowedByHook);
     if (denied) return finish({ content: denied, isError: true });
     let result: ToolResult;
     timing.start(prepared, effectiveInput, approvalId);
@@ -2098,7 +2100,7 @@ export class AgentRuntime {
   }
 
   private recheckPermission(
-    run: ActiveRun, item: ValidatedToolCall, input: JsonValue, hasApproval: boolean,
+    run: ActiveRun, item: ValidatedToolCall, input: JsonValue, hasApproval: boolean, allowedByHook = false,
   ): string | null {
     if (!this.permissions?.recheck) return null;
     try {
@@ -2107,7 +2109,8 @@ export class AgentRuntime {
         input, definitionRequiresApproval: item.definition.requiresApproval,
       });
       if (current.kind === 'allow') return null;
-      if (current.kind === 'ask') return hasApproval ? null : 'Tool execution cancelled because the current policy requires approval.';
+      if (current.kind === 'ask') return hasApproval || (allowedByHook && !current.userOnly)
+        ? null : 'Tool execution cancelled because the current policy requires approval.';
       if (current.kind === 'deny') return 'Tool execution denied by current permission policy: ' + current.reason;
     } catch {
       // If current authority cannot be established, the old grant cannot be used.

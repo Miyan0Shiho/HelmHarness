@@ -6,6 +6,7 @@ import {
   PermissionRuleSchema,
   UpdateSessionPermissionBodySchema,
   classifyToolName,
+  needsGoalConsent,
   permissionTarget,
   type PermissionMode,
   type PermissionRule,
@@ -50,8 +51,6 @@ const SANDBOX_AUTO_TOOLS = new Set([
   'web_fetch',
   'run_code',
   'memory_note',
-  'create_goal',
-  'update_goal',
 ]);
 
 const DESTRUCTIVE_SHELL_PATTERN = /(?:^|\s)(?:sudo|rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|mkfs|dd\s+if=|chmod\s+-R\s+777|git\s+push\s+.*--force|git\s+reset\s+--hard\s+HEAD~|curl\s+[^|]*\|\s*(?:sh|bash|zsh))/i;
@@ -189,6 +188,11 @@ export class PermissionManager {
       }, 'plan_block');
     }
 
+    // A model's description of a user request cannot authorize additional rounds.
+    if (needsGoalConsent(input.toolName, input.input)) {
+      return decide({ kind: 'ask', userOnly: true }, 'mode');
+    }
+
     // 3. Explicit allow rules (session or persistent).
     for (const rule of allRules) {
       if (rule.effect === 'allow' && matchesRule(rule, input.toolName, input.input)) {
@@ -209,7 +213,7 @@ export class PermissionManager {
       return decide({ kind: 'ask' }, 'mode');
     }
 
-    // 6. Sandbox-Auto mode: auto-approve sandboxed edits, shell, web, browser & goals
+    // 6. Sandbox-Auto mode: auto-approve sandboxed edits, shell, web & browser
     //    (still guard clearly destructive shell commands & physical desktop control).
     if (policy.mode === 'sandbox-auto') {
       if (isShell && isDestructiveShellCommand(shellCmd)) {

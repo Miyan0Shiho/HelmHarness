@@ -68,7 +68,7 @@ function GoalPopover({
         ? 'accent'
         : 'neutral';
   const label = goal.status === 'complete'
-    ? '目标已完成'
+    ? '已报告完成'
     : goal.status === 'paused'
       ? '目标已暂停'
       : goal.status === 'blocked'
@@ -155,7 +155,7 @@ function GoalPopover({
 
           {goal.evidence.length > 0 && (
             <div className="space-y-1 max-h-32 overflow-y-auto pt-2 border-t border-[var(--hh-border)]">
-              <div className="text-[11px] font-medium text-[var(--hh-text-tertiary)]">完成证据</div>
+              <div className="text-[11px] font-medium text-[var(--hh-text-tertiary)]">报告的完成依据，未经独立验证</div>
               {goal.evidence.slice(-3).map((ev, i) => (
                 <div key={i} className="text-[12px] text-[var(--hh-text-secondary)]">{ev.summary}</div>
               ))}

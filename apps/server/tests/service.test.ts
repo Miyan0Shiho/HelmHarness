@@ -762,7 +762,28 @@ test('a delayed goal cancellation cannot stop a newer user run even after a stal
   } finally { release(); host?.dispose(); await f.close(); }
 });
 
-test('service goal tools create, continue across rounds and stop after evidenced completion', async () => {
+test('a model claiming user permission cannot start unattended rounds after a denial', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [{ id: 'propose', name: 'create_goal', argumentsJson: JSON.stringify({
+      objective: 'Keep working', userRequest: 'Continue until finished', maxRounds: 2,
+    }) }]), response('OK'));
+    await f.service.submit({ sessionId, requestId: 'one-shot', text: 'Only answer OK and stop.' });
+    const pending = await until(f.service, sessionId, v => v.approvals.length === 1, 5000);
+    assert.equal(f.provider.requests.length, 1);
+    assert.equal((await f.service.getGoal({ sessionId })).goal, null);
+    const approvalId = pending.approvals[0]!.approvalId;
+    await assert.rejects(f.service.approve({ approvalId, decision: 'approve_session' }),
+      { code: 'APPROVAL_SCOPE_UNAVAILABLE' });
+    await f.service.approve({ approvalId, decision: 'deny' });
+    await until(f.service, sessionId, v => v.activity.kind === 'idle', 5000);
+    assert.equal((await f.service.getGoal({ sessionId })).goal, null);
+    assert.equal(f.provider.requests.length, 2);
+  } finally { await f.close(); }
+});
+
+test('service goal tools create with consent, continue across rounds and stop after reported completion', async () => {
   const f = await fixture();
   try {
     const { sessionId } = await f.service.createSession({});
@@ -782,6 +803,9 @@ test('service goal tools create, continue across rounds and stop after evidenced
       }) }])(request, signal);
     }, response('Verified result delivered.'));
     await f.service.submit({ sessionId, requestId: 'start-goal', text: 'Keep working until the artifact is verified.' });
+    const pending = await until(f.service, sessionId, v => v.approvals.length === 1, 5000);
+    assert.equal(pending.approvals[0]!.toolName, 'create_goal');
+    await f.service.approve({ approvalId: pending.approvals[0]!.approvalId, decision: 'approve' });
     const finished = await until(f.service, sessionId, goalFinished, 10_000);
     function goalFinished(view: SessionView): boolean {
       return view.activity.kind === 'idle' && view.messages.some(message =>

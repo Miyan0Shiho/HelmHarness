@@ -17,6 +17,23 @@ function fixture(t: TestContext, mode: PermissionMode) {
   return { manager, check, sessionId };
 }
 
+test('starting, resuming or redirecting a goal always requires a fresh user decision outside Plan', t => {
+  for (const mode of ['ask', 'auto-edit', 'sandbox-auto'] as const) {
+    const { manager, sessionId, check } = fixture(t, mode);
+    manager.addRule(sessionId, { tool: '*', scope: 'session', effect: 'allow' });
+    for (const action of ['create', 'resume', 'edit']) {
+      const toolName = action === 'create' ? 'create_goal' : 'update_goal';
+      assert.deepEqual(manager.evaluate({ sessionId, toolName, input: { action }, definitionRequiresApproval: false }),
+        { kind: 'ask', userOnly: true });
+    }
+    for (const action of ['pause', 'progress', 'blocked', 'complete']) {
+      assert.equal(check('update_goal', { action }, false), 'allow');
+    }
+    manager.addRule(sessionId, { tool: 'create_goal', scope: 'session', effect: 'deny' });
+    assert.equal(check('create_goal', {}, false), 'deny');
+  }
+});
+
 test('Plan blocks state changes independently of approval metadata or explicit allows', t => {
   const { manager, sessionId, check } = fixture(t, 'plan');
   manager.addRule(sessionId, { tool: '*', scope: 'session', effect: 'allow' });

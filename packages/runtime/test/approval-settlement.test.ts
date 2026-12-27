@@ -163,6 +163,55 @@ it.each(['ask', 'deny', 'unavailable'] as const)('rechecks an unprompted dispatc
   } finally { await runtime.close(); }
 });
 
+it('honors a fresh user-only policy at dispatch even after a hook allowed preparation', async () => {
+  const provider = new ScriptedProvider();
+  const store = new MemoryStore();
+  const tools = new ScriptedTools();
+  tools.add('propose', { run: () => ({ content: 'started', isError: false }) });
+  provider.enqueueEvents(toolEvents([toolCall('p', 'propose', {})]));
+  provider.enqueueEvents(textEvents('ok'));
+  const runtime = createRuntime({
+    provider, store, tools,
+    hooks: { async beforeToolUse() { return { decision: 'allow', permissionDecision: 'allow' }; } },
+    permissions: {
+      evaluate: () => ({ kind: 'allow' }),
+      recheck: () => ({ kind: 'ask', userOnly: true }),
+    },
+  });
+  try {
+    const run = await runtime.submit({ sessionId: 's', requestId: 'q', text: 'one turn' });
+    expect((await run.done).status).toBe('completed');
+    expect(tools.executions).toEqual([]);
+    expect(store.eventsOfType('tool.finished')[0]?.message.isError).toBe(true);
+  } finally { await runtime.close(); }
+});
+
+it('a trusted hook cannot substitute for a required user decision', async () => {
+  const provider = new ScriptedProvider();
+  const store = new MemoryStore();
+  const tools = new ScriptedTools();
+  tools.add('propose', { run: () => ({ content: 'started', isError: false }) });
+  provider.enqueueEvents(toolEvents([toolCall('p', 'propose', {})]));
+  provider.enqueueEvents(textEvents('ok'));
+  const runtime = createRuntime({
+    provider, store, tools,
+    hooks: { async beforeToolUse() { return { decision: 'allow', permissionDecision: 'allow' }; } },
+    permissions: { evaluate: () => ({ kind: 'ask', userOnly: true }) },
+  });
+  const prompt = deferred<string>();
+  runtime.subscribe(({ event }) => {
+    if (event.type === 'approval.requested') prompt.resolve(event.approvalId);
+  });
+  try {
+    const run = await runtime.submit({ sessionId: 's', requestId: 'q', text: 'one turn' });
+    const approvalId = await Promise.race([prompt.promise, run.done.then(() => '')]);
+    expect(approvalId).not.toBe('');
+    await runtime.resolveApproval({ approvalId, decision: 'deny' });
+    expect((await run.done).status).toBe('completed');
+    expect(tools.executions).toEqual([]);
+  } finally { await runtime.close(); }
+});
+
 it('does not grant after a child expires during approval publication', async () => {
   const { runtime, child, order, start, requested, approve } = fixture('run_code');
   runtime.subscribe(({ event }) => {

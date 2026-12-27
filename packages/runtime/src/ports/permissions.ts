@@ -2,7 +2,7 @@ import type { JsonValue } from '../domain/json.js';
 
 export type PermissionGateOutcome =
   | { readonly kind: 'allow' }
-  | { readonly kind: 'ask' }
+  | { readonly kind: 'ask'; readonly userOnly?: boolean }
   | { readonly kind: 'deny'; readonly reason: string };
 
 export interface PermissionGateInput {

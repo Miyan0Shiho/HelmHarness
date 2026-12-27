@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { needsGoalConsent } from '@helmharness/contracts';
 import {
   Check,
   ChevronLeft,
@@ -140,6 +141,8 @@ function ApprovalItem({ approvals, current, clampedIdx, select, onDecide, onOpen
   }, [current, showDenyNote, act]);
 
   const info = describeToolCall(current.toolName, current.input);
+  const goalProposal = needsGoalConsent(current.toolName, current.input);
+  const goalInput = goalProposal ? current.input as Record<string, unknown> : null;
   const hasPreview = info.previewKind !== 'none' && Boolean(info.contentPreview);
   const previewLines = info.contentPreview ? info.contentPreview.split('\n').length : 0;
   const isLongPreview = previewLines > 8;
@@ -227,6 +230,17 @@ function ApprovalItem({ approvals, current, clampedIdx, select, onDecide, onOpen
               )}
             </div>
           </div>
+
+          {goalInput && (
+            <div data-approval-goal className="text-[12px] text-[var(--hh-warn)] break-words">
+              {current.toolName === 'create_goal'
+                ? '批准后可自动续行最多 ' + String(goalInput.maxRounds ?? 20) + ' 轮，可能产生额外模型费用。'
+                : goalInput.action === 'resume'
+                  ? '批准后将恢复自动续行，可能产生额外模型费用。'
+                  : '批准后将按修改后的目标继续工作。'}
+              请核对下方参数。模型填写的请求说明不能代替你的授权。
+            </div>
+          )}
 
           {/* Syntax-Highlighted / Diff / Terminal Preview */}
           {!showRaw && hasPreview ? (
