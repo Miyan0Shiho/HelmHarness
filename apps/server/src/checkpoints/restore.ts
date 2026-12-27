@@ -22,7 +22,7 @@ interface Prepared extends RestoreTarget {
   preserve: boolean;
 }
 
-function checkDisk(file: Prepared, expected: string | null): void {
+function checkDisk(file: Pick<Prepared, 'resolve' | 'path' | 'entry'>, expected: string | null): void {
   if (file.resolve() !== file.path
     || (existsSync(file.path) ? createHash('sha256').update(readFileSync(file.path)).digest('hex') : null) !== expected) {
     throw new CheckpointError('CHECKPOINT_CONFLICT', 'File changed during restore: ' + file.entry.relPath, 409);
@@ -72,12 +72,16 @@ function undo(file: Prepared): void {
 export function restoreFiles(store: CheckpointStore, targets: readonly RestoreTarget[]): void {
   const prepared: Prepared[] = [];
   const applied: Prepared[] = [];
+  const absent: Array<Pick<Prepared, 'resolve' | 'path' | 'entry'>> = [];
   const parents = new Map<string, bigint>();
   try {
     for (const target of targets) {
       const path = target.resolve();
       // A second restore of an already removed addition must not recreate its parents.
-      if (target.current === null && !target.entry.beforeExists && target.entry.beforeSha256 === null) continue;
+      if (target.current === null && !target.entry.beforeExists && target.entry.beforeSha256 === null) {
+        absent.push({ ...target, path });
+        continue;
+      }
       const parent = dirname(path);
       const created = mkdirSync(parent, { recursive: true, mode: 0o700 });
       if (created) {
@@ -93,6 +97,9 @@ export function restoreFiles(store: CheckpointStore, targets: readonly RestoreTa
     }
     store.trackRestore(() => {
       const now = Date.now();
+      // Even no-op removals will publish a tracking row. Do not record
+      // success if a user recreated one of those paths during preparation.
+      for (const file of absent) checkDisk(file, null);
       for (const file of prepared) {
         apply(file);
         applied.push(file);

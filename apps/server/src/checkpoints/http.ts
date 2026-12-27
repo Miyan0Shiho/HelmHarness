@@ -6,19 +6,25 @@ import type { CheckpointManagementApi } from './manager.ts';
 const SessionParams = z.object({ id: z.string().min(1).max(256) });
 const RestoreParams = z.object({ id: z.string().min(1).max(256), checkpointId: z.string().min(1).max(256) });
 
+const RestoreOptions = {
+  expectedLastSeq: z.number().int().nonnegative().optional(),
+  expectedFiles: z.array(z.object({
+    relPath: z.string().min(1).max(4096),
+    currentSha256: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  }).strict()).optional(),
+  force: z.boolean().optional(),
+};
 const RestoreBodySchema = z.discriminatedUnion('scope', [
   z.object({
     scope: z.literal('stage'),
-    expectedLastSeq: z.number().int().nonnegative().optional(),
-    force: z.boolean().optional(),
+    ...RestoreOptions,
     rewindConversation: z.boolean().optional(),
     messageCount: z.number().int().nonnegative().optional(),
   }).strict(),
   z.object({
     scope: z.literal('file'),
-    expectedLastSeq: z.number().int().nonnegative().optional(),
+    ...RestoreOptions,
     path: z.string().min(1).max(4096),
-    force: z.boolean().optional(),
   }).strict(),
 ]);
 
@@ -53,6 +59,7 @@ export function registerCheckpointRoutes(
       sessionId: id,
       checkpointId,
       ...(body.expectedLastSeq === undefined ? {} : { expectedLastSeq: body.expectedLastSeq }),
+      ...(body.expectedFiles === undefined ? {} : { expectedFiles: body.expectedFiles }),
       ...(body.scope === 'file' ? { scope: body.scope, path: body.path } : {
         scope: body.scope,
         ...(body.rewindConversation && body.messageCount !== undefined ? { rewindTo: body.messageCount } : {}),

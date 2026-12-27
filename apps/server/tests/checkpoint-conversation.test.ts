@@ -100,6 +100,61 @@ test('file restore checks its own displayed cursor before replacing the file', a
   assert.equal((await state()).text, 'my original');
 });
 
+test('force cannot authorize bytes that changed after the preview or the first conflict', async t => {
+  const { restore, state, path, sessionId, store } = await setup(t);
+  const expectedLastSeq = await store.lastEventSeq(sessionId);
+  const versions = async () => (await state()).checkpoints[0]!.files.map(({ relPath, currentSha256 }) => ({
+    relPath, currentSha256,
+  }));
+  const options = { expectedLastSeq, messageCount: 0 };
+  const initial = await versions();
+  writeFileSync(path, '\uFEFFfirst external edit\r\n');
+  const atConflict = await versions();
+  const first = await restore({ ...options, expectedFiles: atConflict });
+  assert.equal(first.statusCode, 409, first.body);
+  assert.equal(first.json().error.code, 'CHECKPOINT_CONFLICT');
+
+  writeFileSync(path, 'second external edit');
+  const before = await state();
+  for (const expectedFiles of [initial, atConflict, [], [...atConflict, ...atConflict],
+    [{ relPath: 'different', currentSha256: null }], [{ relPath: 'file.txt', currentSha256: null }]]) {
+    const result = await restore({ ...options, expectedFiles, force: true });
+    assert.equal(result.statusCode, 409, result.body);
+    assert.equal(result.json().error.code, 'CHECKPOINT_FILES_CHANGED');
+    assert.deepEqual(await state(), before, 'no branch or file change on stale force');
+  }
+  const fresh = await restore({ ...options, expectedFiles: await versions(), force: true });
+  assert.equal(fresh.statusCode, 200, fresh.body);
+  assert.equal((await state()).text, 'my original');
+  assert.equal((await state()).records.length, 2);
+});
+
+test('single-file restore validates exact preview bytes and rejects partial or extra payloads', async t => {
+  const { restore, state, path } = await setup(t);
+  const options = { scope: 'file', path: 'file.txt', rewindConversation: undefined, force: true };
+  const shown = (await state()).checkpoints[0]!.files[0]!;
+  const file = { relPath: shown.relPath, currentSha256: shown.currentSha256 };
+  const before = await state();
+  for (const expectedFiles of [null, [file.relPath], [{ relPath: 'file.txt' }],
+    [{ ...file, currentSha256: 'invalid' }], [{ ...file, extra: true }]]) {
+    assert.equal((await restore({ ...options, expectedFiles })).statusCode, 400);
+  }
+  for (const expectedFiles of [[file, file], [file, { ...file, relPath: 'other' }]]) {
+    const result = await restore({ ...options, expectedFiles });
+    assert.equal(result.statusCode, 409, result.body);
+    assert.equal(result.json().error.code, 'CHECKPOINT_FILES_CHANGED');
+  }
+  assert.deepEqual(await state(), before);
+  writeFileSync(path, 'replacement');
+  const stale = await restore({ ...options, expectedFiles: [file] });
+  assert.equal(stale.statusCode, 409);
+  assert.equal(stale.json().error.code, 'CHECKPOINT_FILES_CHANGED');
+  assert.equal((await state()).text, 'replacement');
+  const currentSha256 = (await state()).checkpoints[0]!.files[0]!.currentSha256;
+  assert.equal((await restore({ ...options, expectedFiles: [{ ...file, currentSha256 }] })).statusCode, 200);
+  assert.equal((await state()).text, 'my original');
+});
+
 for (const messageCount of [undefined, 2, 100]) {
   test('invalid combined rewind leaves all files and session state intact at boundary ' + String(messageCount), async t => {
     const { restore, state } = await setup(t);
