@@ -341,6 +341,31 @@ test('a late permissions change from a past visit cannot overwrite the current p
   assert.equal(state().sessionPermissions?.mode, 'plan');
 });
 
+test('permission review reports failed reads and revocation only targets a still-visible allow rule', async () => {
+  const allow = { id: 'granted', scope: 'session' as const, tool: 'write_file', effect: 'allow' as const, createdAt: 1 };
+  const deny = { ...allow, id: 'blocked', effect: 'deny' as const };
+  const policy = { mode: 'ask', sessionRules: [allow, deny], persistentRules: [] };
+  const read = 'GET /api/sessions/A/permissions';
+  const save = 'PUT /api/sessions/A/permissions';
+  overrides.set(read, () => json(policy));
+  await state().selectSession('A');
+  overrides.set(read, () => { throw new Error('offline'); });
+  await assert.rejects(state().refreshPermissions(true), /offline/);
+  assert.deepEqual(state().sessionPermissions, policy);
+  await assert.rejects(state().removePermissionRule('A', deny), /授权范围/);
+  await assert.rejects(state().removePermissionRule('A', { ...allow, tool: 'other' }), /授权范围/);
+  await assert.rejects(state().removePermissionRule('A', { ...allow, scope: 'persistent' }), /授权范围/);
+  assert.ok(!requests.includes(save));
+  overrides.set(save, () => json({ ...policy, sessionRules: [deny] }));
+  await state().removePermissionRule('A', allow);
+  assert.deepEqual(payloads.get(save), { removeRuleId: allow.id });
+  assert.deepEqual(state().sessionPermissions?.sessionRules, [deny]);
+  await state().selectSession('B');
+  await assert.rejects(state().removePermissionRule('A', allow), /会话/);
+  await assert.rejects(state().setPermissionMode('auto-edit', 'A'), /会话/);
+  assert.ok(!requests.includes('PUT /api/sessions/B/permissions'));
+});
+
 test('a completed branch operation cannot steal navigation from a later user choice', async () => {
   await state().selectSession('A');
   const reply = hold('POST /api/sessions/A/rewind');

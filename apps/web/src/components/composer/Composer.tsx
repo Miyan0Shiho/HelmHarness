@@ -55,6 +55,7 @@ import {
   type SlashTriggerState,
 } from '../../lib/fuzzy-skills.ts';
 import { Button, HelmMark } from '../ui/primitives.tsx';
+import { PermissionRulesDialog } from './PermissionRulesDialog.tsx';
 import { FileTypeIcon } from '../ui/InlineRefChip.tsx';
 import {
   getActiveCaretText,
@@ -183,6 +184,7 @@ export function Composer({
   const [error, setError] = useState<string | null>(null);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
   const [skills, setSkills] = useState<SkillCandidate[]>([]);
   const [skillFilter, setSkillFilter] = useState<SkillSourceFilter>('all');
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -1257,7 +1259,7 @@ export function Composer({
                             data-permission-option={m.id}
                             onClick={() => {
                               setPermPopoverOpen(false);
-                              void setPermissionMode(m.id).catch(err => setError(describeError(err)));
+                              void setPermissionMode(m.id, sessionId).catch(err => setError(describeError(err)));
                             }}
                             className={clsx(
                               'w-full text-left px-2 py-1.5 rounded-[6px] cursor-pointer transition-colors flex items-start justify-between gap-2',
@@ -1274,9 +1276,21 @@ export function Composer({
                           </button>
                         );
                       })}
+                      <div className="pt-1 border-t border-[var(--hh-border)]">
+                        <button
+                          type="button" data-permission-rules-open
+                          onClick={() => { setPermPopoverOpen(false); setRulesOpen(true); }}
+                          className="w-full text-left px-2 py-1.5 rounded-[6px] cursor-pointer text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]"
+                        >
+                          查看规则与撤销授权
+                        </button>
+                      </div>
                     </Popover.Content>
                   </Popover.Portal>
                 </Popover.Root>
+              )}
+              {sessionId && rulesOpen && (
+                <PermissionRulesDialog sessionId={sessionId} onClose={() => setRulesOpen(false)} />
               )}
 
               {/* Context Compact Action */}

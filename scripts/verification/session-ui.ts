@@ -402,6 +402,39 @@ try {
       assert.equal((await app.service.getPermissions({ sessionId: a.sessionId })).sessionRules.length, 0);
       checks.push('explicit-session-grant');
 
+      const revoke = async (id: string, persistent: boolean) => {
+        await page.locator('[data-permission-mode-switcher]').click();
+        await page.locator('[data-permission-rules-open]').click();
+        const row = page.locator('[data-permission-rule="' + id + '"]');
+        await row.waitFor();
+        assert.match(await row.innerText(), persistent ? /所有会话/ : /仅本会话/);
+        assert.match(await row.innerText(), /write_file/);
+        await row.locator('[data-permission-rule-revoke]').click();
+        await row.locator('[data-permission-rule-confirm]').click();
+        await page.locator('[data-permission-rules-empty]').waitFor();
+        await page.locator('[data-permission-rules-close]').click();
+      };
+      await revoke(granted.sessionRules[0]!.id, false);
+      assert.equal((await app.service.getPermissions({ sessionId: b.sessionId })).sessionRules.length, 0);
+      await submit('pending');
+      await approveRule.click();
+      await grantDialog.waitFor();
+      assert.ok(!existsSync(join(other, 'blocked.txt')), 'revocation must restore approval for subsequent writes');
+      await confirmRule.click();
+      await idle.waitFor();
+      assert.equal(readFileSync(join(other, 'blocked.txt'), 'utf8'), 'explicit approval only\n');
+      const persistent = (await app.service.getPermissions({ sessionId: a.sessionId })).persistentRules;
+      assert.equal(persistent.length, 1);
+      await select(a);
+      await revoke(persistent[0]!.id, true);
+      assert.equal((await app.service.getPermissions({ sessionId: b.sessionId })).persistentRules.length, 0);
+      await submit('pending');
+      await approval.waitFor();
+      await stop.click();
+      await idle.waitFor();
+      assert.ok(!existsSync(join(workspace, 'blocked.txt')));
+      checks.push('revoke-session-and-persistent-rules');
+
       assert.deepEqual(errors, []);
       assert.equal(external, 0);
       console.log(JSON.stringify({ status: 'passed', chrome: browser.version(), checks, calls, external, realModelCalls: 0 }));
