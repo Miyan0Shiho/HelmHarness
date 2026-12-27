@@ -70,6 +70,12 @@ test('file grants are exact, directional, snapshotted and independent of unrestr
       await assert.rejects(files.prepare(call('read_file'), { path }), /outside/);
     }
     await assert.rejects(files.prepare(call('write_file'), { path: 'input.csv', content: 'x' }), /outside/);
+    // A caller may supply effective input that disagrees with the proposal.
+    // The adapter must enforce the snapshot even without Runtime validation.
+    const proposed = { ...call('write_file'), argumentsJson: JSON.stringify({ path: 'both.md', content: 'original' }) };
+    await assert.rejects(files.prepare(proposed, { path: 'unlisted.txt', content: 'rewrite' }), /outside the file grants/);
+    assert.equal(existsSync(join(workspace, 'unlisted.txt')), false);
+    assert.equal(existsSync(join(workspace, 'both.md')), false);
     const write = await files.prepare(call('write_file'), { path: 'out/report.json', content: '{}' });
     assert.equal((await files.execute(write, context)).isError, false);
     assert.equal(readFileSync(join(workspace, 'out/report.json'), 'utf8'), '{}');

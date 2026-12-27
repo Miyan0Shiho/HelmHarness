@@ -236,7 +236,15 @@ test('service file grants check effective paths even when an allow hook rewrites
     await f.service.submit({ sessionId, requestId: 'grant-hook', text: 'Check output.' });
     const final = await until(f.service, sessionId, view => view.activity.kind === 'idle');
     assert.equal(rewrite.mock.callCount(), 1);
-    assert.ok(final.messages.some(m => m.role === 'tool' && m.isError && m.content.includes('outside the file grants')));
+    // The effective path now fails the published grant enum before the
+    // local adapter's independent file-grant check can run.
+    const receipt = final.messages.find(m => m.role === 'tool' && m.toolCallId === 'hook-write');
+    assert.ok(receipt?.role === 'tool' && receipt.isError);
+    assert.match(receipt.content, /PreToolUse hook.*schema of "write_file".*\/path must be equal to one of the allowed values/);
+    assert.doesNotMatch(receipt.content, /unlisted\.txt/);
+    const events = await f.db.store.listEvents({ sessionId });
+    assert.equal(events.some(({ event }) => event.type === 'approval.requested' || event.type === 'tool.started'), false);
+    assert.equal(f.service.checkpoints.listCheckpoints(sessionId, f.directory).length, 0);
     assert.equal(existsSync(join(f.directory, 'unlisted.txt')), false);
     assert.equal(existsSync(join(f.directory, 'out.txt')), false);
   } finally { await f.close(); }

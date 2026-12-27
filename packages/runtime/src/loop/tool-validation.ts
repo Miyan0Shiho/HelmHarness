@@ -82,9 +82,9 @@ export function validateToolCalls(
       continue;
     }
 
-    let validate: ValidateFunction;
+    let reason: string | null;
     try {
-      validate = getValidator(definition);
+      reason = schemaError(definition, getValidator(definition), input);
     } catch (error) {
       return {
         valid,
@@ -96,7 +96,6 @@ export function validateToolCalls(
       };
     }
 
-    const reason = schemaError(definition, validate, input);
     if (reason !== null) {
       invalid.set(call.id, reason);
       continue;
@@ -135,6 +134,9 @@ function getValidator(definition: ToolDefinition): ValidateFunction {
   const cached = validatorCache.get(definition);
   if (cached !== undefined) return cached;
   const validator = ajv.compile(definition.inputSchema);
+  // A Promise is truthy even when validation eventually rejects. The input
+  // contract is synchronous and must be settled before any tool admission.
+  if ('$async' in validator && validator.$async) throw new Error('Async tool schemas are unsupported.');
   validatorCache.set(definition, validator);
   return validator;
 }
