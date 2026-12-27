@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 import type { RunRecord, SessionView } from '../src/api/types.ts';
 import { useSessionsStore } from '../src/stores/sessions-store.ts';
+import { beginRestore, reviewRestore, submitRestore } from '../src/stores/checkpoint-restore.ts';
 
 const state = useSessionsStore.getState;
 const run: RunRecord = {
@@ -143,6 +144,91 @@ test('an unmatched finish cannot claim an earlier run input, timing or nested to
   assert.equal(entry?.input, undefined);
   assert.equal(entry?.startedAt, null);
   assert.deepEqual(entry?.subcalls, []);
+});
+
+const restoreTarget = { scope: 'stage', checkpointId: 'cp-1', runId: 'run-a' } as const;
+const boundary = { messageCount: 2, promptRunId: 'run-a' };
+const restorePath = 'POST /api/sessions/A/checkpoints/cp-1/restore';
+const checkpointPath = 'GET /api/sessions/A/checkpoints';
+const checkedFile = { relPath: 'one.txt', currentSha256: 'd'.repeat(64) };
+const checkedStage = { ...restoreTarget, files: [checkedFile], nonRecoverableOps: [] };
+
+async function setupRestore() {
+  overrides.set('GET /api/sessions/A', () => json({
+    ...snapshot('A', 5), messageRunIds: [null, null, 'run-a'],
+    messages: [{ role: 'user', content: 'inherited' }, { role: 'assistant' }, { role: 'user', content: 'current' }],
+  }));
+  overrides.set(checkpointPath, () => json({ checkpoints: [checkedStage] }));
+  await state().selectSession('A');
+  const intent = beginRestore('A', restoreTarget, boundary);
+  assert.ok(intent);
+  return intent;
+}
+
+test('restore captures a fresh complete version set and cannot act after leaving and returning to the same session', async () => {
+  const intent = await setupRestore();
+  const lateFile = { relPath: 'new.txt', currentSha256: null };
+  overrides.set(checkpointPath, () => json({ checkpoints: [checkedStage, {
+    ...checkedStage, checkpointId: 'cp-2', files: [lateFile],
+  }] }));
+  const preview = await reviewRestore(intent);
+  assert.deepEqual(preview.files, [checkedFile, lateFile]);
+  assert.equal(beginRestore('A', restoreTarget, { ...boundary, messageCount: 1 }), null);
+  assert.equal(beginRestore('A', restoreTarget, { ...boundary, promptRunId: 'another' }), null);
+  assert.equal(beginRestore('B', restoreTarget, boundary), null);
+  await state().selectSession('B');
+  await state().selectSession('A');
+  await assert.rejects(submitRestore(preview, { force: true, rewind: true }), /会话或恢复点已变化/);
+  assert.equal(requests.includes(restorePath), false);
+});
+
+test('only the selected user turn or its own automation can own a combined rewind', async () => {
+  overrides.set(checkpointPath, () => json({ checkpoints: [checkedStage] }));
+  for (const kind of ['user', 'automation']) {
+    overrides.set('GET /api/sessions/A', () => json({
+      ...snapshot('A', 5), messageRunIds: ['prompt', 'prompt', 'run-a'],
+      messages: [
+        { role: 'user', content: 'first' }, { role: 'assistant', content: 'step' },
+        { role: 'user', content: 'continue', origin: { kind } },
+      ],
+    }));
+    await state().selectSession('A');
+    const intent = beginRestore('A', restoreTarget, { messageCount: 0, promptRunId: 'prompt' });
+    assert.equal(!!intent, kind === 'automation');
+  }
+});
+
+test('a restore fails closed on missing file versions, changed owners or activity during preview', async () => {
+  const intent = await setupRestore();
+  for (const stage of [{ ...checkedStage, runId: 'another' }, {
+    ...checkedStage, files: [{ relPath: 'one.txt' }],
+  }]) {
+    overrides.set(checkpointPath, () => json({ checkpoints: [stage] }));
+    await assert.rejects(reviewRestore(intent), /已变化|无法核对文件/);
+  }
+  const finish = hold(checkpointPath);
+  const preview = reviewRestore(intent);
+  sources.at(-1)!.record(6, { type: 'run.status', status: 'running' });
+  finish(json({ checkpoints: [checkedStage] }));
+  await assert.rejects(preview, /会话或恢复点已变化/);
+  assert.equal(beginRestore('A', restoreTarget, boundary), null);
+  assert.equal(requests.includes(restorePath), false);
+});
+
+test('a slow combined rewind sends the exact prompt boundary and cannot navigate away from a later selection', async () => {
+  const intent = await setupRestore();
+  const preview = await reviewRestore(intent);
+  const finish = hold(restorePath);
+  const submitted = submitRestore(preview, { force: false, rewind: true });
+  assert.deepEqual(payloads.get(restorePath), {
+    scope: 'stage', expectedLastSeq: 5, expectedFiles: [checkedFile],
+    rewindConversation: true, messageCount: 2, force: false,
+  });
+  await state().selectSession('B');
+  finish(json({ restored: ['one.txt'], rewoundSession: { sessionId: 'branch' } }));
+  await submitted;
+  assert.equal(state().activeSessionId, 'B');
+  assert.equal(requests.includes('GET /api/sessions/branch'), false);
 });
 
 test('a prompt acknowledgement starts the run when it precedes the event stream', async () => {

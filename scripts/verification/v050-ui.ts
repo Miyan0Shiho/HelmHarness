@@ -359,6 +359,8 @@ async function main() {
     assert.equal(readFileSync(join(workspace, 'README.md'), 'utf8'), 'external-conflict-edit\n');
     const restored = page.waitForResponse(response =>
       response.request().method() === 'POST' && response.url().endsWith('/restore'));
+    assert.equal(await override.isEnabled(), false, 'a force retry needs its own explicit consent');
+    await page.locator('[data-restore-confirm-overwrite]').check();
     await override.click();
     assert.equal((await restored).status(), 200);
     await override.waitFor({ state: 'hidden' });

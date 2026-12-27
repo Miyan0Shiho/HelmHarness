@@ -24,9 +24,8 @@ import {
   artifactDownloadUrl,
   artifactPreviewPageUrl,
   artifactPreviewPdfUrl,
-  restoreCheckpoint,
 } from '../../api/endpoints.ts';
-import { ApiError, describeError } from '../../api/client.ts';
+import { describeError } from '../../api/client.ts';
 import type {
   CompactionCheckpoint,
   HistoryMessage,
@@ -35,7 +34,7 @@ import type {
   SessionObservabilityView,
   StageCheckpointView,
 } from '../../api/types.ts';
-import { useSessionsStore, watchSelection, type CompactionBanner, type LiveToolEntry } from '../../stores/sessions-store.ts';
+import { useSessionsStore, type CompactionBanner, type LiveToolEntry } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { toast } from '../../stores/toast-store.ts';
 import {
@@ -50,7 +49,8 @@ import {
   pathBasename,
 } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
-import { previewRestore, type RestorePreview } from '../../lib/checkpoint-restore.ts';
+import { beginRestore, STALE_RESTORE, type RestoreIntent } from '../../stores/checkpoint-restore.ts';
+import { CheckpointRestoreDialog } from '../CheckpointRestoreDialog.tsx';
 import {
   groupMessagesIntoTurns,
   type ConversationTurn,
@@ -1064,7 +1064,6 @@ export function MessageList({
   onClearSteerNotice,
   onPromptSuggestion,
   onNewSession,
-  onRewindCompleted,
 }: {
   readonly sessionId: string | null;
   readonly workspacePath?: string;
@@ -1085,19 +1084,15 @@ export function MessageList({
   readonly onClearSteerNotice: () => void;
   readonly onPromptSuggestion: (prompt: string) => void;
   readonly onNewSession?: () => void;
-  readonly onRewindCompleted?: () => void;
 }) {
   const density = useUiStore(s => s.density);
   const summaryOpen = useUiStore(s => s.compactionSummaryOpen);
   const setSummaryOpen = useUiStore(s => s.setCompactionSummaryOpen);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
-  const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
   const openView = useUiStore(s => s.openView);
   const liveTools = useSessionsStore(s => s.liveTools);
   const messageRunIds = useSessionsStore(s => s.messageRunIds);
   const rewindToTurn = useSessionsStore(s => s.rewindToTurn);
-  const selectSession = useSessionsStore(s => s.selectSession);
-  const loadSessions = useSessionsStore(s => s.loadSessions);
   const knownSkills = useMemo(() => new Set(sessionSkills), [sessionSkills]);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -1106,22 +1101,11 @@ export function MessageList({
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [showCompactedHistory, setShowCompactedHistory] = useState(false);
 
-  const [pendingRewind, setPendingRewind] = useState<{
-    readonly info: RestorePreview;
-    readonly checkpointId: string;
-    readonly startIndex: number;
-  } | null>(null);
-  const [rewindAlsoConversation, setRewindAlsoConversation] = useState(false);
-  const [rewindBusy, setRewindBusy] = useState(false);
-  const [rewindError, setRewindError] = useState<string | null>(null);
-  const [rewindConflicts, setRewindConflicts] = useState<readonly { readonly relPath: string; readonly reason: string }[] | null>(null);
+  const [pendingRewind, setPendingRewind] = useState<RestoreIntent | null>(null);
 
   useEffect(() => {
     setShowCompactedHistory(false);
     setPendingRewind(null);
-    setRewindAlsoConversation(false);
-    setRewindError(null);
-    setRewindConflicts(null);
   }, [sessionId]);
 
   const { compactedTurns, activeTurns, attachedToolIds } = useMemo(() => groupMessagesIntoTurns({
@@ -1154,44 +1138,14 @@ export function MessageList({
   };
 
   const openRewindModal = useCallback((target: TurnRewindInfo, startIndex: number) => {
-    const info = previewRestore(stageCheckpoints, { scope: 'stage', checkpointId: target.checkpointId });
-    if (!info) return;
-    setRewindError(null);
-    setRewindConflicts(null);
-    setRewindAlsoConversation(false);
-    setPendingRewind({ info, checkpointId: target.checkpointId, startIndex });
-  }, [stageCheckpoints]);
-
-  const executeRewind = async (force: boolean) => {
-    if (!sessionId || !pendingRewind) return;
-    const current = watchSelection(sessionId);
-    setRewindBusy(true);
-    setRewindError(null);
-    setRewindConflicts(null);
-    try {
-      const res = await restoreCheckpoint(sessionId, pendingRewind.checkpointId, {
-        scope: 'stage',
-        force,
-        ...(rewindAlsoConversation ? { rewindConversation: true, messageCount: pendingRewind.startIndex } : {}),
-      });
-      setPendingRewind(null);
-      if (res.rewoundSession) {
-        toast.success(`已同步回退 ${res.restored.length} 个文件并创建回退分支`);
-        await loadSessions(false);
-        if (current()) await selectSession(res.rewoundSession.sessionId);
-      } else {
-        toast.success(`已回退 ${res.restored.length} 个文件修改`);
-        if (current()) onRewindCompleted?.();
-      }
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && err.conflicts?.length) {
-        setRewindConflicts(err.conflicts);
-      }
-      setRewindError(describeError(err));
-    } finally {
-      setRewindBusy(false);
-    }
-  };
+    if (!sessionId) return;
+    const intent = beginRestore(sessionId, { scope: 'stage', ...target }, {
+      messageCount: startIndex,
+      promptRunId: messageRunIds[startIndex] ?? '',
+    });
+    if (intent) setPendingRewind(intent);
+    else toast.error(STALE_RESTORE);
+  }, [sessionId, messageRunIds]);
 
   const handleEditResend = useCallback(async (startIndex: number, nextPrompt: string) => {
     try {
@@ -1437,138 +1391,9 @@ export function MessageList({
         </button>
       )}
 
-      {/* Inline Turn Rewind Confirmation Modal */}
-      <ModalDialog
-        open={pendingRewind !== null}
-        onOpenChange={open => {
-          if (!open) {
-            setPendingRewind(null);
-            setRewindError(null);
-            setRewindConflicts(null);
-          }
-        }}
-        title="回退本轮及之后各轮的文件修改？"
-        description={
-          pendingRewind
-            ? `含后续快照在内，共 ${pendingRewind.info.files.length} 个工作区文件将还原为本轮执行前的状态。`
-            : undefined
-        }
-        maxWidth="max-w-md"
-        footer={
-          pendingRewind && (
-            <div className="w-full flex items-center justify-between gap-2">
-              {sessionId ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPendingRewind(null);
-                    openWorkbenchTab(sessionId, 'checkpoints');
-                  }}
-                  className="text-[12px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
-                >
-                  查看 Diff 详情
-                </button>
-              ) : (
-                <span />
-              )}
-              <div className="flex items-center gap-2">
-                <Button variant="ghost" onClick={() => setPendingRewind(null)}>
-                  取消
-                </Button>
-                {rewindConflicts && rewindConflicts.length > 0 ? (
-                  <Button
-                    variant="danger"
-                    disabled={rewindBusy}
-                    data-confirm-rewind-force
-                    onClick={() => { void executeRewind(true); }}
-                  >
-                    {rewindBusy ? '回退中…' : '强制覆盖回退'}
-                  </Button>
-                ) : (
-                  <Button
-                    variant="primary"
-                    disabled={rewindBusy}
-                    data-confirm-rewind
-                    onClick={() => { void executeRewind(false); }}
-                  >
-                    {rewindBusy ? '回退中…' : '确认回退'}
-                  </Button>
-                )}
-              </div>
-            </div>
-          )
-        }
-      >
-        {pendingRewind && (
-          <div className="space-y-3" data-turn-rewind-modal>
-            <div className="rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] divide-y divide-[var(--hh-border)]">
-              {pendingRewind.info.files.map(file => {
-                const actionLabel = !file.beforeExists && file.afterExists
-                  ? '新建 · 将删除'
-                  : file.beforeExists && !file.afterExists
-                    ? '已删 · 将恢复'
-                    : '已改 · 将还原';
-                return (
-                  <div key={file.relPath} className="px-3 py-2 flex items-center justify-between gap-2 text-[12px]">
-                    <FileRefChip
-                      relPath={file.relPath}
-                      onClick={sessionId ? () => {
-                        setPendingRewind(null);
-                        handleOpenFile(file.relPath);
-                      } : undefined}
-                    />
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {file.externallyModified && <Badge tone="warn">外部已改</Badge>}
-                      <span className="text-[11px] text-[var(--hh-text-tertiary)]">{actionLabel}</span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <label className="flex items-start gap-2 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] px-3 py-2 text-[12px] text-[var(--hh-text-secondary)] cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={rewindAlsoConversation}
-                onChange={e => setRewindAlsoConversation(e.target.checked)}
-                className="mt-0.5 accent-[var(--hh-primary)]"
-              />
-              <span>
-                <span className="font-medium text-[var(--hh-text-primary)]">同步回退对话上下文</span>
-                <span className="block text-[11px] text-[var(--hh-text-tertiary)]">
-                  勾选后将同时从此轮前分叉出新会话，原分支记录保留不丢失
-                </span>
-              </span>
-            </label>
-
-            {pendingRewind.info.nonRecoverableOps.length > 0 && (
-              <div className="pl-2.5 border-l-2 border-[var(--hh-warn)] text-[12px] text-[var(--hh-warn)] space-y-0.5">
-                <div className="font-medium">
-                  包含 {pendingRewind.info.nonRecoverableOps.length} 项不可回滚操作（仅还原工作区文件）
-                </div>
-                {pendingRewind.info.nonRecoverableOps.slice(0, 3).map(op => (
-                  <div key={op.opId} className="font-mono text-[11px] opacity-85 truncate">
-                    {op.summary}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {rewindError && (
-              <div role="alert" className="p-2.5 rounded-[8px] border border-[var(--hh-err-border)] bg-[var(--hh-err-bg)] text-[12px] text-[var(--hh-err)] space-y-1">
-                <div className="font-medium">{rewindError}</div>
-                {rewindConflicts && rewindConflicts.length > 0 && (
-                  <ul className="m-0 pl-4 space-y-0.5 font-mono text-[11px]">
-                    {rewindConflicts.map((c, i) => (
-                      <li key={i}>{c.relPath} — {c.reason}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </ModalDialog>
+      {pendingRewind && pendingRewind.sessionId === sessionId && (
+        <CheckpointRestoreDialog intent={pendingRewind} close={() => setPendingRewind(null)} />
+      )}
 
       {/* Compaction Summary Viewer Modal */}
       <ModalDialog

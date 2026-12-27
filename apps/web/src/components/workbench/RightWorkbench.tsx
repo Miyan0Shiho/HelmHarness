@@ -208,7 +208,7 @@ export function RightWorkbench({
         )}
         {mountedTabs.checkpoints && (
           <div className={clsx('h-full w-full', workbench.tab !== 'checkpoints' && 'hidden')}>
-            <CheckpointsTab sessionId={sessionId} revision={revision} />
+            <CheckpointsTab sessionId={sessionId} active={workbench.tab === 'checkpoints'} />
           </div>
         )}
         {mountedTabs.observability && (

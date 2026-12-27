@@ -8,6 +8,8 @@
 
 先执行 `pnpm build`，再执行 `node scripts/verification/session-ui.ts`。它在本机无头 Chrome、临时工作区和 SQLite 上运行受控 Provider，禁止浏览器对外请求。检查输入时的快捷键、明确审批后的文件效果、停止请求晚于新一轮审批时的保护、发出消息后继续编辑和切换会话、载入失败后的重试、编辑草稿跨面板与会话的隔离、保存冲突恢复以及 BOM 和 CRLF 的保留。文件草稿只留在当前页面内存中，刷新或关闭前请保存或复制。此命令不使用真实模型。
 
+`node scripts/verification/web-loading-ui.ts` 使用同一构建条件和隔离环境，按首次打开空会话、表格与文件引用、公式、代码高亮、工作台和设置，记录 Chrome 实际取回的 JS 与 CSS 文件和解码字节数。还会在另一个浏览器上下文中中断公式模块下载，检查原文和普通 Markdown 仍可阅读。数据来自 `PerformanceResourceTiming.decodedBodySize`，仅覆盖页面请求的生产 JS 和 CSS，不包含字体、网络压缩和耗时。比较时在两个工作树各自执行 `pnpm build` 并使用相同浏览器。
+
 `node scripts/verification/v050-ui.ts` 在受控会话中验证授权与真实文件恢复冲突。有系统沙箱时检查 Shell 写入并由 Shadow Git 建立恢复点。无此后端时检查受保护命令明确拒绝且没有写入，再通过已授权的 `write_file` 建立恢复点。两条路径都要求外部编辑先引发 409，用户明确强制恢复后才还原原文。证据按实际执行路径分别标记。
 
 审批栏的“本会话允许”和“跨会话允许”都先打开范围确认。写入类授权覆盖整个工具，简单命令按完整命令词前缀授权，其余可匹配目标按预览所示。无法核对范围和复合命令仅可逐次审批。范围确认框内的预览、返回和 Ctrl+Enter 均不授权。输入框下方的权限菜单可查看规则并撤销允许项。浏览器回归在临时会话中检查实际写入、授权范围和撤销后重新出现的审批，Shell 命令仅查看范围后停止。
@@ -17,6 +19,8 @@ Web 停止按钮向 `POST /api/sessions/:id/cancel` 发送当前界面的 `targe
 工作区 `GET /api/sessions/:id/workspace/file` 仅为完整 UTF-8 文本返回原文件字节的 SHA-256 `version`。同一路径的 `PUT` 可传入预览返回的规范相对路径 `relPath` 作为 `path`、新文本 `content` 与原 `expectedVersion`。文件删除、替换为目录、路径转向或内容改变时返回 409 `WORKSPACE_FILE_CONFLICT`。不带版本的兼容请求仍可创建或直接写入文件。用 `node --test apps/server/tests/workspace-save.test.ts` 核对精确字节、保护路径和并发保存。同一服务进程同步核对并重命名，外部编辑器仍有可能在最后一次核对与重命名之间写入。
 
 `POST /api/sessions/:id/checkpoints/:checkpointId/restore` 可携带会话游标 `expectedLastSeq` 与预览版本 `expectedFiles`。每项由 `relPath` 和 `currentSha256` 组成，哈希为小写 SHA-256，文件不存在时用 `null`。整轮恢复按日志顺序覆盖该恢复点和所有后续恢复点，每个路径只传一次。单文件恢复只传指定路径。游标过期返回 409 `CHECKPOINT_HISTORY_CHANGED`。路径缺失、重复、多余或内容变化返回 409 `CHECKPOINT_FILES_CHANGED`。两种错误都要求重新预览，`force` 只能覆盖确认时已经存在的冲突。未提供这些字段的旧调用仍按原行为处理。用 `node --test apps/server/tests/checkpoint-conversation.test.ts apps/server/tests/checkpoint-restore.test.ts` 检查冲突期间再次修改、分支与文件的一致性和多轮范围。
+
+行内回退和工作台使用同一恢复确认框。打开时重读磁盘，列出完整受影响路径、将删除的文件及不可撤销操作。确认只绑定本次查看的版本，外部冲突需再次勾选才能强制覆盖。同步回退对话会从所选用户消息之前建立新分支。浏览器回归检查重载后两轮文件的真实影响范围、确认后新增消息、冲突后再次外部编辑，以及新分支逐条消息与原分支前缀相同。
 
 ## v0.6.0 P0 模型验收
 

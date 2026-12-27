@@ -35,6 +35,7 @@ import type {
   SessionView,
   SettingsView,
   Stage1Output,
+  FileCheckpointView,
   StageCheckpointView,
   WorkflowView,
   WorkspaceFilePreview,
@@ -312,9 +313,14 @@ export const fetchCheckpoints = (sessionId: string, signal?: AbortSignal) =>
 export const restoreCheckpoint = (
   sessionId: string,
   checkpointId: string,
-  body:
-    | { scope: 'stage'; force?: boolean; rewindConversation?: boolean; messageCount?: number }
-    | { scope: 'file'; path: string; force?: boolean },
+  body: {
+    expectedLastSeq: number;
+    expectedFiles: readonly Pick<FileCheckpointView, 'relPath' | 'currentSha256'>[];
+    force: boolean;
+  } & (
+    | { scope: 'stage'; rewindConversation?: boolean; messageCount?: number }
+    | { scope: 'file'; path: string }
+  ),
 ) =>
   apiRequest<{
     restored: string[];

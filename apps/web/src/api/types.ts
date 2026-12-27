@@ -467,6 +467,7 @@ export interface FileCheckpointView {
   readonly afterExists: boolean;
   readonly diffPreview: string;
   readonly externallyModified: boolean;
+  readonly currentSha256: string | null;
 }
 
 export interface NonRecoverableOp {
