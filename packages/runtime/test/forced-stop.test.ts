@@ -148,6 +148,71 @@ describe('forced stop', () => {
     } finally { release.resolve(); await runtime.close(); }
   });
 
+  it.each([false, true])('persists accepted progress in order before a receipt (cancel=%s)', async cancel => {
+    const provider = new ScriptedProvider();
+    const store = new MemoryStore();
+    const tools = new ScriptedTools();
+    const release = deferred<void>();
+    const started = deferred<void>();
+    const append = store.appendEvent.bind(store);
+    store.appendEvent = async event => {
+      if (event.type === 'tool.progress' && event.text === 'first') {
+        started.resolve();
+        await release.promise;
+      }
+      return append(event);
+    };
+    tools.add('stream', { run(_, ctx) {
+      ctx.onProgress?.({ text: 'first' });
+      ctx.onProgress?.({ stream: 'stderr', text: 'second' });
+      return { content: 'real result', isError: false };
+    } });
+    provider.enqueueEvents(toolEvents([toolCall('c', 'stream', {})]));
+    provider.enqueueEvents(textEvents('answer'));
+    const runtime = createRuntime({ provider, store, tools, config: { cancelTimeoutMs: 1 } });
+    try {
+      const run = await runtime.submit(input);
+      await started.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      if (cancel) void runtime.cancel(run.runId);
+      expect(store.eventsOfType('tool.progress')).toHaveLength(0);
+      expect(store.eventsOfType('tool.finished')).toHaveLength(0);
+      expect(provider.requests).toHaveLength(1);
+      release.resolve();
+      expect((await bounded(run.done)).status).toBe(cancel ? 'cancelled' : 'completed');
+      expect(store.eventsOfType('tool.progress').map(e => [e.stream, e.text])).toEqual([
+        ['stdout', 'first'], ['stderr', 'second'],
+      ]);
+      expect(store.eventsOfType('tool.finished')[0]?.message).toMatchObject({ content: 'real result', isError: false });
+      expect(store.trace.lastIndexOf('persist:tool.progress')).toBeLessThan(store.trace.indexOf('persist:tool.finished'));
+      expect(store.events.at(-1)?.event.type).toBe('run.status');
+    } finally { release.resolve(); await runtime.close(); }
+  });
+
+  it('reports a lost progress update without discarding later chunks or repeating a tool', async () => {
+    const provider = new ScriptedProvider();
+    const store = new MemoryStore();
+    const tools = new ScriptedTools();
+    let gaps = 0;
+    store.failAppendOnce(e => e.type === 'tool.progress');
+    tools.add('stream', { run(_, ctx) {
+      ctx.onProgress?.({ text: 'first' });
+      ctx.onProgress?.({ text: 'second' });
+      return { content: 'result', isError: false };
+    } });
+    provider.enqueueEvents(toolEvents([toolCall('c', 'stream', {})]));
+    provider.enqueueEvents(textEvents('answer'));
+    const runtime = createRuntime({ provider, store, tools,
+      diagnostics: { record(_, kind) { if (kind === 'capture.gap') gaps++; } },
+    });
+    try {
+      expect((await (await runtime.submit(input)).done).status).toBe('completed');
+      expect(store.eventsOfType('tool.progress').map(e => e.text)).toEqual(['second']);
+      expect(tools.executions).toHaveLength(1);
+      expect(gaps).toBe(1);
+    } finally { await runtime.close(); }
+  });
+
   it('does not emit progress after the tool has returned', async () => {
     const provider = new ScriptedProvider();
     const store = new MemoryStore();

@@ -5,6 +5,102 @@ import { ScriptedProvider, textEvents, toolEvents, toolCall } from './support/sc
 import { ScriptedTools } from './support/scripted-tools.js';
 import { deferred, waitFor } from './support/deferred.js';
 
+it.each(['instructions', 'oversized instructions', 'automatic compaction'] as const)(
+  'rebuilds the unsent final step after steering during %s', async during => {
+    const store = new MemoryStore();
+    const provider = new ScriptedProvider();
+    const ready = deferred<void>();
+    const resume = deferred<void>();
+    const steps: (number | undefined)[] = [];
+    const compact = during === 'automatic compaction';
+    if (compact) store.seed('s', [
+      { role: 'user', content: 'Long task. '.repeat(240) },
+      { role: 'assistant', content: 'stored', reasoning: '', toolCalls: [], finishReason: 'stop' },
+    ]);
+    provider.onRequest = request => {
+      provider.enqueueEvents(textEvents(request.instructions === 'summarize' ? 'short summary' : 'updated answer'));
+    };
+    const runtime = createRuntime({
+      store, provider, tools: new ScriptedTools(),
+      config: {
+        systemPrompt: 'answer', maxSteps: 1,
+        contextWindowTokens: 512, reservedOutputTokens: 64, contextSafetyMarginTokens: 16,
+        compaction: { summaryInstructions: 'summarize', minPrefixTokens: 1, targetRecentTokens: 1, minRecentMessages: 1 },
+      },
+      instructions: { async load({ step }) {
+        steps.push(step);
+        if (steps.length > 1) return 'fresh rules';
+        if (!compact) { ready.resolve(); await resume.promise; }
+        return during === 'oversized instructions' ? 'outdated '.repeat(600) : 'old rules';
+      } },
+      hooks: { async afterCompact() { ready.resolve(); await resume.promise; } },
+    });
+    try {
+      const run = await runtime.submit({ sessionId: 's', requestId: 'start', text: 'Draft a plan' });
+      await ready.promise;
+      await runtime.steer({ sessionId: 's', runId: run.runId, requestId: 'fix', text: 'Only summarize' });
+      resume.resolve();
+      expect(await run.done).toMatchObject({ status: 'completed' });
+      expect(steps).toEqual([0, 0]);
+      const answers = provider.requests.filter(r => r.instructions !== 'summarize');
+      expect(answers).toHaveLength(1);
+      expect(answers[0]?.instructions).toBe('answer\n\nfresh rules');
+      expect(answers[0]?.messages.at(-1)).toEqual({ role: 'user', content: 'Only summarize' });
+      expect(store.eventsOfType('message.assistant')).toHaveLength(1);
+      expect(store.eventsOfType('compaction.completed')).toHaveLength(compact ? 1 : 0);
+      if (compact) {
+        expect(answers[0]?.messages[0]?.content).toContain('short summary');
+        expect(JSON.stringify(answers)).not.toContain('Long task.');
+      }
+    } finally {
+      resume.resolve();
+      await runtime.close();
+    }
+  },
+);
+
+it('does not reload instructions if stopped while publishing the correction', async () => {
+  const store = new MemoryStore();
+  const provider = new ScriptedProvider();
+  const ready = deferred<void>();
+  const resume = deferred<void>();
+  let loads = 0;
+  const runtime = createRuntime({
+    store, provider, tools: new ScriptedTools(),
+    instructions: { async load() { loads++; ready.resolve(); await resume.promise; return 'rules'; } },
+  });
+  runtime.subscribe(({ event }) => {
+    if (event.type === 'message.user' && event.requestId === 'fix' && event.runId) void runtime.cancel(event.runId);
+  });
+  try {
+    const run = await runtime.submit({ sessionId: 's', requestId: 'start', text: 'Draft' });
+    await ready.promise;
+    await runtime.steer({ sessionId: 's', runId: run.runId, requestId: 'fix', text: 'Reconsider' });
+    resume.resolve();
+    expect((await run.done).status).toBe('cancelled');
+    expect(store.messagesOf('s').map(m => m.content)).toEqual(['Draft', 'Reconsider']);
+    expect(loads).toBe(1);
+    expect(provider.requests).toHaveLength(0);
+  } finally { resume.resolve(); await runtime.close(); }
+});
+
+it('keeps a correction without exceeding the step cap if the last call was already sent', async () => {
+  const store = new MemoryStore();
+  const provider = new ScriptedProvider();
+  const resume = deferred<void>();
+  provider.enqueue({ kind: 'gated-events', gate: resume.promise, events: textEvents('First answer') });
+  const runtime = createRuntime({ store, provider, tools: new ScriptedTools(), config: { maxSteps: 1 } });
+  try {
+    const run = await runtime.submit({ sessionId: 's', requestId: 'start', text: 'Draft' });
+    await waitFor(() => provider.requests.length === 1, 'last request');
+    await runtime.steer({ sessionId: 's', runId: run.runId, requestId: 'fix', text: 'Reconsider' });
+    resume.resolve();
+    expect(await run.done).toMatchObject({ status: 'failed', error: { code: 'TOOL_LOOP_LIMIT' } });
+    expect(provider.requests).toHaveLength(1);
+    expect(store.messagesOf('s').map(m => m.content)).toEqual(['Draft', 'First answer', 'Reconsider']);
+  } finally { resume.resolve(); await runtime.close(); }
+});
+
 it('applies a durable correction in the same run after closing old tools without executing them', async () => {
   const store = new MemoryStore();
   const provider = new ScriptedProvider();
