@@ -18,6 +18,30 @@ function fixture() {
 }
 
 describe('tool group recovery', () => {
+  it('can compact and continue after every duplicate proposal received its own error', async () => {
+    const { store, tools, provider, runtime } = fixture();
+    provider.enqueueEvents(toolEvents([toolCall('same', 'read', {}), toolCall('same', 'read', {})]));
+    provider.enqueueEvents(textEvents('no action'));
+    provider.enqueueEvents(textEvents('recent answer '.repeat(150)));
+    provider.enqueueEvents(textEvents('two rejected proposals'));
+    provider.enqueueEvents(textEvents('recovered'));
+    const submit = async (requestId: string, text: string) =>
+      (await runtime.submit({ sessionId: 's', requestId, text })).done;
+    try {
+      expect((await submit('first', 'old request '.repeat(200))).status).toBe('completed');
+      expect(store.eventsOfType('tool.finished').map(e => [e.message.toolCallId, e.message.isError]))
+        .toEqual([['same', true], ['same', true]]);
+      expect(tools.executions).toEqual([]);
+      expect((await submit('recent', 'new request')).status).toBe('completed');
+      const cut = await (await runtime.compact({ sessionId: 's', requestId: 'cut' })).done;
+      expect(cut).toMatchObject({ status: 'compacted', checkpoint: { cutIndex: 5 } });
+      expect((await submit('next', 'continue')).status).toBe('completed');
+      expect(provider.requests.at(-1)?.messages[0]?.content).toContain('two rejected proposals');
+      expect(provider.requests.at(-1)?.messages.some(m => m.role === 'tool')).toBe(false);
+      expect(tools.executions).toEqual([]);
+    } finally { await runtime.close(); }
+  });
+
   it.each(['before', 'after'] as const)('fails closed when the proposal append fails %s commit', async stage => {
     const { store, tools, provider, runtime, start } = fixture();
     provider.enqueueEvents(toolEvents([toolCall('a', 'read', {}), toolCall('b', 'read', {})]));

@@ -81,18 +81,25 @@ export function findClosedBoundaries(
     return { boundaries: [], incomplete: true };
   }
   const boundaries: number[] = [from];
-  const pending = new Set<string>();
+  const pending = new Map<string, { remaining: number; duplicate: boolean }>();
   for (let index = from; index < messages.length; index += 1) {
     const message = messages[index];
     if (message === undefined) return { boundaries, incomplete: true };
     if (message.role === 'assistant') {
       if (pending.size > 0) return { boundaries, incomplete: true };
       for (const call of message.toolCalls) {
-        if (pending.has(call.id)) return { boundaries, incomplete: true };
-        pending.add(call.id);
+        const slot = pending.get(call.id);
+        if (slot) {
+          slot.remaining++;
+          slot.duplicate = true;
+        } else pending.set(call.id, { remaining: 1, duplicate: false });
       }
     } else if (message.role === 'tool') {
-      if (!pending.delete(message.toolCallId)) return { boundaries, incomplete: true };
+      // Validation rejects every same-turn duplicate before execution. Count
+      // one error per slot without attributing any successful result to it.
+      const slot = pending.get(message.toolCallId);
+      if (!slot || (slot.duplicate && message.isError !== true)) return { boundaries, incomplete: true };
+      if (--slot.remaining === 0) pending.delete(message.toolCallId);
     } else if (pending.size > 0) {
       return { boundaries, incomplete: true };
     }
