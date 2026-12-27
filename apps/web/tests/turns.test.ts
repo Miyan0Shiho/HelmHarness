@@ -28,7 +28,7 @@ const stage = (runId: string, ...paths: string[]): StageCheckpointView => ({
   checkpointId: 'cp-' + runId, runId, createdAt: 1, scopeNotice: '',
   files: paths.map(relPath => ({
     relPath, entryId: runId + relPath, toolName: 'write_file', toolCallId: 'same',
-    beforeExists: false, afterExists: true, externallyModified: false, diffPreview: '',
+    beforeExists: false, afterExists: true, externallyModified: false, diffPreview: '', currentSha256: 'a'.repeat(64),
   })),
   nonRecoverableOps: [],
 });

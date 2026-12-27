@@ -435,6 +435,141 @@ try {
       assert.ok(!existsSync(join(workspace, 'blocked.txt')));
       checks.push('revoke-session-and-persistent-rules');
 
+      // B contains two separately authorized write runs. Reopen it from a
+      // journal snapshot to exercise the same links after live state is gone.
+      await select(b);
+      await page.reload();
+      await page.waitForFunction(title => document.title.startsWith(title), b.title!);
+      const inlineRestore = page.locator('[data-turn-rewind]');
+      await inlineRestore.nth(1).waitFor();
+      assert.equal(await inlineRestore.count(), 2);
+      const checkpointUrl = origin + '/api/sessions/' + b.sessionId + '/checkpoints/';
+      const firstId = await inlineRestore.first().getAttribute('data-turn-rewind');
+      const secondId = await inlineRestore.last().getAttribute('data-turn-rewind');
+      assert.ok(firstId && secondId && firstId !== secondId);
+      const firstRestore = checkpointUrl + firstId + '/restore';
+      const secondRestore = checkpointUrl + secondId + '/restore';
+      const firstPath = join(other, 'approved.txt');
+      const laterPath = join(other, 'blocked.txt');
+      const paths = page.locator('[data-restore-path]');
+      const cancelRestore = async () => {
+        await grantDialog.getByRole('button', { name: '取消', exact: true }).click();
+        await grantDialog.waitFor({ state: 'detached' });
+      };
+      const verifyPaths = async (...expected: string[]) => {
+        await page.locator('[data-restore-preview]').waitFor();
+        assert.deepEqual(await paths.allTextContents(), expected);
+      };
+      const rewindButton = page.locator('[data-confirm-rewind]');
+      const alsoConversation = page.locator('[data-restore-conversation]');
+      const restoreError = page.locator('[data-restore-error]');
+      if (!(await workbench.isVisible())) await page.locator('[data-workbench-toggle]').click();
+      await page.locator('[data-workbench-tab="checkpoints"]').click();
+      const firstStage = page.locator('[data-checkpoint-stage="' + firstId + '"]');
+      await firstStage.getByRole('button', { name: /恢复整轮/ }).click();
+      await verifyPaths('approved.txt', 'blocked.txt');
+      await cancelRestore();
+      const oneFile = firstStage.getByRole('button', { name: '恢复', exact: true });
+      await oneFile.click();
+      await verifyPaths('approved.txt');
+      await cancelRestore();
+      checks.push('durable-restore-scope-and-single-file');
+
+      await inlineRestore.first().click();
+      await verifyPaths('approved.txt', 'blocked.txt');
+      await alsoConversation.check();
+      await app.service.submit({ sessionId: b.sessionId, requestId: 'review-stale', text: 'review-stale' });
+      await restoreError.waitFor();
+      assert.equal(await rewindButton.count(), 0, 'an advanced cursor must invalidate the displayed restore');
+      await cancelRestore();
+      await idle.waitFor();
+      assert.ok(existsSync(firstPath) && existsSync(laterPath));
+      checks.push('restore-invalidated-during-review');
+
+      // Delay the request itself after the explicit click. No amount of UI
+      // guarding can catch this race without service-side cursor validation.
+      await inlineRestore.first().click();
+      await verifyPaths('approved.txt', 'blocked.txt');
+      await alsoConversation.check();
+      const before = await app.service.getSession({ sessionId: b.sessionId });
+      const blocked = deferred();
+      await page.route(firstRestore, async route => {
+        await blocked.promise;
+        await route.continue();
+      }, { times: 1 });
+      const sentRestore = page.waitForRequest(firstRestore);
+      const delayedRestore = page.waitForResponse(firstRestore);
+      try {
+        await rewindButton.click();
+        const payload = (await sentRestore).postDataJSON();
+        assert.equal(payload.expectedLastSeq, before.lastSeq);
+        assert.equal(payload.messageCount, 0);
+        assert.equal(payload.rewindConversation, true);
+        assert.deepEqual(payload.expectedFiles.map((item: { relPath: string }) => item.relPath), ['approved.txt', 'blocked.txt']);
+        assert.equal(await rewindButton.isEnabled(), false);
+        assert.equal(await alsoConversation.isEnabled(), false);
+        await page.keyboard.press('Escape');
+        await page.keyboard.press('Control+Comma');
+        assert.equal(await grantDialog.isVisible(), true, 'in-flight restore must retain its owner');
+        await app.service.submit({ sessionId: b.sessionId, requestId: 'race', text: 'race' });
+        await page.getByText('完成 race', { exact: true }).first().waitFor();
+        await idle.waitFor();
+      } finally { blocked.resolve(); }
+      const refused = await delayedRestore;
+      assert.equal(refused.status(), 409);
+      assert.equal((await refused.json()).error.code, 'CHECKPOINT_HISTORY_CHANGED');
+      await cancelRestore();
+      assert.equal((await app.service.listSessions()).length, 2);
+      assert.ok(existsSync(firstPath) && existsSync(laterPath));
+      checks.push('restore-stale-in-flight-rejected');
+
+      writeFileSync(firstPath, 'external draft one\n');
+      await oneFile.click();
+      await verifyPaths('approved.txt');
+      const detected = page.waitForResponse(firstRestore);
+      await grantDialog.getByRole('button', { name: '确认恢复' }).click();
+      assert.equal((await detected).status(), 409);
+      const override = page.locator('[data-checkpoint-force-restore]');
+      await override.waitFor();
+      assert.equal(await override.isEnabled(), false);
+      await page.locator('[data-restore-confirm-overwrite]').check();
+      writeFileSync(firstPath, 'external draft two\n');
+      const changedAgain = page.waitForResponse(firstRestore);
+      await override.click();
+      const staleFile = await changedAgain;
+      assert.equal(staleFile.status(), 409);
+      assert.equal((await staleFile.json()).error.code, 'CHECKPOINT_FILES_CHANGED');
+      await restoreError.waitFor();
+      assert.equal(await override.count(), 0);
+      assert.equal(readFileSync(firstPath, 'utf8'), 'external draft two\n');
+      await cancelRestore();
+      checks.push('stale-force-preserves-new-external-edit');
+
+      // Pick the second write. The first file must stay intact even with
+      // external changes, and the branch must stop before the second prompt.
+      const source = await app.service.getSession({ sessionId: b.sessionId });
+      const cut = source.messages.findIndex(m => m.role === 'user' && m.content === 'pending');
+      assert.ok(cut > 0);
+      await inlineRestore.last().click();
+      await verifyPaths('blocked.txt');
+      await alsoConversation.check();
+      const forked = page.waitForResponse(secondRestore);
+      await rewindButton.click();
+      const restored = await forked;
+      assert.equal(restored.status(), 200);
+      assert.equal(restored.request().postDataJSON().messageCount, cut);
+      const receipt = await restored.json();
+      assert.deepEqual(receipt.restored, ['blocked.txt']);
+      const branch = await app.service.getSession({ sessionId: receipt.rewoundSession.sessionId });
+      assert.deepEqual(branch.messages, source.messages.slice(0, cut));
+      assert.deepEqual((await app.service.getSession({ sessionId: b.sessionId })).messages, source.messages);
+      assert.equal(readFileSync(firstPath, 'utf8'), 'external draft two\n');
+      assert.equal(existsSync(laterPath), false);
+      await page.locator('[data-branch-switcher]').waitFor();
+      await grantDialog.waitFor({ state: 'detached' });
+      assert.equal(await inlineRestore.count(), 0, 'the new branch must not inherit source restore links');
+      checks.push('restore-real-branch-boundary');
+
       assert.deepEqual(errors, []);
       assert.equal(external, 0);
       console.log(JSON.stringify({ status: 'passed', chrome: browser.version(), checks, calls, external, realModelCalls: 0 }));

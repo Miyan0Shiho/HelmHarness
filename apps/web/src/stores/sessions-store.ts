@@ -192,7 +192,7 @@ interface SessionsState {
   refreshActiveSession: () => Promise<void>;
   refreshSessionFiles: () => Promise<void>;
   refreshSessionArtifacts: () => Promise<void>;
-  refreshCheckpoints: () => Promise<void>;
+  refreshCheckpoints: (reason?: 'view' | 'changed') => Promise<void>;
   refreshPendingQuestions: () => Promise<void>;
   refreshGoal: () => Promise<void>;
   refreshPermissions: (reportFailure?: boolean) => Promise<void>;
@@ -928,7 +928,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
 
     refreshSessionFiles: () => refreshResource('sessionFiles', true),
     refreshSessionArtifacts: () => refreshResource('sessionArtifacts', true),
-    refreshCheckpoints: () => refreshResource('sessionCheckpoints', true),
+    refreshCheckpoints: (reason = 'changed') => refreshResource('sessionCheckpoints', reason === 'changed', reason === 'view'),
     refreshPendingQuestions: () => refreshResource('pendingQuestions'),
     refreshGoal: () => refreshResource('goal'),
     refreshPermissions: (reportFailure = false) => refreshResource('sessionPermissions', false, reportFailure),

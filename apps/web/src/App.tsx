@@ -89,7 +89,6 @@ export function App() {
   const decideApproval = useSessionsStore(s => s.decideApproval);
   const answerQuestion = useSessionsStore(s => s.answerQuestion);
   const refreshSessionFiles = useSessionsStore(s => s.refreshSessionFiles);
-  const refreshCheckpoints = useSessionsStore(s => s.refreshCheckpoints);
   const clearCompactionBanner = useSessionsStore(s => s.clearCompactionBanner);
   const clearSteerNotice = useSessionsStore(s => s.clearSteerNotice);
 
@@ -282,8 +281,12 @@ export function App() {
   // Global keyboard shortcuts (Cmd/Ctrl+B, Cmd/Ctrl+Shift+B, Cmd/Ctrl+,, Cmd/Ctrl+K, Cmd/Ctrl+N)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
+      if (!(e.metaKey || e.ctrlKey) || e.defaultPrevented || e.isComposing || e.repeat) return;
       const key = e.key.toLowerCase();
+      if (document.querySelector('[role="dialog"][data-state="open"]')) {
+        if (['b', ',', 'k', 'n'].includes(key)) e.preventDefault();
+        return;
+      }
       if (key === 'b' && !e.shiftKey) {
         if (mainView !== 'chat') return;
         e.preventDefault();
@@ -422,7 +425,6 @@ export function App() {
                         if (!layout.leftDockedOpen) handleToggleLeft();
                         setTimeout(() => window.dispatchEvent(new CustomEvent('hh:new-session')), 60);
                       }}
-                      onRewindCompleted={() => { void refreshCheckpoints(); }}
                     />}
                   </ErrorBoundary>
 
