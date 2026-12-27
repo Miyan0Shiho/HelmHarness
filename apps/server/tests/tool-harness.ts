@@ -55,11 +55,24 @@ export function noTemporaryFiles(directory: string): boolean {
   return readdirSync(directory).every(name => !name.endsWith('.tmp'));
 }
 
+/** MSYS $! is not a Windows PID, and its temporary fork process gets
+ * replaced at exec. Have the actual long-lived child publish its native
+ * PID, then keep that shell alive with wait until we clean up the job. */
+export function startBackgroundSleep(label = '', posixCommand = 'sleep 30'): string {
+  if (process.platform !== 'win32') return posixCommand + ' & echo ' + label + '$!';
+  return [
+    '/bin/sh -c \'trap "" HUP TERM; read -r pid < /proc/$$/winpid; echo "$pid" > child.pid; sleep 30 & wait\' >/dev/null 2>&1 &',
+    'job=$!; while [ ! -s child.pid ] && kill -0 "$job" 2>/dev/null; do sleep .01; done;',
+    'read -r native < child.pid || exit 9; echo ' + label + '$native',
+  ].join(' ');
+}
+
 export async function waitUntilDead(pid: number, attempts = 100): Promise<boolean> {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
       process.kill(pid, 0);
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
       return true;
     }
     await new Promise(resolvePromise => setTimeout(resolvePromise, 20));

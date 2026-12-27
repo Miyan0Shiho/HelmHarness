@@ -6,6 +6,7 @@ import { afterEach, test } from 'node:test';
 import type { JsonObject, PreparedToolCall, ToolExecutionContext } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
 import { createLocalTools, type LocalToolRegistry } from '../src/tools/local-tools.ts';
+import { startBackgroundSleep } from './tool-harness.ts';
 
 const directories: string[] = [];
 
@@ -363,7 +364,7 @@ test('shell strips provider keys, reports failures and validates its cwd', async
   assert.match(failure.content, /--- stderr ---/);
   assert.match(failure.content, /problem/);
 
-  const cwd = await callTool(registry, 'shell', { command: 'pwd', cwd: 'src' });
+  const cwd = await callTool(registry, 'shell', { command: process.platform === 'win32' ? 'cygpath -aw "$PWD"' : 'pwd', cwd: 'src' });
   assert.equal(cwd.isError, false);
   assert.match(cwd.content, new RegExp(realpathSync(join(workspace, 'src')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
@@ -376,7 +377,7 @@ test('shell timeout kills the process group and a late success cannot become suc
   const { workspace } = tempWorkspace();
   const registry = createLocalTools({ workspace, defaultTimeoutMs: 2000, maxOutputBytes: 16_384 });
   const timed = await callTool(registry, 'shell', {
-    command: 'sleep 30 & child=$!; echo $child; wait',
+    command: startBackgroundSleep() + '; wait',
     timeoutMs: 1000,
   });
   assert.equal(timed.isError, true);
@@ -419,7 +420,8 @@ async function waitUntilDead(pid: number): Promise<boolean> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     try {
       process.kill(pid, 0);
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
       return true;
     }
     await new Promise(resolvePromise => setTimeout(resolvePromise, 20));
