@@ -9,54 +9,16 @@ import {
   Code2,
 } from 'lucide-react';
 import { clsx } from 'clsx';
-import type { HistoryMessage, ToolCall, ToolContentBlock } from '../../api/types.ts';
-import type { LiveSubcall, LiveToolEntry } from '../../stores/sessions-store.ts';
+import type { ToolContentBlock } from '../../api/types.ts';
+import type { ToolTimelineNode } from '../../lib/turns.ts';
 import { describeToolCall, formatDuration, formatElapsed, prettyJson } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { HelmMark, ModalDialog } from '../ui/primitives.tsx';
 import { DiffView } from '../ui/DiffView.tsx';
 
-export interface ToolTimelineNode {
-  readonly id: string;
-  readonly name: string;
-  readonly input: unknown;
-  readonly status: 'running' | 'done' | 'error' | 'pending';
-  readonly startedAt?: number | null;
-  readonly durationMs: number | null;
-  readonly result?: Extract<HistoryMessage, { role: 'tool' }>;
-  readonly subcalls: readonly LiveSubcall[];
-}
-
-export function buildToolNodes(
-  calls: readonly ToolCall[],
-  toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>,
-  liveTools: Record<string, LiveToolEntry>,
-  persistedDurations?: Map<string, number>,
-): ToolTimelineNode[] {
-  return calls.map(call => {
-    const result = toolResultMap.get(call.id);
-    const live = liveTools[call.id];
-    let parsedInput: unknown = call.argumentsJson;
-    try { parsedInput = JSON.parse(call.argumentsJson); } catch { /* keep raw */ }
-
-    const effectiveResult = result ?? live?.message;
-    const status: ToolTimelineNode['status'] = effectiveResult
-      ? effectiveResult.isError ? 'error' : 'done'
-      : live?.status ?? 'pending';
-    const liveDuration = live && live.finishedAt !== null ? live.finishedAt - live.startedAt : null;
-    const durationMs = liveDuration ?? persistedDurations?.get(call.id) ?? null;
-
-    return {
-      id: call.id,
-      name: call.name,
-      input: live?.input ?? parsedInput,
-      status,
-      startedAt: live?.startedAt ?? null,
-      durationMs,
-      result: effectiveResult,
-      subcalls: live?.subcalls ?? [],
-    };
-  });
+function toolInput(node: ToolTimelineNode): unknown {
+  if (node.input !== undefined || node.argumentsJson === undefined) return node.input;
+  try { return JSON.parse(node.argumentsJson); } catch { return node.argumentsJson; }
 }
 
 export function ImageGallery({ blocks }: { readonly blocks: readonly ToolContentBlock[] }) {
@@ -116,7 +78,8 @@ function ToolRow({
   const [open, setOpen] = useState(false);
   const [showRawJson, setShowRawJson] = useState(false);
   const liveElapsedMs = useElapsedMs(node.startedAt ?? null, node.status === 'running');
-  const info = describeToolCall(node.name, node.input);
+  const input = toolInput(node);
+  const info = describeToolCall(node.name, input);
   const images = node.result?.contentBlocks?.filter(b => b.type === 'image') ?? [];
   const hasSemanticPreview = info.previewKind !== 'none' && info.contentPreview;
 
@@ -238,7 +201,7 @@ function ToolRow({
                 <span className="font-mono">{node.name}</span>
               </div>
               <pre className="m-0 px-3 py-2.5 overflow-x-auto max-h-48 text-[12px] leading-relaxed font-mono text-[var(--hh-text-secondary)] whitespace-pre-wrap break-all">
-                {prettyJson(node.input)}
+                {prettyJson(input)}
               </pre>
             </div>
           )}
@@ -356,8 +319,8 @@ export function ToolTimeline({
           />
         )}
         <div className="space-y-0.5">
-          {nodes.map(node => (
-            <ToolRow key={node.id} node={node} onOpenFile={onOpenFile} />
+          {nodes.map((node, index) => (
+            <ToolRow key={`${node.id}:${index}`} node={node} onOpenFile={onOpenFile} />
           ))}
         </div>
       </div>
