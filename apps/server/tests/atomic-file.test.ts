@@ -3,11 +3,31 @@ import { readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } fro
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { writeAtomicFile } from '../src/atomic-file.ts';
+import { windowsPrivateLeaf } from '../src/private-path.ts';
 import { readFileSnapshot, writeFileAtomicChecked } from '../src/tools/file-snapshot.ts';
 import { assertPrivateFile, windowsDacl } from './file-permissions.ts';
 import { cleanupTestWorkspaces, createTestWorkspace } from './tool-harness.ts';
 
 afterEach(cleanupTestWorkspaces);
+
+if (process.platform === 'win32') {
+  test('a reused Windows verifier still checks each DACL and recovers after rejection', () => {
+    const { workspace } = createTestWorkspace();
+    const privatePath = join(workspace, "文件 ' $name [你好]");
+    const earlier = join(workspace, 'saved');
+    const created = windowsPrivateLeaf(privatePath, 'file');
+    assert.equal(windowsPrivateLeaf(privatePath, 'file', 'verify').ino, created.ino);
+    renameSync(privatePath, earlier);
+    writeFileSync(privatePath, 'inherited');
+    for (let i = 0; i < 3; i++) {
+      assert.throws(() => windowsPrivateLeaf(privatePath, 'file', 'verify'), /private Windows file/u);
+      assert.equal(windowsPrivateLeaf(earlier, 'file', 'verify').ino, created.ino);
+      windowsPrivateLeaf(join(workspace, '中 文 ' + String(i)), 'directory');
+    }
+    assert.equal(readFileSync(privatePath, 'utf8'), 'inherited');
+    assertPrivateFile(earlier);
+  });
+}
 
 test('private writes are complete before publication and refuse a changed destination', () => {
   const { workspace } = createTestWorkspace();
