@@ -116,6 +116,41 @@ test('recovery closes the remaining occurrence of a rejected duplicate once, in 
   assert.equal((await reopened.loadSession('a')).messages.length, 4);
 });
 
+test('only the active, uncommitted assistant prefix accompanies a session cursor', async t => {
+  const { store, reserve, filePath } = await setup(t);
+  const base = { sessionId: 'a', runId: 'first', at: 2 };
+  const delta = (id: string, channel: 'content' | 'reasoning', text: string) =>
+    store.appendEvent({ ...base, type: 'assistant.delta', id, channel, text });
+  await delta('earlier', 'content', 'already committed');
+  await store.appendEvent({ ...base, type: 'message.assistant', id: 'proposal', usage: null,
+    message: { role: 'assistant', content: 'already committed', reasoning: '', finishReason: 'tool_calls',
+      toolCalls: [{ id: 'call', name: 'read_file', argumentsJson: '{}' }] },
+  });
+  await store.appendEvent({ ...base, type: 'tool.finished', id: 'receipt', toolName: 'read_file',
+    message: { role: 'tool', toolCallId: 'call', content: 'file', isError: false } });
+  assert.equal(store.sessionProjection('a')!.partialAssistant, undefined);
+  await delta('now', 'content', 'current');
+  await delta('thought', 'reasoning', 'in progress');
+  await delta('more', 'content', ' answer');
+  // A committed delta must not be decoded again to rebuild the current prefix.
+  const db = createDatabaseHandle(filePath);
+  try { db.prepare('UPDATE events SET payload_json = ? WHERE event_id = ?').run('{}', 'earlier'); }
+  finally { db.close(); }
+  const projection = store.sessionProjection('a')!;
+  assert.equal(projection.lastSeq, 6);
+  assert.deepEqual(projection.partialAssistant, { runId: 'first', content: 'current answer', reasoning: 'in progress' });
+  assert.deepEqual(projection.snapshot, await store.loadSession('a'));
+  assert.equal(projection.snapshot.messages.length, 2);
+  assert.ok(!('partialAssistant' in projection.snapshot));
+  assert.equal(store.sessionProjection('b')!.partialAssistant, undefined);
+
+  await store.appendEvent({ ...base, type: 'run.status', id: 'done', status: 'completed',
+    reason: null, error: null, finishReason: 'stop' });
+  assert.equal(store.sessionProjection('a')!.partialAssistant, undefined);
+  await reserve('second');
+  assert.equal(store.sessionProjection('a')!.partialAssistant, undefined);
+});
+
 test('session projection keeps legacy rows aligned without inventing run identities', async t => {
   const { store, filePath } = await setup(t);
   for (const id of ['one', 'two', 'three']) {

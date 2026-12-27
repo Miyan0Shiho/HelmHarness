@@ -868,10 +868,14 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         const view = await primary;
         if (gen !== loadGeneration || abort.signal.aborted) return;
 
+        const partial = view.activity.kind === 'run' && view.partialAssistant?.runId === view.activity.run.runId
+          ? view.partialAssistant : undefined;
         set({
           activeSession: view.session,
           messages: [...view.messages],
           messageRunIds: snapshotRunIds(view),
+          streamingContent: partial?.content ?? '',
+          streamingReasoning: partial?.reasoning ?? '',
           checkpoint: view.checkpoint,
           approvals: [...view.approvals],
           activity: view.activity,
@@ -911,7 +915,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const primary = fetchSession(id, loadAbort?.signal).then(view => {
         if (!current() || revision !== viewRevision) return;
         set(prev => {
-          // A snapshot contains durable messages but no partial deltas or
+          // Live state may have buffered deltas, active tools and transient
           // terminal error banners. Never advance past unconsumed SSE records.
           const cursor = Math.max(prev.lastSeq, pendingDeltaSessionId === id ? pendingDeltaSeq : 0);
           if (view.lastSeq !== cursor || prev.activity !== before.activity || prev.approvals !== before.approvals) return prev;

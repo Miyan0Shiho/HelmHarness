@@ -667,20 +667,46 @@ export class SqliteStore implements Store {
     return this.#readTransaction(() => {
       const session = this.#sessionRow(id);
       if (!session) return null;
-      const rows = this.#db.prepare<[string], MessageRow & { run_id: string | null }>(
-        `SELECT m.payload_json, r.run_id FROM messages m
+      const rows = this.#db.prepare<[string], MessageRow & { run_id: string | null; event_seq: number | null }>(
+        `SELECT m.payload_json, r.run_id, e.seq AS event_seq FROM messages m
          LEFT JOIN events e ON e.event_id = m.event_id AND e.session_id = m.session_id
          LEFT JOIN runs r ON r.run_id = e.run_id AND r.session_id = m.session_id
          WHERE m.session_id = ? ORDER BY m.position`,
       ).all(id);
+      const snapshot = this.#snapshot(session, rows);
+      // The existing journal join gives a lower bound on the active turn.
+      // Missing legacy links cannot prove which deltas are still uncommitted.
+      const after = rows.at(-1)?.event_seq;
+      const partialAssistant = snapshot.activeRun && after !== null
+        ? this.#assistantPrefix(id, snapshot.activeRun.runId, after ?? 0)
+        : undefined;
       return {
         session: sessionRecord(session),
         lastSeq: this.#lastEventSeq(id),
-        snapshot: this.#snapshot(session, rows),
+        snapshot,
+        ...(partialAssistant ? { partialAssistant } : {}),
         messageRunIds: rows.map(row => row.run_id),
         approvals: this.#pendingApprovals(id),
       };
     });
+  }
+
+  #assistantPrefix(sessionId: string, runId: string, afterSeq: number) {
+    const content: string[] = [];
+    const reasoning: string[] = [];
+    const rows = this.#db.prepare<[string, string, number], { payload_json: string }>(
+      `SELECT payload_json FROM events WHERE session_id = ? AND run_id = ?
+       AND seq > ? AND type = 'assistant.delta' ORDER BY seq`,
+    ).iterate(sessionId, runId, afterSeq);
+    for (const row of rows) {
+      const delta = storedEvent(row.payload_json);
+      if (delta.type !== 'assistant.delta' || delta.sessionId !== sessionId || delta.runId !== runId) {
+        throw new RuntimeError('STORE_FAILURE', 'Stored assistant stream has an invalid owner.');
+      }
+      (delta.channel === 'content' ? content : reasoning).push(delta.text);
+    }
+    if (!content.length && !reasoning.length) return undefined;
+    return { runId, content: content.join(''), reasoning: reasoning.join('') };
   }
 
   #sessionRow(id: string): SessionRow | undefined {

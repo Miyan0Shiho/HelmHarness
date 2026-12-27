@@ -256,6 +256,8 @@ export interface SessionView {
   readonly lastSeq: number;
   readonly messages: readonly HistoryMessage[];
   readonly messageRunIds?: readonly (string | null)[];
+  /** Journal deltas from the active run after the last committed message, through lastSeq. */
+  readonly partialAssistant?: { readonly runId: string; readonly content: string; readonly reasoning: string };
   readonly checkpoint: CompactionCheckpoint | null;
   readonly approvals: readonly ApprovalRequest[];
   readonly activity: SessionActivity;

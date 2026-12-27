@@ -6,6 +6,8 @@
 
 会话快照的 `messageRunIds` 与 `messages` 逐条对应，SSE 增量事件追加相同来源的运行 ID。工具结果只关联前一个助手调用批次，耗时与文件恢复点按运行归属。运行归属缺失或一轮运行被纠正指令、压缩边界拆分时，界面保留可确认的历史，不提供可能跨轮误用的行内回退。用 `node --test apps/web/tests/turns.test.ts` 验证重复调用 ID、自动续行、嵌套工具、压缩和按历史长度线性读取的索引。
 
+运行中的 `GET /api/sessions/:id` 还可能返回 `partialAssistant`，包含当前运行的 `runId`、`content` 和 `reasoning`。仅取最后一条正式消息之后、同一事务游标之内的增量。该字段用于在会话切换和页面重载后恢复流式显示，不进入模型历史。运行结束后不再返回。用 `node scripts/verification/sse-ui.ts` 在隔离的 Chrome 会话中切断两次真实 SSE 连接，分别在断线期间产生正文和终态，同时核对切换、重载、接续游标与最终消息数量。
+
 先执行 `pnpm build`，再执行 `node scripts/verification/session-ui.ts`。它在本机无头 Chrome、临时工作区和 SQLite 上运行受控 Provider，禁止浏览器对外请求。检查输入时的快捷键、明确审批后的文件效果、停止请求晚于新一轮审批时的保护、发出消息后继续编辑和切换会话、载入失败后的重试、编辑草稿跨面板与会话的隔离、保存冲突恢复以及 BOM 和 CRLF 的保留。文件草稿只留在当前页面内存中，刷新或关闭前请保存或复制。此命令不使用真实模型。
 
 `node scripts/verification/web-loading-ui.ts` 使用同一构建条件和隔离环境，按首次打开空会话、表格与文件引用、公式、代码高亮、工作台和设置，记录 Chrome 实际取回的 JS 与 CSS 文件和解码字节数。还会在另一个浏览器上下文中中断公式模块下载，检查原文和普通 Markdown 仍可阅读。数据来自 `PerformanceResourceTiming.decodedBodySize`，仅覆盖页面请求的生产 JS 和 CSS，不包含字体、网络压缩和耗时。比较时在两个工作树各自执行 `pnpm build` 并使用相同浏览器。
