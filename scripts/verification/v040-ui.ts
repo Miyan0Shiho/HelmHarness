@@ -15,8 +15,10 @@ mkdirSync(outDir, { recursive: true });
 
 function makeControlledProvider(): {
   provider: Provider;
+  readonly slowAborted: boolean;
   releaseSlowRun: () => void;
 } {
+  let slowSignal: AbortSignal | undefined;
   let releaseSlow!: () => void;
   let slowGate = new Promise<void>(r => { releaseSlow = r; });
 
@@ -61,6 +63,7 @@ function makeControlledProvider(): {
 
       // Slow run for Steer + Stop test
       if (latestUser.includes('SLOW_STEER_TEST')) {
+        slowSignal = signal;
         yield { type: 'reasoning', delta: '正在执行长耗时分析步骤，等待可能的用户纠正…' };
         yield { type: 'content', delta: '正在处理长任务，随时可以直接输入引导或点击停止…' };
         await new Promise<void>((res, rej) => {
@@ -171,6 +174,7 @@ function makeControlledProvider(): {
 
   return {
     provider,
+    get slowAborted() { return slowSignal?.aborted === true; },
     releaseSlowRun: () => {
       releaseSlow();
       slowGate = new Promise<void>(r => { releaseSlow = r; });
@@ -411,9 +415,17 @@ async function main() {
     await input.fill('请聚焦核心文件并精简输出');
     await page.locator('[data-composer-send]').click();
     await page.locator('[data-steer-notice]').waitFor({ state: 'visible', timeout: 8000 });
-    await page.locator('[data-composer-stop]').click();
+    // Do not let the fixture finish normally while the cancellation POST is in flight.
+    const [stopped] = await Promise.all([
+      page.waitForResponse(response => response.request().method() === 'POST'
+        && /^\/api\/sessions\/[^/]+\/cancel$/.test(new URL(response.url()).pathname), { timeout: 8000 }),
+      page.locator('[data-composer-stop]').click(),
+    ]);
+    assert.equal(stopped.status(), 200, 'The reviewed run must accept this cancellation');
+    assert.equal(stopped.request().postDataJSON().target?.kind, 'run');
+    await page.locator('[data-composer][data-composer-mode="prompt"]').waitFor({ timeout: 8000 });
+    assert.equal(controlled.slowAborted, true, 'Stop must abort the provider, not just clear the composer');
     controlled.releaseSlowRun();
-    await page.waitForFunction(() => document.querySelector('[data-composer]')?.getAttribute('data-composer-mode') === 'prompt', { timeout: 8000 });
     checks.inlineSteerAndStop = true;
 
     // 6b. Multi-Question Interactive Prompt (`ask_user` with 2 simultaneous questions: single-select + multi-select + custom note)
@@ -541,6 +553,7 @@ async function main() {
       checks,
       overflow390: overflow,
       externalAttempts,
+      providerAborted: controlled.slowAborted,
       chrome: browser.version(),
       consoleErrors,
       pageErrors,
