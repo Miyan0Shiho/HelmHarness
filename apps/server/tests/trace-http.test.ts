@@ -291,6 +291,11 @@ test('a foreign or removed file cannot silently downgrade a message, steer or cr
     const first = (await service.getSession({ sessionId })).messages[0];
     assert.ok(first?.role === 'user' && first.content.includes(own));
     assert.ok(!first.content.includes(foreign) && !first.content.includes(stale));
+    const staleBranch = await post('rewind', { messageCount: 0, newPrompt: 'late edit', expectedLastSeq: 0 });
+    assert.equal(staleBranch.statusCode, 409);
+    assert.equal(staleBranch.json().error.code, 'CHECKPOINT_HISTORY_CHANGED');
+    assert.equal((await post('rewind', { messageCount: 0, expectedLastSeq: -1 })).statusCode, 400);
+    assert.equal((await service.listSessions()).length, 2);
     assert.equal(hits(), 1);
   });
 });

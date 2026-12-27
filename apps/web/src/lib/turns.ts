@@ -12,6 +12,21 @@ import { formatDuration } from './format.ts';
 type Receipt = Extract<HistoryMessage, { role: 'tool' }>;
 type Assistant = Extract<HistoryMessage, { role: 'assistant' }>;
 
+// The server appends a file manifest to the submitted prompt. A new
+// branch cannot resolve these session-scoped IDs or reuse image blocks.
+// Only remove a well-formed generated suffix from the editable copy.
+export function branchPrompt(message: Extract<HistoryMessage, { role: 'user' }>) {
+  const marker = '\n\n[本轮附加文件]\n';
+  const at = message.content.lastIndexOf(marker);
+  const manifest = at < 0 ? '' : message.content.slice(at + marker.length);
+  const descriptor = /^- fileId=[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12} name="[^"\r\n]+" format=\S+ mime=\S+ size=\d+B(?: path="[^"\r\n]+")?$/;
+  const generated = manifest.startsWith('- fileId=') && manifest.split('\n').every(line => descriptor.test(line));
+  return {
+    text: generated ? message.content.slice(0, at) : message.content,
+    review: Boolean(message.contentBlocks?.length) || manifest.startsWith('- fileId='),
+  };
+}
+
 export interface ToolTimelineNode {
   readonly id: string;
   readonly name: string;

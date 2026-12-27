@@ -278,9 +278,56 @@ try {
       assert.equal(prompts.length, 3);
       checks.push('retyped-identical-text');
 
+      // Attachment IDs are scoped to the source session. Regenerate must
+      // enter a text-only review instead of replaying the old manifest.
+      const turn = page.locator('[data-conversation-turn]').first();
+      const edit = turn.locator('[data-edit-resend-input]');
+      await turn.locator('[data-turn-regenerate]').click();
+      await turn.locator('[data-resend-attachment-note]').waitFor();
+      assert.equal(await edit.inputValue(), '两份文件');
+      assert.equal(prompts.length, 3);
+      const resend = turn.getByRole('button', { name: '仅重发文字' });
+      await edit.fill('核对过的文字');
+      const rewindPath = url + '/rewind';
+      const paused = deferred(), resume = deferred();
+      const initial = await app.service.getSession({ sessionId: a.sessionId });
+      const bodies: { messageCount: number; newPrompt: string; expectedLastSeq: number }[] = [];
+      await page.route(rewindPath, async route => {
+        bodies.push(route.request().postDataJSON());
+        paused.resolve();
+        await resume.promise;
+        return route.continue();
+      });
+      const conflict = page.waitForResponse(response => response.url() === rewindPath);
+      try {
+        await resend.click();
+        await paused.wait('Edit');
+        assert.ok(await edit.isDisabled());
+        assert.deepEqual(bodies[0], { messageCount: 0, newPrompt: '核对过的文字', expectedLastSeq: initial.lastSeq });
+        await app.service.submit({ sessionId: a.sessionId, text: 'another client', requestId: 'external-edit' });
+        await page.getByText('已接收消息 4', { exact: true }).waitFor();
+        await idle.waitFor();
+      } finally { resume.resolve(); }
+      const denied = await conflict;
+      assert.equal(denied.status(), 409);
+      assert.equal((await denied.json()).error.code, 'CHECKPOINT_HISTORY_CHANGED');
+      await turn.locator('[data-edit-resend-input]:enabled').waitFor();
+      assert.equal(await edit.inputValue(), '核对过的文字');
+      assert.equal((await app.service.listSessions()).length, 2);
+      checks.push('stale-resend-keeps-edit');
+
+      await resend.click();
+      await page.getByText('已接收消息 5', { exact: true }).waitFor();
+      assert.equal(prompts[4], '核对过的文字');
+      assert.equal(bodies.length, 2);
+      assert.ok(bodies[1]!.expectedLastSeq > bodies[0]!.expectedLastSeq);
+      assert.equal((await app.service.listSessions()).length, 3);
+      assert.equal(getId('alpha.txt'), firstId);
+      checks.push('explicit-text-only-branch');
+
       assert.ok(requests.every(r => r.path === '/api/sessions/' + a.sessionId + '/messages'));
       assert.deepEqual(deletes, [url + '/files/' + staleId]);
-      assert.deepEqual(httpErrors, [422, 409]);
+      assert.deepEqual(httpErrors, [422, 409, 409]);
       assert.deepEqual(errors, []);
       assert.equal(external, 0);
       console.log(JSON.stringify({ checks, calls: prompts.length, httpErrors, external, realModelCalls: 0 }));

@@ -18,6 +18,8 @@ Web 停止按钮向 `POST /api/sessions/:id/cancel` 发送当前界面的 `targe
 
 `POST /api/sessions/:id/messages` 的 `attachments` 最多 20 项。任何文件 ID 已删除或属于其他会话时，整条消息返回 409 `ATTACHMENT_UNAVAILABLE`，不调用模型。纠正指令 `/steer` 不接受非空附件数组。分支不会继承原会话的附件登记，`/rewind` 含附件时也在创建分支前返回 409。请在新分支重新上传。用 `node --test apps/server/tests/trace-http.test.ts` 检查拒绝、重试与匿名追踪。
 
+`POST /api/sessions/:id/rewind` 可传 `expectedLastSeq`。Web 的行内分叉、编辑重发和重新生成会传入显示时的历史游标。游标过期返回 409 `CHECKPOINT_HISTORY_CHANGED`，保留编辑框和未发送的修改。带会话附件的消息需要先核对可编辑的文字，再确认仅重发文字。
+
 `node scripts/verification/composer-ui.ts` 在临时会话验证多文件部分失败、附件重选、回包晚于切换、异步删除冲突、改航和目标命令限制，以及重新键入相同文字时的草稿保护。脚本有意触发坏 PDF 的 422 和删除附件后的 409。输入框的移除按钮只将附件移出待发消息。文件保留在本会话的“来源”面板，可以再次添加或明确删除。待发附件选择仅保存在页面内存中，刷新后需重新选择。
 
 工作区 `GET /api/sessions/:id/workspace/file` 仅为完整 UTF-8 文本返回原文件字节的 SHA-256 `version`。同一路径的 `PUT` 可传入预览返回的规范相对路径 `relPath` 作为 `path`、新文本 `content` 与原 `expectedVersion`。文件删除、替换为目录、路径转向或内容改变时返回 409 `WORKSPACE_FILE_CONFLICT`。不带版本的兼容请求仍可创建或直接写入文件。用 `node --test apps/server/tests/workspace-save.test.ts` 核对精确字节、保护路径和并发保存。同一服务进程同步核对并重命名，外部编辑器仍有可能在最后一次核对与重命名之间写入。

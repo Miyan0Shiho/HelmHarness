@@ -1199,7 +1199,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async rewindSession(input) {
       const { fork: forked } = await admitted(() => locked(input.sessionId, async () => {
-        const source = idleSource(input.sessionId);
+        const source = idleSource(input.sessionId, input.expectedLastSeq);
         // Uploaded files belong to the source session. A branch receives
         // history only, so reject before creating an unusable new branch.
         if (input.attachments?.length) {
