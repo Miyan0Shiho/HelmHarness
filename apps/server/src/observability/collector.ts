@@ -64,8 +64,8 @@ interface MutableRun {
   startedAt: number;
   finishedAt: number | null;
   modelCalls: ModelCallTrace[];
-  toolsById: Map<string, MutableTool>;
-  toolOrder: string[];
+  tools: MutableTool[];
+  openTools: Map<string, MutableTool>;
   approvals: Map<string, ApprovalDecision>;
   approvalByCall: Map<string, string>;
   compactions: Map<string, MutableCompaction>;
@@ -78,7 +78,7 @@ interface MutableTool {
   startedAt: number | null;
   finishedAt: number | null;
   approvalId: string | null;
-  approvalDecision: ApprovalDecision | null;
+  dispatched?: boolean | null;
   isError: boolean;
   outputChars: number;
   executionMs?: number | null;
@@ -198,22 +198,31 @@ function buildBreakdown(
   };
 }
 
+function executionOf(
+  item: MutableTool, decision: ApprovalDecision | null, inherited: boolean, interrupted: boolean,
+): ToolCallTrace['execution'] {
+  if (inherited) return 'inherited';
+  if (decision === 'denied' || decision === 'cancelled') return decision;
+  if (item.dispatched === false) return 'not_started';
+  if (interrupted && item.executionMs == null) return 'unknown';
+  if (item.startedAt === null) return item.dispatched ? 'unknown' : 'not_started';
+  if (item.finishedAt === null) return 'pending';
+  // A durable intent can still be interrupted before adapter dispatch. An
+  // error receipt alone cannot distinguish that from an executor failure.
+  if (item.executionMs == null && (item.dispatched || item.isError)) return 'unknown';
+  return item.isError ? 'execution_error' : 'returned';
+}
+
 function finalizeTools(run: MutableRun): ToolCallTrace[] {
   const inherited = run.stopReason === 'fork_history_snapshot';
   const result: ToolCallTrace[] = [];
-  for (const id of run.toolOrder) {
-    const item = run.toolsById.get(id);
-    if (item === undefined) continue;
+  for (const item of run.tools) {
     const approvalDecision = item.approvalId !== null
-      ? (run.approvals.get(item.approvalId) ?? item.approvalDecision)
+      ? (run.approvals.get(item.approvalId) ?? null)
       : null;
     const journalDurationMs = item.startedAt !== null && item.finishedAt !== null
       ? Math.max(0, item.finishedAt - item.startedAt) : null;
-    const execution: ToolCallTrace['execution'] = inherited ? 'inherited'
-      : approvalDecision === 'denied' ? 'denied' : approvalDecision === 'cancelled' ? 'cancelled'
-        : run.status === 'interrupted' && item.executionMs == null ? 'unknown'
-          : item.startedAt === null ? 'not_started' : item.finishedAt === null ? 'pending'
-            : item.isError ? 'execution_error' : 'returned';
+    const execution = executionOf(item, approvalDecision, inherited, run.status === 'interrupted');
     result.push({
       toolCallId: item.toolCallId,
       parentToolCallId: item.parentToolCallId,
@@ -222,7 +231,7 @@ function finalizeTools(run: MutableRun): ToolCallTrace[] {
       finishedAt: item.finishedAt,
       execution, executionMs: item.executionMs ?? null,
       returnToJournalMs: item.returnToJournalMs ?? null, journalDurationMs,
-      durationMs: item.executionMs ?? journalDurationMs,
+      durationMs: execution === 'not_started' || execution === 'unknown' ? null : item.executionMs ?? journalDurationMs,
       approvalId: item.approvalId,
       approvalDecision,
       isError: item.isError,
@@ -392,8 +401,8 @@ export function buildSessionObservability(input: {
         startedAt: at,
         finishedAt: null,
         modelCalls: [],
-        toolsById: new Map(),
-        toolOrder: [],
+        tools: [],
+        openTools: new Map(),
         approvals: new Map(),
         approvalByCall: new Map(),
         compactions: new Map(),
@@ -483,19 +492,21 @@ export function buildSessionObservability(input: {
       case 'tool.subcall.started':
         if (run !== null) {
           const parentToolCallId = ev.type === 'tool.subcall.started' ? ev.parentToolCallId : null;
-          if (!run.toolsById.has(ev.toolCallId)) {
-            run.toolOrder.push(ev.toolCallId);
-            run.toolsById.set(ev.toolCallId, {
+          const key = JSON.stringify([parentToolCallId, ev.toolName, ev.toolCallId]);
+          if (!run.openTools.has(key)) {
+            const tool = {
               toolCallId: ev.toolCallId,
               parentToolCallId,
               toolName: ev.toolName,
               startedAt: ev.at,
               finishedAt: null,
               approvalId: ev.approvalId,
-              approvalDecision: null,
               isError: false,
               outputChars: 0,
-            });
+            };
+            run.tools.push(tool);
+            run.openTools.set(key, tool);
+            run.approvalByCall.delete(ev.toolCallId);
           }
         }
         break;
@@ -503,7 +514,10 @@ export function buildSessionObservability(input: {
       case 'tool.subcall.finished':
         if (run !== null) {
           const parentToolCallId = ev.type === 'tool.subcall.finished' ? ev.parentToolCallId : null;
-          let tool = run.toolsById.get(ev.message.toolCallId);
+          // Rejected duplicate IDs still receive individual error receipts.
+          // Pair a receipt with an open intent only, never a prior result.
+          const key = JSON.stringify([parentToolCallId, ev.toolName, ev.message.toolCallId]);
+          let tool = run.openTools.get(key);
           if (tool === undefined) {
             tool = {
               toolCallId: ev.message.toolCallId,
@@ -512,19 +526,23 @@ export function buildSessionObservability(input: {
               startedAt: null,
               finishedAt: ev.at,
               approvalId: run.approvalByCall.get(ev.message.toolCallId) ?? null,
-              approvalDecision: null,
               isError: ev.message.isError,
               outputChars: ev.message.content.length,
             };
-            run.toolOrder.push(ev.message.toolCallId);
-            run.toolsById.set(ev.message.toolCallId, tool);
+            run.tools.push(tool);
+            run.approvalByCall.delete(ev.message.toolCallId);
           } else {
+            run.openTools.delete(key);
             tool.finishedAt = ev.at;
             tool.isError = ev.message.isError;
             tool.outputChars = ev.message.content.length;
           }
           const delivery = input.attribution?.delivery.get(record.seq);
-          if (delivery) Object.assign(tool, delivery);
+          if (delivery && delivery.runId === run.runId) {
+            tool.dispatched = delivery.started;
+            tool.executionMs = delivery.executionMs;
+            tool.returnToJournalMs = delivery.returnToJournalMs;
+          }
         }
         break;
       case 'compaction.started': {

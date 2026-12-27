@@ -137,6 +137,8 @@
 
 `executionMs` 测量进入执行器到返回的单调时钟差值。`journalDurationMs` 是旧的业务起止时间戳差值。`returnToJournalMs` 包括收尾、同组等待和回执提交。只有同一进程的单调时钟可直接相减。并发耗时不能简单相加。
 
+同一运行中，重复的调用编号也会有独立的拒绝回执，不得覆盖先前的执行结果或沿用已结算的审批。观测汇总依据同一运行、同一回执序号的唯一 `delivery` 取数。`started: false` 代表执行前已截停。若有开始记录和错误回执，却无执行器返回计时（含超时、诊断关闭或证据缺失），执行状态记为 `unknown`，原始错误标记仍可见。`toolFailures` 只统计有执行证据的失败。
+
 同一调用 `tool.decision` 的 `delivery` 给出返回到准备就绪的 `postProcessMs` 和就绪到业务入账的 `readyToJournalMs`，两项之和约等于 `returnToJournalMs`。其中 `returnCaptureMs` **已经算在第一项内**，测量返回边界到 `tool.returned` 同步诊断调用结束。可能包含之前积压的记录、同步事务及进程调度。它不代表数据库落盘成功，也不是所有诊断的总代价。截到返回事件时仍看不到这项计时。旧记录、计时缺失、重复的交付或无法唯一匹配的调用均不可据总耗时补推。在离线阅读器的工具项内查“其中返回事件采集”。
 
 子调用的 `parent` 指向父工具。离线查看器对同一运行中仍在执行的父工具作唯一匹配。直接提案用 `originQ`，子项用 `rootQ` 回到父工具所属请求。通过 `tool.subcall.finished` 查交给程序的回执，通过父工具的 `tool.finished` 查交给模型的结果。父项成功也可能有子项拒签，父项报错前也可能已有已批准的写盘。用 `node scripts/eval/audit-children.ts --trace-dir=output/subcalls` 重现。只读批次遇到审批先结清前面的动作，每个动作最多执行一次前置检查。
