@@ -59,12 +59,22 @@ import {
   estimateToolDefinitionsTokens,
 } from './internal/estimate.js';
 import {
+  checkedHookInput,
   collectHistoricalToolCallIds,
+  type ValidatedToolCall,
   validateToolCalls,
 } from './loop/tool-validation.js';
 import { normalizeToolResult } from './loop/tool-result.js';
 import { ToolObservation } from './loop/tool-observation.js';
 import { ReadBatch, ReadProgress, type ReadPolicy } from './loop/read-progress.js';
+
+type ReadyTool = {
+  item: ValidatedToolCall;
+  effectiveInput: JsonValue;
+  prepared: PreparedToolCall;
+  ask: boolean;
+};
+type ToolAdmission = ReadyTool | { item: ValidatedToolCall; result: ToolResult };
 
 export interface RuntimeConfig {
   readonly model: string;
@@ -1496,6 +1506,89 @@ export class AgentRuntime {
     }, parent);
   }
 
+  /** Direct calls and Code Mode children share a gate. A trusted hook can
+   * override an approval prompt, never the input schema or a policy denial. */
+  private async admitTool(
+    run: ActiveRun,
+    item: ValidatedToolCall,
+    timing: ToolObservation,
+    signal: AbortSignal,
+    parentToolCallId: string | null,
+    onHookChange?: () => void,
+  ): Promise<ToolAdmission> {
+    const { call, definition } = item;
+    const stopped = () => signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run);
+    const reject = (content: string): ToolAdmission => ({ item, result: { content, isError: true } });
+    if (stopped()) return this.cancelTool(run, item, timing);
+
+    let effectiveInput = item.input;
+    let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
+    if (this.hooks?.beforeToolUse !== undefined) {
+      const gate = await this.hooks.beforeToolUse({
+        sessionId: run.sessionId, runId: run.runId, toolCallId: call.id,
+        parentToolCallId, toolName: call.name, input: structuredClone(item.input), signal,
+      });
+      if (gate.updatedInput !== undefined || gate.additionalContext || gate.permissionDecision) onHookChange?.();
+      hookPerm = gate.permissionDecision;
+      timing.decision(call, 'pre_hook', gate.decision, {
+        changed: gate.updatedInput !== undefined,
+        input: gate.updatedInput === undefined ? effectiveInput : gate.updatedInput,
+        extraChars: gate.additionalContext?.length ?? 0,
+      });
+      if (stopped()) return this.cancelTool(run, item, timing);
+      this.addHookContext(run, gate.additionalContext);
+      if (gate.decision === 'block' || hookPerm === 'deny') {
+        timing.decision(call, 'permission', 'deny', { source: 'hook' });
+        return reject('Tool execution blocked by hook: ' + (gate.reason?.trim() || 'Blocked by PreToolUse hook.'));
+      }
+      if (gate.updatedInput !== undefined) {
+        const checked = checkedHookInput(definition, gate.updatedInput);
+        timing.decision(call, 'validate', 'reason' in checked ? 'rejected' : 'valid', { source: 'hook' });
+        if ('reason' in checked) return reject('Tool call rejected after PreToolUse hook: ' + checked.reason);
+        effectiveInput = checked.input;
+      }
+    }
+
+    const policy = this.permissions
+      ? await this.permissions.evaluate({
+          sessionId: run.sessionId, runId: run.runId, toolCallId: call.id, toolName: call.name,
+          input: effectiveInput, definitionRequiresApproval: definition.requiresApproval,
+        })
+      : undefined;
+    if (policy?.kind === 'deny') {
+      timing.decision(call, 'permission', 'deny', { source: 'policy' });
+      return reject('Tool execution denied by permission policy: ' + policy.reason);
+    }
+    const permission = hookPerm ?? policy?.kind ?? (definition.requiresApproval ? 'ask' : 'allow');
+    timing.decision(call, 'permission', permission, {
+      source: hookPerm ? 'hook' : this.permissions ? 'policy' : 'definition',
+    });
+    if (stopped()) return this.cancelTool(run, item, timing);
+    try {
+      const prepared = await this.tools.prepare(call, effectiveInput);
+      if (prepared.call.id !== call.id || prepared.call.name !== call.name) {
+        throw new Error('ToolRegistry.prepare returned a different tool call');
+      }
+      timing.decision(call, 'prepare', 'ready', { input: prepared.input });
+      if (stopped()) return this.cancelTool(run, item, timing);
+      return { item, effectiveInput, prepared, ask: permission === 'ask' };
+    } catch (error) {
+      timing.decision(call, 'prepare', 'rejected');
+      return reject('Tool call was rejected before execution: ' + messageOf(error));
+    }
+  }
+
+  private cancelTool(run: ActiveRun, item: ValidatedToolCall, timing: ToolObservation) {
+    const superseded = this.hasPendingSteering(run);
+    timing.decision(item.call, 'admission', superseded ? 'superseded' : 'cancelled');
+    return { item, result: {
+      content: superseded
+        ? 'Tool execution superseded by new user instructions before start.'
+        : 'Tool execution cancelled before start.',
+      isError: true,
+    } };
+  }
+
   private async executeToolGroup(
     run: ActiveRun,
     assistant: AssistantMessage,
@@ -1692,75 +1785,15 @@ export class AgentRuntime {
       return result;
     };
 
-    type Item = (typeof validation.valid)[number];
-    type Ready = { item: Item; effectiveInput: JsonValue; prepared: PreparedToolCall; ask: boolean };
-    type Entry = Ready | { item: Item; result: ToolResult };
     const superseded = () => run.stopRequested || run.terminal || this.hasPendingSteering(run);
-    const cancelled = (item: Item): { item: Item; result: ToolResult } => {
-      timing.decision(item.call, 'admission', this.hasPendingSteering(run) ? 'superseded' : 'cancelled');
-      return { item, result: {
-        content: this.hasPendingSteering(run)
-          ? 'Tool execution superseded by new user instructions before start.'
-          : 'Tool execution cancelled before start.',
-        isError: true,
-      } };
-    };
+    const cancelled = (item: ValidatedToolCall) => this.cancelTool(run, item, timing);
 
     // Admit each proposal exactly once. A prompt closes the preceding batch
     // without replaying PreToolUse, policy checks or prepare on any member.
-    const admit = async (item: Item): Promise<Entry> => {
-      if (superseded()) return cancelled(item);
-      const reject = (content: string): Entry => ({ item, result: { content, isError: true } });
-      let effectiveInput: JsonValue = item.input;
-      let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
-      if (this.hooks?.beforeToolUse !== undefined) {
-        const gate = await this.hooks.beforeToolUse({
-          sessionId: run.sessionId, runId: run.runId, toolCallId: item.call.id,
-          parentToolCallId: null, toolName: item.call.name, input: effectiveInput, signal: run.abort.signal,
-        });
-        if (gate.updatedInput !== undefined || gate.additionalContext || gate.permissionDecision) excluded.add(item.call);
-        if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
-        hookPerm = gate.permissionDecision;
-        timing.decision(item.call, 'pre_hook', gate.decision, {
-          changed: gate.updatedInput !== undefined, input: effectiveInput, extraChars: gate.additionalContext?.length ?? 0,
-        });
-        if (superseded()) return cancelled(item);
-        this.addHookContext(run, gate.additionalContext);
-        if (gate.decision === 'block' || hookPerm === 'deny') {
-          timing.decision(item.call, 'permission', 'deny', { source: 'hook' });
-          return reject('Tool execution blocked by hook: ' + (gate.reason?.trim() || 'Blocked by PreToolUse hook.'));
-        }
-      }
-      const permission = hookPerm === 'allow'
-        ? { kind: 'allow' as const }
-        : hookPerm === 'ask'
-          ? { kind: 'ask' as const }
-          : this.permissions !== undefined
-            ? await this.permissions.evaluate({
-                sessionId: run.sessionId, runId: run.runId, toolCallId: item.call.id, toolName: item.call.name,
-                input: effectiveInput, definitionRequiresApproval: item.definition.requiresApproval,
-              })
-            : { kind: item.definition.requiresApproval ? ('ask' as const) : ('allow' as const) };
-      timing.decision(item.call, 'permission', permission.kind, {
-        source: hookPerm ? 'hook' : this.permissions ? 'policy' : 'definition',
-      });
-      if (permission.kind === 'deny') return reject('Tool execution denied by permission policy: ' + permission.reason);
-      if (superseded()) return cancelled(item);
-      try {
-        const prepared = await this.tools.prepare(item.call, effectiveInput);
-        if (prepared.call.id !== item.call.id || prepared.call.name !== item.call.name) {
-          throw new Error('ToolRegistry.prepare returned a different tool call');
-        }
-        timing.decision(item.call, 'prepare', 'ready', { input: prepared.input });
-        if (superseded()) return cancelled(item);
-        return { item, effectiveInput, prepared, ask: permission.kind === 'ask' };
-      } catch (error) {
-        timing.decision(item.call, 'prepare', 'rejected');
-        return reject('Tool call was rejected before execution: ' + messageOf(error));
-      }
-    };
+    const admit = (item: ValidatedToolCall) =>
+      this.admitTool(run, item, timing, run.abort.signal, null, () => excluded.add(item.call));
 
-    const execute = async (entry: Entry, batchId?: string): Promise<ToolResult> => {
+    const execute = async (entry: ToolAdmission, batchId?: string): Promise<ToolResult> => {
       if ('result' in entry) return entry.result;
       const { item, effectiveInput, prepared, ask } = entry;
       let approvalId: string | null = null;
@@ -1781,7 +1814,7 @@ export class AgentRuntime {
       return executePreparedItem(item, effectiveInput, prepared, approvalId, batchId);
     };
 
-    const queue: Entry[] = [];
+    const queue: ToolAdmission[] = [];
     const drain = async (): Promise<void> => {
       if (!queue.length) return;
       const batch = queue.splice(0);
@@ -1859,64 +1892,11 @@ export class AgentRuntime {
     const item = checked.valid[0];
     timing.decision(call, 'validate', item ? 'valid' : 'rejected');
     if (item === undefined) return finish({ content: checked.invalid.get(call.id) ?? 'Invalid programmatic tool call.', isError: true });
-    if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) return finish({ content: 'Programmatic tool call cancelled or superseded before preparation.', isError: true });
-    let effectiveInput: JsonValue = item.input;
-    let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
-    if (this.hooks?.beforeToolUse !== undefined) {
-      const gate = await this.hooks.beforeToolUse({
-        sessionId: run.sessionId,
-        runId: run.runId,
-        toolCallId: call.id,
-        parentToolCallId,
-        toolName: name,
-        input: effectiveInput,
-        signal,
-      });
-      if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
-        return finish({ content: 'Programmatic tool call cancelled or superseded during PreToolUse hook.', isError: true });
-      }
-      this.addHookContext(run, gate.additionalContext);
-      if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
-      hookPerm = gate.permissionDecision;
-      timing.decision(call, 'pre_hook', gate.decision, {
-        changed: gate.updatedInput !== undefined, input: effectiveInput, extraChars: gate.additionalContext?.length ?? 0,
-      });
-      if (gate.decision === 'block' || hookPerm === 'deny') {
-        const reason = gate.reason?.trim() || 'Blocked by PreToolUse hook.';
-        return finish({ content: `Tool execution blocked by hook: ${reason}`, isError: true });
-      }
-    }
-    let prepared: PreparedToolCall;
-    try {
-      prepared = await this.tools.prepare(call, effectiveInput);
-      if (prepared.call.id !== call.id || prepared.call.name !== name) throw new Error('Prepared tool identity changed.');
-      timing.decision(call, 'prepare', 'ready', { input: prepared.input });
-    } catch (error) {
-      timing.decision(call, 'prepare', 'rejected');
-      return finish({ content: `Tool call rejected: ${messageOf(error)}`, isError: true });
-    }
-    const permOutcome = hookPerm === 'allow'
-      ? { kind: 'allow' as const }
-      : hookPerm === 'ask'
-        ? { kind: 'ask' as const }
-        : this.permissions !== undefined
-          ? await this.permissions.evaluate({
-              sessionId: run.sessionId,
-              runId: run.runId,
-              toolCallId: call.id,
-              toolName: name,
-              input: effectiveInput,
-              definitionRequiresApproval: item.definition.requiresApproval,
-            })
-          : { kind: item.definition.requiresApproval ? ('ask' as const) : ('allow' as const) };
-    timing.decision(call, 'permission', permOutcome.kind, {
-      source: hookPerm ? 'hook' : this.permissions ? 'policy' : 'definition',
-    });
-    if (permOutcome.kind === 'deny') {
-      return finish({ content: `Tool execution denied by permission policy: ${permOutcome.reason}`, isError: true });
-    }
+    const entry = await this.admitTool(run, item, timing, signal, parentToolCallId);
+    if ('result' in entry) return finish(entry.result);
+    const { effectiveInput, prepared, ask } = entry;
     let approvalId: string | null = null;
-    if (permOutcome.kind === 'ask' && !signal.aborted && !run.stopRequested) {
+    if (ask && !signal.aborted && !run.stopRequested) {
       const approval = await this.requestApproval(run, call, effectiveInput, signal);
       approvalId = approval.approvalId;
       if (approval.decision !== 'approved') return finish({ content: `Tool execution ${approval.decision} by the user or execution cancellation.`, isError: true });
