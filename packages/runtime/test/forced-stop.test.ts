@@ -8,6 +8,16 @@ import { ScriptedTools } from './support/scripted-tools.js';
 
 const input = { sessionId: 's', requestId: 'r', text: 'act' };
 
+it.each([
+  { maxSteps: 0 }, { maxSteps: Infinity }, { maxSteps: 1.5 },
+  { maxProviderRetries: -1 }, { maxProviderRetries: NaN }, { maxProviderRetries: Infinity },
+  { cancelTimeoutMs: -1 }, { cancelTimeoutMs: 0.5 }, { cancelTimeoutMs: 2 ** 31 },
+])('rejects invalid execution limits before accepting work %o', config => {
+  expect(() => createRuntime({
+    provider: new ScriptedProvider(), store: new MemoryStore(), tools: new ScriptedTools(), config,
+  })).toThrowError(expect.objectContaining({ code: 'INVALID_INPUT' }));
+});
+
 // The production grace period is zero or one millisecond in these fixtures.
 // Keep a separate watchdog only to expose a deadlock on an ignored signal.
 async function bounded<T>(promise: Promise<T>): Promise<T> {
@@ -186,6 +196,153 @@ describe('forced stop', () => {
       await bounded(runtime.cancel(run.runId));
       expect(store.eventsOfType('tool.finished').map(({ message }) => [message.toolCallId, message.isError]))
         .toEqual([['slow', true], ['fast', false]]);
+    } finally { release.resolve(); await runtime.close(); }
+  });
+});
+
+describe('manual compaction cancellation', () => {
+  function setup(phase: 'pre' | 'provider' | 'post' | 'notification' | 'commit') {
+    const provider = new ScriptedProvider();
+    const store = new MemoryStore();
+    const release = deferred<void>();
+    const started = deferred<void>();
+    const stall = async () => { started.resolve(); await release.promise; };
+    store.seed('s', [
+      { role: 'user', content: 'Old task. '.repeat(500) },
+      { role: 'assistant', content: 'older answer', toolCalls: [], reasoning: '', finishReason: 'stop' },
+      { role: 'user', content: 'recent question' },
+      { role: 'assistant', content: 'recent answer', toolCalls: [], reasoning: '', finishReason: 'stop' },
+    ]);
+    const append = store.appendEvent.bind(store);
+    store.appendEvent = async event => {
+      if (phase === 'commit' && event.type === 'compaction.completed') await stall();
+      return append(event);
+    };
+    if (phase === 'provider') {
+      provider.onRequest = () => started.resolve();
+      provider.enqueue({ kind: 'gated-events', gate: release.promise, events: textEvents('late summary') });
+    } else provider.enqueueEvents(textEvents('short summary'));
+    const runtime = createRuntime({
+      provider, store, tools: new ScriptedTools(),
+      config: { cancelTimeoutMs: 0, compaction: { minPrefixTokens: 1, targetRecentTokens: 1, minRecentMessages: 2 } },
+      hooks: {
+        async beforeCompact() { if (phase === 'pre') await stall(); return { decision: 'allow' }; },
+        async afterCompact() { if (phase === 'post') await stall(); },
+        async onNotification() { if (phase === 'notification') await stall(); },
+      },
+    });
+    return { provider, store, runtime, release, started: started.promise };
+  }
+
+  it.each(['pre', 'provider', 'post', 'notification'] as const)('settles a stuck %s according to the durable cut', async phase => {
+    const { provider, store, runtime, release, started } = setup(phase);
+    try {
+      const handle = await runtime.compact(input);
+      await started;
+      const outcome = await bounded(runtime.cancelCompaction(handle.compactionId));
+      const committed = phase === 'post' || phase === 'notification';
+      expect(outcome.status).toBe(committed ? 'compacted' : 'cancelled');
+      expect(store.eventsOfType('compaction.completed')).toHaveLength(committed ? 1 : 0);
+      expect(store.eventsOfType('compaction.cancelled')).toHaveLength(committed ? 0 : 1);
+      expect(store.checkpointOf('s')?.summary).toBe(committed ? 'short summary' : undefined);
+      expect(provider.requests).toHaveLength(phase === 'pre' ? 0 : 1);
+      const count = store.events.length;
+      release.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(store.events).toHaveLength(count);
+    } finally { release.resolve(); await runtime.close(); }
+  });
+
+  it('waits for an in-flight checkpoint transaction, without a competing cancellation receipt', async () => {
+    const { store, runtime, release, started } = setup('commit');
+    try {
+      const handle = await runtime.compact(input);
+      await started;
+      let completed = false;
+      const stopped = runtime.cancelCompaction(handle.compactionId).then(result => { completed = true; return result; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(completed).toBe(false);
+      release.resolve();
+      expect((await bounded(stopped)).status).toBe('compacted');
+      expect(store.eventsOfType('compaction.completed')).toHaveLength(1);
+      expect(store.eventsOfType('compaction.cancelled')).toHaveLength(0);
+    } finally { release.resolve(); await runtime.close(); }
+  });
+
+  it('shutdown cancels a summary and releases the session without a late checkpoint', async () => {
+    const { store, runtime, release, started } = setup('provider');
+    try {
+      const handle = await runtime.compact(input);
+      await started;
+      await bounded(runtime.close());
+      expect((await handle.done).status).toBe('cancelled');
+      release.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(store.checkpointOf('s')).toBeNull();
+      expect(store.eventsOfType('compaction.cancelled')).toHaveLength(1);
+    } finally { release.resolve(); await runtime.close(); }
+  });
+});
+
+describe('shutdown admission', () => {
+  it.each(['reserve', 'terminal'] as const)('waits for a %s write and never starts new work after close', async phase => {
+    const store = new MemoryStore();
+    const provider = new ScriptedProvider();
+    const release = deferred<void>();
+    const entered = deferred<void>();
+    const pause = async () => { entered.resolve(); await release.promise; };
+    const reserve = store.reserveRun.bind(store);
+    store.reserveRun = async request => {
+      const reserved = await reserve(request);
+      if (phase === 'reserve') await pause();
+      return reserved;
+    };
+    const append = store.appendEvent.bind(store);
+    store.appendEvent = async event => {
+      if (phase === 'terminal' && event.type === 'run.status' && event.status === 'completed') await pause();
+      return append(event);
+    };
+    provider.enqueueEvents(textEvents('answer'));
+    const runtime = createRuntime({ store, provider, tools: new ScriptedTools(), config: { cancelTimeoutMs: 0 } });
+    try {
+      const submitting = runtime.submit(input);
+      await entered.promise;
+      let closed = false;
+      const closing = runtime.close().then(() => { closed = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(closed).toBe(false);
+      release.resolve();
+      await bounded(closing);
+      const run = await submitting;
+      expect((await run.done).status).toBe(phase === 'reserve' ? 'cancelled' : 'completed');
+      expect(store.getRun(run.runId)?.status).toBe(phase === 'reserve' ? 'cancelled' : 'completed');
+      expect(provider.requests).toHaveLength(phase === 'reserve' ? 0 : 1);
+      await expect(runtime.submit({ ...input, requestId: 'after' })).rejects.toThrow(/closed/i);
+      await expect(runtime.compact({ ...input, requestId: 'compact' })).rejects.toThrow(/closed/i);
+    } finally { release.resolve(); await runtime.close(); }
+  });
+
+  it.each(['submit', 'compact'] as const)('does not let a pending %s snapshot cross shutdown', async action => {
+    const store = new MemoryStore();
+    const provider = new ScriptedProvider();
+    const release = deferred<void>();
+    const entered = deferred<void>();
+    const load = store.loadSession.bind(store);
+    store.loadSession = async sessionId => {
+      entered.resolve();
+      await release.promise;
+      return load(sessionId);
+    };
+    const runtime = createRuntime({ store, provider, tools: new ScriptedTools() });
+    try {
+      const operation = runtime[action](input);
+      await entered.promise;
+      const closing = runtime.close();
+      release.resolve();
+      await expect(operation).rejects.toThrow(/closed/i);
+      await bounded(closing);
+      expect(store.events).toHaveLength(0);
+      expect(provider.requests).toHaveLength(0);
     } finally { release.resolve(); await runtime.close(); }
   });
 });

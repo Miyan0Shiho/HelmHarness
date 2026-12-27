@@ -277,6 +277,7 @@ interface CompactionEventState {
 }
 
 interface CompactionState extends CompactionEventState {
+  readonly external: ExternalWaits;
   readonly completion: Promise<CompactionOutcome>;
   readonly resolveCompletion: (outcome: CompactionOutcome) => void;
 }
@@ -299,6 +300,7 @@ interface BudgetedCall {
  * only invoke these methods and observe published events.
  */
 export class AgentRuntime {
+  private closed = false;
   private readonly store: Store;
   private readonly provider: Provider;
   private readonly diagnostics: DiagnosticPort | undefined;
@@ -381,7 +383,12 @@ export class AgentRuntime {
     validateRuntimeConfig(this.config);
   }
 
+  private assertOpen(): void {
+    if (this.closed) throw new RuntimeError('INVALID_INPUT', 'Runtime is closed.');
+  }
+
   subscribe(listener: RuntimeEventListener): () => void {
+    this.assertOpen();
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
@@ -404,6 +411,7 @@ export class AgentRuntime {
   }
 
   async submit(input: SubmitInput): Promise<RunHandle> {
+    this.assertOpen();
     requireNonEmpty(input.sessionId, 'sessionId');
     requireNonEmpty(input.requestId, 'requestId');
     requireNonEmpty(input.text, 'text');
@@ -423,6 +431,7 @@ export class AgentRuntime {
     const requestId = input.requestId;
 
     return this.withSessionLock(sessionId, async () => {
+      this.assertOpen();
       const key = requestKey(sessionId, requestId);
       const indexed = this.requestIndex.get(key);
       if (indexed !== undefined) {
@@ -453,6 +462,7 @@ export class AgentRuntime {
       // another owner must never be shadowed by a local run, and a matching
       // requestId still returns that run's identity instead of starting again.
       const snapshot = await this.loadSession(sessionId);
+      this.assertOpen();
       const storeActive = snapshot.activeRun;
       if (storeActive !== null && !isTerminalStatus(storeActive.status)) {
         if (storeActive.requestId === requestId) {
@@ -507,6 +517,12 @@ export class AgentRuntime {
       }
 
       const run = this.createActiveRun(reservation.run);
+      // A reservation can commit while close is waiting. Retain its identity
+      // and user message, then close it without starting any external work.
+      if (this.closed) {
+        run.stopRequested = true;
+        run.abort.abort();
+      }
       this.runs.set(run.runId, run);
       this.activeBySession.set(sessionId, run);
       this.requestIndex.set(key, run.runId);
@@ -635,12 +651,14 @@ export class AgentRuntime {
   }
 
   async compact(input: CompactInput): Promise<CompactionHandle> {
+    this.assertOpen();
     requireNonEmpty(input.sessionId, 'sessionId');
     requireNonEmpty(input.requestId, 'requestId');
     const sessionId = input.sessionId;
     const requestId = input.requestId;
 
     return this.withSessionLock(sessionId, async () => {
+      this.assertOpen();
       const key = requestKey(sessionId, requestId);
       const existing = this.compactionByRequest.get(key);
       if (existing !== undefined) return existing;
@@ -659,6 +677,7 @@ export class AgentRuntime {
       }
 
       const snapshot = await this.loadSession(sessionId);
+      this.assertOpen();
       if (snapshot.activeRun !== null && !isTerminalStatus(snapshot.activeRun.status)) {
         throw new RuntimeError(
           'COMPACTION_BUSY',
@@ -671,6 +690,7 @@ export class AgentRuntime {
       const abort = new AbortController();
       const deferred = createDeferred<CompactionOutcome>();
       const state: CompactionState = {
+        external: new ExternalWaits(),
         compactionId,
         sessionId,
         requestId,
@@ -714,17 +734,24 @@ export class AgentRuntime {
         `Compaction "${compactionId}" was not created by this runtime`,
       );
     }
-    if (!state.terminal) state.abort.abort();
+    if (!state.terminal && !state.abort.signal.aborted) {
+      state.abort.abort();
+      const timedOut = await raceWithTimeout(state.completion, this.config.cancelTimeoutMs);
+      if (timedOut === TIMED_OUT && !state.terminal) state.external.interrupt();
+    }
     return state.completion;
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     const runOutcomes = [...this.activeBySession.values()].map(run => this.cancel(run.runId));
-    for (const state of this.compactions.values()) {
-      if (!state.terminal) state.abort.abort();
-    }
-    await Promise.allSettled(runOutcomes);
-    await Promise.allSettled([...this.compactions.values()].map((state) => state.completion));
+    const cuts = [...this.activeCompactionBySession.values()].map(id => this.cancelCompaction(id));
+    await Promise.allSettled([...this.sessionLocks.values(), ...runOutcomes, ...cuts]);
+    // Reservations and final status writes use the session lock. Drain any
+    // run that crossed the reservation boundary just before shutdown.
+    await Promise.allSettled([
+      ...this.sessionLocks.values(), ...[...this.activeBySession.values()].map(run => run.completion),
+    ]);
     this.listeners.clear();
   }
 
@@ -2164,7 +2191,7 @@ export class AgentRuntime {
       }
 
       if (this.hooks?.beforeCompact !== undefined) {
-        const gate = await this.hooks.beforeCompact({
+        const gate = await state.external.wait(this.hooks.beforeCompact({
           sessionId: state.sessionId,
           runId: null,
           compactionId: state.compactionId,
@@ -2172,14 +2199,14 @@ export class AgentRuntime {
           durableMessages: snapshot.messages.length,
           estimatedTokens: plan.estimatedTokensBefore,
           signal: state.abort.signal,
-        });
+        }));
         if (state.abort.signal.aborted) {
           await this.finishCompactionCancelled(state);
           return;
         }
         if (gate.decision === 'block') {
           await this.skipCompaction(state, 'hook_blocked');
-          await this.hooks.afterCompact?.({
+          await state.external.optional(() => this.hooks?.afterCompact?.({
             sessionId: state.sessionId,
             runId: null,
             compactionId: state.compactionId,
@@ -2188,7 +2215,7 @@ export class AgentRuntime {
             skipReason: 'hook_blocked',
             reason: gate.reason ?? null,
             signal: state.abort.signal,
-          }).catch(() => {});
+          }), undefined);
           return;
         }
       }
@@ -2202,7 +2229,7 @@ export class AgentRuntime {
         trigger: 'manual',
       });
 
-      const summary = await this.summarizeForCompaction(state, plan);
+      const summary = await state.external.wait(this.summarizeForCompaction(state, plan));
 
       if (state.abort.signal.aborted) {
         await this.finishCompactionCancelled(state);
@@ -2237,7 +2264,7 @@ export class AgentRuntime {
         compactionId: state.compactionId,
         checkpoint,
       });
-      await this.hooks?.afterCompact?.({
+      await state.external.optional(() => this.hooks?.afterCompact?.({
         sessionId: state.sessionId,
         runId: null,
         compactionId: state.compactionId,
@@ -2245,13 +2272,13 @@ export class AgentRuntime {
         status: 'completed',
         checkpoint,
         signal: state.abort.signal,
-      }).catch(() => {});
-      await this.hooks?.onNotification?.({
+      }), undefined);
+      await state.external.optional(() => this.hooks?.onNotification?.({
         sessionId: state.sessionId,
         runId: null,
         kind: 'compaction.completed',
         message: `Manual compaction completed (${checkpoint.estimatedTokensBefore} -> ${checkpoint.estimatedTokensAfter} tokens).`,
-      }).catch(() => {});
+      }), undefined);
       this.completeCompaction(state, {
         status: 'compacted',
         compactionId: state.compactionId,
@@ -2724,6 +2751,12 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
   requireInteger('contextWindowTokens', config.contextWindowTokens, 1);
   requireInteger('reservedOutputTokens', config.reservedOutputTokens, 0);
   requireInteger('contextSafetyMarginTokens', config.contextSafetyMarginTokens, 0);
+  requireInteger('maxSteps', config.maxSteps, 1);
+  requireInteger('maxProviderRetries', config.maxProviderRetries, 0);
+  requireInteger('cancelTimeoutMs', config.cancelTimeoutMs, 0);
+  if (config.cancelTimeoutMs > 2_147_483_647) {
+    throw new RuntimeError('INVALID_INPUT', 'cancelTimeoutMs exceeds the maximum timer delay');
+  }
   if (config.contextWindowTokens <= config.reservedOutputTokens + config.contextSafetyMarginTokens) {
     throw new RuntimeError(
       'INVALID_INPUT',
