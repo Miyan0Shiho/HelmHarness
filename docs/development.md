@@ -52,6 +52,8 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 含 `suiteRevision: 2` 的报告按回执和执行证据核对恢复过程。一个文件缺失后读取另一个文件，预期一次执行失败、一次独立成功和零重试，并比对重启前后的完整历史与工具观测。旧版 v0.3.0 归档保持原样。其同名工具重试计数、未经执行证据区分的错误统计与新版不可直接比较。缺少任一主答的用量报告时，`providerTotalTokens` 为 `null`。已报告的用量来自受控输入，不含辅助摘要与记忆调用，无法据此推断真实费用或模型效果。
 
+四组对照需要逐组核验。压缩测试仅在首轮用户消息里写入目标值，检查第 5 回合能否从对应来源取回。记忆关闭组预期找不到跨会话材料，删除后的新会话也须验证这一点。Code Mode 两组都核对每次读回执和实际送入模型的筛选结果。新版修改了样例语料、成功条件和对照判定，旧报告的成功率、提示词估计量与本轮不可直接相减。单次耗时只作观测，不能证明某个模式更快。若证据不全，对照标记为 `inconclusive`，汇总的 `allComparisonsVerified` 为假，命令返回非零。PDF 场景需要 ReportLab 和 `pdftoppm`，会核对交付文件与登记的摘要值、大小和 PNG 页面的基本结构。
+
 ## 长期记忆（v0.3.0 M1）
 
 长期记忆默认关闭（与 Codex 本地记忆一致）。可通过“设置 → 长期记忆”打开主开关，或启动时设置 `HELMHARNESS_MEMORY_ENABLED=1`，亦可经 `PUT /api/memory/config` 配置。数据存于数据目录 `memories.sqlite` 与 `memory-config.json`，沿用主实例锁与本地 loopback Origin/Host 准入。
