@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import { writeAtomicFile } from '../atomic-file.ts';
 import { PathGuard } from '../tools/path-guard.ts';
+import { StoredFilePaths, contentFile, openContent, type ArtifactContent, type OpenContent } from './content.ts';
 import { FilesStore } from './store.ts';
 import { runDocWorker, type WorkerCallOptions } from './worker.ts';
 import {
@@ -58,7 +61,8 @@ export function inferMimeType(name: string, provided?: string): string {
 
 function sanitizeFileName(raw: string): string {
   const base = basename(raw.replaceAll('\\', '/')).replace(/[^\w.\-\u4e00-\u9fff ]+/gu, '_').trim();
-  return base === '' || base === '.' || base === '..' ? 'file.bin' : base.slice(0, 180);
+  const trimmed = base.slice(0, 180).replace(/[. ]+$/u, '');
+  return trimmed || 'file.bin';
 }
 
 /** Magic-byte sanity check so malformed binary uploads are caught immediately. */
@@ -82,6 +86,7 @@ export interface FileArtifactManagementApi {
   probeDependencies(options?: WorkerCallOptions): Promise<DependencyProbe>;
   listFiles(sessionId: string): SessionFileRecord[];
   getFile(sessionId: string, fileId: string): SessionFileRecord | null;
+  openFileContent(cwd: string, record: SessionFileRecord): OpenContent;
   uploadFiles(input: {
     readonly sessionId: string;
     readonly cwd: string;
@@ -93,6 +98,8 @@ export interface FileArtifactManagementApi {
   deleteFile(sessionId: string, fileId: string): boolean;
   listArtifacts(sessionId: string): SessionArtifactRecord[];
   getArtifact(sessionId: string, artifactId: string): SessionArtifactRecord | null;
+  openArtifactContent(cwd: string, record: SessionArtifactRecord, part: ArtifactContent): OpenContent;
+  hasPdfPreview(cwd: string, record: SessionArtifactRecord): boolean;
   registerArtifact(input: {
     readonly sessionId: string;
     readonly cwd: string;
@@ -108,8 +115,7 @@ export interface FileArtifactManagementApi {
 
 export class FileArtifactManager implements FileArtifactManagementApi {
   readonly #dataDir: string;
-  readonly #uploadsRoot: string;
-  readonly #artifactsRoot: string;
+  readonly #paths: StoredFilePaths;
   readonly #store: FilesStore;
   readonly #protectedPaths: readonly string[];
   readonly #workerOptions: WorkerCallOptions;
@@ -120,12 +126,12 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     readonly workerOptions?: WorkerCallOptions;
   }) {
     this.#dataDir = resolve(options.dataDir);
-    this.#uploadsRoot = join(this.#dataDir, 'uploads');
-    this.#artifactsRoot = join(this.#dataDir, 'artifacts', 'files');
-    mkdirSync(this.#uploadsRoot, { recursive: true });
-    mkdirSync(this.#artifactsRoot, { recursive: true });
-    this.#store = new FilesStore(this.#dataDir);
+    mkdirSync(this.#dataDir, { recursive: true, mode: 0o700 });
     this.#protectedPaths = [this.#dataDir, ...(options.protectedPaths ?? [])];
+    this.#paths = new StoredFilePaths(this.#dataDir, this.#protectedPaths);
+    this.#paths.directory(['uploads'], true);
+    this.#paths.directory(['artifacts', 'files'], true);
+    this.#store = new FilesStore(this.#dataDir);
     this.#workerOptions = options.workerOptions ?? {};
   }
 
@@ -149,12 +155,50 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     return this.#store.getFile(sessionId, fileId);
   }
 
+  openFileContent(cwd: string, record: SessionFileRecord): OpenContent {
+    return openContent(() => this.#paths.file(cwd, record), MAX_UPLOAD_BYTES);
+  }
+
+  async readAttachment(cwd: string, record: SessionFileRecord, maxBytes: number): Promise<Buffer | null> {
+    let opened: OpenContent;
+    try {
+      opened = openContent(() => this.#paths.file(cwd, record), Math.min(MAX_UPLOAD_BYTES, maxBytes));
+    } catch (error) {
+      if (error instanceof FileProcessingError && error.code === 'FILE_TOO_LARGE') return null;
+      throw error;
+    }
+    const { stream, size } = opened;
+    if (size === 0) return null;
+    const data = await buffer(stream);
+    if (data.length !== size) throw new FileProcessingError('FILE_CHANGED', 'Attachment changed while reading.', 409);
+    return data;
+  }
+
+  openArtifactContent(cwd: string, record: SessionArtifactRecord, part: ArtifactContent): OpenContent {
+    return openContent(() => this.#paths.artifact(cwd, record, part));
+  }
+
+  hasPdfPreview(cwd: string, record: SessionArtifactRecord): boolean {
+    if (record.previewPdfPath === null) return false;
+    try {
+      contentFile(this.#paths.artifact(cwd, record, 'pdf'));
+      return true;
+    } catch (error) {
+      if (error instanceof FileProcessingError && error.code === 'FILE_NOT_FOUND') return false;
+      throw error;
+    }
+  }
+
   deleteFile(sessionId: string, fileId: string): boolean {
     const existing = this.#store.getFile(sessionId, fileId);
     if (existing === null) return false;
     const deleted = this.#store.deleteFile(sessionId, fileId);
-    if (deleted && existing.source !== 'workspace_ref' && existsSync(existing.storedPath)) {
-      try { unlinkSync(existing.storedPath); } catch { /* ignore */ }
+    if (deleted && existing.source !== 'workspace_ref') {
+      try {
+        const target = this.#paths.upload(existing);
+        contentFile(target);
+        unlinkSync(target);
+      } catch { /* Forget stale records without unlinking a replacement target. */ }
     }
     return deleted;
   }
@@ -179,14 +223,11 @@ export class FileArtifactManager implements FileArtifactManagementApi {
         } catch (err) {
           throw new FileProcessingError('PATH_FORBIDDEN', err instanceof Error ? err.message : 'Workspace path is not allowed.', 403);
         }
-        if (!existsSync(canonical) || !statSync(canonical).isFile()) {
-          throw new FileProcessingError('FILE_NOT_FOUND', `Referenced workspace file does not exist: ${item.path}`, 404);
-        }
-        const stat = statSync(canonical);
-        if (stat.size > MAX_UPLOAD_BYTES) {
-          throw new FileProcessingError('FILE_TOO_LARGE', `File exceeds ${String(MAX_UPLOAD_BYTES)} byte limit.`, 413);
-        }
-        const data = readFileSync(canonical);
+        const relative = guard.relativePath(canonical);
+        const opened = openContent(() => this.#paths.reference(input.cwd, canonical, relative), MAX_UPLOAD_BYTES);
+        const data = await buffer(opened.stream);
+        if (data.length !== opened.size) throw new FileProcessingError('FILE_CHANGED', 'Reference changed while reading.', 409);
+        contentFile(this.#paths.reference(input.cwd, canonical, relative), MAX_UPLOAD_BYTES);
         const name = basename(canonical);
         const format = inferFormatFromName(name);
         validateMagicBytes(format, data);
@@ -217,10 +258,9 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       const format = inferFormatFromName(safeName);
       validateMagicBytes(format, data);
 
-      const sessionDir = join(this.#uploadsRoot, input.sessionId);
-      mkdirSync(sessionDir, { recursive: true });
+      const sessionDir = this.#paths.directory(['uploads', input.sessionId], true);
       const storedPath = join(sessionDir, `${fileId}-${safeName}`);
-      writeFileSync(storedPath, data, { mode: 0o600 });
+      writeAtomicFile(storedPath, data, { validateCurrent: () => { this.#paths.directory(['uploads', input.sessionId]); } });
 
       const record: SessionFileRecord = {
         fileId,
@@ -254,19 +294,16 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       if (rec === null) {
         throw new FileProcessingError('FILE_NOT_FOUND', `Uploaded file "${input.fileId}" was not found in this session.`, 404);
       }
-      if (!existsSync(rec.storedPath)) {
-        throw new FileProcessingError('FILE_NOT_FOUND', `Stored file "${rec.originalName}" no longer exists on disk.`, 404);
-      }
-      return { absolutePath: rec.storedPath, format: rec.format, displayName: rec.originalName };
+      const absolutePath = this.#paths.file(input.cwd, rec);
+      contentFile(absolutePath, MAX_UPLOAD_BYTES);
+      return { absolutePath, format: rec.format, displayName: rec.originalName };
     }
     if (!input.path) {
       throw new FileProcessingError('INVALID_INPUT', 'Either fileId or path must be provided.', 400);
     }
     const guard = this.#guard(input.cwd);
     const canonical = guard.resolve(input.path);
-    if (!existsSync(canonical) || !statSync(canonical).isFile()) {
-      throw new FileProcessingError('FILE_NOT_FOUND', `Workspace file does not exist: ${input.path}`, 404);
-    }
+    contentFile(canonical);
     return {
       absolutePath: canonical,
       format: inferFormatFromName(canonical),
@@ -277,6 +314,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   resolveWritableTarget(cwd: string, relPath: string): { readonly absolutePath: string; readonly workspaceRelPath: string } {
     const guard = this.#guard(cwd);
     const canonical = guard.resolve(relPath);
+    if (lstatSync(canonical, { throwIfNoEntry: false })) contentFile(canonical);
     return { absolutePath: canonical, workspaceRelPath: guard.relativePath(canonical) };
   }
 
@@ -443,8 +481,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     const src = this.resolveReadableTarget({ sessionId: input.sessionId, cwd: input.cwd, path: input.texPath });
     const outRel = input.outputPdfPath ?? input.texPath.replace(/\.tex$/i, '.pdf');
     const out = this.resolveWritableTarget(input.cwd, outRel);
-    const compileDir = join(this.#artifactsRoot, 'latex-build-' + randomUUID());
-    mkdirSync(compileDir, { recursive: true });
+    const compileDir = this.#paths.directory(['artifacts', 'files', 'latex-build-' + randomUUID()], true);
 
     let result: Record<string, unknown>;
     try {
@@ -500,19 +537,24 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     } catch (err) {
       throw new FileProcessingError('PATH_FORBIDDEN', err instanceof Error ? err.message : 'Artifact path is outside workspace.', 403);
     }
-    if (!existsSync(canonical) || !statSync(canonical).isFile()) {
-      throw new FileProcessingError('FILE_NOT_FOUND', `Artifact file does not exist: ${input.path}`, 404);
+    const relative = guard.relativePath(canonical);
+    const opened = openContent(() => this.#paths.reference(input.cwd, canonical, relative));
+    const hash = createHash('sha256');
+    let bytes = 0;
+    for await (const chunk of opened.stream) {
+      hash.update(chunk);
+      bytes += chunk.length;
     }
-
-    const data = readFileSync(canonical);
+    if (bytes !== opened.size) throw new FileProcessingError('FILE_CHANGED', 'Artifact changed while reading.', 409);
+    contentFile(this.#paths.reference(input.cwd, canonical, relative));
     const fileName = basename(canonical);
     const format = inferFormatFromName(fileName);
     const artifactId = randomUUID();
-    const previewDir = join(this.#artifactsRoot, artifactId);
     let previewPages: string[] = [];
     let previewPdfPath: string | null = format === 'pdf' ? canonical : null;
 
     if ((input.renderPreview ?? true) && (format === 'pdf' || format === 'docx' || format === 'xlsx' || format === 'pptx' || format === 'image')) {
+      const previewDir = this.#paths.directory(['artifacts', 'files', artifactId], true);
       try {
         const rendered = await runDocWorker<{ previewPages?: string[]; pdfPath?: string | null }>(
           { op: 'render_preview', path: canonical, outDir: previewDir, maxPages: 5 },
@@ -537,8 +579,8 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       mimeType: inferMimeType(fileName),
       filePath: canonical,
       workspaceRelPath: guard.relativePath(canonical),
-      sizeBytes: data.byteLength,
-      sha256: createHash('sha256').update(data).digest('hex'),
+      sizeBytes: bytes,
+      sha256: hash.digest('hex'),
       changeSummary: input.changeSummary?.trim() || `Published ${fileName}`,
       previewPages,
       previewPdfPath,
