@@ -1,7 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import {
-  chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
-} from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import type {
@@ -13,6 +11,7 @@ import {
   validateMcpServerConfigs, type McpServerConfig,
 } from '../mcp/index.ts';
 import { McpManagementError } from './errors.ts';
+import { writeAtomicFile } from '../atomic-file.ts';
 
 /** Persisted transport keeps values; public views never expose them. */
 export interface StoredStdioTransport {
@@ -448,7 +447,7 @@ export class McpConfigStore {
     if (!existsSync(this.#path)) return;
     try {
       const stat = statSync(this.#path);
-      if ((stat.mode & 0o077) !== 0) chmodSync(this.#path, 0o600);
+      if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) chmodSync(this.#path, 0o600);
       const parsed = StoreFileSchema.parse(JSON.parse(readFileSync(this.#path, 'utf8')));
       for (const server of parsed.servers) validate(server);
       this.#state = parsed;
@@ -462,13 +461,9 @@ export class McpConfigStore {
     const parsed = StoreFileSchema.parse(next);
     const directory = dirname(this.#path);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const temporary = join(directory, '.mcp-servers-' + randomUUID() + '.tmp');
     try {
-      writeFileSync(temporary, JSON.stringify(parsed) + '\n', { flag: 'wx', mode: 0o600 });
-      renameSync(temporary, this.#path);
-      chmodSync(this.#path, 0o600);
-    } catch (error) {
-      try { unlinkSync(temporary); } catch { /* The atomic rename may already have consumed it. */ }
+      writeAtomicFile(this.#path, JSON.stringify(parsed) + '\n');
+    } catch {
       throw new McpManagementError('MCP_STORE_FAILED', 'MCP configuration could not be saved.');
     }
     this.#state = parsed;

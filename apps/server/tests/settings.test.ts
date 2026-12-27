@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { ModelNotConfiguredError, SettingsStore } from '../src/settings.ts';
+import { assertPrivateFile } from './file-permissions.ts';
 
 const directories: string[] = [];
 function directory() {
@@ -59,7 +60,7 @@ test('a saved key stays with its provider and does not inherit an unrelated envi
   assert.equal(reopened.credentials().apiKey, 'fixture-key-second');
   assert.equal(reopened.view().credentialSource, 'saved');
   assert.equal(JSON.stringify(reopened.view()).includes('fixture-key'), false);
-  assert.equal(statSync(join(dataDir, 'settings-v1.json')).mode & 0o777, 0o600);
+  assertPrivateFile(join(dataDir, 'settings-v1.json'));
 });
 
 test('clearing a credential is explicit and persists even when an environment key exists', () => {

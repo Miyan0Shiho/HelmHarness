@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { createSecretVault, type SecretVault } from './security/keychain.ts';
+import { writeAtomicFile } from './atomic-file.ts';
 
 export const CONTEXT_SAFETY_MARGIN_TOKENS = 512;
 const KEYCHAIN_ACCOUNT = 'deepseek-api-key';
@@ -168,14 +168,7 @@ export class SettingsStore {
     const next = SavedSettings.parse({ version: 1, provider, credential });
     const directory = dirname(this.#path);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const temporary = join(directory, `.settings-${randomUUID()}`);
-    try {
-      writeFileSync(temporary, JSON.stringify(next) + '\n', { flag: 'wx', mode: 0o600 });
-      renameSync(temporary, this.#path);
-    } catch (error) {
-      try { unlinkSync(temporary); } catch { /* The atomic rename may already have consumed it. */ }
-      throw error;
-    }
+    writeAtomicFile(this.#path, JSON.stringify(next) + '\n');
     this.#state = next;
     return this.view();
   }

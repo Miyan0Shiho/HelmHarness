@@ -1,19 +1,15 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   closeSync,
   constants,
-  fchmodSync,
-  fsyncSync,
   fstatSync,
+  lstatSync,
   openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeSync,
+  readSync,
 } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { writeAtomicFile } from '../atomic-file.ts';
 
-const { O_RDONLY, O_NOFOLLOW, O_WRONLY, O_CREAT, O_EXCL } = constants;
+const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
 
 /** A file changed between approval and execution. */
 export class FileChangedError extends Error {
@@ -41,12 +37,26 @@ export function digestBuffer(buffer: Buffer): string {
 export function readFileSnapshot(absolute: string, maxBytes: number): FileSnapshot {
   let descriptor: number | null = null;
   try {
-    descriptor = openSync(absolute, O_RDONLY | O_NOFOLLOW);
-    const info = fstatSync(descriptor);
-    if (!info.isFile()) throw new Error('Not a regular file.');
+    const expected = lstatSync(absolute, { bigint: true });
+    if (!expected.isFile()) throw new Error('Not a regular file.');
+    descriptor = openSync(absolute, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const info = fstatSync(descriptor, { bigint: true });
+    if (!info.isFile() || info.dev !== expected.dev || info.ino !== expected.ino) throw new FileChangedError();
     if (info.size > maxBytes) throw new Error('File is larger than ' + maxBytes + ' bytes.');
-    const content = readFileSync(descriptor);
-    return { content, digest: digestBuffer(content), mode: info.mode & 0o777, size: info.size };
+    const size = Number(info.size);
+    // Reading by descriptor to EOF could follow an unbounded concurrent append.
+    const content = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      const count = readSync(descriptor, content, offset, size - offset, offset);
+      if (count === 0) throw new FileChangedError();
+      offset += count;
+    }
+    const after = fstatSync(descriptor, { bigint: true });
+    if (after.size !== info.size || after.mtimeNs !== info.mtimeNs || after.ctimeNs !== info.ctimeNs) {
+      throw new FileChangedError();
+    }
+    return { content, digest: digestBuffer(content), mode: Number(info.mode & 0o777n), size };
   } finally {
     if (descriptor !== null) {
       try {
@@ -70,44 +80,23 @@ export function writeFileAtomicChecked(
   content: Buffer,
   mode: number,
   expectedDigest: string,
+  expectedBytes: number,
 ): void {
-  const directory = dirname(absolute);
-  const temporary = join(directory, '.' + basename(absolute) + '.' + randomUUID().slice(0, 8) + '.tmp');
-  let descriptor: number | null = null;
-  try {
-    descriptor = openSync(temporary, O_WRONLY | O_CREAT | O_EXCL, 0o600);
-    fchmodSync(descriptor, mode & 0o777);
-    writeSync(descriptor, content);
-    fsyncSync(descriptor);
-    closeSync(descriptor);
-    descriptor = null;
-
-    let current: string;
-    try {
-      current = readFileSnapshot(absolute, Number.MAX_SAFE_INTEGER).digest;
-    } catch (error) {
-      throw new FileChangedError(
-        'File changed or disappeared between preparation and execution: ' +
-          (error instanceof Error ? error.message : String(error)),
-      );
-    }
-    if (current !== expectedDigest) {
-      throw new FileChangedError('File content changed between preparation and execution.');
-    }
-    renameSync(temporary, absolute);
-  } catch (error) {
-    if (descriptor !== null) {
+  writeAtomicFile(absolute, content, {
+    preserveMode: mode,
+    validateCurrent() {
+      let current: FileSnapshot;
       try {
-        closeSync(descriptor);
-      } catch {
-        // Preserve the write error.
+        current = readFileSnapshot(absolute, expectedBytes);
+      } catch (error) {
+        throw new FileChangedError(
+          'File changed or disappeared between preparation and execution: ' +
+            (error instanceof Error ? error.message : String(error)),
+        );
       }
-    }
-    try {
-      unlinkSync(temporary);
-    } catch {
-      // The temp file may never have been created.
-    }
-    throw error;
-  }
+      if (current.digest !== expectedDigest || current.mode !== mode) {
+        throw new FileChangedError('File content or mode changed between preparation and execution.');
+      }
+    },
+  });
 }
