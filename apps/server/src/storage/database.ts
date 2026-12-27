@@ -132,7 +132,7 @@ function tableNames(db: DatabaseHandle): string[] {
 }
 
 /** Reject aliases before SQLite can follow them or change their permissions. */
-function assertDatabaseFiles(filePath: string): void {
+export function assertDatabaseFiles(filePath: string): void {
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
     const file = lstatSync(filePath + suffix, { bigint: true, throwIfNoEntry: false });
     if (file && (!file.isFile() || file.nlink !== 1n)) {
