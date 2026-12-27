@@ -14,11 +14,12 @@ import { CodeBlock, MarkdownView } from '../chat/MarkdownView.tsx';
 
 const iconButton = 'p-1.5 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0 disabled:opacity-40';
 
-export function WorkspacePreview({ sessionId, path, line, revision }: {
+export function WorkspacePreview({ sessionId, path, line, revision, active }: {
   readonly sessionId: string;
   readonly path: string;
   readonly line: number | null;
   readonly revision: number;
+  readonly active: boolean;
 }) {
   const clear = useUiStore(s => s.clearWorkspacePreview);
   const insert = useUiStore(s => s.queueComposerInsert);
@@ -34,6 +35,7 @@ export function WorkspacePreview({ sessionId, path, line, revision }: {
   const [retry, setRetry] = useState(0);
 
   useEffect(() => {
+    if (!active) return;
     // An open editor owns the original version until the user saves or discards
     // it. A background refresh must never silently rebase its write.
     setPreview(null);
@@ -44,7 +46,7 @@ export function WorkspacePreview({ sessionId, path, line, revision }: {
       .then(data => { if (!abort.signal.aborted) setPreview(data); })
       .catch(err => { if (!abort.signal.aborted) setError(describeError(err)); });
     return () => abort.abort();
-  }, [sessionId, path, revision, editing, retry]);
+  }, [sessionId, path, revision, editing, retry, active]);
 
   useEffect(() => {
     if (!copied && !saved) return;

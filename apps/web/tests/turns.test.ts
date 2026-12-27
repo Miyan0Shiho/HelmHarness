@@ -3,8 +3,21 @@ import { test } from 'node:test';
 import type {
   HistoryMessage, RunObservabilityTrace, SessionObservabilityView, StageCheckpointView, ToolCallTrace,
 } from '../src/api/types.ts';
-import { groupMessagesIntoTurns, type ConversationTurn } from '../src/lib/turns.ts';
+import { branchPrompt, groupMessagesIntoTurns, type ConversationTurn } from '../src/lib/turns.ts';
 import { previewRestore } from '../src/lib/checkpoint-restore.ts';
+
+test('a branch only reuses reviewed text, never a stale generated attachment manifest', () => {
+  const text = '讨论 [本轮附加文件] 的格式';
+  const line = '- fileId=11111111-1111-1111-1111-111111111111 name="草图.png" format=image mime=image/png size=36B';
+  const content = text + '\n\n[本轮附加文件]\n' + line + '\n' + line;
+  assert.deepEqual(branchPrompt({ role: 'user', content }), { text, review: true });
+  const typed = content + '\n这是用户撰写的结尾';
+  assert.deepEqual(branchPrompt({ role: 'user', content: typed }), { text: typed, review: true });
+  assert.deepEqual(branchPrompt({ role: 'user', content: text }), { text, review: false });
+  assert.deepEqual(branchPrompt({
+    role: 'user', content: text, contentBlocks: [{ type: 'image', mimeType: 'image/png', data: 'x', name: 'a' }],
+  }), { text, review: true });
+});
 
 const prompt = (content: string): HistoryMessage => ({ role: 'user', content });
 const call = (id: string, name = 'write_file') => ({ id, name, argumentsJson: '{"path":"safe"}' });

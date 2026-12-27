@@ -11,7 +11,8 @@ const root = realpathSync(tmpdir());
 const temp = mkdtempSync(join(root, 'helm-web-assets-'));
 const workspace = join(temp, 'workspace');
 const outputs = [
-  '**已加载**\n\n|项目|结果|\n|---|---|\n|开头|通过|\n\n`note.txt`',
+  '**已加载**\n\n|项目|结果|\n|---|---|\n|开头|通过|\n'
+    + Array.from({ length: 60 }, (_, index) => `|内容|第 ${index} 行|`).join('\n') + '\n\n`note.txt`',
   '~~~math\nz^2\n~~~',
   '行内 $x^2$\n\n$$\ny^2\n$$',
   '~~~typescript\nconst answer: number = 42;\n~~~',
@@ -81,17 +82,50 @@ try {
       const initial = await measure();
       assert.ok(initial.js > 0 && initial.css > 0, 'requires a production build and nonempty asset timings');
 
-      await send('表格');
+      // Emit a tall answer as plain text before the first dynamic renderer
+      // resolves. Formatting its rows later must keep the last one in view.
+      const viewport = page.locator('[data-message-list]');
+      const distance = () => viewport.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+      const paint = () => page.evaluate(() => new Promise<void>(done =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      await page.route(origin + '/assets/*.js', async route => {
+        await gate;
+        return route.continue();
+      }, { times: 1 });
+      const pending = page.waitForRequest(origin + '/assets/*.js');
+      try {
+        await send('表格');
+        await pending;
+        await page.locator('[data-composer-mode="prompt"]').waitFor();
+        await paint();
+        assert.ok(await viewport.evaluate(el => el.scrollHeight > el.clientHeight * 1.5));
+        assert.ok(await distance() < 48, 'the last plain-text row should be visible');
+      } finally { release(); }
       await page.locator('[data-final-report] table').getByText('通过').waitFor();
       await page.locator('[data-final-report] [data-file-ref="note.txt"]').waitFor();
       await page.locator('[data-composer-mode="prompt"]').waitFor();
+      await paint();
+      const formattedDistance = await distance();
+      assert.ok(formattedDistance < 48, 'rich content pushed the bottom away by ' + formattedDistance + 'px');
       const markdown = await measure();
       assert.ok(markdown.js > 0, 'empty conversations must not load the Markdown renderer');
+      await viewport.evaluate(el => { el.scrollTop = 0; });
+      const bottom = page.getByRole('button', { name: '回到底部' });
+      await bottom.waitFor();
       await send('公式围栏');
       const formula = page.locator('[data-final-report] .katex');
       await formula.first().waitFor();
       assert.match(await formula.first().evaluate(element => getComputedStyle(element).fontFamily), /KaTeX_Main/);
       await page.locator('[data-composer-mode="prompt"]').waitFor();
+      await paint();
+      assert.equal(await viewport.evaluate(el => el.scrollTop), 0, 'reading history should suspend automatic scrolling');
+      await bottom.click();
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-message-list]');
+        return el && el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+      });
       const math = await measure();
       assert.ok(math.js > 0 && math.css > 0, 'ordinary Markdown must not load KaTeX or its stylesheet');
       await send('行内和块级公式');
@@ -143,7 +177,7 @@ try {
       assert.deepEqual(errors, []);
       console.log(JSON.stringify({
         initial, markdown, math, code, workbench, settings,
-        fallbackAnswers: await raw.count(), realModelCalls: 0,
+        formattedDistance, fallbackAnswers: await raw.count(), realModelCalls: 0,
       }));
     } finally { await browser.close(); }
   } finally { await app.close(); }

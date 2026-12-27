@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   ChevronLeft,
@@ -52,6 +52,7 @@ import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { beginRestore, STALE_RESTORE, type RestoreIntent } from '../../stores/checkpoint-restore.ts';
 import { CheckpointRestoreDialog } from '../CheckpointRestoreDialog.tsx';
 import {
+  branchPrompt,
   groupMessagesIntoTurns,
   type ConversationTurn,
   type ProcessStep,
@@ -541,7 +542,7 @@ function TurnView({
   readonly onOpenFile?: (relPath: string, line?: number | null) => void;
   readonly onOpenSkill?: (skillName: string) => void;
   readonly onRequestRewind: (rewind: TurnRewindInfo, startIndex: number) => void;
-  readonly onEditResend?: (startIndex: number, nextPrompt: string) => Promise<void>;
+  readonly onEditResend?: (startIndex: number, nextPrompt: string) => Promise<boolean>;
   readonly onRegenerate?: (startIndex: number, originalPrompt: string) => Promise<void>;
   readonly onForkHere?: (messageCount: number) => Promise<void>;
 }) {
@@ -559,14 +560,19 @@ function TurnView({
     (b): b is Extract<NonNullable<typeof turn.userMessage>['contentBlocks'] extends readonly (infer U)[] | undefined ? U : never, { type: 'image' }> => b.type === 'image',
   );
   const turnEndCount = turn.endIndex;
+  const branch = useMemo(() => turn.userMessage ? branchPrompt(turn.userMessage) : null, [turn.userMessage]);
+  const edit = () => {
+    if (!branch || dagBusy || isBusy) return;
+    setEditDraft(branch.text);
+    setEditing(true);
+  };
 
   const submitEdit = async () => {
     const trimmed = editDraft.trim();
-    if (!trimmed || !onEditResend || dagBusy) return;
+    if (!trimmed || !onEditResend || dagBusy || isBusy) return;
     setDagBusy(true);
     try {
-      await onEditResend(turn.startIndex, trimmed);
-      setEditing(false);
+      if (await onEditResend(turn.startIndex, trimmed)) setEditing(false);
     } finally {
       setDagBusy(false);
     }
@@ -579,17 +585,25 @@ function TurnView({
         <div className="group/msg flex flex-col items-end gap-1" data-message-role="user">
           {editing ? (
             <div className="w-full max-w-[85%] rounded-[12px] border border-[var(--hh-border-focus)] bg-[var(--hh-bg-surface)] p-2.5 space-y-2">
+              {branch?.review && (
+                <p data-resend-attachment-note className="text-[12px] text-[var(--hh-text-secondary)]">
+                  原会话的附件不会随消息发送。请核对下方文字。如需附件，请先在前一轮分叉，再到新会话上传。
+                </p>
+              )}
               <textarea
+                disabled={dagBusy}
                 autoFocus
                 rows={3}
                 data-edit-resend-input
                 value={editDraft}
                 onChange={e => setEditDraft(e.target.value)}
                 onKeyDown={e => {
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !isImeComposing(e)) {
+                  if (e.repeat || isImeComposing(e)) return;
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                     e.preventDefault();
+                    e.stopPropagation();
                     void submitEdit();
-                  } else if (e.key === 'Escape') {
+                  } else if (e.key === 'Escape' && !dagBusy) {
                     setEditing(false);
                   }
                 }}
@@ -598,9 +612,9 @@ function TurnView({
               <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--hh-text-tertiary)]">
                 <span>将从此轮创建新分支并重新发送（原分支保留）</span>
                 <div className="flex items-center gap-1.5">
-                  <Button size="xs" variant="ghost" onClick={() => setEditing(false)}>取消</Button>
-                  <Button size="xs" variant="primary" disabled={dagBusy || !editDraft.trim()} onClick={() => { void submitEdit(); }}>
-                    {dagBusy ? '发送中…' : '保存并重发'}
+                  <Button size="xs" variant="ghost" disabled={dagBusy} onClick={() => setEditing(false)}>取消</Button>
+                  <Button size="xs" variant="primary" disabled={dagBusy || isBusy || !editDraft.trim()} onClick={() => { void submitEdit(); }}>
+                    {dagBusy ? '发送中…' : branch?.review ? '仅重发文字' : '保存并重发'}
                   </Button>
                 </div>
               </div>
@@ -625,10 +639,8 @@ function TurnView({
                 <button
                   type="button"
                   data-turn-edit
-                  onClick={() => {
-                    setEditDraft(turn.userMessage!.content);
-                    setEditing(true);
-                  }}
+                  disabled={dagBusy}
+                  onClick={edit}
                   title="编辑此消息并从新分支重新发送"
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] opacity-0 group-hover/msg:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                 >
@@ -699,23 +711,27 @@ function TurnView({
               {finalMsg?.content && (
                 <CopyMessageButton content={finalMsg.content} alwaysVisible />
               )}
-              {onRegenerate && turn.userMessage && !isBusy && (
+              {onRegenerate && branch && !isBusy && !editing && (
                 <button
                   type="button"
                   data-turn-regenerate
                   disabled={dagBusy}
                   onClick={() => {
+                    if (branch.review) {
+                      edit();
+                      return;
+                    }
                     setDagBusy(true);
-                    void onRegenerate(turn.startIndex, turn.userMessage!.content).finally(() => setDagBusy(false));
+                    void onRegenerate(turn.startIndex, branch.text).finally(() => setDagBusy(false));
                   }}
-                  title="从此轮创建分支重新生成回答"
+                  title={branch.review ? '原会话的附件不会随消息发送，请先核对文字' : '从此轮创建分支重新生成回答'}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer disabled:opacity-40"
                 >
                   <RefreshCw className="w-3 h-3" />
-                  <span>重新生成</span>
+                  <span>{branch.review ? '核对后重发' : '重新生成'}</span>
                 </button>
               )}
-              {onForkHere && !isBusy && (
+              {onForkHere && !isBusy && !editing && (
                 <button
                   type="button"
                   data-turn-fork
@@ -975,8 +991,6 @@ function StreamingTurnLeaf({
   knownSkills,
   onOpenFile,
   onOpenSkill,
-  stickBottomRef,
-  bottomRef,
 }: {
   readonly activity: SessionActivity;
   readonly hasPendingQuestion: boolean;
@@ -984,8 +998,6 @@ function StreamingTurnLeaf({
   readonly knownSkills: ReadonlySet<string>;
   readonly onOpenFile?: (relPath: string, line?: number | null) => void;
   readonly onOpenSkill?: (skillName: string) => void;
-  readonly stickBottomRef: React.MutableRefObject<boolean>;
-  readonly bottomRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const streamingContent = useSessionsStore(s => s.streamingContent);
   const streamingReasoning = useSessionsStore(s => s.streamingReasoning);
@@ -1006,12 +1018,6 @@ function StreamingTurnLeaf({
         subcalls: entry.subcalls,
       }));
   }, [activity, liveTools, attachedToolIds]);
-
-  useEffect(() => {
-    if (stickBottomRef.current && (streamingContent || streamingReasoning || orphanLiveNodes.length > 0)) {
-      bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-    }
-  }, [streamingContent, streamingReasoning, orphanLiveNodes.length, stickBottomRef, bottomRef]);
 
   if (!streamingReasoning && !streamingContent && orphanLiveNodes.length === 0 && !isRunning) {
     return null;
@@ -1093,9 +1099,10 @@ export function MessageList({
   const liveTools = useSessionsStore(s => s.liveTools);
   const messageRunIds = useSessionsStore(s => s.messageRunIds);
   const rewindToTurn = useSessionsStore(s => s.rewindToTurn);
+  const cursor = useSessionsStore(s => s.activity.kind === 'idle' ? s.lastSeq : null);
   const knownSkills = useMemo(() => new Set(sessionSkills), [sessionSkills]);
 
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
@@ -1117,11 +1124,28 @@ export function MessageList({
     observability,
   }), [messages, messageRunIds, checkpoint, stageCheckpoints, liveTools, observability]);
 
-  useEffect(() => {
-    if (stickBottomRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-    }
-  }, [messages.length]);
+  useLayoutEffect(() => {
+    const viewport = containerRef.current;
+    const content = contentRef.current;
+    if (!viewport || !content) return;
+    // Stream tokens can leave the layout unchanged. Conversely, deferred
+    // Markdown, images and the composer can resize it with no new tokens.
+    // Observe both boxes and only move the conversation's own viewport.
+    const follow = () => {
+      if (stickBottomRef.current) {
+        viewport.scrollTop = viewport.scrollHeight;
+      } else {
+        const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+        stickBottomRef.current = distance < 96;
+        setShowScrollBtn(distance > 180);
+      }
+    };
+    const observer = new ResizeObserver(follow);
+    observer.observe(content);
+    observer.observe(viewport);
+    follow();
+    return () => observer.disconnect();
+  }, [sessionId]);
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -1134,7 +1158,8 @@ export function MessageList({
   const scrollToBottom = () => {
     stickBottomRef.current = true;
     setShowScrollBtn(false);
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const viewport = containerRef.current;
+    viewport?.scrollTo({ top: viewport.scrollHeight, behavior: 'smooth' });
   };
 
   const openRewindModal = useCallback((target: TurnRewindInfo, startIndex: number) => {
@@ -1147,32 +1172,42 @@ export function MessageList({
     else toast.error(STALE_RESTORE);
   }, [sessionId, messageRunIds]);
 
+  const branch = useCallback((messageCount: number, newPrompt?: string) => {
+    if (!sessionId || cursor === null) throw new Error('请等待会话空闲后重新确认分支位置。');
+    return rewindToTurn({
+      sessionId, messageCount, expectedLastSeq: cursor,
+      ...(newPrompt === undefined ? {} : { newPrompt }),
+    });
+  }, [sessionId, cursor, rewindToTurn]);
+
   const handleEditResend = useCallback(async (startIndex: number, nextPrompt: string) => {
     try {
-      await rewindToTurn({ messageCount: startIndex, newPrompt: nextPrompt });
+      await branch(startIndex, nextPrompt);
       toast.success('已创建新分支并重新发送');
+      return true;
     } catch (err) {
       toast.error(describeError(err));
+      return false;
     }
-  }, [rewindToTurn]);
+  }, [branch]);
 
   const handleRegenerate = useCallback(async (startIndex: number, originalPrompt: string) => {
     try {
-      await rewindToTurn({ messageCount: startIndex, newPrompt: originalPrompt });
+      await branch(startIndex, originalPrompt);
       toast.success('已创建新分支重新生成');
     } catch (err) {
       toast.error(describeError(err));
     }
-  }, [rewindToTurn]);
+  }, [branch]);
 
   const handleForkHere = useCallback(async (messageCount: number) => {
     try {
-      await rewindToTurn({ messageCount });
+      await branch(messageCount);
       toast.success('已从此位置分叉出新分支');
     } catch (err) {
       toast.error(describeError(err));
     }
-  }, [rewindToTurn]);
+  }, [branch]);
 
   const isRunning = activity.kind === 'run';
   const isBusy = activity.kind !== 'idle';
@@ -1190,7 +1225,7 @@ export function MessageList({
         data-message-list
         className="flex-1 overflow-y-auto px-4 sm:px-6 py-5"
       >
-        <div className={clsx('mx-auto w-full max-w-[800px]', density === 'compact' ? 'space-y-4' : 'space-y-6')}>
+        <div ref={contentRef} className={clsx('mx-auto w-full max-w-[800px]', density === 'compact' ? 'space-y-4' : 'space-y-6')}>
           {/* Zero-Session Welcome State */}
           {!sessionId && !loadingSession && (
             <div className="pt-24 pb-8 flex flex-col items-center text-center hh-animate-in">
@@ -1314,8 +1349,6 @@ export function MessageList({
             knownSkills={knownSkills}
             onOpenFile={sessionId ? handleOpenFile : undefined}
             onOpenSkill={handleOpenSkill}
-            stickBottomRef={stickBottomRef}
-            bottomRef={bottomRef}
           />
 
           {/* Inline Session Deliverables */}
@@ -1374,7 +1407,7 @@ export function MessageList({
             </div>
           )}
 
-          <div ref={bottomRef} className="h-2" />
+          <div className="h-2" />
         </div>
       </div>
 

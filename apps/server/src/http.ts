@@ -70,6 +70,7 @@ const Steer = Submit.extend({ runId: Id, attachments: z.array(Id).max(0).optiona
 const Fork = z.object({ title: z.string().max(200).optional(), messageCount: z.number().int().nonnegative().optional(), worktree: z.boolean().optional() }).strict();
 const RewindBody = z.object({
   messageCount: z.number().int().min(0),
+  expectedLastSeq: EventCursor.optional(),
   newPrompt: z.string().max(200_000).optional(),
   requestId: Id.optional(),
   attachments: z.array(Id).max(20).optional(),
@@ -463,6 +464,7 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     return service.rewindSession({
       sessionId,
       messageCount: body.messageCount,
+      ...(body.expectedLastSeq === undefined ? {} : { expectedLastSeq: body.expectedLastSeq }),
       ...(body.newPrompt === undefined ? {} : { newPrompt: body.newPrompt }),
       ...(body.requestId === undefined ? {} : { requestId: body.requestId }),
       ...(body.attachments === undefined ? {} : { attachments: body.attachments }),

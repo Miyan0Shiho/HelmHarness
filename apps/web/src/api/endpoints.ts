@@ -165,6 +165,7 @@ export const rewindSession = (
   sessionId: string,
   body: {
     messageCount: number;
+    expectedLastSeq?: number;
     newPrompt?: string;
     requestId?: string;
     attachments?: readonly string[];

@@ -502,8 +502,14 @@ test('permission review reports failed reads and revocation only targets a still
 
 test('a completed branch operation cannot steal navigation from a later user choice', async () => {
   await state().selectSession('A');
-  const reply = hold('POST /api/sessions/A/rewind');
-  const pending = state().rewindToTurn({ messageCount: 0 });
+  const input = { sessionId: 'A', expectedLastSeq: state().lastSeq, messageCount: 0 };
+  await assert.rejects(state().rewindToTurn({ ...input, sessionId: 'B' }), /会话/);
+  await assert.rejects(state().rewindToTurn({ ...input, expectedLastSeq: input.expectedLastSeq + 1 }), /历史/);
+  const path = 'POST /api/sessions/A/rewind';
+  assert.ok(!requests.includes(path));
+  const reply = hold(path);
+  const pending = state().rewindToTurn(input);
+  assert.deepEqual(payloads.get(path), { messageCount: 0, expectedLastSeq: input.expectedLastSeq });
   await state().selectSession('B');
   reply(json({ session: snapshot('branch').session }));
   await pending;

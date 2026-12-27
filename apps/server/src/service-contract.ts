@@ -144,6 +144,7 @@ export interface SessionBranchNode {
 export interface RewindSessionInput {
   readonly sessionId: string;
   readonly messageCount: number;
+  readonly expectedLastSeq?: number;
   readonly newPrompt?: string;
   readonly requestId?: string;
   readonly attachments?: readonly string[];

@@ -220,6 +220,8 @@ interface SessionsState {
   createSessionGoal: (objective: string, maxRounds?: number) => Promise<void>;
   cancelSessionGoal: (goalId: string, reason?: string) => Promise<void>;
   rewindToTurn: (input: {
+    sessionId: string;
+    expectedLastSeq: number;
     messageCount: number;
     newPrompt?: string;
     attachments?: readonly string[];
@@ -1092,9 +1094,12 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       await changeResource('goal', id, () => controlGoal(id, { action: 'cancel', goalId, ...(reason ? { reason } : {}) }));
     },
 
-    async rewindToTurn(input) {
-      const id = get().activeSessionId;
-      if (!id) throw new Error('当前没有活动会话。');
+    async rewindToTurn({ sessionId: id, ...input }) {
+      const selected = get();
+      if (selected.activeSessionId !== id || selected.activity.kind !== 'idle'
+        || selected.lastSeq !== input.expectedLastSeq) {
+        throw new Error('会话或历史已变化，请重新确认分支位置。');
+      }
       const current = watchSelection(id);
       const res = await rewindSession(id, input);
       await get().loadSessions(false);
