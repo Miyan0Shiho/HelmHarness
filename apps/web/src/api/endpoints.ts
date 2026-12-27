@@ -4,6 +4,7 @@ import type {
   ApprovalResolutionAction,
   AvailableModelsView,
   BrowserView,
+  BrowserActionResponse,
   DesktopManagerView,
   DesktopSessionView,
   FileCapabilitiesView,
@@ -355,7 +356,7 @@ export const fetchTraceBundle = (input: Pick<TraceQuery, 'sessionId' | 'runId' |
 export const fetchBrowser = (sessionId: string, signal?: AbortSignal) =>
   apiRequest<BrowserView>(`/api/sessions/${enc(sessionId)}/browser`, { signal });
 export const sendBrowserAction = (sessionId: string, action: Record<string, unknown>) =>
-  apiRequest<{ accepted: boolean; view: BrowserView; error?: { code: string; message: string } }>(
+  apiRequest<BrowserActionResponse>(
     `/api/sessions/${enc(sessionId)}/browser/actions`,
     { method: 'POST', body: action },
   );
