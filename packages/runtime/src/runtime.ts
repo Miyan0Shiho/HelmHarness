@@ -890,6 +890,9 @@ export class AgentRuntime {
         },
         { step, budget, reportOnly, scoped: checked.scoped },
       );
+      // A correction superseded an attempted call during retry backoff.
+      // Rebuild instructions, permissions and context as a new model step.
+      if (turn === null) continue;
       if (!reportOnly) this.calibration?.record(run.sessionId, checked.identity, history.length, turn.message, turn.callId,
         checked.raw, checked.tailTokens, turn.actual, checked.transientTokens);
       history.push(turn.message);
@@ -1373,15 +1376,17 @@ export class AgentRuntime {
     run: ActiveRun,
     request: ProviderRequest,
     telemetry: { readonly step: number; readonly budget: ContextBudget; readonly reportOnly: boolean; readonly scoped: boolean },
-  ): Promise<{ readonly message: AssistantMessage; readonly callId: string; readonly actual: number | null }> {
+  ): Promise<{ readonly message: AssistantMessage; readonly callId: string; readonly actual: number | null } | null> {
     const modelCallId = randomUUID();
     run.currentCallId = modelCallId;
     for (let attempt = 0; ; attempt += 1) {
+      if (run.stopRequested || run.abort.signal.aborted) throw new RuntimeError('INTERNAL', 'Run cancelled');
+      if (attempt > 0 && this.hasPendingSteering(run)) return null;
       const startedAt = this.clock.now();
       let terminal: AssistantMessage | null = null;
       let usage: import('./domain/messages.js').TokenUsage | null = null;
       let inconsistent = false;
-      let emittedOutput = false;
+      let responseStarted = false;
       const iterator = observeModel(this.diagnostics, {
         sessionId: run.sessionId, runId: run.runId, step: telemetry.step, purpose: 'answer',
         modelCallId, attemptIndex: attempt, reserve: telemetry.budget.availableInputTokens,
@@ -1396,10 +1401,15 @@ export class AgentRuntime {
           }
           if (next.done) break;
           const event = next.value;
+          if (terminal !== null) {
+            throw new ProviderError('provider_protocol', 'Provider emitted an event after its terminal turn');
+          }
+          // An adapter may emit usage or a complete turn without any prior
+          // deltas. Even an error while draining that stream cannot undo it.
+          responseStarted = true;
           switch (event.type) {
             case 'content':
               if (event.delta.length > 0) {
-                emittedOutput = true;
                 await this.appendRunEvent(run, {
                   ...this.runEventBase(run),
                   type: 'assistant.delta',
@@ -1410,7 +1420,6 @@ export class AgentRuntime {
               break;
             case 'reasoning':
               if (event.delta.length > 0) {
-                emittedOutput = true;
                 await this.appendRunEvent(run, {
                   ...this.runEventBase(run),
                   type: 'assistant.delta',
@@ -1420,16 +1429,12 @@ export class AgentRuntime {
               }
               break;
             case 'tool_call_delta':
-              emittedOutput = true;
               break;
             case 'usage':
               if (usage && !promptReportsAgree(usage, event.usage)) inconsistent = true;
               usage = event.usage;
               break;
             case 'turn':
-              if (terminal !== null) {
-                throw new ProviderError('provider_protocol', 'Provider emitted more than one terminal turn');
-              }
               terminal = assertAssistantMessage(event.message);
               if (event.usage !== null) {
                 if (usage && !promptReportsAgree(usage, event.usage)) inconsistent = true;
@@ -1441,13 +1446,14 @@ export class AgentRuntime {
       } catch (error) {
         await iterator.return?.().catch(() => undefined);
         // A later attempt could fall outside a short-lived source grant.
-        const canRetry = !telemetry.scoped && !telemetry.reportOnly && !emittedOutput
+        const canRetry = !telemetry.scoped && !telemetry.reportOnly && !responseStarted
           && !run.stopRequested
           && !run.abort.signal.aborted
           && attempt < this.config.maxProviderRetries
           && error instanceof ProviderError
           && error.retriable;
         if (canRetry) {
+          if (this.hasPendingSteering(run)) return null;
           const baseDelay = Math.min(8_000, 400 * (2 ** attempt));
           const jitter = Math.floor(Math.random() * 250);
           const delayMs = baseDelay + jitter;
@@ -1460,9 +1466,6 @@ export class AgentRuntime {
             reason: error.message,
           });
           await sleepWithAbort(delayMs, run.abort.signal);
-          if (run.stopRequested || run.abort.signal.aborted) {
-            throw new RuntimeError('INTERNAL', 'Run cancelled');
-          }
           continue;
         }
         throw error;
@@ -2275,10 +2278,10 @@ export class AgentRuntime {
       },
       signal,
     )) {
+      if (terminal !== null) {
+        throw new ProviderError('provider_protocol', 'Summary provider emitted an event after its terminal turn');
+      }
       if (event.type === 'turn') {
-        if (terminal !== null) {
-          throw new ProviderError('provider_protocol', 'Summary provider emitted two terminal turns');
-        }
         terminal = assertAssistantMessage(event.message);
       }
     }

@@ -278,6 +278,7 @@ async function* stream(
   }
   try {
     for await (const event of provider.stream(request, { signal, observer: transport })) {
+      if (terminals > 0 && event.type !== 'turn') issue ??= 'after_finish';
       switch (event.type) {
         case 'content':
           contentChars += event.delta.length;

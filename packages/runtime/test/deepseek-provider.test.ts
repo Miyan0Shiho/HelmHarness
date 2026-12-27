@@ -295,6 +295,20 @@ describe('DeepSeek Chat Completions adapter', () => {
     });
   });
 
+  it('never splices a tool name from one alternative with arguments from another', async () => {
+    const continuation = toolDeltaChunk(0, { arguments: '{"path":"other.txt"}' });
+    const choices = continuation['choices'] as Array<{ index: number }>;
+    choices[0]!.index = 1;
+    fixture.enqueue({
+      chunks: [
+        toolDeltaChunk(0, { id: 'call_9', name: 'write_file', arguments: '' }),
+        continuation,
+        finishChunk('tool_calls'),
+      ],
+    });
+    await expect(collect(provider(), request())).rejects.toMatchObject({ code: 'provider_protocol' });
+  });
+
   it('replays reasoning_content for every previous assistant turn when tools are present', async () => {
     fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
     await collect(provider(), request());

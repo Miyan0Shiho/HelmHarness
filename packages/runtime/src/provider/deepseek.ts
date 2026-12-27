@@ -142,10 +142,12 @@ const ToolCallDeltaSchema = z
  */
 const ChunkSchema = z
   .object({
+    // We ask for a single completion. Additional alternatives cannot share a
+    // tool accumulator, even when they arrive one at a time on different frames.
     choices: z.array(
       z
         .object({
-          index: z.number().int().nonnegative(),
+          index: z.literal(0),
           delta: z
             .object({
               content: z.string().nullish(),
@@ -156,7 +158,7 @@ const ChunkSchema = z
           finish_reason: z.string().nullish(),
         })
         .loose(),
-    ),
+    ).max(1),
     usage: UsageSchema.nullish(),
   })
   .loose();

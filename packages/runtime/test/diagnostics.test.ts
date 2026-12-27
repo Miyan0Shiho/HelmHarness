@@ -157,6 +157,17 @@ describe('tool observer time is included in post-processing', () => {
 });
 
 describe('per-attempt trace contract', () => {
+  it('keeps usage provisional when the adapter emits another delta after its terminal turn', async () => {
+    const cap = await run({ id: 'synthetic', async *stream() {
+      yield { type: 'turn', message: {
+        role: 'assistant', finishReason: 'stop', content: 'ok', reasoning: '', toolCalls: [],
+      }, usage: { promptTokens: 10, completionTokens: 3, totalTokens: 13 } };
+      yield { type: 'content', delta: 'late' };
+    } });
+    expect(cap.last()).toMatchObject({ issue: 'after_finish', validTerminal: false,
+      usageState: 'provisional', usage: { totalTokens: 13 }, output: null });
+  });
+
   it.each([
     { label: 'stop', frames: normal, issue: null, finish: 'stop', state: 'settled', total: 123 },
     { label: 'length', frames: [contentChunk('half'), finishChunk('length'), usageChunk(100, 23)],
@@ -174,6 +185,13 @@ describe('per-attempt trace contract', () => {
       finish: 'stop', state: 'conflicting', total: null },
     { label: 'late frame', frames: [...normal, contentChunk('late')], issue: 'after_finish',
       finish: 'stop', state: 'provisional', total: 123 },
+    { label: 'unexpected alternative', frames: [{ choices: [
+      { index: 1, delta: { content: 'alternative' }, finish_reason: 'stop' },
+    ] }], issue: 'invalid_frame', finish: null, state: 'missing', total: null },
+    { label: 'ambiguous choices', frames: [{ choices: [
+      { index: 0, delta: { content: 'first' }, finish_reason: 'stop' },
+      { index: 1, delta: { content: 'second' }, finish_reason: 'stop' },
+    ] }], issue: 'invalid_frame', finish: null, state: 'missing', total: null },
   ])('$label', async ({ frames, issue, finish, state, total }) => {
     const cap = await run(fake(async () => response(...frames)));
     expect(cap.failed).toBe(issue !== null);
