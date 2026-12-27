@@ -896,6 +896,10 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     const proof = sources.requests.find(matchesBudget) ?? sources.unconfirmed?.find(matchesBudget);
     if (!proof) return el(head, p('当前游标内缺少匹配的私密输入或已确认的传输与终态。'));
     const checked = proof.items.filter(item => item.queryMatches).length;
+    const extra = proof.extraUserGroup;
+    if (extra) head.append(row(tag('额外保留一组用户词匹配'), '原有 ' + extra.start + ' 行，补入 '
+      + (proof.items.length - extra.start) + ' 行，增加 ' + fmt(extra.tokens) + ' 个估算 Token。'
+      + '第 ' + (extra.direct + 1) + ' 项可回指当前用户输入。'));
     const missing = proof.items.filter(item => item.trigger?.state === 'absent').length;
     const failed = proof.unconfirmed;
     if (failed) head.append(row(tag('仅核对本机转交 · 未核销','amber'), link(failed.wire),

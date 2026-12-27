@@ -511,6 +511,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const runtime = createRuntime({
       ...(evidence ? { readEvidence: { index: evidence.index, ...(evidence.phrases === false ? { phrases: false } : {}),
         ...(evidence.handoffReads === false ? { handoffReads: false } : {}),
+        ...(evidence.allowExtraUserGroup === true ? { allowExtraUserGroup: true } : {}),
         authorize(source) {
           if (source.sessionId !== id || !permitted('read_file')
             || (grants && !grants.allows('read_file', source.path))) return false;

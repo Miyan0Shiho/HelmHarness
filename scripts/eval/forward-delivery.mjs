@@ -94,7 +94,9 @@ function supplement({ point, slot, read, text, budgets, evidence, events, journa
   const proof = one(evidence.requests, r => r.q === q.q && r.seq === slot.budget);
   if (!proof?.full || proof.boundary !== 'forwarded' || proof.end !== record.end
     || proof.wire !== q.wire || proof.position !== slot.position || proof.replay !== record.replay
-    || ev?.state !== 'lines' || !anchor || !ev.items?.length || ev.items.length > 24
+    || ev?.state !== 'lines' || !anchor || !ev.items?.length || ev.items.length > 32
+    || (ev.items.length > 24 && (!proof.extraUserGroup || proof.extraUserGroup.start !== ev.extraUserGroup?.start
+      || proof.extraUserGroup.tokens !== ev.extraUserGroup?.tokens))
     || proof.items?.length !== ev.items.length || !(read.action.observedAt < budget.seq && budget.seq < q.seq)
     || anchor.position !== slot.history || journal[slot.history]?.traceSeq !== slot.source
     || anchor.base !== read.action.content || slot.base !== anchor.base || anchor.projected !== slot.version

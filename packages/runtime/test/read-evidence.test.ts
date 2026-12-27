@@ -265,6 +265,98 @@ describe('authorized history lookup after compaction', () => {
     ]);
   });
 
+  it('can append one whole user group after the ordinary selection without losing a later small match', () => {
+    const w = create();
+    const ids = Array.from({length:23},(_,i)=>'K-'+i);
+    w.append('earlier',ids.join('\n')+'\nrule.txt old\nrule.txt amended\nKeeper\nAdditional first\nAdditional second');
+    const at = w.user('rule.txt Keeper Additional');
+    w.append('visible',ids.join(' '));
+    const off = w.input(at);
+    const on = {...off,evidence:{...off.evidence!,allowExtraUserGroup:true}};
+    const baseline = recallEvidence(off)!;
+    const r = recallEvidence(on)!;
+    expect(baseline.items).toHaveLength(24);
+    expect(baseline.items.at(-1)?.text).toBe('Keeper');
+    expect(baseline.extraUserGroup).toBeUndefined();
+    expect(r.items.slice(0,24)).toEqual(baseline.items);
+    expect(r.items.slice(24).map(h=>h.text)).toEqual(['rule.txt old','rule.txt amended']);
+    expect(r.anchor?.projected.content.startsWith(baseline.anchor!.projected.content)).toBe(true);
+    expect(r.extraUserGroup).toEqual({start:24,tokens:r.tokens-baseline.tokens});
+    expect(r.omitted).toBe(baseline.omitted-1);
+    expect(r.tokens).toBeGreaterThan(baseline.tokens);
+    expect(r.tokens).toBeLessThanOrEqual(r.room);
+    // Keep the standard message, even when only part of an extra group would fit.
+    const tight = recallEvidence({...on,room:32+Math.ceil(baseline.tokens/0.8)})!;
+    expect(tight.items).toEqual(baseline.items);
+    expect(tight.extraUserGroup).toBeUndefined();
+    expect(tight.skipped?.some(s=>s.reason==='token_budget'&&s.explicit>0)).toBe(true);
+    w.known.delete('earlier');
+    expect(recallEvidence(on)?.items).toEqual([]);
+  });
+
+  it('does not extend location lists, file-only groups or conflicts beyond the extended bound', () => {
+    const ids = Array.from({length:25},(_,i)=>'K-'+i);
+    for (const [count,extra] of [[8,true],[9,false],[17,false]] as const) {
+      const w = create();
+      w.append('earlier',ids.join('\n')+'\n'+'policy current\n'.repeat(count));
+      const at = w.user('policy');
+      w.append('visible',ids.join(' '));
+      const input = w.input(at);
+      const r = recallEvidence({...input,evidence:{...input.evidence!,allowExtraUserGroup:true}})!;
+      expect(r.items).toHaveLength(extra?32:24);
+      expect(!!r.extraUserGroup).toBe(extra);
+      expect(r.items.some(h=>h.text==='K-24')).toBe(false);
+      expect(r.skipped?.some(s=>s.reason===(count===17?'term_limit':'remaining_lines'))).toBe(true);
+    }
+    const w = create();
+    w.append('earlier',ids.join('\n')+'\npolicy');
+    const at = w.user(ids.join(' ')+' policy');
+    const input = w.input(at);
+    expect(recallEvidence({...input,evidence:{...input.evidence!,allowExtraUserGroup:true}}))
+      .toEqual(recallEvidence(input));
+  });
+
+  it('preserves every ordinary position across a grid of conflicts and budgets', () => {
+    // A real index and disjoint terms give us an independent list of all
+    // matching rows without copying the implementation's ranking logic.
+    const keys = ['Indigo','Cedar','Willow'];
+    let appended = 0, skipped = 0;
+    for (let n = 0; n < 24; n++) {
+      const w = create();
+      const ids = Array.from({length:16+n%15},(_,i)=>'R-'+i);
+      const blocks = keys.map((term,k)=>Array.from({length:1+(n*7+k*3)%18},(_,j)=>term+' '+j));
+      w.append('before.txt',[...ids,...blocks.flat()].join(n%2 ? '\r\n' : '\n'));
+      const at = w.user(keys.join(' '));
+      w.append('now.txt',ids.join(' '));
+      for (const room of [0,250,600,2600]) {
+        const input = w.input(at,{room});
+        const ordinary = recallEvidence(input)!;
+        const extra = recallEvidence({...input,evidence:{...input.evidence!,allowExtraUserGroup:true}})!;
+        expect(extra.state).toBe(ordinary.state);
+        expect(extra.items.slice(0,ordinary.items.length)).toEqual(ordinary.items);
+        expect(extra.tokens).toBeLessThanOrEqual(extra.room);
+        expect(extra.items.length).toBeLessThanOrEqual(32);
+        if (extra.extraUserGroup) {
+          appended++;
+          const from = extra.extraUserGroup.start;
+          expect(from).toBe(ordinary.items.length);
+          const tail = extra.items.slice(from);
+          expect(tail.every(h=>h.query===at)).toBe(true);
+          expect(blocks).toContainEqual(tail.map(h=>h.text));
+          expect(extra.items.length).toBeGreaterThan(24);
+          expect(extra.omitted).toBe(ordinary.omitted-1);
+          expect(extra.tokens).toBe(ordinary.tokens+extra.extraUserGroup.tokens);
+        } else {
+          skipped++;
+          expect(extra.items).toEqual(ordinary.items);
+          expect(extra.tokens).toBe(ordinary.tokens);
+        }
+      }
+    }
+    expect(appended).toBeGreaterThan(0);
+    expect(skipped).toBeGreaterThan(0);
+  });
+
   it('keeps unrelated matches separate when the only link occurs inside one hidden document', () => {
     const w = create();
     w.append('old.txt','A-11 first\n'.repeat(16));

@@ -12,6 +12,8 @@ export interface ReadEvidence {
   readonly index: ReadIndex;
   /** Disable unsegmented-script matching only to reproduce an earlier projection. */
   readonly phrases?: boolean;
+  /** Try one more whole group matching this user after the ordinary excerpt is fixed. */
+  readonly allowExtraUserGroup?: boolean;
   /** Suppress the current-request read history in a closed step for historical playback. */
   readonly handoffReads?: boolean;
   /** Synchronous and deny by default. Must check current session, version and effective permissions. */

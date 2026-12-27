@@ -242,6 +242,7 @@ export async function runStudy(plan, directory, gate) {
         ...(index ? { readEvidence: { index,
           // Earlier study templates only match intact identifiers. Reopen at the treatment boundary.
           handoffReads: plan.handoffReads === true,
+          allowExtraUserGroup: plan.allowExtraUserGroup === true,
           phrases: plan.phrasesFromPhase != null && phase >= plan.phrasesFromPhase,
           authorize(source) {
             return source.sessionId === sessionId && original.has(source.path) && !plan.outputs.includes(source.path)

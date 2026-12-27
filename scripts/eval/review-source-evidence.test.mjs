@@ -19,6 +19,7 @@ async function exercise(t, contextEvidence, follow = 'Look at the supplement.', 
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const out = join(root, 'study');
   const plan = { ...corePlan(), id: 'recall', contextEvidence, maxRequests, captureToolIds: true,
+    allowExtraUserGroup: sources.extra === true,
     markers: ['W-712', 'init.txt', 'supplement.txt', 'new.txt'],
     files: { 'init.txt': sources.first ?? 'unrelated record\n'.repeat(60) + expected + '\n' },
     stages: [{ text: 'Read the first record.', writes: [], compact: true, reopen: true },
@@ -206,6 +207,40 @@ test('trace explains a full list without exposing omitted text or changing the d
   assert.doesNotMatch(final.body.messages.at(-1).content,/Scope|PRIOR|CURRENT|remaining_lines/);
   const v = localSourceEvidence(rows,report,data.events);
   assert.equal(v.requests.at(-1).items.filter(h=>h.lineMatches&&h.queryMatches).length,24);
+});
+
+test('an extended excerpt needs evidence of its boundary and a direct user hit in the suffix', async t => {
+  const ids = Array.from({length:24},(_,i)=>'Z-'+i);
+  const { report,rows,data,final } = await exercise(t,'recover','Check policy',false,8,{
+    first:ids.join('\n')+'\npolicy first\npolicy revised\n',
+    second:ids.join(' '),extra:true,
+  });
+  const ev = report.budgets.at(-1).readEvidence;
+  assert.equal(ev.items.length,26);
+  assert.equal(ev.extraUserGroup.start,24);
+  assert(ev.extraUserGroup.tokens>0 && ev.tokens<=ev.room);
+  assert.match(final.body.messages.at(-1).content,/policy first[\s\S]+policy revised/);
+  assert.doesNotMatch(JSON.stringify(ev),/policy|Z-\d|init\.txt/);
+  const readProof = (r,events) => localSourceEvidence(rows,r,events).requests.find(p=>p.q===report.requests.at(-1).q);
+  const v = readProof(report,data.events);
+  assert.equal(v.items.length,26);
+  assert.equal(v.extraUserGroup.direct,24);
+  assert.equal(v.items[24].term,'policy');
+  assert.equal(v.items[25].term,'policy');
+  for (const alter of [
+    e=>{delete e.extraUserGroup;}, e=>{e.extraUserGroup.start=25;},
+    e=>{e.extraUserGroup.tokens=0;}, e=>{e.extraUserGroup.tokens=e.tokens;},
+    e=>{e.items[24].query=e.items[25].query=e.items[0].query;},
+    e=>{e.items[24].queryStart=0;}, e=>{e.items[25].line++;},
+  ]) {
+    const changed=structuredClone(data.events);
+    const f=changed.find(e=>e.traceSeq===report.budgets.at(-1).seq);
+    alter(f.fields.readEvidence);
+    const other=structuredClone(report);
+    other.budgets.at(-1).readEvidence=f.fields.readEvidence;
+    assert(!readProof(other,changed));
+    assert(!readProof(other,data.events));
+  }
 });
 
 test('an oversized implicit expansion records counts without exposing the discarded words', async t => {

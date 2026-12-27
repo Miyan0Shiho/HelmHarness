@@ -41,6 +41,8 @@ export interface Recall {
   readonly omitted: number;
   /** Counts for each attempted pass. No rejected file, row or query text. */
   readonly skipped?: readonly SkippedGroup[];
+  /** Zero-based start of the final group and incremental cost. */
+  readonly extraUserGroup?: { readonly start: number; readonly tokens: number };
   readonly narrowed?: { readonly groups: number; readonly implicitTerms: number };
   readonly items: readonly Hit[];
   readonly guide?: string;
@@ -182,6 +184,7 @@ function queries(user: string, start: number, sources: readonly SourceText[], ph
 
 const maxPerTerm = 16;
 const maxLines = 24;
+const maxExtendedLines = 32;
 function matches(query: readonly Query[], sources: readonly SourceText[], visible: number, start: number) {
   const byTerm = new Map(query.map(q => {
     const numbered = score(q.term) === 4;
@@ -366,6 +369,35 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
         entry.user = { query: start, queryStart: explicit.start, termChars: explicit.term.length };
       }
     }
+    const deferred: { hits: Hit[]; explicit: Query; remaining: number }[] = [];
+    let extraUserGroup: Recall['extraUserGroup'];
+    function include(hits: Hit[], explicit: Query | undefined, extra = false) {
+      const next = new Map(selected);
+      for (const h of hits) {
+        const id = h.position + '/' + h.line;
+        if (!next.has(id)) next.set(id, h);
+      }
+      const limit = extra ? maxExtendedLines : maxLines;
+      if (next.size > limit) {
+        // Preserve the ordinary choice first. A user term must have its
+        // own verifiable hit, not just be present somewhere in the group.
+        if (!extra && full && evidence?.allowExtraUserGroup === true && explicit &&
+            hits.some(h => h.query === start)) {
+          deferred.push({ hits, explicit, remaining: limit - selected.size });
+        } else skip('remaining_lines', next.size - selected.size, limit - selected.size, explicit);
+        return;
+      }
+      if (next.size === selected.size) return;
+      const candidate = (full ? lineIntro : locationIntro) + [...next.values()].map(h => row(h, full)).join('\n');
+      const price = full && original
+        ? estimateTokens(original.content + candidate) - estimateTokens(original.content)
+        : cost(candidate);
+      if (price > room) { skip('token_budget', price, room, explicit); return; }
+      if (extra) extraUserGroup = { start: selected.size, tokens: price - tokens };
+      text = candidate;
+      tokens = price;
+      for (const [id, item] of next) selected.set(id, item);
+    }
     for (const { hits, oversized, explicit } of groups) {
       // Add every matching line for a key together. Never choose a winner
       // by comparing to the old summary or by picking only the latest row.
@@ -373,27 +405,17 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
       if (hits.length > maxLines) { skip('group_limit', hits.length, maxLines, explicit); continue; }
       const long = full && hits.find(h => h.text.length > 512);
       if (long) { skip('line_length', long.text.length, 512, explicit); continue; }
-      const next = new Map(selected);
-      for (const h of hits) {
-        const id = h.position + '/' + h.line;
-        if (!next.has(id)) next.set(id, h);
-      }
-      if (next.size > maxLines) {
-        skip('remaining_lines', next.size - selected.size, maxLines - selected.size, explicit);
-        continue;
-      }
-      if (next.size === selected.size) continue;
-      const candidate = (full ? lineIntro : locationIntro) + [...next.values()].map(h => row(h, full)).join('\n');
-      const price = full && original
-        ? estimateTokens(original.content + candidate) - estimateTokens(original.content)
-        : cost(candidate);
-      if (price > room) { skip('token_budget', price, room, explicit); continue; }
-      text = candidate;
-      tokens = price;
-      for (const [id, item] of next) selected.set(id, item);
+      include(hits, explicit);
+    }
+    // Same room, same carrier, same authorized source set. Never expose
+    // more system locations or relax either of the conflict limits.
+    for (const { hits, explicit, remaining } of deferred) {
+      if (extraUserGroup) skip('remaining_lines', hits.length, remaining, explicit);
+      else include(hits, explicit, true);
     }
     if (!selected.size) continue;
-    const chosen = { ...details(), items: [...selected.values()], room, tokens, omitted };
+    const chosen = { ...details(), items: [...selected.values()], room, tokens, omitted,
+      ...(extraUserGroup ? { extraUserGroup } : {}) };
     if (!full) return { ...chosen, state: 'locations', guide: text };
     if (carrier && original?.role === 'tool') return { ...chosen, state: 'lines',
       anchor: { position: carrier.position, original, projected: { ...original, content: original.content + text } } };

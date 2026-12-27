@@ -80,10 +80,24 @@ export function localSourceEvidence(rows, report, current) {
       if (q?.purpose !== 'answer' || (!block && point?.purpose !== 'answer')
           || !measurement || measurement.kind !== 'context.budget'
           || measurement.runId !== q.run || measurement.step !== q.step || !(b.seq < q.seq)
-          || !Array.isArray(ev.items) || !ev.items.length || ev.items.length > 24
+          || !Array.isArray(ev.items) || !ev.items.length || ev.items.length > 32
           || !valid(measurement.fields.historyCandidates)
           || !(journal[measurement.fields.historyCandidates - 1]?.traceSeq < b.seq)
           || journal[measurement.fields.historyCandidates]?.traceSeq < b.seq) return;
+      // Older attachments and location-only lists are still limited to 24.
+      // A larger excerpt must identify its suffix and a current user hit.
+      const extra = ev.extraUserGroup;
+      let direct;
+      if (extra !== undefined || ev.items.length > 24) {
+        if (!full || !extra || ev.items.length <= 24 || !number(extra.start,25) || !extra.start
+            || ev.items.length - extra.start > 24 || !valid(extra.tokens) || !extra.tokens
+            || !valid(ev.tokens) || !valid(ev.room) || extra.tokens >= ev.tokens || ev.tokens > ev.room
+            || JSON.stringify(ev) !== JSON.stringify(measurement.fields.readEvidence)) return;
+        const user = journal.slice(0,measurement.fields.historyCandidates).findLastIndex(e => e.fields.type === 'message.user');
+        if (user < 0 || journal[user]?.runId !== q.run) return;
+        direct = ev.items.findIndex((item,i) => i >= extra.start && item.query === user);
+        if (direct < 0) return;
+      }
       const slot = one(q.inputs, m => m.kind === (full ? 'supplemented_read' : 'source_guide')
         && (full ? m.budget : m.source) === b.seq);
       if (!slot) return;
@@ -167,6 +181,10 @@ export function localSourceEvidence(rows, report, current) {
         };
         item.mention = { reasoning: find(end.reasoning_content), text: find(end.content),
           arguments: end.tools.map(t => find(t.arguments)) };
+      }
+      if (extra) {
+        if (!out.items.every(item => item.queryMatches && item.lineMatches)) return;
+        out.extraUserGroup = { start: extra.start, direct, tokens: extra.tokens };
       }
       // A link to an older document does not show which side of a
       // change was supplied in *this* excerpt. Check the precise trigger
