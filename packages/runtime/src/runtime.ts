@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { ExternalWaits } from './internal/external-waits.js';
 import { linkJournal } from './journal-diagnostics.js';
 import { observe, type DiagnosticPort, type TraceScope } from './diagnostics.js';
 import { observeModel } from './provider/observe.js';
@@ -240,6 +241,7 @@ interface PendingApproval {
 }
 
 interface ActiveRun {
+  readonly external: ExternalWaits;
   unclosedToolGroup?: boolean;
   currentStep?: number;
   currentCallId?: string | undefined;
@@ -577,7 +579,7 @@ export class AgentRuntime {
     if (run === undefined) {
       throw new RuntimeError('RUN_NOT_FOUND', `Run "${runId}" was not created by this runtime`);
     }
-    if (run.terminal) {
+    if (run.terminal || run.stopRequested) {
       return run.completion;
     }
 
@@ -589,12 +591,12 @@ export class AgentRuntime {
     run.pendingApprovals.clear();
 
     const timedOut = await raceWithTimeout(run.completion, this.config.cancelTimeoutMs);
-    if (timedOut === TIMED_OUT) {
-      // A tool may ignore AbortSignal. Finalize anyway; late results are
-      // dropped by the terminal guard and are never recorded as success.
+    if (timedOut === TIMED_OUT && !run.terminal) {
+      // Leave the journal and group cleanup under the run loop's ownership.
+      // A second finalizer could otherwise race or orphan in-flight receipts.
       observe(this.diagnostics, { sessionId: run.sessionId, runId, step: run.currentStep ?? null }, 'control.changed',
         () => ({ control: 'cancel', stage: 'timeout', timeoutMs: this.config.cancelTimeoutMs, externalEffect: 'unknown' }));
-      await this.finish(run, 'cancelled', null, null, 'cancelled_after_timeout');
+      run.external.interrupt();
     }
     return run.completion;
   }
@@ -717,13 +719,7 @@ export class AgentRuntime {
   }
 
   async close(): Promise<void> {
-    const runOutcomes: Promise<RunOutcome>[] = [];
-    for (const run of [...this.activeBySession.values()]) {
-      run.stopRequested = true;
-      run.abort.abort();
-      this.resolvePendingApprovals(run, 'cancelled', 'Runtime closed');
-      runOutcomes.push(run.completion);
-    }
+    const runOutcomes = [...this.activeBySession.values()].map(run => this.cancel(run.runId));
     for (const state of this.compactions.values()) {
       if (!state.terminal) state.abort.abort();
     }
@@ -738,6 +734,7 @@ export class AgentRuntime {
   private createActiveRun(record: RunRecord): ActiveRun {
     const deferred = createDeferred<RunOutcome>();
     return {
+      external: new ExternalWaits(),
       runId: record.runId,
       sessionId: record.sessionId,
       requestId: record.requestId,
@@ -797,13 +794,13 @@ export class AgentRuntime {
         return;
       }
       if (this.hooks?.beforeUserPrompt !== undefined) {
-        const decision = await this.hooks.beforeUserPrompt({
+        const decision = await run.external.wait(this.hooks.beforeUserPrompt({
           sessionId: run.sessionId,
           runId: run.runId,
           requestId: run.requestId,
           text: userMessage.content,
           signal: run.abort.signal,
-        });
+        }));
         if (run.stopRequested || run.abort.signal.aborted) {
           await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
           return;
@@ -877,10 +874,10 @@ export class AgentRuntime {
       const rendered = this.instructions?.base?.(availableTools);
       const base = rendered?.text ?? this.config.systemPrompt;
       const sources: InstructionPart[] = [];
-      const additional = await this.instructions?.load({
+      const additional = await run.external.wait(this.instructions?.load({
         sessionId: run.sessionId, runId: run.runId, signal: run.abort.signal, step,
         availableTools, report: part => { sources.push(part); },
-      });
+      }));
       if (run.stopRequested) {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
         return;
@@ -1214,7 +1211,7 @@ export class AgentRuntime {
     }
 
     if (this.hooks?.beforeCompact !== undefined) {
-      const gate = await this.hooks.beforeCompact({
+      const gate = await run.external.wait(this.hooks.beforeCompact({
         sessionId: run.sessionId,
         runId: run.runId,
         compactionId,
@@ -1222,7 +1219,7 @@ export class AgentRuntime {
         durableMessages: history.length,
         estimatedTokens: plan.estimatedTokensBefore,
         signal: run.abort.signal,
-      });
+      }));
       if (run.stopRequested) {
         throw new RuntimeError('INTERNAL', 'Run cancelled during PreCompact hook');
       }
@@ -1233,7 +1230,7 @@ export class AgentRuntime {
           compactionId,
           reason: 'hook_blocked',
         });
-        await this.hooks.afterCompact?.({
+        await run.external.optional(() => this.hooks?.afterCompact?.({
           sessionId: run.sessionId,
           runId: run.runId,
           compactionId,
@@ -1242,7 +1239,7 @@ export class AgentRuntime {
           skipReason: 'hook_blocked',
           reason: gate.reason ?? null,
           signal: run.abort.signal,
-        }).catch(() => {});
+        }), undefined);
         throw this.budgetError('hook_blocked', budget, {
           compactionId,
           reason: gate.reason ?? 'Blocked by PreCompact hook',
@@ -1262,7 +1259,7 @@ export class AgentRuntime {
 
     let summary: string;
     try {
-      summary = await this.summarizeForCompaction(state, plan);
+      summary = await run.external.wait(this.summarizeForCompaction(state, plan));
     } catch (error) {
       if (run.stopRequested) {
         await this.emitAutoCompactionCancelled(state);
@@ -1332,7 +1329,7 @@ export class AgentRuntime {
       compactionId,
       checkpoint: nextCheckpoint,
     });
-    await this.hooks?.afterCompact?.({
+    await run.external.optional(() => this.hooks?.afterCompact?.({
       sessionId: run.sessionId,
       runId: run.runId,
       compactionId,
@@ -1340,13 +1337,13 @@ export class AgentRuntime {
       status: 'completed',
       checkpoint: nextCheckpoint,
       signal: run.abort.signal,
-    }).catch(() => {});
-    await this.hooks?.onNotification?.({
+    }), undefined);
+    await run.external.optional(() => this.hooks?.onNotification?.({
       sessionId: run.sessionId,
       runId: run.runId,
       kind: 'compaction.completed',
       message: `Compacted ${nextCheckpoint.estimatedTokensBefore} -> ${nextCheckpoint.estimatedTokensAfter} tokens.`,
-    }).catch(() => {});
+    }), undefined);
     return nextCheckpoint;
   }
 
@@ -1420,11 +1417,8 @@ export class AgentRuntime {
 
       try {
         while (true) {
-          const next = await iterator.next();
-          if (run.stopRequested) {
-            await iterator.return?.();
-            throw new RuntimeError('INTERNAL', 'Run cancelled');
-          }
+          const next = await run.external.wait(iterator.next());
+          if (run.stopRequested) throw new RuntimeError('INTERNAL', 'Run cancelled');
           if (next.done) break;
           const event = next.value;
           if (terminal !== null) {
@@ -1466,7 +1460,8 @@ export class AgentRuntime {
           }
         }
       } catch (error) {
-        await iterator.return?.().catch(() => undefined);
+        try { await run.external.wait(iterator.return?.()); }
+        catch { /* Preserve the original stream error. */ }
         // A later attempt could fall outside a short-lived source grant.
         const canRetry = !telemetry.scoped && !telemetry.reportOnly && !responseStarted
           && !run.stopRequested
@@ -1540,10 +1535,10 @@ export class AgentRuntime {
     let effectiveInput = item.input;
     let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
     if (this.hooks?.beforeToolUse !== undefined) {
-      const gate = await this.hooks.beforeToolUse({
+      const gate = await run.external.wait(this.hooks.beforeToolUse({
         sessionId: run.sessionId, runId: run.runId, toolCallId: call.id,
         parentToolCallId, toolName: call.name, input: structuredClone(item.input), signal,
-      });
+      }));
       if (gate.updatedInput !== undefined || gate.additionalContext || gate.permissionDecision) onHookChange?.();
       hookPerm = gate.permissionDecision;
       timing.decision(call, 'pre_hook', gate.decision, {
@@ -1566,10 +1561,10 @@ export class AgentRuntime {
     }
 
     const policy = this.permissions
-      ? await this.permissions.evaluate({
+      ? await run.external.wait(this.permissions.evaluate({
           sessionId: run.sessionId, runId: run.runId, toolCallId: call.id, toolName: call.name,
           input: effectiveInput, definitionRequiresApproval: definition.requiresApproval,
-        })
+        }))
       : undefined;
     if (policy?.kind === 'deny') {
       timing.decision(call, 'permission', 'deny', { source: 'policy' });
@@ -1581,7 +1576,7 @@ export class AgentRuntime {
     });
     if (stopped()) return this.cancelTool(run, item, timing);
     try {
-      const prepared = await this.tools.prepare(call, effectiveInput);
+      const prepared = await run.external.wait(this.tools.prepare(call, effectiveInput));
       if (prepared.call.id !== call.id || prepared.call.name !== call.name) {
         throw new Error('ToolRegistry.prepare returned a different tool call');
       }
@@ -1714,14 +1709,14 @@ export class AgentRuntime {
       }
       try {
         dispatched.add(item.call);
-        result = await this.tools.execute(prepared, {
+        result = await run.external.wait(this.tools.execute(prepared, {
           runId: run.runId,
           sessionId: run.sessionId,
           toolCallId: item.call.id,
           signal: run.abort.signal,
           onFileRead: reads ? reads.tap(item.call, onRead) : onRead,
           onProgress: chunk => {
-            if (run.stopRequested || run.terminal || !chunk.text) return;
+            if (childAdmissionClosed || run.stopRequested || run.terminal || !chunk.text) return;
             void this.appendRunEvent(run, {
               ...this.runEventBase(run),
               type: 'tool.progress',
@@ -1754,10 +1749,10 @@ export class AgentRuntime {
             });
             return child;
           },
-        });
+        }));
         timing.returned(item.call, result, run.abort.signal.aborted);
       } catch (error) {
-        timing.returned(item.call, null, run.abort.signal.aborted || isAbortError(error));
+        if (!run.external.interruptedWith(error)) timing.returned(item.call, null, run.abort.signal.aborted || isAbortError(error));
         if (run.stopRequested || isAbortError(error)) {
           result = {
             content:
@@ -1789,7 +1784,7 @@ export class AgentRuntime {
           isError: true,
         };
       } else if (this.hooks?.afterToolUse !== undefined && !run.terminal) {
-        const post = await this.hooks.afterToolUse({
+        const post = await run.external.optional<PostToolHookDecision>(() => this.hooks?.afterToolUse?.({
           sessionId: run.sessionId,
           runId: run.runId,
           toolCallId: item.call.id,
@@ -1798,7 +1793,7 @@ export class AgentRuntime {
           input: effectiveInput,
           result,
           signal: run.abort.signal,
-        }).catch((): PostToolHookDecision => ({}));
+        }) ?? {}, {});
         timing.decision(item.call, 'post_hook', 'processed', {
           feedback: !!post.feedback, extraChars: post.additionalContext?.length ?? 0,
         });
@@ -1966,18 +1961,18 @@ export class AgentRuntime {
     let result: ToolResult;
     timing.start(prepared, effectiveInput, approvalId);
     try {
-      result = await this.tools.execute(prepared, {
+      result = await run.external.wait(this.tools.execute(prepared, {
         runId: run.runId, sessionId: run.sessionId, toolCallId: call.id, signal, onFileRead: timing.fileRead(call),
-      });
+      }));
       timing.returned(call, result, signal.aborted);
       result = normalizeToolResult(name, result);
     } catch (error) {
-      timing.returned(call, null, signal.aborted || isAbortError(error));
+      if (!run.external.interruptedWith(error)) timing.returned(call, null, signal.aborted || isAbortError(error));
       result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
     }
     if (signal.aborted || run.stopRequested) result = { content: 'Tool cancelled; partial external effects are unknown and are not rolled back.', isError: true };
     else if (this.hooks?.afterToolUse !== undefined && !run.terminal) {
-      const post = await this.hooks.afterToolUse({
+      const post = await run.external.optional<PostToolHookDecision>(() => this.hooks?.afterToolUse?.({
         sessionId: run.sessionId,
         runId: run.runId,
         toolCallId: call.id,
@@ -1986,7 +1981,7 @@ export class AgentRuntime {
         input: effectiveInput,
         result,
         signal,
-      }).catch((): PostToolHookDecision => ({}));
+      }) ?? {}, {});
       timing.decision(call, 'post_hook', 'processed', {
         feedback: !!post.feedback, extraChars: post.additionalContext?.length ?? 0,
       });
@@ -2322,6 +2317,7 @@ export class AgentRuntime {
 
   private async summarizeForCompaction(state: CompactionEventState, plan: CompactionPlanSuccess): Promise<string> {
     const signal = state.abort.signal;
+    signal.throwIfAborted();
     const scope = this.summaryScope(state);
     const firstKept = plan.retained[0];
     const pendingRequest = plan.prefix.at(-1)?.role === 'user' &&
@@ -2351,6 +2347,7 @@ export class AgentRuntime {
     scope: TraceScope & { readonly modelCallId: string },
     segment: number,
   ): Promise<string> {
+    signal.throwIfAborted();
     let terminal: AssistantMessage | null = null;
     for await (const event of observeModel(
       this.diagnostics, {
@@ -2364,6 +2361,7 @@ export class AgentRuntime {
       },
       signal,
     )) {
+      signal.throwIfAborted();
       if (terminal !== null) {
         throw new ProviderError('provider_protocol', 'Summary provider emitted an event after its terminal turn');
       }
@@ -2565,6 +2563,7 @@ export class AgentRuntime {
       finishReason = null;
       reason = 'cancelled_by_user';
     }
+    if (status === 'cancelled' && run.external.interrupted) reason = 'cancelled_after_timeout';
     if (status === 'completed' && run.steering.length > 0) return false;
     // On stop, retain accepted corrections without executing them. An unfinished
     // tool group is closed by crash recovery before it applies queued messages.
@@ -2743,7 +2742,6 @@ async function raceWithTimeout<T>(
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
     timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
-    timer.unref?.();
   });
   try {
     return await Promise.race([promise, timeout]);
