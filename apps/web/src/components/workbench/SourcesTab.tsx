@@ -5,6 +5,7 @@ import {
   FileText,
   ExternalLink,
   Paperclip,
+  Plus,
   Trash2,
   ArrowUpRight,
   Copy,
@@ -15,6 +16,7 @@ import {
 import { deleteSessionFile, sessionFileContentUrl } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
 import type { HistoryMessage, SessionFileRecord } from '../../api/types.ts';
+import { EMPTY_DRAFT, useComposerDrafts } from '../../stores/composer-drafts.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { toast } from '../../stores/toast-store.ts';
@@ -166,6 +168,7 @@ export function SourcesTab({
 }) {
   const messages = useSessionsStore(s => s.messages);
   const sessionFiles = useSessionsStore(s => s.sessionFiles);
+  const draft = useComposerDrafts(s => s.bySession[sessionId] ?? EMPTY_DRAFT);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
 
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -189,10 +192,13 @@ export function SourcesTab({
   };
 
   const handleRemoveAttachment = async (file: SessionFileRecord) => {
+    if (useSessionsStore.getState().activeSessionId !== sessionId
+      || useComposerDrafts.getState().bySession[sessionId]?.files.some(f => f.fileId === file.fileId)) return;
     setBusyId(file.fileId);
     setError(null);
     try {
       await deleteSessionFile(sessionId, file.fileId);
+      if (useSessionsStore.getState().activeSessionId !== sessionId) return;
       toast.info(`已移除 ${file.originalName}`);
       await onFilesMutated();
     } catch (err) {
@@ -328,6 +334,8 @@ export function SourcesTab({
                 {attachments.map(file => {
                   const isImage = file.mimeType.startsWith('image/');
                   const contentUrl = sessionFileContentUrl(sessionId, file.fileId);
+                  const pending = draft.files.some(f => f.fileId === file.fileId);
+                  const removing = busyId === file.fileId;
                   return (
                     <div
                       key={file.fileId}
@@ -357,6 +365,20 @@ export function SourcesTab({
                         </div>
                       </div>
                       <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={pending || removing}
+                          title={pending ? '已添加到待发消息' : '添加到待发消息'}
+                          aria-label={`添加到消息 ${file.originalName}`}
+                          onClick={() => {
+                            if (useSessionsStore.getState().activeSessionId !== sessionId) return;
+                            if (useComposerDrafts.getState().attach(sessionId, file)) setError(null);
+                            else setError('每条消息最多 20 个附件。');
+                          }}
+                          className="p-1 rounded hover:bg-[var(--hh-bg-muted)] text-[var(--hh-text-tertiary)] disabled:opacity-50 cursor-pointer disabled:cursor-default"
+                        >
+                          {pending ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                        </button>
                         {isImage && (
                           <button
                             type="button"
@@ -377,10 +399,11 @@ export function SourcesTab({
                         </a>
                         <button
                           type="button"
-                          disabled={busyId === file.fileId}
+                          disabled={busyId !== null || pending}
+                          title={pending ? '请先从待发消息移除附件' : '从会话中删除附件'}
                           onClick={() => { void handleRemoveAttachment(file); }}
-                          aria-label={`移除 ${file.originalName}`}
-                          className="p-1 rounded-[5px] hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] cursor-pointer"
+                          aria-label={`从会话删除 ${file.originalName}`}
+                          className="p-1 rounded hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] disabled:opacity-50 cursor-pointer disabled:cursor-default"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

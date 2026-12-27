@@ -66,7 +66,7 @@ const Cancel = z.object({
     z.object({ kind: z.literal('compaction'), compactionId: Id }).strict(),
   ]).optional(),
 }).strict();
-const Steer = Submit.extend({ runId: Id }).strict();
+const Steer = Submit.extend({ runId: Id, attachments: z.array(Id).max(0).optional() }).strict();
 const Fork = z.object({ title: z.string().max(200).optional(), messageCount: z.number().int().nonnegative().optional(), worktree: z.boolean().optional() }).strict();
 const RewindBody = z.object({
   messageCount: z.number().int().min(0),

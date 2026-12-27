@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { useComposerDrafts } from './composer-drafts.ts';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export type MainView = 'chat' | 'extensions' | 'settings';
@@ -70,6 +71,7 @@ interface UiState {
   pendingInsertBySession: Record<string, string>;
   /** Per-session persisted composer drafts */
   draftBySession: Record<string, string>;
+  draftRevisionBySession: Record<string, number>;
   /** Global command palette open state */
   commandPaletteOpen: boolean;
   /** Global new-session modal open state */
@@ -116,6 +118,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   recentCwds: readStorage<string[]>(RECENT_CWDS_KEY, []),
   pendingInsertBySession: {},
   draftBySession: readStorage<Record<string, string>>(DRAFTS_KEY, {}),
+  draftRevisionBySession: {},
   commandPaletteOpen: false,
   newSessionModalOpen: false,
 
@@ -213,14 +216,17 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   forgetSession(sessionId) {
+    useComposerDrafts.getState().forgetSession(sessionId);
     get().clearWorkspacePreview(sessionId);
     get().queueComposerInsert(sessionId, null);
     get().setDraft(sessionId, '');
     set(state => {
       const next = { ...state.workbenchBySession };
+      const revisions = { ...state.draftRevisionBySession };
       delete next[sessionId];
+      delete revisions[sessionId];
       try { localStorage.setItem(WORKBENCH_MAP_KEY, JSON.stringify(next)); } catch { /* ignore */ }
-      return { workbenchBySession: next };
+      return { workbenchBySession: next, draftRevisionBySession: revisions };
     });
   },
 
@@ -255,7 +261,13 @@ export const useUiStore = create<UiState>((set, get) => ({
       if (text === '') delete next[sessionId];
       else next[sessionId] = text;
       try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
-      return { draftBySession: next };
+      return {
+        draftBySession: next,
+        draftRevisionBySession: {
+          ...state.draftRevisionBySession,
+          [sessionId]: (state.draftRevisionBySession[sessionId] ?? 0) + 1,
+        },
+      };
     });
   },
 
