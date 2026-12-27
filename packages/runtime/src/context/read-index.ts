@@ -86,9 +86,14 @@ export class ReadIndex {
     this.#session = sessionId;
   }
 
+  /** Scope check for hosts sharing one service across several sessions. */
+  belongsTo(sessionId: string): boolean {
+    return !!sessionId && this.#session === sessionId;
+  }
+
   record(sessionId: string, proposal: number, position: number, call: ToolCall, message: ToolMessage,
     file: ReadSnapshot | null | undefined, eligible: boolean): void {
-    if (!this.#session || sessionId !== this.#session || !file) return;
+    if (!this.belongsTo(sessionId) || !file) return;
     // The adapter has already emitted the canonical display path. A
     // literal backslash may be part of a POSIX name, not a directory.
     const path = file.relativePath;
@@ -114,7 +119,7 @@ export class ReadIndex {
   }
 
   available(sessionId: string, history: readonly HistoryMessage[], authorize: ReadEvidence['authorize']): SourceText[] {
-    if (!sessionId || sessionId !== this.#session || history.length > 8192 || !this.#sources.size) return [];
+    if (!this.belongsTo(sessionId) || history.length > 8192 || !this.#sources.size) return [];
     const calls = new Set<string>(), receipts = new Set<string>(), duplicates = new Set<string>();
     for (const m of history) {
       if (m.role === 'assistant') for (const c of m.toolCalls) unique(calls, duplicates, c.id);

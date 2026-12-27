@@ -507,7 +507,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ? options.localRecording.wrap(baseProvider) : baseProvider;
     const extensions = await resourcesFor(record);
     const isReview = profiles.get(id).kind === 'review';
-    const evidence = options.readEvidence;
+    // A grant for another session must not switch this runtime into recovery mode.
+    const evidence = options.readEvidence?.index.belongsTo(id) ? options.readEvidence : undefined;
     const runtime = createRuntime({
       ...(evidence ? { readEvidence: { index: evidence.index, ...(evidence.phrases === false ? { phrases: false } : {}),
         ...(evidence.handoffReads === false ? { handoffReads: false } : {}),
