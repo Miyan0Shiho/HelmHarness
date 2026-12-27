@@ -282,8 +282,11 @@ interface CompactionState extends CompactionEventState {
 }
 
 type ContextBudget = ContextBudgetSnapshot;
-interface BudgetedCall {
+interface PreparedContext {
   readonly checkpoint: CompactionCheckpoint | null;
+  readonly project: () => BudgetedCall;
+}
+interface BudgetedCall {
   readonly budget: ContextBudget;
   readonly raw: ContextBudget;
   readonly identity: string;
@@ -880,7 +883,8 @@ export class AgentRuntime {
     const progress = this.readLoopPolicy !== 'off' && names.includes('read_file')
       ? new ReadProgress(this.readLoopPolicy, this.contextualReadAdvice) : undefined;
 
-    for (let step = 0; step < this.config.maxSteps; step += 1) {
+    for (let dispatched = 0; dispatched < this.config.maxSteps;) {
+      const step = dispatched;
       run.currentStep = step;
       run.currentCallId = undefined;
       if (run.stopRequested) {
@@ -891,6 +895,7 @@ export class AgentRuntime {
       const beforeSteering = history.length;
       await this.applySteering(run, history);
       if (history.length !== beforeSteering) progress?.reset('steering');
+      if (run.stopRequested || this.hasPendingSteering(run)) continue;
       // Take one snapshot for both the hard budget and this request. A skill
       // activated by the preceding tool is visible immediately on the next step.
       const stalled = progress?.stalled === true;
@@ -908,6 +913,9 @@ export class AgentRuntime {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
         return;
       }
+      // The snapshot has not been sent. Rebuild the same model step instead
+      // of spending it, or even starting compaction, on obsolete instructions.
+      if (this.hasPendingSteering(run)) continue;
       const promptHookBlock = run.promptHookContexts.length > 0
         ? `[Hook context]\n${run.promptHookContexts.join('\n')}`
         : '';
@@ -924,12 +932,16 @@ export class AgentRuntime {
         ...(rendered ? { toolHints: rendered.toolHints } : {}),
         ...(references ? { references } : {}) };
       noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
-      const project = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly, progress);
+      const prepared = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly, progress);
+      // A correction can arrive while summarizing. Keep any committed cut
+      // even when the rest of the pre-dispatch context has gone stale.
+      checkpoint = prepared.checkpoint;
+      if (run.stopRequested || this.hasPendingSteering(run)) continue;
       // Check authority after *all* compaction awaits, immediately before use.
-      const checked = project();
-      checkpoint = checked.checkpoint;
+      const checked = prepared.project();
       const budget = checked.budget;
       const messages = checked.messages;
+      dispatched += 1;
       const turn = await this.consumeProvider(
         run,
         {
@@ -1011,7 +1023,7 @@ export class AgentRuntime {
     requestStart: number,
     reportOnly: boolean,
     progress?: ReadProgress,
-  ): Promise<() => BudgetedCall> {
+  ): Promise<PreparedContext> {
     const { instructions, tail } = input;
     const tailTokens = estimateMessagesTokens(tail);
     const scope = { sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null, purpose: 'answer' as const };
@@ -1102,7 +1114,7 @@ export class AgentRuntime {
         || (recent?.state === 'carried' && this.readEvidence !== undefined);
       // The comparison key covers the stable projection (including hooks
       // and carried turns). Optional, fully measured material expires here.
-      return { checkpoint: at, budget: final, raw: add(unadjusted), messages, scoped,
+      return { budget: final, raw: add(unadjusted), messages, scoped,
         tailTokens, transientTokens: extra,
         identity: reportOnly ? '' : at === checkpoint ? identity : layout(at, continuation) };
     };
@@ -1114,7 +1126,8 @@ export class AgentRuntime {
       return complete(at, final, measured, measured, continuation, recent);
     };
     if (budget.inputTokens <= budget.availableInputTokens) {
-      return () => reportOnly ? close(checkpoint, current) : complete(checkpoint, current, budget, raw, current.messages);
+      return { checkpoint,
+        project: () => reportOnly ? close(checkpoint, current) : complete(checkpoint, current, budget, raw, current.messages) };
     }
     noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings, correction, current);
 
@@ -1140,7 +1153,7 @@ export class AgentRuntime {
     const base = this.measureContextBudget(history, next, tools, input, tailTokens, resumed.messages);
     // Check host authority synchronously in the final projection, after all
     // compaction and budget awaits. Withhold the entire group on any gap.
-    return () => {
+    const project = () => {
       const evidence = this.readEvidence;
       const currentSources = evidence && (() => {
         inspection = evidence.index.inspect(run.sessionId, history, evidence.authorize);
@@ -1157,6 +1170,7 @@ export class AgentRuntime {
         : this.measureContextBudget(history, next, tools, input, tailTokens, continuation);
       return complete(next, resumed, after, after, continuation, recent);
     };
+    return { checkpoint: next, project };
   }
 
   /** Zero unless the provider declares image input for the selected model. */
