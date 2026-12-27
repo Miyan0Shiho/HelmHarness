@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { homedir } from 'node:os';
 import { DEFAULT_COMPACTION_CONFIG, observeModel, ReadIndex } from '../../packages/runtime/dist/index.js';
@@ -13,6 +13,7 @@ import { reportPathsInstruction } from '../../apps/server/src/session-instructio
 import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
 import { SettingsStore } from '../../apps/server/src/settings.ts';
 import { localOutputs } from '../trace/local-output.mjs';
+import { createRecordingDirectory } from '../trace/recording-directory.mjs';
 import { writeReviewPage } from './review-page.mjs';
 import { fixture } from './run-case.ts';
 import { assessReview } from './review-assessment.mjs';
@@ -57,7 +58,10 @@ export function startStudy(plan, directory, gate, workspace, sessionId, expiresA
   assert.ok(allowed.length && allowed.every(k => ['list', 'read_file', 'write_file'].includes(k)));
   assert.ok(!gate.live || (typeof gate.preflight === 'function' && typeof gate.reserve === 'function'
     && typeof gate.settle === 'function'), 'live gates must validate the encoded body before reservation');
-  mkdirSync(directory, { mode: 0o700 });
+  // Both real requests and previously recorded prefixes can contain raw text.
+  // Protect the whole study, including its HTML and inputs, before the first attempt.
+  if (gate.live || gate.replay) createRecordingDirectory(resolve(directory));
+  else mkdirSync(directory, { mode: 0o700 });
   const outputs = join(directory, 'local-only');
   const limits = plan.releaseStudy ? { release: outputTokens }
     : plan.fieldStudy ? { field: outputTokens } : { review: outputTokens };

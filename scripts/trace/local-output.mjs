@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { localInput } from './local-input.mjs';
+import { createRecordingDirectory } from './recording-directory.mjs';
 import { fileLimit, format, maxAttempts, recordingFormat, uuid } from './local-files.mjs';
 
 export { readLocalOutput } from './local-read.mjs';
@@ -16,7 +17,8 @@ export function localOutputs({ directory, sessionId, expiresAt, onError, onSaved
     && expiresAt > Date.now() && typeof onError === 'function' && typeof includeInputs === 'boolean'
     && typeof includeToolIds === 'boolean' && (!grant || !includeToolIds || includeInputs)
     && (!grant || (grant.inputs === includeInputs && grant.expiresAt === expiresAt)));
-  mkdirSync(directory, { mode: 0o700 });
+  if (grant) createRecordingDirectory(directory);
+  else mkdirSync(directory, { mode: 0o700 });
   const active = new Set();
   const until = performance.now() + (expiresAt - Date.now());
   let stopped = false, used = 0;
