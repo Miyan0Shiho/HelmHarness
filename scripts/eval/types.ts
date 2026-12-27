@@ -54,7 +54,7 @@ export interface EvalComparisonResult {
     readonly modelCalls: number;
     readonly extraAuxiliaryCalls: number;
   };
-  readonly verdict: 'improved' | 'mixed_tradeoff' | 'degraded_or_overhead';
+  readonly verdict: 'improved' | 'mixed_tradeoff' | 'degraded_or_overhead' | 'inconclusive';
   readonly takeaway: string;
 }
 
@@ -81,6 +81,7 @@ export interface EvalReport {
     readonly failed: number;
     readonly pendingModule: number;
     readonly comparisons: number;
+    readonly allComparisonsVerified: boolean;
   };
   readonly scenarios: readonly EvalScenarioResult[];
   readonly comparisons: readonly EvalComparisonResult[];

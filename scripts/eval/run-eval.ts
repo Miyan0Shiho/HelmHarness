@@ -1,11 +1,16 @@
 import { reportFile, revision, saveReport } from './evidence.ts';
-import { callsMatch, recoveryAnswer, scenarioMetrics } from './controlled-checks.ts';
+import {
+  callsMatch, carriedFact, comparisonsComplete, readAnswer, readFixture, readPlan, recoveryAnswer,
+  scenarioMetrics, type ReadMode,
+} from './controlled-checks.ts';
 import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Provider, ProviderEvent, ProviderRequest } from '../../packages/runtime/dist/index.js';
 import { createHarnessService } from '../../apps/server/src/service.ts';
+import { CheckpointError } from '../../apps/server/src/checkpoints/types.ts';
 import { SettingsStore } from '../../apps/server/src/settings.ts';
 import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
 import type { MemoryModel } from '../../apps/server/src/memory/index.ts';
@@ -126,14 +131,17 @@ async function evalToolSelection(): Promise<EvalScenarioResult> {
     await waitForIdle(service, s.sessionId, true);
     const content = readFileSync(join(workspace, 'config.ts'), 'utf8');
     const obs = await service.getObservability({ sessionId: s.sessionId });
-    const passed = content.includes('PORT = 4317') && obs.totals.toolCalls === 2 && obs.totals.toolFailures === 0;
+    const exact = content === 'export const PORT = 4317;\n';
+    const passed = exact && obs.totals.toolFailures === 0 && callsMatch(obs.runs, [
+      { id: 'ev-1', name: 'read_file' }, { id: 'ev-2', name: 'edit', approved: true },
+    ]);
     return {
       id: 'tool_selection_edit_verify',
       category: 'tool_selection',
       description: 'Read target file, perform approved exact edit, verify on-disk result',
       status: passed ? 'passed' : 'failed',
-      expectedBehavior: 'read_file followed by approved edit_file producing PORT = 4317',
-      actualOutcome: `file=${content.trim()} toolCalls=${obs.totals.toolCalls}`,
+      expectedBehavior: 'read_file followed by approved edit producing exactly the expected configuration',
+      actualOutcome: `exact=${exact} toolCalls=${obs.totals.toolCalls}`,
       durationMs: Date.now() - started,
       metrics: scenarioMetrics(obs),
       failureSample: passed ? null : `Unexpected file content: ${content}`,
@@ -155,15 +163,18 @@ async function evalCompactionContinuation(): Promise<EvalScenarioResult> {
 
   const canary = 'CANARY-EVAL-9472';
   let sawSummaryInContinuation = false;
+  let summaries = 0;
   const provider: Provider = {
     id: 'eval-compact-provider',
     async *stream(request: ProviderRequest): AsyncIterable<ProviderEvent> {
       if (request.tools.length === 0) {
+        summaries++;
+        const supplied = request.messages.some(m => m.content.includes(canary));
         yield {
           type: 'turn',
           message: {
             role: 'assistant',
-            content: `Summary: key token is ${canary}; earlier filler omitted.`,
+            content: supplied ? `Summary: key token is ${canary}. Earlier filler omitted.` : 'Missing summary input.',
             reasoning: '',
             toolCalls: [],
             finishReason: 'stop',
@@ -172,8 +183,7 @@ async function evalCompactionContinuation(): Promise<EvalScenarioResult> {
         };
         return;
       }
-      const joined = request.messages.map(m => m.content).join('\n');
-      if (joined.includes('Summary:') && joined.includes(canary)) {
+      if (carriedFact(request.messages, canary, true)) {
         sawSummaryInContinuation = true;
         yield {
           type: 'turn',
@@ -221,7 +231,8 @@ async function evalCompactionContinuation(): Promise<EvalScenarioResult> {
     const lastMsg = view.messages.at(-1);
     const passed = view.checkpoint !== null
       && view.checkpoint.estimatedTokensAfter < view.checkpoint.estimatedTokensBefore
-      && sawSummaryInContinuation
+      && view.checkpoint.summary.includes(canary) && summaries === 1 && sawSummaryInContinuation
+      && obs.runs.length === 5 && obs.runs.every(run => run.status === 'completed' && !run.tools.length)
       && lastMsg?.role === 'assistant'
       && lastMsg.content.includes(canary);
 
@@ -257,16 +268,24 @@ async function evalMemoryScenarioAndComparison(): Promise<{
   mkdirSync(dataDirOff, { recursive: true });
 
   let memoryAuxCalls = 0;
+  const seed = 'Keep kernel independent, allow frontend reuse.';
+  const summary = 'Kernel must remain independent. Frontend may reuse DSH packages.';
+  const absent = 'No prior project boundary found in context.';
+  let extracted = false;
+  let consolidated = false;
   const memModel: MemoryModel = {
     async complete(req) {
       memoryAuxCalls += 1;
       if (req.system.includes('rollout_summary')) {
+        extracted = req.user.includes(seed);
         return JSON.stringify({
           rollout_slug: 'boundary-rule',
-          rollout_summary: 'Kernel must remain independent; frontend may reuse DSH packages.',
+          rollout_summary: extracted ? summary : '',
         });
       }
       const m = /## rollout_summaries\/([^\n]+)\nthread_id=([^\n]+)/.exec(req.user);
+      consolidated = !!m && req.user.includes(summary);
+      if (!consolidated) throw new Error('Missing controlled stage-one source.');
       const pointer = m ? `- rollout_summaries/${m[1]} — kernel independent + frontend reuse; thread_id=${m[2]}` : '';
       return `v1\n\n## User Profile\n\n## User preferences\n- Keep kernel independent.\n- Allow frontend reuse of DSH packages.\n\n## General Tips\n\n## What's in Memory\n${pointer}\n`;
     },
@@ -275,10 +294,11 @@ async function evalMemoryScenarioAndComparison(): Promise<{
   const makeProvider = (): Provider => ({
     id: 'eval-mem-provider',
     async *stream(req: ProviderRequest): AsyncIterable<ProviderEvent> {
-      const hasBoth = req.instructions.includes('Keep kernel independent') && req.instructions.includes('Allow frontend reuse');
-      const content = hasBoth
+      const kernel = req.instructions.includes('Keep kernel independent');
+      const frontend = req.instructions.includes('Allow frontend reuse');
+      const content = kernel && frontend
         ? 'Both boundaries apply: independent kernel + DSH frontend reuse.'
-        : 'No prior project boundary found in context.';
+        : kernel || frontend ? 'Incomplete prior project boundary.' : absent;
       yield {
         type: 'turn',
         message: { role: 'assistant', content, reasoning: '', toolCalls: [], finishReason: 'stop' },
@@ -309,12 +329,12 @@ async function evalMemoryScenarioAndComparison(): Promise<{
   try {
     // Seed session in both
     const seedOn = await svcOn.createSession({ cwd: workspace, title: 'seed' });
-    await svcOn.submit({ sessionId: seedOn.sessionId, requestId: 's1', text: 'Keep kernel independent, allow frontend reuse.' });
+    await svcOn.submit({ sessionId: seedOn.sessionId, requestId: 's1', text: seed });
     await waitForIdle(svcOn, seedOn.sessionId);
     await svcOn.memory.consolidate({ forceIdle: true });
 
     const seedOff = await svcOff.createSession({ cwd: workspace, title: 'seed' });
-    await svcOff.submit({ sessionId: seedOff.sessionId, requestId: 's1', text: 'Keep kernel independent, allow frontend reuse.' });
+    await svcOff.submit({ sessionId: seedOff.sessionId, requestId: 's1', text: seed });
     await waitForIdle(svcOff, seedOff.sessionId);
 
     // Follow-up session in ON vs OFF
@@ -337,14 +357,19 @@ async function evalMemoryScenarioAndComparison(): Promise<{
     const onOk = viewOn.messages.at(-1)?.content.includes('Both boundaries apply') === true;
     const offOk = viewOff.messages.at(-1)?.content.includes('Both boundaries apply') === true;
 
-    // Delete & reconsolidate check
-    svcOn.memory.deleteOutput(seedOn.sessionId);
+    // Verify the next provider projection as well as deletion from storage.
+    const removed = svcOn.memory.deleteOutput(seedOn.sessionId);
     const afterDelete = await svcOn.createSession({ cwd: workspace, title: 'after-delete' });
     await svcOn.submit({ sessionId: afterDelete.sessionId, requestId: 'd1', text: 'What are the architecture boundaries?' });
     await waitForIdle(svcOn, afterDelete.sessionId);
-    const deletedRemoved = svcOn.memory.listOutputs().length === 0;
+    const afterView = await svcOn.getSession({ sessionId: afterDelete.sessionId });
+    const afterObs = await svcOn.getObservability({ sessionId: afterDelete.sessionId });
+    const deletedRemoved = removed !== null && svcOn.memory.listOutputs().length === 0
+      && afterView.messages.at(-1)?.content === absent && afterObs.memory.injectionCount === 0;
 
-    const passed = onOk && !offOk && deletedRemoved && obsOn.memory.injectionCount === 1;
+    const passed = extracted && consolidated && memoryAuxCalls === 2 && onOk && !offOk && deletedRemoved
+      && viewOff.messages.at(-1)?.content === absent && obsOn.memory.injectionCount === 1 && obsOff.memory.injectionCount === 0
+      && [obsOn, obsOff, afterObs].every(o => o.totals.modelCalls === 1 && callsMatch(o.runs, []));
 
     const scenario: EvalScenarioResult = {
       id: 'memory_cross_session_boundary_and_delete',
@@ -352,7 +377,7 @@ async function evalMemoryScenarioAndComparison(): Promise<{
       description: 'Cross-session recall of dual boundaries when memory is enabled, plus deletion propagation',
       status: passed ? 'passed' : 'failed',
       expectedBehavior: 'Memory-on recalls dual boundaries; memory-off misses; deletion removes output',
-      actualOutcome: `onOk=${String(onOk)} offOk=${String(offOk)} deletedRemoved=${String(deletedRemoved)} auxCalls=${memoryAuxCalls}`,
+      actualOutcome: `onOk=${onOk} offOk=${offOk} deletedRemoved=${deletedRemoved} extracted=${extracted} consolidated=${consolidated} auxCalls=${memoryAuxCalls}`,
       durationMs: Date.now() - started,
       metrics: scenarioMetrics(obsOn),
       failureSample: passed ? null : 'Memory boundary retention or deletion check failed.',
@@ -370,7 +395,7 @@ async function evalMemoryScenarioAndComparison(): Promise<{
         estimatedInputTokens: obsOff.totals.estimatedInputTokens,
         extraAuxiliaryCalls: 0,
         durationMs: tOffMs,
-        notes: 'Zero memory token overhead, but fails cross-session recall.',
+        notes: `Memory disabled. Observed ${obsOff.memory.injectionCount} injections.`,
       },
       treatment: {
         label: 'memory_on',
@@ -380,15 +405,16 @@ async function evalMemoryScenarioAndComparison(): Promise<{
         estimatedInputTokens: obsOn.totals.estimatedInputTokens,
         extraAuxiliaryCalls: memoryAuxCalls,
         durationMs: tOnMs,
-        notes: `Recalls dual boundaries; adds +${obsOn.totals.estimatedInputTokens - obsOff.totals.estimatedInputTokens} estimated prompt tokens and ${memoryAuxCalls} consolidation calls.`,
+        notes: `Memory enabled. Observed ${obsOn.memory.injectionCount} injections and ${memoryAuxCalls} auxiliary calls.`,
       },
       delta: {
         estimatedInputTokens: obsOn.totals.estimatedInputTokens - obsOff.totals.estimatedInputTokens,
         modelCalls: obsOn.totals.modelCalls - obsOff.totals.modelCalls,
         extraAuxiliaryCalls: memoryAuxCalls,
       },
-      verdict: 'mixed_tradeoff',
-      takeaway: 'Cross-session recall succeeds only with memory enabled, trading higher prompt token footprint and offline Phase 1/2 calls for continuity.',
+      verdict: passed ? 'mixed_tradeoff' : 'inconclusive',
+      takeaway: passed ? 'Only the enabled follow-up received both facts. Deletion removed them from the next request.'
+        : 'The source, follow-up or deletion evidence could not be verified.',
     };
 
     return { scenario, comparison };
@@ -411,73 +437,23 @@ async function evalCodeModeAndComparison(): Promise<{
   const workspace = join(root, 'ws');
   mkdirSync(workspace, { recursive: true });
   for (let i = 1; i <= 8; i += 1) {
-    const body = `// File ${i}\n` + 'const noise = "' + 'z'.repeat(120) + '";\n'.repeat(10) + (i === 5 ? '// TODO: fix critical bug\n' : '');
-    writeFileSync(join(workspace, `mod-${i}.ts`), body, 'utf8');
+    writeFileSync(join(workspace, `mod-${i}.ts`), readFixture(i), 'utf8');
   }
 
-  async function runVariant(mode: 'code_mode_batch' | 'direct_batch' | 'code_mode_small' | 'direct_small') {
+  async function runVariant(mode: ReadMode) {
     const dataDir = join(root, 'data-' + mode);
     mkdirSync(dataDir, { recursive: true });
     let step = 0;
+    const plan = readPlan(mode);
     const provider: Provider = {
       id: 'eval-cm-provider',
-      async *stream(): AsyncIterable<ProviderEvent> {
-        step += 1;
-        if (mode === 'code_mode_batch') {
-          if (step === 1) {
-            const code = `
-              const names = ${JSON.stringify(Array.from({ length: 8 }, (_, i) => `mod-${i + 1}.ts`))};
-              const hits = [];
-              for (const path of names) {
-                const res = await tools.read_file({ path });
-                if (res.content.includes('TODO')) hits.push(path);
-              }
-              return hits;
-            `;
-            yield {
-              type: 'turn',
-              message: { role: 'assistant', content: '', reasoning: '', toolCalls: [{ id: 'cm-1', name: 'run_code', argumentsJson: JSON.stringify({ code }) }], finishReason: 'tool_calls' },
-              usage: null,
-            };
-            return;
-          }
-          yield { type: 'turn', message: { role: 'assistant', content: 'Found TODO in mod-5.ts', reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
-          return;
-        }
-        if (mode === 'direct_batch') {
-          if (step <= 8) {
-            yield {
-              type: 'turn',
-              message: { role: 'assistant', content: '', reasoning: '', toolCalls: [{ id: `d-${step}`, name: 'read_file', argumentsJson: JSON.stringify({ path: `mod-${step}.ts` }) }], finishReason: 'tool_calls' },
-              usage: null,
-            };
-            return;
-          }
-          yield { type: 'turn', message: { role: 'assistant', content: 'Found TODO in mod-5.ts', reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
-          return;
-        }
-        if (mode === 'code_mode_small') {
-          if (step === 1) {
-            yield {
-              type: 'turn',
-              message: { role: 'assistant', content: '', reasoning: '', toolCalls: [{ id: 'cms-1', name: 'run_code', argumentsJson: JSON.stringify({ code: `return (await tools.read_file({ path: 'mod-5.ts' })).content.includes('TODO');` }) }], finishReason: 'tool_calls' },
-              usage: null,
-            };
-            return;
-          }
-          yield { type: 'turn', message: { role: 'assistant', content: 'Has TODO: true', reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
-          return;
-        }
-        // direct_small
-        if (step === 1) {
-          yield {
-            type: 'turn',
-            message: { role: 'assistant', content: '', reasoning: '', toolCalls: [{ id: 'ds-1', name: 'read_file', argumentsJson: JSON.stringify({ path: 'mod-5.ts' }) }], finishReason: 'tool_calls' },
-            usage: null,
-          };
-          return;
-        }
-        yield { type: 'turn', message: { role: 'assistant', content: 'Has TODO: true', reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
+      async *stream(request: ProviderRequest): AsyncIterable<ProviderEvent> {
+        const call = plan.proposals[step++];
+        const answer = call ? '' : readAnswer(mode, request.messages);
+        yield { type: 'turn', usage: null, message: {
+          role: 'assistant', content: answer ?? 'Missing read evidence.', reasoning: '',
+          toolCalls: call ? [call] : [], finishReason: call ? 'tool_calls' : 'stop',
+        } };
       },
     };
     const db = await openHarnessStore({ dataDir });
@@ -495,7 +471,11 @@ async function evalCodeModeAndComparison(): Promise<{
       await waitForIdle(service, s.sessionId);
       const obs = await service.getObservability({ sessionId: s.sessionId });
       const view = await service.getSession({ sessionId: s.sessionId });
-      return { obs, lastText: view.messages.at(-1)?.content ?? '', durationMs: Date.now() - t0 };
+      const last = view.messages.at(-1);
+      const answer = readAnswer(mode, view.messages);
+      const succeeded = answer !== null && last?.role === 'assistant' && last.content === answer
+        && callsMatch(obs.runs, plan.calls) && step === plan.proposals.length + 1 && step === obs.totals.modelCalls;
+      return { obs, succeeded, durationMs: Date.now() - t0 };
     } finally {
       await service.close();
       db.close();
@@ -508,7 +488,11 @@ async function evalCodeModeAndComparison(): Promise<{
     const cmSmall = await runVariant('code_mode_small');
     const dirSmall = await runVariant('direct_small');
 
-    const passed = cmBatch.lastText.includes('mod-5.ts') && cmBatch.obs.totals.subcalls === 8;
+    const batchSteps = cmBatch.obs.totals.modelCalls - dirBatch.obs.totals.modelCalls;
+    const batchTokens = cmBatch.obs.totals.estimatedInputTokens - dirBatch.obs.totals.estimatedInputTokens;
+    const batchOk = cmBatch.succeeded && dirBatch.succeeded && cmBatch.obs.totals.subcalls === 8 && batchSteps < 0;
+    const smallOk = cmSmall.succeeded && dirSmall.succeeded && cmSmall.obs.totals.subcalls === 1;
+    const passed = batchOk && smallOk;
 
     const scenario: EvalScenarioResult = {
       id: 'code_mode_batch_filtering',
@@ -516,10 +500,10 @@ async function evalCodeModeAndComparison(): Promise<{
       description: 'QuickJS run_code filters 8 files via Runtime subcalls and returns only matching filenames',
       status: passed ? 'passed' : 'failed',
       expectedBehavior: '8 audited subcalls, outer tool returns filtered hit list, fewer model steps than sequential reads',
-      actualOutcome: `subcalls=${cmBatch.obs.totals.subcalls} cmSteps=${cmBatch.obs.totals.modelCalls} directSteps=${dirBatch.obs.totals.modelCalls}`,
+      actualOutcome: `subcalls=${cmBatch.obs.totals.subcalls} cmSteps=${cmBatch.obs.totals.modelCalls} directSteps=${dirBatch.obs.totals.modelCalls} batchOk=${batchOk} smallOk=${smallOk}`,
       durationMs: Date.now() - started,
       metrics: scenarioMetrics(cmBatch.obs),
-      failureSample: passed ? null : 'Code Mode batch filtering did not record expected subcalls or output.',
+      failureSample: passed ? null : 'Direct or Code Mode receipt, filtered output or step count did not match.',
     };
 
     const batchComparison: EvalComparisonResult = {
@@ -528,42 +512,36 @@ async function evalCodeModeAndComparison(): Promise<{
       hypothesis: 'Filtering 8 noisy files inside QuickJS reduces model steps and cumulative estimated input tokens.',
       baseline: {
         label: 'direct_sequential_8_files',
-        succeeded: dirBatch.lastText.includes('mod-5.ts'),
+        succeeded: dirBatch.succeeded,
         modelCalls: dirBatch.obs.totals.modelCalls,
         toolCalls: dirBatch.obs.totals.toolCalls,
         estimatedInputTokens: dirBatch.obs.totals.estimatedInputTokens,
         extraAuxiliaryCalls: 0,
         durationMs: dirBatch.durationMs,
-        notes: 'Every file body stays in conversation history across subsequent turns.',
+        notes: 'Sequential reads expose individual file bodies to the controlled provider.',
       },
       treatment: {
         label: 'code_mode_batch_8_files',
-        succeeded: cmBatch.lastText.includes('mod-5.ts'),
+        succeeded: cmBatch.succeeded,
         modelCalls: cmBatch.obs.totals.modelCalls,
         toolCalls: cmBatch.obs.totals.toolCalls,
         estimatedInputTokens: cmBatch.obs.totals.estimatedInputTokens,
         extraAuxiliaryCalls: 0,
         durationMs: cmBatch.durationMs,
-        notes: '8 Runtime-audited subcalls; only filtered result enters model context.',
+        notes: `Observed ${cmBatch.obs.totals.subcalls} nested reads. The provider checks for a filtered result and no raw file text.`,
       },
       delta: {
-        estimatedInputTokens: cmBatch.obs.totals.estimatedInputTokens - dirBatch.obs.totals.estimatedInputTokens,
-        modelCalls: cmBatch.obs.totals.modelCalls - dirBatch.obs.totals.modelCalls,
+        estimatedInputTokens: batchTokens,
+        modelCalls: batchSteps,
         extraAuxiliaryCalls: 0,
       },
-      verdict: cmBatch.obs.totals.estimatedInputTokens < dirBatch.obs.totals.estimatedInputTokens ? 'improved' : 'mixed_tradeoff',
-      takeaway: 'On multi-file filtering tasks, Code Mode substantially cuts model steps and cumulative context tokens.',
+      verdict: !batchOk ? 'inconclusive' : batchTokens < 0 ? 'improved' : 'mixed_tradeoff',
+      takeaway: batchOk ? `The controlled batch changed model calls by ${batchSteps} and estimated input tokens by ${batchTokens}.`
+        : 'One or both batch arms lacked the required execution or output evidence.',
     };
 
     const smallTokenDelta = cmSmall.obs.totals.estimatedInputTokens - dirSmall.obs.totals.estimatedInputTokens;
     const smallStepDelta = cmSmall.obs.totals.modelCalls - dirSmall.obs.totals.modelCalls;
-    const smallLatencyOverhead = cmSmall.durationMs > dirSmall.durationMs;
-    const smallVerdict: EvalComparisonResult['verdict'] =
-      smallTokenDelta < 0 && !smallLatencyOverhead
-        ? 'improved'
-        : smallTokenDelta < 0 || smallStepDelta < 0
-          ? 'mixed_tradeoff'
-          : 'degraded_or_overhead';
 
     const smallTaskComparison: EvalComparisonResult = {
       id: 'code_mode_vs_direct_single_file',
@@ -571,33 +549,32 @@ async function evalCodeModeAndComparison(): Promise<{
       hypothesis: 'For a trivial single-file read, wrapping in QuickJS adds WASM startup latency without reducing model steps.',
       baseline: {
         label: 'direct_single_read',
-        succeeded: dirSmall.lastText.includes('true'),
+        succeeded: dirSmall.succeeded,
         modelCalls: dirSmall.obs.totals.modelCalls,
         toolCalls: dirSmall.obs.totals.toolCalls,
         estimatedInputTokens: dirSmall.obs.totals.estimatedInputTokens,
         extraAuxiliaryCalls: 0,
         durationMs: dirSmall.durationMs,
-        notes: 'Direct read_file with minimal latency.',
+        notes: 'Direct read_file on the matching file.',
       },
       treatment: {
         label: 'code_mode_single_read',
-        succeeded: cmSmall.lastText.includes('true'),
+        succeeded: cmSmall.succeeded,
         modelCalls: cmSmall.obs.totals.modelCalls,
         toolCalls: cmSmall.obs.totals.toolCalls,
         estimatedInputTokens: cmSmall.obs.totals.estimatedInputTokens,
         extraAuxiliaryCalls: 0,
         durationMs: cmSmall.durationMs,
-        notes: `Same model steps (${cmSmall.obs.totals.modelCalls}); token delta ${smallTokenDelta}, duration ${cmSmall.durationMs}ms vs ${dirSmall.durationMs}ms.`,
+        notes: 'One outer call wraps one read. Wall times are single samples.',
       },
       delta: {
         estimatedInputTokens: smallTokenDelta,
         modelCalls: smallStepDelta,
         extraAuxiliaryCalls: 0,
       },
-      verdict: smallVerdict,
-      takeaway: smallVerdict === 'degraded_or_overhead'
-        ? 'Code Mode does not reduce model steps or tokens on single-file reads and adds sandbox startup latency.'
-        : 'Code Mode slightly shrinks returned payload tokens on single-file reads, while trading QuickJS startup latency without reducing model steps.',
+      verdict: !smallOk ? 'inconclusive' : smallTokenDelta < 0 ? 'mixed_tradeoff' : 'degraded_or_overhead',
+      takeaway: smallOk ? `Wrapping one read changed model calls by ${smallStepDelta} and estimated input tokens by ${smallTokenDelta}.`
+        : 'One or both single-file arms lacked the required execution or output evidence.',
     };
 
     return { scenario, batchComparison, smallTaskComparison };
@@ -766,9 +743,18 @@ async function evalHooksScenario(): Promise<EvalScenarioResult> {
     await waitForIdle(service, s.sessionId, false);
     const obs = await service.getObservability({ sessionId: s.sessionId });
     const missingShell = obs.hooks.some(h => h.errorMessage?.includes('spawn /bin/sh ENOENT'));
+    const blocked = obs.hooks.filter(h => h.hookId === 'eval-block-write' && h.event === 'PreToolUse'
+      && h.toolName === 'write_file' && h.outcome === 'blocked' && h.blocked);
+    const approvals = await db.store.listPendingApprovals(s.sessionId);
     const passed = !existsSync(join(workspace, 'blocked.txt'))
       && !existsSync(join(workspace, 'sub-blocked.txt'))
-      && obs.totals.hookBlocked >= 2;
+      && approvals.length === 0 && obs.totals.hookBlocked === 2 && blocked.length === 2
+      && blocked.some(h => h.toolCallId === 'hk-1') && blocked.some(h => h.toolCallId === 'hk-2:sub:1')
+      && callsMatch(obs.runs, [
+        { id: 'hk-1', name: 'write_file', execution: 'not_started' },
+        { id: 'hk-2', name: 'run_code' },
+        { id: 'hk-2:sub:1', parent: 'hk-2', name: 'write_file', execution: 'not_started' },
+      ]);
     return {
       id: 'hooks_lifecycle_blocking_and_subcalls',
       category: 'hooks',
@@ -845,11 +831,23 @@ async function evalFileArtifactsScenario(): Promise<EvalScenarioResult> {
     const view = await service.getSession({ sessionId: s.sessionId });
     const error = view.messages.find(m => m.role === 'tool' && m.isError);
     const code = error?.content.match(/^([A-Z_]{3,40}):/)?.[1];
-    const passed = artifacts.length === 1 && artifacts[0]!.format === 'pdf' && artifacts[0]!.previewPages.length >= 1;
+    const artifact = artifacts[0];
+    const pdf = artifact ? readFileSync(artifact.filePath) : null;
+    const verified = artifact && pdf && artifact.format === 'pdf'
+      && pdf.subarray(0, 5).toString() === '%PDF-' && pdf.subarray(-32).includes('%%EOF')
+      && pdf.length === artifact.sizeBytes && createHash('sha256').update(pdf).digest('hex') === artifact.sha256
+      && readFileSync(join(workspace, 'out', 'summary.pdf')).equals(pdf)
+      && artifact.previewPages.length >= 1 && artifact.previewPages.every(page => {
+        const png = readFileSync(page);
+        return png.length > 32 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+          && png.readUInt32BE(16) > 0 && png.readUInt32BE(20) > 0 && png.subarray(-8, -4).toString() === 'IEND';
+      });
+    const passed = artifacts.length === 1 && verified && !error
+      && callsMatch(obs.runs, [{ id: 'm3-pdf', name: 'doc_generate', approved: true }]);
     return {
       id: 'file_processing_and_artifact_delivery',
       category: 'file_artifacts',
-      description: 'M3 Upload/reference/multi-format processing and previewable artifact delivery',
+      description: 'M3 Approved PDF generation, artifact registration and rendered preview',
       status: passed ? 'passed' : 'failed',
       expectedBehavior: 'Generate PDF artifact with rendered PNG preview page',
       actualOutcome: `artifacts=${artifacts.length} previewPages=${artifacts[0]?.previewPages.length ?? 0}`,
@@ -911,6 +909,7 @@ async function evalCheckpointRestoreScenario(): Promise<EvalScenarioResult> {
     await waitForIdle(service, s.sessionId, true);
     const stages = service.checkpoints.listCheckpoints(s.sessionId, workspace);
     const cpId = stages[0]?.checkpointId ?? '';
+    const editedText = readFileSync(join(workspace, 'draft.txt'), 'utf8');
     service.checkpoints.restore({ sessionId: s.sessionId, cwd: workspace, checkpointId: cpId, scope: 'file', path: 'draft.txt' });
     const restoredText = readFileSync(join(workspace, 'draft.txt'), 'utf8');
     // Simulate external edit and confirm conflict protection
@@ -918,11 +917,12 @@ async function evalCheckpointRestoreScenario(): Promise<EvalScenarioResult> {
     let conflictBlocked = false;
     try {
       service.checkpoints.restore({ sessionId: s.sessionId, cwd: workspace, checkpointId: cpId, scope: 'stage' });
-    } catch {
-      conflictBlocked = true;
+    } catch (error) {
+      conflictBlocked = error instanceof CheckpointError && error.code === 'CHECKPOINT_CONFLICT' && error.status === 409;
     }
     const obs = await service.getObservability({ sessionId: s.sessionId });
-    const passed = restoredText === 'original-uncommitted\n'
+    const passed = editedText === 'agent-edited\n' && restoredText === 'original-uncommitted\n'
+      && callsMatch(obs.runs, [{ id: 'cp-e1', name: 'write_file', approved: true }])
       && conflictBlocked
       && readFileSync(join(workspace, 'draft.txt'), 'utf8') === 'external-user-edit\n';
     return {
@@ -952,15 +952,21 @@ async function evalCompactionComparison(): Promise<EvalComparisonResult> {
     const dataDir = join(root, doCompact ? 'data-on' : 'data-off');
     mkdirSync(dataDir, { recursive: true });
     let auxSummaryCalls = 0;
+    let finalSourceVerified = false;
     const provider: Provider = {
       id: 'eval-cmp-ab',
       async *stream(req: ProviderRequest): AsyncIterable<ProviderEvent> {
         if (req.tools.length === 0) {
           auxSummaryCalls += 1;
-          yield { type: 'turn', message: { role: 'assistant', content: 'Summary: KEY=42.', reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
+          const supplied = req.messages.some(m => m.content.includes('KEY=42'));
+          yield { type: 'turn', message: { role: 'assistant', content: supplied ? 'Summary: KEY=42.' : 'Missing key.',
+            reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
           return;
         }
-        yield { type: 'turn', message: { role: 'assistant', content: 'Ack: ' + 'y'.repeat(240), reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
+        const final = req.messages.at(-1)?.content === 'Continue with KEY.';
+        if (final) finalSourceVerified = carriedFact(req.messages, 'KEY=42', doCompact);
+        const content = final ? finalSourceVerified ? 'KEY=42' : 'Missing expected source.' : 'Ack: ' + 'y'.repeat(240);
+        yield { type: 'turn', message: { role: 'assistant', content, reasoning: '', toolCalls: [], finishReason: 'stop' }, usage: null };
       },
     };
     const db = await openHarnessStore({ dataDir });
@@ -975,7 +981,8 @@ async function evalCompactionComparison(): Promise<EvalComparisonResult> {
     try {
       const s = await service.createSession({ cwd: workspace, title: 'cmp-ab' });
       for (let i = 1; i <= 4; i += 1) {
-        await service.submit({ sessionId: s.sessionId, requestId: `t${i}`, text: `Turn ${i} KEY=42 ` + 'padding '.repeat(120) });
+        const key = i === 1 ? 'KEY=42 ' : '';
+        await service.submit({ sessionId: s.sessionId, requestId: `t${i}`, text: `Turn ${i} ${key}` + 'padding '.repeat(120) });
         await waitForIdle(service, s.sessionId);
       }
       if (doCompact) {
@@ -986,7 +993,15 @@ async function evalCompactionComparison(): Promise<EvalComparisonResult> {
       await waitForIdle(service, s.sessionId);
       const obs = await service.getObservability({ sessionId: s.sessionId });
       const finalRun = obs.runs.at(-1)!;
+      const view = await service.getSession({ sessionId: s.sessionId });
+      const last = view.messages.at(-1);
+      const succeeded = finalSourceVerified && last?.role === 'assistant' && last.content === 'KEY=42'
+        && obs.runs.length === 5 && obs.runs.every(run => run.status === 'completed' && !run.tools.length)
+        && finalRun.totals.modelCalls === 1 && finalRun.totals.estimatedInputTokens > 0
+        && (doCompact ? auxSummaryCalls === 1 && view.checkpoint?.summary.includes('KEY=42') === true
+          : auxSummaryCalls === 0 && view.checkpoint === null);
       return {
+        succeeded, modelCalls: finalRun.totals.modelCalls, toolCalls: finalRun.totals.toolCalls,
         finalStepTokens: finalRun.totals.estimatedInputTokens,
         auxSummaryCalls,
         durationMs: Date.now() - t0,
@@ -1000,37 +1015,40 @@ async function evalCompactionComparison(): Promise<EvalComparisonResult> {
   try {
     const withoutCompact = await runArm(false);
     const withCompact = await runArm(true);
+    const complete = withCompact.succeeded && withoutCompact.succeeded;
+    const delta = withCompact.finalStepTokens - withoutCompact.finalStepTokens;
     return {
       id: 'compaction_vs_uncompacted',
       title: 'Post-compaction continuation vs uncompacted full history',
       hypothesis: 'Compacting a 4-turn history shrinks next-turn input tokens at the cost of 1 summary model call.',
       baseline: {
         label: 'uncompacted_history',
-        succeeded: true,
-        modelCalls: 1,
-        toolCalls: 0,
+        succeeded: withoutCompact.succeeded,
+        modelCalls: withoutCompact.modelCalls,
+        toolCalls: withoutCompact.toolCalls,
         estimatedInputTokens: withoutCompact.finalStepTokens,
-        extraAuxiliaryCalls: 0,
+        extraAuxiliaryCalls: withoutCompact.auxSummaryCalls,
         durationMs: withoutCompact.durationMs,
-        notes: 'Full uncompressed history sent on turn 5.',
+        notes: 'Checks the original user fact on turn 5. Wall time covers all five turns.',
       },
       treatment: {
         label: 'compacted_checkpoint',
-        succeeded: true,
-        modelCalls: 1,
-        toolCalls: 0,
+        succeeded: withCompact.succeeded,
+        modelCalls: withCompact.modelCalls,
+        toolCalls: withCompact.toolCalls,
         estimatedInputTokens: withCompact.finalStepTokens,
         extraAuxiliaryCalls: withCompact.auxSummaryCalls,
         durationMs: withCompact.durationMs,
-        notes: `Shrunk turn-5 input by ${withoutCompact.finalStepTokens - withCompact.finalStepTokens} estimated tokens; cost ${withCompact.auxSummaryCalls} summary call.`,
+        notes: 'Checks a fact supplied only by the summary on turn 5. Wall time includes all five turns and compaction.',
       },
       delta: {
-        estimatedInputTokens: withCompact.finalStepTokens - withoutCompact.finalStepTokens,
-        modelCalls: 0,
-        extraAuxiliaryCalls: withCompact.auxSummaryCalls,
+        estimatedInputTokens: delta,
+        modelCalls: withCompact.modelCalls - withoutCompact.modelCalls,
+        extraAuxiliaryCalls: withCompact.auxSummaryCalls - withoutCompact.auxSummaryCalls,
       },
-      verdict: withCompact.finalStepTokens < withoutCompact.finalStepTokens ? 'improved' : 'mixed_tradeoff',
-      takeaway: 'Compaction measurably lowers subsequent prompt footprint while trading one auxiliary summary call and potential detail loss.',
+      verdict: !complete ? 'inconclusive' : delta < 0 ? 'improved' : 'degraded_or_overhead',
+      takeaway: complete ? `One summary call changed the fifth turn by ${delta} estimated input tokens. Total costs were not measured.`
+        : 'The expected fact, source or model calls could not be verified in both arms.',
     };
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1094,6 +1112,7 @@ async function main(): Promise<void> {
       failed: scenarios.filter(s => s.status === 'failed').length,
       pendingModule: scenarios.filter(s => s.status === 'pending_module').length,
       comparisons: comparisons.length,
+      allComparisonsVerified: comparisonsComplete(comparisons),
     },
     scenarios,
     comparisons,
@@ -1103,7 +1122,7 @@ async function main(): Promise<void> {
   saveReport(stamped, report);
   console.log(`Eval report written to ${stamped}`);
   console.log(JSON.stringify(report.summary));
-  if (report.summary.failed > 0 || comparisons.length !== 4) {
+  if (report.summary.passed !== report.summary.total || !report.summary.allComparisonsVerified) {
     process.exitCode = 1;
   }
 }
