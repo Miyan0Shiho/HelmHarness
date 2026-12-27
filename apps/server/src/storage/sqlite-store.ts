@@ -20,6 +20,7 @@ import type {
 import { RuntimeError, isTerminalStatus } from '@helmharness/runtime';
 import { HARNESS_DATABASE_FILE, openDatabase, type DatabaseHandle } from './database.ts';
 import { readForkHistory } from './fork-history.ts';
+import { prepareJournal } from './journal-statements.ts';
 import { acquireInstanceLock, type InstanceOwnership } from './instance-lock.ts';
 import {
   ApprovalDecisionSchema,
@@ -257,6 +258,7 @@ function storeFailure(error: unknown): RuntimeError {
  */
 export class SqliteStore implements Store {
   readonly #db: DatabaseHandle;
+  readonly #journal: ReturnType<typeof prepareJournal>;
   readonly #now: () => number;
   readonly #filePath: string;
   readonly #recovered: string[] = [];
@@ -264,12 +266,18 @@ export class SqliteStore implements Store {
 
   private constructor(db: DatabaseHandle, now: () => number, filePath: string) {
     this.#db = db;
+    this.#journal = prepareJournal(db);
     this.#now = now;
     this.#filePath = filePath;
   }
 
   static open(options: SqliteStoreOptions): SqliteStore {
-    return new SqliteStore(openDatabase(options.filePath), options.now ?? Date.now, options.filePath);
+    const db = openDatabase(options.filePath);
+    try { return new SqliteStore(db, options.now ?? Date.now, options.filePath); }
+    catch (error) {
+      db.close();
+      throw storeFailure(error);
+    }
   }
 
   get filePath(): string {
@@ -713,51 +721,41 @@ export class SqliteStore implements Store {
 
   #appendValidated(event: RuntimeEvent): StoredRuntimeEvent {
     const payload = canonicalJson(event);
-    const existing = this.#db.prepare<[string], EventRow>(
-      'SELECT event_id, session_id, run_id, seq, type, at, payload_json FROM events WHERE event_id = ?',
-    ).get(event.id);
+    const existing = this.#journal.event.get(event.id);
     if (existing !== undefined) {
       if (existing.session_id !== event.sessionId || existing.payload_json !== payload) {
         throw new RuntimeError('STORE_FAILURE', 'Duplicate event id with different content.');
       }
       return { event, seq: existing.seq };
     }
-    const session = this.#db.prepare<[string], { session_id: string }>(
-      'SELECT session_id FROM sessions WHERE session_id = ?',
-    ).get(event.sessionId);
-    if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session for runtime event.');
-    const sequence = this.#db.prepare<[string], { next_seq: number }>(
-      'SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM events WHERE session_id = ?',
-    ).get(event.sessionId);
-    const seq = sequence?.next_seq ?? 1;
-    this.#db.prepare(
-      'INSERT INTO events (event_id, session_id, run_id, seq, type, at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(event.id, event.sessionId, event.runId, seq, event.type, event.at, payload);
+    const cursor = this.#journal.cursor.get(event.sessionId);
+    if (!cursor) throw new RuntimeError('INVALID_INPUT', 'Unknown session for runtime event.');
+    const seq = cursor.next_seq;
+    this.#journal.insert.run(event.id, event.sessionId, event.runId, seq, event.type, event.at, payload);
     this.#project(event);
     return { event, seq };
   }
 
   #project(event: RuntimeEvent): void {
-    this.#db.prepare(
-      'UPDATE sessions SET updated_at = MAX(updated_at, ?) WHERE session_id = ?',
-    ).run(event.at, event.sessionId);
+    this.#journal.touchSession.run(event.at, event.sessionId);
+    const run = event.runId === null ? undefined : this.#journal.run.get(event.runId);
     if (event.runId !== null) {
-      const run = this.#db.prepare<[string], { session_id: string }>(
-        'SELECT session_id FROM runs WHERE run_id = ?',
-      ).get(event.runId);
-      if (run === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown run for runtime event.');
+      if (!run) throw new RuntimeError('INVALID_INPUT', 'Unknown run for runtime event.');
       if (run.session_id !== event.sessionId) {
         throw new RuntimeError('STORE_FAILURE', 'Runtime event session does not match the stored run.');
       }
     }
     switch (event.type) {
       case 'run.status':
-        this.#applyRunStatus(event);
+        if (!run || event.runId === null) throw new RuntimeError('INVALID_INPUT', 'Run status events require a run id.');
+        this.#applyRunStatus(event, event.runId, run.status);
         return;
       case 'message.user':
         this.#appendMessage(event.sessionId, event.message, event.id);
-        this.#db.prepare('UPDATE sessions SET title = ? WHERE session_id = ? AND title IS NULL')
-          .run([...((event.message.origin?.label ?? event.message.content).trim().split(/\r?\n/u)[0] ?? '')].slice(0, 60).join(''), event.sessionId);
+        this.#journal.setTitle.run(
+          [...((event.message.origin?.label ?? event.message.content).trim().split(/\r?\n/u)[0] ?? '')].slice(0, 60).join(''),
+          event.sessionId,
+        );
         break;
       case 'message.assistant':
       case 'tool.finished':
@@ -775,36 +773,21 @@ export class SqliteStore implements Store {
       default:
         break;
     }
-    if (event.runId !== null) {
-      this.#db.prepare(
-        'UPDATE runs SET updated_at = MAX(updated_at, ?) WHERE run_id = ?',
-      ).run(event.at, event.runId);
-    }
+    if (event.runId !== null) this.#journal.touchRun.run(event.at, event.runId);
   }
 
-  #applyRunStatus(event: Extract<RuntimeEvent, { type: 'run.status' }>): void {
-    const runId = event.runId;
-    if (runId === null) throw new RuntimeError('INVALID_INPUT', 'Run status events require a run id.');
-    const row = this.#db.prepare<[string], RunRow>(
-      'SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE run_id = ?',
-    ).get(runId);
-    if (row === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown run for status event.');
-    if (row.session_id !== event.sessionId) {
-      throw new RuntimeError('STORE_FAILURE', 'Run status event session does not match the stored run.');
-    }
-    const current = RunStatusSchema.safeParse(row.status);
+  #applyRunStatus(event: Extract<RuntimeEvent, { type: 'run.status' }>, runId: string, status: string): void {
+    const current = RunStatusSchema.safeParse(status);
     if (!current.success) throw new RuntimeError('STORE_FAILURE', 'Stored run status failed runtime validation.');
     if (isTerminalStatus(current.data)) {
       if (current.data !== event.status) {
         throw new RuntimeError('STORE_FAILURE', 'A terminal run cannot be updated with a different status.');
       }
       // Terminal evidence is immutable; a repeated terminal event only refreshes liveness.
-      this.#db.prepare('UPDATE runs SET updated_at = MAX(updated_at, ?) WHERE run_id = ?').run(event.at, runId);
+      this.#journal.touchRun.run(event.at, runId);
       return;
     }
-    this.#db.prepare(
-      'UPDATE runs SET status = ?, updated_at = MAX(updated_at, ?), error_json = ?, finish_reason = ? WHERE run_id = ?',
-    ).run(
+    this.#journal.setStatus.run(
       event.status,
       event.at,
       event.error === null ? null : canonicalJson(event.error),
@@ -814,13 +797,7 @@ export class SqliteStore implements Store {
   }
 
   #appendMessage(sessionId: string, message: HistoryMessage, eventId: string): void {
-    const next = this.#db.prepare<[string], { next_position: number }>(
-      'SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM messages WHERE session_id = ?',
-    ).get(sessionId);
-    const position = next?.next_position ?? 0;
-    this.#db.prepare(
-      'INSERT INTO messages (session_id, position, role, payload_json, event_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(sessionId, position, message.role, canonicalJson(message), eventId);
+    this.#journal.appendMessage.run(sessionId, sessionId, message.role, canonicalJson(message), eventId);
   }
 
   #applyApprovalRequested(event: Extract<RuntimeEvent, { type: 'approval.requested' }>): void {
