@@ -4,7 +4,7 @@ import { isNativeError } from 'node:util/types';
 import { dirname, join, resolve } from 'node:path';
 import {
   ApprovalResolutionBodySchema, DEEPSEEK_MODELS, UpdateSessionPermissionBodySchema,
-  findDeepSeekModelSpec, type TraceBundle, type TraceQuery,
+  findDeepSeekModelSpec, getApprovalRuleScope, type TraceBundle, type TraceQuery,
 } from '@helmharness/contracts';
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
@@ -36,7 +36,7 @@ import { HookManager, type HooksConfig } from './hooks/index.ts';
 import { FileArtifactManager, createFileTools } from './files/index.ts';
 import { CheckpointManager, wrapToolsWithCheckpoints } from './checkpoints/index.ts';
 import { QuestionManager, createQuestionTools } from './questions/index.ts';
-import { PermissionManager, suggestRulePattern } from './permissions/index.ts';
+import { PermissionManager } from './permissions/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
@@ -1289,18 +1289,22 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       if (entry === undefined) throw new ServiceFailure('APPROVAL_NOT_OWNED', 'Approval expired after restart.', 409);
       // Validate the complete rule before consuming the pending approval. Only
       // the winning decision may publish it, after the runtime's policy recheck.
-      const remember = input.decision === 'approve_session' || input.decision === 'approve_rule';
-      const rule = remember
+      const scope = input.decision === 'approve_session' || input.decision === 'approve_rule'
+        ? getApprovalRuleScope(approval.toolName, approval.input) : null;
+      if (scope?.kind === 'unsupported') {
+        throw new ServiceFailure('APPROVAL_SCOPE_UNAVAILABLE', '此调用无法生成明确的允许规则，请选择允许一次或拒绝。', 400);
+      }
+      const rule = scope !== null
         ? UpdateSessionPermissionBodySchema.shape.addRule.unwrap().parse({
           effect: 'allow',
           tool: approval.toolName,
-          pattern: input.rulePattern ?? suggestRulePattern(approval.toolName, approval.input),
+          pattern: input.rulePattern ?? ('pattern' in scope ? scope.pattern : undefined),
           scope: input.decision === 'approve_rule' ? 'persistent' : 'session',
         })
         : null;
       diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
         control: 'approval', stage: 'submitted', action: input.decision,
-        approval: e.ref(approvalId), call: e.ref(approval.toolCallId), ruleRequested: remember,
+        approval: e.ref(approvalId), call: e.ref(approval.toolCallId), ruleRequested: rule !== null,
       }));
       await entry.runtime.resolveApproval({
         approvalId,

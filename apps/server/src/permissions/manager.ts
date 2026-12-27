@@ -6,6 +6,7 @@ import {
   PermissionRuleSchema,
   UpdateSessionPermissionBodySchema,
   classifyToolName,
+  permissionTarget,
   type PermissionMode,
   type PermissionRule,
   type SessionPermissionPolicy,
@@ -13,6 +14,9 @@ import {
 } from '@helmharness/contracts';
 import { observe, type DiagnosticPort, type JsonValue, type PermissionGateOutcome, type PermissionGatePort } from '@helmharness/runtime';
 import { z } from 'zod';
+import { isSafeReadOnlyShellCommand, matchesRule } from './scope.ts';
+
+export { isSafeReadOnlyShellCommand, suggestRulePattern } from './scope.ts';
 
 const StoredPermissionsSchema = z.object({
   version: z.literal(1),
@@ -49,77 +53,10 @@ const SANDBOX_AUTO_TOOLS = new Set([
   'update_goal',
 ]);
 
-/** Shell commands that are strictly read-only when containing no redirects, subshells, or chaining. */
-const SAFE_READONLY_SHELL_PREFIXES = [
-  'ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'stat', 'file', 'which', 'whoami', 'uname', 'date', 'env',
-  'echo', 'printf', 'grep', 'rg', 'fd', 'find', 'tree', 'du', 'df',
-  'git status', 'git diff', 'git log', 'git branch', 'git show', 'git rev-parse', 'git remote -v', 'git tag',
-  'node -v', 'node --version', 'pnpm -v', 'pnpm --version', 'npm -v', 'python3 --version', 'python --version',
-  'tsc --version', 'cargo --version', 'go version', 'rustc --version',
-];
-
-/** Shell metacharacters or destructive patterns that must never auto-approve as read-only or blind sandbox-auto. */
-const SHELL_CHAIN_OR_REDIRECT = /[><|;&`\n\r]|\$\(|\$\{/;
 const DESTRUCTIVE_SHELL_PATTERN = /(?:^|\s)(?:sudo|rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|mkfs|dd\s+if=|chmod\s+-R\s+777|git\s+push\s+.*--force|git\s+reset\s+--hard\s+HEAD~|curl\s+[^|]*\|\s*(?:sh|bash|zsh))/i;
-
-export function isSafeReadOnlyShellCommand(command: string): boolean {
-  const trimmed = command.trim();
-  if (trimmed.length === 0 || SHELL_CHAIN_OR_REDIRECT.test(trimmed)) return false;
-  if (/\bfind\b.*\s(?:-exec|-execdir|-delete|-ok)\b/.test(trimmed)) return false;
-  return SAFE_READONLY_SHELL_PREFIXES.some(prefix =>
-    trimmed === prefix || trimmed.startsWith(`${prefix} `),
-  );
-}
 
 export function isDestructiveShellCommand(command: string): boolean {
   return DESTRUCTIVE_SHELL_PATTERN.test(command.trim());
-}
-
-function globMatch(pattern: string, value: string): boolean {
-  const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*/g, '__DOUBLE_STAR__')
-    .replace(/\*/g, '[^/]*')
-    .replace(/\?/g, '.')
-    .replace(/__DOUBLE_STAR__/g, '.*');
-  return new RegExp(`^${escaped}$`, 'i').test(value);
-}
-
-function extractTargetForRule(toolName: string, input: JsonValue): string {
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) return '';
-  const rec = input as Record<string, unknown>;
-  if (toolName === 'shell' || toolName === 'task_start') {
-    return typeof rec.command === 'string' ? rec.command.trim() : '';
-  }
-  for (const key of ['path', 'filePath', 'outputPath', 'texPath', 'url', 'query']) {
-    if (typeof rec[key] === 'string') return rec[key].trim();
-  }
-  return '';
-}
-
-function matchesRule(rule: PermissionRule, toolName: string, input: JsonValue): boolean {
-  if (!globMatch(rule.tool, toolName)) return false;
-  if (!rule.pattern) return true;
-  const target = extractTargetForRule(toolName, input);
-  if (target === '') return false;
-  return target === rule.pattern || target.startsWith(rule.pattern) || globMatch(rule.pattern, target);
-}
-
-/** Suggests a smart default pattern when the user clicks "Allow similar for session / rule". */
-export function suggestRulePattern(toolName: string, input: JsonValue): string | undefined {
-  const target = extractTargetForRule(toolName, input);
-  if (!target) return undefined;
-  if (toolName === 'shell' || toolName === 'task_start') {
-    const parts = target.split(/\s+/);
-    if (parts.length >= 2 && (parts[0] === 'git' || parts[0] === 'pnpm' || parts[0] === 'npm' || parts[0] === 'cargo' || parts[0] === 'python3')) {
-      return `${parts[0]} ${parts[1]}*`;
-    }
-    return parts[0] ? `${parts[0]}*` : undefined;
-  }
-  if (WORKSPACE_EDIT_TOOLS.has(toolName) || toolName === 'web_search' || toolName === 'web_fetch') {
-    return undefined;
-  }
-  return target;
 }
 
 /**
@@ -247,14 +184,15 @@ export class PermissionManager {
 
     const meta = classifyToolName(input.toolName);
     const isShell = input.toolName === 'shell' || input.toolName === 'task_start';
-    const shellCmd = isShell ? extractTargetForRule(input.toolName, input.input) : '';
-    const safeReadOnlyShell = isShell && isSafeReadOnlyShellCommand(shellCmd);
+    const shellCmd = isShell ? permissionTarget(input.toolName, input.input) : '';
+    const safeReadOnlyShell = input.toolName === 'shell' && isSafeReadOnlyShellCommand(shellCmd);
 
     // 2. Plan mode: strictly read-only (blocks all mutating tools without prompting).
     if (policy.mode === 'plan') {
-      if (meta.readOnly || safeReadOnlyShell || !input.definitionRequiresApproval) {
+      if (safeReadOnlyShell || (meta.readOnly && !input.definitionRequiresApproval)) {
         return decide({ kind: 'allow' }, 'plan_read');
       }
+      if (meta.readOnly) return decide({ kind: 'ask' }, 'plan_read');
       return decide({
         kind: 'deny',
         reason: `当前会话处于「只读规划 (Plan)」模式，已阻止变更操作 ${input.toolName}。请切换到「询问」「自动编辑」或「沙箱全自动」模式后再执行写入。`,
