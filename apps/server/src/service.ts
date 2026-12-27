@@ -1022,6 +1022,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const blocks: ToolContentBlock[] = [...(input.contentBlocks ?? [])];
         const attachedLines: string[] = [];
         const selected: { id: string; included: boolean; image: boolean }[] = [];
+        let readImages = false;
         if (input.attachments && input.attachments.length > 0) {
           const { cwd } = await session(input.sessionId);
           let totalImageBytes = 0;
@@ -1042,6 +1043,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
               && blocks.length < TOOL_CONTENT_LIMITS.maxBlocks
             ) {
               const available = Math.min(TOOL_CONTENT_LIMITS.maxImageBytes, TOOL_CONTENT_LIMITS.maxTotalImageBytes - totalImageBytes);
+              readImages = true;
               const image = await files.readAttachment(cwd, rec, available);
               if (image) {
                 totalImageBytes += image.length;
@@ -1055,6 +1057,18 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
               }
             }
           }
+        }
+        // DELETE /files can run while an image stream is being read. A
+        // message with an explicit selection must not become a partial one.
+        const unavailable = selected.some(item =>
+          !item.included || (readImages && !files.getFile(input.sessionId, item.id)));
+        if (unavailable) {
+          diagnostics?.record({ sessionId: input.sessionId }, 'control.changed', e => ({
+            control: 'submit', stage: 'rejected', reason: 'attachment_unavailable', request: e.ref(input.requestId),
+            attachments: selected.map(x => ({ id: e.ref(x.id), included: false, image: false })),
+            blocks: 0,
+          }));
+          throw new ServiceFailure('ATTACHMENT_UNAVAILABLE', '附件已移除或不属于此会话，请移除失效的附件或重新上传。', 409);
         }
         const submitText = attachedLines.length > 0
           ? `${input.text}\n\n[本轮附加文件]\n${attachedLines.join('\n')}`
@@ -1186,6 +1200,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     async rewindSession(input) {
       const { fork: forked } = await admitted(() => locked(input.sessionId, async () => {
         const source = idleSource(input.sessionId);
+        // Uploaded files belong to the source session. A branch receives
+        // history only, so reject before creating an unusable new branch.
+        if (input.attachments?.length) {
+          throw new ServiceFailure('ATTACHMENT_UNAVAILABLE', '附件仅属于原会话，请先创建分支再重新上传。', 409);
+        }
         return forkLocked(source, input, branch => inheritRewindMode(input.sessionId, branch.sessionId));
       }));
       if (input.skills && input.skills.length > 0) {
@@ -1198,7 +1217,6 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           sessionId: forked.sessionId,
           requestId: input.requestId ?? randomUUID(),
           text: input.newPrompt,
-          ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
         });
         return { session: forked, run: submitted.run };
       }
