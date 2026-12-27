@@ -11,7 +11,7 @@
   },
   "scripts": {
     "preinstall": "node scripts/check-runtime.mjs",
-    "check:docs": "python3 scripts/check_repository.py",
+    "check:docs": "node scripts/check-repository.mjs",
     "typecheck": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && pnpm -r --if-present typecheck",
     "test": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && pnpm -r --if-present test",
     "build": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && pnpm --filter helmharness-web build",
