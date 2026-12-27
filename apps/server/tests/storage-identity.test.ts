@@ -62,6 +62,35 @@ test('recovery does not mistake earlier user turns for accepted steering with th
   assert.deepEqual(history.map(m => m.content), ['old', 'new', 'correction']);
 });
 
+test('an early correction remains pending if a later primary prompt reused its ID', async t => {
+  const { store, restart } = await setup(t);
+  const identity = { sessionId: 'a', runId: 'first', requestId: 'request-first' };
+  await store.appendEvent({ ...identity, type: 'steering.queued', at: 2, id: 'early',
+    message: { role: 'user', content: 'correction before prompt commit' } });
+  await store.appendEvent({ ...identity, type: 'message.user', at: 3, id: 'original',
+    message: { role: 'user', content: 'original prompt' } });
+  const recovered = restart();
+  await recovered.recover();
+  await recovered.recover();
+  assert.deepEqual((await recovered.loadSession('a')).messages.map(m => m.content),
+    ['original prompt', 'correction before prompt commit']);
+  assert.equal((await recovered.listEvents({ sessionId: 'a' })).filter(e => e.event.type === 'tool.started').length, 0);
+});
+
+test('a steering envelope with inconsistent identity aborts the entire recovery transaction', async t => {
+  const { store, filePath, restart } = await setup(t);
+  await store.appendEvent({ sessionId: 'a', runId: 'first', requestId: 'correction',
+    type: 'steering.queued', at: 2, id: 'queued', message: { role: 'user', content: 'draft' } });
+  const db = createDatabaseHandle(filePath);
+  try {
+    db.prepare("UPDATE events SET payload_json = json_set(payload_json, '$.id', 'different') WHERE event_id = 'queued'").run();
+  } finally { db.close(); }
+  const recovered = restart();
+  await assert.rejects(recovered.recover(), { code: 'STORE_FAILURE' });
+  assert.equal((await recovered.loadSession('a')).activeRun?.runId, 'first');
+  assert.deepEqual((await recovered.loadSession('b')).messages, []);
+});
+
 test('a previous receipt cannot close a repeated pending proposal after a crash', async t => {
   const { store, reserve, restart } = await setup(t);
   const propose = (runId: string, id: string) => store.appendEvent({
@@ -83,6 +112,9 @@ test('a previous receipt cannot close a repeated pending proposal after a crash'
   const last = (await reopened.loadSession('a')).messages.at(-1);
   assert.ok(last?.role === 'tool' && last.isError && last.toolCallId === 'reused');
   assert.equal((await reopened.listEvents({ sessionId: 'a' })).some(e => e.event.type === 'tool.started'), false);
+  await reopened.forkSession({ sourceSessionId: 'a', sessionId: 'child' });
+  assert.deepEqual((await reopened.loadSession('child')).messages, (await reopened.loadSession('a')).messages);
+  assert.equal((await reopened.listEvents({ sessionId: 'child' })).some(e => e.event.type === 'tool.started'), false);
 });
 
 test('a corrupt session pointer cannot import a different session’s summary during load or fork', async t => {
@@ -114,6 +146,9 @@ test('recovery closes the remaining occurrence of a rejected duplicate once, in 
   assert.deepEqual((await reopened.recover()).closedToolCalls, ['other', 'same']);
   assert.deepEqual((await reopened.recover()).closedToolCalls, []);
   assert.equal((await reopened.loadSession('a')).messages.length, 4);
+  await assert.rejects(reopened.forkSession({ sourceSessionId: 'a', sessionId: 'cut', messageCount: 3 }), { code: 'INVALID_INPUT' });
+  await reopened.forkSession({ sourceSessionId: 'a', sessionId: 'complete' });
+  assert.deepEqual((await reopened.loadSession('complete')).messages, (await reopened.loadSession('a')).messages);
 });
 
 test('session projection keeps legacy rows aligned without inventing run identities', async t => {

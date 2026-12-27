@@ -1125,16 +1125,27 @@ export class SqliteStore implements Store {
     const steering = this.#db.prepare<[], EventRow>(
       "SELECT * FROM events WHERE type = 'steering.queued' ORDER BY session_id, seq",
     ).all();
+    if (!steering.length) return { interruptedRuns, closedToolCalls, expiredApprovals };
+    const candidates = this.#db.prepare<[string, string | null, number, string], EventRow>(
+      `SELECT * FROM events WHERE session_id = ? AND run_id IS ? AND seq > ? AND type = 'message.user'
+       AND json_extract(payload_json, '$.requestId') = ? ORDER BY seq`,
+    );
     for (const row of steering) {
-      const event = parseRuntimeEvent(parseJsonValue(row.payload_json));
-      if (event.type !== 'steering.queued') throw new RuntimeError('STORE_FAILURE', 'Steering journal type mismatch.');
-      // Steering request IDs are scoped to a run. Its original prompt can
-      // also have the same ID, so only a later application counts.
-      const applied = this.#db.prepare<[string, string | null, number, string], { present: number }>(
-        `SELECT 1 AS present FROM events
-         WHERE session_id = ? AND run_id IS ? AND seq > ? AND type = 'message.user'
-         AND json_extract(payload_json, '$.requestId') = ? LIMIT 1`,
-      ).get(event.sessionId, event.runId, row.seq, event.requestId);
+      const event = storedEvent(row.payload_json);
+      if (event.type !== 'steering.queued' || event.sessionId !== row.session_id || event.runId !== row.run_id ||
+          event.id !== row.event_id) throw new RuntimeError('STORE_FAILURE', 'Steering journal identity mismatch.');
+      // A primary prompt and a correction may share a request ID. Even
+      // when the correction was queued first, only its own body settles it.
+      let applied = false;
+      for (const candidate of candidates.iterate(event.sessionId, event.runId, row.seq, event.requestId)) {
+        const later = storedEvent(candidate.payload_json);
+        if (later.type !== 'message.user' || later.sessionId !== event.sessionId || later.runId !== event.runId ||
+            later.id !== candidate.event_id) throw new RuntimeError('STORE_FAILURE', 'Steering application identity mismatch.');
+        if (canonicalJson(later.message) === canonicalJson(event.message)) {
+          applied = true;
+          break;
+        }
+      }
       if (!applied) committed.push(this.#appendValidated({
         type: 'message.user', id: 'evt_' + randomUUID(), at: Math.max(this.#now(), event.at),
         sessionId: event.sessionId, runId: event.runId, requestId: event.requestId, message: event.message,

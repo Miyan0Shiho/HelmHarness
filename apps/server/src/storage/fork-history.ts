@@ -37,8 +37,9 @@ export function readForkHistory(db: DatabaseHandle, session: string, count?: num
   ).iterate(session, count ?? -1);
 
   const selected: SelectedMessage[] = [];
-  const pending = new Map<string, { seq: number; name: string; runId: string | null }>();
+  const pending = new Map<string, { seq: number; names: string[]; next: number; runId: string | null }>();
   const receipts = new Map<string, { proposal: number; item: SelectedMessage }>();
+  const rejectedFrom = new Map<string, number>();
   let last = 0;
   for (const row of rows) {
     if (row.position !== selected.length || !row.event_id || row.seq <= last) {
@@ -61,20 +62,26 @@ export function readForkHistory(db: DatabaseHandle, session: string, count?: num
       const id = event.message.toolCallId;
       const call = pending.get(id);
       if (!call) throw new RuntimeError('INVALID_INPUT', 'Fork boundary contains an unmatched or repeated tool result.');
-      if (call.name !== event.toolName || call.runId !== event.runId) {
+      if (call.names[call.next] !== event.toolName || call.runId !== event.runId) {
         throw new RuntimeError('STORE_FAILURE', 'Fork receipt does not match its tool proposal.');
       }
-      pending.delete(id);
-      receipts.set(id, { proposal: call.seq, item });
+      if (++call.next === call.names.length) pending.delete(id);
+      if (call.names.length > 1 || receipts.has(id) || rejectedFrom.has(id)) {
+        // The runtime persists its rejection of duplicate IDs. Preserve the
+        // historical errors without giving them a prior occurrence's start.
+        if (!event.message.isError) throw new RuntimeError('INVALID_INPUT', 'A repeated tool call cannot have succeeded.');
+        if (!rejectedFrom.has(id)) rejectedFrom.set(id, call.seq);
+      } else {
+        receipts.set(id, { proposal: call.seq, item });
+      }
       continue;
     }
     if (pending.size) throw new RuntimeError('INVALID_INPUT', 'Fork boundary splits a tool call group.');
     if (event.type === 'message.assistant') {
       for (const call of event.message.toolCalls) {
-        if (pending.has(call.id) || receipts.has(call.id)) {
-          throw new RuntimeError('INVALID_INPUT', 'Fork history contains duplicate tool call ids.');
-        }
-        pending.set(call.id, { seq: row.seq, runId: event.runId, name: call.name });
+        const group = pending.get(call.id) ?? { seq: row.seq, runId: event.runId, names: [], next: 0 };
+        group.names.push(call.name);
+        pending.set(call.id, group);
       }
     }
   }
@@ -83,7 +90,7 @@ export function readForkHistory(db: DatabaseHandle, session: string, count?: num
     throw new RuntimeError('INVALID_INPUT', 'Fork message boundary exceeds source history.');
   }
   if (pending.size) throw new RuntimeError('INVALID_INPUT', 'Fork boundary splits a tool call group.');
-  if (!receipts.size) return selected;
+  if (!receipts.size && !rejectedFrom.size) return selected;
 
   const starts = db.prepare<[string, number], JournalRef>(
     `SELECT event_id, run_id, type, seq, payload_json FROM events
@@ -92,6 +99,10 @@ export function readForkHistory(db: DatabaseHandle, session: string, count?: num
   for (const row of starts) {
     const event = readEvent(row, session);
     if (event.type !== 'tool.started') throw new RuntimeError('STORE_FAILURE', 'Missing tool start event.');
+    const rejected = rejectedFrom.get(event.toolCallId);
+    if (rejected !== undefined && row.seq > rejected) {
+      throw new RuntimeError('STORE_FAILURE', 'A rejected duplicate has an execution event.');
+    }
     const receipt = receipts.get(event.toolCallId);
     if (!receipt || row.seq <= receipt.proposal || row.seq >= receipt.item.seq) continue;
     const item = receipt.item;

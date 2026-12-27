@@ -96,6 +96,38 @@ for (const id of ['stream-a', 'final-a']) {
   });
 }
 
+for (const outcome of ['rejected', 'started', 'succeeded'] as const) {
+  test('a repeated proposal in a later run is only copyable as unexecuted rejection — ' + outcome, async t => {
+    const { store, events } = await setup(t);
+    const base = { sessionId: 'a', runId: 'repeat' };
+    await store.reserveRun({ ...base, requestId: 'new', at: 9 });
+    await store.appendEvent({ ...base, id: 'next', type: 'message.assistant', at: 10, usage: null,
+      message: { role: 'assistant', content: '', reasoning: '', finishReason: 'tool_calls',
+        toolCalls: [{ id: 'read', name: 'read_file', argumentsJson: '{}' }] } });
+    if (outcome === 'started') await store.appendEvent({ ...base, type: 'tool.started', id: 'again', at: 11,
+      approvalId: null, input: { path: 'second' }, toolCallId: 'read', toolName: 'read_file' });
+    await store.appendEvent({ ...base, type: 'tool.finished', id: 'repeat-result', at: 12, toolName: 'read_file',
+      message: { role: 'tool', toolCallId: 'read', content: 'repeated', isError: outcome !== 'succeeded' } });
+    await store.appendEvent({ ...base, type: 'run.status', id: 'end', at: 13, status: 'completed',
+      reason: null, finishReason: 'stop', error: null });
+    const copy = store.forkSession({ sourceSessionId: 'a', sessionId: 'child' });
+    if (outcome !== 'rejected') {
+      await assert.rejects(copy);
+      assert.equal(await store.getSession('child'), null);
+      return;
+    }
+    await copy;
+    const journal = await events();
+    const starts = journal.filter(e => e.type === 'tool.started');
+    assert.equal(starts.length, 1);
+    assert.deepEqual(starts[0]?.input, { path: 'a' });
+    const results = journal.filter(e => e.type === 'tool.finished');
+    assert.equal(starts[0]?.runId, results[0]?.runId);
+    assert.notEqual(starts[0]?.runId, results[1]?.runId);
+    assert.deepEqual((await store.loadSession('child')).messages, (await store.loadSession('a')).messages);
+  });
+}
+
 test('an empty fork does not inspect later messages or stream fragments', async t => {
   const { change, fork, events } = await setup(t);
   change("UPDATE events SET payload_json='invalid' WHERE event_id='prompt-a'");
