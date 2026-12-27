@@ -159,9 +159,12 @@ node scripts/verification/trace-ui.ts
 node scripts/verification/offline-trace.mjs
 node scripts/eval/benchmark-trace.ts --pairs=10
 node scripts/eval/benchmark-endurance.mjs --pairs=10 --out=output/inventory-pairs
+node scripts/eval/benchmark-trace-checkpoints.mjs --mode=returned --pairs=4 --sheets=26 --out=output/checkpoint-returns
 ```
 
 `benchmark-endurance.mjs` 按与清单任务一致的工作负载交替采集开关。默认先预热一对，再计十对，每次使用新进程，完整 26 批，参数 `--sheets=2` 只用于快速自检。`comparison.json` 单列开关顺序、每批耗时、统计和请求规模与产物的摘要。执行时间包含审批轮询，排除导出、搭建、重启和事后查询。命令先检查请求规模、工具、模拟用量、保留数和文件结果，工作量不匹配就中止比较。
+
+`benchmark-trace-checkpoints.mjs` 比较两种都开启元数据的本地库存运行。对照组沿用原写入行为。实验组仅在临时库存诊断库另开一个连接，`--mode=returned` 在末条记录为工具返回的提交后发信号，`--mode=paced` 每 12 笔提交发一次。原自动检查点与提交边界保留。空闲工作线程在至少 1,460 个新页帧尚未写回时尝试 PASSIVE 检查点，已有探测时合并信号。四对按 AB、BA、BA、AB 交替，不剔除首轮。建议先用 `--sheets=2 --pairs=2`。只接受新输出目录，`comparison.json` 保留工作负载摘要、各轮事务统计、尾部耗时与后台忙计数。仅用于[性能对照](work/v0.6.0-trace-perf.md)，不接受业务数据库路径，不修改服务行为。
 
 应用变更仍需运行 `pnpm check`。若前置套件失败，另跑 `pnpm typecheck`、`pnpm check:architecture` 和 `python3 scripts/check_repository.py` 并记录阻塞。Windows 可用 `py -3.12 scripts/check_repository.py` 单独核对文档。
 
