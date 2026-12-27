@@ -97,6 +97,18 @@ export function sandboxAvailable(): boolean {
   try { accessSync('/usr/bin/sandbox-exec', constants.X_OK); return true; } catch { return false; }
 }
 
+function requiresSandbox(policy: ExecutionPolicySnapshot): boolean {
+  return policy.explicit || policy.mode !== 'full-access' || policy.network === 'off' || policy.protectedPaths.length > 0;
+}
+
+/** Preflight before allocating a task log. launchExecution also checks this
+ * and validates all execution paths immediately before launching. */
+export function assertExecutionBackend(policy: ExecutionPolicySnapshot): void {
+  if (requiresSandbox(policy) && !sandboxAvailable()) {
+    throw new Error('OS sandbox unavailable: this execution policy requires macOS sandbox-exec. Execution refused.');
+  }
+}
+
 function executionCommand(request: ExecutionRequest): { file: string; args: string[]; scratchTmp?: string | undefined } {
   const policy = request.policy;
   assertExecutionPolicyPaths(policy);
@@ -104,11 +116,8 @@ function executionCommand(request: ExecutionRequest): { file: string; args: stri
   if (path === '..' || path.startsWith('..' + sep) || isAbsolute(path)) {
     throw new Error('Execution cwd escapes the policy workspace.');
   }
-  const restricted = policy.explicit || policy.mode !== 'full-access' || policy.network === 'off' || policy.protectedPaths.length > 0;
-  if (!restricted) return { file: request.shellPath, args: ['-c', request.command] };
-  if (!sandboxAvailable()) {
-    throw new Error('OS sandbox unavailable: this execution policy requires macOS sandbox-exec. Execution refused.');
-  }
+  if (!requiresSandbox(policy)) return { file: request.shellPath, args: ['-c', request.command] };
+  assertExecutionBackend(policy);
   // Isolated per-workspace TMPDIR so dev tools (pytest, cargo, gcc, npm, git commit)
   // can write temp files in workspace-write mode without exposing sibling /tmp directories.
   const scratchTmp = join(

@@ -22,6 +22,8 @@ Windows 上，服务保护路径及所有显式策略继续要求 OS 沙箱，�
 
 Hook 仍从 JSON 标准输入接收事件，在可信工作目录运行。命令环境执行凭据及加载器过滤。标准输出按 UTF-8 跨块解码，上限 128 KiB。超出时终止执行并丢弃整份决策和改写结果，允许阻断的同步事件按阻断处理，避免截断后的早期允许盖过末尾拒绝。异步与仅通知事件仍只记录结果。
 
+Windows 文件权限通过系统自带的 Windows PowerShell 和支持 DACL 的本地文件系统实现。模型配置、MCP 与 Hook 配置的原子替换、`write_file` 新文件和独立任务日志目录在写入内容前只授权当前账户、SYSTEM、Administrators。日志文件继承各自会话目录的权限。覆盖已有工作区文件时保留其访问权限，无法保持时停止写入。用户指定的上级目录权限不变。`write_file` 与 `edit` 写完同目录临时文件后核对文件身份再替换。Node 缺少带比较条件的原子替换，最终校验和改名之间仍有并发窗口。
+
 `task_start` 默认继续使用管道；`pty: true` 可配 `cols/rows`（默认80/24，范围1–1000），通过 `task_resize` 更新尺寸。PTY 的 stdout/stderr 合并为真实终端流，保留终端控制码。`task_input` 原样写入，`eof` 向 PTY 发送 EOT（Ctrl-D），不能声称半关闭终端。取消等待不杀后台任务；停止、超时和 registry close 回收执行组。交互式 shell 的 job-control 组在第一次信号前通过进程树快照纳入清理；进程正常退出也清理剩余普通后台子组。
 
 验证入口：在项目要求的 Node 26 环境运行 `node --test --test-concurrency=1 apps/server/tests/execution-policy.test.ts apps/server/tests/sandbox-execution.test.ts apps/server/tests/pty-process.test.ts`。OS测试只用临时目录、测试自有进程和随机 loopback 端口，覆盖正常操作与真实权限拒绝；不调用模型、不读取根 `.env`，不连接用户现有服务。

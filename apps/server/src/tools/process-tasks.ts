@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stripAnsi, TaskLog, type TaskLogPage, type TaskLogTail } from './task-log.ts';
-import { killExecutionGroup, launchExecution, validateTerminalSize, type ExecutionHandle } from '../execution/launcher.ts';
+import { assertExecutionBackend, killExecutionGroup, launchExecution, validateTerminalSize, type ExecutionHandle } from '../execution/launcher.ts';
+import { windowsPrivateLeaf } from '../private-path.ts';
 import { executionEnvironment, snapshotExecutionPolicy, type ExecutionPolicySnapshot } from '../execution/policy.ts';
 
 export type ProcessTaskStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'timed-out';
@@ -115,6 +116,7 @@ export class ProcessTaskManager {
   readonly #executionPolicy: ExecutionPolicySnapshot | undefined;
   readonly #tasks = new Map<string, Task>();
   #logDirectory: string | null = null;
+  #logIdentity: BigIntStats | null = null;
   #closed = false;
 
   constructor(options: ProcessTaskOptions) {
@@ -152,6 +154,8 @@ export class ProcessTaskManager {
     if (request.pty !== true && (request.cols !== undefined || request.rows !== undefined)) {
       throw new Error('cols and rows require pty: true.');
     }
+    const policy = this.#executionPolicy ?? snapshotExecutionPolicy(request.cwd);
+    assertExecutionBackend(policy);
     const id = 'task_' + randomUUID();
     let log: TaskLog;
     try {
@@ -164,7 +168,7 @@ export class ProcessTaskManager {
       execution = launchExecution({
         shellPath: this.#shellPath, command: request.command, cwd: request.cwd,
         environment: this.#environment,
-        policy: this.#executionPolicy ?? snapshotExecutionPolicy(request.cwd),
+        policy,
         pty: request.pty === true,
         ...(cols === null ? {} : { cols }), ...(rows === null ? {} : { rows }),
       });
@@ -391,27 +395,40 @@ export class ProcessTaskManager {
     this.#tasks.clear();
     if (this.#logDirectory !== null) {
       try {
-        rmSync(this.#logDirectory, { recursive: true, force: true });
+        if (this.#ownsLogDirectory(this.#logDirectory)) {
+          rmSync(this.#logDirectory, { recursive: true, force: true });
+        }
       } catch {
         // A leftover log directory must not mask shutdown.
       }
       this.#logDirectory = null;
+      this.#logIdentity = null;
     }
   }
 
+  #ownsLogDirectory(path: string): boolean {
+    const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    return current?.isDirectory() === true && current.dev === this.#logIdentity?.dev && current.ino === this.#logIdentity.ino;
+  }
+
   #ensureLogDirectory(): string {
-    if (this.#logDirectory !== null) return this.#logDirectory;
-    if (this.#logRoot === null) {
-      this.#logDirectory = mkdtempSync(join(tmpdir(), 'helmharness-tasklogs-'));
+    if (this.#logDirectory !== null) {
+      if (!this.#ownsLogDirectory(this.#logDirectory)) throw new Error('Task log directory changed.');
       return this.#logDirectory;
     }
-    mkdirSync(this.#logRoot, { recursive: true, mode: 0o700 });
-    const info = lstatSync(this.#logRoot);
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw new Error('Task log root must be a real directory: ' + this.#logRoot);
+    if (this.#logRoot !== null) {
+      mkdirSync(this.#logRoot, { recursive: true, mode: 0o700 });
+      if (!lstatSync(this.#logRoot).isDirectory()) {
+        throw new Error('Task log root must be a real directory: ' + this.#logRoot);
+      }
     }
-    this.#logDirectory = mkdtempSync(join(this.#logRoot, 'session-'));
-    return this.#logDirectory;
+    const prefix = this.#logRoot === null ? join(tmpdir(), 'helmharness-tasklogs-') : join(this.#logRoot, 'session-');
+    const path = process.platform === 'win32' ? prefix + randomUUID() : mkdtempSync(prefix);
+    this.#logIdentity = process.platform === 'win32'
+      ? windowsPrivateLeaf(path, 'directory')
+      : lstatSync(path, { bigint: true });
+    this.#logDirectory = path;
+    return path;
   }
 
   #require(taskId: string): Task {
