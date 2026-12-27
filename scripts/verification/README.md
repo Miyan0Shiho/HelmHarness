@@ -40,6 +40,8 @@ Web 停止按钮向 `POST /api/sessions/:id/cancel` 发送当前界面的 `targe
 
 业务观测面板的助手消息用量逐条选择供应商实测或本地估算，估算存在时总数显示“约”。缺用量的调用只统计次数，不把局部输出当成总量。分支继承的消息不重复计数。用 `node --test apps/web/tests/usage-summary.test.ts` 复查。
 
+`node scripts/verification/tasks-ui.ts` 用受控的任务接口回包和真实 Chrome 复查后台进程面板。重点检查任务间草稿隔离、重复回车、输入回执乱序、刷新和停止后的日志归属。Windows 真实进程与终端生命周期另见[执行说明](../../apps/server/src/execution/README.md)。
+
 ## v0.6.0 P0 模型验收
 
 先用 `pnpm verify:offline` 对核心和 20 道试题执行离线回放。生产构建后用 `pnpm verify:compaction-ui` 在本机 Chrome 验证压缩失败时保留历史和继续操作。两条命令均不调用真实模型。真实模型调用需单独授权，按[验收协议](../../docs/work/v0.6.0.md)选择范围、核对预算。报告按版本和提交保存。离线回放、受控评估、真实请求分别记录。
