@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import { ExternalWaits } from './internal/external-waits.js';
 import { linkJournal } from './journal-diagnostics.js';
 import { observe, type DiagnosticPort, type TraceScope } from './diagnostics.js';
@@ -13,7 +12,7 @@ import type {
 } from './domain/run.js';
 import { isTerminalStatus } from './domain/run.js';
 import type { CompactionCheckpoint, CompactionOutcome, CompactionSkipReason } from './domain/compaction.js';
-import type { JsonObject, JsonValue } from './domain/json.js';
+import { sameJsonData, type JsonObject, type JsonValue } from './domain/json.js';
 import type { ToolContentBlock } from './domain/tool-content.js';
 import type { ContextBudgetSnapshot, RuntimeEvent, StoredRuntimeEvent } from './domain/events.js';
 import type {
@@ -1681,7 +1680,7 @@ export class AgentRuntime {
             if (!repaired) throw new Error('Run ended before the result could be recorded.');
             timing.delivered(call, repaired.seq);
           } else if (snapshot.messages.length !== offset + 1 ||
-            !isDeepStrictEqual(snapshot.messages[offset], message)) {
+            !sameJsonData(snapshot.messages[offset], message)) {
             throw new Error('Unexpected message at the pending tool result offset.');
           }
           history.push(message);

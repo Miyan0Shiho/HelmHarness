@@ -61,6 +61,29 @@ describe('tool group recovery', () => {
     } finally { await runtime.close(); }
   });
 
+  it.each(['reordered', 'different'] as const)('verifies the entire durable receipt on a %s JSON readback', async mode => {
+    const { store, tools, provider, runtime, start } = fixture();
+    tools.add('table', { run: () => ({
+      content: 'rows', isError: false, structuredContent: { label: 'result', values: [{ id: 'one', selected: true }] },
+    }) });
+    provider.enqueueEvents(toolEvents([toolCall('rows', 'table', {})]));
+    const append = store.appendEvent.bind(store);
+    store.appendEvent = async event => {
+      if (event.type !== 'tool.finished') return append(event);
+      await append({ ...event, message: {
+        ...event.message, structuredContent: { values: [{ selected: mode === 'reordered', id: 'one' }], label: 'result' },
+      } });
+      throw new Error('receipt acknowledgement lost');
+    };
+    try {
+      const run = await start();
+      expect(await run.done).toMatchObject({ status: 'failed', error: { code: 'STORE_FAILURE' } });
+      expect(store.eventsOfType('tool.finished')).toHaveLength(1);
+      expect(store.getRun(run.runId)?.status).toBe(mode === 'reordered' ? 'failed' : 'running');
+      expect(tools.executions).toHaveLength(1);
+    } finally { await runtime.close(); }
+  });
+
   it('keeps an incomplete tool group reserved for restart recovery if the journal stays unavailable', async () => {
     const { store, tools, provider, runtime, start } = fixture();
     store.failAppends(event => event.type === 'tool.finished', 100);
