@@ -1001,7 +1001,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     },
 
     async decideApproval(approvalId, decision, options) {
-      const current = watchSelection(get().activeSessionId);
+      const { activeSessionId, approvals } = get();
+      if (!approvals.some(a => a.approvalId === approvalId && a.sessionId === activeSessionId)) {
+        throw new Error('该审批已不在当前会话中。');
+      }
+      const current = watchSelection(activeSessionId);
       await resolveApproval(approvalId, decision, options);
       if (!current()) return;
       set(state => ({
@@ -1011,7 +1015,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     },
 
     async answerQuestion(questionId, body) {
-      const current = watchSelection(get().activeSessionId);
+      const { activeSessionId, pendingQuestions } = get();
+      if (!pendingQuestions.some(q => q.questionId === questionId && q.sessionId === activeSessionId)) {
+        throw new Error('该问题已不在当前会话中。');
+      }
+      const current = watchSelection(activeSessionId);
       await resolveQuestionPrompt(questionId, body);
       if (!current()) return;
       requests.delete('pendingQuestions');

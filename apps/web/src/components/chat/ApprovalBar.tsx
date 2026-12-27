@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ApprovalRequest, ApprovalResolutionAction } from '../../api/types.ts';
-import { describeToolCall, formatElapsed, isImeComposing, prettyJson } from '../../lib/format.ts';
+import { canHandlePromptShortcut, describeToolCall, formatElapsed, isImeComposing, prettyJson } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { describeError } from '../../api/client.ts';
 import { Button } from '../ui/primitives.tsx';
@@ -114,17 +114,17 @@ export function ApprovalBar({
     }
   }, [current, busyId, onDecide]);
 
-  // Keyboard shortcuts: Cmd/Ctrl+Enter approves cleanly when not inside a modal or text input
+  // Do not treat sending a message, an IME confirmation or an unrelated
+  // focused button as permission to execute the pending tool.
   useEffect(() => {
     if (!current) return;
     const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector('[role="dialog"]')) return;
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !showDenyNote) {
-        const target = e.target as HTMLElement | null;
-        if (target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT') return;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === 'Enter' && !showDenyNote) {
+        if (!canHandlePromptShortcut(e, '[data-approval-approve]')) return;
         e.preventDefault();
         void act('approve');
-      } else if (e.key === 'Escape' && showDenyNote) {
+      } else if (e.key === 'Escape' && showDenyNote && !e.defaultPrevented && !isImeComposing(e)
+        && !document.querySelector('[role="dialog"]')) {
         e.preventDefault();
         setShowDenyNote(false);
       }

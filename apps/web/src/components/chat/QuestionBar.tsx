@@ -9,7 +9,7 @@ import {
 import { clsx } from 'clsx';
 import type { PendingQuestionPrompt, QuestionAnswerItem } from '../../api/types.ts';
 import { describeError } from '../../api/client.ts';
-import { formatElapsed } from '../../lib/format.ts';
+import { canHandlePromptShortcut, formatElapsed } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { Button } from '../ui/primitives.tsx';
 
@@ -96,9 +96,7 @@ export function QuestionBar({
   useEffect(() => {
     if (!current || !activeQ) return;
     const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA') return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || !canHandlePromptShortcut(e, '[data-question-bar]')) return;
       const num = Number(e.key);
       if (Number.isInteger(num) && num >= 1 && num <= activeQ.options.length) {
         e.preventDefault();

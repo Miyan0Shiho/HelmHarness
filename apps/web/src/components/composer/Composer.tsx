@@ -191,6 +191,7 @@ export function Composer({
   const [paletteIndex, setPaletteIndex] = useState(0);
 
   const editorRef = useRef<HTMLDivElement | null>(null);
+  const draftRevision = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeOptionRef = useRef<HTMLButtonElement | null>(null);
   const isComposingRef = useRef(false);
@@ -223,6 +224,7 @@ export function Composer({
     const el = editorRef.current;
     if (!el) return;
     const serialized = serializeEditor(el);
+    draftRevision.current++;
     setText(serialized.text);
     setInlineSkills([...serialized.skills]);
     setIsEditorEmpty(serialized.isEmpty);
@@ -505,27 +507,12 @@ export function Composer({
         }
         return;
       }
+      replaceSlashTrigger(item.id === 'goal' ? '/goal ' : '');
       slashNodeRef.current = null;
       setSlashTrigger(null);
-      if (item.id === 'compact') {
-        replaceSlashTrigger('');
-        void onCompact().catch(err => setError(describeError(err)));
-        return;
-      }
-      if (item.id === 'fork') {
-        replaceSlashTrigger('');
-        onForkQuick();
-        return;
-      }
-      if (item.id === 'review') {
-        replaceSlashTrigger('');
-        onReviewQuick();
-        return;
-      }
-      if (item.id === 'goal') {
-        replaceSlashTrigger('/goal ');
-        return;
-      }
+      if (item.id === 'compact') void onCompact().catch(err => setError(describeError(err)));
+      if (item.id === 'fork') onForkQuick();
+      if (item.id === 'review') onReviewQuick();
       return;
     }
 
@@ -562,7 +549,7 @@ export function Composer({
   };
 
   const handleSubmit = async () => {
-    if (!sessionId || busy || isCompacting) return;
+    if (!sessionId || busy || uploading || isCompacting || useSessionsStore.getState().activeSessionId !== sessionId) return;
     const el = editorRef.current;
     const serialized = el ? serializeEditor(el) : { text, skills: inlineSkills, files: [], isEmpty: text.trim() === '' };
     const trimmed = serialized.text.trim();
@@ -570,6 +557,27 @@ export function Composer({
       sessionFiles.some(f => f.fileId === id && f.source !== 'workspace_ref'),
     );
     if (!trimmed && serialized.skills.length === 0 && effectiveAttachments.length === 0) return;
+
+    // A delayed acknowledgement belongs to the submitted draft, never to
+    // edits made while the POST was in flight or to a newly selected session.
+    const submittedRevision = draftRevision.current;
+    const clearSubmittedText = () => {
+      if (draftRevision.current !== submittedRevision || isComposingRef.current) return;
+      if (editorRef.current !== el) {
+        if (useSessionsStore.getState().activeSessionId !== sessionId
+          && useUiStore.getState().draftBySession[sessionId] === serialized.text) setStoredDraft(sessionId, '');
+        return;
+      }
+      if (el) el.innerHTML = '';
+      setText('');
+      setInlineSkills([]);
+      setIsEditorEmpty(true);
+      setStoredDraft(sessionId, '');
+      slashNodeRef.current = null;
+      mentionNodeRef.current = null;
+      setSlashTrigger(null);
+      setMentionQuery(null);
+    };
 
     // Handle explicit `/goal <objective>` command directly
     const goalMatch = /^\/goal\s+([\s\S]+)$/i.exec(trimmed);
@@ -580,11 +588,7 @@ export function Composer({
         setError(null);
         try {
           await createSessionGoal(objective, 8);
-          if (el) el.innerHTML = '';
-          setText('');
-          setInlineSkills([]);
-          setIsEditorEmpty(true);
-          setStoredDraft(sessionId, '');
+          clearSubmittedText();
         } catch (err) {
           setError(describeError(err));
         } finally {
@@ -612,17 +616,9 @@ export function Composer({
           ...(effectiveAttachments.length > 0 ? { attachments: effectiveAttachments } : {}),
         });
       }
-      if (el) el.innerHTML = '';
-      setText('');
-      setInlineSkills([]);
-      setIsEditorEmpty(true);
-      setStoredDraft(sessionId, '');
-      setPendingAttachments([]);
-      slashNodeRef.current = null;
-      mentionNodeRef.current = null;
-      setSlashTrigger(null);
-      setMentionQuery(null);
-      if (allSkills.length > 0) refreshSkills(sessionId);
+      clearSubmittedText();
+      setPendingAttachments(prev => prev.filter(id => !effectiveAttachments.includes(id)));
+      if (allSkills.length > 0 && editorRef.current === el) refreshSkills(sessionId);
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -763,7 +759,7 @@ export function Composer({
   );
 
   const canSubmit = Boolean(
-    sessionId && !busy && !isCompacting && (!isEditorEmpty || uploadedAttachments.length > 0),
+    sessionId && !busy && !uploading && !isCompacting && (!isEditorEmpty || uploadedAttachments.length > 0),
   );
   const currentPermMode: PermissionMode = sessionPermissions?.mode ?? 'ask';
   const currentPermMeta = PERMISSION_MODES.find(m => m.id === currentPermMode) ?? PERMISSION_MODES[1]!;

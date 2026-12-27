@@ -347,3 +347,14 @@ test('a completed branch operation cannot steal navigation from a later user cho
   await pending;
   assert.equal(state().activeSessionId, 'B');
 });
+
+test('approval and question actions left over from another session cannot send a POST', async () => {
+  await state().selectSession('A');
+  const source = sources.at(-1)!;
+  source.record(1, { type: 'run.status', status: 'running' });
+  source.record(2, { type: 'approval.requested', approvalId: 'old', toolCallId: 'one', toolName: 'write_file' });
+  await state().selectSession('B');
+  await assert.rejects(state().decideApproval('old', 'approve'), /当前会话/);
+  await assert.rejects(state().answerQuestion('old', { action: 'dismiss' }), /当前会话/);
+  assert.equal(requests.filter(request => request.startsWith('POST ')).length, 0);
+});
