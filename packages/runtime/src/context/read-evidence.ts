@@ -7,6 +7,7 @@ interface Query {
   readonly at: number;
   readonly priority: number;
   readonly phrase?: true;
+  readonly visibleSource?: Query;
   readonly start: number;
 }
 interface Hit {
@@ -119,8 +120,9 @@ function* triples(text: string): Generator<readonly [string, number]> {
   }
 }
 
-function queries(user: string, start: number, sources: readonly SourceText[], phrases: boolean): Query[] {
+function queries(user: string, start: number, sources: readonly SourceText[], phrases: boolean, visible: number): Query[] {
   const keys = new Map<string, Query>();
+  const live = new Map<string, Query>();
   // Reserve capacity for the user's own words before expanding from
   // documents. The selection of lines still ranks specific evidence first.
   const byPriority = (a: Query, b: Query) =>
@@ -135,7 +137,9 @@ function queries(user: string, start: number, sources: readonly SourceText[], ph
     const weight = direct ? 40 : 32 - identifiers;
     for (const [term, index] of entries) {
       const priority = score(term) * 64 + weight;
-      if ((keys.get(term)?.priority ?? -1) < priority) keys.set(term, { term, at, priority, start: index + offset });
+      const q = { term, at, priority, start: index + offset };
+      if ((keys.get(term)?.priority ?? -1) < priority) keys.set(term, q);
+      if (!direct && at >= visible && (live.get(term)?.priority ?? -1) < priority) live.set(term, q);
     }
     return true;
   };
@@ -144,7 +148,10 @@ function queries(user: string, start: number, sources: readonly SourceText[], ph
     if (src.position <= start || src.body.length > 4096) continue;
     add(src.body, src.position, false, src.bodyAt);
   }
-  const ranked = [...keys.values()].sort(byPriority).slice(0, 128);
+  const ranked: Query[] = [...keys.values()].sort(byPriority).slice(0, 128).map(q => {
+    const visibleSource = live.get(q.term);
+    return visibleSource && q.at !== start && q.at < visible ? { ...q, visibleSource } : q;
+  });
   if (!phrases || !focused || user.length > 4096) return ranked;
   // One clause can produce dozens of overlapping triples. Keep a separate
   // bound so common phrases cannot push precise identifiers out of the query.
@@ -182,6 +189,15 @@ function matches(query: readonly Query[], sources: readonly SourceText[], visibl
       if (origin !== undefined && origin !== s.position) selfOnly.delete(match[0]);
       if (!selfOnly.size) break;
     }
+  }
+  // A more focused hidden document may have won the ranking, yet only
+  // matched itself. An eligible visible document can independently
+  // nominate that term. Preserve the original origin for genuine links.
+  for (const term of selfOnly.keys()) {
+    const group = byTerm.get(term)!;
+    if (!group.q.visibleSource) continue;
+    group.q = group.q.visibleSource;
+    selfOnly.delete(term);
   }
   const phrases = query.some(q => q.phrase);
   for (const s of sources) {
@@ -297,7 +313,7 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
       history.slice(start + 1).some(m => m.role === 'user')) return;
   const sources = evidence ? evidence.index.available(sessionId, history, evidence.authorize) : [];
   const { groups, ...selection } = sources.length
-    ? matches(queries(request.content, start, sources, evidence?.phrases !== false), sources, visible, start)
+    ? matches(queries(request.content, start, sources, evidence?.phrases !== false, visible), sources, visible, start)
     : { groups: [] };
   const fallback = (omitted: number): Recall | undefined => {
     const note = warn && history.slice(Math.max(0, visible - 2048), visible).some(m => m.role === 'tool');

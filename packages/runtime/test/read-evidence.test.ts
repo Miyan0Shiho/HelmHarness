@@ -171,6 +171,46 @@ describe('authorized history lookup after compaction', () => {
     expect(r.omitted).toBe(1);
   });
 
+  it('uses a visible query when a shorter hidden note would otherwise match only itself', () => {
+    const w = create();
+    const at = w.user('Continue');
+    w.append('note.txt','Select Aurora\r\nAurora closed');
+    const visible = w.history.length;
+    w.append('current.txt','ZZ-33 and 𝕁-5:2\nAurora opened');
+    const r = recallEvidence(w.input(at,{visible}))!;
+    expect(r.state).toBe('lines');
+    expect(r.items.map(h=>h.text)).toEqual(['Select Aurora','Aurora closed']);
+    for (const h of r.items) {
+      expect(h.query).toBe(visible + 1);
+      expect(w.history[h.query]!.content.slice(h.queryStart,h.queryStart+h.termChars)).toBe('Aurora');
+    }
+    w.known.delete('current.txt');
+    expect(recallEvidence(w.input(at,{visible}))?.items).toEqual([]);
+  });
+
+  it('does not turn an ineligible visible catalogue into an implicit trigger', () => {
+    for (const body of ['pool '.repeat(880)+'Aurora', 'Aurora ' + Array.from({length:32},(_,i)=>'I-'+i).join(' ')]) {
+      const w = create();
+      const at = w.user('Continue');
+      w.append('note.txt','Aurora closed');
+      const visible = w.history.length;
+      w.append('catalogue.txt',body);
+      expect(recallEvidence(w.input(at,{visible}))?.items).toEqual([]);
+    }
+  });
+
+  it('keeps full hidden conflicts together even if the last visible file is eligible too', () => {
+    const w = create();
+    w.append('before.txt','Aurora paused');
+    const at = w.user('Continue');
+    w.append('note.txt','Aurora closed');
+    const visible = w.history.length;
+    w.append('latest.txt','gate-1 Aurora reopened');
+    const r = recallEvidence(w.input(at,{visible}))!;
+    expect(r.items.map(h=>h.text)).toEqual(['Aurora paused','Aurora closed']);
+    expect(r.items.map(h=>h.query)).toEqual([visible-1,visible-1]);
+  });
+
   it('keeps unrelated matches separate when the only link occurs inside one hidden document', () => {
     const w = create();
     w.append('old.txt','A-11 first\n'.repeat(16));
