@@ -612,7 +612,7 @@ export class SqliteStore implements Store {
       }
       finishRun();
       if (source.latest_checkpoint_id !== null) {
-        const checkpoint = this.#loadCheckpoint(source.latest_checkpoint_id);
+        const checkpoint = this.#loadCheckpoint(source.latest_checkpoint_id, source.session_id);
         if (checkpoint.cutIndex <= count) this.#appendValidated({
           type: 'compaction.completed', id: 'evt_' + randomUUID(), sessionId: id, runId: null, at,
           compactionId: 'cmp_' + randomUUID(), checkpoint: { ...checkpoint, sessionId: id, checkpointId: 'checkpoint_' + randomUUID() },
@@ -665,7 +665,7 @@ export class SqliteStore implements Store {
       }
       let checkpoint: CompactionCheckpoint | null = null;
       if (session.latest_checkpoint_id !== null) {
-        checkpoint = this.#loadCheckpoint(session.latest_checkpoint_id);
+        checkpoint = this.#loadCheckpoint(session.latest_checkpoint_id, session.session_id);
       }
       const active = this.#db.prepare<[string], RunRow>(
         "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC LIMIT 1",
@@ -759,10 +759,13 @@ export class SqliteStore implements Store {
       'UPDATE sessions SET updated_at = MAX(updated_at, ?) WHERE session_id = ?',
     ).run(event.at, event.sessionId);
     if (event.runId !== null) {
-      const run = this.#db.prepare<[string], { run_id: string }>(
-        'SELECT run_id FROM runs WHERE run_id = ?',
+      const run = this.#db.prepare<[string], { session_id: string }>(
+        'SELECT session_id FROM runs WHERE run_id = ?',
       ).get(event.runId);
       if (run === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown run for runtime event.');
+      if (run.session_id !== event.sessionId) {
+        throw new RuntimeError('STORE_FAILURE', 'Runtime event session does not match the stored run.');
+      }
     }
     switch (event.type) {
       case 'run.status':
@@ -889,7 +892,7 @@ export class SqliteStore implements Store {
     ).get(event.sessionId);
     if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session for checkpoint.');
     if (session.latest_checkpoint_id !== null) {
-      const previous = this.#loadCheckpoint(session.latest_checkpoint_id);
+      const previous = this.#loadCheckpoint(session.latest_checkpoint_id, session.session_id);
       if (checkpoint.cutIndex < previous.cutIndex) {
         throw new RuntimeError('STORE_FAILURE', 'Checkpoint cut index would move backwards.');
       }
@@ -918,10 +921,10 @@ export class SqliteStore implements Store {
     ).run(checkpoint.checkpointId, event.sessionId);
   }
 
-  #loadCheckpoint(checkpointId: string): CompactionCheckpoint {
-    const row = this.#db.prepare<[string], CheckpointRow>(
-      'SELECT checkpoint_id, session_id, summary, cut_index, covered_messages, created_at, estimated_tokens_before, estimated_tokens_after FROM checkpoints WHERE checkpoint_id = ?',
-    ).get(checkpointId);
+  #loadCheckpoint(checkpointId: string, sessionId: string): CompactionCheckpoint {
+    const row = this.#db.prepare<[string, string], CheckpointRow>(
+      'SELECT checkpoint_id, session_id, summary, cut_index, covered_messages, created_at, estimated_tokens_before, estimated_tokens_after FROM checkpoints WHERE checkpoint_id = ? AND session_id = ?',
+    ).get(checkpointId, sessionId);
     if (row === undefined) throw new RuntimeError('STORE_FAILURE', 'Session references a missing checkpoint.');
     return parseCheckpoint({
       checkpointId: row.checkpoint_id,
@@ -1114,10 +1117,14 @@ export class SqliteStore implements Store {
     for (const row of steering) {
       const event = parseRuntimeEvent(parseJsonValue(row.payload_json));
       if (event.type !== 'steering.queued') throw new RuntimeError('STORE_FAILURE', 'Steering journal type mismatch.');
-      const applied = this.#db.prepare<[string, string], { count: number }>(
-        "SELECT COUNT(*) AS count FROM events WHERE session_id = ? AND type = 'message.user' AND json_extract(payload_json, '$.requestId') = ?",
-      ).get(event.sessionId, event.requestId)?.count ?? 0;
-      if (applied === 0) committed.push(this.#appendValidated({
+      // Steering request IDs are scoped to a run. Its original prompt can
+      // also have the same ID, so only a later application counts.
+      const applied = this.#db.prepare<[string, string | null, number, string], { present: number }>(
+        `SELECT 1 AS present FROM events
+         WHERE session_id = ? AND run_id IS ? AND seq > ? AND type = 'message.user'
+         AND json_extract(payload_json, '$.requestId') = ? LIMIT 1`,
+      ).get(event.sessionId, event.runId, row.seq, event.requestId);
+      if (!applied) committed.push(this.#appendValidated({
         type: 'message.user', id: 'evt_' + randomUUID(), at: Math.max(this.#now(), event.at),
         sessionId: event.sessionId, runId: event.runId, requestId: event.requestId, message: event.message,
       }).event.id);
@@ -1126,11 +1133,17 @@ export class SqliteStore implements Store {
   }
 
   #closeIncompleteToolCalls(run: RunRow, committed: string[]): string[] {
-    const rows = this.#db.prepare<[string], MessageRow>(
-      'SELECT payload_json FROM messages WHERE session_id = ? ORDER BY position ASC',
-    ).all(run.session_id);
-    const expected: Array<{ toolCallId: string; toolName: string }> = [];
-    const closed = new Set<string>();
+    // A rejected duplicate proposal can be persisted before its error
+    // receipt. Only consume a preceding proposal from this very run.
+    const rows = this.#db.prepare<[string, string], MessageRow>(
+      `SELECT m.payload_json FROM events e JOIN messages m
+         ON m.event_id = e.event_id AND m.session_id = e.session_id
+       WHERE e.run_id = ? AND e.session_id = ? AND m.role IN ('assistant', 'tool')
+       ORDER BY m.position ASC`,
+    ).all(run.run_id, run.session_id);
+    type Proposal = { toolCallId: string; toolName: string };
+    const missing = new Set<Proposal>();
+    const pending = new Map<string, Proposal[]>();
     for (const row of rows) {
       let value: unknown;
       try {
@@ -1140,17 +1153,17 @@ export class SqliteStore implements Store {
       }
       const message = parseHistoryMessage(value);
       if (message.role === 'assistant') {
-        for (const call of message.toolCalls) expected.push({ toolCallId: call.id, toolName: call.name });
+        for (const call of message.toolCalls) {
+          const proposal = { toolCallId: call.id, toolName: call.name };
+          const queue = pending.get(call.id) ?? [];
+          queue.push(proposal);
+          pending.set(call.id, queue);
+          missing.add(proposal);
+        }
       } else if (message.role === 'tool') {
-        closed.add(message.toolCallId);
+        const proposal = pending.get(message.toolCallId)?.shift();
+        if (proposal) missing.delete(proposal);
       }
-    }
-    const missing: Array<{ toolCallId: string; toolName: string }> = [];
-    const seen = new Set<string>();
-    for (const call of expected) {
-      if (closed.has(call.toolCallId) || seen.has(call.toolCallId)) continue;
-      seen.add(call.toolCallId);
-      missing.push(call);
     }
     const closedIds: string[] = [];
     for (const call of missing) {
