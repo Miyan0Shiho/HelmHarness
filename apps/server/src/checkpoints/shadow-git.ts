@@ -90,6 +90,7 @@ export interface ShadowDiffEntry {
  */
 export class ShadowGitStore {
   readonly #rootDir: string;
+  readonly #rootIdentity: { dev: bigint; ino: bigint };
   readonly #protectedPaths: readonly string[];
   readonly #pathspecs = new Map<string, string>();
   readonly #ignored = new Map<string, { key: string; names: Set<string> }>();
@@ -98,6 +99,9 @@ export class ShadowGitStore {
     this.#rootDir = join(dataDir, 'checkpoints', 'shadow');
     this.#protectedPaths = [resolve(dataDir), ...protectedPaths];
     mkdirSync(this.#rootDir, { recursive: true, mode: 0o700 });
+    const root = lstatSync(this.#rootDir, { bigint: true });
+    if (!root.isDirectory()) throw new Error('Shadow storage must use a real directory.');
+    this.#rootIdentity = { dev: root.dev, ino: root.ino };
   }
 
   #paths(sessionId: string) {
@@ -244,10 +248,13 @@ export class ShadowGitStore {
 
   /** Clean up a deleted session's shadow Git directory and index file. */
   deleteSession(sessionId: string): void {
+    const root = lstatSync(this.#rootDir, { bigint: true });
+    if (!root.isDirectory() || root.dev !== this.#rootIdentity.dev || root.ino !== this.#rootIdentity.ino ||
+        !/^[a-zA-Z0-9._-]+$/u.test(sessionId)) throw new Error('Unable to identify owned shadow storage.');
     this.#pathspecs.delete(sessionId);
     this.#ignored.delete(sessionId);
     const { gitDir, indexFile } = this.#paths(sessionId);
-    try { rmSync(gitDir, { recursive: true, force: true }); } catch { /* ignore */ }
-    try { rmSync(indexFile, { force: true }); } catch { /* ignore */ }
+    rmSync(gitDir, { recursive: true, force: true });
+    rmSync(indexFile, { force: true });
   }
 }

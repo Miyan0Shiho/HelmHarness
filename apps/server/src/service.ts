@@ -640,6 +640,37 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     if (permissions.getPolicy(forkId).mode !== mode) permissions.setMode(forkId, mode);
   }
 
+/** Only idempotent, session-scoped local maintenance belongs here. Never
+   * rerun a hook, remove a checkout or dispatch a tool on startup. */
+  function finishSessionCleanup(id: string): void {
+    const pending: string[] = [];
+    const clear = (area: string, operation: () => void) => {
+      try { operation(); } catch { pending.push(area); }
+    };
+    clear('permissions', () => permissions.deleteSession(id));
+    clear('goals', () => { goals.deleteForSession(id); });
+    clear('checkpoints', () => checkpoints.deleteSession(id));
+    clear('files', () => {
+      for (const file of files.listFiles(id)) files.deleteFile(id, file.fileId);
+    });
+    clear('profile', () => profiles.delete(id));
+    clear('trace', () => {
+      if (!traces.deleteSession(id)) throw new Error('Cannot confirm trace cleanup.');
+    });
+    if (pending.length === 0) clear('receipt', () => store.finishSessionCleanup(id));
+    if (pending.length) {
+      const code = pending.length === 1 && pending[0] === 'trace' ? 'TRACE_PURGE_FAILED'
+        : pending.length === 1 && pending[0] === 'profile' ? 'PROFILE_PURGE_FAILED' : 'SESSION_CLEANUP_INCOMPLETE';
+      throw new ServiceFailure(code,
+        '会话已删除。以下本地数据仍需清理，重试删除或重启服务可再次处理。' + pending.join(', '), 500);
+    }
+  }
+
+  for (const id of store.pendingSessionCleanups()) {
+    try { finishSessionCleanup(id); }
+    catch { process.emitWarning('A deleted session still needs local cleanup.', { code: 'SESSION_CLEANUP_INCOMPLETE' }); }
+  }
+
   const service: HarnessService = {
     browsers, desktops, memory, hooks, files, checkpoints, questions,
     protectedPaths: serviceProtectedPaths,
@@ -686,6 +717,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async deleteSession({ sessionId }) {
       return admitted(() => locked(sessionId, async () => {
+        if (store.pendingSessionCleanups().includes(sessionId)) {
+          finishSessionCleanup(sessionId);
+          return;
+        }
         const { session: record, activeRun } = statusFor(sessionId);
         if (activeRun !== null || entries.get(sessionId)?.compaction != null) {
           throw new ServiceFailure('SESSION_BUSY', 'Stop the active run or compaction before deleting this session.', 409);
@@ -704,18 +739,6 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         await browsers.close(sessionId).catch(() => {});
         await desktops.closeSession(sessionId).catch(() => {});
         questions.cancelSession(sessionId);
-        permissions.deleteSession(sessionId);
-        goals.deleteForSession(sessionId);
-        checkpoints.deleteSession(sessionId);
-        for (const f of files.listFiles(sessionId)) {
-          files.deleteFile(sessionId, f.fileId);
-        }
-        const managedList = await worktrees.list().catch(() => []);
-        const ownedWorktree = managedList.find(wt => resolve(wt.path) === resolve(record.cwd));
-        if (ownedWorktree !== undefined) {
-          // Only auto-remove if clean; dirty worktrees are preserved so user edits are never lost.
-          await worktrees.remove(ownedWorktree.id, { force: false, deleteBranch: false }).catch(() => {});
-        }
         const mcpState = await mcp.sessionView(sessionId).catch(() => null);
         if (mcpState !== null) {
           for (const srv of mcpState.servers) {
@@ -725,16 +748,18 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           }
         }
         await mcp.closeSession(sessionId).catch(() => {});
+        if (!await store.deleteSession(sessionId, { queueCleanup: true })) {
+          throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+        }
         void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
-        await store.deleteSession(sessionId);
-        let profileRemoved = true;
-        try { profiles.delete(sessionId); } catch { profileRemoved = false; }
-        const purged = traces.deleteSession(sessionId);
-        notify({ kind: 'session-deleted', sessionId });
-        if (!purged) throw new ServiceFailure('TRACE_PURGE_FAILED',
-          'The session was deleted. Removal of its diagnostic data could not be confirmed.', 500);
-        if (!profileRemoved) throw new ServiceFailure('PROFILE_PURGE_FAILED',
-          'The session was deleted. Removal of its workflow profile could not be confirmed.', 500);
+        try { finishSessionCleanup(sessionId); }
+        finally { notify({ kind: 'session-deleted', sessionId }); }
+        const managedList = await worktrees.list().catch(() => []);
+        const ownedWorktree = managedList.find(wt => resolve(wt.path) === resolve(record.cwd));
+        if (ownedWorktree !== undefined) {
+          // Only auto-remove if clean; dirty worktrees are preserved so user edits are never lost.
+          await worktrees.remove(ownedWorktree.id, { force: false, deleteBranch: false }).catch(() => {});
+        }
       }));
     },
     async listSessions(listOptions) { ensureOpen(); return store.listSessions(listOptions); },
