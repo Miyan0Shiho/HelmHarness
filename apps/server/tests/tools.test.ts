@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -7,6 +7,7 @@ import type { JsonObject, PreparedToolCall, ToolExecutionContext } from '@helmha
 import { ToolInputError } from '@helmharness/runtime';
 import { createLocalTools, type LocalToolRegistry } from '../src/tools/local-tools.ts';
 import { startBackgroundSleep } from './tool-harness.ts';
+import { assertPrivateFile, setDirectoryWritable } from './file-permissions.ts';
 
 const directories: string[] = [];
 
@@ -51,6 +52,24 @@ async function callTool(
 
 function noTemporaryFiles(directory: string): boolean {
   return readdirSync(directory).every(name => !name.endsWith('.tmp'));
+}
+
+if (process.platform === 'win32') {
+  test('Windows file tools reject ambiguous local names, devices and network paths before lookup', async () => {
+    const { workspace } = tempWorkspace();
+    const registry = createLocalTools({ workspace });
+    try {
+      for (const path of ['.env ', '.env.', '.env:alternate', 'file.txt:extra', 'subdir. /name', 'C:relative',
+        'NUL', 'lpt1.txt', 'com³', 'CONIN$', 'aux .txt', '\\\\.\\NUL', '//server.invalid/share/file']) {
+        await assert.rejects(
+          prepare(registry, 'write_file', { path, content: 'unused' }),
+          (error: unknown) => error instanceof ToolInputError && /Windows path|Network and device/u.test(error.message),
+          path,
+        );
+      }
+      assert.deepEqual(readdirSync(workspace), []);
+    } finally { await registry.close(); }
+  });
 }
 
 test('tool definitions, schema boundaries and prepare have no side effects', async () => {
@@ -281,12 +300,13 @@ test('write_file is atomic, protects secrets and rechecks symlink aliases before
   const nested = await callTool(registry, 'write_file', { path: 'nested/dir/note.txt', content: 'first' });
   assert.equal(nested.isError, false);
   assert.equal(readFileSync(join(workspace, 'nested/dir/note.txt'), 'utf8'), 'first');
-  assert.equal(statSync(join(workspace, 'nested/dir/note.txt')).mode & 0o777, 0o600);
+  assertPrivateFile(join(workspace, 'nested/dir/note.txt'));
   assert.equal(noTemporaryFiles(join(workspace, 'nested/dir')), true);
 
   const overwritten = await callTool(registry, 'write_file', { path: 'nested/dir/note.txt', content: 'second' });
   assert.equal(overwritten.isError, false);
   assert.equal(readFileSync(join(workspace, 'nested/dir/note.txt'), 'utf8'), 'second');
+  assertPrivateFile(join(workspace, 'nested/dir/note.txt'));
 
   await assert.rejects(callTool(registry, 'write_file', { path: '.env', content: 'x' }), ToolInputError);
   await assert.rejects(callTool(registry, 'write_file', { path: 'nested/.env.local', content: 'x' }), ToolInputError);
@@ -322,13 +342,13 @@ test('write_file is atomic, protects secrets and rechecks symlink aliases before
 
   const readOnly = join(workspace, 'readonly');
   mkdirSync(readOnly);
-  chmodSync(readOnly, 0o500);
+  setDirectoryWritable(readOnly, false);
   try {
     const blocked = await callTool(registry, 'write_file', { path: 'readonly/x.txt', content: 'x' });
     assert.equal(blocked.isError, true);
     assert.deepEqual(readdirSync(readOnly), []);
   } finally {
-    chmodSync(readOnly, 0o700);
+    setDirectoryWritable(readOnly, true);
   }
 
   const tooLarge = 'x'.repeat(2_000_001);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { assertPrivateFile } from './file-permissions.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,7 +86,7 @@ test('store is 0600, persists atomically, and never exposes secret values', () =
   });
   assert.equal(created.trusted, false);
   const file = store.path;
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assertPrivateFile(file);
   const serialized = JSON.stringify(store.list());
   assert.match(serialized, /header-secret/);
   const publicView = store.publicView(created);

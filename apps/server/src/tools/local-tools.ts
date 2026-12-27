@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { constants, closeSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { basename, dirname, join, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { z } from 'zod';
 import type {
   JsonObject,
@@ -13,6 +13,7 @@ import type {
   ToolResult,
 } from '@helmharness/runtime';
 import { isJsonObject, ToolInputError } from '@helmharness/runtime';
+import { writeAtomicFile } from '../atomic-file.ts';
 import type { FileGrantPolicy } from './file-grants.ts';
 import { PathGuard } from './path-guard.ts';
 import { assertGlobPattern, compileGrepPattern, globWorkspace, grepWorkspace } from './file-search.ts';
@@ -1148,7 +1149,7 @@ export class LocalToolRegistry implements ToolRegistry {
       return errorResult('Edited file would exceed the ' + MAX_WRITE_BYTES + '-byte limit; no change was written.');
     }
     try {
-      writeFileAtomicChecked(canonical, Buffer.from(next, 'utf8'), state.mode, state.digest);
+      writeFileAtomicChecked(canonical, Buffer.from(next, 'utf8'), state.mode, state.digest, snapshot.size);
     } catch (error) {
       if (error instanceof FileChangedError) {
         return errorResult(error.message + ' No change was written to ' + state.source + '.');
@@ -1503,7 +1504,7 @@ export class LocalToolRegistry implements ToolRegistry {
     if (canonicalDirectory !== directory) {
       return errorResult('Path changed between preparation and execution.');
     }
-    let targetMode = 0o600;
+    let targetMode: number | undefined;
     try {
       const existing = lstatSync(canonical);
       if (this.#grants && (!existing.isFile() || existing.nlink !== 1)) {
@@ -1518,28 +1519,9 @@ export class LocalToolRegistry implements ToolRegistry {
         return errorResult('Cannot inspect ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
       }
     }
-    const temporary = join(directory, '.' + basename(canonical) + '.' + randomUUID().slice(0, 8) + '.tmp');
-    let descriptor: number | null = null;
     try {
-      descriptor = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, targetMode);
-      writeSync(descriptor, content);
-      fsyncSync(descriptor);
-      closeSync(descriptor);
-      descriptor = null;
-      renameSync(temporary, canonical);
+      writeAtomicFile(canonical, content, targetMode === undefined ? {} : { preserveMode: targetMode });
     } catch (error) {
-      if (descriptor !== null) {
-        try {
-          closeSync(descriptor);
-        } catch {
-          // Preserve the write error.
-        }
-      }
-      try {
-        unlinkSync(temporary);
-      } catch {
-        // The temp file may never have been created.
-      }
       return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
     }
     return {

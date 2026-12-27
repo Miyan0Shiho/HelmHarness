@@ -1,9 +1,10 @@
 import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import type { HookCommandResult } from './executor.ts';
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
+import { writeAtomicFile } from '../atomic-file.ts';
 import {
   HooksConfigSchema,
   ProjectHooksFileSchema,
@@ -27,11 +28,8 @@ export function defaultHooksConfig(): HooksConfig {
 }
 
 export function writeJsonAtomic0600(filePath: string, value: unknown): void {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = filePath + '.tmp.' + randomUUID();
-  writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, encoding: 'utf8' });
-  try { chmodSync(tmp, 0o600); } catch { /* best-effort on non-posix */ }
-  renameSync(tmp, filePath);
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  writeAtomicFile(filePath, JSON.stringify(value, null, 2) + '\n');
 }
 
 export function findProjectRoot(cwd: string): string {

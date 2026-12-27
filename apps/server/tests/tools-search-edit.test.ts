@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { windowsDacl } from './file-permissions.ts';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { ToolInputError } from '@helmharness/runtime';
@@ -90,12 +91,14 @@ test('edit replaces one unique match atomically and detects concurrent changes',
   // Windows exposes the read-only bit through chmod. Compare the exact
   // on-disk mode across replacement and keep the POSIX 0640 requirement.
   const initialMode = statSync(file).mode & 0o777;
+  const initialDacl = process.platform === 'win32' ? windowsDacl(file) : null;
   if (process.platform !== 'win32') assert.equal(initialMode, 0o640);
 
   const edited = await callTool(registry, 'edit', { path: 'note.txt', oldText: 'beta', newText: '$&X' });
   assert.equal(edited.isError, false);
   assert.equal(readFileSync(file, 'utf8'), 'alpha\n$&X\nalpha\n');
   assert.equal(statSync(file).mode & 0o777, initialMode);
+  if (initialDacl !== null) assert.ok(windowsDacl(file) === initialDacl, 'Windows DACL preserved');
   assert.equal(noTemporaryFiles(workspace), true);
 
   await assert.rejects(
