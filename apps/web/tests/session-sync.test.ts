@@ -1,0 +1,349 @@
+import assert from 'node:assert/strict';
+import { afterEach, beforeEach, test } from 'node:test';
+import type { RunRecord, SessionView } from '../src/api/types.ts';
+import { useSessionsStore } from '../src/stores/sessions-store.ts';
+
+const state = useSessionsStore.getState;
+const run: RunRecord = {
+  sessionId: 'A', runId: 'run-a', requestId: 'req-a', status: 'running',
+  createdAt: 1, updatedAt: 1, error: null, finishReason: null,
+};
+
+function snapshot(id = 'A', lastSeq = 0): SessionView {
+  return {
+    session: { sessionId: id, cwd: '/fixture', title: id, createdAt: 0, updatedAt: 0, latestCheckpointId: null },
+    lastSeq, activity: { kind: 'idle' }, messages: [], approvals: [], checkpoint: null,
+  };
+}
+
+class TestSource extends EventTarget {
+  url: string;
+  onopen?: () => void;
+  onerror?: () => void;
+  closed = false;
+  constructor(url: string) {
+    super();
+    this.url = url;
+    sources.push(this);
+  }
+  close() { this.closed = true; }
+  record(seq: number, event: Record<string, unknown>) {
+    const data = JSON.stringify({ seq, event: { sessionId: 'A', runId: run.runId, id: String(seq), at: seq, ...event } });
+    this.dispatchEvent(new MessageEvent('record', { data }));
+  }
+  domain(event: object) {
+    this.dispatchEvent(new MessageEvent('domain', { data: JSON.stringify(event) }));
+  }
+}
+
+const sources: TestSource[] = [];
+let stopSync: (() => void) | undefined;
+const frames = new Map<number, FrameRequestCallback>();
+function paint() {
+  for (const [id, callback] of frames) { frames.delete(id); callback(0); }
+}
+const json = (data: unknown) => Response.json(data);
+const overrides = new Map<string, () => Response | Promise<Response>>();
+const requests: string[] = [];
+
+function hold(key: string) {
+  const gate = Promise.withResolvers<Response>();
+  overrides.set(key, () => {
+    overrides.delete(key);
+    return gate.promise;
+  });
+  return gate.resolve;
+}
+
+beforeEach(t => {
+  const originals = new Map<string, PropertyDescriptor | undefined>();
+  function install(key: string, value: unknown) {
+    originals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  install('EventSource', TestSource);
+  install('requestAnimationFrame', (fn: FrameRequestCallback) => {
+    frames.set(1, fn);
+    return 1;
+  });
+  install('cancelAnimationFrame', (id: number) => frames.delete(id));
+  install('fetch', async (path: string, init: RequestInit) => {
+    const key = init.method + ' ' + path;
+    requests.push(key);
+    const override = overrides.get(key);
+    if (override) return override();
+    if (path === '/api/sessions') return json([snapshot('A').session, snapshot('B').session]);
+    const parts = path.split('/');
+    if (parts.length === 4) return json(snapshot(parts[3]));
+    return json({ files: [], checkpoints: [], artifacts: [], questions: [], skills: [], branches: [], runs: [] });
+  });
+  t.after(() => {
+    for (const [key, descriptor] of originals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  });
+});
+
+afterEach(async () => {
+  stopSync?.();
+  stopSync = undefined;
+  await state().selectSession(null);
+  requests.length = sources.length = 0;
+  frames.clear();
+  overrides.clear();
+});
+
+test('a prompt acknowledgement starts the run when it precedes the event stream', async () => {
+  await state().selectSession('A');
+  overrides.set('POST /api/sessions/A/messages', () => json({ run, duplicate: false }));
+  await state().sendPrompt('hello');
+  assert.deepEqual(state().activity, { kind: 'run', run });
+});
+
+test('a delayed prompt acknowledgement cannot revive a finished run', async () => {
+  await state().selectSession('A');
+  const reply = hold('POST /api/sessions/A/messages');
+  const pending = state().sendPrompt('hello');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'run.status', status: 'running' });
+  stream.record(2, { type: 'run.status', status: 'completed' });
+  reply(json({ run, duplicate: false }));
+  await pending;
+  assert.equal(state().activity.kind, 'idle');
+  assert.equal(state().lastSeq, 2);
+});
+
+test('a delayed prompt cannot demote a pending approval back to running', async () => {
+  await state().selectSession('A');
+  const reply = hold('POST /api/sessions/A/messages');
+  const pending = state().sendPrompt('hello');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'run.status', status: 'running' });
+  stream.record(2, { type: 'approval.requested', approvalId: 'approve', toolCallId: 'tool', toolName: 'write_file' });
+  reply(json({ run, duplicate: false }));
+  await pending;
+  const activity = state().activity;
+  assert.equal(activity.kind, 'run');
+  assert.equal(activity.run.status, 'awaiting_approval');
+  assert.equal(state().approvals[0]?.approvalId, 'approve');
+});
+
+for (const returnToA of [false, true]) {
+  test('a delayed prompt cannot change the selection after A → B' + (returnToA ? ' → A' : ''), async () => {
+    await state().selectSession('A');
+    const reply = hold('POST /api/sessions/A/messages');
+    const pending = state().sendPrompt('hello');
+    await state().selectSession('B');
+    if (returnToA) await state().selectSession('A');
+    reply(json({ run, duplicate: false }));
+    await pending;
+    assert.equal(state().activeSessionId, returnToA ? 'A' : 'B');
+    assert.equal(state().activity.kind, 'idle');
+  });
+}
+
+test('an applied steer cannot reappear as pending after a delayed acknowledgement', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'run.status', status: 'running' });
+  const reply = hold('POST /api/sessions/A/steer');
+  const pending = state().sendSteer('new instructions');
+  const message = { role: 'user', content: 'new instructions' };
+  stream.record(2, { type: 'steering.queued', message });
+  stream.record(3, { type: 'message.user', message });
+  reply(json({ runId: run.runId, duplicate: false }));
+  await pending;
+  assert.equal(state().steerNotice, null);
+  assert.equal(state().messages.at(-1)?.content, message.content);
+});
+
+test('an HTTP snapshot ahead of buffered or replayed deltas must not skip the stream prefix', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'run.status', status: 'running' });
+  stream.record(2, { type: 'assistant.delta', channel: 'content', text: 'first' });
+  overrides.set('GET /api/sessions/A', () => json({ ...snapshot('A', 4), activity: { kind: 'run', run } }));
+  await state().refreshActiveSession();
+  stream.record(3, { type: 'assistant.delta', channel: 'content', text: ' middle' });
+  stream.record(4, { type: 'assistant.delta', channel: 'reasoning', text: 'thought' });
+  stream.record(5, { type: 'assistant.delta', channel: 'content', text: ' last' });
+  paint();
+  assert.equal(state().streamingContent, 'first middle last');
+  assert.equal(state().streamingReasoning, 'thought');
+  assert.equal(state().lastSeq, 5);
+});
+
+test('a snapshot cannot swallow a terminal event or leave a stale partial reply', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'run.status', status: 'running' });
+  stream.record(2, { type: 'assistant.delta', channel: 'content', text: 'partial' });
+  paint();
+  overrides.set('GET /api/sessions/A', () => json(snapshot('A', 3)));
+  await state().refreshActiveSession();
+  stream.record(3, { type: 'run.status', status: 'failed', error: { message: 'local fixture failed' } });
+  assert.equal(state().streamingContent, '');
+  assert.equal(state().lastRunError, 'local fixture failed');
+  assert.equal(state().activity.kind, 'idle');
+});
+
+test('a late questions list cannot restore an answered question', async () => {
+  await state().selectSession('A');
+  stopSync = state().startGlobalSync();
+  const reply = hold('GET /api/sessions/A/questions');
+  const pending = state().refreshPendingQuestions();
+  sources.at(-1)!.domain({ type: 'question.resolved', sessionId: 'A', questionId: 'q1' });
+  reply(json({ questions: [{ questionId: 'q1', sessionId: 'A' }] }));
+  await pending;
+  assert.deepEqual(state().pendingQuestions, []);
+});
+
+test('a delayed auxiliary snapshot cannot overwrite a newer file list', async () => {
+  await state().selectSession('A');
+  const reply = hold('GET /api/sessions/A/files');
+  const pending = state().refreshActiveSession();
+  overrides.set('GET /api/sessions/A/files', () => json({ files: [{ fileId: 'new' }] }));
+  await state().refreshSessionFiles();
+  reply(json({ files: [{ fileId: 'old' }] }));
+  await pending;
+  assert.equal(state().sessionFiles[0]?.fileId, 'new');
+});
+
+test('a temporary file list failure preserves the last successful result', async () => {
+  await state().selectSession('A');
+  overrides.set('GET /api/sessions/A/files', () => json({ files: [{ fileId: 'new' }] }));
+  await state().refreshSessionFiles();
+  overrides.set('GET /api/sessions/A/files', () => new Response('', { status: 503 }));
+  await state().refreshActiveSession();
+  assert.equal(state().sessionFiles[0]?.fileId, 'new');
+});
+
+test('slow session lists cannot undo a more recent list update', async () => {
+  const reply = hold('GET /api/sessions');
+  const pending = state().loadSessions(false);
+  await state().loadSessions(false);
+  reply(json([snapshot('old').session]));
+  await pending;
+  assert.deepEqual(state().sessions.map(item => item.sessionId), ['A', 'B']);
+});
+
+test('an old refresh cannot publish after the same session is reselected', async () => {
+  await state().selectSession('A');
+  const reply = hold('GET /api/sessions/A/files');
+  const pending = state().refreshSessionFiles();
+  await state().selectSession('B');
+  await state().selectSession('A');
+  reply(json({ files: [{ fileId: 'old' }] }));
+  await pending;
+  assert.deepEqual(state().sessionFiles, []);
+});
+
+test('a slow peripheral tab does not delay the initial stream or hide the next approval', async () => {
+  const reply = hold('GET /api/sessions/A/observability');
+  const pending = state().selectSession('A');
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const stream = sources.at(-1)!;
+  assert.ok(stream);
+  stream.record(1, { type: 'run.status', status: 'running' });
+  stream.record(2, { type: 'approval.requested', approvalId: 'p', toolCallId: 'one', toolName: 'write_file' });
+  assert.equal(state().approvals[0]?.approvalId, 'p');
+  reply(json({ runs: [] }));
+  await pending;
+  assert.equal(state().approvals[0]?.approvalId, 'p');
+});
+
+test('reconnect resumes after buffered but unpainted deltas, ignores duplicates and late abandoned streams', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.onopen?.();
+  stream.record(1, { type: 'assistant.delta', channel: 'content', text: 'abc' });
+  stream.onerror?.();
+  assert.ok(stream.closed);
+  t.mock.timers.tick(1_000);
+  const next = sources.at(-1)!;
+  assert.ok(next.url.endsWith('/stream?after=1'));
+  next.onopen?.();
+  stream.record(2, { type: 'assistant.delta', channel: 'content', text: 'wrong' });
+  next.record(1, { type: 'assistant.delta', channel: 'content', text: 'abc' });
+  next.record(2, { type: 'assistant.delta', channel: 'content', text: 'def' });
+  paint();
+  assert.equal(state().streamingContent, 'abcdef');
+  assert.equal(state().lastSeq, 2);
+});
+
+for (const invalid of ['wrong session', 'gap', 'malformed frame']) {
+  test('replays from the last accepted cursor after a ' + invalid, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await state().selectSession('A');
+    const stream = sources.at(-1)!;
+    stream.record(1, { type: 'run.status', status: 'running' });
+    if (invalid === 'wrong session') stream.record(2, { type: 'run.status', sessionId: 'B', status: 'failed' });
+    if (invalid === 'gap') stream.record(3, { type: 'run.status', status: 'completed' });
+    if (invalid === 'malformed frame') stream.dispatchEvent(new MessageEvent('record', { data: '{' }));
+    assert.equal(state().lastSeq, 1);
+    assert.equal(state().activity.kind, 'run');
+    assert.ok(stream.closed);
+    t.mock.timers.tick(1_000);
+    const replacement = sources.at(-1)!;
+    assert.ok(replacement.url.endsWith('/stream?after=1'));
+    replacement.record(2, { type: 'message.user', message: { role: 'user', content: 'recovered' } });
+    assert.equal(state().messages[0]?.content, 'recovered');
+  });
+}
+
+test('switching sessions cancels scheduled reconnect and any pending paint', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'assistant.delta', channel: 'reasoning', text: 'A only' });
+  stream.onerror?.();
+  await state().selectSession('B');
+  t.mock.timers.tick(60_000);
+  paint();
+  assert.equal(state().streamingReasoning, '');
+  assert.equal(state().lastSeq, 0);
+  assert.equal(sources.length, 2);
+  assert.equal(sources[1]?.url, '/api/sessions/B/stream?after=0');
+});
+
+test('global reconnect recovers domain changes made while disconnected', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await state().selectSession('A');
+  stopSync = state().startGlobalSync();
+  const bus = sources.at(-1)!;
+  bus.onopen?.();
+  bus.onerror?.();
+  t.mock.timers.tick(2_000);
+  const resumed = sources.at(-1)!;
+  assert.notEqual(resumed, bus);
+  requests.length = 0;
+  overrides.set('GET /api/sessions/A/questions', () => json({ questions: [{ questionId: 'lost' }] }));
+  resumed.onopen?.();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(requests.includes('GET /api/sessions'));
+  assert.equal(state().pendingQuestions[0]?.questionId, 'lost');
+});
+
+test('a late permissions change from a past visit cannot overwrite the current policy', async () => {
+  await state().selectSession('A');
+  const reply = hold('PUT /api/sessions/A/permissions');
+  const pending = state().setPermissionMode('sandbox-auto');
+  await state().selectSession('B');
+  overrides.set('GET /api/sessions/A/permissions', () => json({ mode: 'plan' }));
+  await state().selectSession('A');
+  reply(json({ mode: 'sandbox-auto' }));
+  await pending;
+  assert.equal(state().sessionPermissions?.mode, 'plan');
+});
+
+test('a completed branch operation cannot steal navigation from a later user choice', async () => {
+  await state().selectSession('A');
+  const reply = hold('POST /api/sessions/A/rewind');
+  const pending = state().rewindToTurn({ messageCount: 0 });
+  await state().selectSession('B');
+  reply(json({ session: snapshot('branch').session }));
+  await pending;
+  assert.equal(state().activeSessionId, 'B');
+});

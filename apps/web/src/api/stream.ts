@@ -20,7 +20,6 @@ export function openSessionStream(options: {
   let source: EventSource | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
-  let everConnected = false;
 
   const connect = () => {
     if (closed) return;
@@ -31,27 +30,13 @@ export function openSessionStream(options: {
 
     es.onopen = () => {
       if (closed || source !== es) return;
-      const wasReconnect = everConnected && attempt > 0;
-      everConnected = true;
+      const wasReconnect = attempt > 0;
       attempt = 0;
       options.onStatus?.('connected');
       if (wasReconnect) options.onReconnected?.();
     };
 
-    es.addEventListener('record', evt => {
-      if (closed || source !== es) return;
-      try {
-        const record = JSON.parse((evt as MessageEvent<string>).data) as StoredRuntimeEvent;
-        if (typeof record.seq === 'number' && record.seq > cursor) {
-          cursor = record.seq;
-        }
-        options.onRecord(record);
-      } catch {
-        // Ignore malformed frame; authoritative state is resynced on terminal transitions.
-      }
-    });
-
-    es.onerror = () => {
+    const reconnect = () => {
       if (closed || source !== es) return;
       es.close();
       source = null;
@@ -60,6 +45,30 @@ export function openSessionStream(options: {
       options.onStatus?.('reconnecting');
       timer = setTimeout(connect, delay);
     };
+
+    es.onerror = reconnect;
+    es.addEventListener('record', evt => {
+      if (closed || source !== es) return;
+      try {
+        const record = JSON.parse((evt as MessageEvent<string>).data) as StoredRuntimeEvent;
+        if (!Number.isSafeInteger(record.seq) || record.seq < 1
+          || record.event?.sessionId !== options.sessionId || typeof record.event.type !== 'string') {
+          reconnect();
+          return;
+        }
+        if (record.seq <= cursor) return;
+        // The server assigns contiguous, per-session sequence numbers. A bad
+        // frame or a gap must not move the reconnect cursor past a lost record.
+        if (record.seq !== cursor + 1) {
+          reconnect();
+          return;
+        }
+        options.onRecord(record);
+        cursor = record.seq;
+      } catch {
+        reconnect();
+      }
+    });
   };
 
   connect();
@@ -85,6 +94,7 @@ export function openSessionStream(options: {
  */
 export function openGlobalStream(options: {
   readonly onEvent: (event: GlobalDomainEvent) => void;
+  readonly onReconnected?: () => void;
 }): SessionStreamHandle {
   let closed = false;
   let source: EventSource | null = null;
@@ -98,7 +108,9 @@ export function openGlobalStream(options: {
 
     es.onopen = () => {
       if (closed || source !== es) return;
+      const wasReconnect = attempt > 0;
       attempt = 0;
+      if (wasReconnect) options.onReconnected?.();
     };
 
     es.addEventListener('domain', evt => {
