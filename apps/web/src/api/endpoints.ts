@@ -119,8 +119,10 @@ export const steerSession = (
     method: 'POST',
     body: skills && skills.length > 0 ? { runId, requestId, text, skills: [...skills] } : { runId, requestId, text },
   });
-export const cancelSession = (sessionId: string) =>
-  apiRequest<{ ok: boolean }>(`/api/sessions/${enc(sessionId)}/cancel`, { method: 'POST', body: {} });
+export const cancelSession = (
+  sessionId: string,
+  target: { kind: 'run'; runId: string } | { kind: 'compaction'; compactionId: string },
+) => apiRequest<{ ok: boolean }>(`/api/sessions/${enc(sessionId)}/cancel`, { method: 'POST', body: { target } });
 export const compactSession = (sessionId: string, requestId: string) =>
   apiRequest<{ compactionId: string }>(`/api/sessions/${enc(sessionId)}/compact`, {
     method: 'POST',

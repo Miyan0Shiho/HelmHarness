@@ -1233,26 +1233,48 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const result = await service.submit({ sessionId: record.review.sessionId, requestId: randomUUID(), text: record.text });
       return { session: record.review, run: result.run };
     },
-    async cancel({ sessionId, runId }) {
-      // Invalidate autonomous continuation before waiting for any terminal
-      // event. The driver's own scoped cancellation must not recurse here.
+    async cancel({ sessionId, runId, target }) {
+      const expectedRunId = target?.kind === 'run' ? target.runId : runId;
       if (runId === undefined) {
-        ensureOpen(); await session(sessionId);
-        const goal = goals.getOpen(sessionId);
-        if (goal !== null) await goalDriver.stop({ sessionId, goalId: goal.goalId });
+        // Check the rendered activity before pausing a goal. The driver disarms
+        // synchronously, then re-enters cancel(runId) through the same lock.
+        // Return its promise inside an object so the lock is released first.
+        const { stopping } = await locked(sessionId, async () => {
+          await session(sessionId);
+          if (target) {
+            const run = target.kind === 'run' ? await store.getRun(target.runId) : null;
+            const matches = target.kind === 'run'
+              ? run !== null && run.sessionId === sessionId && !isTerminalStatus(run.status)
+              : entries.get(sessionId)?.compaction?.compactionId === target.compactionId;
+            if (!matches) {
+              throw new ServiceFailure('SESSION_ACTIVITY_CHANGED', '目标已结束或更换，请核对当前任务后再停止。', 409);
+            }
+          }
+          const goal = goals.getOpen(sessionId);
+          return { stopping: goal === null ? null : goalDriver.stop({ sessionId, goalId: goal.goalId }) };
+        });
+        await stopping;
       }
       await locked(sessionId, async () => {
         await session(sessionId);
         const entry = entries.get(sessionId);
-        if (runId === undefined && entry?.compaction != null) {
+        // Activity may have changed again while the driver stopped its own
+        // continuation. Never fall through from a finished compaction to a run.
+        if (target?.kind === 'compaction') {
+          if (entry?.compaction?.compactionId === target.compactionId) {
+            await entry.runtime.cancelCompaction(target.compactionId);
+          }
+          return;
+        }
+        if (expectedRunId === undefined && entry?.compaction != null) {
           await entry.runtime.cancelCompaction(entry.compaction.compactionId);
           return;
         }
-        const snapshot = await store.loadSession(sessionId);
-        if (snapshot.activeRun === null) return;
-        if (runId !== undefined && snapshot.activeRun.runId !== runId) return;
+        const run = expectedRunId === undefined
+          ? (await store.loadSession(sessionId)).activeRun : await store.getRun(expectedRunId);
+        if (run === null || run.sessionId !== sessionId || isTerminalStatus(run.status)) return;
         if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'Run needs recovery after restart.', 409);
-        await entry.runtime.cancel(snapshot.activeRun.runId);
+        await entry.runtime.cancel(run.runId);
       });
     },
     async approve(input) {

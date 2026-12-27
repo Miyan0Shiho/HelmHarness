@@ -37,7 +37,7 @@ import type {
   SessionRecord,
   WorkflowView,
 } from '../../api/types.ts';
-import { useSessionsStore } from '../../stores/sessions-store.ts';
+import { useSessionsStore, watchSelection } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { formatElapsed, isImeComposing, pathBasename } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
@@ -468,10 +468,12 @@ export function SessionHeader({
     if (!session) return;
     setWfBusy(true); setWfError(null);
     try {
+      const current = watchSelection(session.sessionId);
       const next = await forkSession(session.sessionId, { worktree: isolateWorktree });
       await loadSessions(false);
-      await selectSession(next.sessionId);
+      if (!current()) return;
       setForkOpen(false);
+      await selectSession(next.sessionId);
     } catch (err) { setWfError(describeError(err)); }
     finally { setWfBusy(false); }
   };
@@ -486,10 +488,12 @@ export function SessionHeader({
           : reviewKind === 'commit'
             ? { kind: 'commit', commit: reviewRef.trim() }
             : { kind: 'base', base: reviewRef.trim() };
+      const current = watchSelection(session.sessionId);
       const res = await startReview(session.sessionId, target);
       await loadSessions(false);
-      await selectSession(res.session.sessionId);
+      if (!current()) return;
       setReviewOpen(false);
+      await selectSession(res.session.sessionId);
     } catch (err) { setWfError(describeError(err)); }
     finally { setWfBusy(false); }
   };

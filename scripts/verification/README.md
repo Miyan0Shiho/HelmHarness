@@ -1,5 +1,13 @@
 # 验证入口
 
+## Web 会话与交互回归
+
+`pnpm --filter helmharness-web test` 随 `pnpm test` 运行，检查延迟确认、事件丢失与重连、会话切换和辅助请求乱序。通过手动控制模型事件、网络回包、定时器和绘制顺序复现竞态。
+
+先执行 `pnpm build`，再执行 `node scripts/verification/session-ui.ts`。它在本机无头 Chrome、临时工作区和 SQLite 上运行受控 Provider，禁止浏览器对外请求。检查输入时的快捷键、明确审批后的文件效果、停止请求晚于新一轮审批时的保护、发出消息后继续编辑和切换会话、载入失败后的重试。此命令不使用真实模型。
+
+Web 停止按钮向 `POST /api/sessions/:id/cancel` 发送当前界面的 `target`，值为 `{ "kind": "run", "runId": "…" }` 或 `{ "kind": "compaction", "compactionId": "…" }`。服务端先核对活动再暂停持续目标。过期请求返回 409 `SESSION_ACTIVITY_CHANGED`，不会取消或暂停新任务。旧客户端的空请求体仍按会话停止。用 `node --test apps/server/tests/cancel-target.test.ts` 验证目标自动继续、压缩、跨会话和待审批状态。
+
 ## v0.6.0 P0 模型验收
 
 先用 `pnpm verify:offline` 对核心和 20 道试题执行离线回放。生产构建后用 `pnpm verify:compaction-ui` 在本机 Chrome 验证压缩失败时保留历史和继续操作。两条命令均不调用真实模型。真实模型调用需单独授权，按[验收协议](../../docs/work/v0.6.0.md)选择范围、核对预算。报告按版本和提交保存。离线回放、受控评估、真实请求分别记录。

@@ -35,7 +35,7 @@ import type {
   SessionObservabilityView,
   StageCheckpointView,
 } from '../../api/types.ts';
-import { useSessionsStore, type CompactionBanner, type LiveToolEntry } from '../../stores/sessions-store.ts';
+import { useSessionsStore, watchSelection, type CompactionBanner, type LiveToolEntry } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { toast } from '../../stores/toast-store.ts';
 import {
@@ -1213,6 +1213,7 @@ export function MessageList({
 
   const executeRewind = async (force: boolean) => {
     if (!sessionId || !pendingRewind) return;
+    const current = watchSelection(sessionId);
     setRewindBusy(true);
     setRewindError(null);
     setRewindConflicts(null);
@@ -1230,12 +1231,12 @@ export function MessageList({
       });
       setPendingRewind(null);
       if (res.rewoundSession) {
-        toast.success(`已同步回退 ${res.restored.length} 个文件并切换至回退分支`);
+        toast.success(`已同步回退 ${res.restored.length} 个文件并创建回退分支`);
         await loadSessions(false);
-        await selectSession(res.rewoundSession.sessionId);
+        if (current()) await selectSession(res.rewoundSession.sessionId);
       } else {
         toast.success(`已回退 ${res.restored.length} 个文件修改`);
-        onRewindCompleted?.();
+        if (current()) onRewindCompleted?.();
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.conflicts?.length) {

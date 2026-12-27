@@ -57,6 +57,8 @@ export function App() {
   const loadSessions = useSessionsStore(s => s.loadSessions);
   const activeSessionId = useSessionsStore(s => s.activeSessionId);
   const activeSession = useSessionsStore(s => s.activeSession);
+  const sessionError = useSessionsStore(s => s.sessionError);
+  const selectSession = useSessionsStore(s => s.selectSession);
   const messages = useSessionsStore(s => s.messages);
   const checkpoint = useSessionsStore(s => s.checkpoint);
   const approvals = useSessionsStore(s => s.approvals);
@@ -113,7 +115,12 @@ export function App() {
   const [rightDragging, setRightDragging] = useState(false);
   const draftRef = useRef<((text: string) => void) | null>(null);
 
-  const rightWanted = Boolean(activeSessionId && workbench.open);
+  useEffect(() => {
+    setForkOpen(false);
+    setReviewOpen(false);
+  }, [activeSessionId]);
+
+  const rightWanted = Boolean(activeSession && workbench.open);
   const layout = solveShellLayout({
     viewport: frameWidth,
     leftOpen,
@@ -297,7 +304,7 @@ export function App() {
   const easeTrack = !rightDragging && (animatingTracks || isDiscreteToggle);
   const showLeft = layout.leftMode === 'dock' && (layout.leftDockedOpen || leftRendered);
   const showRight =
-    layout.rightMode === 'dock' && Boolean(activeSessionId) && (layout.rightDockedOpen || rightRendered);
+    layout.rightMode === 'dock' && Boolean(activeSession) && (layout.rightDockedOpen || rightRendered);
   const innerRightWidth = layout.rightDockedOpen
     ? layout.rightTrackWidth
     : lastRightWidthRef.current;
@@ -350,7 +357,7 @@ export function App() {
             <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
               <div className="flex-1 min-h-0 flex overflow-hidden">
                 {/* Primary Chat Column — @container adapts header/composer to its own column width */}
-                <div className="@container flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+                <div key={activeSessionId} className="@container flex-1 min-w-0 h-full flex flex-col overflow-hidden">
                   <SessionHeader
                     session={activeSession}
                     activity={activity}
@@ -368,7 +375,18 @@ export function App() {
                   />
 
                   <ErrorBoundary label="对话视图">
-                    <MessageList
+                    {sessionError && !activeSession ? (
+                      <div role="alert" data-session-load-error className="flex-1 min-h-0 overflow-auto p-6 text-center text-[13px]">
+                        <p className="text-[var(--hh-err)]">会话加载失败，{sessionError}</p>
+                        <button
+                          type="button"
+                          className="mt-3 text-[var(--hh-link)] hover:underline cursor-pointer"
+                          onClick={() => { void (activeSessionId ? selectSession(activeSessionId) : loadSessions(true)); }}
+                        >
+                          重新加载
+                        </button>
+                      </div>
+                    ) : <MessageList
                       sessionId={activeSessionId}
                       workspacePath={activeSession?.cwd}
                       loadingSession={loadingSession}
@@ -392,27 +410,27 @@ export function App() {
                         setTimeout(() => window.dispatchEvent(new CustomEvent('hh:new-session')), 60);
                       }}
                       onRewindCompleted={() => { void refreshCheckpoints(); }}
-                    />
+                    />}
                   </ErrorBoundary>
 
                   <div className="px-4 sm:px-6 shrink-0">
-                    <QuestionBar prompts={pendingQuestions} onSubmit={answerQuestion} />
+                    <QuestionBar prompts={activeSession ? pendingQuestions : []} onSubmit={answerQuestion} />
                     <ApprovalBar
-                      approvals={approvals}
+                      approvals={activeSession ? approvals : []}
                       onDecide={decideApproval}
                       onOpenFile={activeSessionId ? relPath => openWorkspaceFile(activeSessionId, relPath) : undefined}
                     />
                   </div>
 
                   <Composer
-                    sessionId={activeSessionId}
+                    sessionId={activeSession?.sessionId ?? null}
                     activity={activity}
                     workflow={workflow}
                     sessionFiles={sessionFiles}
                     lastBudget={lastBudget}
                     onSend={sendPrompt}
                     onSteer={sendSteer}
-                    onStop={stopActive}
+                    onStop={() => stopActive(activeSessionId, activity)}
                     onCompact={triggerCompaction}
                     onForkQuick={() => setForkOpen(true)}
                     onReviewQuick={() => setReviewOpen(true)}
@@ -436,7 +454,7 @@ export function App() {
                         style={{ width: `${innerRightWidth}px` }}
                         className="h-full"
                       >
-                        <ErrorBoundary label="右侧工作台">
+                        <ErrorBoundary key={activeSessionId} label="右侧工作台">
                           <RightWorkbench
                             sessionId={activeSessionId}
                             revision={workbenchRevision}
@@ -450,7 +468,7 @@ export function App() {
                     )}
                   </div>
                 ) : (
-                  activeSessionId && workbench.open && mobileRightOpen && (
+                  activeSession && activeSessionId && workbench.open && mobileRightOpen && (
                     <div className="fixed inset-0 z-40 flex justify-end">
                       <button
                         type="button"
@@ -463,6 +481,7 @@ export function App() {
                       />
                       <div className="w-[360px] max-w-[92vw] h-full bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)]">
                         <RightWorkbench
+                          key={activeSessionId}
                           sessionId={activeSessionId}
                           revision={workbenchRevision}
                           onFilesMutated={refreshSessionFiles}

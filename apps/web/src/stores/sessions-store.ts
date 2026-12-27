@@ -179,7 +179,7 @@ interface SessionsState {
   deleteTargetSession: (sessionId: string) => Promise<void>;
   sendPrompt: (text: string, options?: { skills?: readonly string[]; attachments?: readonly string[] }) => Promise<void>;
   sendSteer: (text: string, skills?: readonly string[]) => Promise<void>;
-  stopActive: () => Promise<void>;
+  stopActive: (sessionId: string | null, activity: SessionActivity) => Promise<void>;
   triggerCompaction: () => Promise<void>;
   setPermissionMode: (mode: PermissionMode) => Promise<void>;
   removePermissionRule: (ruleId: string) => Promise<void>;
@@ -958,12 +958,17 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       set({ steerNotice: '已接收纠正要求，当前步骤完成后立即应用。' });
     },
 
-    async stopActive() {
-      const id = get().activeSessionId;
-      if (!id) return;
+    async stopActive(id, rendered) {
+      if (!id || get().activeSessionId !== id || rendered.kind === 'idle') return;
       const current = watchSelection(id);
-      await cancelSession(id);
-      if (current()) await get().refreshActiveSession();
+      const target = rendered.kind === 'run'
+        ? { kind: 'run' as const, runId: rendered.run.runId }
+        : { kind: 'compaction' as const, compactionId: rendered.compactionId };
+      try {
+        await cancelSession(id, target);
+      } finally {
+        if (current()) await get().refreshActiveSession();
+      }
     },
 
     async triggerCompaction() {
@@ -1001,7 +1006,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     },
 
     async decideApproval(approvalId, decision, options) {
-      const current = watchSelection(get().activeSessionId);
+      const { activeSessionId, approvals } = get();
+      if (!approvals.some(a => a.approvalId === approvalId && a.sessionId === activeSessionId)) {
+        throw new Error('该审批已不在当前会话中。');
+      }
+      const current = watchSelection(activeSessionId);
       await resolveApproval(approvalId, decision, options);
       if (!current()) return;
       set(state => ({
@@ -1011,7 +1020,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     },
 
     async answerQuestion(questionId, body) {
-      const current = watchSelection(get().activeSessionId);
+      const { activeSessionId, pendingQuestions } = get();
+      if (!pendingQuestions.some(q => q.questionId === questionId && q.sessionId === activeSessionId)) {
+        throw new Error('该问题已不在当前会话中。');
+      }
+      const current = watchSelection(activeSessionId);
       await resolveQuestionPrompt(questionId, body);
       if (!current()) return;
       requests.delete('pendingQuestions');

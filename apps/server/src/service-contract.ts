@@ -268,8 +268,14 @@ export interface HarnessService {
   exportTrace(input: TraceQuery): Promise<TraceBundle>;
   getBackgroundTrace(): Promise<TraceOverview>;
   exportBackgroundTrace(): Promise<TraceBundle>;
-  /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
-  cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;
+  /** A user stops the activity they saw and disarms any continuation. The goal
+   * driver's own run-scoped cancellation must not disarm a newer goal. */
+  cancel(input: { readonly sessionId: string } & (
+    | { readonly runId: string; readonly target?: never }
+    | { readonly runId?: never; readonly target?:
+      | { readonly kind: 'run'; readonly runId: string }
+      | { readonly kind: 'compaction'; readonly compactionId: string } }
+  )): Promise<void>;
   approve(input: {
     readonly approvalId: string;
     readonly decision: ApprovalResolutionAction;
