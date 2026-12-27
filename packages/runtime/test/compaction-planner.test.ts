@@ -1,8 +1,40 @@
 import { expect, it } from 'vitest';
-import { DEFAULT_COMPACTION_CONFIG, planCompaction } from '../src/context/compaction.js';
+import { DEFAULT_COMPACTION_CONFIG, findClosedBoundaries, planCompaction } from '../src/context/compaction.js';
 import { buildModelMessages } from '../src/context/projection.js';
 import type { HistoryMessage } from '../src/domain/messages.js';
 import { estimateHistoryTokens, estimateMessagesTokens } from '../src/internal/estimate.js';
+
+it('allows only complete, rejected duplicate slots within a closed tool group', () => {
+  const proposal: HistoryMessage = {
+    role: 'assistant', content: '', reasoning: '', finishReason: 'tool_calls',
+    toolCalls: ['x', 'y', 'x'].map((id, i) => ({ id, name: 'read' + i, argumentsJson: '{}' })),
+  };
+  const receipt = (toolCallId: string, isError: boolean): HistoryMessage => ({
+    role: 'tool', content: isError ? 'rejected' : 'ok', toolCallId, isError,
+  });
+  const closed = [proposal, receipt('x', true), receipt('y', false), receipt('x', true)];
+  expect(findClosedBoundaries(closed, 0)).toEqual({ boundaries: [0, 4], incomplete: false });
+  for (const bad of [
+    closed.slice(0, 3), [...closed, receipt('x', true)],
+    [proposal, receipt('x', false), ...closed.slice(2)], [...closed.slice(0, 3), receipt('x', false)],
+    [...closed.slice(0, 3), proposal, receipt('x', true)],
+  ]) {
+    expect(findClosedBoundaries(bad, 0).incomplete).toBe(true);
+    expect(planCompaction(bad, null, DEFAULT_COMPACTION_CONFIG, { allowEmptyTail: true }))
+      .toEqual({ ok: false, reason: 'history_incomplete' });
+  }
+});
+
+it('stops before subtracting an unsafe aggregate even when each image charge is valid', () => {
+  const history: HistoryMessage[] = ['one', 'two'].map(content => ({
+    role: 'user', content, contentBlocks: [{ type: 'image', mimeType: 'image/png', data: 'AAAA' }],
+  }));
+  const options = { imageTokensPerImage: 2 ** 52, allowEmptyTail: true };
+  expect(() => estimateHistoryTokens(history.slice(0, 1), options)).not.toThrow();
+  expect(() => estimateHistoryTokens(history, options)).toThrowError(expect.objectContaining({ code: 'INVALID_INPUT' }));
+  expect(() => planCompaction(history, null, DEFAULT_COMPACTION_CONFIG, options))
+    .toThrowError(expect.objectContaining({ code: 'INVALID_INPUT' }));
+});
 
 it.each([240, 0])('reads each visible body once across many candidates with tail budget %i', limit => {
   const counts = Array<number>(256).fill(0);

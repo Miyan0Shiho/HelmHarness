@@ -6,6 +6,7 @@ import {
   buildModelMessages,
   estimateMessageTokens,
   normalizeToolResult,
+  providerImageTokensPerImage,
   renderToolContentText,
   type ToolMessage,
 } from '../src/index.js';
@@ -43,6 +44,21 @@ function screenshotData(size = 32): string {
 }
 
 describe('rich tool results', () => {
+  it.each([NaN, Infinity, -1024, 1.5, Number.MAX_SAFE_INTEGER, 2 ** 53])(
+    'refuses invalid or overflowing image budgets before provider dispatch (%s)', async imageTokensPerImage => {
+      const { provider, runtime } = setup({ contextWindowTokens: 512, reservedOutputTokens: 64, contextSafetyMarginTokens: 32 });
+      provider.capabilities = { imageInputModels: ['fixture-model'], imageTokensPerImage };
+      provider.enqueueEvents(textEvents('must not run'));
+      const result = await (await runtime.submit({
+        sessionId: 's', requestId: 'r', text: 'inspect',
+        contentBlocks: [{ type: 'image', mimeType: 'image/png', data: screenshotData() }],
+      })).done;
+      expect(result).toMatchObject({ status: 'failed', error: { code: 'INVALID_INPUT' } });
+      expect(provider.requests).toHaveLength(0);
+      expect(providerImageTokensPerImage(provider.capabilities, 'text-only')).toBe(0);
+      expect(providerImageTokensPerImage({ imageInput: true }, 'fixture-model')).toBe(DEFAULT_IMAGE_INPUT_TOKENS);
+    });
+
   it('keeps a text fallback, typed blocks and structured content through the run and history', async () => {
     const { store, provider, tools, runtime } = setup();
     const data = screenshotData(64);

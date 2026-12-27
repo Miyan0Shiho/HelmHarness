@@ -1,7 +1,7 @@
 import type { CompactionCheckpoint, CompactionSkipReason } from '../domain/compaction.js';
 import { quoteTranscript } from './summary-evidence.js';
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
-import { estimateMessageTokens } from '../internal/estimate.js';
+import { checkedTokenEstimate, estimateMessageTokens } from '../internal/estimate.js';
 import { checkpointMessage } from './projection.js';
 
 export interface CompactionConfig {
@@ -81,18 +81,25 @@ export function findClosedBoundaries(
     return { boundaries: [], incomplete: true };
   }
   const boundaries: number[] = [from];
-  const pending = new Set<string>();
+  const pending = new Map<string, { remaining: number; duplicate: boolean }>();
   for (let index = from; index < messages.length; index += 1) {
     const message = messages[index];
     if (message === undefined) return { boundaries, incomplete: true };
     if (message.role === 'assistant') {
       if (pending.size > 0) return { boundaries, incomplete: true };
       for (const call of message.toolCalls) {
-        if (pending.has(call.id)) return { boundaries, incomplete: true };
-        pending.add(call.id);
+        const slot = pending.get(call.id);
+        if (slot) {
+          slot.remaining++;
+          slot.duplicate = true;
+        } else pending.set(call.id, { remaining: 1, duplicate: false });
       }
     } else if (message.role === 'tool') {
-      if (!pending.delete(message.toolCallId)) return { boundaries, incomplete: true };
+      // Validation rejects every same-turn duplicate before execution. Count
+      // one error per slot without attributing any successful result to it.
+      const slot = pending.get(message.toolCallId);
+      if (!slot || (slot.duplicate && message.isError !== true)) return { boundaries, incomplete: true };
+      if (--slot.remaining === 0) pending.delete(message.toolCallId);
     } else if (pending.size > 0) {
       return { boundaries, incomplete: true };
     }
@@ -142,6 +149,7 @@ export function planCompaction(
     total += estimateMessageTokens(messages[i]!, estimateOptions);
     prefixTokens.push(total);
   }
+  checkedTokenEstimate(total);
   let selected: number | null = null;
   let fallback: number | null = null;
   for (const boundary of boundaries) {
@@ -177,7 +185,7 @@ export function planCompaction(
     prefix: messages.slice(from, selected),
     retained: messages.slice(selected),
     priorSummary: checkpoint ? quoteTranscript(checkpoint.summary) : null,
-    estimatedTokensBefore: total + (envelope === null ? 0 : estimateMessageTokens(envelope, estimateOptions)),
+    estimatedTokensBefore: checkedTokenEstimate(total + (envelope === null ? 0 : estimateMessageTokens(envelope, estimateOptions))),
     // Conservative placeholder: a future summary has non-zero size; the
     // runtime computes the real after-size and rejects a non-shrinking summary.
     estimatedTokensAfterSummaryPlaceholder: suffix,
