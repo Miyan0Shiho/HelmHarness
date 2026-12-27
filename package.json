@@ -12,6 +12,7 @@
   "scripts": {
     "preinstall": "node scripts/check-runtime.mjs",
     "check:docs": "node scripts/check-repository.mjs",
+    "check:documents": "node scripts/check-runtime.mjs && node scripts/check-documents.mjs",
     "typecheck": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && pnpm -r --if-present typecheck",
     "test": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && pnpm -r --if-present test",
     "test:scripts": "node --test --test-concurrency=2 \"scripts/**/*.test.mjs\"",

@@ -166,6 +166,16 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 
 `task_start/read/input/wait/stop/list`管理本会话后台进程，当前stdin为管道，不是PTY。日志位于数据目录`task-logs`下的私有会话目录，支持byte offset分页；每任务及会话有保留上限，已存开头可继续回读，超限后的输出计数但不保存，进程继续运行。取消等待不停止后台任务；明确停止或服务close结束进程，close清理本会话日志。补丁在审批后才运行git校验/应用；应用阶段取消不能保证回滚，需按返回信息检查磁盘状态。
 
+### 先核对文档处理环境
+
+`pnpm check:documents` 单独启动文档处理进程，输出实际 Python 版本和各项缺少的依赖。缺少必需项会返回非零。探测只确认可发现性，不能代替真实文件、预览和重启验收。它与仓库文档链接检查 `pnpm check:docs` 用途不同。
+
+- DOCX、XLSX、PPTX 转预览需要 LibreOffice 和 Poppler 的 `pdftoppm`。正文处理使用 python-docx、lxml 和 python-pptx。
+- PDF 生成、读取、识别和图片处理涉及 ReportLab、PyMuPDF、Tesseract 和 Pillow。Markdown 转换需要 Pandoc，LaTeX 验收使用 `pdflatex`。
+- 有多个 Python 时，用 `HELMHARNESS_PYTHON` 指向工作区外可信解释器的绝对路径。Windows 使用隔离模式，不加载用户级 site-packages。优先把所需模块装到选定的独立解释器环境。
+
+`node --test apps/server/tests/document-roundtrip.test.ts` 单独核对 DOCX 修订、表格和 XLSX 图表、公式在重启后是否保留。Office 页面渲染、OCR 与转换仍由 `apps/server/tests/files.test.ts` 两项完整验收负责。
+
 ### 模型地址、密钥与并发设置
 
 新客户端按 `GET /api/settings` 返回的 `revision` 写入 `expectedRevision`。该值只对当前服务实例有效。其他窗口先保存或服务重启后会返回 `409 SETTINGS_CHANGED`，页面保留草稿，重新载入会丢弃本页输入。旧客户端仍可省略版本。清空副模型时提交 `fastModel: null`。

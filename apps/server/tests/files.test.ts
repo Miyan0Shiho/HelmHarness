@@ -9,6 +9,7 @@ import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
 import { FileArtifactManager, FileProcessingError } from '../src/files/index.ts';
+import { documentRequirements } from '../src/files/requirements.ts';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -291,12 +292,7 @@ test('M3 acceptance: XLSX formulas+chart, PPTX generate+edit+render, PDF OCR+tab
   try {
     // 1. Probe dependencies
     const deps = await manager.probeDependencies();
-    const commands = ['pdftoppm', 'soffice', 'tesseract', 'pandoc', 'pdflatex'] as const;
-    const packages = ['pymupdf', 'reportlab', 'pptx', 'pillow', 'lxml'] as const;
-    const missing = [
-      ...commands.filter(name => deps.commands[name] !== true),
-      ...packages.filter(name => deps.pythonPackages[name] !== true),
-    ];
+    const { missing } = documentRequirements(deps);
     assert.deepEqual(missing, [], 'Missing M3 dependencies in the document worker: ' + missing.join(', '));
 
     // 2. XLSX with real formula + embedded chart + Office render preview
