@@ -5,6 +5,14 @@ import type { DocumentFormat, FileInputSource, SessionArtifactRecord, SessionFil
 
 const DB_FILE = 'files.sqlite';
 
+export interface ManagedDirectory {
+  readonly kind: 'upload' | 'preview';
+  readonly entryId: string;
+  readonly sessionId: string;
+  readonly dev: string;
+  readonly ino: string;
+}
+
 export class FilesStore {
   readonly #db: Database.Database;
 
@@ -50,6 +58,17 @@ export class FilesStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_session_artifacts_session ON session_artifacts(session_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS session_file_directories (
+        kind TEXT NOT NULL CHECK (kind IN ('upload', 'preview')),
+        entry_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        dev TEXT NOT NULL,
+        ino TEXT NOT NULL,
+        PRIMARY KEY (kind, entry_id),
+        UNIQUE (dev, ino)
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_file_directories ON session_file_directories(session_id);
     `);
   }
 
@@ -121,6 +140,35 @@ export class FilesStore {
       'SELECT * FROM session_artifacts WHERE session_id = ? AND artifact_id = ?',
     ).get(sessionId, artifactId) as Record<string, unknown> | undefined;
     return row === undefined ? null : mapArtifactRow(row);
+  }
+
+  getDirectory(kind: ManagedDirectory['kind'], entryId: string): ManagedDirectory | null {
+    const row = this.#db.prepare(
+      'SELECT kind, entry_id AS entryId, session_id AS sessionId, dev, ino FROM session_file_directories WHERE kind = ? AND entry_id = ?',
+    ).get(kind, entryId) as ManagedDirectory | undefined;
+    return row ?? null;
+  }
+
+  rememberDirectory(entry: ManagedDirectory): void {
+    this.#db.prepare(
+      'INSERT INTO session_file_directories(kind, entry_id, session_id, dev, ino) VALUES (@kind, @entryId, @sessionId, @dev, @ino)',
+    ).run(entry);
+  }
+
+  deleteSession(sessionId: string, cleanup: (
+    files: SessionFileRecord[], artifacts: SessionArtifactRecord[], directories: ManagedDirectory[],
+  ) => void): void {
+    // Serialize concurrent writers. Keep all records if filesystem cleanup
+    // fails so an interrupted or partially completed deletion can be retried.
+    this.#db.transaction(() => {
+      const owned = this.#db.prepare(
+        'SELECT kind, entry_id AS entryId, session_id AS sessionId, dev, ino FROM session_file_directories WHERE session_id = ?',
+      ).all(sessionId) as ManagedDirectory[];
+      cleanup(this.listFiles(sessionId), this.listArtifacts(sessionId), owned);
+      this.#db.prepare('DELETE FROM session_file_directories WHERE session_id = ?').run(sessionId);
+      this.#db.prepare('DELETE FROM session_files WHERE session_id = ?').run(sessionId);
+      this.#db.prepare('DELETE FROM session_artifacts WHERE session_id = ?').run(sessionId);
+    }).immediate();
   }
 
   close(): void {

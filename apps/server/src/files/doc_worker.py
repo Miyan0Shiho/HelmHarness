@@ -1076,7 +1076,10 @@ def convert_markdown(src_path: str, out_path: str) -> Dict[str, Any]:
 
 def render_preview(path: str, out_dir: str, max_pages: int = 5) -> Dict[str, Any]:
     fmt = detect_format(path)
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    # The manager creates the private directory before dispatch. A session
+    # deletion during startup must not cause the worker to recreate it.
+    if not Path(out_dir).is_dir() or Path(out_dir).is_symlink():
+        fail("PATH_FORBIDDEN", "The preview directory is no longer available.")
 
     if fmt == "image":
         meta = read_image_meta(path)

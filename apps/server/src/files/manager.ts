@@ -4,6 +4,7 @@ import { basename, extname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { writeAtomicFile } from '../atomic-file.ts';
 import { PathGuard } from '../tools/path-guard.ts';
+import { deleteSessionFiles } from './cleanup.ts';
 import { StoredFilePaths, contentFile, openContent, type ArtifactContent, type OpenContent } from './content.ts';
 import { FilesStore } from './store.ts';
 import { runDocWorker, type WorkerCallOptions } from './worker.ts';
@@ -96,6 +97,7 @@ export interface FileArtifactManagementApi {
     )[];
   }): Promise<SessionFileRecord[]>;
   deleteFile(sessionId: string, fileId: string): boolean;
+  deleteSession(sessionId: string): void;
   listArtifacts(sessionId: string): SessionArtifactRecord[];
   getArtifact(sessionId: string, artifactId: string): SessionArtifactRecord | null;
   openArtifactContent(cwd: string, record: SessionArtifactRecord, part: ArtifactContent): OpenContent;
@@ -119,6 +121,8 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   readonly #store: FilesStore;
   readonly #protectedPaths: readonly string[];
   readonly #workerOptions: WorkerCallOptions;
+  readonly #deleted = new Set<string>();
+  readonly #previews = new Map<string, Set<AbortController>>();
 
   constructor(options: {
     readonly dataDir: string;
@@ -128,10 +132,15 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     this.#dataDir = resolve(options.dataDir);
     mkdirSync(this.#dataDir, { recursive: true, mode: 0o700 });
     this.#protectedPaths = [this.#dataDir, ...(options.protectedPaths ?? [])];
-    this.#paths = new StoredFilePaths(this.#dataDir, this.#protectedPaths);
-    this.#paths.directory(['uploads'], true);
-    this.#paths.directory(['artifacts', 'files'], true);
     this.#store = new FilesStore(this.#dataDir);
+    try {
+      this.#paths = new StoredFilePaths(this.#dataDir, this.#protectedPaths, this.#store);
+      this.#paths.directory(['uploads'], true);
+      this.#paths.directory(['artifacts', 'files'], true);
+    } catch (error) {
+      this.#store.close();
+      throw error;
+    }
     this.#workerOptions = options.workerOptions ?? {};
   }
 
@@ -192,15 +201,29 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   deleteFile(sessionId: string, fileId: string): boolean {
     const existing = this.#store.getFile(sessionId, fileId);
     if (existing === null) return false;
-    const deleted = this.#store.deleteFile(sessionId, fileId);
-    if (deleted && existing.source !== 'workspace_ref') {
+    if (existing.source !== 'workspace_ref') {
       try {
         const target = this.#paths.upload(existing);
         contentFile(target);
         unlinkSync(target);
-      } catch { /* Forget stale records without unlinking a replacement target. */ }
+      } catch (error) {
+        if (!(error instanceof FileProcessingError && error.code === 'FILE_NOT_FOUND')) throw error;
+      }
     }
-    return deleted;
+    return this.#store.deleteFile(sessionId, fileId);
+  }
+
+  deleteSession(sessionId: string): void {
+    // Do not let in-flight reads or preview workers reinsert a deleted session.
+    this.#deleted.add(sessionId);
+    for (const preview of this.#previews.get(sessionId) ?? []) preview.abort();
+    deleteSessionFiles(this.#store, this.#paths, sessionId);
+  }
+
+  #assertActive(sessionId: string): void {
+    if (this.#deleted.has(sessionId)) {
+      throw new FileProcessingError('SESSION_NOT_FOUND', 'This session no longer exists.', 404);
+    }
   }
 
   async uploadFiles(input: {
@@ -215,6 +238,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     const created: SessionFileRecord[] = [];
 
     for (const item of input.items) {
+      this.#assertActive(input.sessionId);
       const fileId = randomUUID();
       if (item.kind === 'workspace_ref') {
         let canonical: string;
@@ -226,6 +250,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
         const relative = guard.relativePath(canonical);
         const opened = openContent(() => this.#paths.reference(input.cwd, canonical, relative), MAX_UPLOAD_BYTES);
         const data = await buffer(opened.stream);
+        this.#assertActive(input.sessionId);
         if (data.length !== opened.size) throw new FileProcessingError('FILE_CHANGED', 'Reference changed while reading.', 409);
         contentFile(this.#paths.reference(input.cwd, canonical, relative), MAX_UPLOAD_BYTES);
         const name = basename(canonical);
@@ -258,9 +283,9 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       const format = inferFormatFromName(safeName);
       validateMagicBytes(format, data);
 
-      const sessionDir = this.#paths.directory(['uploads', input.sessionId], true);
+      const sessionDir = this.#paths.managed('upload', input.sessionId, input.sessionId, true);
       const storedPath = join(sessionDir, `${fileId}-${safeName}`);
-      writeAtomicFile(storedPath, data, { validateCurrent: () => { this.#paths.directory(['uploads', input.sessionId]); } });
+      writeAtomicFile(storedPath, data, { validateCurrent: () => { this.#paths.managed('upload', input.sessionId, input.sessionId); } });
 
       const record: SessionFileRecord = {
         fileId,
@@ -530,6 +555,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     readonly renderPreview?: boolean;
     readonly workerOptions?: WorkerCallOptions;
   }): Promise<SessionArtifactRecord> {
+    this.#assertActive(input.sessionId);
     const guard = this.#guard(input.cwd);
     let canonical: string;
     try {
@@ -546,6 +572,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       bytes += chunk.length;
     }
     if (bytes !== opened.size) throw new FileProcessingError('FILE_CHANGED', 'Artifact changed while reading.', 409);
+    this.#assertActive(input.sessionId);
     contentFile(this.#paths.reference(input.cwd, canonical, relative));
     const fileName = basename(canonical);
     const format = inferFormatFromName(fileName);
@@ -554,17 +581,26 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     let previewPdfPath: string | null = format === 'pdf' ? canonical : null;
 
     if ((input.renderPreview ?? true) && (format === 'pdf' || format === 'docx' || format === 'xlsx' || format === 'pptx' || format === 'image')) {
-      const previewDir = this.#paths.directory(['artifacts', 'files', artifactId], true);
+      const previewDir = this.#paths.managed('preview', artifactId, input.sessionId, true);
+      const pending = this.#previews.get(input.sessionId) ?? new Set<AbortController>();
+      const preview = new AbortController();
+      pending.add(preview);
+      this.#previews.set(input.sessionId, pending);
       try {
+        const options = this.#mergeWorkerOptions(input.workerOptions, input.cwd);
+        const signal = options.signal ? AbortSignal.any([options.signal, preview.signal]) : preview.signal;
         const rendered = await runDocWorker<{ previewPages?: string[]; pdfPath?: string | null }>(
           { op: 'render_preview', path: canonical, outDir: previewDir, maxPages: 5 },
-          this.#mergeWorkerOptions(input.workerOptions, input.cwd),
+          { ...options, signal },
         );
         previewPages = rendered.previewPages ?? [];
         previewPdfPath = rendered.pdfPath ?? previewPdfPath;
       } catch {
         // Preview rendering failure does not discard the generated file itself;
         // missing preview is recorded honestly as empty previewPages.
+      } finally {
+        pending.delete(preview);
+        if (pending.size === 0) this.#previews.delete(input.sessionId);
       }
     }
 
@@ -586,11 +622,13 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       previewPdfPath,
       createdAt: Date.now(),
     };
+    this.#assertActive(input.sessionId);
     this.#store.insertArtifact(record);
     return record;
   }
 
   close(): void {
+    for (const pending of this.#previews.values()) for (const preview of pending) preview.abort();
     this.#store.close();
   }
 }

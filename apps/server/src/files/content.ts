@@ -4,6 +4,7 @@ import {
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { assertWindowsPath, PathGuard } from '../tools/path-guard.ts';
+import type { FilesStore, ManagedDirectory } from './store.ts';
 import { FileProcessingError, type SessionArtifactRecord, type SessionFileRecord } from './types.ts';
 
 export type ArtifactContent = 'download' | 'pdf' | number;
@@ -63,11 +64,13 @@ export class StoredFilePaths {
   readonly #dataDir: string;
   readonly #canonicalDataDir: string;
   readonly #protectedPaths: readonly string[];
+  readonly #store: FilesStore;
 
-  constructor(dataDir: string, protectedPaths: readonly string[]) {
+  constructor(dataDir: string, protectedPaths: readonly string[], store: FilesStore) {
     this.#dataDir = dataDir;
     this.#canonicalDataDir = realpathSync(dataDir);
     this.#protectedPaths = protectedPaths;
+    this.#store = store;
   }
 
   directory(parts: readonly string[], create = false): string {
@@ -98,10 +101,28 @@ export class StoredFilePaths {
     }
   }
 
+  /** Bind new directories to their session by physical identity. Existing
+   * pre-migration records keep working and are only cleaned by exact name. */
+  managed(kind: ManagedDirectory['kind'], entryId: string, sessionId: string, create = false): string {
+    if (kind === 'upload' && entryId !== sessionId) forbidden();
+    const path = this.directory(kind === 'upload' ? ['uploads', entryId] : ['artifacts', 'files', entryId], create);
+    const stat = lstatSync(path, { bigint: true });
+    if (!stat.isDirectory()) forbidden();
+    const dev = String(stat.dev);
+    const ino = String(stat.ino);
+    const owner = this.#store.getDirectory(kind, entryId);
+    if (owner) {
+      if (owner.sessionId !== sessionId || owner.dev !== dev || owner.ino !== ino) forbidden();
+    } else if (create) {
+      this.#store.rememberDirectory({ kind, entryId, sessionId, dev, ino });
+    }
+    return path;
+  }
+
   upload(record: SessionFileRecord): string {
     const name = record.fileId + '-' + record.originalName;
     safeName(name);
-    const expected = join(this.directory(['uploads', record.sessionId]), name);
+    const expected = join(this.managed('upload', record.sessionId, record.sessionId), name);
     if (expected !== record.storedPath) forbidden();
     return expected;
   }
@@ -119,7 +140,7 @@ export class StoredFilePaths {
     const path = part === 'pdf' ? record.previewPdfPath : record.previewPages[part - 1];
     if (!path) missing();
     safeName(basename(path));
-    if (dirname(path) !== this.directory(['artifacts', 'files', record.artifactId])) forbidden();
+    if (dirname(path) !== this.managed('preview', record.artifactId, record.sessionId)) forbidden();
     return path;
   }
 }
