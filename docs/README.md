@@ -7,6 +7,7 @@
 | 项目概览 | [README](../README.md) |
 | 失误复盘、有效要求与清理范围 | [重启前核对](work/restart-review.md) |
 | 当前状态和接续条件 | [当前工作](work/current.md) |
+| 严格审查、性能对照与平台限制 | [严格审查与优化](work/strict-audit.md) · [Windows 平台实测](work/windows-platform-audit.md) |
 | v0.6.0 长任务复盘的范围、顺序与验收 | [开发计划](work/v0.6.0-plan.md) · [诊断记录设计草案](work/v0.6.0-trace-contract.md) |
 | 压缩后如何找回证据、重读为何介入、错稿如何复核 | [机制实测与离线对照](work/v0.6.0-mechanism-review.md) · [影展交接](work/v0.6.0-forward-task.md) · [独立复核](work/v0.6.0-independent-review.md) |
 | 长任务复测、异常定位与待验证项 | [v0.6.0 日志复盘与对照](work/v0.6.0-trace-retest.md) |

@@ -16,6 +16,8 @@
 
 `node scripts/verification/web-loading-ui.ts` 使用同一构建条件和隔离环境，按首次打开空会话、表格与文件引用、公式、代码高亮、工作台和设置，记录 Chrome 实际取回的 JS 与 CSS 文件和解码字节数。还会在另一个浏览器上下文中中断公式模块下载，检查原文和普通 Markdown 仍可阅读。数据来自 `PerformanceResourceTiming.decodedBodySize`，仅覆盖页面请求的生产 JS 和 CSS，不包含字体、网络压缩和耗时。比较时在两个工作树各自执行 `pnpm build` 并使用相同浏览器。
 
+首次显示审批栏时从 `@helmharness/contracts/goal-consent` 复用授权判断。导入完整契约入口会把额外的模式校验依赖带入首屏。修改审批入口后请对照上面脚本的 `initial.js`，再用 `node --test apps/web/tests/goal-consent.test.ts apps/web/tests/goal-presentation.test.ts` 核对一次性审批和目标终态。
+
 `node scripts/verification/v050-ui.ts` 在受控会话中验证授权与真实文件恢复冲突。有系统沙箱时检查 Shell 写入并由 Shadow Git 建立恢复点。无此后端时检查受保护命令明确拒绝且没有写入，再通过已授权的 `write_file` 建立恢复点。两条路径都要求外部编辑先引发 409，用户明确强制恢复后才还原原文。证据按实际执行路径分别标记。
 
 审批栏的“本会话允许”和“跨会话允许”都先打开范围确认。写入类授权覆盖整个工具，简单命令按完整命令词前缀授权，其余可匹配目标按预览所示。无法核对范围和复合命令仅可逐次审批。范围确认框内的预览、返回和 Ctrl+Enter 均不授权。输入框下方的权限菜单可查看规则并撤销允许项。浏览器回归在临时会话中检查实际写入、授权范围和撤销后重新出现的审批，Shell 命令仅查看范围后停止。

@@ -73,7 +73,11 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 `GET /api/sessions/:id` 在同一次读取中返回 `messages`、与其逐项对齐的 `messageRunIds`、检查点、待审批列表、当前运行和 `lastSeq`。缺少可核对运行的历史行保留原位置，对应 ID 为 `null`。分叉后使用新分支自己的运行 ID。按运行选择恢复点时，不能只靠工具调用 ID 猜测。单独检查会话是否存在或取得工作目录时，服务只读取会话元数据。
 
-这里的游标表示已持久化的事件位置。尚未写成完整助手消息的流式片段可能位于游标之前。客户端重连须考虑仍在显示的片段，完整消息投影不承载这些增量。见[真实套接字回归](../apps/server/tests/http.test.ts)。
+游标只表示已持久化的事件位置。仍在运行时，快照可包含 `partialAssistant`，只保留同一运行最后一条正式消息之后、快照游标以内的正文和推理片段。客户端按 `runId` 恢复显示，继续消费游标后的事件，收到正式消息后替换临时前缀。前缀不写回模型历史。见[套接字测试](../apps/server/tests/http.test.ts)与[浏览器断线复测](../scripts/verification/sse-ui.ts)。
+
+`POST /api/sessions/:id/rewind` 从指定消息边界建立新分支。客户端可附上显示历史时的 `expectedLastSeq`，过期返回 `409 CHECKPOINT_HISTORY_CHANGED`。重新加载并让用户核对范围，不要自动重发。文件回退还可附上 `expectedFiles`，见上文恢复点约定。
+
+**附件可见范围**　上传成功时文件即登记在当前会话。服务可能在后续模型步骤的 `<session_files>` 中列出整个会话的文件名、类型、大小、编号和可用路径。清除输入框中的附件只取消随消息附带，不会删除会话文件，也不能撤回已经发出的信息。需要删除时从会话文件列表处理。上述列表本身不含文件正文。原会话的附件不能直接带入新分支，已移除或归属错误的附件会返回 `409 ATTACHMENT_UNAVAILABLE`。
 
 ## 长期记忆（v0.3.0 M1）
 
@@ -150,7 +154,7 @@ HELMHARNESS_SKILL_DIRS='["/absolute/path/to/skills"]' \
 HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 ```
 
-这两项不启动脚本或外部服务；demo 忽略它们。每个会话独立保留激活状态，切换模型设置或压缩不会使其丢失。服务重启后，从完整持久历史中恢复成功完成的激活，按当前配置重新读取技能；资源读取和失败调用不会被当作激活。技能已移除或配置已变时明确提示，不能声称其正文已加载。解析与加载模块的边界见局部 README；当前验收见工作状态，v0.1.0 记录保留为历史。
+这两项不启动脚本或外部服务。demo 忽略它们。每个会话独立保留激活状态，切换模型设置或压缩不会使其丢失。服务重启后，根据持久历史中成功的 `skill` 工具调用恢复激活，按当前配置重新读取技能。资源读取和失败调用不会被当作激活。技能已移除或配置已变时明确提示，不能声称其正文已加载。解析与加载模块的边界见局部 README；当前验收见工作状态，v0.1.0 记录保留为历史。
 
 ### v0.2.0 代码导航与持续目标
 
@@ -160,7 +164,9 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 模型填写的 `userRequest` 是对请求的转述，不能作为授权凭据。进展、阻塞、完成说明和依据存入 `goals.sqlite`。完成条件检查结构和是否提供依据，未独立核验模型所说的测试或产物。暂停会保留目标位置，停止会暂停自动续行。服务重启后保留记录并等待显式恢复。
 
-控制接口：`GET /api/sessions/:id/goal`返回当前未完成目标（或最近完成目标）及driver状态，读取不启动工作。`POST /api/sessions/:id/goal/control`接受`{goalId, action:"resume"|"pause"|"stop"}`；修改预算用`{goalId, action:"budget", expectedRevision, maxRounds}`，旧revision返回409。接口沿用本地Origin/Host准入和会话隔离。DSH 会话 header 的“目标”入口展示状态、预算与证据，支持暂停、恢复与停止；合并后的完整 UI 验收范围见工作状态。
+正式服务的自主轮遇到无法证明尚未派发的运行失败时会阻塞，保留已使用轮次。先检查用量和外部副作用，再决定是否恢复。中断或取消也不会自动重开。自主轮的 Runtime 与正式 SDK 不自动重试请求。普通对话有单独的重试策略，接入自定义 Provider 时还需核查其内部行为。
+
+`GET /api/sessions/:id/goal` 读取当前目标，无未完成目标时可返回最近的终态记录。读取不会启动执行。`POST /api/sessions/:id/goal/control` 接受 `goalId` 与 `resume`、`pause`、`stop` 或 `cancel` 动作。调整上限传入 `action: "budget"`、`expectedRevision` 和 `maxRounds`，旧版本返回 409。已取消与已完成的目标不能恢复或修改预算，服务返回 `409 GOAL_TRANSITION_INVALID`。目标展示与接口测试见[审查记录](work/strict-audit.md)。
 
 ### v0.2.0 MCP、浏览器与桌面
 
@@ -221,6 +227,7 @@ node scripts/eval/audit-tool-timing.mjs --out=output/compare-waits
 ```
 
 - `trace:audit` 构建两个基础包，验证阅读器，运行传输、工具、压缩、恢复、目标、记忆等对照。`captures/evidence` 是匿名应用导出，`captures/controls` 是验收记录。分析进程只能读取前者与分析脚本。先在 `sealed` 固定诊断和摘要，再交给独立对照程序。`result.json` 汇总，`checks.json` 记录各样本核对数。重跑默认集不依赖付费记录。可选 `--packets=目录` 与 `--historical=目录` 仅适用于预先核准的交接回放和固定的历史题目资料，缺少材料不能宣称复现历史样本。
+- 默认交互组用 `control-retry` 验证未知失败在仍有剩余轮数时阻塞，另用 `control-resume` 验证显式恢复才发生第二轮。`handover-discarded` 保留应被丢弃的原始交接用例，并将可接受的交接与拒绝例分别判定。
 - `trace:endurance` 按固定的 `pnpm-lock.yaml` 清单在一个会话里执行本地文件任务。2 批可检查入口，完整 26 批共 624 次受控请求。用量由程序生成。中途重开并重复提交，按独立传输、逐行文件结果和完整导出检查来源。见 `captures/archive.jsonl.gz`、`sealed/index.json` 和 `verified.json`。整包分析需要较多内存，建议至少留出 2 GiB 可用内存。变更锁文件前先确认清单语义与固定摘要。
 - [等待归因对照](../scripts/eval/audit-tool-timing.mjs)需已构建 contracts、runtime。只在独立测试进程运行 1 批清单，将 60 ms 等待随机放入同步采集内或其后，并保留短时对照。先看 `inventory/sheet-1.json` 原件、`inference.json` 隔离判读，再揭开 `assignments.json` 和 `comparison.json`。40 ms 分类阈值仅用于注入测试。机器自身负载导致混淆时，保留原记录核查。
 - `trace:reader` 生成单个可离线使用的网页，读取一份 JSON 或事件 JSONL，不需要连接本地服务。先用 `node scripts/trace/unpack.mjs` 拆分压缩归档，或将整包交给 `scripts/trace/inspect.mjs` 保留跨卷关联。
