@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Send, Square, Terminal } from 'lucide-react';
 import {
   fetchSessionTaskOutput,
@@ -22,25 +22,42 @@ export function TasksTab({
   const [tasks, setTasks] = useState<ProcessTaskView[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [output, setOutput] = useState('');
-  const [stdinText, setStdinText] = useState('');
+  const [drafts, setDrafts] = useState<Record<string, { text: string }>>({});
+  const draft = selectedId ? drafts[selectedId] : undefined;
+  const stdinText = draft?.text ?? '';
+  const selected = useRef<string | null>(null);
+  const pending = useRef(false);
+  const listRequest = useRef(0);
+  const outputRequest = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const selectTask = useCallback((id: string | null) => {
+    if (id === selected.current) return;
+    selected.current = id;
+    outputRequest.current++;
+    setOutput('');
+    setError(null);
+    setSelectedId(id);
+  }, []);
+
   const loadTasks = useCallback(async (signal?: AbortSignal) => {
+    const request = ++listRequest.current;
     try {
       const res = await fetchSessionTasks(sessionId, signal);
+      if (signal?.aborted || request !== listRequest.current) return;
       setTasks(res.tasks);
-      setSelectedId(prev => {
-        if (prev && res.tasks.some(t => t.id === prev)) return prev;
-        return res.tasks[0]?.id ?? null;
-      });
+      if (!res.tasks.some(t => t.id === selected.current)) selectTask(res.tasks[0]?.id ?? null);
       setError(null);
     } catch (err) {
-      if (!signal?.aborted) setError(describeError(err));
+      if (!signal?.aborted && request === listRequest.current) setError(describeError(err));
     }
-  }, [sessionId]);
+  }, [sessionId, selectTask]);
 
   const loadOutput = useCallback(async (taskId: string, signal?: AbortSignal) => {
+    if (selected.current !== taskId) return;
+    const request = ++outputRequest.current;
+    const current = () => !signal?.aborted && selected.current === taskId && request === outputRequest.current;
     try {
       const res = await fetchSessionTaskOutput(sessionId, taskId, {
         mode: 'tail',
@@ -48,12 +65,12 @@ export function TasksTab({
         stripAnsi: true,
         signal,
       });
-      if (!signal?.aborted) {
+      if (current() && res.task.id === taskId) {
         setOutput(res.text);
         setTasks(prev => prev.map(t => (t.id === taskId ? res.task : t)));
       }
     } catch (err) {
-      if (!signal?.aborted) setError(describeError(err));
+      if (current()) setError(describeError(err));
     }
   }, [sessionId]);
 
@@ -71,41 +88,54 @@ export function TasksTab({
       return;
     }
     const abort = new AbortController();
-    void loadOutput(selectedId, abort.signal);
-    if (activeTask?.status !== 'running') return () => abort.abort();
-    const timer = setInterval(() => {
-      void loadOutput(selectedId, abort.signal);
-    }, 1200);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      await loadOutput(selectedId, abort.signal);
+      if (!abort.signal.aborted && activeTask?.status === 'running') timer = setTimeout(poll, 1200);
+    };
+    void poll();
     return () => {
-      clearInterval(timer);
+      clearTimeout(timer);
       abort.abort();
     };
   }, [selectedId, activeTask?.status, loadOutput]);
 
   const handleSendInput = async () => {
-    if (!selectedId || !stdinText) return;
+    if (pending.current || !selectedId || selected.current !== selectedId || !stdinText
+      || activeTask?.status !== 'running' || activeTask.stdinClosed) return;
+    pending.current = true;
     setBusy(true);
     try {
       await sendSessionTaskInput(sessionId, selectedId, stdinText + '\n', false);
-      setStdinText('');
+      setDrafts(prev => {
+        if (prev[selectedId] !== draft) return prev;
+        const next = { ...prev };
+        delete next[selectedId];
+        return next;
+      });
       await loadOutput(selectedId);
     } catch (err) {
       toast.error(describeError(err));
     } finally {
+      pending.current = false;
       setBusy(false);
     }
   };
 
   const handleStop = async (taskId: string) => {
+    if (pending.current) return;
+    pending.current = true;
     setBusy(true);
     try {
-      await stopSessionTask(sessionId, taskId, 'SIGTERM');
-      toast.success('已终止后台任务');
+      const stopped = await stopSessionTask(sessionId, taskId, 'SIGTERM');
+      if (stopped.status === 'running') toast.info('停止请求已发出，任务仍在运行');
+      else toast.success('后台任务已结束');
       await loadTasks();
       await loadOutput(taskId);
     } catch (err) {
       toast.error(describeError(err));
     } finally {
+      pending.current = false;
       setBusy(false);
     }
   };
@@ -140,7 +170,7 @@ export function TasksTab({
           {/* Task list */}
           <div className="max-h-40 overflow-y-auto border-b border-[var(--hh-border)] divide-y divide-[var(--hh-border)] shrink-0">
             {tasks.map(task => {
-              const selected = task.id === selectedId;
+              const isSelected = task.id === selectedId;
               const tone = task.status === 'running'
                 ? 'accent'
                 : task.status === 'completed'
@@ -151,9 +181,10 @@ export function TasksTab({
               return (
                 <div
                   key={task.id}
-                  onClick={() => setSelectedId(task.id)}
+                  data-task-id={task.id}
+                  onClick={() => selectTask(task.id)}
                   className={`px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
-                    selected ? 'bg-[var(--hh-bg-active)]' : 'hover:bg-[var(--hh-bg-hover)]'
+                    isSelected ? 'bg-[var(--hh-bg-active)]' : 'hover:bg-[var(--hh-bg-hover)]'
                   }`}
                 >
                   <div className="min-w-0 flex-1">
@@ -169,6 +200,7 @@ export function TasksTab({
                         size="xs"
                         variant="danger"
                         disabled={busy}
+                        aria-label={`停止任务 ${task.name}`}
                         onClick={e => {
                           e.stopPropagation();
                           void handleStop(task.id);
@@ -192,9 +224,13 @@ export function TasksTab({
           {activeTask?.status === 'running' && !activeTask.stdinClosed && (
             <div className="p-2 border-t border-[var(--hh-border)] bg-[var(--hh-bg-surface)] flex items-center gap-1.5 shrink-0">
               <input
+                key={activeTask.id}
                 type="text"
                 value={stdinText}
-                onChange={e => setStdinText(e.target.value)}
+                onChange={e => {
+                  const value = { text: e.currentTarget.value };
+                  setDrafts(prev => ({ ...prev, [activeTask.id]: value }));
+                }}
                 onKeyDown={e => {
                   if (e.key === 'Enter' && !isImeComposing(e)) {
                     e.preventDefault();
