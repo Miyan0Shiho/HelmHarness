@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -18,6 +18,7 @@ import { createDatabaseHandle, openDatabase } from '../src/storage/database.ts';
 import { InstanceLockedError, acquireInstanceLock, type InstanceOwnership } from '../src/storage/instance-lock.ts';
 import { SqliteStore, openHarnessStore } from '../src/storage/sqlite-store.ts';
 import { parseRuntimeEvent } from '../src/storage/schemas.ts';
+import { assertPrivateFile } from './file-permissions.ts';
 
 const directories: string[] = [];
 
@@ -316,7 +317,7 @@ async function newSession(store: SqliteStore, at = 10): Promise<{ sessionId: str
 test('create/list/get session keeps cwd and title and validates its input', async () => {
   const directory = tempDir();
   const store = storeAt(directory);
-  assert.equal(statSync(join(directory, 'harness-v2.sqlite')).mode & 0o777, 0o600);
+  assertPrivateFile(join(directory, 'harness-v2.sqlite'));
   const first = await store.createSession({ cwd: directory, title: ' First ', at: 100 });
   const second = await store.createSession({ cwd: directory, title: null, at: 200 });
 
