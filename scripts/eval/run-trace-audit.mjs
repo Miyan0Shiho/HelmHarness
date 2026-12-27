@@ -89,7 +89,7 @@ const labels = [
   ...['first-2000-codes', 'first-2000-count', 'last-2000-codes', 'last-2000-count', 'last-4000-codes']
     .flatMap(n => ['long-' + n, 'fork-' + n]),
   ...[-1, 0, 1, 2].flatMap(n => ['mixed-' + n + '-approve', 'mixed-' + n + '-deny']),
-  'handover-approved', 'handover-denied', ...(packets ? ['handover-complete'] : []),
+  'handover-approved', 'handover-denied', 'handover-discarded', ...(packets ? ['handover-complete'] : []),
   ...(historical ? ['070', '074', '079', '251', '240', '246', '248', '250', '252', '253', '254', '015', '041',
     '041-no-finish', '041-broken-args'].map(code => 'historical-' + code) : []),
 ];
