@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { clsx } from 'clsx';
 import { useSessionsStore } from './stores/sessions-store.ts';
@@ -16,10 +16,23 @@ import { MessageList } from './components/chat/MessageList.tsx';
 import { ApprovalBar } from './components/chat/ApprovalBar.tsx';
 import { QuestionBar } from './components/chat/QuestionBar.tsx';
 import { Composer } from './components/composer/Composer.tsx';
-import { RightWorkbench } from './components/workbench/RightWorkbench.tsx';
-import { ControlCenter } from './components/control/ControlCenter.tsx';
 import { Toaster } from './components/ui/Toaster.tsx';
 import { ErrorBoundary } from './components/ui/ErrorBoundary.tsx';
+
+const RightWorkbench = lazy(() => import('./components/workbench/RightWorkbench.tsx')
+  .then(module => ({ default: module.RightWorkbench })));
+const ControlCenter = lazy(() => import('./components/control/ControlCenter.tsx')
+  .then(module => ({ default: module.ControlCenter })));
+
+function DeferredPanel({ label, children }: { readonly label: string; readonly children: ReactNode }) {
+  return (
+    <ErrorBoundary label={label}>
+      <Suspense fallback={<div role="status" className="p-4 text-[12px] text-[var(--hh-text-tertiary)]">正在加载{label}…</div>}>
+        {children}
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
 
 const TRACK_TRANSITION_MS = 230;
 
@@ -332,9 +345,9 @@ export function App() {
         className="h-full w-full flex overflow-hidden bg-[var(--hh-bg-canvas)] text-[var(--hh-text-primary)]"
       >
         {mainView !== 'chat' ? (
-          <ErrorBoundary label="控制中心">
+          <DeferredPanel label="控制中心">
             <ControlCenter />
-          </ErrorBoundary>
+          </DeferredPanel>
         ) : (
           <>
             {/* Left Sidebar: Docked Sibling Column (>=532px, full & non-fullscreen) OR Mobile Drawer (<532px) */}
@@ -470,7 +483,7 @@ export function App() {
                         style={{ width: `${innerRightWidth}px` }}
                         className="h-full"
                       >
-                        <ErrorBoundary key={activeSessionId} label="右侧工作台">
+                        <DeferredPanel key={activeSessionId} label="右侧工作台">
                           <RightWorkbench
                             sessionId={activeSessionId}
                             revision={workbenchRevision}
@@ -479,7 +492,7 @@ export function App() {
                             maxWidth={layout.rightMaxWidth}
                             onDraggingChange={setRightDragging}
                           />
-                        </ErrorBoundary>
+                        </DeferredPanel>
                       </div>
                     )}
                   </div>
@@ -496,16 +509,17 @@ export function App() {
                         className="flex-1 bg-black/35 cursor-pointer"
                       />
                       <div className="w-[360px] max-w-[92vw] h-full bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)]">
-                        <RightWorkbench
-                          key={activeSessionId}
-                          sessionId={activeSessionId}
-                          revision={workbenchRevision}
-                          onFilesMutated={refreshSessionFiles}
-                          onCloseMobile={() => {
-                            setMobileRightOpen(false);
-                            setWorkbenchOpen(activeSessionId, false);
-                          }}
-                        />
+                        <DeferredPanel key={activeSessionId} label="右侧工作台">
+                          <RightWorkbench
+                            sessionId={activeSessionId}
+                            revision={workbenchRevision}
+                            onFilesMutated={refreshSessionFiles}
+                            onCloseMobile={() => {
+                              setMobileRightOpen(false);
+                              setWorkbenchOpen(activeSessionId, false);
+                            }}
+                          />
+                        </DeferredPanel>
                       </div>
                     </div>
                   )

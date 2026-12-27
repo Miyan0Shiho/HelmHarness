@@ -1,8 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
+import type { Options as MarkdownOptions } from 'react-markdown';
 import { Check, Copy, WrapText } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useUiStore } from '../../stores/ui-store.ts';
@@ -323,6 +320,53 @@ export function CodeBlock({
   );
 }
 
+type MarkdownProps = Pick<MarkdownOptions, 'children' | 'components'>;
+
+function lazyMarkdown(withMath: boolean) {
+  return React.lazy(async () => {
+    const modules = await Promise.all([
+      import('react-markdown'),
+      import('remark-gfm'),
+      withMath ? import('./markdown-math.ts') : undefined,
+    ]).catch(() => null);
+    if (!modules) {
+      // A lost connection during chunk loading must not hide completed answers.
+      return {
+        default: ({ children }: MarkdownProps) => (
+          <div data-markdown-unavailable>
+            <span className="text-[12px] text-[var(--hh-text-tertiary)]">排版组件加载失败，以下为原文</span>
+            <div className="whitespace-pre-wrap break-words">{children}</div>
+          </div>
+        ),
+      };
+    }
+    const [{ default: Markdown }, { default: gfm }, math] = modules;
+    return {
+      default: (props: MarkdownProps) => (
+        <Markdown
+          {...props}
+          remarkPlugins={math ? [gfm, math.remarkMath] : [gfm]}
+          rehypePlugins={math ? [math.rehypeKatex] : []}
+        />
+      ),
+    };
+  });
+}
+
+const StandardMarkdown = lazyMarkdown(false);
+const MathMarkdown = lazyMarkdown(true);
+
+function MarkdownContent(props: MarkdownProps) {
+  // remark-math emits math from dollars. rehype-katex also handles math
+  // fences, whose language label can contain numeric character references.
+  const Renderer = /\$|math|&#/i.test(props.children ?? '') ? MathMarkdown : StandardMarkdown;
+  return (
+    <React.Suspense fallback={<span className="whitespace-pre-wrap break-words">{props.children}</span>}>
+      <Renderer {...props} />
+    </React.Suspense>
+  );
+}
+
 export const MarkdownView = React.memo(function MarkdownView({
   content,
   onOpenFile,
@@ -336,9 +380,7 @@ export const MarkdownView = React.memo(function MarkdownView({
 }) {
   return (
     <div className="hh-prose">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
+      <MarkdownContent
         components={{
           pre({ children }) {
             return <>{children}</>;
@@ -406,7 +448,7 @@ export const MarkdownView = React.memo(function MarkdownView({
         }}
       >
         {content}
-      </ReactMarkdown>
+      </MarkdownContent>
     </div>
   );
 });
