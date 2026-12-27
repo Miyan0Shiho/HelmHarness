@@ -47,6 +47,7 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 - **M3 文件处理与成果交付**：会话顶部“文件与成果”支持拖拽、多文件上传、剪贴板粘贴图片与工作区路径引用（单文件上限 25 MiB），REST 入口为 `/api/sessions/:id/files`、`/api/sessions/:id/artifacts` 与 `/api/files/capabilities`；Agent 通过 `doc_inspect`/`doc_read`/`doc_generate`/`doc_edit`/`latex_compile`/`artifact_publish` 处理 PDF/DOCX/XLSX/PPTX/图片/Markdown/CSV/JSON/LaTeX 并自动渲染持久化预览。缺少外部依赖（如 `soffice`/`tesseract`/`pdflatex`）时返回结构化 `MISSING_DEPENDENCY`。
 - **M4 Checkpoint 与恢复**：会话顶部“恢复点”通过 `GET /api/sessions/:id/checkpoints` 与 `POST /api/sessions/:id/checkpoints/:checkpointId/restore` 提供差异预览、单文件及阶段恢复；快照保存在 `<dataDir>/checkpoints.sqlite` 与 `checkpoints/blobs/`。检测到外部并发修改时返回 `409 CHECKPOINT_CONFLICT`，不静默覆盖用户工作。
   - `force` 只允许覆盖预检时已存在的内容冲突。快照缺失或损坏会在替换文件前返回 `CHECKPOINT_BLOB_MISSING` 或 `CHECKPOINT_BLOB_INVALID`。若报告 `CHECKPOINT_ROLLBACK_FAILED`，先核对所列文件和同目录的 `.helm-restore-*` 备份，避免盲目重试。用 `node --test apps/server/tests/checkpoint-restore.test.ts` 复验。
+  - 阶段恢复设置 `rewindConversation: true` 时必须提供 `messageCount`，表示新分支保留的消息数。边界越界或切断工具组时返回 400，不改文件。服务取得源会话锁后核实空闲状态，先创建分支，再恢复文件，全部完成后才通知界面。文件失败时清理暂建分支，若报告 `FORK_CLEANUP_FAILED`，请按返回的 ID 检查残留分支。该流程无法覆盖进程强退或整机断电。见[联动回退测试](../apps/server/tests/checkpoint-conversation.test.ts)。
 - **M5 观测与 M6 评估**：会话顶部“观测”读取 `GET /api/sessions/:id/observability`；受控实验通过 `pnpm eval:baseline` 记录基线，`pnpm eval:run` 记录后续结果。每次运行在 `output/eval/v<包版本>/<完整提交>[-dirty]/` 创建独立目录，保留原有 v0.3.0 归档。单个场景异常会记录为失败并继续其余场景，场景失败或对照组缺失时命令返回非零。真浏览器全界面验收运行 `pnpm verify:v030`（产物写入 `output/v0.3.0/ui-*/`）。上述命令均使用本地受控 Provider，零付费真实模型请求。
 
 ### 会话快照与事件续接

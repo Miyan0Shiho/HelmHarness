@@ -575,6 +575,61 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     return entry;
   }
 
+  async function idleSource(sessionId: string) {
+    const source = await session(sessionId);
+    if ((await store.loadSession(sessionId)).activeRun !== null || entries.get(sessionId)?.compaction != null) {
+      throw new ServiceFailure('SESSION_BUSY', '请先停止当前运行或压缩，再执行回退或分叉。', 409);
+    }
+    return source;
+  }
+
+  type ForkInput = Parameters<HarnessService['forkSession']>[0];
+  /** The caller holds the source lock. Publish only after all synchronous local effects
+   * are ready. No new execution is started in this window. */
+  async function forkLocked<T>(
+    source: SessionRecord, input: ForkInput, beforePublish: (fork: SessionRecord) => T,
+  ): Promise<{ fork: SessionRecord; result: T }> {
+    const sessionId = randomUUID();
+    const profile = profiles.get(source.sessionId);
+    const worktree = input.worktree ? await worktrees.create({ cwd: source.cwd }) : null;
+    let fork: SessionRecord | undefined;
+    let result: T;
+    try {
+      profiles.create(sessionId, profile);
+      fork = store.forkSessionSync({ sourceSessionId: source.sessionId, sessionId,
+        cwd: worktree?.path ?? source.cwd,
+        ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) });
+      result = beforePublish(fork);
+    } catch (error) {
+      if (fork) {
+        // Retain the immutable workflow profile if removing the branch itself fails.
+        try { await store.deleteSession(sessionId); }
+        catch {
+          throw new ServiceFailure('FORK_CLEANUP_FAILED', '检查未完成的回退分支后再重试。分支 ID 为 ' + sessionId, 500);
+        }
+      }
+      if (worktree !== null) await worktrees.remove(worktree.id).catch(() => {});
+      try { profiles.delete(sessionId); } catch { /* Preserve the original failure. */ }
+      try { permissions.deleteSession(sessionId); } catch { /* A discarded ID cannot grant a new session permissions. */ }
+      throw error;
+    }
+    if (diagnostics) {
+      const copyThrough = await store.lastEventSeq(fork.sessionId).catch(() => 0);
+      diagnostics.record({ sessionId: fork.sessionId, journalSeq: copyThrough }, 'session.forked', () => ({
+        parentTraceId: traces.traceId(source.sessionId), copyThrough,
+        messageCount: input.messageCount ?? null, inheritedUsage: 'excluded',
+      }));
+    }
+    notify({ kind: 'session-created', session: fork });
+    return { fork, result };
+  }
+
+  function inheritRewindMode(sourceId: string, forkId: string) {
+    const mode = permissions.getPolicy(sourceId).mode;
+    if (permissions.getPolicy(forkId).mode !== mode) permissions.setMode(forkId, mode);
+  }
+
   const service: HarnessService = {
     browsers, desktops, memory, hooks, files, checkpoints, questions,
     protectedPaths: serviceProtectedPaths,
@@ -663,10 +718,14 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         await mcp.closeSession(sessionId).catch(() => {});
         void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
         await store.deleteSession(sessionId);
+        let profileRemoved = true;
+        try { profiles.delete(sessionId); } catch { profileRemoved = false; }
         const purged = traces.deleteSession(sessionId);
         notify({ kind: 'session-deleted', sessionId });
         if (!purged) throw new ServiceFailure('TRACE_PURGE_FAILED',
           'The session was deleted. Removal of its diagnostic data could not be confirmed.', 500);
+        if (!profileRemoved) throw new ServiceFailure('PROFILE_PURGE_FAILED',
+          'The session was deleted. Removal of its workflow profile could not be confirmed.', 500);
       }));
     },
     async listSessions(listOptions) { ensureOpen(); return store.listSessions(listOptions); },
@@ -1057,32 +1116,21 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async forkSession(input) {
       return admitted(() => locked(input.sessionId, async () => {
-        const source = await session(input.sessionId);
-        if ((await store.loadSession(input.sessionId)).activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
-          throw new ServiceFailure('SESSION_BUSY', 'Stop the source session before forking it.', 409);
-        }
-        const sessionId = randomUUID();
-        const profile = profiles.get(input.sessionId);
-        profiles.create(sessionId, profile);
-        const worktree = input.worktree ? await worktrees.create({ cwd: source.cwd }) : null;
-        try {
-          const fork = await store.forkSession({ sourceSessionId: source.sessionId, sessionId,
-            cwd: worktree?.path ?? source.cwd,
-            ...(input.title === undefined ? {} : { title: input.title }),
-            ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) });
-          if (diagnostics) {
-            const copyThrough = await store.lastEventSeq(fork.sessionId).catch(() => 0);
-            diagnostics.record({ sessionId: fork.sessionId, journalSeq: copyThrough }, 'session.forked', () => ({
-              parentTraceId: traces.traceId(source.sessionId), copyThrough,
-              messageCount: input.messageCount ?? null, inheritedUsage: 'excluded',
-            }));
-          }
-          notify({ kind: 'session-created', session: fork });
-          return fork;
-        } catch (error) {
-          if (worktree !== null) await worktrees.remove(worktree.id).catch(() => {});
-          throw error;
-        }
+        const source = await idleSource(input.sessionId);
+        return (await forkLocked(source, input, () => undefined)).fork;
+      }));
+    },
+    async restoreCheckpoint(input) {
+      return admitted(() => locked(input.sessionId, async () => {
+        const source = await idleSource(input.sessionId);
+        const restore = () => checkpoints.restore({ ...input, cwd: source.cwd });
+        if (input.scope === 'file' || input.rewindTo === undefined) return restore();
+        const { fork, result } = await forkLocked(source,
+          { sessionId: source.sessionId, messageCount: input.rewindTo }, branch => {
+            inheritRewindMode(source.sessionId, branch.sessionId);
+            return restore();
+          });
+        return { ...result, rewoundSession: { sessionId: fork.sessionId, title: fork.title } };
       }));
     },
     async listBranches({ sessionId }) {
@@ -1091,15 +1139,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       return store.listSessionBranches(sessionId);
     },
     async rewindSession(input) {
-      const forked = await service.forkSession({
-        sessionId: input.sessionId,
-        messageCount: input.messageCount,
-        ...(input.title === undefined ? {} : { title: input.title }),
-      });
-      const sourcePerm = permissions.getPolicy(input.sessionId);
-      if (sourcePerm.mode !== 'ask') {
-        permissions.setMode(forked.sessionId, sourcePerm.mode);
-      }
+      const { fork: forked } = await admitted(() => locked(input.sessionId, async () => {
+        const source = await idleSource(input.sessionId);
+        return forkLocked(source, input, branch => inheritRewindMode(input.sessionId, branch.sessionId));
+      }));
       if (input.skills && input.skills.length > 0) {
         for (const skillName of input.skills) {
           await service.activateSkill({ sessionId: forked.sessionId, name: skillName });

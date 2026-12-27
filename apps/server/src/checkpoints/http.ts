@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { ServiceFailure } from '../service-contract.ts';
+import { ServiceFailure, type HarnessService } from '../service-contract.ts';
 import type { CheckpointManagementApi } from './manager.ts';
 
 const SessionParams = z.object({ id: z.string().min(1).max(256) });
@@ -25,11 +25,7 @@ export function registerCheckpointRoutes(
   options: {
     readonly manager: CheckpointManagementApi;
     readonly resolveSessionCwd: (sessionId: string) => Promise<string | null>;
-    readonly isSessionBusy?: (sessionId: string) => Promise<boolean>;
-    readonly onRewindConversation?: (input: {
-      readonly sessionId: string;
-      readonly messageCount: number;
-    }) => Promise<{ readonly sessionId: string; readonly title: string | null }>;
+    readonly restore: HarnessService['restoreCheckpoint'];
     readonly onRestored?: (sessionId: string, restored: readonly string[]) => void;
   },
 ): void {
@@ -47,33 +43,21 @@ export function registerCheckpointRoutes(
 
   app.post('/api/sessions/:id/checkpoints/:checkpointId/restore', async request => {
     const { id, checkpointId } = RestoreParams.parse(request.params);
-    const cwd = await requireCwd(id);
-    if (options.isSessionBusy && await options.isSessionBusy(id)) {
-      throw new ServiceFailure('SESSION_BUSY', '请先停止当前运行或压缩，再执行恢复点回退。', 409);
-    }
     const body = RestoreBodySchema.parse(request.body);
-    const result = options.manager.restore({
+    if (body.scope === 'stage' && body.rewindConversation && body.messageCount === undefined) {
+      throw new ServiceFailure('INVALID_INPUT', '同步回退对话需要指定消息边界。', 400);
+    }
+    const result = await options.restore({
       sessionId: id,
-      cwd,
       checkpointId,
-      scope: body.scope,
-      ...(body.scope === 'file' ? { path: body.path } : {}),
+      ...(body.scope === 'file' ? { scope: body.scope, path: body.path } : {
+        scope: body.scope,
+        ...(body.rewindConversation && body.messageCount !== undefined ? { rewindTo: body.messageCount } : {}),
+      }),
       ...(body.force === undefined ? {} : { force: body.force }),
     });
     options.onRestored?.(id, result.restored);
 
-    if (
-      body.scope === 'stage'
-      && body.rewindConversation === true
-      && body.messageCount !== undefined
-      && options.onRewindConversation !== undefined
-    ) {
-      const branched = await options.onRewindConversation({
-        sessionId: id,
-        messageCount: body.messageCount,
-      });
-      return { ...result, rewoundSession: branched };
-    }
     return result;
   });
 }

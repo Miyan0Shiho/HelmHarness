@@ -537,6 +537,11 @@ export class SqliteStore implements Store {
 
   /** Copy a closed snapshot atomically. Historical events cannot restart effects or carry pending approvals. */
   async forkSession(input: ForkSessionInput): Promise<SessionRecord> {
+    return this.forkSessionSync(input);
+  }
+
+  /** Synchronous so a host can prepare related local effects before publishing the new session. */
+  forkSessionSync(input: ForkSessionInput): SessionRecord {
     const parsed = parseInput(ForkSessionSchema, 'forkSession', input);
     return this.#transaction(() => {
       const source = this.#db.prepare<[string], SessionRow>('SELECT * FROM sessions WHERE session_id = ?').get(parsed.sourceSessionId);

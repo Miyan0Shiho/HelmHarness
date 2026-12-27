@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { CheckpointManager } from '../src/checkpoints/manager.ts';
+import { createHttpServer } from '../src/http.ts';
+import { createHarnessService } from '../src/service.ts';
+import { SettingsStore } from '../src/settings.ts';
+import { createDatabaseHandle, HARNESS_DATABASE_FILE } from '../src/storage/database.ts';
+import { openHarnessStore } from '../src/storage/index.ts';
+
+async function setup(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'hh-restore-dialog-'));
+  const cwd = join(root, 'work');
+  const dataDir = join(root, 'data');
+  mkdirSync(cwd);
+  const handle = await openHarnessStore({ dataDir });
+  const { store } = handle;
+  const service = createHarnessService({
+    store, settings: new SettingsStore({ dataDir, environment: {} }), dataDir, defaultWorkspace: cwd,
+    providerFactory: () => { throw new Error('restore must not contact the provider'); },
+  });
+  const app = createHttpServer({ service });
+  t.after(async () => {
+    await app.close();
+    await service.close();
+    handle.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const { sessionId } = await service.createSession({ cwd, title: 'original' });
+  const run = { sessionId, runId: 'run' };
+  await store.reserveRun({ ...run, requestId: 'req', at: 1 });
+  await store.appendEvent({ ...run, type: 'message.user', id: 'prompt', requestId: 'req', at: 2,
+    message: { role: 'user', content: 'edit file' } });
+  await store.appendEvent({ ...run, type: 'message.assistant', id: 'proposal', at: 3, usage: null,
+    message: { role: 'assistant', content: '', reasoning: '', finishReason: 'tool_calls',
+      toolCalls: [{ id: 'tool', name: 'write_file', argumentsJson: '{}' }] } });
+  const path = join(cwd, 'file.txt');
+  writeFileSync(path, 'my original');
+  const manager = service.checkpoints;
+  assert.ok(manager instanceof CheckpointManager);
+  const snapshots = manager.captureBefore({ cwd, paths: ['file.txt'] });
+  writeFileSync(path, 'new version');
+  manager.recordAfter({ ...run, cwd, toolCallId: 'tool', toolName: 'write_file', snapshots });
+  await store.appendEvent({ ...run, type: 'tool.finished', id: 'receipt', at: 4, toolName: 'write_file',
+    message: { role: 'tool', toolCallId: 'tool', content: 'ok', isError: false } });
+  await store.appendEvent({ ...run, type: 'run.status', id: 'done', at: 5, status: 'completed',
+    reason: null, error: null, finishReason: 'stop' });
+  const checkpointId = manager.listCheckpoints(sessionId, cwd)[0]!.checkpointId;
+  const notifications: string[] = [];
+  service.subscribe(n => { if (n.kind === 'session-created') notifications.push(n.session.sessionId); });
+  const restore = (options: Record<string, unknown>) => app.inject({
+    method: 'POST', url: '/api/sessions/' + sessionId + '/checkpoints/' + checkpointId + '/restore',
+    payload: { scope: 'stage', rewindConversation: true, ...options },
+  });
+  const state = async () => ({
+    text: readFileSync(path, 'utf8'),
+    records: await store.listSessions(),
+    profiles: readdirSync(join(dataDir, 'workflow-profiles')).sort(),
+    checkpoints: manager.listCheckpoints(sessionId, cwd),
+    notified: [...notifications],
+  });
+  return { restore, state, dataDir, store, sessionId, service, path, notifications };
+}
+
+for (const messageCount of [undefined, 2, 100]) {
+  test('invalid combined rewind leaves all files and session state intact at boundary ' + String(messageCount), async t => {
+    const { restore, state } = await setup(t);
+    const before = await state();
+    const result = await restore({ messageCount });
+    assert.equal(result.statusCode, 400, result.body);
+    assert.deepEqual(await state(), before);
+  });
+}
+
+test('failure while creating rewind lineage never publishes or applies a file restore', async t => {
+  const { restore, state, dataDir } = await setup(t);
+  const db = createDatabaseHandle(join(dataDir, HARNESS_DATABASE_FILE));
+  try {
+    db.exec("CREATE TRIGGER fail_fork BEFORE INSERT ON session_lineage BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  } finally { db.close(); }
+  const before = await state();
+  const response = await restore({ messageCount: 0 });
+  assert.equal(response.statusCode, 500);
+  assert.deepEqual(await state(), before);
+});
+
+test('combined rewind exposes exactly one branch only after conflict-free file restoration', async t => {
+  const { restore, state, sessionId, store, service, path, notifications } = await setup(t);
+  await service.updatePermissions({ sessionId, mode: 'plan' });
+  writeFileSync(path, 'external edit');
+  const before = await state();
+  const conflict = await restore({ messageCount: 0 });
+  assert.equal(conflict.statusCode, 409);
+  assert.deepEqual(await state(), before);
+  const result = await restore({ messageCount: 0, force: true });
+  assert.equal(result.statusCode, 200, result.body);
+  const fork = result.json<{ rewoundSession: { sessionId: string } }>().rewoundSession;
+  assert.deepEqual(notifications, [fork.sessionId]);
+  assert.equal((await service.getPermissions({ sessionId: fork.sessionId })).mode, 'plan');
+  assert.equal((await store.loadSession(fork.sessionId)).messages.length, 0);
+  assert.equal((await store.loadSession(sessionId)).messages.length, 3);
+  assert.equal((await state()).text, 'my original');
+  assert.equal((await state()).records.length, 2);
+});
+
+test('busy sources reject both plain and combined restore without side effects', async t => {
+  const { restore, state, sessionId, store } = await setup(t);
+  await store.reserveRun({ sessionId, requestId: 'later', runId: 'busy', at: 6 });
+  const before = await state();
+  for (const options of [{ messageCount: 0 }, { rewindConversation: false }]) {
+    const response = await restore(options);
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.json().error.code, 'SESSION_BUSY');
+    assert.deepEqual(await state(), before);
+  }
+});
+
+test('a failed checkpoint commit undoes the provisional conversation branch and file effects', async t => {
+  const { restore, state, dataDir } = await setup(t);
+  const db = createDatabaseHandle(join(dataDir, 'checkpoints.sqlite'));
+  try {
+    db.exec("CREATE TRIGGER fail_tracking BEFORE INSERT ON tracked_hashes BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  } finally { db.close(); }
+  const before = await state();
+  const response = await restore({ messageCount: 0 });
+  assert.equal(response.statusCode, 500);
+  assert.deepEqual(await state(), before);
+});
+
+test('deleting a successfully published branch removes only its own workflow profile', async t => {
+  const { restore, state, sessionId, service } = await setup(t);
+  const result = await restore({ messageCount: 0 });
+  assert.equal(result.statusCode, 200);
+  const child = result.json().rewoundSession.sessionId as string;
+  assert.equal((await state()).profiles.length, 1);
+  await service.deleteSession({ sessionId: child });
+  assert.deepEqual((await state()).profiles, []);
+  assert.equal((await service.getSession({ sessionId })).messages.length, 3);
+});

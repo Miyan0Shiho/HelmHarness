@@ -211,14 +211,7 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   registerCheckpointRoutes(app, {
     manager: service.checkpoints,
     resolveSessionCwd,
-    isSessionBusy: async id => {
-      try { return (await service.getSession({ sessionId: id })).activity.kind !== 'idle'; }
-      catch { return false; }
-    },
-    onRewindConversation: async ({ sessionId, messageCount }) => {
-      const rewound = await service.rewindSession({ sessionId, messageCount });
-      return { sessionId: rewound.session.sessionId, title: rewound.session.title };
-    },
+    restore: input => service.restoreCheckpoint(input),
     onRestored: sessionId => {
       bus.publish({ type: 'checkpoints.changed', sessionId, at: Date.now() });
       bus.publish({ type: 'workspace.changed', sessionId, at: Date.now() });

@@ -14,7 +14,7 @@ import type { McpManagementApi } from './mcp-management/http.ts';
 import type { MemoryManagementApi } from './memory/index.ts';
 import type { HookManagementApi } from './hooks/index.ts';
 import type { FileArtifactManagementApi } from './files/index.ts';
-import type { CheckpointManagementApi } from './checkpoints/index.ts';
+import type { CheckpointManagementApi, RestoreResult } from './checkpoints/index.ts';
 import type { QuestionManagementApi } from './questions/index.ts';
 import type { SessionObservabilityView } from './observability/index.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
@@ -156,6 +156,19 @@ export interface RewindSessionResult {
   readonly run?: RunRecord;
 }
 
+export type RestoreCheckpointInput = {
+  readonly sessionId: string;
+  readonly checkpointId: string;
+  readonly force?: boolean;
+} & (
+  | { readonly scope: 'file'; readonly path: string }
+  | { readonly scope: 'stage'; readonly rewindTo?: number }
+);
+
+export type RestoreCheckpointResult = RestoreResult & {
+  readonly rewoundSession?: Pick<SessionRecord, 'sessionId' | 'title'>;
+};
+
 export interface WorktreeStatusView {
   readonly record: ManagedWorktree;
   readonly exists: boolean;
@@ -217,6 +230,7 @@ export interface HarnessService {
   forkSession(input: { readonly sessionId: string; readonly title?: string; readonly messageCount?: number; readonly worktree?: boolean }): Promise<SessionRecord>;
   listBranches(input: { readonly sessionId: string }): Promise<readonly SessionBranchNode[]>;
   rewindSession(input: RewindSessionInput): Promise<RewindSessionResult>;
+  restoreCheckpoint(input: RestoreCheckpointInput): Promise<RestoreCheckpointResult>;
   listWorktrees(): Promise<readonly WorktreeStatusView[]>;
   getWorktreeDiff(input: { readonly id: string }): Promise<WorktreeDiffView>;
   removeWorktree(input: { readonly id: string; readonly force?: boolean; readonly deleteBranch?: boolean }): Promise<void>;
