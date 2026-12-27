@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { linkSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
+import { FileArtifactManager, FilesStore } from '../src/files/index.ts';
 import { openDatabase } from '../src/storage/database.ts';
 import { acquireInstanceLock, InstanceLockedError } from '../src/storage/instance-lock.ts';
 import { assertPrivateFile, windowsDacl } from './file-permissions.ts';
@@ -59,8 +60,29 @@ test('an existing database or journal alias is refused before touching its targe
       alias(file, path + suffix);
       assert.throws(() => openDatabase(path), /single link/u);
       unlinkSync(path + suffix);
+      const metadata = join(workspace, 'files.sqlite') + suffix;
+      alias(file, metadata);
+      assert.throws(() => new FilesStore(workspace), /single link/u);
+      unlinkSync(metadata);
     }
   }
   assert.equal(readFileSync(file, 'utf8'), 'must not change');
   assert.ok(permissions(file) === before, 'the unrelated permissions must not change');
+});
+
+test('session file metadata, live WAL and newly uploaded bytes are private even in a pre-existing directory', async () => {
+  const { workspace: cwd, protectedDir: dataDir } = createTestWorkspace();
+  const before = permissions(dataDir);
+  const files = new FileArtifactManager({ dataDir });
+  try {
+    const [uploaded] = await files.uploadFiles({ sessionId: 's1', cwd, items: [
+      { kind: 'upload', name: 'example.txt', dataBase64: Buffer.from('test').toString('base64') },
+    ] });
+    assert.ok(uploaded);
+    for (const suffix of ['', '-wal', '-shm']) assertPrivateFile(join(dataDir, 'files.sqlite') + suffix);
+    assertPrivateFile(uploaded.storedPath);
+    assert.ok(permissions(dataDir) === before, 'the caller directory must retain its existing permissions');
+  } finally {
+    files.close();
+  }
 });

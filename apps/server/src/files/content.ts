@@ -3,6 +3,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
+import { windowsPrivateLeaf } from '../private-path.ts';
 import { assertWindowsPath, PathGuard } from '../tools/path-guard.ts';
 import type { FilesStore, ManagedDirectory } from './store.ts';
 import { FileProcessingError, type SessionArtifactRecord, type SessionFileRecord } from './types.ts';
@@ -73,15 +74,21 @@ export class StoredFilePaths {
     this.#store = store;
   }
 
-  directory(parts: readonly string[], create = false): string {
+  directory(parts: readonly string[], mode: 'existing' | 'create' | 'private' = 'existing'): string {
     let path = this.#dataDir;
     let canonical = this.#canonicalDataDir;
     if (realpathSync(path) !== canonical) forbidden();
-    for (const part of parts) {
+    for (const [index, part] of parts.entries()) {
       safeName(part);
       path = join(path, part);
       canonical = join(canonical, part);
-      if (create && !lstatSync(path, { throwIfNoEntry: false })) mkdirSync(path, { mode: 0o700 });
+      if (mode !== 'existing' && !lstatSync(path, { throwIfNoEntry: false })) {
+        if (mode === 'private' && process.platform === 'win32' && index + 1 === parts.length) {
+          windowsPrivateLeaf(path, 'directory');
+        } else {
+          mkdirSync(path, { mode: 0o700 });
+        }
+      }
       const entry = lstatSync(path, { throwIfNoEntry: false });
       if (!entry) missing();
       if (!entry.isDirectory() || realpathSync(path) !== canonical) forbidden();
@@ -105,7 +112,8 @@ export class StoredFilePaths {
    * pre-migration records keep working and are only cleaned by exact name. */
   managed(kind: ManagedDirectory['kind'], entryId: string, sessionId: string, create = false): string {
     if (kind === 'upload' && entryId !== sessionId) forbidden();
-    const path = this.directory(kind === 'upload' ? ['uploads', entryId] : ['artifacts', 'files', entryId], create);
+    const parts = kind === 'upload' ? ['uploads', entryId] : ['artifacts', 'files', entryId];
+    const path = this.directory(parts, create ? 'private' : 'existing');
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isDirectory()) forbidden();
     const dev = String(stat.dev);
