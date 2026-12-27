@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, type BigIntStats } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, rmdirSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stripAnsi, TaskLog, type TaskLogPage, type TaskLogTail } from './task-log.ts';
@@ -73,7 +73,9 @@ interface Task {
   readonly name: string;
   readonly command: string;
   readonly cwd: string;
-  readonly execution: ExecutionHandle;
+  execution: ExecutionHandle | null;
+  readonly pty: boolean;
+  stdinClosing: boolean;
   readonly pid: number | null;
   readonly startedAt: number;
   readonly log: TaskLog;
@@ -118,6 +120,7 @@ export class ProcessTaskManager {
   #logDirectory: string | null = null;
   #logIdentity: BigIntStats | null = null;
   #closed = false;
+  #closing: Promise<void> | undefined;
 
   constructor(options: ProcessTaskOptions) {
     this.#shellPath = options.shellPath;
@@ -182,6 +185,8 @@ export class ProcessTaskManager {
       command: request.command,
       cwd: request.cwd,
       execution,
+      pty: execution.kind === 'pty',
+      stdinClosing: false,
       pid: execution.pid,
       startedAt: Date.now(),
       log,
@@ -255,8 +260,9 @@ export class ProcessTaskManager {
 
   async input(taskId: string, text: string, eof: boolean, signal?: AbortSignal): Promise<ProcessTaskView> {
     const task = this.#require(taskId);
-    if (task.status !== 'running') throw new Error('Task ' + taskId + ' has already ended (' + task.status + ').');
-    if (task.stdinClosed) throw new Error('stdin for task ' + taskId + ' is already closed.');
+    if (this.#closed || task.stopReason !== null) throw new Error('Task is stopping.');
+    if (task.status !== 'running' || !task.execution) throw new Error('Task ' + taskId + ' has already ended (' + task.status + ').');
+    if (task.stdinClosed || task.stdinClosing) throw new Error('stdin for task ' + taskId + ' is already closed.');
     if (Buffer.byteLength(text, 'utf8') > this.#maxInputBytes) {
       throw new Error('Input exceeds the ' + this.#maxInputBytes + '-byte limit.');
     }
@@ -272,42 +278,49 @@ export class ProcessTaskManager {
     if (stdin === null || stdin.destroyed || !stdin.writable) {
       throw new Error('stdin for task ' + taskId + ' is not writable.');
     }
-    if (text.length > 0) {
-      await new Promise<void>((resolvePromise, rejectPromise) => {
-        let settled = false;
-        let timer: NodeJS.Timeout | null = null;
-        const cleanup = () => {
-          if (timer !== null) clearTimeout(timer);
-          signal?.removeEventListener('abort', onAbort);
-        };
-        const finish = (error?: Error) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          if (error === undefined) resolvePromise();
-          else rejectPromise(error);
-        };
-        const onAbort = () => {
-          finish(new TaskCancelledError('Cancelled while writing to stdin; input may have been partially written.'));
-        };
-        timer = setTimeout(() => finish(new Error('Timed out writing to task stdin.')), 5000);
-        timer.unref();
-        signal?.addEventListener('abort', onAbort, { once: true });
-        if (signal?.aborted) {
-          onAbort();
-          return;
-        }
-        stdin.write(text, error => {
-          finish(error === undefined || error === null ? undefined : new Error('Failed to write to task stdin: ' + error.message));
+    // Reserve EOF before yielding to the write callback. A concurrent input
+    // must never be enqueued behind bytes whose caller requested half-close.
+    if (eof) task.stdinClosing = true;
+    try {
+      if (text.length > 0) {
+        await new Promise<void>((resolvePromise, rejectPromise) => {
+          let settled = false;
+          let timer: NodeJS.Timeout | null = null;
+          const cleanup = () => {
+            if (timer !== null) clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+          };
+          const finish = (error?: Error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (error === undefined) resolvePromise();
+            else rejectPromise(error);
+          };
+          const onAbort = () => {
+            finish(new TaskCancelledError('Cancelled while writing to stdin; input may have been partially written.'));
+          };
+          timer = setTimeout(() => finish(new Error('Timed out writing to task stdin.')), 5000);
+          timer.unref();
+          signal?.addEventListener('abort', onAbort, { once: true });
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          stdin.write(text, error => {
+            finish(error === undefined || error === null ? undefined : new Error('Failed to write to task stdin: ' + error.message));
+          });
         });
-      });
-    }
-    if (eof) {
-      if (signal?.aborted) {
-        throw new TaskCancelledError('Cancelled before stdin was closed; stdin remains open.');
       }
-      task.stdinClosed = true;
-      stdin.end();
+      if (eof) {
+        if (signal?.aborted) {
+          throw new TaskCancelledError('Cancelled before stdin was closed; stdin remains open.');
+        }
+        task.stdinClosed = true;
+        stdin.end();
+      }
+    } finally {
+      if (eof) task.stdinClosing = false;
     }
     return this.#view(task);
   }
@@ -315,7 +328,7 @@ export class ProcessTaskManager {
   resize(taskId: string, cols: number, rows: number): ProcessTaskView {
     const task = this.#require(taskId);
     if (task.status !== 'running') throw new Error('Task ' + taskId + ' has already ended (' + task.status + ').');
-    if (task.execution.kind !== 'pty') throw new Error('Task ' + taskId + ' does not have a PTY.');
+    if (task.execution?.kind !== 'pty') throw new Error('Task ' + taskId + ' does not have a PTY.');
     validateTerminalSize(cols, rows);
     task.execution.terminal.resize(cols, rows);
     task.cols = cols;
@@ -372,8 +385,12 @@ export class ProcessTaskManager {
   }
 
   /** Service shutdown interface: terminate every task and remove this session's logs. */
-  async close(): Promise<void> {
-    if (this.#closed) return;
+  close(): Promise<void> {
+    this.#closing ??= this.#closeAll();
+    return this.#closing;
+  }
+
+  async #closeAll(): Promise<void> {
     this.#closed = true;
     const tasks = [...this.#tasks.values()];
     for (const task of tasks) {
@@ -390,13 +407,20 @@ export class ProcessTaskManager {
     for (const task of tasks) {
       if (task.timeoutTimer !== null) clearTimeout(task.timeoutTimer);
       if (task.killTimer !== null) clearTimeout(task.killTimer);
-      task.log.close();
+      try {
+        if (this.#logDirectory !== null && this.#ownsLogDirectory(this.#logDirectory)) task.log.remove();
+        else task.log.close();
+      } catch {
+        task.log.close();
+      }
     }
     this.#tasks.clear();
     if (this.#logDirectory !== null) {
       try {
         if (this.#ownsLogDirectory(this.#logDirectory)) {
-          rmSync(this.#logDirectory, { recursive: true, force: true });
+          // Directory identity alone does not authorize deleting unknown
+          // files, modified logs or replacements inside that directory.
+          rmdirSync(this.#logDirectory);
         }
       } catch {
         // A leftover log directory must not mask shutdown.
@@ -438,12 +462,14 @@ export class ProcessTaskManager {
   }
 
   #killGroup(task: Task, signal: NodeJS.Signals): void {
-    killExecutionGroup(task.execution, signal);
+    if (task.execution) killExecutionGroup(task.execution, signal);
   }
 
   #finish(task: Task, code: number | null, signal: string | null): void {
     if (task.status !== 'running') return;
     this.#killGroup(task, 'SIGKILL');
+    task.execution = null;
+    task.log.seal();
     task.stdinClosed = true;
     task.exitCode = code;
     task.signal = signal;
@@ -484,7 +510,7 @@ export class ProcessTaskManager {
       storedOutputBytes: task.log.storedBytes,
       discardedOutputBytes: task.log.discardedBytes,
       error: task.error ?? logError,
-      pty: task.execution.kind === 'pty', cols: task.cols, rows: task.rows,
+      pty: task.pty, cols: task.cols, rows: task.rows,
     };
   }
 }

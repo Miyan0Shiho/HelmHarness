@@ -100,6 +100,12 @@ export class FilesStore {
     `).run(record);
   }
 
+  insertFiles(records: readonly SessionFileRecord[]): void {
+    this.#db.transaction(() => {
+      for (const record of records) this.insertFile(record);
+    }).immediate();
+  }
+
   listFiles(sessionId: string): SessionFileRecord[] {
     const rows = this.#db.prepare(
       'SELECT * FROM session_files WHERE session_id = ? ORDER BY created_at DESC',
