@@ -40,6 +40,7 @@ import type {
 import { useSessionsStore, watchSelection } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { formatElapsed, isImeComposing, pathBasename } from '../../lib/format.ts';
+import { describeGoal } from '../../lib/goal-presentation.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { Badge, Button, HelmMark, Input, ModalDialog, SelectField } from '../ui/primitives.tsx';
 
@@ -58,26 +59,7 @@ function GoalPopover({
   const goal = goalView.goal;
   if (!goal) return null;
 
-  const armed = goalView.driver?.armed === true;
-  const exhausted = goal.maxRounds > 0 && goal.roundsUsed >= goal.maxRounds;
-  const tone = goal.status === 'complete'
-    ? 'ok'
-    : goal.status === 'blocked' || exhausted
-      ? 'warn'
-      : armed
-        ? 'accent'
-        : 'neutral';
-  const label = goal.status === 'complete'
-    ? '已报告完成'
-    : goal.status === 'paused'
-      ? '目标已暂停'
-      : goal.status === 'blocked'
-        ? '目标受阻'
-        : exhausted
-          ? '轮次已满'
-          : armed
-            ? '持续目标'
-            : '待恢复';
+  const { label, tone, terminal, primaryAction } = describeGoal(goal, goalView.driver?.armed === true);
 
   const act = async (action: 'resume' | 'pause' | 'stop' | 'cancel') => {
     setBusy(true); setError(null);
@@ -136,7 +118,8 @@ function GoalPopover({
             <div className="min-w-0">
               <div className="max-h-[24dvh] overflow-y-auto whitespace-pre-wrap text-[13px] font-semibold text-[var(--hh-text-primary)]">{goal.objective}</div>
               <div className="text-[11px] text-[var(--hh-text-tertiary)] mt-0.5 tabular-nums">
-                进度 {goal.roundsUsed} / {goal.maxRounds} 轮 · {armed ? '自动续行中' : '未激活'}
+                进度 {goal.roundsUsed} / {goal.maxRounds} 轮
+                {!terminal && (primaryAction === 'pause' ? ' · 自动续行中' : ' · 未激活')}
               </div>
             </div>
             <Badge tone={tone}>{label}</Badge>
@@ -150,7 +133,7 @@ function GoalPopover({
 
           {goal.blockedReason && (
             <div className="text-[12px] text-[var(--hh-warn)] border-l-2 border-[var(--hh-warn)] pl-2.5 py-0.5">
-              受阻原因：{goal.blockedReason}
+              {goal.status === 'cancelled' ? '取消原因' : '受阻原因'}：{goal.blockedReason}
             </div>
           )}
 
@@ -165,15 +148,15 @@ function GoalPopover({
 
           {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
 
-          {goal.status !== 'complete' && (
+          {!terminal && (
             <div className="space-y-2.5 pt-2.5 border-t border-[var(--hh-border)]">
               <div className="flex items-center gap-1.5 flex-wrap">
-                {(!armed || goal.status === 'paused' || goal.status === 'blocked') && !exhausted && (
+                {primaryAction === 'resume' && (
                   <Button size="xs" variant="primary" disabled={busy} onClick={() => { void act('resume'); }}>
                     <Play className="w-3 h-3" /> 继续执行
                   </Button>
                 )}
-                {armed && goal.status === 'active' && (
+                {primaryAction === 'pause' && (
                   <Button size="xs" variant="secondary" disabled={busy} onClick={() => { void act('pause'); }}>
                     <Pause className="w-3 h-3" /> 暂停
                   </Button>
@@ -643,7 +626,7 @@ export function SessionHeader({
       {/* Quiet Right Controls — Desktop folded into Workflow menu unless actively engaged */}
       {session && (
         <div className="flex items-center gap-1 shrink-0">
-          {goal?.goal && <GoalPopover sessionId={session.sessionId} goalView={goal} onRefresh={refreshGoal} />}
+          {goal?.goal && <GoalPopover key={goal.goal.goalId} sessionId={session.sessionId} goalView={goal} onRefresh={refreshGoal} />}
 
           {desktopNeedsAttention && (
             <button

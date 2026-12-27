@@ -349,7 +349,7 @@ export interface WorkflowView {
 }
 
 // Goals
-export type GoalStatus = 'active' | 'paused' | 'blocked' | 'complete';
+export type GoalStatus = 'active' | 'paused' | 'blocked' | 'complete' | 'cancelled';
 
 export interface GoalRecord {
   readonly goalId: string;
