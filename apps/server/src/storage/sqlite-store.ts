@@ -621,6 +621,12 @@ export class SqliteStore implements Store {
     });
   }
 
+  /** Automatic checkout removal must account for all live workspaces. */
+  sessionWorkspaces(): string[] {
+    this.#assertOpen();
+    return this.#db.prepare<[], { cwd: string }>('SELECT DISTINCT cwd FROM sessions').all().map(row => row.cwd);
+  }
+
   async listSessions(options: ListSessionsOptions = {}): Promise<SessionRecord[]> {
     const parsed = parseInput(ListSessionsSchema, 'listSessions', options);
     this.#assertOpen();
