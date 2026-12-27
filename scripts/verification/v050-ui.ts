@@ -8,6 +8,7 @@ import { deflateSync } from 'node:zlib';
 import { chromium } from 'playwright';
 import type { Provider } from '@helmharness/runtime';
 import { createApplication } from '../../apps/server/src/application.ts';
+import { sandboxAvailable } from '../../apps/server/src/execution/index.ts';
 
 const projectRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const webRoot = join(projectRoot, 'apps', 'web');
@@ -96,6 +97,21 @@ function makeControlledProvider(): Provider {
         return;
       }
 
+      if (latestText === 'WRITE_README') {
+        yield {
+          type: 'turn',
+          message: {
+            role: 'assistant', content: '准备更新 README.md', reasoning: '使用已确认的写入工具。',
+            toolCalls: [{ id: 'call_w3', name: 'write_file', argumentsJson: JSON.stringify({
+              path: 'README.md', content: 'mutated-by-write-file\n',
+            }) }],
+            finishReason: 'tool_calls',
+          },
+          usage: { promptTokens: 340, completionTokens: 40, totalTokens: 380 },
+        };
+        return;
+      }
+
       if (latestText.includes('SHELL_MUTATE')) {
         yield {
           type: 'turn',
@@ -165,6 +181,7 @@ async function main() {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   const http5xx: string[] = [];
+  const conflictUrls: string[] = [];
   const checks: Record<string, boolean> = {};
 
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
@@ -185,6 +202,7 @@ async function main() {
     });
     page.on('pageerror', err => pageErrors.push(err.message));
     page.on('response', res => {
+      if (res.status() === 409) conflictUrls.push(res.url());
       if (res.status() >= 400) {
         void res.text().then(t => console.error(`[HTTP ${res.status()}] ${res.request().method()} ${res.url()} -> ${t.slice(0, 300)}`)).catch(() => {});
       }
@@ -274,14 +292,16 @@ async function main() {
     assert.match(await scope.innerText(), /整个工具/);
     assert.equal(existsSync(join(workspace, 'first.txt')), false);
     await page.locator('[data-approval-rule-confirm]').click();
-    await page.getByText('工具执行完毕').first().waitFor({ timeout: 10_000 });
+    const promptReady = page.locator('[data-composer-mode="prompt"]');
+    await page.locator('[data-final-report]').getByText(/工具执行完毕.*first\.txt/).waitFor({ timeout: 15_000 });
+    await promptReady.waitFor();
     assert.equal(readFileSync(join(workspace, 'first.txt'), 'utf8'), 'first-content\n');
 
     // Second write_file must auto-approve without showing ApprovalBar!
     await page.locator('[data-composer-input]').fill('WRITE_SECOND');
     await page.locator('[data-composer-send]').click();
-    await page.waitForFunction(() => document.body.innerText.includes('second.txt') || document.querySelectorAll('[data-conversation-turn]').length >= 2, undefined, { timeout: 10_000 });
-    await page.waitForTimeout(300);
+    await page.locator('[data-final-report]').getByText(/工具执行完毕.*second\.txt/).waitFor({ timeout: 15_000 });
+    await promptReady.waitFor();
     assert.equal(await page.locator('[data-approval-bar]').count(), 0, 'Session allow rule should auto-approve second write_file');
     assert.equal(readFileSync(join(workspace, 'second.txt'), 'utf8'), 'second-content\n');
     checks.fourTierPermissionsAndSessionAllow = true;
@@ -291,12 +311,34 @@ async function main() {
     await page.locator('[data-composer-send]').click();
     await page.locator('[data-approval-bar]').waitFor();
     await page.locator('[data-approval-approve]').click();
-    await page.waitForFunction(() => document.querySelectorAll('[data-conversation-turn]').length >= 3, undefined, { timeout: 10_000 });
-    // Wait for run idle so checkpoint is finalized
-    await page.locator('[data-composer-mode="prompt"]').waitFor({ timeout: 10_000 });
-    assert.equal(readFileSync(join(workspace, 'README.md'), 'utf8'), 'mutated-by-shell\n');
+    await page.locator('[data-final-report]').nth(2).waitFor({ timeout: 15_000 });
+    await promptReady.waitFor();
+    const session = (await app.service.listSessions()).find(s => s.title === 'v0.5.0 全链路验证会话');
+    assert.ok(session);
+    const view = await app.service.getSession({ sessionId: session.sessionId });
+    const shell = view.messages.find(m => m.role === 'tool' && m.toolCallId === 'call_sh1');
+    assert.ok(shell?.role === 'tool');
+    const admitted = sandboxAvailable();
+    if (admitted) {
+      assert.equal(shell.isError, false);
+      assert.equal(readFileSync(join(workspace, 'README.md'), 'utf8'), 'mutated-by-shell\n');
+    } else {
+      assert.equal(shell.isError, true);
+      assert.match(shell.content, /OS sandbox unavailable.*Execution refused/u);
+      assert.equal(readFileSync(join(workspace, 'README.md'), 'utf8'), 'original-readme-v050\n');
+      assert.equal(await page.locator('[data-conversation-turn]').nth(2).locator('[data-turn-rewind]').count(), 0);
+      checks.protectedShellRefusedWithoutSideEffects = true;
 
-    // Open Right Workbench if collapsed, then Checkpoints tab -> confirm README.md captured by Shadow-Git!
+      // Still exercise a real nonempty checkpoint and conflict. The explicit
+      // write_file grant above covers this tool, and never opens a shell.
+      await page.locator('[data-composer-input]').fill('WRITE_README');
+      await page.locator('[data-composer-send]').click();
+      await page.locator('[data-final-report]').nth(3).waitFor({ timeout: 15_000 });
+      await promptReady.waitFor();
+      assert.equal(readFileSync(join(workspace, 'README.md'), 'utf8'), 'mutated-by-write-file\n');
+    }
+
+    // Open Right Workbench and verify the actual mutation was checkpointed.
     if (await page.locator('[data-right-workbench]').count() === 0) {
       await page.locator('[data-workbench-toggle]').click();
       await page.locator('[data-right-workbench]').waitFor();
@@ -306,12 +348,22 @@ async function main() {
     // Externally modify README.md to provoke 409 conflict, then force-override restore!
     writeFileSync(join(workspace, 'README.md'), 'external-conflict-edit\n', 'utf8');
     await page.locator('[data-checkpoint-stage]', { hasText: 'README.md' }).getByRole('button', { name: '恢复整轮' }).click();
+    const rejected = page.waitForResponse(response =>
+      response.request().method() === 'POST' && response.url().endsWith('/restore'));
     await page.getByRole('button', { name: '确认恢复' }).click();
-    await page.locator('[data-checkpoint-force-restore]').waitFor({ timeout: 10_000 });
-    await page.locator('[data-checkpoint-force-restore]').click();
-    await page.waitForTimeout(400);
+    const conflict = await rejected;
+    assert.equal(conflict.status(), 409);
+    assert.equal((await conflict.json()).error.code, 'CHECKPOINT_CONFLICT');
+    const override = page.locator('[data-checkpoint-force-restore]');
+    await override.waitFor({ timeout: 10_000 });
+    assert.equal(readFileSync(join(workspace, 'README.md'), 'utf8'), 'external-conflict-edit\n');
+    const restored = page.waitForResponse(response =>
+      response.request().method() === 'POST' && response.url().endsWith('/restore'));
+    await override.click();
+    assert.equal((await restored).status(), 200);
+    await override.waitFor({ state: 'hidden' });
     assert.equal(readFileSync(join(workspace, 'README.md'), 'utf8'), 'original-readme-v050\n');
-    checks.shadowGitShellCheckpointAndForceRestore = true;
+    checks[admitted ? 'shadowGitShellCheckpointAndForceRestore' : 'writeFileCheckpointAndForceRestore'] = true;
 
     // 7. Workspace IDE: Full-Text Grep -> Inline Edit & Save -> Git Diff -> Tasks Tab
     await page.locator('[data-workbench-tab="workspace"]').click();
@@ -371,6 +423,7 @@ async function main() {
 
     await page.screenshot({ path: join(outDir, 'v050-final.png'), fullPage: false });
 
+    assert.deepEqual(conflictUrls, [conflict.url()], 'only the deliberate checkpoint conflict is expected');
     assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join('; ')}`);
     assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join('; ')}`);
     assert.equal(http5xx.length, 0, `HTTP 5xx: ${http5xx.join('; ')}`);
