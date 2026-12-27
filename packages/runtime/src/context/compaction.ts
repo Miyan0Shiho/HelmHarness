@@ -1,7 +1,7 @@
 import type { CompactionCheckpoint, CompactionSkipReason } from '../domain/compaction.js';
 import { quoteTranscript } from './summary-evidence.js';
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
-import { estimateMessageTokens } from '../internal/estimate.js';
+import { checkedTokenEstimate, estimateMessageTokens } from '../internal/estimate.js';
 import { checkpointMessage } from './projection.js';
 
 export interface CompactionConfig {
@@ -142,6 +142,7 @@ export function planCompaction(
     total += estimateMessageTokens(messages[i]!, estimateOptions);
     prefixTokens.push(total);
   }
+  checkedTokenEstimate(total);
   let selected: number | null = null;
   let fallback: number | null = null;
   for (const boundary of boundaries) {
@@ -177,7 +178,7 @@ export function planCompaction(
     prefix: messages.slice(from, selected),
     retained: messages.slice(selected),
     priorSummary: checkpoint ? quoteTranscript(checkpoint.summary) : null,
-    estimatedTokensBefore: total + (envelope === null ? 0 : estimateMessageTokens(envelope, estimateOptions)),
+    estimatedTokensBefore: checkedTokenEstimate(total + (envelope === null ? 0 : estimateMessageTokens(envelope, estimateOptions))),
     // Conservative placeholder: a future summary has non-zero size; the
     // runtime computes the real after-size and rejects a non-shrinking summary.
     estimatedTokensAfterSummaryPlaceholder: suffix,

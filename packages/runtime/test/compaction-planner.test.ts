@@ -4,6 +4,17 @@ import { buildModelMessages } from '../src/context/projection.js';
 import type { HistoryMessage } from '../src/domain/messages.js';
 import { estimateHistoryTokens, estimateMessagesTokens } from '../src/internal/estimate.js';
 
+it('stops before subtracting an unsafe aggregate even when each image charge is valid', () => {
+  const history: HistoryMessage[] = ['one', 'two'].map(content => ({
+    role: 'user', content, contentBlocks: [{ type: 'image', mimeType: 'image/png', data: 'AAAA' }],
+  }));
+  const options = { imageTokensPerImage: 2 ** 52, allowEmptyTail: true };
+  expect(() => estimateHistoryTokens(history.slice(0, 1), options)).not.toThrow();
+  expect(() => estimateHistoryTokens(history, options)).toThrowError(expect.objectContaining({ code: 'INVALID_INPUT' }));
+  expect(() => planCompaction(history, null, DEFAULT_COMPACTION_CONFIG, options))
+    .toThrowError(expect.objectContaining({ code: 'INVALID_INPUT' }));
+});
+
 it.each([240, 0])('reads each visible body once across many candidates with tail budget %i', limit => {
   const counts = Array<number>(256).fill(0);
   const history: HistoryMessage[] = counts.map((_, i) => ({

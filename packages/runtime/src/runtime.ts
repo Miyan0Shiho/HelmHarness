@@ -2881,6 +2881,10 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
   requireInteger('maxSteps', config.maxSteps, 1);
   requireInteger('maxProviderRetries', config.maxProviderRetries, 0);
   requireInteger('cancelTimeoutMs', config.cancelTimeoutMs, 0);
+  requireInteger('compaction.minPrefixTokens', config.compaction.minPrefixTokens, 0);
+  requireInteger('compaction.targetRecentTokens', config.compaction.targetRecentTokens, 0);
+  requireInteger('compaction.minRecentMessages', config.compaction.minRecentMessages, 0);
+  requireInteger('compaction.maxToolResultChars', config.compaction.maxToolResultChars, 0);
   if (config.cancelTimeoutMs > 2_147_483_647) {
     throw new RuntimeError('INVALID_INPUT', 'cancelTimeoutMs exceeds the maximum timer delay');
   }

@@ -12,6 +12,9 @@ it.each([
   { maxSteps: 0 }, { maxSteps: Infinity }, { maxSteps: 1.5 },
   { maxProviderRetries: -1 }, { maxProviderRetries: NaN }, { maxProviderRetries: Infinity },
   { cancelTimeoutMs: -1 }, { cancelTimeoutMs: 0.5 }, { cancelTimeoutMs: 2 ** 31 },
+  { compaction: { minPrefixTokens: NaN } }, { compaction: { targetRecentTokens: -1 } },
+  { compaction: { minRecentMessages: 0.5 } }, { compaction: { maxToolResultChars: Infinity } },
+  { compaction: { maxToolResultChars: -1 } },
 ])('rejects invalid execution limits before accepting work %o', config => {
   expect(() => createRuntime({
     provider: new ScriptedProvider(), store: new MemoryStore(), tools: new ScriptedTools(), config,

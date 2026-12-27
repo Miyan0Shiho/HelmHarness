@@ -1,4 +1,5 @@
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
+import { RuntimeError } from '../domain/errors.js';
 import { renderToolContentText } from '../domain/tool-content.js';
 import type { ToolDefinition } from '../ports/tools.js';
 
@@ -74,6 +75,14 @@ function isEmojiOrSymbol(code: number): boolean {
   );
 }
 
+/** Prefix subtraction and hard context checks both require exact integers. */
+export function checkedTokenEstimate(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RuntimeError('INVALID_INPUT', 'Context token estimate is outside the non-negative safe integer range');
+  }
+  return value;
+}
+
 export function estimateMessageTokens(
   message: ModelMessage,
   options: EstimateOptions = {},
@@ -89,7 +98,7 @@ export function estimateMessageTokens(
         const blockText = renderToolContentText(message.contentBlocks);
         if (blockText !== '') size += estimateTokens(blockText);
         const images = message.contentBlocks.filter(block => block.type === 'image').length;
-        size += images * (options.imageTokensPerImage ?? 0);
+        size += images * checkedTokenEstimate(options.imageTokensPerImage ?? 0);
       }
       break;
     }
@@ -116,14 +125,14 @@ export function estimateMessageTokens(
         message.contentBlocks === undefined
           ? 0
           : message.contentBlocks.filter(block => block.type === 'image').length;
-      size += images * (options.imageTokensPerImage ?? 0);
+      size += images * checkedTokenEstimate(options.imageTokensPerImage ?? 0);
       if (message.structuredContent !== undefined) {
         size += estimateTokens(JSON.stringify(message.structuredContent) ?? '');
       }
       break;
     }
   }
-  return size;
+  return checkedTokenEstimate(size);
 }
 
 export function estimateMessagesTokens(
@@ -132,7 +141,7 @@ export function estimateMessagesTokens(
 ): number {
   let total = 0;
   for (const message of messages) total += estimateMessageTokens(message, options);
-  return total;
+  return checkedTokenEstimate(total);
 }
 
 export function estimateHistoryTokens(
