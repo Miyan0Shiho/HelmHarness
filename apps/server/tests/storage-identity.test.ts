@@ -115,3 +115,21 @@ test('recovery closes the remaining occurrence of a rejected duplicate once, in 
   assert.deepEqual((await reopened.recover()).closedToolCalls, []);
   assert.equal((await reopened.loadSession('a')).messages.length, 4);
 });
+
+test('session projection keeps legacy rows aligned without inventing run identities', async t => {
+  const { store, filePath } = await setup(t);
+  for (const id of ['one', 'two', 'three']) {
+    await store.appendEvent({ id, type: 'message.user', runId: 'first', sessionId: 'a', at: 1, requestId: id,
+      message: { role: 'user', content: id } });
+  }
+  const raw = createDatabaseHandle(filePath);
+  try { raw.prepare('UPDATE messages SET event_id = ? WHERE event_id = ?').run('missing', 'two'); }
+  finally { raw.close(); }
+  const projection = store.sessionProjection('a')!;
+  assert.deepEqual(projection.messageRunIds, ['first', null, 'first']);
+  assert.deepEqual(projection.snapshot.messages.map(m => m.content), ['one', 'two', 'three']);
+  assert.equal(projection.snapshot.activeRun?.runId, 'first');
+  assert.equal(projection.lastSeq, 3);
+  assert.deepEqual(projection.snapshot, await store.loadSession('a'));
+  assert.ok(!('messageRunIds' in projection.snapshot));
+});

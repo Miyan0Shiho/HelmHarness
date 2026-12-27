@@ -176,13 +176,18 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   const detach = frontend?.attach(app.server);
   const activeStreams = new Set<AbortController>();
 
+  // Existence and path checks do not require parsing a potentially long conversation.
+  const resolveSession = async (sessionId: string) => {
+    try { return await service.getSessionRecord({ sessionId }); }
+    catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
+  };
+  const resolveSessionCwd = async (id: string) => (await resolveSession(id))?.cwd ?? null;
+  const hasSession = async (id: string) => (await resolveSession(id)) !== null;
+
   registerMcpManagementRoutes(app, { manager: service.mcp });
   registerMemoryRoutes(app, {
     manager: service.memory,
-    resolveSessionCwd: async id => {
-      try { return (await service.getSession({ sessionId: id })).session.cwd; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
+    resolveSessionCwd,
   });
   registerObservabilityRoutes(app, {
     getSessionObservability: (sessionId, runId) => service.getObservability({ sessionId, ...(runId ? { runId } : {}) }),
@@ -198,20 +203,14 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   });
   registerFileRoutes(app, {
     manager: service.files,
-    resolveSessionCwd: async id => {
-      try { return (await service.getSession({ sessionId: id })).session.cwd; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
+    resolveSessionCwd,
     supportsVision: () => isDeepSeekVisionModel(service.settings().provider.model),
     onFilesChanged: sessionId => bus.publish({ type: 'files.changed', sessionId, at: Date.now() }),
     onArtifactsChanged: sessionId => bus.publish({ type: 'artifacts.changed', sessionId, at: Date.now() }),
   });
   registerCheckpointRoutes(app, {
     manager: service.checkpoints,
-    resolveSessionCwd: async id => {
-      try { return (await service.getSession({ sessionId: id })).session.cwd; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
+    resolveSessionCwd,
     isSessionBusy: async id => {
       try { return (await service.getSession({ sessionId: id })).activity.kind !== 'idle'; }
       catch { return false; }
@@ -227,24 +226,18 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   });
   registerQuestionRoutes(app, {
     manager: service.questions,
-    hasSession: async id => { await service.getSession({ sessionId: id }); return true; },
+    hasSession,
   });
   registerBrowserRoutes(app, {
     manager: service.browsers,
     closeOnServerClose: false,
-    hasSession: async id => { await service.getSession({ sessionId: id }); return true; },
+    hasSession,
   });
   registerDesktopRoutes(app, service.desktops, {
-    resolveSession: async id => {
-      try { return (await service.getSession({ sessionId: id })).session; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
+    resolveSession,
   });
   registerWorkspaceRoutes(app, {
-    resolveSessionCwd: async id => {
-      try { return (await service.getSession({ sessionId: id })).session.cwd; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
+    resolveSessionCwd,
     protectedPaths: service.protectedPaths,
     onWorkspaceChanged: sessionId => bus.publish({ type: 'workspace.changed', sessionId, at: Date.now() }),
   });
@@ -606,7 +599,7 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
 
   app.get('/api/sessions/:id/stream', async (request, reply) => {
     const sessionId = SessionParams.parse(request.params).id;
-    await service.getSession({ sessionId });
+    await service.getSessionRecord({ sessionId });
     const query = Cursor.parse(request.query);
     const after = Math.max(query.after ?? 0, EventCursor.parse(request.headers['last-event-id'] ?? 0));
     const abort = new AbortController(); activeStreams.add(abort);

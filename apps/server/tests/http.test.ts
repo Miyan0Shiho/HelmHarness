@@ -26,7 +26,7 @@ async function fixture(frontend?: FrontendTransport, overrides: Partial<CreateSe
   } };
 }
 
-test('capability REST stays available without a model and reads never launch tools or fall through to DSH', async () => {
+test('capability REST stays available without a model and reads never launch tools or fall through to DSH', async t => {
   let forwarded = 0;
   let launches = 0;
   const frontend: FrontendTransport = {
@@ -42,6 +42,7 @@ test('capability REST stays available without a model and reads never launch too
   try {
     assert.equal(f.service.info().configured, false);
     const { sessionId } = await f.service.createSession({});
+    const projections = t.mock.method(f.service, 'getSession');
     for (const path of ['/api/desktop', '/api/mcp/servers', `/api/sessions/${sessionId}/desktop`,
       `/api/sessions/${sessionId}/browser`, `/api/sessions/${sessionId}/mcp`]) {
       const response = await f.app.inject({ url: path });
@@ -51,6 +52,7 @@ test('capability REST stays available without a model and reads never launch too
     assert.equal(f.service.desktops.sessionView(sessionId)?.connected, false);
     assert.equal(launches, 0);
     assert.equal(forwarded, 0);
+    assert.equal(projections.mock.callCount(), 0, 'capability checks must not load message history');
     for (const suffix of ['browser', 'desktop', 'mcp']) {
       assert.equal((await f.app.inject({ url: `/api/sessions/missing/${suffix}` })).statusCode, 404);
     }
@@ -256,6 +258,14 @@ test('actual HTTP SSE carries persisted live deltas and terminal state; cursor r
     assert.deepEqual(ids, [...new Set(ids)].sort((a, b) => a - b));
     const projection = await f.service.getSession({ sessionId });
     assert.equal(projection.lastSeq, ids.at(-1));
+    const exposed = await f.app.inject({ url: `/api/sessions/${sessionId}` });
+    assert.equal(exposed.statusCode, 200);
+    const { messageRunIds, messages, lastSeq } = exposed.json<typeof projection>();
+    assert.equal(lastSeq, projection.lastSeq);
+    assert.ok(messages.length >= 2);
+    const runId = (await submit.json() as { run: { runId: string } }).run.runId;
+    assert.deepEqual(messageRunIds, messages.map(() => runId));
+    assert.ok(messages.every(message => !('runId' in message)));
     abort.abort(); await reader.cancel().catch(() => {});
     const cursor = ids[1]; assert.ok(cursor !== undefined);
     const reconnect = new AbortController();

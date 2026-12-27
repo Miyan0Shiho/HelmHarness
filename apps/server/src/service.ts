@@ -846,15 +846,18 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         return service.getInstructions({ sessionId });
       }));
     },
+    async getSessionRecord({ sessionId }) {
+      ensureOpen();
+      return session(sessionId);
+    },
     async getSession({ sessionId }): Promise<SessionView> {
       ensureOpen();
-      const record = await session(sessionId);
-      const lastSeq = await store.lastEventSeq(sessionId);
-      const snapshot = await store.loadSession(sessionId);
-      const approvals = await store.listPendingApprovals(sessionId);
+      const projection = store.sessionProjection(sessionId);
+      if (!projection) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+      const { session: record, lastSeq, snapshot, messageRunIds, approvals } = projection;
       const compaction = entries.get(sessionId)?.compaction;
       return {
-        session: record, lastSeq, messages: snapshot.messages, checkpoint: snapshot.checkpoint, approvals,
+        session: record, lastSeq, messages: snapshot.messages, messageRunIds, checkpoint: snapshot.checkpoint, approvals,
         activity: snapshot.activeRun !== null ? { kind: 'run', run: snapshot.activeRun }
           : compaction != null ? { kind: 'compaction', compactionId: compaction.compactionId }
           : { kind: 'idle' },

@@ -124,6 +124,13 @@ interface MessageRow {
   payload_json: string;
 }
 
+function storedMessage(row: MessageRow): HistoryMessage {
+  let value: unknown;
+  try { value = JSON.parse(row.payload_json); }
+  catch { throw new RuntimeError('STORE_FAILURE', 'Stored history message is not valid JSON.'); }
+  return parseHistoryMessage(value);
+}
+
 interface CheckpointRow {
   checkpoint_id: string;
   session_id: string;
@@ -379,9 +386,7 @@ export class SqliteStore implements Store {
   async getSession(sessionId: string): Promise<SessionRecord | null> {
     const id = parseInput(IdSchema, 'getSession', sessionId);
     this.#assertOpen();
-    const row = this.#db.prepare<[string], SessionRow>(
-      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
-    ).get(id);
+    const row = this.#sessionRow(id);
     return row === undefined ? null : sessionRecord(row);
   }
 
@@ -646,37 +651,52 @@ export class SqliteStore implements Store {
   async loadSession(sessionId: string): Promise<SessionSnapshot> {
     const id = parseInput(IdSchema, 'loadSession', sessionId);
     return this.#readTransaction(() => {
-      const session = this.#db.prepare<[string], SessionRow>(
-        'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
-      ).get(id);
+      const session = this.#sessionRow(id);
       if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session.');
-      const messageRows = this.#db.prepare<[string], MessageRow>(
+      const rows = this.#db.prepare<[string], MessageRow>(
         'SELECT payload_json FROM messages WHERE session_id = ? ORDER BY position ASC',
       ).all(id);
-      const messages: HistoryMessage[] = [];
-      for (const row of messageRows) {
-        let value: unknown;
-        try {
-          value = JSON.parse(row.payload_json);
-        } catch {
-          throw new RuntimeError('STORE_FAILURE', 'Stored history message is not valid JSON.');
-        }
-        messages.push(parseHistoryMessage(value));
-      }
-      let checkpoint: CompactionCheckpoint | null = null;
-      if (session.latest_checkpoint_id !== null) {
-        checkpoint = this.#loadCheckpoint(session.latest_checkpoint_id, session.session_id);
-      }
-      const active = this.#db.prepare<[string], RunRow>(
-        "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC LIMIT 1",
-      ).get(id);
+      return this.#snapshot(session, rows);
+    });
+  }
+
+  /** One read snapshot for the HTTP cursor, messages, run links and pending decisions.
+   * Runtime reads above avoid the journal join and never receive UI metadata. */
+  sessionProjection(sessionId: string) {
+    const id = parseInput(IdSchema, 'sessionProjection', sessionId);
+    return this.#readTransaction(() => {
+      const session = this.#sessionRow(id);
+      if (!session) return null;
+      const rows = this.#db.prepare<[string], MessageRow & { run_id: string | null }>(
+        `SELECT m.payload_json, r.run_id FROM messages m
+         LEFT JOIN events e ON e.event_id = m.event_id AND e.session_id = m.session_id
+         LEFT JOIN runs r ON r.run_id = e.run_id AND r.session_id = m.session_id
+         WHERE m.session_id = ? ORDER BY m.position`,
+      ).all(id);
       return {
-        sessionId: id,
-        messages,
-        checkpoint,
-        activeRun: active === undefined ? null : storedRun(active),
+        session: sessionRecord(session),
+        lastSeq: this.#lastEventSeq(id),
+        snapshot: this.#snapshot(session, rows),
+        messageRunIds: rows.map(row => row.run_id),
+        approvals: this.#pendingApprovals(id),
       };
     });
+  }
+
+  #sessionRow(id: string): SessionRow | undefined {
+    return this.#db.prepare<[string], SessionRow>(
+      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
+    ).get(id);
+  }
+
+  #snapshot(session: SessionRow, rows: readonly MessageRow[]): SessionSnapshot {
+    const messages = rows.map(storedMessage);
+    const checkpoint = session.latest_checkpoint_id === null
+      ? null : this.#loadCheckpoint(session.latest_checkpoint_id, session.session_id);
+    const active = this.#db.prepare<[string], RunRow>(
+      "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC LIMIT 1",
+    ).get(session.session_id);
+    return { sessionId: session.session_id, messages, checkpoint, activeRun: active === undefined ? null : storedRun(active) };
   }
 
   async reserveRun(input: ReserveRunInput): Promise<ReserveRunResult> {
@@ -977,6 +997,10 @@ export class SqliteStore implements Store {
   async lastEventSeq(sessionId: string): Promise<number> {
     const id = parseInput(IdSchema, 'lastEventSeq', sessionId);
     this.#assertOpen();
+    return this.#lastEventSeq(id);
+  }
+
+  #lastEventSeq(id: string): number {
     const row = this.#db.prepare<[string], { seq: number }>(
       'SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?',
     ).get(id);
@@ -1016,6 +1040,10 @@ export class SqliteStore implements Store {
   async listPendingApprovals(sessionId?: string): Promise<ApprovalRequest[]> {
     const id = sessionId === undefined ? null : parseInput(IdSchema, 'listPendingApprovals', sessionId);
     this.#assertOpen();
+    return this.#pendingApprovals(id);
+  }
+
+  #pendingApprovals(id: string | null): ApprovalRequest[] {
     const rows = id === null
       ? this.#db.prepare<[], ApprovalRow>(
         'SELECT approval_id, run_id, session_id, tool_call_id, tool_name, input_json, created_at, decision, resolved_at, reason FROM approvals WHERE decision IS NULL ORDER BY created_at ASC, approval_id ASC',
@@ -1145,13 +1173,7 @@ export class SqliteStore implements Store {
     const missing = new Set<Proposal>();
     const pending = new Map<string, Proposal[]>();
     for (const row of rows) {
-      let value: unknown;
-      try {
-        value = JSON.parse(row.payload_json);
-      } catch {
-        throw new RuntimeError('STORE_FAILURE', 'Stored history message is not valid JSON.');
-      }
-      const message = parseHistoryMessage(value);
+      const message = storedMessage(row);
       if (message.role === 'assistant') {
         for (const call of message.toolCalls) {
           const proposal = { toolCallId: call.id, toolName: call.name };

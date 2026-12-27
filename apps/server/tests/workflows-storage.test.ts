@@ -49,6 +49,15 @@ test('fork copies closed durable history, metadata and checkpoint with new ident
   assert.notEqual(snapshot.checkpoint?.checkpointId, 'checkpoint');
   assert.deepEqual(await store.listPendingApprovals('fork'), []);
   const events = await store.listEvents({ sessionId: 'fork' });
+  const view = store.sessionProjection('fork')!;
+  assert.equal(view.lastSeq, events.at(-1)?.seq);
+  assert.deepEqual(view.snapshot, snapshot);
+  assert.deepEqual(view.messageRunIds, events
+    .filter(({ event }) => ['message.user', 'message.assistant', 'tool.finished'].includes(event.type))
+    .map(({ event }) => event.runId));
+  assert.ok(view.messageRunIds.every(id => id !== null && id !== 'run'));
+  assert.deepEqual(store.sessionProjection('source')!.messageRunIds, history.map(() => 'run'));
+  assert.equal(store.sessionProjection('absent'), null);
   const original = new Set((await store.listEvents({ sessionId: 'source' })).map(item => item.event.id));
   assert.equal(events.some(item => original.has(item.event.id)), false);
   assert.equal(events.find(item => item.event.type === 'message.assistant')?.event.type, 'message.assistant');

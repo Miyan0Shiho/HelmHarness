@@ -56,9 +56,11 @@ export type SessionActivity =
 
 export interface SessionView {
   readonly session: SessionRecord;
-  /** Durable cursor captured before reading the projection; resume streams after this value. */
+  /** Durable cursor and projection come from the same read transaction. */
   readonly lastSeq: number;
   readonly messages: readonly HistoryMessage[];
+  /** Aligned with messages; null when a legacy record has no verifiable run. */
+  readonly messageRunIds: readonly (string | null)[];
   readonly checkpoint: CompactionCheckpoint | null;
   readonly approvals: readonly ApprovalRequest[];
   readonly activity: SessionActivity;
@@ -189,6 +191,7 @@ export interface HarnessService {
   deleteSession(input: { readonly sessionId: string }): Promise<void>;
   listSessions(options?: { readonly limit?: number; readonly offset?: number; readonly query?: string }): Promise<readonly SessionRecord[]>;
   getSession(input: { readonly sessionId: string }): Promise<SessionView>;
+  getSessionRecord(input: { readonly sessionId: string }): Promise<SessionRecord>;
   getInstructions(input: { readonly sessionId?: string; readonly cwd?: string }): Promise<InstructionsView>;
   activateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;
   deactivateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;

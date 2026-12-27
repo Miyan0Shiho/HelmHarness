@@ -49,6 +49,12 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
   - `force` 只允许覆盖预检时已存在的内容冲突。快照缺失或损坏会在替换文件前返回 `CHECKPOINT_BLOB_MISSING` 或 `CHECKPOINT_BLOB_INVALID`。若报告 `CHECKPOINT_ROLLBACK_FAILED`，先核对所列文件和同目录的 `.helm-restore-*` 备份，避免盲目重试。用 `node --test apps/server/tests/checkpoint-restore.test.ts` 复验。
 - **M5 观测与 M6 评估**：会话顶部“观测”读取 `GET /api/sessions/:id/observability`；受控实验通过 `pnpm eval:baseline` 记录基线，`pnpm eval:run` 记录后续结果。每次运行在 `output/eval/v<包版本>/<完整提交>[-dirty]/` 创建独立目录，保留原有 v0.3.0 归档。单个场景异常会记录为失败并继续其余场景，场景失败或对照组缺失时命令返回非零。真浏览器全界面验收运行 `pnpm verify:v030`（产物写入 `output/v0.3.0/ui-*/`）。上述命令均使用本地受控 Provider，零付费真实模型请求。
 
+### 会话快照与事件续接
+
+`GET /api/sessions/:id` 在同一次读取中返回 `messages`、与其逐项对齐的 `messageRunIds`、检查点、待审批列表、当前运行和 `lastSeq`。缺少可核对运行的历史行保留原位置，对应 ID 为 `null`。分叉后使用新分支自己的运行 ID。按运行选择恢复点时，不能只靠工具调用 ID 猜测。单独检查会话是否存在或取得工作目录时，服务只读取会话元数据。
+
+这里的游标表示已持久化的事件位置。尚未写成完整助手消息的流式片段可能位于游标之前。客户端重连须考虑仍在显示的片段，完整消息投影不承载这些增量。见[真实套接字回归](../apps/server/tests/http.test.ts)。
+
 ## 长期记忆（v0.3.0 M1）
 
 长期记忆默认关闭（与 Codex 本地记忆一致）。可通过“设置 → 长期记忆”打开主开关，或启动时设置 `HELMHARNESS_MEMORY_ENABLED=1`，亦可经 `PUT /api/memory/config` 配置。数据存于数据目录 `memories.sqlite` 与 `memory-config.json`，沿用主实例锁与本地 loopback Origin/Host 准入。
