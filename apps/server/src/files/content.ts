@@ -1,5 +1,6 @@
 import {
-  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, type BigIntStats,
+  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync,
+  writeSync, type BigIntStats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -36,20 +37,29 @@ export function contentFile(path: string, limit = Number.MAX_SAFE_INTEGER): BigI
   return file;
 }
 
-/** Open and authorize the actual handle before returning it to Fastify.
- * A path-only stream would resolve the target later, after authorization. */
-export function openContent(resolvePath: () => string, limit?: number): OpenContent {
+function openReadHandle(resolvePath: () => string, limit?: number) {
   const path = resolvePath();
   const before = contentFile(path, limit);
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  let streamOwnsFile = false;
   try {
     const file = fstatSync(fd, { bigint: true });
     if (!file.isFile() || file.nlink !== 1n || file.dev !== before.dev || file.ino !== before.ino ||
         file.size !== before.size || resolvePath() !== path) forbidden();
     const after = contentFile(path, limit);
     if (file.dev !== after.dev || file.ino !== after.ino) forbidden();
-    const size = Number(file.size);
+    return { fd, file, path, size: Number(file.size) };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+/** Open and authorize the actual handle before returning it to Fastify.
+ * A path-only stream would resolve the target later, after authorization. */
+export function openContent(resolvePath: () => string, limit?: number): OpenContent {
+  const { fd, size, path } = openReadHandle(resolvePath, limit);
+  let streamOwnsFile = false;
+  try {
     if (size === 0) return { size, stream: Readable.from([]) };
     const stream = createReadStream(path, { fd, autoClose: true, end: size - 1 });
     streamOwnsFile = true;
@@ -57,6 +67,30 @@ export function openContent(resolvePath: () => string, limit?: number): OpenCont
   } finally {
     if (!streamOwnsFile) closeSync(fd);
   }
+}
+
+/** Copy only bytes from the authorized descriptor. Never reopen an output
+ * supplied by an external renderer and never allocate its full size. */
+export function copyContent(resolvePath: () => string, destination: number): void {
+  const { file, fd, size } = openReadHandle(resolvePath);
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let remaining = size;
+    while (remaining > 0) {
+      const count = readSync(fd, chunk, 0, Math.min(chunk.length, remaining), null);
+      if (count === 0) forbidden();
+      let start = 0;
+      while (start < count) {
+        const written = writeSync(destination, chunk, start, count - start);
+        if (written === 0) throw new Error('Could not publish document output.');
+        start += written;
+      }
+      remaining -= count;
+    }
+    const after = contentFile(resolvePath());
+    if (file.dev !== after.dev || file.ino !== after.ino || file.size !== after.size ||
+        file.mtimeNs !== after.mtimeNs || file.ctimeNs !== after.ctimeNs) forbidden();
+  } finally { closeSync(fd); }
 }
 
 /** Persisted absolute paths describe what was registered. Each use must
@@ -74,7 +108,7 @@ export class StoredFilePaths {
     this.#store = store;
   }
 
-  directory(parts: readonly string[], mode: 'existing' | 'create' | 'private' = 'existing'): string {
+  directory(parts: readonly string[], mode: 'existing' | 'create' | 'private' | 'exclusive' = 'existing'): string {
     let path = this.#dataDir;
     let canonical = this.#canonicalDataDir;
     if (realpathSync(path) !== canonical) forbidden();
@@ -82,14 +116,17 @@ export class StoredFilePaths {
       safeName(part);
       path = join(path, part);
       canonical = join(canonical, part);
-      if (mode !== 'existing' && !lstatSync(path, { throwIfNoEntry: false })) {
-        if (mode === 'private' && process.platform === 'win32' && index + 1 === parts.length) {
+      const leaf = index + 1 === parts.length;
+      const before = lstatSync(path, { throwIfNoEntry: false });
+      if (leaf && mode === 'exclusive' && before) forbidden();
+      if (mode !== 'existing' && !before) {
+        if (leaf && (mode === 'private' || mode === 'exclusive') && process.platform === 'win32') {
           windowsPrivateLeaf(path, 'directory');
         } else {
           mkdirSync(path, { mode: 0o700 });
         }
       }
-      const entry = lstatSync(path, { throwIfNoEntry: false });
+      const entry = before ?? lstatSync(path, { throwIfNoEntry: false });
       if (!entry) missing();
       if (!entry.isDirectory() || realpathSync(path) !== canonical) forbidden();
     }
