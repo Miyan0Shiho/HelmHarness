@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { needsGoalConsent } from '@helmharness/contracts';
+import { needsGoalConsent } from '@helmharness/contracts/goal-consent';
 import {
   Check,
   ChevronLeft,

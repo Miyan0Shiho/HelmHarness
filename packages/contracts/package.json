@@ -8,6 +8,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./goal-consent": {
+      "types": "./dist/goal-consent.d.ts",
+      "import": "./dist/goal-consent.js"
     }
   },
   "main": "./dist/index.js",
