@@ -156,6 +156,10 @@ test('session and run reads expose incomplete streams, no raw values, no duplica
     const legacy = await service.getObservability({ sessionId });
     assert.equal(legacy.diagnostics?.overall.attempts, 6);
     assert.equal(legacy.totals.modelCalls, 4);
+    assert.equal(legacy.totals.providerReportedCalls, 2);
+    assert.equal(legacy.totals.estimatedOnlyCalls, 2);
+    assert.equal(legacy.totals.providerTotalTokens, 246);
+    assert.equal(legacy.totals.providerCachedPromptTokens, 28);
     assert.equal(hits(), 6);
     assert.equal((await request('/api/diagnostics/background', false)).statusCode, 401);
     assert.equal((await request('/api/diagnostics/background')).statusCode, 200);

@@ -96,11 +96,9 @@ export function validateToolCalls(
       };
     }
 
-    if (!validate(input)) {
-      invalid.set(
-        call.id,
-        `arguments do not match the schema of "${definition.name}": ${formatAjvErrors(validate.errors)}`,
-      );
+    const reason = schemaError(definition, validate, input);
+    if (reason !== null) {
+      invalid.set(call.id, reason);
       continue;
     }
 
@@ -108,6 +106,29 @@ export function validateToolCalls(
   }
 
   return { valid, invalid, fatal: null };
+}
+
+function schemaError(definition: ToolDefinition, validate: ValidateFunction, input: JsonValue): string | null {
+  return validate(input) ? null
+    : `arguments do not match the schema of "${definition.name}": ${formatAjvErrors(validate.errors)}`;
+}
+
+/** A hook can replace arguments, but cannot waive the original input contract.
+ * Keep a private copy across policy, approval and adapter awaits. */
+export function checkedHookInput(
+  definition: ToolDefinition,
+  replacement: JsonValue,
+): { input: JsonValue } | { reason: string } {
+  try {
+    const input = structuredClone(replacement);
+    if (isJsonValue(input)) {
+      const reason = schemaError(definition, getValidator(definition), input);
+      return reason === null ? { input } : { reason };
+    }
+  } catch {
+    // Non-cloneable and cyclic values are not JSON arguments.
+  }
+  return { reason: 'arguments contain a non-JSON value' };
 }
 
 function getValidator(definition: ToolDefinition): ValidateFunction {
@@ -131,6 +152,8 @@ function isJsonValue(value: unknown): value is JsonValue {
   if (typeof value === 'number') return Number.isFinite(value);
   if (Array.isArray(value)) return value.every((item) => isJsonValue(item));
   if (typeof value === 'object') {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return false;
     return Object.values(value as Record<string, unknown>).every((item) => isJsonValue(item));
   }
   return false;
