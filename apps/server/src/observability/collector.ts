@@ -1,35 +1,12 @@
-import { findDeepSeekModelSpec } from '@helmharness/contracts';
+import { DEEPSEEK_MODELS } from '@helmharness/contracts';
 import {
-  estimateTokens,
+  checkedTokenUsage,
+  estimateMessageTokens,
   isTerminalStatus,
   type ApprovalDecision,
   type StoredRuntimeEvent,
   type TokenUsage,
 } from '@helmharness/runtime';
-
-const USD_TO_CNY_RATE = 7.25;
-
-function computeCallCost(model: string | null, usage: TokenUsage | null): {
-  readonly estimatedCostUsd: number | null;
-  readonly estimatedCostCny: number | null;
-  readonly cacheSavingsUsd: number | null;
-} {
-  if (usage === null) return { estimatedCostUsd: null, estimatedCostCny: null, cacheSavingsUsd: null };
-  const spec = model ? findDeepSeekModelSpec(model) : undefined;
-  const pricing = spec?.pricingUsdPerMillion;
-  if (!pricing) return { estimatedCostUsd: null, estimatedCostCny: null, cacheSavingsUsd: null };
-  const cached = Math.max(0, Math.min(usage.promptTokens, usage.cachedPromptTokens ?? 0));
-  const miss = Math.max(0, usage.promptTokens - cached);
-  const usd =
-    (miss * pricing.inputMiss + cached * pricing.inputCacheHit + usage.completionTokens * pricing.output) / 1_000_000;
-  const savingsUsd = (cached * Math.max(0, pricing.inputMiss - pricing.inputCacheHit)) / 1_000_000;
-  const roundedUsd = Number(usd.toFixed(6));
-  return {
-    estimatedCostUsd: roundedUsd,
-    estimatedCostCny: Number((roundedUsd * USD_TO_CNY_RATE).toFixed(6)),
-    cacheSavingsUsd: Number(savingsUsd.toFixed(6)),
-  };
-}
 import type { MemoryAuditEntry, PipelineReport, SessionMemoryAudit } from '../memory/index.ts';
 import type {
   CompactionTrace,
@@ -43,6 +20,35 @@ import type {
   ToolCallTrace,
   UsageProvenance,
 } from './types.ts';
+
+const USD_TO_CNY_RATE = 7.25;
+
+// Catalog USD rates have cent precision per million tokens. Preserve that
+// precision through aggregation, plus two decimals for the fixed FX rate.
+function costFields(usd: number | null, savingsUsd: number | null) {
+  return {
+    estimatedCostUsd: usd === null ? null : Number(usd.toFixed(8)),
+    estimatedCostCny: usd === null ? null : Number((usd * USD_TO_CNY_RATE).toFixed(10)),
+    cacheSavingsUsd: savingsUsd === null ? null : Number(savingsUsd.toFixed(8)),
+  };
+}
+
+function computeCallCost(model: string | null, usage: TokenUsage | null) {
+  // The fuzzy model picker is useful for settings, but a substring in a
+  // custom deployment name is not evidence that a specific tariff applies.
+  const name = model?.trim().toLowerCase();
+  const id = name === 'deepseek-v4-flash' ? 'deepseek-flash' : name;
+  const pricing = DEEPSEEK_MODELS.find(spec => spec.id === id)?.pricingUsdPerMillion;
+  if (!usage || !pricing) return costFields(null, null);
+  const cached = usage.cachedPromptTokens
+    ?? (usage.cacheMissPromptTokens === undefined ? null : usage.promptTokens - usage.cacheMissPromptTokens);
+  const miss = usage.promptTokens - (cached ?? 0);
+  const usd = (miss * pricing.inputMiss + (cached ?? 0) * pricing.inputCacheHit
+    + usage.completionTokens * pricing.output) / 1_000_000;
+  const savings = cached === null ? null
+    : (cached * Math.max(0, pricing.inputMiss - pricing.inputCacheHit)) / 1_000_000;
+  return costFields(usd, savings);
+}
 
 const ADOPTION_BOUNDARY_NOTE =
   '检索命中（searchHits）、实际注入（injectionCount）与可观察引用（citationCount）分开统计；仅凭上下文注入不推断模型采纳。';
@@ -270,7 +276,7 @@ function computeTotals(
   let hasCachedMetric = false;
   let cachedDenominator = 0;
   let costUsdSum = 0;
-  let cacheSavingsUsdSum = 0;
+  let cacheSavingsUsdSum: number | null = null;
   let hasCostMetric = false;
   let estimatedInputTokens = 0;
   let estimatedOutputTokens = 0;
@@ -295,7 +301,7 @@ function computeTotals(
       if (call.estimatedCostUsd !== null) {
         hasCostMetric = true;
         costUsdSum += call.estimatedCostUsd;
-        cacheSavingsUsdSum += call.cacheSavingsUsd ?? 0;
+        if (call.cacheSavingsUsd !== null) cacheSavingsUsdSum = (cacheSavingsUsdSum ?? 0) + call.cacheSavingsUsd;
       }
     } else if (call.usageSource === 'estimated') {
       estimatedOnlyCalls += 1;
@@ -339,9 +345,7 @@ function computeTotals(
     cacheHitRate: hasCachedMetric && cachedDenominator > 0
       ? Number((cachedSum / cachedDenominator).toFixed(4))
       : null,
-    estimatedCostUsd: hasCostMetric ? Number(costUsdSum.toFixed(6)) : null,
-    estimatedCostCny: hasCostMetric ? Number((costUsdSum * USD_TO_CNY_RATE).toFixed(6)) : null,
-    cacheSavingsUsd: hasCostMetric ? Number(cacheSavingsUsdSum.toFixed(6)) : null,
+    ...costFields(hasCostMetric ? costUsdSum : null, cacheSavingsUsdSum),
     estimatedInputTokens,
     estimatedOutputTokens,
     totalLatencyMs,
@@ -424,23 +428,24 @@ export function buildSessionObservability(input: {
         break;
       case 'message.assistant':
         if (run !== null) {
-          const usageSource: UsageProvenance = ev.usage !== null
+          // Old journals may predate cross-field validation. Do not mutate
+          // them or turn inconsistent reports into costs or cache rates.
+          const usage = checkedTokenUsage(ev.usage);
+          const usageSource: UsageProvenance = usage !== null
             ? 'provider'
             : ev.budget !== undefined
               ? 'estimated'
               : 'missing';
           const measured = ev.step === undefined ? undefined : input.attribution?.steps.get(run.runId)?.get(ev.step);
           const breakdown = ev.budget === undefined ? null : buildBreakdown(ev.budget, measured);
-          const estimatedOutputTokens = estimateTokens(
-            ev.message.content + (ev.message.reasoning ? '\n' + ev.message.reasoning : ''),
-          );
-          const cachedPromptTokens = ev.usage?.cachedPromptTokens ?? null;
-          const cacheMissPromptTokens = ev.usage?.cacheMissPromptTokens ?? null;
-          const reasoningTokens = ev.usage?.reasoningTokens ?? null;
-          const cacheHitRate = ev.usage !== null && cachedPromptTokens !== null && ev.usage.promptTokens > 0
-            ? Number((cachedPromptTokens / ev.usage.promptTokens).toFixed(4))
+          const estimatedOutputTokens = estimateMessageTokens(ev.message, { includeAllReasoning: true });
+          const cachedPromptTokens = usage?.cachedPromptTokens ?? null;
+          const cacheMissPromptTokens = usage?.cacheMissPromptTokens ?? null;
+          const reasoningTokens = usage?.reasoningTokens ?? null;
+          const cacheHitRate = usage !== null && cachedPromptTokens !== null && usage.promptTokens > 0
+            ? Number((cachedPromptTokens / usage.promptTokens).toFixed(4))
             : null;
-          const cost = computeCallCost(ev.model ?? null, ev.usage);
+          const cost = computeCallCost(ev.model ?? null, usage);
           run.modelCalls.push({
             step: ev.step ?? run.modelCalls.length,
             seq: record.seq,
@@ -451,7 +456,7 @@ export function buildSessionObservability(input: {
             finishReason: ev.message.finishReason,
             toolCallCount: ev.message.toolCalls.length,
             usageSource,
-            providerUsage: ev.usage,
+            providerUsage: usage,
             estimatedInputTokens: ev.budget?.inputTokens ?? null,
             estimatedOutputTokens,
             cachedPromptTokens,
