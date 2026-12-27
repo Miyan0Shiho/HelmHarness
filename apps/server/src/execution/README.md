@@ -34,4 +34,4 @@ Windows 权限核验通过 Node Worker 连接 PowerShell 子进程的匿名标�
 
 管道输入在等待写入回调前预留 EOF，防止并发请求在这次输入后追加字节。任务结束后立即关闭日志句柄。读取已结束的任务时，先核验文件身份、链接数、长度和修改时间。完整落盘的日志释放内存副本，超出磁盘配额的任务仍保留最近最多 128 KiB。并发关闭调用等待同一次回收。清理只删除身份和状态仍匹配的日志以及已经为空的目录，其他文件留给宿主核对。
 
-使用 Node.js 22.18 或更新版本运行 `node --test --test-concurrency=1 apps/server/tests/execution-policy.test.ts apps/server/tests/sandbox-execution.test.ts apps/server/tests/pty-process.test.ts apps/server/tests/task-lifecycle.test.ts`。OS 测试使用临时目录、测试自有进程和随机 loopback 端口，覆盖正常操作与真实权限拒绝。它们不调用模型、不读取根 `.env`、不连接用户现有服务。Windows 的实测范围与依赖缺口见[平台复核记录](../../../../docs/work/windows-platform-audit.md)。
+使用仓库指定的 Node.js 版本运行 `node --test --test-concurrency=1 apps/server/tests/execution-policy.test.ts apps/server/tests/sandbox-execution.test.ts apps/server/tests/pty-process.test.ts apps/server/tests/task-lifecycle.test.ts`。OS 测试使用临时目录、测试自有进程和随机 loopback 端口，覆盖正常操作与真实权限拒绝。它们不调用模型、不读取根 `.env`、不连接用户现有服务。Windows 的实测范围与依赖缺口见[平台复核记录](../../../../docs/work/windows-platform-audit.md)。

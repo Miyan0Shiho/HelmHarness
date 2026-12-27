@@ -5,7 +5,7 @@
   "type": "module",
   "description": "HelmHarness standalone v0.5.0 Web frontend (pure REST + SSE)",
   "engines": {
-    "node": ">=22.18.0"
+    "node": "^22.22.2 || >=24.0.0"
   },
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 4318",

@@ -2,7 +2,7 @@
 
 ## v0.5.0 统一工作区与验证入口（当前主线）
 
-工程已收敛为统一 pnpm 4 包工作区（`@helmharness/contracts` → `@helmharness/runtime` → `@helmharness/server` → `helmharness-web`），仅需 Node 22.18+（推荐 Node 24/26 LTS）与 pnpm 11.7，零外部前端壳依赖，聚焦 DeepSeek 原生能力。
+工程采用 pnpm 4 包工作区（`@helmharness/contracts`、`@helmharness/runtime`、`@helmharness/server` 与 `helmharness-web`）。请按下文的[当前环境](#当前环境)准备 Node 和各项工具。
 
 ```bash
 pnpm bootstrap       # 安装统一 workspace 锁定依赖并构建 contracts、runtime 与 web 前端
@@ -95,7 +95,9 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 ## 当前环境
 
-项目要求 Node `>=22.18.0`（已验证 Node 24 LTS / Node 26 LTS）与 pnpm `11.7.x`，由 `package.json` 的 `engines` 与 `scripts/check-runtime.mjs` 自动核对。工程采用统一 pnpm workspace 管理 `packages/contracts`、`packages/runtime`、`apps/server` 与 `apps/web`，使用 TypeScript 6、Fastify 5、Zod 4、better-sqlite3 13、React 18.3.1 与 Vite 6.4.3。
+Node 版本范围为 `^22.22.2 || >=24.0.0`。推荐使用 `.node-version` 指定的版本。根清单指定 pnpm 11.7.0，接受 pnpm 11.x。依赖锁定的 TypeScript 语言服务器要求至少 22.22.2，Vitest 不接受 Node 23。版本范围由本地锁文件和 `.npmrc` 的严格引擎检查推导，不能据此声称每个最低版本都已经过真机验证。离线发布练习在 `scripts/eval/release-workflow.ts` 保留了 `e29cf95` 的旧清单条件，供重演当时的声明差异。
+
+Windows 上的受保护命令执行依赖目前仅在 macOS 提供的系统隔离后端。即使选择完全访问，正式服务也会拒绝缺少后端的受保护命令。Windows 本地存储需要支持访问控制列表的文件系统与系统 Windows PowerShell。受信任 Hook 还需要 Git for Windows 和直装 CPython。需要手动指定解释器时，在启动进程前分别设置 `HELMHARNESS_SHELL_PYTHON` 与 `HELMHARNESS_PYTHON` 指向工作区外的可信 `python.exe`。不要只写入项目 `.env`。文档模块必须能由隔离模式导入。运行链接相关测试还需具备创建符号链接的权限。
 
 ## 安装、构建与检查
 

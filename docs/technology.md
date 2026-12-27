@@ -2,7 +2,7 @@
 
 ## v0.5.0 正式采用（2026-12-15 统一工作区与架构升级）
 
-当前工程采用统一 pnpm 11.7 四包工作区（`packages/contracts`、`packages/runtime`、`apps/server`、`apps/web`），兼容 Node 22.18+（已验证 Node 24/26 LTS），使用 TypeScript 6.0.3、Fastify 5、Zod 4、better-sqlite3 13 与 OpenAI Node SDK 7.68（聚焦 DeepSeek 原生协议）；内核使用 Vitest，服务端使用 Node test，浏览器验收使用本机 Chrome + Playwright 1.65.1。
+当前工程采用统一 pnpm 11.7 四包工作区（`packages/contracts`、`packages/runtime`、`apps/server`、`apps/web`），Node 声明范围为 `^22.22.2 || >=24.0.0`，使用 TypeScript 6.0.3、Fastify 5、Zod 4、better-sqlite3 13 与 OpenAI Node SDK 7.68（聚焦 DeepSeek 原生协议）；内核使用 Vitest，服务端使用 Node test，浏览器验收使用本机 Chrome + Playwright 1.65.1。
 
 - **共享契约层（`@helmharness/contracts`）**：单一真相源承载四档权限、审批动作、模型定价与协议 Schema，消除前后端手工类型漂移。
 - **安全与时空基础设施**：macOS Keychain 凭据存储、内容寻址 `BlobStore`、Shadow-Git 裸仓工作区快照、QuickJS WASM 沙箱（56 MiB / 事件驱动唤醒 / 安全 OOM 释放）。
