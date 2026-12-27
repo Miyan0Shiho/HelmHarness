@@ -45,6 +45,7 @@ function paint() {
 const json = (data: unknown) => Response.json(data);
 const overrides = new Map<string, () => Response | Promise<Response>>();
 const requests: string[] = [];
+const payloads = new Map<string, unknown>();
 
 function hold(key: string) {
   const gate = Promise.withResolvers<Response>();
@@ -70,6 +71,7 @@ beforeEach(t => {
   install('fetch', async (path: string, init: RequestInit) => {
     const key = init.method + ' ' + path;
     requests.push(key);
+    if (typeof init.body === 'string') payloads.set(key, JSON.parse(init.body));
     const override = overrides.get(key);
     if (override) return override();
     if (path === '/api/sessions') return json([snapshot('A').session, snapshot('B').session]);
@@ -92,6 +94,7 @@ afterEach(async () => {
   requests.length = sources.length = 0;
   frames.clear();
   overrides.clear();
+  payloads.clear();
 });
 
 test('a prompt acknowledgement starts the run when it precedes the event stream', async () => {
@@ -346,6 +349,26 @@ test('a completed branch operation cannot steal navigation from a later user cho
   reply(json({ session: snapshot('branch').session }));
   await pending;
   assert.equal(state().activeSessionId, 'B');
+});
+
+test('the stop action only names the rendered activity and does not change session after navigation', async () => {
+  await state().selectSession('A');
+  const source = sources.at(-1)!;
+  const previous = { kind: 'compaction' as const, compactionId: 'compact-before-run' };
+  source.record(1, { type: 'run.status', status: 'running' });
+  const active = state().activity;
+  assert.equal(active.kind, 'run');
+  const path = 'POST /api/sessions/A/cancel';
+  const release = hold(path);
+  const pending = state().stopActive('A', previous);
+  assert.deepEqual(payloads.get(path), { target: previous });
+  await state().selectSession('B');
+  requests.length = 0;
+  release(json({ ok: true }));
+  await pending;
+  await state().stopActive('A', active);
+  await state().stopActive('B', { kind: 'idle' });
+  assert.deepEqual(requests, []);
 });
 
 test('approval and question actions left over from another session cannot send a POST', async () => {

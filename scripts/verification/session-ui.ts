@@ -14,15 +14,23 @@ const other = join(temp, 'other');
 const controlledFile = join(workspace, 'approved.txt');
 let calls = 0;
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 const provider: Provider = {
   id: 'controlled-session-sync',
   async *stream(request) {
     calls++;
     const last = request.messages.at(-1);
     const prompt = last?.role === 'user' ? last.content : '';
-    const tool = prompt === 'write' ? {
+    const tool = prompt === 'write' || prompt === 'pending' ? {
       id: 'write-' + calls, name: 'write_file',
-      argumentsJson: JSON.stringify({ path: 'approved.txt', content: 'explicit approval only\n' }),
+      argumentsJson: JSON.stringify({
+        path: prompt === 'write' ? 'approved.txt' : 'blocked.txt', content: 'explicit approval only\n',
+      }),
     } : prompt === 'question' ? {
       id: 'ask-' + calls, name: 'ask_user',
       argumentsJson: JSON.stringify({ questions: [{
@@ -77,6 +85,7 @@ try {
       const idle = page.locator('[data-composer-mode="prompt"]');
       const select = async (session: typeof a) => {
         await page.locator('[data-session-item="' + session.sessionId + '"] button').first().click();
+        assert.ok(session.title);
         await page.waitForFunction(title => document.title.startsWith(title), session.title);
         await composer.waitFor();
       };
@@ -120,6 +129,41 @@ try {
       assert.equal(readFileSync(controlledFile, 'utf8'), 'explicit approval only\n');
       checks.push('approval-isolated-from-composer');
 
+      // Hold a browser stop until a second client has cancelled the old run and
+      // the new run is already waiting for an independent approval.
+      await submit('pending');
+      await approval.waitFor();
+      const previousApproval = await approval.getAttribute('data-approval-id');
+      const previousActivity = (await app.service.getSession({ sessionId: a.sessionId })).activity;
+      assert.ok(previousActivity.kind === 'run');
+      const cancelUrl = origin + '/api/sessions/' + a.sessionId + '/cancel';
+      const stop = page.locator('[data-composer-stop]');
+      const releaseStop = deferred();
+      await page.route(cancelUrl, async route => {
+        await releaseStop.promise;
+        await route.continue();
+      }, { times: 1 });
+      const sentStop = page.waitForRequest(cancelUrl);
+      const delayed = page.waitForResponse(cancelUrl);
+      try {
+        await stop.click();
+        const request = await sentStop;
+        assert.deepEqual(request.postDataJSON(), { target: { kind: 'run', runId: previousActivity.run.runId } });
+        await app.service.cancel({ sessionId: a.sessionId });
+        await idle.waitFor();
+        await app.service.submit({ sessionId: a.sessionId, requestId: 'other-client', text: 'pending' });
+        await approval.waitFor();
+        assert.notEqual(await approval.getAttribute('data-approval-id'), previousApproval);
+      } finally { releaseStop.resolve(); }
+      assert.equal((await delayed).status(), 409);
+      await page.getByText('目标已结束或更换', { exact: false }).waitFor();
+      assert.equal((await app.service.getSession({ sessionId: a.sessionId })).approvals.length, 1);
+      await stop.click();
+      await idle.waitFor();
+      assert.equal((await app.service.getSession({ sessionId: a.sessionId })).approvals.length, 0);
+      assert.ok(!existsSync(join(workspace, 'blocked.txt')));
+      checks.push('stale-stop-and-current-approval');
+
       await submit('question');
       const option = page.locator('[data-question-option="scope:0"]');
       await option.waitFor();
@@ -140,7 +184,7 @@ try {
       for (const switchSession of [false, true]) {
         const prompt = switchSession ? 'switch' : 'same';
         const next = '保留草稿 ' + prompt;
-        const gate = Promise.withResolvers<void>();
+        const gate = deferred();
         const endpoint = origin + '/api/sessions/' + a.sessionId + '/messages';
         await page.route(endpoint, async route => {
           const response = await route.fetch();

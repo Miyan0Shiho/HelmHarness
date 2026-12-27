@@ -179,7 +179,7 @@ interface SessionsState {
   deleteTargetSession: (sessionId: string) => Promise<void>;
   sendPrompt: (text: string, options?: { skills?: readonly string[]; attachments?: readonly string[] }) => Promise<void>;
   sendSteer: (text: string, skills?: readonly string[]) => Promise<void>;
-  stopActive: () => Promise<void>;
+  stopActive: (sessionId: string | null, activity: SessionActivity) => Promise<void>;
   triggerCompaction: () => Promise<void>;
   setPermissionMode: (mode: PermissionMode) => Promise<void>;
   removePermissionRule: (ruleId: string) => Promise<void>;
@@ -958,12 +958,17 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       set({ steerNotice: '已接收纠正要求，当前步骤完成后立即应用。' });
     },
 
-    async stopActive() {
-      const id = get().activeSessionId;
-      if (!id) return;
+    async stopActive(id, rendered) {
+      if (!id || get().activeSessionId !== id || rendered.kind === 'idle') return;
       const current = watchSelection(id);
-      await cancelSession(id);
-      if (current()) await get().refreshActiveSession();
+      const target = rendered.kind === 'run'
+        ? { kind: 'run' as const, runId: rendered.run.runId }
+        : { kind: 'compaction' as const, compactionId: rendered.compactionId };
+      try {
+        await cancelSession(id, target);
+      } finally {
+        if (current()) await get().refreshActiveSession();
+      }
     },
 
     async triggerCompaction() {

@@ -60,7 +60,12 @@ const CreateGoalBody = z.object({
 }).strict();
 const EventCursor = z.coerce.number().int().nonnegative();
 const Cursor = z.object({ after: EventCursor.optional() });
-const Empty = z.object({}).strict();
+const Cancel = z.object({
+  target: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('run'), runId: Id }).strict(),
+    z.object({ kind: z.literal('compaction'), compactionId: Id }).strict(),
+  ]).optional(),
+}).strict();
 const Steer = Submit.extend({ runId: Id }).strict();
 const Fork = z.object({ title: z.string().max(200).optional(), messageCount: z.number().int().nonnegative().optional(), worktree: z.boolean().optional() }).strict();
 const RewindBody = z.object({
@@ -531,8 +536,10 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     target: z.object({ target: ReviewTargetSchema }).strict().parse(request.body).target,
   }));
   app.post('/api/sessions/:id/cancel', async request => {
-    Empty.parse(request.body ?? {});
-    await service.cancel({ sessionId: SessionParams.parse(request.params).id });
+    const { target } = Cancel.parse(request.body ?? {});
+    await service.cancel({
+      sessionId: SessionParams.parse(request.params).id, ...(target ? { target } : {}),
+    });
     return { ok: true };
   });
   app.post('/api/sessions/:id/compact', async request => service.compact({

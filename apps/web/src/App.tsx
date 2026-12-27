@@ -430,7 +430,7 @@ export function App() {
                     lastBudget={lastBudget}
                     onSend={sendPrompt}
                     onSteer={sendSteer}
-                    onStop={stopActive}
+                    onStop={() => stopActive(activeSessionId, activity)}
                     onCompact={triggerCompaction}
                     onForkQuick={() => setForkOpen(true)}
                     onReviewQuick={() => setReviewOpen(true)}
