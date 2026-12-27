@@ -221,7 +221,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const mcp = new McpManagement({
     store: new McpConfigStore({ dataDir: options.dataDir }),
     sessionExists: async id => (await store.getSession(id)) !== null,
-    isSessionIdle: async id => (await store.loadSession(id)).activeRun === null && entries.get(id)?.compaction == null,
+    isSessionIdle: async id => statusFor(id).activeRun === null && entries.get(id)?.compaction == null,
   });
   const memory = new MemoryManager({
     dataDir: options.dataDir,
@@ -252,7 +252,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         return (await store.loadSession(id)).messages;
       },
       async isActive(id) {
-        return (await store.loadSession(id)).activeRun !== null || entries.get(id)?.compaction != null;
+        return statusFor(id).activeRun !== null || entries.get(id)?.compaction != null;
       },
     },
     getModel() {
@@ -306,6 +306,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const record = await store.getSession(sessionId);
     if (record === null) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
     return record;
+  }
+  function statusFor(id: string) {
+    const snapshot = store.sessionStatus(id);
+    if (!snapshot) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+    return snapshot;
   }
   async function locked<T>(id: string, operation: () => Promise<T>): Promise<T> {
     ensureOpen();
@@ -486,9 +491,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const record = await session(id);
     const existing = entries.get(id);
     if (existing !== undefined) {
-      const snapshot = await store.loadSession(id);
       // Never change provider/key or execution ownership underneath an active operation.
-      if (existing.revision === revision || snapshot.activeRun !== null || existing.compaction !== null) return existing;
+      if (existing.revision === revision || existing.compaction !== null || statusFor(id).activeRun !== null) return existing;
       await existing.runtime.close();
       existing.unsubscribe();
       entries.delete(id);
@@ -578,10 +582,13 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     return entry;
   }
 
-  async function idleSource(sessionId: string) {
-    const source = await session(sessionId);
-    if ((await store.loadSession(sessionId)).activeRun !== null || entries.get(sessionId)?.compaction != null) {
+  function idleSource(sessionId: string, expectedLastSeq?: number) {
+    const { session: source, activeRun, lastSeq } = statusFor(sessionId);
+    if (activeRun !== null || entries.get(sessionId)?.compaction != null) {
       throw new ServiceFailure('SESSION_BUSY', '请先停止当前运行或压缩，再执行回退或分叉。', 409);
+    }
+    if (expectedLastSeq !== undefined && expectedLastSeq !== lastSeq) {
+      throw new ServiceFailure('CHECKPOINT_HISTORY_CHANGED', '会话历史已变化，请刷新并重新确认回退范围。', 409);
     }
     return source;
   }
@@ -679,9 +686,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async deleteSession({ sessionId }) {
       return admitted(() => locked(sessionId, async () => {
-        const record = await session(sessionId);
-        const snapshot = await store.loadSession(sessionId);
-        if (snapshot.activeRun !== null || entries.get(sessionId)?.compaction != null) {
+        const { session: record, activeRun } = statusFor(sessionId);
+        if (activeRun !== null || entries.get(sessionId)?.compaction != null) {
           throw new ServiceFailure('SESSION_BUSY', 'Stop the active run or compaction before deleting this session.', 409);
         }
         const entry = entries.get(sessionId);
@@ -1119,13 +1125,13 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async forkSession(input) {
       return admitted(() => locked(input.sessionId, async () => {
-        const source = await idleSource(input.sessionId);
+        const source = idleSource(input.sessionId);
         return (await forkLocked(source, input, () => undefined)).fork;
       }));
     },
     async restoreCheckpoint(input) {
       return admitted(() => locked(input.sessionId, async () => {
-        const source = await idleSource(input.sessionId);
+        const source = idleSource(input.sessionId, input.expectedLastSeq);
         const restore = () => checkpoints.restore({ ...input, cwd: source.cwd });
         if (input.scope === 'file' || input.rewindTo === undefined) return restore();
         const { fork, result } = await forkLocked(source,
@@ -1143,7 +1149,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async rewindSession(input) {
       const { fork: forked } = await admitted(() => locked(input.sessionId, async () => {
-        const source = await idleSource(input.sessionId);
+        const source = idleSource(input.sessionId);
         return forkLocked(source, input, branch => inheritRewindMode(input.sessionId, branch.sessionId));
       }));
       if (input.skills && input.skills.length > 0) {
@@ -1221,8 +1227,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async startReview(input) {
       const record = await locked(input.sessionId, async () => {
-        const source = await session(input.sessionId);
-        if ((await store.loadSession(input.sessionId)).activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
+        const { session: source, activeRun } = statusFor(input.sessionId);
+        if (activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
           throw new ServiceFailure('SESSION_BUSY', 'Wait for the source session to finish before collecting a review snapshot.', 409);
         }
         const snapshot = await collectReview({ cwd: source.cwd, target: input.target,
@@ -1274,7 +1280,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           return;
         }
         const run = expectedRunId === undefined
-          ? (await store.loadSession(sessionId)).activeRun : await store.getRun(expectedRunId);
+          ? statusFor(sessionId).activeRun : await store.getRun(expectedRunId);
         if (run === null || run.sessionId !== sessionId || isTerminalStatus(run.status)) return;
         if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'Run needs recovery after restart.', 409);
         await entry.runtime.cancel(run.runId);

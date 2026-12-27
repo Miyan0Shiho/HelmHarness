@@ -660,14 +660,28 @@ export class SqliteStore implements Store {
     ).get(id);
   }
 
+  /** Active-run checks and restore cursors do not require decoding chat history. */
+  sessionStatus(sessionId: string) {
+    const id = parseInput(IdSchema, 'sessionStatus', sessionId);
+    return this.#readTransaction(() => {
+      const session = this.#sessionRow(id);
+      if (!session) return null;
+      return { session: sessionRecord(session), activeRun: this.#activeRun(id), lastSeq: this.#lastEventSeq(id) };
+    });
+  }
+
   #snapshot(session: SessionRow, rows: readonly MessageRow[]): SessionSnapshot {
     const messages = rows.map(storedMessage);
     const checkpoint = session.latest_checkpoint_id === null
       ? null : this.#loadCheckpoint(session.latest_checkpoint_id, session.session_id);
+    return { sessionId: session.session_id, messages, checkpoint, activeRun: this.#activeRun(session.session_id) };
+  }
+
+  #activeRun(sessionId: string): RunRecord | null {
     const active = this.#db.prepare<[string], RunRow>(
       "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC LIMIT 1",
-    ).get(session.session_id);
-    return { sessionId: session.session_id, messages, checkpoint, activeRun: active === undefined ? null : storedRun(active) };
+    ).get(sessionId);
+    return active === undefined ? null : storedRun(active);
   }
 
   async reserveRun(input: ReserveRunInput): Promise<ReserveRunResult> {

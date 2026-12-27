@@ -159,6 +159,8 @@ export interface RewindSessionResult {
 export type RestoreCheckpointInput = {
   readonly sessionId: string;
   readonly checkpointId: string;
+  /** History cursor shown with the restore preview. Force only overrides file conflicts. */
+  readonly expectedLastSeq?: number;
   readonly force?: boolean;
 } & (
   | { readonly scope: 'file'; readonly path: string }

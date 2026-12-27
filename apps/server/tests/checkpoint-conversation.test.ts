@@ -64,6 +64,42 @@ async function setup(t: TestContext) {
   return { restore, state, dataDir, store, sessionId, service, path, notifications };
 }
 
+test('delayed restore cannot apply activity added after confirmation, even with force', async t => {
+  const { restore, state, sessionId, store, service } = await setup(t);
+  const expectedLastSeq = (await service.getSession({ sessionId })).lastSeq;
+  await store.reserveRun({ sessionId, requestId: 'later', runId: 'later', at: 6 });
+  await store.appendEvent({ sessionId, runId: 'later', id: 'late-prompt', type: 'message.user', at: 7,
+    message: { role: 'user', content: 'another task' } });
+  await store.appendEvent({ sessionId, runId: 'later', id: 'late-status', type: 'run.status', at: 8,
+    status: 'completed', reason: null, error: null, finishReason: 'stop' });
+  const before = await state();
+  for (const options of [{ messageCount: 0 }, { rewindConversation: false }]) {
+    const result = await restore({ ...options, expectedLastSeq, force: true });
+    assert.equal(result.statusCode, 409, result.body);
+    assert.equal(result.json().error.code, 'CHECKPOINT_HISTORY_CHANGED');
+    assert.deepEqual(await state(), before);
+  }
+  const current = (await service.getSession({ sessionId })).lastSeq;
+  const noHistoryRead = t.mock.method(store, 'loadSession', () => { throw new Error('do not read full history here'); });
+  const result = await restore({ expectedLastSeq: current, messageCount: 0 });
+  assert.equal(result.statusCode, 200, result.body);
+  assert.equal(noHistoryRead.mock.callCount(), 0);
+  assert.equal((await state()).text, 'my original');
+});
+
+test('file restore checks its own displayed cursor before replacing the file', async t => {
+  const { restore, state, sessionId, store } = await setup(t);
+  const current = await store.lastEventSeq(sessionId);
+  const options = { scope: 'file', path: 'file.txt', rewindConversation: undefined };
+  const before = await state();
+  assert.equal((await restore({ ...options, expectedLastSeq: -1 })).statusCode, 400);
+  assert.equal((await restore({ ...options, expectedLastSeq: current - 1 })).statusCode, 409);
+  assert.deepEqual(await state(), before);
+  const result = await restore({ ...options, expectedLastSeq: current });
+  assert.equal(result.statusCode, 200, result.body);
+  assert.equal((await state()).text, 'my original');
+});
+
 for (const messageCount of [undefined, 2, 100]) {
   test('invalid combined rewind leaves all files and session state intact at boundary ' + String(messageCount), async t => {
     const { restore, state } = await setup(t);

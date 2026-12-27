@@ -9,12 +9,14 @@ const RestoreParams = z.object({ id: z.string().min(1).max(256), checkpointId: z
 const RestoreBodySchema = z.discriminatedUnion('scope', [
   z.object({
     scope: z.literal('stage'),
+    expectedLastSeq: z.number().int().nonnegative().optional(),
     force: z.boolean().optional(),
     rewindConversation: z.boolean().optional(),
     messageCount: z.number().int().nonnegative().optional(),
   }).strict(),
   z.object({
     scope: z.literal('file'),
+    expectedLastSeq: z.number().int().nonnegative().optional(),
     path: z.string().min(1).max(4096),
     force: z.boolean().optional(),
   }).strict(),
@@ -50,6 +52,7 @@ export function registerCheckpointRoutes(
     const result = await options.restore({
       sessionId: id,
       checkpointId,
+      ...(body.expectedLastSeq === undefined ? {} : { expectedLastSeq: body.expectedLastSeq }),
       ...(body.scope === 'file' ? { scope: body.scope, path: body.path } : {
         scope: body.scope,
         ...(body.rewindConversation && body.messageCount !== undefined ? { rewindTo: body.messageCount } : {}),
