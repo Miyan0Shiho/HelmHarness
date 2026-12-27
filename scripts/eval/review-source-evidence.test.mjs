@@ -188,6 +188,26 @@ for (const mode of ['network','arguments']) {
   });
 }
 
+test('trace explains a full list without exposing omitted text or changing the delivered excerpt', async t => {
+  const ids = Array.from({length:25},(_,i)=>'Z-'+i);
+  const { report, rows, data, final } = await exercise(t, 'recover','🕒 Scope',false,8,{
+    first:ids.join('\n')+'\nScope PRIOR\nScope CURRENT\n',
+    second:ids.join(' '),
+  });
+  const ev = report.budgets.at(-1).readEvidence;
+  assert.equal(ev.state,'lines');
+  assert.equal(ev.items.length,24);
+  assert.equal(ev.omitted,2);
+  const journal = data.events.filter(e=>e.kind==='journal.link'&&['message.user','message.assistant','tool.finished'].includes(e.fields.type));
+  const at = journal.findLastIndex(e=>e.fields.type==='message.user');
+  assert.deepEqual(ev.skipped,[{mode:'lines',reason:'remaining_lines',groups:2,explicit:1,needed:2,remaining:0,
+    user:{query:at,queryStart:3,termChars:5}}]);
+  assert.doesNotMatch(JSON.stringify(ev),/Scope|PRIOR|CURRENT|Z-\d|init\.txt/);
+  assert.doesNotMatch(final.body.messages.at(-1).content,/Scope|PRIOR|CURRENT|remaining_lines/);
+  const v = localSourceEvidence(rows,report,data.events);
+  assert.equal(v.requests.at(-1).items.filter(h=>h.lineMatches&&h.queryMatches).length,24);
+});
+
 test('an oversized implicit expansion records counts without exposing the discarded words', async t => {
   const { report, rows, data, final } = await exercise(t, 'recover', undefined, false, 8, {
     first: 'SharedField other\n'.repeat(24) + 'SharedField W-712 blocked\n',

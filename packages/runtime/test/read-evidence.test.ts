@@ -211,6 +211,60 @@ describe('authorized history lookup after compaction', () => {
     expect(r.items.map(h=>h.query)).toEqual([visible-1,visible-1]);
   });
 
+  it('explains both hard limits without adding different passes or exposing omitted material', () => {
+    const w = create();
+    w.append('previous', 'A-11\n'.repeat(19) + 'B-22\n'.repeat(12) + 'B-22 C-33\n' + 'C-33\n'.repeat(12));
+    const at = w.user('A-11 B-22 C-33');
+    w.append('carrier','New request');
+    const r = recallEvidence(w.input(at))!;
+    expect(r).toMatchObject({state:'no_room', omitted:2, items:[]});
+    for (const mode of ['lines','locations']) {
+      expect(r.skipped?.filter(s=>s.mode===mode)).toEqual(expect.arrayContaining([
+        {mode,reason:'term_limit',groups:1,explicit:1,needed:17,remaining:16,user:{query:at,queryStart:0,termChars:4}},
+        {mode,reason:'group_limit',groups:1,explicit:1,needed:25,remaining:24,user:{query:at,queryStart:5,termChars:4}},
+      ]));
+    }
+    expect(JSON.stringify(r.skipped)).not.toMatch(/previous|A-11|B-22|C-33|carrier/);
+    expect(recallEvidence(w.input(at,{blocked:true}))?.skipped).toBeUndefined();
+    w.known.delete('previous');
+    expect(recallEvidence(w.input(at))?.skipped).toBeUndefined();
+  });
+
+  it('separates an overlong excerpt from the result of trying coordinates', () => {
+    const w = create();
+    w.append('prior','X-77 '+'x'.repeat(508));
+    const at = w.user('𝕏 X-77');
+    w.append('carrier','unrelated');
+    const r = recallEvidence(w.input(at))!;
+    expect(r).toMatchObject({state:'locations',omitted:0});
+    expect(r.skipped).toEqual([{mode:'lines',reason:'line_length',groups:1,explicit:1,needed:513,remaining:512,
+      user:{query:at,queryStart:3,termChars:4}}]);
+    const small = recallEvidence(w.input(at,{room:0}))!;
+    expect(small).toMatchObject({state:'no_room',omitted:1,items:[]});
+    expect(small.skipped).toEqual([...r.skipped!,{mode:'locations',reason:'token_budget',groups:1,explicit:1,
+      needed:r.tokens,remaining:0,user:{query:at,queryStart:3,termChars:4}}]);
+  });
+
+  it('counts full groups after the row slots fill and keeps an explicit sample even if ranked below a file term', () => {
+    const w = create();
+    const ids = Array.from({length:25},(_,i)=>'T-'+i);
+    w.append('history',ids.join('\n')+'\nPolicy pending\nPolicy completed');
+    const at = w.user('𝕏 Policy');
+    w.append('visible',ids.join(' '));
+    const r = recallEvidence(w.input(at))!;
+    expect(r.items).toHaveLength(24);
+    expect(r.state).toBe('lines');
+    expect(r.omitted).toBe(2);
+    expect(r.tokens).toBeLessThan(r.room);
+    expect(r.skipped).toEqual([{mode:'lines',reason:'remaining_lines',groups:2,explicit:1,needed:2,remaining:0,
+      user:{query:at,queryStart:3,termChars:6}}]);
+    const small = recallEvidence(w.input(at,{room:0}))!;
+    expect(small.omitted).toBe(26);
+    expect(small.skipped?.map(s=>[s.mode,s.reason,s.groups,s.explicit,s.user?.query])).toEqual([
+      ['lines','token_budget',26,1,at],['locations','token_budget',26,1,at],
+    ]);
+  });
+
   it('keeps unrelated matches separate when the only link occurs inside one hidden document', () => {
     const w = create();
     w.append('old.txt','A-11 first\n'.repeat(16));

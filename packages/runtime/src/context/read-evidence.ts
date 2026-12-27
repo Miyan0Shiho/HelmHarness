@@ -23,11 +23,24 @@ interface Hit {
   readonly termChars: number;
 }
 
+type SkipReason = 'term_limit' | 'group_limit' | 'line_length' | 'remaining_lines' | 'token_budget';
+interface SkippedGroup {
+  readonly mode: 'lines' | 'locations';
+  readonly reason: SkipReason;
+  groups: number;
+  explicit: number;
+  needed: number;
+  remaining: number;
+  user?: { query: number; queryStart: number; termChars: number };
+}
+
 export interface Recall {
   readonly state: 'notice' | 'locations' | 'lines' | 'no_room' | 'no_match' | 'withheld';
   readonly tokens: number;
   readonly room: number;
   readonly omitted: number;
+  /** Counts for each attempted pass. No rejected file, row or query text. */
+  readonly skipped?: readonly SkippedGroup[];
   readonly narrowed?: { readonly groups: number; readonly implicitTerms: number };
   readonly items: readonly Hit[];
   readonly guide?: string;
@@ -240,7 +253,7 @@ function matches(query: readonly Query[], sources: readonly SourceText[], visibl
   }
   const rank = (a: { q: Query; hits: Hit[] }, b: { q: Query; hits: Hit[] }) =>
     b.q.priority - a.q.priority || a.hits.length - b.hits.length;
-  const groups: { q: Query; hits: Hit[]; oversized: boolean }[] = [];
+  const groups: { q: Query; hits: Hit[]; oversized: boolean; explicit: Query | undefined }[] = [];
   const narrowed = { groups: 0, implicitTerms: 0 };
 
   // Follow all intersections even after the hit cap. A shared column
@@ -276,7 +289,8 @@ function matches(query: readonly Query[], sources: readonly SourceText[], visibl
           continue;
         }
       }
-      groups.push({ q: ranked[0]!.q, hits: [...lines.values()], oversized });
+      groups.push({ q: ranked[0]!.q, hits: [...lines.values()], oversized,
+        explicit: ranked.find(v => v.q.at === start)?.q });
     }
   }
   collect(byTerm.keys());
@@ -315,12 +329,14 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
   const { groups, ...selection } = sources.length
     ? matches(queries(request.content, start, sources, evidence?.phrases !== false, visible), sources, visible, start)
     : { groups: [] };
+  const skipped: SkippedGroup[] = [];
+  const details = () => skipped.length ? { ...selection, skipped } : selection;
   const fallback = (omitted: number): Recall | undefined => {
     const note = warn && history.slice(Math.max(0, visible - 2048), visible).some(m => m.role === 'tool');
     if (!note && !evidence) return;
-    if (note && cost(warning) <= room) return { ...selection, state: 'notice', tokens: cost(warning), room,
+    if (note && cost(warning) <= room) return { ...details(), state: 'notice', tokens: cost(warning), room,
       omitted, items: [], guide: warning };
-    return { ...selection, state: note || omitted ? 'no_room' : 'no_match', tokens: 0, room, items: [], omitted };
+    return { ...details(), state: note || omitted ? 'no_room' : 'no_match', tokens: 0, room, items: [], omitted };
   };
   if (!groups.length) return fallback(0);
 
@@ -331,28 +347,53 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
   for (const full of carrier ? [true, false] : [false]) {
     const selected = new Map<string, Hit>();
     let omitted = 0, text = '', tokens = 0;
-    for (const { hits, oversized } of groups) {
+    const mode = full ? 'lines' : 'locations';
+    // One record per cause per pass. Keep one numerical witness,
+    // preferring a group matching an explicit term in this user turn.
+    function skip(reason: SkipReason, needed: number, remaining: number, explicit?: Query) {
+      omitted++;
+      let entry = skipped.find(s => s.mode === mode && s.reason === reason);
+      if (!entry) {
+        entry = { mode, reason, groups: 0, explicit: 0, needed, remaining };
+        skipped.push(entry);
+      }
+      entry.groups++;
+      if (!explicit) return;
+      entry.explicit++;
+      if (entry.explicit === 1) {
+        entry.needed = needed;
+        entry.remaining = remaining;
+        entry.user = { query: start, queryStart: explicit.start, termChars: explicit.term.length };
+      }
+    }
+    for (const { hits, oversized, explicit } of groups) {
       // Add every matching line for a key together. Never choose a winner
       // by comparing to the old summary or by picking only the latest row.
-      if (oversized || hits.length > maxLines || (full && hits.some(h => h.text.length > 512))) { omitted++; continue; }
+      if (oversized) { skip('term_limit', maxPerTerm + 1, maxPerTerm, explicit); continue; }
+      if (hits.length > maxLines) { skip('group_limit', hits.length, maxLines, explicit); continue; }
+      const long = full && hits.find(h => h.text.length > 512);
+      if (long) { skip('line_length', long.text.length, 512, explicit); continue; }
       const next = new Map(selected);
       for (const h of hits) {
         const id = h.position + '/' + h.line;
         if (!next.has(id)) next.set(id, h);
       }
-      if (next.size > maxLines) { omitted++; continue; }
+      if (next.size > maxLines) {
+        skip('remaining_lines', next.size - selected.size, maxLines - selected.size, explicit);
+        continue;
+      }
       if (next.size === selected.size) continue;
       const candidate = (full ? lineIntro : locationIntro) + [...next.values()].map(h => row(h, full)).join('\n');
       const price = full && original
         ? estimateTokens(original.content + candidate) - estimateTokens(original.content)
         : cost(candidate);
-      if (price > room) { omitted++; continue; }
+      if (price > room) { skip('token_budget', price, room, explicit); continue; }
       text = candidate;
       tokens = price;
       for (const [id, item] of next) selected.set(id, item);
     }
     if (!selected.size) continue;
-    const chosen = { ...selection, items: [...selected.values()], room, tokens, omitted };
+    const chosen = { ...details(), items: [...selected.values()], room, tokens, omitted };
     if (!full) return { ...chosen, state: 'locations', guide: text };
     if (carrier && original?.role === 'tool') return { ...chosen, state: 'lines',
       anchor: { position: carrier.position, original, projected: { ...original, content: original.content + text } } };

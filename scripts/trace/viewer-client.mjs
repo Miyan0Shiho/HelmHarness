@@ -831,6 +831,45 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     }
     return checkedSources;
   }
+  function skipView(v, q) {
+    if (v.skipped == null) return null;
+    const reasons = new Map([
+      ['term_limit', ['单词命中过多', '行']], ['group_limit', ['整组超过上限', '行']],
+      ['line_length', ['原行过长', '个 UTF-16 单元']], ['remaining_lines', ['剩余行数不够', '行']],
+      ['token_budget', ['整段附注超预算', '估算 Token']],
+    ]);
+    const valid = n => Number.isSafeInteger(n) && n >= 0;
+    const invalid = () => p('略过原因与记录不符，无法核对分项。');
+    if (!Array.isArray(v.skipped) || !v.skipped.length || v.skipped.length > 9) return invalid();
+    const seen = new Set(), lines = [];
+    const final = v.state === 'lines' ? 'lines' : 'locations';
+    let omitted = 0;
+    for (const s of v.skipped) {
+      if (!s || !reasons.has(s.reason) || !['lines','locations'].includes(s.mode)
+          || (s.mode === 'locations' && (final === 'lines' || s.reason === 'line_length'))
+          || !valid(s.groups) || !s.groups || !valid(s.explicit) || s.explicit > s.groups
+          || !valid(s.needed) || !valid(s.remaining) || s.needed <= s.remaining
+          || seen.has(s.mode + s.reason)) return invalid();
+      seen.add(s.mode + s.reason);
+      if (s.mode === final) omitted += s.groups;
+      const u = s.user;
+      if (Boolean(s.explicit) !== Boolean(u) || (u && (!valid(u.query) || !valid(u.queryStart)
+          || !valid(u.termChars) || u.termChars < 3 || u.termChars > 64 || u.queryStart + u.termChars > 8192))) return invalid();
+      const input = u && q.inputs.find(m => m.history === u.query && m.role === 'user'
+        && ['journal_position','current_user'].includes(m.kind));
+      const [label,unit] = reasons.get(s.reason);
+      lines.push(row(tag(s.mode === 'lines' ? '尝试原行' : '尝试坐标'), label + ' · ' + fmt(s.groups) + ' 组',
+        s.explicit ? tag('含用户词 ' + fmt(s.explicit) + ' 组', 'amber') : null,
+        '示例 ' + (s.reason === 'term_limit' ? '至少 ' : '') + fmt(s.needed) + ' / ' + fmt(s.remaining) + ' ' + unit,
+        u ? row('用户词在历史 ' + fmt(u.query) + '，起点 ' + fmt(u.queryStart) + '，长度 ' + fmt(u.termChars),
+          input ? row('消息 ' + (input.position + 1), link(input.source)) : null) : null));
+    }
+    if (omitted !== v.omitted) return invalid();
+    return details('为什么略过这些匹配', ...lines,
+      p('每组只记首个不满足的条件。示例给出需求量和当时上限，优先列出含用户词的一组。'
+        + '用户位置从零开始，按 UTF-16 计。若退到坐标，两个尝试分开看，不能相加。'
+        + '这里解释附注选择，其他消息或摘要仍可能包含相同信息。'));
+  }
   function evidenceView(b, q) {
     const v = b.readEvidence;
     if (!v) return null;
@@ -844,6 +883,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       slot ? tag('投影第 ' + (slot.position + 1) + ' 条消息') : null,
       v.narrowed ? p('候选超限，收窄 ' + fmt(v.narrowed.groups) + ' 组，移除 ' + fmt(v.narrowed.implicitTerms)
         + ' 个从文件自动扩展的不含数字的词。保留用户词和含数字标识，重新按整组筛选。') : null));
+    const skipped = skipView(v, q);
+    if (skipped) head.append(skipped);
     if (!matches || !frame.local || !privateChecks?.evidence) return head;
     const sources = sourceChecks();
     const blocked = sources.blocked.find(item => item.q === q.q && item.seq === b.seq);

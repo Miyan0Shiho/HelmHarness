@@ -117,6 +117,8 @@ export function noteBudget(
       ...(recall ? { readEvidence: {
         state: recall.state, tokens: recall.tokens, room: recall.room, omitted: recall.omitted,
         ...(recall.narrowed ? { narrowed: { ...recall.narrowed } } : {}),
+        ...(recall.skipped ? { skipped: recall.skipped.map(({ user, ...counts }) =>
+          user ? { ...counts, user: { ...user } } : counts) } : {}),
         items: recall.items.map(h => ({ proposal: h.proposal, receipt: h.position, line: h.line,
           query: h.query, queryStart: h.queryStart, termStart: h.termStart, termChars: h.termChars,
           range: [h.offset, h.offset + h.text.length], version: e.ref(h.text) })),
