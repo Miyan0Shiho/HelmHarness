@@ -58,6 +58,9 @@ export class ServiceGoalHost implements GoalHostPort {
     if (this.#disposed) throw new Error('ServiceGoalHost is disposed.');
     const { run, duplicate } = await this.#service.submit({
       ...input, origin: { kind: 'automation', label: '继续目标' },
+      // No response is not evidence of a failed dispatch. The SDK in the
+      // production service already has its own retries disabled.
+      disableProviderRetries: true,
     });
     const handle = (outcome: Promise<GoalRunOutcome>): GoalRunHandle => ({
       runId: run.runId,

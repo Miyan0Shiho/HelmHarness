@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  createDeepSeekProvider,
   createRuntime,
   type AssistantMessage,
   type Provider,
@@ -78,7 +79,7 @@ async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 
   throw new Error('Timed out waiting for condition.');
 }
 
-async function fixture() {
+async function fixture(providerOverride?: Provider) {
   const directory = mkdtempSync(join(tmpdir(), 'helmharness-goals-runtime-'));
   const dataDir = join(directory, '.data');
   const db = await openHarnessStore({ dataDir });
@@ -88,7 +89,7 @@ async function fixture() {
   const provider = new ScriptedProvider();
   const service = createHarnessService({
     store: db.store, settings, dataDir, defaultWorkspace: directory,
-    providerFactory: () => provider,
+    providerFactory: () => providerOverride ?? provider,
   });
   const goals = GoalStore.open({ dataDir });
   const host = createServiceGoalHost(service);
@@ -282,6 +283,51 @@ test('real runtime bridge: create_goal/get_goal tools execute through the ToolRe
     rmSync(directory, { recursive: true, force: true });
   }
 });
+for (const failure of ['lost headers', 'usage without finish', 'truncated answer'] as const) {
+  test('production goal blocks until explicit resume after ' + failure, async () => {
+    let dispatches = 0;
+    let allowResume = false;
+    const f = await fixture(createDeepSeekProvider({
+      apiKey: 'stub', baseURL: 'https://fixture.invalid/v1', maxRetries: 0,
+      async fetch() {
+        dispatches++;
+        if (!allowResume && failure === 'lost headers') throw new TypeError('Simulated loss before headers');
+        const chunks: unknown[] = [];
+        if (allowResume || failure === 'truncated answer') {
+          chunks.push({ choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] });
+          chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: allowResume ? 'stop' : 'length' }] });
+        }
+        chunks.push({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 23, total_tokens: 123 } });
+        return new Response([...chunks.map(chunk => 'data: ' + JSON.stringify(chunk)), 'data: [DONE]', ''].join('\n\n'),
+          { headers: { 'content-type': 'text/event-stream' } });
+      },
+    }));
+    try {
+      const { sessionId } = await f.service.createSession({});
+      const { goal } = await f.service.createGoal({ sessionId, objective: 'Verify dispatch limits', maxRounds: 2, arm: true });
+      assert.ok(goal);
+      await waitFor(async () => (await f.service.getGoal({ sessionId })).driver?.armed === false);
+      const paused = await f.service.getGoal({ sessionId });
+      assert.equal(paused.driver?.lastAction, 'blocked');
+      assert.equal(paused.goal?.roundsUsed, 1);
+      assert.equal(f.goals.get(sessionId, goal.goalId)?.status, 'blocked');
+      assert.equal(dispatches, 1);
+      const records = await f.service.events({ sessionId });
+      assert.equal(records.some(row => row.event.type === 'provider.retrying'), false);
+      const terminal = records.find(row => row.event.type === 'run.status' && row.event.status === 'failed')?.event;
+      assert.ok(terminal?.type === 'run.status');
+      assert.equal(terminal.error?.code, failure === 'lost headers' ? 'provider_network'
+        : failure === 'usage without finish' ? 'provider_protocol' : 'INCOMPLETE_RESPONSE');
+
+      allowResume = true;
+      await f.service.controlGoal({ sessionId, goalId: goal.goalId, action: 'resume' });
+      await waitFor(async () => (await f.service.getGoal({ sessionId })).driver?.lastAction === 'budget-exhausted');
+      assert.equal(dispatches, 2);
+      assert.equal(f.goals.get(sessionId, goal.goalId)?.roundsUsed, 2);
+    } finally { await f.close(); }
+  });
+}
+
 test('duplicate host submits for the same run share one completion promise', async () => {
   const f = await fixture();
   try {

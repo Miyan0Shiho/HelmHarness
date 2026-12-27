@@ -71,6 +71,7 @@ await compaction.done;
 - **停止与纠正**　`tool.started` 和 `tool.subcall.started` 表示调用意图已落盘。实际执行前还会复查停止、纠正和子调用取消信号。若在此期间失效，保留已有审批决定并写入未执行的错误回执。已进入工具的外部效果仍可能发生。助手消息落盘后、运行提交完成状态前收到停止时，保留消息，运行记为 `cancelled`。
 - **事件**：`message.user`、`message.assistant`、`tool.finished` 是完整历史；`assistant.delta` 仅用于流式展示；`run.status` 终态后迟到结果被丢弃。`message.user.requestId?`、`message.assistant.model?/providerId?` 是可选 journal 身份字段，由 Runtime 发射，旧历史无需这些字段。
 - **宿主消息来源**：可信宿主可在 `submit` 中设置可选 `origin: { kind: 'automation', label }`；Runtime 校验并快照标签，与原始 `content` 一起持久化。标签仅供展示，Provider、token 估算和压缩仍使用完整正文。HTTP/DSH 等外部适配器不能转发调用者提供的来源；旧消息缺少 `origin` 时保持原文。
+- **单次运行的重试限制**。宿主在 `submit` 中指定 `disableProviderRetries: true` 时，本次运行的主答不会由 Runtime 自动重试。限制在提交时固定，不依赖消息来源或请求名，不影响后续普通运行。适配器内部及 SDK 的重试需要宿主另行配置。
 - **Compaction**：完整历史保留在 Store，`compaction.completed` 事件携带检查点；模型可见历史 = 摘要 system message + `cutIndex` 之后的最近消息。摘要失败/为空/未缩小/取消都不替换检查点。
 - **自动上下文预算**：每次 provider 调用前估算投影 + system instructions + tool schemas，并扣除 `reservedOutputTokens` 与 `contextSafetyMarginTokens`。超预算时在同一 run 内自动压缩一次：只在闭合工具边界切分，更新持久 checkpoint 后用 summary + 近期尾部继续；取消 run 会同时中止摘要。无法缩小/摘要失败/压缩后仍超预算时以 `CONTEXT_BUDGET_EXCEEDED` 失败，不会盲发超限请求或无限重试。
 - **摘要请求预算**：manual 与 auto 共用 `summarizeBounded`；前缀滚动为多个摘要请求，每段都按 `instructions + messages` 校验预算。超大单条消息拆为带续段标记的片段，旧 summary 用 omission 标记限幅，最多 64 段；任何中间失败都不写 checkpoint。

@@ -301,6 +301,26 @@ test('busy rejections use bounded backoff and do not consume a round or spin for
   } finally { await f.close(); }
 });
 
+test('only a host-certified pre-dispatch failure can consume a bounded retry', async () => {
+  const f = fixture(5, { maxFailureRetries: 1 });
+  f.host.autoComplete = null;
+  const ref = { sessionId: 'session-a', goalId: f.goal.goalId };
+  const retries: string[] = [];
+  f.driver.subscribe(event => { if (event.type === 'retry-scheduled') retries.push(event.reason); });
+  try {
+    await f.driver.arm(ref);
+    await waitFor(() => f.host.handles.length === 1);
+    const failed = { status: 'failed', error: 'No dispatch', retryableBeforeDispatch: true } as const;
+    f.host.handles[0]!.resolve(failed);
+    await waitFor(() => f.host.handles.length === 2);
+    f.host.handles[1]!.resolve(failed);
+    await waitFor(async () => (await f.driver.report(ref)).lastAction === 'failed');
+    assert.deepEqual(retries, ['run-failed']);
+    assert.equal(f.host.submissions.length, 2);
+    assert.equal((await f.driver.report(ref)).armed, false);
+  } finally { await f.close(); }
+});
+
 test('one continuation round is pending at most once per goal', async () => {
   const f = fixture(5);
   f.host.autoComplete = null;

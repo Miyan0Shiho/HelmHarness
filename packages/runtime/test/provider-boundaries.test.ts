@@ -12,6 +12,28 @@ const write = toolEvents([toolCall('call', 'write', {})]);
 const answer = textEvents('ok').at(-1)!;
 
 describe('provider stream boundaries', () => {
+  it('snapshots a host retry restriction for just one run, independent of the display origin', async () => {
+    const provider = new ScriptedProvider(), store = new MemoryStore();
+    const failure = new ProviderError('provider_network', 'lost response', { retriable: true });
+    const runtime = createRuntime({ store, tools: new ScriptedTools(), provider, config: { maxProviderRetries: 1 } });
+    try {
+      provider.enqueue({ kind: 'error', error: failure });
+      const restricted: typeof input & { disableProviderRetries?: true } = { ...input, disableProviderRetries: true };
+      const pending = runtime.submit(restricted);
+      delete restricted.disableProviderRetries;
+      expect(await (await pending).done).toMatchObject({ status: 'failed', error: { code: 'provider_network' } });
+      expect(provider.requests).toHaveLength(1);
+      expect(store.eventsOfType('provider.retrying')).toHaveLength(0);
+
+      provider.enqueue({ kind: 'error', error: failure });
+      provider.enqueueEvents([answer]);
+      const ordinary = await runtime.submit({ ...input, requestId: 'second', origin: { kind: 'automation', label: 'label only' } });
+      expect((await ordinary.done).status).toBe('completed');
+      expect(provider.requests).toHaveLength(3);
+      expect(store.eventsOfType('provider.retrying')).toMatchObject([{ runId: ordinary.runId, maxAttempts: 1 }]);
+    } finally { await runtime.close(); }
+  });
+
   it('rebuilds the request when a correction supersedes retry backoff', async () => {
     const provider = new ScriptedProvider();
     provider.enqueue({ kind: 'error', error: new ProviderError('provider_network', 'lost', { retriable: true }) });

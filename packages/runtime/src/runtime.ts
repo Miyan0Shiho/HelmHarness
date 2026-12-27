@@ -152,6 +152,8 @@ export interface SubmitInput {
   readonly text: string;
   /** Trusted host metadata; external transports must not forward caller-supplied origins. */
   readonly origin?: UserMessageOrigin;
+  /** A host may suppress Runtime retries for one run. This does not configure the provider's SDK. */
+  readonly disableProviderRetries?: true;
   /** Optional multimodal blocks (images/resources) attached to the user message. */
   readonly contentBlocks?: readonly ToolContentBlock[] | undefined;
 }
@@ -241,6 +243,7 @@ interface PendingApproval {
 
 interface ActiveRun {
   readonly external: ExternalWaits;
+  readonly maxProviderRetries: number;
   unclosedToolGroup?: boolean;
   unresolvedSteering?: boolean;
   readonly initialPrompt: Deferred<boolean>;
@@ -420,6 +423,7 @@ export class AgentRuntime {
     requireNonEmpty(input.sessionId, 'sessionId');
     requireNonEmpty(input.requestId, 'requestId');
     requireNonEmpty(input.text, 'text');
+    const maxProviderRetries = input.disableProviderRetries ? 0 : this.config.maxProviderRetries;
     const parsedOrigin = input.origin === undefined ? undefined : UserMessageOriginSchema.safeParse(input.origin);
     if (parsedOrigin !== undefined && !parsedOrigin.success) {
       throw new RuntimeError('INVALID_INPUT', 'Message origin must have a bounded automation label.');
@@ -521,7 +525,7 @@ export class AgentRuntime {
         };
       }
 
-      const run = this.createActiveRun(reservation.run);
+      const run = this.createActiveRun(reservation.run, maxProviderRetries);
       // A reservation can commit while close is waiting. Retain its identity
       // and user message, then close it without starting any external work.
       if (this.closed) {
@@ -786,10 +790,11 @@ export class AgentRuntime {
   // -------------------------------------------------------------------------
   // Run lifecycle
 
-  private createActiveRun(record: RunRecord): ActiveRun {
+  private createActiveRun(record: RunRecord, maxProviderRetries: number): ActiveRun {
     const deferred = createDeferred<RunOutcome>();
     return {
       external: new ExternalWaits(),
+      maxProviderRetries,
       initialPrompt: createDeferred<boolean>(),
       runId: record.runId,
       sessionId: record.sessionId,
@@ -1542,7 +1547,7 @@ export class AgentRuntime {
         const canRetry = !telemetry.scoped && !telemetry.reportOnly && !responseStarted
           && !run.stopRequested
           && !run.abort.signal.aborted
-          && attempt < this.config.maxProviderRetries
+          && attempt < run.maxProviderRetries
           && error instanceof ProviderError
           && error.retriable;
         if (canRetry) {
@@ -1554,7 +1559,7 @@ export class AgentRuntime {
             ...this.runEventBase(run),
             type: 'provider.retrying',
             attempt: attempt + 1,
-            maxAttempts: this.config.maxProviderRetries,
+            maxAttempts: run.maxProviderRetries,
             delayMs,
             reason: error.message,
           });

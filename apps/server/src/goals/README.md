@@ -82,8 +82,17 @@ goal active with no rounds remaining.
 - `armed` is process-local. Every process starts disarmed; `arm`/`resume`
   activates continuation again. Pause/stop increment an epoch before
   cancelling, so a late terminal event cannot restart a round.
-- Busy or failed runs use bounded backoff. A cancelled or interrupted run is
-  not retried automatically; an explicit resume is required.
+- A busy rejection before admission backs off without consuming a round.
+  A trusted adapter may mark a failed round `retryableBeforeDispatch: true`
+  only when it knows there was no provider dispatch or other effect. Such
+  retries use bounded backoff and each admitted round consumes budget.
+- The production service disables Runtime retries for each continuation via
+  `disableProviderRetries: true`. Its default SDK also has retries disabled.
+  A failed continuation blocks the active goal until explicit resume, even
+  if no response headers arrived or the stream only supplied provisional
+  usage. Check the failed run and usage first. The block does not imply a
+  charge or a refund. A cancellation or interruption also disarms the driver.
+  A custom provider's internal retry behavior remains its own responsibility.
 - Budget exhaustion disarms and reports `budget-exhausted` while leaving the
   goal `active`; it is not completion.
 
