@@ -26,7 +26,7 @@ function errnoCode(error: unknown): string | null {
 /** Reject network/device paths before the first filesystem lookup. Win32
  * also accepts stream suffixes and trims trailing dots/spaces on ordinary
  * paths. Neither can safely participate in lexical permission checks. */
-function assertWindowsPath(input: string): void {
+export function assertWindowsPath(input: string): void {
   if (/^[\\/]{2}/u.test(input)) {
     throw new ToolInputError('Network and device paths are not supported.', ['path']);
   }

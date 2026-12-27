@@ -60,6 +60,8 @@ export interface EvalComparisonResult {
 
 export interface EvalReport {
   readonly schemaVersion: 1;
+  /** Missing on archived fixtures that predate the stricter receipt checks. */
+  readonly suiteRevision: 2;
   readonly generatedAt: string;
   readonly gitCommit: string;
   readonly version: string;

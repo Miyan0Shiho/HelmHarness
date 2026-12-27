@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isNativeError } from 'node:util/types';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   ApprovalResolutionBodySchema, DEEPSEEK_MODELS, UpdateSessionPermissionBodySchema,
   findDeepSeekModelSpec, getApprovalRuleScope, type TraceBundle, type TraceQuery,
@@ -593,6 +593,24 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     return source;
   }
 
+  const retiring = new Set<string>();
+  const contains = (root: string, cwd: string): boolean => {
+    const path = relative(root, cwd);
+    return !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep);
+  };
+  // A fork need not have its own checkout. Check even idle sessions and
+  // nested workspaces without paging. Registration is synchronous until
+  // SQLite inserts the session, so the fence covers the entire Git operation.
+  async function retireUnusedCheckout(cwd: string): Promise<void> {
+    const managed = (await worktrees.list()).find(wt => relative(wt.path, cwd) === '');
+    if (!managed || retiring.has(managed.path)) return;
+    const workspaces = [defaultWorkspace, resolve(options.dataDir), ...store.sessionWorkspaces()];
+    if (workspaces.some(path => contains(managed.path, path))) return;
+    retiring.add(managed.path);
+    try { await worktrees.remove(managed.id); }
+    finally { retiring.delete(managed.path); }
+  }
+
   type ForkInput = Parameters<HarnessService['forkSession']>[0];
   /** The caller holds the source lock. Publish only after all synchronous local effects
    * are ready. No new execution is started in this window. */
@@ -619,7 +637,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           throw new ServiceFailure('FORK_CLEANUP_FAILED', '检查未完成的回退分支后再重试。分支 ID 为 ' + sessionId, 500);
         }
       }
-      if (worktree !== null) await worktrees.remove(worktree.id).catch(() => {});
+      if (worktree !== null) await retireUnusedCheckout(worktree.path).catch(() => {});
       try { profiles.delete(sessionId); } catch { /* Preserve the original failure. */ }
       try { permissions.deleteSession(sessionId); } catch { /* A discarded ID cannot grant a new session permissions. */ }
       throw error;
@@ -638,6 +656,35 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   function inheritRewindMode(sourceId: string, forkId: string) {
     const mode = permissions.getPolicy(sourceId).mode;
     if (permissions.getPolicy(forkId).mode !== mode) permissions.setMode(forkId, mode);
+  }
+
+/** Only idempotent, session-scoped local maintenance belongs here. Never
+   * rerun a hook, remove a checkout or dispatch a tool on startup. */
+  function finishSessionCleanup(id: string): void {
+    const pending: string[] = [];
+    const clear = (area: string, operation: () => void) => {
+      try { operation(); } catch { pending.push(area); }
+    };
+    clear('permissions', () => permissions.deleteSession(id));
+    clear('goals', () => { goals.deleteForSession(id); });
+    clear('checkpoints', () => checkpoints.deleteSession(id));
+    clear('files', () => files.deleteSession(id));
+    clear('profile', () => profiles.delete(id));
+    clear('trace', () => {
+      if (!traces.deleteSession(id)) throw new Error('Cannot confirm trace cleanup.');
+    });
+    if (pending.length === 0) clear('receipt', () => store.finishSessionCleanup(id));
+    if (pending.length) {
+      const code = pending.length === 1 && pending[0] === 'trace' ? 'TRACE_PURGE_FAILED'
+        : pending.length === 1 && pending[0] === 'profile' ? 'PROFILE_PURGE_FAILED' : 'SESSION_CLEANUP_INCOMPLETE';
+      throw new ServiceFailure(code,
+        '会话已删除。以下本地数据仍需清理，重试删除或重启服务可再次处理。' + pending.join(', '), 500);
+    }
+  }
+
+  for (const id of store.pendingSessionCleanups()) {
+    try { finishSessionCleanup(id); }
+    catch { process.emitWarning('A deleted session still needs local cleanup.', { code: 'SESSION_CLEANUP_INCOMPLETE' }); }
   }
 
   const service: HarnessService = {
@@ -667,9 +714,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async createSession(input) {
       ensureOpen();
-      const record = await store.createSession({
-        ...input, cwd: workspacePath(input.cwd ?? defaultWorkspace),
-      });
+      const cwd = workspacePath(input.cwd ?? defaultWorkspace);
+      if ([...retiring].some(root => contains(root, cwd))) {
+        throw new ServiceFailure('WORKTREE_REMOVING', 'This managed checkout is being removed.', 409);
+      }
+      const record = await store.createSession({ ...input, cwd });
       diagnostics?.record({ sessionId: record.sessionId }, 'session.opened', (e) => ({
         workspace: e.ref(record.cwd), origin: options.demo ? 'demo' : 'local',
       }));
@@ -686,6 +735,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async deleteSession({ sessionId }) {
       return admitted(() => locked(sessionId, async () => {
+        if (store.pendingSessionCleanups().includes(sessionId)) {
+          finishSessionCleanup(sessionId);
+          return;
+        }
         const { session: record, activeRun } = statusFor(sessionId);
         if (activeRun !== null || entries.get(sessionId)?.compaction != null) {
           throw new ServiceFailure('SESSION_BUSY', 'Stop the active run or compaction before deleting this session.', 409);
@@ -704,18 +757,6 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         await browsers.close(sessionId).catch(() => {});
         await desktops.closeSession(sessionId).catch(() => {});
         questions.cancelSession(sessionId);
-        permissions.deleteSession(sessionId);
-        goals.deleteForSession(sessionId);
-        checkpoints.deleteSession(sessionId);
-        for (const f of files.listFiles(sessionId)) {
-          files.deleteFile(sessionId, f.fileId);
-        }
-        const managedList = await worktrees.list().catch(() => []);
-        const ownedWorktree = managedList.find(wt => resolve(wt.path) === resolve(record.cwd));
-        if (ownedWorktree !== undefined) {
-          // Only auto-remove if clean; dirty worktrees are preserved so user edits are never lost.
-          await worktrees.remove(ownedWorktree.id, { force: false, deleteBranch: false }).catch(() => {});
-        }
         const mcpState = await mcp.sessionView(sessionId).catch(() => null);
         if (mcpState !== null) {
           for (const srv of mcpState.servers) {
@@ -725,16 +766,14 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           }
         }
         await mcp.closeSession(sessionId).catch(() => {});
+        if (!await store.deleteSession(sessionId, { queueCleanup: true })) {
+          throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+        }
         void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
-        await store.deleteSession(sessionId);
-        let profileRemoved = true;
-        try { profiles.delete(sessionId); } catch { profileRemoved = false; }
-        const purged = traces.deleteSession(sessionId);
-        notify({ kind: 'session-deleted', sessionId });
-        if (!purged) throw new ServiceFailure('TRACE_PURGE_FAILED',
-          'The session was deleted. Removal of its diagnostic data could not be confirmed.', 500);
-        if (!profileRemoved) throw new ServiceFailure('PROFILE_PURGE_FAILED',
-          'The session was deleted. Removal of its workflow profile could not be confirmed.', 500);
+        try { finishSessionCleanup(sessionId); }
+        finally { notify({ kind: 'session-deleted', sessionId }); }
+        // Defer any uncertain, changed or shared checkout to explicit user management.
+        await retireUnusedCheckout(record.cwd).catch(() => {});
       }));
     },
     async listSessions(listOptions) { ensureOpen(); return store.listSessions(listOptions); },
@@ -984,6 +1023,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const attachedLines: string[] = [];
         const selected: { id: string; included: boolean; image: boolean }[] = [];
         if (input.attachments && input.attachments.length > 0) {
+          const { cwd } = await session(input.sessionId);
           let totalImageBytes = 0;
           for (const fileId of input.attachments) {
             const rec = files.getFile(input.sessionId, fileId);
@@ -999,21 +1039,17 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             if (
               rec.format === 'image'
               && isToolImageMediaType(rec.mimeType)
-              && existsSync(rec.storedPath)
               && blocks.length < TOOL_CONTENT_LIMITS.maxBlocks
             ) {
-              const stat = statSync(rec.storedPath);
-              if (
-                stat.size > 0
-                && stat.size <= TOOL_CONTENT_LIMITS.maxImageBytes
-                && totalImageBytes + stat.size <= TOOL_CONTENT_LIMITS.maxTotalImageBytes
-              ) {
-                totalImageBytes += stat.size;
+              const available = Math.min(TOOL_CONTENT_LIMITS.maxImageBytes, TOOL_CONTENT_LIMITS.maxTotalImageBytes - totalImageBytes);
+              const image = await files.readAttachment(cwd, rec, available);
+              if (image) {
+                totalImageBytes += image.length;
                 selection.image = true;
                 blocks.push({
                   type: 'image',
                   mimeType: rec.mimeType,
-                  data: readFileSync(rec.storedPath).toString('base64'),
+                  data: image.toString('base64'),
                   name: rec.originalName,
                 });
               }
@@ -1170,8 +1206,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async listWorktrees() {
       ensureOpen();
-      const records = await worktrees.list();
-      return Promise.all(records.map(r => worktrees.status(r.id)));
+      return worktrees.statuses();
     },
     async getWorktreeDiff({ id }) {
       ensureOpen();

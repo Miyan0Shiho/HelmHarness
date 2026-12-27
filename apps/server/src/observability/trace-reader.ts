@@ -106,7 +106,13 @@ export interface TraceAttribution {
   readonly steps: Map<string, Map<number, { memoryTokens: number; tailTokens: number }>>;
   readonly compactions: Map<string, string>;
   readonly related: Map<number, string>;
-  readonly delivery: Map<number, { executionMs: number | null; returnToJournalMs: number | null }>;
+  readonly delivery: Map<number, {
+    runId: string; started: boolean | null; executionMs: number | null; returnToJournalMs: number | null;
+  } | null>;
+}
+
+function measuredDuration(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 export function attribution(b: Bounds): TraceAttribution {
@@ -126,9 +132,12 @@ export function attribution(b: Bounds): TraceAttribution {
       });
       result.steps.set(runId, map);
     } else if (kind === 'tool.decision' && journalSeq !== null && fields['stage'] === 'delivery') {
-      result.delivery.set(journalSeq, {
-        executionMs: typeof fields['elapsedMs'] === 'number' ? fields['elapsedMs'] : null,
-        returnToJournalMs: typeof fields['returnToJournalMs'] === 'number' ? fields['returnToJournalMs'] : null,
+      // Never choose one of multiple observations for the same receipt.
+      const started = typeof fields['started'] === 'boolean' ? fields['started'] : null;
+      result.delivery.set(journalSeq, result.delivery.has(journalSeq) ? null : {
+        runId, started,
+        executionMs: started === false ? null : measuredDuration(fields['elapsedMs']),
+        returnToJournalMs: started === false ? null : measuredDuration(fields['returnToJournalMs']),
       });
     } else if (compactionId) {
       result.compactions.set(compactionId, runId);

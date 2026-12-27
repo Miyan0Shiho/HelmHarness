@@ -1,6 +1,6 @@
 import type { HistoryMessage, ToolMessage } from '../domain/messages.js';
 import { estimateMessageTokens, estimateMessagesTokens, estimateTokens } from '../internal/estimate.js';
-import type { EvidenceScan, ReadEvidence, SourceText } from './read-index.js';
+import type { EvidenceScan, ReadEvidence, ReadInspection, SourceText } from './read-index.js';
 
 interface Query {
   readonly term: string;
@@ -64,6 +64,7 @@ export interface RecallInput {
   readonly warn: boolean;
   readonly blocked: boolean;
   readonly evidence?: ReadEvidence | undefined;
+  readonly inspection?: ReadInspection | undefined;
 }
 
 export interface ReadHistoryNotice {
@@ -81,14 +82,14 @@ export interface ReadHistoryNotice {
  * source retrieval, this projection adds no text from any file.
  */
 export function closingReadHistory(input: Pick<RecallInput,
-  'sessionId' | 'history' | 'start' | 'visible' | 'room' | 'blocked' | 'evidence'>): ReadHistoryNotice | undefined {
+  'sessionId' | 'history' | 'start' | 'visible' | 'room' | 'blocked' | 'evidence' | 'inspection'>): ReadHistoryNotice | undefined {
   const { history, start, visible, evidence, sessionId, room } = input;
   if (!evidence || input.blocked || evidence.handoffReads === false
       || !Number.isSafeInteger(start) || start < 0 || history[start]?.role !== 'user'
       || !Number.isSafeInteger(visible) || visible <= start || visible > history.length
       || !Number.isFinite(room) || history.length > 8192
       || history.slice(start + 1).some(m => m.role === 'user')) return;
-  const { sources: eligible, scan } = evidence.index.inspect(sessionId, history, evidence.authorize);
+  const { sources: eligible, scan } = input.inspection ?? evidence.index.inspect(sessionId, history, evidence.authorize);
   if (!scan) return;
   const hidden = eligible.filter(s => s.proposal > start && s.position < visible);
   const counts = { ...scan, candidates: hidden.length };
@@ -335,7 +336,7 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
   const request = history[start];
   if (request?.role !== 'user' || request.contentBlocks?.length || request.content.length > 8192 ||
       history.slice(start + 1).some(m => m.role === 'user')) return;
-  const inspection = evidence?.index.inspect(sessionId, history, evidence.authorize);
+  const inspection = evidence ? input.inspection ?? evidence.index.inspect(sessionId, history, evidence.authorize) : undefined;
   const sources = inspection?.sources ?? [];
   const { groups, ...selection } = sources.length
     ? matches(queries(request.content, start, sources, evidence?.phrases !== false, visible), sources, visible, start)

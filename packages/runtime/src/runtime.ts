@@ -45,7 +45,7 @@ import {
   type CompactionConfig, type CompactionPlanSuccess,
 } from './context/compaction.js';
 import { readLocations } from './context/read-locations.js';
-import type { ReadEvidence } from './context/read-index.js';
+import type { ReadEvidence, ReadInspection } from './context/read-index.js';
 import { closingReadHistory, recallEvidence } from './context/read-evidence.js';
 import { recentReads } from './context/recent-reads.js';
 import { activeRequest, closingReminder, forFinalReport, type ActiveRequest } from './context/active-request.js';
@@ -282,8 +282,11 @@ interface CompactionState extends CompactionEventState {
 }
 
 type ContextBudget = ContextBudgetSnapshot;
-interface BudgetedCall {
+interface PreparedContext {
   readonly checkpoint: CompactionCheckpoint | null;
+  readonly project: () => BudgetedCall;
+}
+interface BudgetedCall {
   readonly budget: ContextBudget;
   readonly raw: ContextBudget;
   readonly identity: string;
@@ -880,7 +883,8 @@ export class AgentRuntime {
     const progress = this.readLoopPolicy !== 'off' && names.includes('read_file')
       ? new ReadProgress(this.readLoopPolicy, this.contextualReadAdvice) : undefined;
 
-    for (let step = 0; step < this.config.maxSteps; step += 1) {
+    for (let dispatched = 0; dispatched < this.config.maxSteps;) {
+      const step = dispatched;
       run.currentStep = step;
       run.currentCallId = undefined;
       if (run.stopRequested) {
@@ -891,6 +895,7 @@ export class AgentRuntime {
       const beforeSteering = history.length;
       await this.applySteering(run, history);
       if (history.length !== beforeSteering) progress?.reset('steering');
+      if (run.stopRequested || this.hasPendingSteering(run)) continue;
       // Take one snapshot for both the hard budget and this request. A skill
       // activated by the preceding tool is visible immediately on the next step.
       const stalled = progress?.stalled === true;
@@ -908,6 +913,9 @@ export class AgentRuntime {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
         return;
       }
+      // The snapshot has not been sent. Rebuild the same model step instead
+      // of spending it, or even starting compaction, on obsolete instructions.
+      if (this.hasPendingSteering(run)) continue;
       const promptHookBlock = run.promptHookContexts.length > 0
         ? `[Hook context]\n${run.promptHookContexts.join('\n')}`
         : '';
@@ -924,12 +932,16 @@ export class AgentRuntime {
         ...(rendered ? { toolHints: rendered.toolHints } : {}),
         ...(references ? { references } : {}) };
       noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
-      const project = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly, progress);
+      const prepared = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly, progress);
+      // A correction can arrive while summarizing. Keep any committed cut
+      // even when the rest of the pre-dispatch context has gone stale.
+      checkpoint = prepared.checkpoint;
+      if (run.stopRequested || this.hasPendingSteering(run)) continue;
       // Check authority after *all* compaction awaits, immediately before use.
-      const checked = project();
-      checkpoint = checked.checkpoint;
+      const checked = prepared.project();
       const budget = checked.budget;
       const messages = checked.messages;
+      dispatched += 1;
       const turn = await this.consumeProvider(
         run,
         {
@@ -1011,7 +1023,7 @@ export class AgentRuntime {
     requestStart: number,
     reportOnly: boolean,
     progress?: ReadProgress,
-  ): Promise<() => BudgetedCall> {
+  ): Promise<PreparedContext> {
     const { instructions, tail } = input;
     const tailTokens = estimateMessagesTokens(tail);
     const scope = { sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null, purpose: 'answer' as const };
@@ -1033,10 +1045,11 @@ export class AgentRuntime {
     // Preserve the ordinary compaction decision and its inputs. The guide
     // cannot start another summary or spend an extra answer step. Remeasure
     // the actual, tool-free projection without reusing a tool-call calibration.
+    let inspection: ReadInspection | undefined;
     const complete = (
       at: CompactionCheckpoint | null, request: ActiveRequest, measured: ContextBudget, unadjusted: ContextBudget,
       continuation: readonly ModelMessage[], recent?: ReturnType<typeof recentReads>,
-    ) => (): BudgetedCall => {
+    ): BudgetedCall => {
       const stage = at === checkpoint ? 'before' : 'after';
       const sample = !reportOnly && stage === 'before' ? correction : null;
       const context = reportOnly ? { ...settings, includeAllReasoning: false } : settings;
@@ -1054,7 +1067,7 @@ export class AgentRuntime {
       const progressCost = read?.guide ? guideCost(read.guide) : 0;
       const withReads = tools.some(t => t.name === 'read_file');
       const recall = this.contextEvidence !== 'off' && withReads && !reportOnly
-        ? recallEvidence({ sessionId: run.sessionId, history, start: requestStart, visible,
+        ? recallEvidence({ sessionId: run.sessionId, history, start: requestStart, visible, inspection,
           room: room - progressCost, available: measured.availableInputTokens,
           warn: stage === 'after' || run.currentStep === 0,
           blocked: run.stopRequested || this.hasPendingSteering(run) || !!run.steeringIds.size
@@ -1070,7 +1083,7 @@ export class AgentRuntime {
         ? progress?.writeNotice(visible, reportOnly, room - reserved) : undefined;
       const afterWrites = reserved + (confirmed?.tokens ?? 0);
       const priorReads = reportOnly && withReads && this.contextEvidence === 'recover'
-        ? closingReadHistory({ sessionId: run.sessionId, history, start: requestStart, visible,
+        ? closingReadHistory({ sessionId: run.sessionId, history, start: requestStart, visible, inspection,
           room: room - afterWrites, evidence: this.readEvidence,
           blocked: run.stopRequested || this.hasPendingSteering(run) || !!run.steeringIds.size
             || request.state !== 'retained' && request.state !== 'carried' })
@@ -1097,10 +1110,11 @@ export class AgentRuntime {
       messages.push(...actualTail);
       noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample,
         request, recent, read, recall, reminder, confirmed, priorReads);
-      const scoped = recall?.state === 'lines' || recall?.state === 'locations' || priorReads?.state === 'included';
+      const scoped = recall?.state === 'lines' || recall?.state === 'locations' || priorReads?.state === 'included'
+        || (recent?.state === 'carried' && this.readEvidence !== undefined);
       // The comparison key covers the stable projection (including hooks
       // and carried turns). Optional, fully measured material expires here.
-      return { checkpoint: at, budget: final, raw: add(unadjusted), messages, scoped,
+      return { budget: final, raw: add(unadjusted), messages, scoped,
         tailTokens, transientTokens: extra,
         identity: reportOnly ? '' : at === checkpoint ? identity : layout(at, continuation) };
     };
@@ -1112,8 +1126,8 @@ export class AgentRuntime {
       return complete(at, final, measured, measured, continuation, recent);
     };
     if (budget.inputTokens <= budget.availableInputTokens) {
-      if (reportOnly) return close(checkpoint, current);
-      return complete(checkpoint, current, budget, raw, current.messages);
+      return { checkpoint,
+        project: () => reportOnly ? close(checkpoint, current) : complete(checkpoint, current, budget, raw, current.messages) };
     }
     noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings, correction, current);
 
@@ -1137,16 +1151,26 @@ export class AgentRuntime {
     );
     const resumed = currentAt(next.cutIndex);
     const base = this.measureContextBudget(history, next, tools, input, tailTokens, resumed.messages);
-    const recent = this.preserveRecentReads && resumed.state === 'carried' && tools.some(t => t.name === 'read_file')
-      ? recentReads(history, requestStart, next.cutIndex, base.availableInputTokens - base.inputTokens) : undefined;
-    if (reportOnly) return close(next, resumed, recent);
-    const continuation = recent?.state === 'carried'
-      ? [...resumed.messages, ...history.slice(recent.start, recent.end)] : resumed.messages;
-    // This continuation is never journalled and is deliberately excluded from
-    // subsequent steps. Include it in the calibration identity for that reason.
-    const after = continuation === resumed.messages ? base
-      : this.measureContextBudget(history, next, tools, input, tailTokens, continuation);
-    return complete(next, resumed, after, after, continuation, recent);
+    // Check host authority synchronously in the final projection, after all
+    // compaction and budget awaits. Withhold the entire group on any gap.
+    const project = () => {
+      const evidence = this.readEvidence;
+      const currentSources = evidence && (() => {
+        inspection = evidence.index.inspect(run.sessionId, history, evidence.authorize);
+        return inspection.sources;
+      });
+      const recent = this.preserveRecentReads && resumed.state === 'carried' && tools.some(t => t.name === 'read_file')
+        ? recentReads(history, requestStart, next.cutIndex, base.availableInputTokens - base.inputTokens, currentSources) : undefined;
+      if (reportOnly) return close(next, resumed, recent);
+      const continuation = recent?.state === 'carried'
+        ? [...resumed.messages, ...history.slice(recent.start, recent.end)] : resumed.messages;
+      // This continuation is never journalled and is deliberately excluded from
+      // subsequent steps. Include it in the calibration identity for that reason.
+      const after = continuation === resumed.messages ? base
+        : this.measureContextBudget(history, next, tools, input, tailTokens, continuation);
+      return complete(next, resumed, after, after, continuation, recent);
+    };
+    return { checkpoint: next, project };
   }
 
   /** Zero unless the provider declares image input for the selected model. */
@@ -1645,7 +1669,12 @@ export class AgentRuntime {
 
     const closed = new Set<ToolCall>();
     const dispatched = new Set<ToolCall>();
+    const progress = new Map<ToolCall, Promise<void>>();
     const close = async (call: ToolCall, result: ToolResult): Promise<void> => {
+      // Drain admitted chunks even when a sibling's journal failure prevents
+      // this receipt. Never let pending progress outlive the run.
+      const writes = progress.get(call);
+      if (writes) await writes;
       if (closed.has(call) || run.unclosedToolGroup) return;
       closed.add(call);
       if (run.terminal) return;
@@ -1722,13 +1751,14 @@ export class AgentRuntime {
 
       let result: ToolResult;
       let subcallSequence = 0;
-      let childAdmissionClosed = false;
+      let callbacksClosed = false;
       let childPersistenceFailure: RuntimeError | null = null;
       const childAbort = new AbortController();
       const children = new Set<Promise<ToolResult>>();
       timing.start(prepared, effectiveInput, approvalId, batch);
       reads?.executing(item.call, effectiveInput, prepared);
-      const onRead = timing.fileRead(item.call);
+      const observer = timing.fileRead(item.call);
+      const onRead = reads ? reads.tap(item.call, observer) : observer;
       if (reads && approvalId !== null && item.call.name !== 'write_file') {
         reads.uncertain = true;
         excluded.add(item.call);
@@ -1740,22 +1770,34 @@ export class AgentRuntime {
           sessionId: run.sessionId,
           toolCallId: item.call.id,
           signal: run.abort.signal,
-          onFileRead: reads ? reads.tap(item.call, onRead) : onRead,
+          onFileRead: onRead && (snapshot => {
+            if (!callbacksClosed && !run.stopRequested && !run.terminal) onRead(snapshot);
+          }),
           onProgress: chunk => {
-            if (childAdmissionClosed || run.stopRequested || run.terminal || !chunk.text) return;
-            void this.appendRunEvent(run, {
+            if (callbacksClosed || run.stopRequested || run.terminal || !chunk.text) return;
+            const event: RuntimeEvent = {
               ...this.runEventBase(run),
               type: 'tool.progress',
               toolCallId: item.call.id,
               toolName: item.call.name,
               stream: chunk.stream ?? 'stdout',
               text: chunk.text.length > 8192 ? chunk.text.slice(0, 8192) : chunk.text,
-            }).catch(() => {});
+            };
+            // Adapters emit synchronously; the store is allowed to yield.
+            // Serialize only this call's writes. Progress stays best-effort.
+            const preceding = progress.get(item.call) ?? Promise.resolve();
+            progress.set(item.call, preceding.then(async () => {
+              try { await this.appendRunEvent(run, event); }
+              catch {
+                observe(this.diagnostics, { sessionId: run.sessionId, runId: run.runId }, 'capture.gap',
+                  () => ({ reason: 'progress_persistence', lostKind: event.type }));
+              }
+            }));
           },
           invokeTool: (name, input, options) => {
             excluded.add(item.call);
             if (reads) reads.uncertain = true;
-            if (childAdmissionClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
+            if (callbacksClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
               return Promise.reject(new Error('Parent tool is no longer accepting calls.'));
             }
             subcallSequence += 1;
@@ -1789,7 +1831,7 @@ export class AgentRuntime {
           result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
         }
       } finally {
-        childAdmissionClosed = true;
+        callbacksClosed = true;
         await Promise.allSettled([...children]);
       }
 

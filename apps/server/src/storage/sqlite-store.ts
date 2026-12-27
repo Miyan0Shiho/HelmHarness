@@ -336,6 +336,7 @@ export class SqliteStore implements Store {
     this.#assertOpen();
     const parsed = parseInput(CreateSessionSchema, 'createSession', input);
     const sessionId = parsed.sessionId ?? 'ses_' + randomUUID();
+    this.#assertNotPendingCleanup(sessionId);
     const cwd = resolve(parsed.cwd);
     const title = parsed.title === undefined || parsed.title === null || parsed.title.trim() === ''
       ? null
@@ -386,7 +387,25 @@ export class SqliteStore implements Store {
     });
   }
 
-  async deleteSession(sessionId: string): Promise<boolean> {
+  #assertNotPendingCleanup(id: string): void {
+    if (this.#db.prepare('SELECT 1 FROM pending_session_cleanup WHERE session_id = ?').get(id)) {
+      throw new RuntimeError('SESSION_BUSY', 'This session identifier still has pending cleanup.');
+    }
+  }
+
+  pendingSessionCleanups(): string[] {
+    this.#assertOpen();
+    return this.#db.prepare<[], { session_id: string }>(
+      'SELECT session_id FROM pending_session_cleanup WHERE session_id NOT IN (SELECT session_id FROM sessions)',
+    ).all().map(row => row.session_id);
+  }
+
+  finishSessionCleanup(sessionId: string): void {
+    this.#assertOpen();
+    this.#db.prepare('DELETE FROM pending_session_cleanup WHERE session_id = ?').run(sessionId);
+  }
+
+  async deleteSession(sessionId: string, options: { queueCleanup?: boolean } = {}): Promise<boolean> {
     const id = parseInput(IdSchema, 'deleteSession', sessionId);
     return this.#transaction(() => {
       const existing = this.#db.prepare<[string], { session_id: string }>(
@@ -402,6 +421,9 @@ export class SqliteStore implements Store {
       // Remove child lineage pointers referencing this session as source so FK delete succeeds cleanly.
       this.#db.prepare('DELETE FROM session_lineage WHERE source_session_id = ?').run(id);
       const result = this.#db.prepare('DELETE FROM sessions WHERE session_id = ?').run(id);
+      if (options.queueCleanup && result.changes > 0) {
+        this.#db.prepare('INSERT INTO pending_session_cleanup (session_id) VALUES (?)').run(id);
+      }
       return result.changes > 0;
     });
   }
@@ -530,6 +552,7 @@ export class SqliteStore implements Store {
       const count = selected.length;
       const at = this.#now();
       const id = parsed.sessionId ?? 'ses_' + randomUUID();
+      this.#assertNotPendingCleanup(id);
       const cwd = resolve(parsed.cwd ?? source.cwd);
       const title = parsed.title === undefined ? source.title : parsed.title.trim() || null;
       this.#db.prepare(
@@ -596,6 +619,12 @@ export class SqliteStore implements Store {
       }
       return { sessionId: id, cwd, title, createdAt: at, updatedAt: at };
     });
+  }
+
+  /** Automatic checkout removal must account for all live workspaces. */
+  sessionWorkspaces(): string[] {
+    this.#assertOpen();
+    return this.#db.prepare<[], { cwd: string }>('SELECT DISTINCT cwd FROM sessions').all().map(row => row.cwd);
   }
 
   async listSessions(options: ListSessionsOptions = {}): Promise<SessionRecord[]> {
