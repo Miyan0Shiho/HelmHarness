@@ -481,7 +481,15 @@ function compareCase(id, label, d, c, bundle) {
       check('successfully stored', g.operations.filter(o => o.action === 'complete' && o.outcome === 'stored').length, c.written);
       check('conflict alert', d.anomalies.some(a => a.code === 'goal_revision_conflict'),
         c.inputs.some(i => i.error === 'GOAL_REVISION_CONFLICT'));
-      check('driver retry', d.anomalies.some(a => a.code === 'goal_retry_scheduled'), c.mode === 'retry');
+      check('no automatic driver retry', d.anomalies.some(a => a.code === 'goal_retry_scheduled'), false);
+      if (c.mode === 'retry' || c.mode === 'resume') {
+        const resumed = c.mode === 'resume';
+        check('unclassified failure blocks', g.history.some(h => h.status === 'blocked'), true);
+        check('only explicit arming', g.driver.filter(i => i.action === 'armed').length, resumed ? 2 : 1);
+        check('charged rounds and result', [g.used, g.limit, g.evidence, g.status],
+          resumed ? [2, 2, 1, 'complete'] : [1, 2, 0, 'blocked']);
+        check('no retry signal', g.driver.some(i => i.action === 'retry-scheduled'), false);
+      }
       check('independent runtime retry', d.workload.dispatches.runtimeRetries, 0);
       if (c.raised) {
         check('budget boundaries', g.driver.filter(i => i.action === 'budget-exhausted').map(i => [i.used, i.limit]), [[1, 1], [2, 2]]);

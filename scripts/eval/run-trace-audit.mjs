@@ -72,7 +72,7 @@ run('compare', [join(repo, 'scripts', 'eval', 'verify-trace.mjs'), captures, sea
 const verdict = JSON.parse(readFileSync(checks));
 const labels = [
   'release-standard', 'release-pressure', 'release-extended', 'readback-version',
-  ...['advice', 'refresh', 'stale', 'budget', 'pause', 'retry', 'blocked', 'answered', 'partial', 'dismiss', 'cancel', 'invalid']
+  ...['advice', 'refresh', 'stale', 'budget', 'pause', 'retry', 'resume', 'blocked', 'answered', 'partial', 'dismiss', 'cancel', 'invalid']
     .map(n => 'control-' + n),
   ...['filtered', 'mixed', 'failed', 'invalid', 'timeout'].map(n => 'nested-' + n),
   ...['present', 'withdraw', 'during', 'erase', 'invalid', 'length', 'change', 'retained']
