@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import type { Socket } from 'node:net';
 import { ToolInputError } from '@helmharness/runtime';
 import { afterEach, test } from 'node:test';
 import { createLocalTools } from '../src/tools/local-tools.ts';
-import { sandboxAvailable, type ExecutionPolicy } from '../src/execution/index.ts';
+import {
+  executionEnvironment, killExecutionGroup, launchExecution, sandboxAvailable, snapshotExecutionPolicy, type ExecutionPolicy,
+} from '../src/execution/index.ts';
 import { assertDead, callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, startBackgroundSleep, waitUntil, waitUntilDead } from './tool-harness.ts';
 
 afterEach(cleanupTestWorkspaces);
@@ -134,6 +137,39 @@ test('PTY timeout and registry close release owned processes; cancellation befor
     assertDead(await waitUntilDead(pid), 'registry close should terminate PTY');
   } finally { await tools.close(); }
 });
+
+if (process.platform === 'win32') {
+  test('a terminated ConPTY releases its public exit event even if the output relay stays half-open', async () => {
+    const { workspace } = createTestWorkspace();
+    const handle = launchExecution({
+      command: 'echo terminal-ready; sleep 30', cwd: workspace, shellPath: '/bin/sh',
+      environment: executionEnvironment(process.env), policy: snapshotExecutionPolicy(workspace), pty: true,
+    });
+    assert.equal(handle.kind, 'pty');
+    const { terminal } = handle;
+    // Exercise the real native process and node-pty relay. Suppress automatic
+    // half-close on EOF to make the delayed-close ordering deterministic.
+    const agent = (terminal as typeof terminal & { _agent: { outSocket: Socket; exitCode?: number } })._agent;
+    let text = '';
+    let exited = false;
+    terminal.onData(chunk => { text += chunk; });
+    terminal.onExit(() => { exited = true; });
+    try {
+      agent.outSocket.allowHalfOpen = true;
+      assert.ok(await waitUntil(() => text.includes('terminal-ready')));
+      assert.equal(agent.exitCode, undefined);
+      assert.equal(exited, false);
+      killExecutionGroup(handle, 'SIGTERM');
+      assert.ok(await waitUntil(() => exited, 150, 20), 'the native exit did not reach node-pty');
+      assert.equal(typeof agent.exitCode, 'number');
+      assert.ok(agent.outSocket.destroyed);
+      assertDead(await waitUntilDead(handle.pid), 'the actual Windows supervisor must have exited');
+    } finally {
+      killExecutionGroup(handle, 'SIGKILL');
+      agent.outSocket.destroy();
+    }
+  });
+}
 
 test('normal PTY exit cleans its remaining background children', async () => {
   const { workspace } = createTestWorkspace();
