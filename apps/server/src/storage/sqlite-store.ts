@@ -19,12 +19,13 @@ import type {
 } from '@helmharness/runtime';
 import { RuntimeError, isTerminalStatus } from '@helmharness/runtime';
 import { HARNESS_DATABASE_FILE, openDatabase, type DatabaseHandle } from './database.ts';
+import { readForkHistory } from './fork-history.ts';
 import { acquireInstanceLock, type InstanceOwnership } from './instance-lock.ts';
 import {
   ApprovalDecisionSchema,
   FinishReasonSchema,
   RunStatusSchema,
-  RuntimeEventSchema,
+  storedEvent,
   canonicalJson,
   invalidInput,
   parseCheckpoint,
@@ -194,28 +195,6 @@ function parseInput<T>(schema: z.ZodType<T>, what: string, value: unknown): T {
   return parsed.data;
 }
 
-function assertClosedHistory(messages: readonly HistoryMessage[]): void {
-  const pending = new Set<string>();
-  const used = new Set<string>();
-  for (const message of messages) {
-    if (message.role === 'tool') {
-      if (!pending.delete(message.toolCallId)) {
-        throw new RuntimeError('INVALID_INPUT', 'Fork boundary contains an unmatched or repeated tool result.');
-      }
-      continue;
-    }
-    if (pending.size > 0) throw new RuntimeError('INVALID_INPUT', 'Fork boundary splits a tool call group.');
-    if (message.role === 'assistant') {
-      for (const call of message.toolCalls) {
-        if (used.has(call.id)) throw new RuntimeError('INVALID_INPUT', 'Fork history contains duplicate tool call ids.');
-        pending.add(call.id);
-        used.add(call.id);
-      }
-    }
-  }
-  if (pending.size > 0) throw new RuntimeError('INVALID_INPUT', 'Fork boundary splits a tool call group.');
-}
-
 function sessionRecord(row: SessionRow): SessionRecord {
   return {
     sessionId: row.session_id,
@@ -255,18 +234,6 @@ function storedFinishReason(row: RunRow): FinishReason | null {
   if (row.finish_reason === null) return null;
   const parsed = FinishReasonSchema.safeParse(row.finish_reason);
   if (!parsed.success) throw new RuntimeError('STORE_FAILURE', 'Stored finish reason failed runtime validation.');
-  return parsed.data;
-}
-
-function storedEvent(payloadJson: string): RuntimeEvent {
-  let value: unknown;
-  try {
-    value = JSON.parse(payloadJson);
-  } catch {
-    throw new RuntimeError('STORE_FAILURE', 'Stored event payload is not valid JSON.');
-  }
-  const parsed = RuntimeEventSchema.safeParse(value);
-  if (!parsed.success) throw new RuntimeError('STORE_FAILURE', 'Stored event payload failed runtime validation.');
   return parsed.data;
 }
 
@@ -551,17 +518,8 @@ export class SqliteStore implements Store {
       ).get(parsed.sourceSessionId)?.count !== 0) {
         throw new RuntimeError('SESSION_BUSY', 'Pause or finish the source run before forking.');
       }
-      const rows = this.#db.prepare<[string], { payload_json: string; event_id: string }>(
-        'SELECT payload_json, event_id FROM messages WHERE session_id = ? ORDER BY position ASC',
-      ).all(parsed.sourceSessionId);
-      const count = parsed.messageCount ?? rows.length;
-      if (count > rows.length) throw new RuntimeError('INVALID_INPUT', 'Fork message boundary exceeds source history.');
-      const selected = rows.slice(0, count).map(row => ({
-        message: parseHistoryMessage(parseJsonValue(row.payload_json)),
-        event: this.#db.prepare<[string], EventRow>('SELECT * FROM events WHERE event_id = ?').get(row.event_id),
-      }));
-      assertClosedHistory(selected.map(item => item.message));
-      if (selected.some(item => item.event === undefined)) throw new RuntimeError('STORE_FAILURE', 'Fork history has no source journal entry.');
+      const selected = readForkHistory(this.#db, source.session_id, parsed.messageCount);
+      const count = selected.length;
       const at = this.#now();
       const id = parsed.sessionId ?? 'ses_' + randomUUID();
       const cwd = resolve(parsed.cwd ?? source.cwd);
@@ -574,51 +532,51 @@ export class SqliteStore implements Store {
       ).get(parsed.sourceSessionId)?.seq ?? 0;
       this.#db.prepare('INSERT INTO session_lineage VALUES (?, ?, ?, ?, ?)').run(id, source.session_id, count, last, at);
 
-      const sourceEvents = this.#db.prepare<[string], EventRow>(
-        'SELECT * FROM events WHERE session_id = ? ORDER BY seq',
-      ).all(source.session_id).map(row => parseRuntimeEvent(parseJsonValue(row.payload_json)));
-      let previousRun: { id: string; sourceId: string | null } | null = null;
+      const resultAt = this.#db.prepare<[number, string, string], RunRow & { partial: number }>(
+        `SELECT r.*, EXISTS(
+           SELECT 1 FROM events e WHERE e.session_id = r.session_id AND e.run_id = r.run_id
+             AND e.seq > ? AND e.type IN ('message.user','message.assistant','tool.finished')
+         ) AS partial FROM runs r WHERE r.session_id = ? AND r.run_id = ?`,
+      );
+      let previousRun: { id: string; sourceId: string | null; through: number } | null = null;
       const finishRun = (): void => {
-        if (previousRun === null) return;
-        const sourceRun = previousRun.sourceId === null ? undefined : this.#db.prepare<[string], RunRow>(
-          'SELECT * FROM runs WHERE run_id = ?',
-        ).get(previousRun.sourceId);
-        const sourceMessageIds = sourceEvents.filter(event => event.runId === previousRun?.sourceId
-          && (event.type === 'message.user' || event.type === 'message.assistant' || event.type === 'tool.finished')).map(event => event.id);
-        const selectedIds = new Set(selected.map(item => item.event?.event_id));
-        const complete = sourceMessageIds.every(eventId => selectedIds.has(eventId));
-        const status = sourceRun !== undefined && complete && isTerminalStatus(storedRun(sourceRun).status)
-          ? storedRun(sourceRun).status : 'interrupted';
+        if (!previousRun) return;
+        let terminal: RunRecord | null = null;
+        if (previousRun.sourceId !== null) {
+          const row = resultAt.get(previousRun.through, source.session_id, previousRun.sourceId);
+          if (!row) throw new RuntimeError('STORE_FAILURE', 'Fork message has no matching source run.');
+          if (!row.partial) {
+            const run = storedRun(row);
+            if (isTerminalStatus(run.status)) terminal = run;
+          }
+        }
         this.#appendValidated({
           type: 'run.status', id: 'evt_' + randomUUID(), sessionId: id, runId: previousRun.id, at,
-          status, reason: 'fork_history_snapshot', error: sourceRun === undefined ? null : storedRun(sourceRun).error,
-          finishReason: sourceRun === undefined ? null : FinishReasonSchema.nullable().parse(sourceRun.finish_reason),
+          status: terminal?.status ?? 'interrupted', reason: 'fork_history_snapshot',
+          error: terminal?.error ?? null, finishReason: terminal?.finishReason ?? null,
         });
       };
-      for (const item of selected) {
-        if (item.event === undefined) throw new RuntimeError('STORE_FAILURE', 'Missing fork event.');
-        const event = parseRuntimeEvent(parseJsonValue(item.event.payload_json));
+      for (const { event, start, seq } of selected) {
         if (previousRun === null || previousRun.sourceId !== event.runId) {
           finishRun();
           const runId = 'run_' + randomUUID();
           this.#db.prepare(
             "INSERT INTO runs (run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason) VALUES (?, ?, ?, 'running', ?, ?, NULL, NULL)",
           ).run(runId, id, 'fork_' + randomUUID(), at, at);
-          previousRun = { id: runId, sourceId: event.runId };
+          previousRun = { id: runId, sourceId: event.runId, through: seq };
           this.#appendValidated({ type: 'run.status', id: 'evt_' + randomUUID(), sessionId: id, runId, at,
             status: 'running', reason: 'fork_history_snapshot', error: null, finishReason: null });
         }
+        previousRun.through = seq;
         const base = { id: 'evt_' + randomUUID(), sessionId: id, runId: previousRun.id, at: event.at };
         if (event.type === 'message.user') {
           this.#appendValidated({ ...event, ...base, requestId: 'fork_' + randomUUID() });
         } else if (event.type === 'message.assistant') {
           this.#appendValidated({ ...event, ...base });
-        } else if (event.type === 'tool.finished') {
-          const start = sourceEvents.find(candidate => candidate.type === 'tool.started'
-            && candidate.runId === event.runId && candidate.toolCallId === event.message.toolCallId);
-          if (start?.type === 'tool.started') this.#appendValidated({ ...start, ...base, id: 'evt_' + randomUUID(), approvalId: null });
+        } else {
+          if (start) this.#appendValidated({ ...start, ...base, id: 'evt_' + randomUUID(), at: start.at, approvalId: null });
           this.#appendValidated({ ...event, ...base });
-        } else throw new RuntimeError('STORE_FAILURE', 'Message projection points at a non-message event.');
+        }
       }
       finishRun();
       if (source.latest_checkpoint_id !== null) {
