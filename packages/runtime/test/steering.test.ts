@@ -5,6 +5,97 @@ import { ScriptedProvider, textEvents, toolEvents, toolCall } from './support/sc
 import { ScriptedTools } from './support/scripted-tools.js';
 import { deferred, waitFor } from './support/deferred.js';
 
+it.each([true, false])('orders a same-ID correction after the initial user message (committed=%s)', async committed => {
+  const store = new MemoryStore();
+  const provider = new ScriptedProvider();
+  provider.enqueueEvents(textEvents('done'));
+  const ready = deferred<void>();
+  const resume = deferred<void>();
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async event => {
+    if (event.type === 'message.user' && event.message.content === 'first') {
+      ready.resolve();
+      await resume.promise;
+      if (!committed) throw new Error('initial message unavailable');
+    }
+    return append(event);
+  };
+  const runtime = createRuntime({ store, provider, tools: new ScriptedTools() });
+  try {
+    const run = await runtime.submit({ sessionId: 's', requestId: 'same', text: 'first' });
+    await ready.promise;
+    const queued = runtime.steer({ sessionId: 's', runId: run.runId, requestId: 'same', text: 'second' });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(store.eventsOfType('steering.queued')).toHaveLength(0);
+    resume.resolve();
+    if (committed) {
+      await queued;
+      expect((await run.done).status).toBe('completed');
+      expect(store.typesForRun(run.runId).filter(t => t === 'message.user' || t === 'steering.queued'))
+        .toEqual(['message.user', 'steering.queued', 'message.user']);
+      expect(provider.requests[0]?.messages.map(m => m.content)).toEqual(['first', 'second']);
+    } else {
+      await expect(queued).rejects.toMatchObject({ code: 'STORE_FAILURE' });
+      expect((await run.done).status).toBe('failed');
+      expect(store.eventsOfType('steering.queued')).toHaveLength(0);
+      expect(provider.requests).toHaveLength(0);
+    }
+  } finally { resume.resolve(); await runtime.close(); }
+});
+
+it.each(['before', 'after', 'persistent', 'unknown', 'queue'] as const)(
+  'protects a correction across journal failure (%s)', async mode => {
+    const store = new MemoryStore();
+    const provider = new ScriptedProvider();
+    provider.enqueueEvents(textEvents('should not be sent'));
+    const ready = deferred<void>();
+    const resume = deferred<void>();
+    const runtime = createRuntime({
+      store, provider, tools: new ScriptedTools(),
+      instructions: { async load() { ready.resolve(); await resume.promise; return ''; } },
+    });
+    const append = store.appendEvent.bind(store);
+    let attempts = 0;
+    store.appendEvent = async event => {
+      if (mode === 'queue' && event.type === 'steering.queued') {
+        await append(event);
+        throw new Error('queue acknowledgement lost');
+      }
+      if (event.type === 'message.user' && event.requestId === 'fix') {
+        attempts++;
+        if (mode === 'persistent') throw new Error('journal unavailable');
+        if (attempts === 1) {
+          if (mode === 'after') await append(event);
+          if (mode === 'unknown') await append({ ...event, message: { role: 'user', content: 'different' } });
+          throw new Error('application acknowledgement lost');
+        }
+      }
+      return append(event);
+    };
+    try {
+      const run = await runtime.submit({ sessionId: 's', requestId: 'start', text: 'Draft a plan' });
+      await ready.promise;
+      const queued = runtime.steer({ sessionId: 's', runId: run.runId, requestId: 'fix', text: 'Only summarize' });
+      if (mode === 'queue') await expect(queued).rejects.toMatchObject({ code: 'STORE_FAILURE' });
+      else await queued;
+      resume.resolve();
+      expect(await run.done).toMatchObject({ status: 'failed', error: { code: 'STORE_FAILURE' } });
+      expect(provider.requests).toHaveLength(0);
+      expect(store.eventsOfType('steering.queued')).toHaveLength(1);
+      const messages = store.eventsOfType('message.user').filter(e => e.requestId === 'fix');
+      if (mode === 'before' || mode === 'after') {
+        expect(messages.map(e => e.message.content)).toEqual(['Only summarize']);
+        expect(attempts).toBe(mode === 'before' ? 2 : 1);
+        expect(store.getRun(run.runId)?.status).toBe('failed');
+      } else {
+        expect(messages).toHaveLength(mode === 'unknown' ? 1 : 0);
+        expect(store.getRun(run.runId)?.status).toBe('running');
+        await expect(runtime.submit({ sessionId: 's', requestId: 'next', text: 'again' }))
+          .rejects.toMatchObject({ code: 'SESSION_BUSY' });
+      }
+    } finally { resume.resolve(); await runtime.close(); }
+  });
+
 it.each(['instructions', 'oversized instructions', 'automatic compaction'] as const)(
   'rebuilds the unsent final step after steering during %s', async during => {
     const store = new MemoryStore();

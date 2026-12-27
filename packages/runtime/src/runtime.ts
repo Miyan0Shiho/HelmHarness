@@ -242,6 +242,8 @@ interface PendingApproval {
 interface ActiveRun {
   readonly external: ExternalWaits;
   unclosedToolGroup?: boolean;
+  unresolvedSteering?: boolean;
+  readonly initialPrompt: Deferred<boolean>;
   currentStep?: number;
   currentCallId?: string | undefined;
   readonly runId: string;
@@ -561,7 +563,15 @@ export class AgentRuntime {
       const persistence = createDeferred<void>();
       const item = { requestId: input.requestId, message, persisted: persistence.promise };
       run.steering.push(item);
+      let writing = false;
       try {
+        // A queued correction may share the original prompt's request ID.
+        // Recovery looks forward from the queue event for its application,
+        // so that event must never precede the original message.
+        if (!await run.initialPrompt.promise) {
+          throw new RuntimeError('STORE_FAILURE', 'The initial user message was not acknowledged.');
+        }
+        writing = true;
         await this.appendRunEvent(run, {
           ...this.runEventBase(run), type: 'steering.queued', requestId: input.requestId, message,
         });
@@ -569,6 +579,12 @@ export class AgentRuntime {
       } catch (error) {
         const index = run.steering.indexOf(item);
         if (index >= 0) run.steering.splice(index, 1);
+        if (writing) {
+          // The session snapshot cannot tell us whether a queue event alone
+          // committed. Stop stale work and let the adapter inspect its journal.
+          run.unresolvedSteering = true;
+          void this.cancel(run.runId);
+        }
         throw error;
       } finally { persistence.resolve(); }
       this.resolvePendingApprovals(run, 'cancelled', 'Superseded by a new user instruction.');
@@ -584,9 +600,18 @@ export class AgentRuntime {
       if (item === undefined) return;
       await item.persisted;
       if (run.steering[0] !== item) continue;
-      await this.appendRunEvent(run, {
-        ...this.runEventBase(run), type: 'message.user', requestId: item.requestId, message: item.message,
-      });
+      try {
+        await this.appendRunEvent(run, {
+          ...this.runEventBase(run), type: 'message.user', requestId: item.requestId, message: item.message,
+        });
+      } catch (error) {
+        const state = await this.messageWriteState(run, history.length, item.message);
+        // Only a proven absence may be retried by finalization. An applied
+        // correction must not be appended again if its acknowledgement failed.
+        if (state === 'persisted') run.steering.shift();
+        if (state === 'unknown') run.unresolvedSteering = true;
+        throw error;
+      }
       history.push(item.message);
       run.steering.shift();
     }
@@ -764,6 +789,7 @@ export class AgentRuntime {
     const deferred = createDeferred<RunOutcome>();
     return {
       external: new ExternalWaits(),
+      initialPrompt: createDeferred<boolean>(),
       runId: record.runId,
       sessionId: record.sessionId,
       requestId: record.requestId,
@@ -818,6 +844,7 @@ export class AgentRuntime {
         requestId: run.requestId,
         message: userMessage,
       });
+      run.initialPrompt.resolve(true);
       if (run.stopRequested) {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
         return;
@@ -856,6 +883,7 @@ export class AgentRuntime {
       };
       await this.runLoop(run, runSnapshot);
     } catch (error) {
+      run.initialPrompt.resolve(false);
       if (run.terminal) return;
       if (!run.stopRequested) run.abort.abort();
       if (run.stopRequested) {
@@ -944,6 +972,7 @@ export class AgentRuntime {
       dispatched += 1;
       const turn = await this.consumeProvider(
         run,
+        history.length,
         {
           model: this.config.model,
           instructions,
@@ -1448,6 +1477,7 @@ export class AgentRuntime {
 
   private async consumeProvider(
     run: ActiveRun,
+    historyLength: number,
     request: ProviderRequest,
     telemetry: { readonly step: number; readonly budget: ContextBudget; readonly reportOnly: boolean; readonly scoped: boolean },
   ): Promise<{ readonly message: AssistantMessage; readonly callId: string; readonly actual: number | null } | null> {
@@ -1545,17 +1575,26 @@ export class AgentRuntime {
 
       const latencyMs = Math.max(0, this.clock.now() - startedAt);
       const usage = reports.value;
-      await this.appendRunEvent(run, {
-        ...this.runEventBase(run),
-        type: 'message.assistant',
-        model: this.config.model,
-        providerId: this.provider.id,
-        step: telemetry.step,
-        latencyMs,
-        budget: telemetry.budget,
-        message: terminal,
-        usage,
-      });
+      try {
+        await this.appendRunEvent(run, {
+          ...this.runEventBase(run),
+          type: 'message.assistant',
+          model: this.config.model,
+          providerId: this.provider.id,
+          step: telemetry.step,
+          latencyMs,
+          budget: telemetry.budget,
+          message: terminal,
+          usage,
+        });
+      } catch (error) {
+        // If the proposal might be durable, only recovery can safely close
+        // its orphan calls. Never dispatch tools on an unacknowledged turn.
+        if (terminal.toolCalls.length > 0 && await this.messageWriteState(run, historyLength, terminal) !== 'absent') {
+          run.unclosedToolGroup = true;
+        }
+        throw error;
+      }
       return { message: terminal, callId: modelCallId, actual: usablePromptCount(usage) };
     }
   }
@@ -1702,14 +1741,12 @@ export class AgentRuntime {
         // durable. Repair only a proven absence at this exact message offset.
         // Never replay the tool or convert a journal failure into run success.
         try {
-          const snapshot = await this.store.loadSession(run.sessionId);
-          const offset = history.length;
-          if (snapshot.messages.length === offset) {
+          const state = await this.messageWriteState(run, history.length, message);
+          if (state === 'absent') {
             const repaired = await this.appendRunEvent(run, event);
             if (!repaired) throw new Error('Run ended before the result could be recorded.');
             timing.delivered(call, repaired.seq);
-          } else if (snapshot.messages.length !== offset + 1 ||
-            !sameJsonData(snapshot.messages[offset], message)) {
+          } else if (state !== 'persisted') {
             throw new Error('Unexpected message at the pending tool result offset.');
           }
           history.push(message);
@@ -2557,6 +2594,18 @@ export class AgentRuntime {
     }));
   }
 
+  private async messageWriteState(
+    run: ActiveRun, offset: number, message: HistoryMessage,
+  ): Promise<'persisted' | 'absent' | 'unknown'> {
+    try {
+      const snapshot = await this.store.loadSession(run.sessionId);
+      if (snapshot.activeRun?.runId !== run.runId) return 'unknown';
+      if (snapshot.messages.length === offset) return 'absent';
+      if (snapshot.messages.length === offset + 1 && sameJsonData(snapshot.messages[offset], message)) return 'persisted';
+    } catch { /* Preserve the append failure and defer to store recovery. */ }
+    return 'unknown';
+  }
+
   private async appendRunEvent(run: ActiveRun, event: RuntimeEvent): Promise<StoredRuntimeEvent | undefined> {
     if (run.terminal) return;
     return this.appendAndPublish(event, {
@@ -2635,13 +2684,19 @@ export class AgentRuntime {
     if (status === 'completed' && run.steering.length > 0) return false;
     // On stop, retain accepted corrections without executing them. An unfinished
     // tool group is closed by crash recovery before it applies queued messages.
-    if (run.steering.length > 0 && !run.unclosedToolGroup) {
+    if (run.steering.length > 0 && !run.unclosedToolGroup && !run.unresolvedSteering) {
       try {
         const snapshot = await this.store.loadSession(run.sessionId);
-        const pending = new Set<string>();
+        // Even rejected, duplicate proposals require one receipt per slot.
+        const pending = new Map<string, number>();
         for (const message of snapshot.messages) {
-          if (message.role === 'assistant') for (const call of message.toolCalls) pending.add(call.id);
-          else if (message.role === 'tool') pending.delete(message.toolCallId);
+          if (message.role === 'assistant') {
+            for (const call of message.toolCalls) pending.set(call.id, (pending.get(call.id) ?? 0) + 1);
+          } else if (message.role === 'tool') {
+            const count = pending.get(message.toolCallId) ?? 0;
+            if (count > 1) pending.set(message.toolCallId, count - 1);
+            else pending.delete(message.toolCallId);
+          }
         }
         if (pending.size === 0) await this.applySteering(run, [...snapshot.messages], true);
       } catch (failure) {
@@ -2664,6 +2719,7 @@ export class AgentRuntime {
       // Recovery scans unfinished runs only. A terminal commit here would
       // unlock a session with a broken model transcript, even after restart.
       if (run.unclosedToolGroup) throw new Error('An incomplete tool group requires store recovery.');
+      if (run.unresolvedSteering || run.steering.length > 0) throw new Error('Pending steering requires store recovery.');
       const stored = await this.store.appendEvent({
         ...this.runEventBase(run),
         type: 'run.status',

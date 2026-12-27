@@ -18,6 +18,26 @@ function fixture() {
 }
 
 describe('tool group recovery', () => {
+  it.each(['before', 'after'] as const)('fails closed when the proposal append fails %s commit', async stage => {
+    const { store, tools, provider, runtime, start } = fixture();
+    provider.enqueueEvents(toolEvents([toolCall('a', 'read', {}), toolCall('b', 'read', {})]));
+    const append = store.appendEvent.bind(store);
+    store.appendEvent = async event => {
+      if (event.type !== 'message.assistant') return append(event);
+      if (stage === 'after') await append(event);
+      throw new Error('proposal acknowledgement lost');
+    };
+    try {
+      const run = await start();
+      expect(await run.done).toMatchObject({ status: 'failed', error: { code: 'STORE_FAILURE' } });
+      expect(tools.executions).toEqual([]);
+      expect(store.eventsOfType('tool.finished')).toEqual([]);
+      expect(store.getRun(run.runId)?.status).toBe(stage === 'after' ? 'running' : 'failed');
+      if (stage === 'after') await expect(start('next')).rejects.toMatchObject({ code: 'SESSION_BUSY' });
+      expect(provider.requests).toHaveLength(1);
+    } finally { await runtime.close(); }
+  });
+
   it.each([
     ['invalid', { type: 'not-a-schema-type' }],
     ['asynchronous', { $async: true, type: 'object' }],
