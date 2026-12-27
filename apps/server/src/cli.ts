@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { createApplication, type ApplicationOptions } from './application.ts';
 import type { HarnessService } from './service-contract.ts';
@@ -34,19 +35,32 @@ interface ParsedArgs {
   version?: boolean;
 }
 
-function parseCliArgs(argv: readonly string[]): ParsedArgs {
-  const parsed: ParsedArgs = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--help' || arg === '-h') parsed.help = true;
-    else if (arg === '--version' || arg === '-v') parsed.version = true;
-    else if (arg === '--demo') parsed.demo = true;
-    else if (arg === '--no-auth') parsed.noAuth = true;
-    else if (arg === '--port' && argv[i + 1] !== undefined) { parsed.port = argv[++i]!; }
-    else if (arg === '--workspace' && argv[i + 1] !== undefined) { parsed.workspace = argv[++i]!; }
-    else if (arg === '--data-dir' && argv[i + 1] !== undefined) { parsed.dataDir = argv[++i]!; }
+export function parseCliArgs(argv: readonly string[]): ParsedArgs {
+  const { values, tokens } = parseArgs({
+    args: argv[0] === '--' ? argv.slice(1) : [...argv],
+    options: {
+      port: { type: 'string' }, workspace: { type: 'string' }, 'data-dir': { type: 'string' },
+      demo: { type: 'boolean' }, 'no-auth': { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+    },
+    strict: true, allowPositionals: false, tokens: true,
+  });
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (token.kind !== 'option') continue;
+    if (seen.has(token.name) || token.value?.trim() === '') throw new Error('Duplicate or empty CLI option.');
+    seen.add(token.name);
   }
-  return parsed;
+  if (values.port !== undefined && !/^\d{1,5}$/u.test(values.port)) throw new Error('Invalid port.');
+  return {
+    ...(values.port === undefined ? {} : { port: Port.parse(values.port).toString() }),
+    ...(values.workspace === undefined ? {} : { workspace: values.workspace }),
+    ...(values['data-dir'] === undefined ? {} : { dataDir: values['data-dir'] }),
+    ...(values.demo && { demo: true }),
+    ...(values['no-auth'] && { noAuth: true }),
+    ...(values.help && { help: true }),
+    ...(values.version && { version: true }),
+  };
 }
 
 /** Installed only by the explicit private recording command. No environment-only opt-in. */
@@ -59,7 +73,14 @@ export interface LocalRecorder {
 export async function runApplication(
   argv: readonly string[] = process.argv.slice(2), recorder?: LocalRecorder,
 ): Promise<void> {
-  const args = parseCliArgs(argv);
+  let args: ParsedArgs;
+  try { args = parseCliArgs(argv); }
+  catch {
+    // CLI values can contain private paths. Never echo malformed values.
+    console.error('Invalid, missing or duplicate option. Run with --help for supported arguments.');
+    process.exitCode = 1;
+    return;
+  }
   if (args.help) {
     console.log([
       'HelmHarness v0.5.0 — Local Single-Agent Harness',

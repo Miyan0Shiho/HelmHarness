@@ -20,7 +20,7 @@ pnpm start
 打开终端输出的本地 URL（默认 `http://127.0.0.1:4317`）。在页面「设置 → 模型与密钥」配置模型，或按 `.env.example` 设置绑定正确 origin 的 key。`pnpm demo` 启动显式无网络演示，`pnpm demo:showcase` 启动全功能交互演示环境；Ctrl+C 关闭。
 
 ```bash
-pnpm check          # Runtime / 服务端行为、全包类型、架构正负门禁、文档链接
+pnpm check          # 应用与离线脚本测试、全包类型、架构边界、文档链接
 pnpm verify:offline # 核心流程 + 20 道任务离线回放，不需要密钥
 pnpm verify:v050    # 自研 Web 前端真实 Chrome 端到端验收（受控 Provider，零付费调用）
 ```

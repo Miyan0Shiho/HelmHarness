@@ -7,13 +7,14 @@
 ```bash
 pnpm bootstrap       # 安装统一 workspace 锁定依赖并构建 contracts、runtime 与 web 前端
 pnpm build           # 构建 @helmharness/contracts、@helmharness/runtime 与 apps/web 生产包
-pnpm check           # 运行 Runtime + Server 全部单测、四包 typecheck、4 包 DAG 架构门禁与文档链接检查
+pnpm check           # 应用与脚本测试、四包类型、架构、文档。单项失败仍继续独立检查
+pnpm test:scripts    # 评估与录制、离线回放、桌面验证器、架构和检查脚本的本地测试
 pnpm verify:v040     # 真实 Chrome Playwright 28 项核心交互回归（受控 Provider，零付费调用）
-pnpm verify:v050     # 真实 Chrome Playwright 12 项 v0.5.0 全新能力验收（权限/Shadow-Git/DAG/IDE/MCP/Hooks/Memory）
+pnpm verify:v050     # Chrome 运行权限、恢复点、分支、编辑器、MCP、Hooks、记忆等交互验收
 pnpm verify:offline  # 核心流程与 20 道任务的无网络回放，使用本地合成数据
 pnpm eval:run        # 运行 8 场景 + 4 对照受控评估套件（零付费调用）
 pnpm start           # 启动生产入口（默认 http://127.0.0.1:4317）
-pnpm demo            # 启动显式无网络演示（默认数据目录 .helmharness-demo）
+pnpm demo            # 调用 --demo 启动本地受控模型，默认使用独立应用数据目录
 pnpm demo:showcase   # 启动 2 工作区 / 8 会话全功能交互演示环境（可通过 HELMHARNESS_PORT 指定端口）
 ```
 
@@ -36,10 +37,10 @@ v0.5.0 新增核心服务端接口：
 ```bash
 pnpm bootstrap       # 安装根 workspace 与 apps/web 锁定依赖，并构建 Runtime 与前端
 pnpm build           # 构建 Runtime 与 apps/web 生产静态包
-pnpm check           # 运行 Runtime + Server 全部单测、全包 typecheck、架构边界门禁、文档链接检查
+pnpm check           # 使用上方当前工作区的完整验证命令
 pnpm verify:v040     # 真实 Chrome Playwright 28 项端到端交互验收（受控 Provider，零付费调用）
 pnpm start           # 启动生产入口（默认 http://127.0.0.1:4317）
-pnpm demo            # 启动显式无网络演示（默认数据目录 .helmharness-demo）
+pnpm demo            # 调用 --demo 启动本地受控模型，默认使用独立应用数据目录
 pnpm demo:showcase   # 启动多工作区/多会话全功能交互演示环境（可通过 HELMHARNESS_PORT 指定端口）
 ```
 
@@ -83,7 +84,7 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 `run_code` 提供无状态 JavaScript 异步函数体，子调用仍需原有审批；不是宿主 Node REPL，也没有跨轮变量持久化，见[代码编排模块](../apps/server/src/code-mode/README.md)。会话顶部的“工作流”可在运行中纠正方向，空闲时分叉或开始审查。DSH 的 session/prompt 使用 steer 模式时必须提交 runId，缺失时返回 gateway/bad-request。
 
-在 Node 26.14+（26.x）环境下先运行 `pnpm build`，再运行 `pnpm verify:workflows`。已准备好隔离构建时可将其 apps/web 绝对路径作为参数传给 `pnpm verify:workflows` 或 `pnpm verify:release`。工作流验证使用本机 Chrome、临时 Git 仓库、随机端口和受控 Provider，报告与截图写入 output/execution-workflows/ui-*/。常规 `pnpm check` 不启动这条浏览器路径。
+先 `pnpm build`，再用 `pnpm verify:v050` 和 `node scripts/verification/session-ui.ts` 在本机 Chrome 检查交互。受控测试使用临时工作区和随机端口。运行 `node --test apps/server/tests/workflows-*.test.ts apps/server/tests/worktree-session.test.ts` 检查分叉、受管工作树、只读审查和纠正指令。常规 `pnpm check` 不启动浏览器。
 
 ## 当前环境
 
@@ -199,7 +200,7 @@ node scripts/eval/benchmark-trace-checkpoints.mjs --mode=returned --pairs=4 --sh
 
 `benchmark-trace-checkpoints.mjs` 比较两种都开启元数据的本地库存运行。对照组沿用原写入行为。实验组仅在临时库存诊断库另开一个连接，`--mode=returned` 在末条记录为工具返回的提交后发信号，`--mode=paced` 每 12 笔提交发一次。原自动检查点与提交边界保留。空闲工作线程在至少 1,460 个新页帧尚未写回时尝试 PASSIVE 检查点，已有探测时合并信号。四对按 AB、BA、BA、AB 交替，不剔除首轮。建议先用 `--sheets=2 --pairs=2`。只接受新输出目录，`comparison.json` 保留工作负载摘要、各轮事务统计、尾部耗时与后台忙计数。仅用于[性能对照](work/v0.6.0-trace-perf.md)，不接受业务数据库路径，不修改服务行为。
 
-应用变更仍需运行 `pnpm check`。若前置套件失败，另跑 `pnpm typecheck`、`pnpm check:architecture` 和 `python3 scripts/check_repository.py` 并记录阻塞。Windows 可用 `py -3.12 scripts/check_repository.py` 单独核对文档。
+应用变更运行 `pnpm check`。测试失败后仍执行其余独立检查，最终列出失败项并返回非零。中断或无法启动子进程时停止。首次运行 `pnpm test:scripts` 前先构建 contracts 和 runtime。Windows 可用 `py -3.12 -X utf8 scripts/check_repository.py` 单独核对文档。
 
 ### 只为指定会话保留 DeepSeek 返回的推理
 
