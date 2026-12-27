@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, unlinkSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { writeAtomicFile } from '../atomic-file.ts';
@@ -7,6 +7,7 @@ import { PathGuard } from '../tools/path-guard.ts';
 import { deleteSessionFiles } from './cleanup.ts';
 import { StoredFilePaths, contentFile, openContent, type ArtifactContent, type OpenContent } from './content.ts';
 import { FilesStore } from './store.ts';
+import { buildDocument } from './output.ts';
 import { runDocWorker, type WorkerCallOptions } from './worker.ts';
 import {
   FileProcessingError,
@@ -417,16 +418,15 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       }).absolutePath;
     }
 
-    const result = await runDocWorker<Record<string, unknown>>(
-      {
-        op: 'generate',
-        format: input.format,
-        outputPath: out.absolutePath,
+    const result = await buildDocument({
+      paths: this.#paths, cwd: input.cwd, target: out,
+      assertActive: () => this.#assertActive(input.sessionId),
+      produce: outputPath => runDocWorker({
+        op: 'generate', format: input.format, outputPath,
         ...(sourceAbsolute === undefined ? {} : { sourcePath: sourceAbsolute }),
         spec: input.spec ?? {},
-      },
-      this.#mergeWorkerOptions(input.workerOptions, input.cwd),
-    );
+      }, this.#mergeWorkerOptions(input.workerOptions, input.cwd)),
+    });
 
     const artifact = await this.registerArtifact({
       sessionId: input.sessionId,
@@ -466,16 +466,13 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     });
     const out = this.resolveWritableTarget(input.cwd, input.outputPath);
 
-    const result = await runDocWorker<Record<string, unknown>>(
-      {
-        op: 'edit',
-        format: input.format,
-        sourcePath: src.absolutePath,
-        outputPath: out.absolutePath,
-        spec: input.spec,
-      },
-      this.#mergeWorkerOptions(input.workerOptions, input.cwd),
-    );
+    const result = await buildDocument({
+      paths: this.#paths, cwd: input.cwd, target: out,
+      assertActive: () => this.#assertActive(input.sessionId),
+      produce: outputPath => runDocWorker({
+        op: 'edit', format: input.format, sourcePath: src.absolutePath, outputPath, spec: input.spec,
+      }, this.#mergeWorkerOptions(input.workerOptions, input.cwd)),
+    });
 
     const artifact = await this.registerArtifact({
       sessionId: input.sessionId,
@@ -504,22 +501,18 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     readonly workerOptions?: WorkerCallOptions;
   }): Promise<{ readonly result: Record<string, unknown>; readonly artifact: SessionArtifactRecord }> {
     const src = this.resolveReadableTarget({ sessionId: input.sessionId, cwd: input.cwd, path: input.texPath });
-    const outRel = input.outputPdfPath ?? input.texPath.replace(/\.tex$/i, '.pdf');
+    const outRel = input.outputPdfPath ?? input.texPath.replace(/\.(?:tex|latex)$/i, '.pdf');
     const out = this.resolveWritableTarget(input.cwd, outRel);
-    const compileDir = this.#paths.directory(['artifacts', 'files', 'latex-build-' + randomUUID()], 'private');
-
-    let result: Record<string, unknown>;
-    try {
-      result = await runDocWorker<Record<string, unknown>>(
-        { op: 'compile_latex', texPath: src.absolutePath, outDir: compileDir, engine: input.engine ?? 'pdflatex' },
-        this.#mergeWorkerOptions(input.workerOptions, input.cwd),
-      );
-      const producedPdf = String(result['pdfPath']);
-      mkdirSync(resolve(out.absolutePath, '..'), { recursive: true });
-      writeFileSync(out.absolutePath, readFileSync(producedPdf));
-    } finally {
-      rmSync(compileDir, { recursive: true, force: true });
+    if (out.absolutePath === src.absolutePath) {
+      throw new FileProcessingError('INVALID_INPUT', 'The PDF output must differ from the source document.', 400);
     }
+    const result = await buildDocument({
+      paths: this.#paths, cwd: input.cwd, target: out, texSource: src.absolutePath,
+      assertActive: () => this.#assertActive(input.sessionId),
+      produce: (_, outDir) => runDocWorker({
+        op: 'compile_latex', texPath: src.absolutePath, outDir, engine: input.engine ?? 'pdflatex',
+      }, this.#mergeWorkerOptions(input.workerOptions, input.cwd)),
+    });
 
     const artifact = await this.registerArtifact({
       sessionId: input.sessionId,

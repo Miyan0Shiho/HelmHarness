@@ -3,12 +3,13 @@ import { linkSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync,
 import { join } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { afterEach, test } from 'node:test';
-import { FileArtifactManager } from '../src/files/index.ts';
+import { createFileTools, FileArtifactManager } from '../src/files/index.ts';
+import { publicDocument } from '../src/files/public.ts';
 import { createHttpServer } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
-import { cleanupTestWorkspaces, createTestWorkspace } from './tool-harness.ts';
+import { cleanupTestWorkspaces, context, createTestWorkspace } from './tool-harness.ts';
 
 afterEach(cleanupTestWorkspaces);
 
@@ -79,6 +80,24 @@ test('session downloads, PDF previews and model attachments reject links substit
     });
     const content = 'files/' + record.fileId + '/content';
     const published = 'artifacts/' + artifact.artifactId;
+    const files = (await get('files')).json().files;
+    const artifacts = (await get('artifacts')).json().artifacts;
+    assert.equal(files[0].storedPath, undefined);
+    assert.equal(files[0].workspaceRelPath, 'image.png');
+    assert.equal(artifacts[0].filePath, undefined);
+    assert.equal(artifacts[0].workspaceRelPath, 'example.pdf');
+    assert.equal(artifacts[0].previewPdfPath, '/api/sessions/' + sessionId + '/' + published + '/preview/pdf');
+    assert.equal((await get(published + '/preview')).json().pdfUrl, artifacts[0].previewPdfPath);
+    const post = (path: string, payload: Record<string, unknown>) => app.inject({
+      method: 'POST', url: '/api/sessions/' + sessionId + '/' + path, payload,
+      headers: { host: '127.0.0.1:4317', 'content-type': 'application/json' },
+    });
+    const attached = await post('files', { items: [{ kind: 'workspace_ref', path: 'image.png' }] });
+    assert.equal(attached.statusCode, 200);
+    assert.deepEqual(Object.keys(attached.json().files[0]).sort(), Object.keys(files[0]).sort());
+    const created = await post('artifacts', { path: 'example.pdf', renderPreview: false });
+    assert.equal(created.statusCode, 200);
+    assert.deepEqual(Object.keys(created.json().artifact).sort(), Object.keys(artifacts[0]).sort());
     assert.equal((await get(content)).body, 'original image');
     assert.equal((await get(published + '/download')).body, '%PDF-1.7');
     assert.equal((await get(published + '/preview/pdf')).body, '%PDF-1.7');
@@ -149,6 +168,38 @@ test('a preview page must be an ordinary file inside its own artifact directory'
     unlinkSync(page);
     symlinkSync(outside, page);
     assert.throws(() => manager.openArtifactContent(cwd, preview, 1), { code: 'PATH_FORBIDDEN' });
+  } finally {
+    manager.close();
+  }
+});
+
+test('tool receipts and public previews use workspace paths and session URLs without leaking private directories', async () => {
+  const { workspace: cwd, protectedDir: dataDir } = createTestWorkspace();
+  const manager = new FileArtifactManager({ dataDir });
+  const sessionId = 'ses_1';
+  try {
+    const tools = createFileTools({ manager, sessionId, cwd });
+    const args = { format: 'xlsx', outputPath: 'report.xlsx', renderPreview: false, spec: { rows: [['ok']] } };
+    const call = { id: 'generate', name: 'doc_generate', argumentsJson: JSON.stringify(args) };
+    const prepared = await tools.prepare(call, args);
+    const result = await tools.execute(prepared, context(call.id));
+    assert.equal(result.isError, false, result.content);
+    const receipt = JSON.parse(result.content);
+    assert.equal(receipt.result.path, 'report.xlsx');
+    assert.equal(receipt.artifact.filePath, undefined);
+    assert.equal(receipt.artifact.workspaceRelPath, 'report.xlsx');
+    assert.deepEqual(result.structuredContent, receipt);
+    const record = manager.getArtifact(sessionId, receipt.artifact.artifactId);
+    assert.ok(record);
+    assert.equal(readFileSync(record.filePath).subarray(0, 2).toString(), 'PK');
+    const preview = publicDocument({
+      artifact: { ...record, previewPages: [join(dataDir, 'example.png')], previewPdfPath: join(dataDir, 'example.pdf') },
+      result: { pdfPath: record.filePath, warnings: [dataDir], logTail: cwd },
+    });
+    const base = '/api/sessions/' + sessionId + '/artifacts/' + record.artifactId + '/preview/';
+    assert.deepEqual(preview.artifact.previewPages, [base + '1']);
+    assert.equal(preview.artifact.previewPdfPath, base + 'pdf');
+    assert.deepEqual(preview.result, { pdfPath: 'report.xlsx', warningCount: 1 });
   } finally {
     manager.close();
   }

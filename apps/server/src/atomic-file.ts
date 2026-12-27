@@ -18,7 +18,7 @@ function sameFile(expected: BigIntStats, actual: BigIntStats | undefined): boole
  * the existing mode/DACL. A failed exclusive create never unlinks a stranger. */
 export function writeAtomicFile(
   target: string,
-  contents: string | Buffer,
+  contents: string | Buffer | ((fd: number) => void),
   options: { preserveMode?: number; validateCurrent?: () => void } = {},
 ): void {
   const path = resolve(target);
@@ -41,7 +41,8 @@ export function writeAtomicFile(
       fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
       owned = fstatSync(fd, { bigint: true });
     }
-    writeFileSync(fd, contents);
+    if (typeof contents === 'function') contents(fd);
+    else writeFileSync(fd, contents);
     if (process.platform !== 'win32' && options.preserveMode !== undefined) {
       fchmodSync(fd, options.preserveMode & 0o777);
     }
