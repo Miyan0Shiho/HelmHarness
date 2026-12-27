@@ -81,7 +81,6 @@ export function App() {
   const activity = useSessionsStore(s => s.activity);
   const workflow = useSessionsStore(s => s.workflow);
   const goal = useSessionsStore(s => s.goal);
-  const sessionFiles = useSessionsStore(s => s.sessionFiles);
   const sessionArtifacts = useSessionsStore(s => s.sessionArtifacts);
   const sessionCheckpoints = useSessionsStore(s => s.sessionCheckpoints);
   const sessionObservability = useSessionsStore(s => s.sessionObservability);
@@ -454,7 +453,6 @@ export function App() {
                     sessionId={activeSession?.sessionId ?? null}
                     activity={activity}
                     workflow={workflow}
-                    sessionFiles={sessionFiles}
                     lastBudget={lastBudget}
                     onSend={sendPrompt}
                     onSteer={sendSteer}
