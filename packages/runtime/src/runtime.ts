@@ -765,6 +765,10 @@ export class AgentRuntime {
         requestId: run.requestId,
         message: userMessage,
       });
+      if (run.stopRequested) {
+        await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
+        return;
+      }
       if (this.hooks?.beforeUserPrompt !== undefined) {
         const decision = await this.hooks.beforeUserPrompt({
           sessionId: run.sessionId,
@@ -1568,6 +1572,9 @@ export class AgentRuntime {
         input: effectiveInput,
         approvalId,
       });
+      // The journal may yield or synchronously notify a subscriber that stops
+      // the run. A committed intent does not authorize a now-stale dispatch.
+      if (superseded()) return cancelled(item).result;
 
       let result: ToolResult;
       let subcallSequence = 0;
@@ -1919,6 +1926,10 @@ export class AgentRuntime {
       ...this.runEventBase(run), type: 'tool.subcall.started', parentToolCallId,
       toolCallId: call.id, toolName: name, input: effectiveInput, approvalId,
     });
+    if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
+      timing.decision(call, 'admission', this.hasPendingSteering(run) ? 'superseded' : 'cancelled');
+      return finish({ content: 'Programmatic tool call cancelled or superseded before execution.', isError: true });
+    }
     let result: ToolResult;
     timing.start(prepared, effectiveInput, approvalId);
     try {
@@ -2457,6 +2468,14 @@ export class AgentRuntime {
     reason: string,
   ): Promise<boolean> {
     if (run.terminal) return true;
+    // Cancellation can arrive while the final assistant message is being
+    // persisted or while waiting for the session lock. Keep the answer, but
+    // do not publish a successful outcome after accepting a stop.
+    if (status === 'completed' && run.stopRequested) {
+      status = 'cancelled';
+      finishReason = null;
+      reason = 'cancelled_by_user';
+    }
     if (status === 'completed' && run.steering.length > 0) return false;
     // On stop, retain accepted corrections without executing them. An unfinished
     // tool group is closed by crash recovery before it applies queued messages.

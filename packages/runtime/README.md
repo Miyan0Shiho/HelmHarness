@@ -66,6 +66,7 @@ await compaction.done;
 - **Provider 错误脱敏**：network / unknown 使用固定公开错误消息，不复制 SDK `error.message` 或原始返回体；401/403/429/400/404/422/5xx 既有分类保留。日志/事件只应记录序列化后的错误。
 - **DeepSeek 请求参数**：`createDeepSeekProvider` 快照 `reasoningEffort`（默认 `low`）、`maxOutputTokens`（默认 `8192`）与 `thinking`（默认 `enabled`），并以 `reasoning_effort`、`max_tokens`、顶层 `thinking:{type}` 发送；非法值在构造时被 Zod 拒绝。请求携带 tools 时，所有历史 assistant 轮（包括没有工具调用的轮次）的 `reasoning_content` 都会回传；不带 tools 时不回传。
 - **ToolRegistry**：`list` 声明 `inputSchema` 与 `requiresApproval`；`prepare` 只做无副作用归一化。Runtime 在副作用前校验工具名、唯一 id、完整 JSON、JSON Schema，持久化 `tool.started`，然后执行。
+- **停止与纠正**　`tool.started` 和 `tool.subcall.started` 表示调用意图已落盘。实际执行前还会复查停止、纠正和子调用取消信号。若在此期间失效，保留已有审批决定并写入未执行的错误回执。已进入工具的外部效果仍可能发生。助手消息落盘后、运行提交完成状态前收到停止时，保留消息，运行记为 `cancelled`。
 - **事件**：`message.user`、`message.assistant`、`tool.finished` 是完整历史；`assistant.delta` 仅用于流式展示；`run.status` 终态后迟到结果被丢弃。`message.user.requestId?`、`message.assistant.model?/providerId?` 是可选 journal 身份字段，由 Runtime 发射，旧历史无需这些字段。
 - **宿主消息来源**：可信宿主可在 `submit` 中设置可选 `origin: { kind: 'automation', label }`；Runtime 校验并快照标签，与原始 `content` 一起持久化。标签仅供展示，Provider、token 估算和压缩仍使用完整正文。HTTP/DSH 等外部适配器不能转发调用者提供的来源；旧消息缺少 `origin` 时保持原文。
 - **Compaction**：完整历史保留在 Store，`compaction.completed` 事件携带检查点；模型可见历史 = 摘要 system message + `cutIndex` 之后的最近消息。摘要失败/为空/未缩小/取消都不替换检查点。
