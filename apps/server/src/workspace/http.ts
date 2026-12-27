@@ -1,5 +1,10 @@
+import { isUtf8 } from 'node:buffer';
 import { execFile } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync, existsSync, fchmodSync, lstatSync, mkdirSync, openSync,
+  readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { dirname, extname, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
@@ -16,9 +21,10 @@ const TreeQuery = z.object({
   path: z.string().max(4096).optional(),
   showHidden: z.enum(['0', '1', 'true', 'false']).optional(),
 });
+const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const FileQuery = z.object({
   path: z.string().min(1).max(4096),
-  maxBytes: z.coerce.number().int().min(1024).max(2 * 1024 * 1024).optional(),
+  maxBytes: z.coerce.number().int().min(1024).max(MAX_TEXT_BYTES).optional(),
 });
 const SearchQuery = z.object({
   q: z.string().max(512).optional(),
@@ -34,7 +40,8 @@ const GrepQuery = z.object({
 });
 const SaveFileBody = z.object({
   path: z.string().min(1).max(4096),
-  content: z.string().max(2 * 1024 * 1024),
+  content: z.string().max(MAX_TEXT_BYTES),
+  expectedVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict();
 const GitQuery = z.object({
   path: z.string().max(4096).optional(),
@@ -71,6 +78,8 @@ export interface WorkspaceFilePreview {
   readonly mimeType: string;
   readonly language?: string;
   readonly content?: string;
+  /** SHA-256 of the complete raw UTF-8 file. Absent on read-only previews. */
+  readonly version?: string;
   readonly dataUrl?: string;
   readonly truncated: boolean;
 }
@@ -122,12 +131,13 @@ function toPosixRel(root: string, target: string): string {
   return sep === '/' ? rel : rel.split(sep).join('/');
 }
 
-function isBinaryBuffer(buffer: Buffer): boolean {
-  const sample = buffer.subarray(0, Math.min(buffer.length, 8192));
-  for (let i = 0; i < sample.length; i += 1) {
-    if (sample[i] === 0) return true;
-  }
-  return false;
+function isBinaryBuffer(buffer: Buffer, truncated = false): boolean {
+  // A byte limit can split an otherwise valid multi-byte character.
+  return buffer.includes(0) || (!truncated && !isUtf8(buffer));
+}
+
+function fileVersion(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
 }
 
 function resolveDir(guard: PathGuard, relInput?: string): string {
@@ -206,14 +216,17 @@ function readPrefixBytes(filePath: string, maxBytes: number): Buffer {
   }
 }
 
-function previewFile(guard: PathGuard, relInput: string, maxBytes: number): WorkspaceFilePreview {
-  let targetFile: string;
+function resolveFile(guard: PathGuard, relInput: string): string {
   try {
-    targetFile = guard.resolve(relInput);
+    return guard.resolve(relInput);
   } catch (error) {
     if (error instanceof ToolInputError) throw new ServiceFailure('WORKSPACE_PATH_DENIED', error.message, 403);
     throw error;
   }
+}
+
+function previewFile(guard: PathGuard, relInput: string, maxBytes: number): WorkspaceFilePreview {
+  const targetFile = resolveFile(guard, relInput);
   let stat;
   try { stat = statSync(targetFile); }
   catch { throw new ServiceFailure('WORKSPACE_PATH_NOT_FOUND', 'File does not exist.', 404); }
@@ -231,7 +244,8 @@ function previewFile(guard: PathGuard, relInput: string, maxBytes: number): Work
         mimeType: imageMime, truncated: true,
       };
     }
-    const raw = readFileSync(targetFile);
+    const raw = readPrefixBytes(targetFile, stat.size + 1);
+    if (raw.length !== stat.size) throw fileConflict();
     return {
       relPath, name, sizeBytes: stat.size, kind: 'image', mimeType: imageMime,
       dataUrl: `data:${imageMime};base64,${raw.toString('base64')}`,
@@ -239,19 +253,21 @@ function previewFile(guard: PathGuard, relInput: string, maxBytes: number): Work
     };
   }
 
-  // Bounded fd read prevents OOM when previewing multi-hundred-MB logs or binary blobs.
-  const readLimit = Math.min(stat.size, maxBytes);
-  const slice = readPrefixBytes(targetFile, readLimit);
-  if (isBinaryBuffer(slice)) {
+  // A bounded extra byte detects growth during the read. Never issue an
+  // editable version for a truncated view or a lossy UTF-8 decoding.
+  const raw = readPrefixBytes(targetFile, Math.min(stat.size, maxBytes) + 1);
+  const truncated = stat.size > maxBytes || raw.length !== stat.size;
+  const slice = raw.subarray(0, maxBytes);
+  if (isBinaryBuffer(slice, truncated)) {
     return {
       relPath, name, sizeBytes: stat.size, kind: 'binary_unsupported',
-      mimeType: 'application/octet-stream', truncated: stat.size > readLimit,
+      mimeType: 'application/octet-stream', truncated,
     };
   }
   const language = ext === '.svg'
     ? 'xml'
     : (EXT_LANGUAGE[ext] ?? (name.toLowerCase() === 'dockerfile' ? 'dockerfile' : 'text'));
-  const svgDataUrl = ext === '.svg' && stat.size <= DEFAULT_MAX_TEXT_BYTES
+  const svgDataUrl = ext === '.svg' && !truncated && stat.size <= DEFAULT_MAX_TEXT_BYTES
     ? `data:image/svg+xml;base64,${slice.toString('base64')}`
     : undefined;
   return {
@@ -259,34 +275,66 @@ function previewFile(guard: PathGuard, relInput: string, maxBytes: number): Work
     mimeType: ext === '.md' ? 'text/markdown' : ext === '.svg' ? 'image/svg+xml' : 'text/plain',
     language,
     content: slice.toString('utf8'),
+    ...(truncated ? {} : { version: fileVersion(slice) }),
     ...(svgDataUrl === undefined ? {} : { dataUrl: svgDataUrl }),
-    truncated: stat.size > readLimit,
+    truncated,
   };
 }
 
-function saveWorkspaceFile(guard: PathGuard, relInput: string, content: string): { readonly relPath: string; readonly sizeBytes: number } {
-  let targetFile: string;
+function fileConflict(): ServiceFailure {
+  return new ServiceFailure('WORKSPACE_FILE_CONFLICT', '文件已更改或删除。请先复制草稿，再重新加载文件。', 409);
+}
+
+function verifyVersion(guard: PathGuard, path: string, target: string, expectedVersion: string): void {
+  if (resolveFile(guard, path) !== target) throw fileConflict();
+  const stat = statSync(target, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size > MAX_TEXT_BYTES) throw fileConflict();
+  const bytes = readPrefixBytes(target, stat.size + 1);
+  if (bytes.length !== stat.size || isBinaryBuffer(bytes) || fileVersion(bytes) !== expectedVersion) {
+    throw fileConflict();
+  }
+}
+
+function saveWorkspaceFile(
+  guard: PathGuard,
+  { path, content, expectedVersion }: z.infer<typeof SaveFileBody>,
+): { readonly relPath: string; readonly sizeBytes: number } {
+  const target = resolveFile(guard, path);
+  const current = statSync(target, { throwIfNoEntry: false });
+  const bytes = Buffer.from(content, 'utf8');
+  if (expectedVersion !== undefined) {
+    // Bind conditional writes to the canonical relative name returned by GET.
+    // A link redirected to another file with identical bytes is still a conflict.
+    if (!current?.isFile() || current.size > MAX_TEXT_BYTES || toPosixRel(guard.workspace, target) !== path) {
+      throw fileConflict();
+    }
+    if (bytes.length > MAX_TEXT_BYTES || bytes.includes(0) || bytes.toString('utf8') !== content) {
+      throw new ServiceFailure('WORKSPACE_INVALID_TEXT', '请保存不含空字符且不超过 2 MiB 的 UTF-8 文本。', 400);
+    }
+  } else {
+    // Compatibility for callers that create new files without a prior preview.
+    if (current && !current.isFile()) throw new ServiceFailure('WORKSPACE_INVALID_PATH', 'Target path is not a regular file.', 400);
+    mkdirSync(dirname(target), { recursive: true });
+  }
+  const tmp = join(dirname(target), '.helm-edit-' + randomUUID());
+  const fd = openSync(tmp, 'wx', 0o600);
   try {
-    targetFile = guard.resolve(relInput);
+    try {
+      writeFileSync(fd, bytes);
+      if (current) fchmodSync(fd, current.mode & 0o777);
+    } finally {
+      closeSync(fd);
+    }
+    // Keep the check and rename synchronous and adjacent. Other writers in
+    // this process cannot interleave here. External editors do not share a lock.
+    if (expectedVersion !== undefined) verifyVersion(guard, path, target, expectedVersion);
+    renameSync(tmp, target);
   } catch (error) {
-    if (error instanceof ToolInputError) throw new ServiceFailure('WORKSPACE_PATH_DENIED', error.message, 403);
+    try { unlinkSync(tmp); } catch { /* Preserve the original error. */ }
+    if (expectedVersion !== undefined && (error as NodeJS.ErrnoException).code === 'ENOENT') throw fileConflict();
     throw error;
   }
-  let existingMode: number | null = null;
-  if (existsSync(targetFile)) {
-    const st = statSync(targetFile);
-    if (!st.isFile()) throw new ServiceFailure('WORKSPACE_INVALID_PATH', 'Target path is not a regular file.', 400);
-    existingMode = st.mode & 0o777;
-  }
-  mkdirSync(dirname(targetFile), { recursive: true });
-  const tmp = `${targetFile}.helm-edit-${process.pid}-${Date.now()}`;
-  const buf = Buffer.from(content, 'utf8');
-  writeFileSync(tmp, buf);
-  if (existingMode !== null) {
-    try { chmodSync(tmp, existingMode); } catch { /* ignore */ }
-  }
-  renameSync(tmp, targetFile);
-  return { relPath: toPosixRel(guard.workspace, targetFile), sizeBytes: buf.byteLength };
+  return { relPath: toPosixRel(guard.workspace, target), sizeBytes: bytes.length };
 }
 
 async function inspectWorkspaceGit(guard: PathGuard, diffPath?: string): Promise<WorkspaceGitView> {
@@ -358,7 +406,7 @@ async function inspectWorkspaceGit(guard: PathGuard, diffPath?: string): Promise
       if (existsSync(fullPath) && statSync(fullPath).isFile()) {
         const st = statSync(fullPath);
         const bytes = readPrefixBytes(fullPath, Math.min(st.size, 128 * 1024));
-        if (!isBinaryBuffer(bytes)) {
+        if (!isBinaryBuffer(bytes, bytes.length < st.size)) {
           const lines = bytes.toString('utf8').split('\n').map(l => '+' + l);
           diff = `--- /dev/null\n+++ b/${safeRel}\n@@ -0,0 +1,${lines.length} @@\n${lines.join('\n')}`;
         }
@@ -467,7 +515,7 @@ export function registerWorkspaceRoutes(
     const { id } = IdParam.parse(request.params);
     const body = SaveFileBody.parse(request.body);
     const guard = await guardFor(id);
-    const saved = saveWorkspaceFile(guard, body.path, body.content);
+    const saved = saveWorkspaceFile(guard, body);
     options.onWorkspaceChanged?.(id);
     return saved;
   });
