@@ -397,6 +397,7 @@ export interface WorkspaceFilePreview {
   readonly mimeType: string;
   readonly language?: string;
   readonly content?: string;
+  readonly version?: string;
   readonly dataUrl?: string;
   readonly truncated: boolean;
 }

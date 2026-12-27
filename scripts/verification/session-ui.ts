@@ -50,7 +50,8 @@ try {
   mkdirSync(workspace);
   mkdirSync(other);
   mkdirSync(join(temp, '.git'));
-  writeFileSync(join(workspace, 'draft.txt'), 'version one\n');
+  const draftPath = join(workspace, 'draft.txt');
+  writeFileSync(draftPath, '\uFEFFversion one\r\n');
   writeFileSync(join(other, 'draft.txt'), 'another session\n');
 
   const app = await createApplication({
@@ -231,6 +232,111 @@ try {
       assert.equal((await composer.textContent())?.trim(), '/goal');
       await composer.fill('');
       checks.push('slash-command-replaced');
+
+      const workbench = page.locator('[data-right-workbench]');
+      const preview = page.locator('[data-workspace-preview]');
+      const entry = page.locator('[data-workspace-entry="draft.txt"]');
+      const editor = preview.locator('textarea');
+      const save = preview.getByRole('button', { name: '保存', exact: true });
+      const beginEdit = async () => {
+        await preview.getByRole('button', { name: /编辑/ }).click();
+        await editor.waitFor();
+      };
+      const openWorkspace = async () => {
+        if (!(await workbench.isVisible())) await page.locator('[data-workbench-toggle]').click();
+        await workbench.waitFor();
+        await page.locator('[data-workbench-tab="workspace"]').click();
+      };
+      await openWorkspace();
+      await entry.click();
+      await beginEdit();
+      const unsaved = '本地草稿\n保留内容\n';
+      await editor.fill(unsaved);
+
+      // A completed turn refreshes workbench data. It must not dismiss an editor.
+      await app.service.submit({ sessionId: a.sessionId, requestId: 'revision', text: 'revision' });
+      await page.getByText('完成 revision', { exact: true }).first().waitFor();
+      await idle.waitFor();
+      await paint();
+      assert.equal(await editor.count(), 1, 'a background session refresh discarded an edit');
+      assert.equal(await editor.inputValue(), unsaved);
+      checks.push('editor-survives-workbench-refresh');
+
+      const requestsBeforeOpening: string[] = [];
+      const recordRequest = (request: import('playwright').Request) => {
+        if (request.url().includes('/sessions/' + b.sessionId + '/workspace/')) requestsBeforeOpening.push(request.url());
+      };
+      page.on('request', recordRequest);
+      await select(b);
+      await workbench.waitFor({ state: 'detached' });
+      await paint();
+      page.off('request', recordRequest);
+      assert.deepEqual(requestsBeforeOpening, [], 'a closing panel opened files in the next session');
+      await openWorkspace();
+      await paint();
+      assert.equal(await preview.count(), 0, 'another workspace inherited the selected file');
+      await entry.click();
+      await beginEdit();
+      assert.equal(await editor.inputValue(), 'another session\n');
+      await editor.fill('B 的保存内容\n');
+      const fileUrl = (id: string) => origin + '/api/sessions/' + id + '/workspace/file';
+      const heldSave = deferred();
+      const accepted = deferred();
+      await page.route(fileUrl(b.sessionId), async route => {
+        const response = await route.fetch();
+        accepted.resolve();
+        await heldSave.promise;
+        await route.fulfill({ response });
+      }, { times: 1 });
+      const completion = page.waitForResponse(fileUrl(b.sessionId));
+      try {
+        await save.click();
+        await accepted.promise;
+        await select(a);
+        await editor.waitFor();
+      } finally { heldSave.resolve(); }
+      assert.equal((await completion).status(), 200);
+      await paint();
+      assert.equal(await editor.inputValue(), unsaved);
+      assert.equal(readFileSync(join(other, 'draft.txt'), 'utf8'), 'B 的保存内容\n');
+      assert.equal(readFileSync(draftPath, 'utf8'), '\uFEFFversion one\r\n');
+      checks.push('editor-session-isolation-and-late-save');
+
+      // Preserve the old version across navigation. A conflicting save must
+      // leave both the editor and the external writer's bytes untouched.
+      writeFileSync(draftPath, '\uFEFFversion two\r\n');
+      const conflict = page.waitForResponse(fileUrl(a.sessionId));
+      await save.click();
+      assert.equal((await conflict).status(), 409);
+      await preview.getByRole('alert').getByText(/文件已更改或删除/).waitFor();
+      assert.equal(await editor.inputValue(), unsaved);
+      assert.equal(readFileSync(draftPath, 'utf8'), '\uFEFFversion two\r\n');
+      assert.equal(await preview.getByRole('button', { name: '复制草稿' }).isVisible(), true);
+      page.once('dialog', dialog => { void dialog.accept(); });
+      await preview.getByRole('button', { name: '放弃草稿并重载' }).click();
+      await beginEdit();
+      assert.equal(await editor.inputValue(), 'version two\n');
+      await editor.fill('确认后保存\n保留换行\n');
+      const success = page.waitForResponse(fileUrl(a.sessionId));
+      await save.click();
+      assert.equal((await success).status(), 200);
+      await editor.waitFor({ state: 'detached' });
+      assert.equal(readFileSync(draftPath, 'utf8'), '\uFEFF确认后保存\r\n保留换行\r\n');
+      checks.push('editor-conflict-retry-crlf-bom');
+
+      await preview.getByRole('button', { name: '目录' }).click();
+      await page.route(fileUrl(a.sessionId) + '?path=approved.txt', route => route.fulfill({
+        status: 404, json: { error: { code: 'TEST_MISSING', message: '临时不可读' } },
+      }), { times: 1 });
+      await page.locator('[data-workspace-entry="approved.txt"]').click();
+      await preview.getByRole('alert').waitFor();
+      assert.equal(await preview.getByRole('button', { name: '编辑' }).count(), 0);
+      assert.ok(!(await preview.textContent())?.includes('确认后保存'));
+      await preview.getByRole('button', { name: '重试' }).click();
+      await beginEdit();
+      assert.equal(await editor.inputValue(), 'explicit approval only\n');
+      await preview.getByRole('button', { name: '取消编辑' }).click();
+      checks.push('failed-preview-isolation-and-retry');
 
       assert.deepEqual(errors, []);
       assert.equal(external, 0);

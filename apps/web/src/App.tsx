@@ -4,6 +4,7 @@ import { clsx } from 'clsx';
 import { useSessionsStore } from './stores/sessions-store.ts';
 import { useSystemStore } from './stores/system-store.ts';
 import { DEFAULT_WORKBENCH, useUiStore } from './stores/ui-store.ts';
+import { useWorkspaceDrafts } from './stores/workspace-drafts.ts';
 import {
   RIGHTBAR_DEFAULT,
   THREE_COL_MIN_VIEWPORT,
@@ -101,7 +102,17 @@ export function App() {
   const setMobileRightOpen = useUiStore(s => s.setMobileRightOpen);
   const rightWidth = useUiStore(s => s.rightWidth);
   const workbench = useUiStore(s => (activeSessionId ? (s.workbenchBySession[activeSessionId] ?? DEFAULT_WORKBENCH) : DEFAULT_WORKBENCH));
-  const workspacePreviewPath = useUiStore(s => s.workspacePreviewPath);
+  const workspacePreviewPath = useUiStore(s => activeSessionId ? s.workspacePreviewBySession[activeSessionId]?.path : undefined);
+  const hasUnsavedFiles = useWorkspaceDrafts(s => {
+    for (const draft of s.drafts.values()) if (draft.text !== draft.initialText) return true;
+    return false;
+  });
+  useEffect(() => {
+    if (!hasUnsavedFiles) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasUnsavedFiles]);
   const setWorkbenchOpen = useUiStore(s => s.setWorkbenchOpen);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
   const openView = useUiStore(s => s.openView);
@@ -168,23 +179,23 @@ export function App() {
   }, [frameWidth, toggleKey]);
 
   // Keep docked panels mounted during their brief slide-out animation, then unmount cleanly.
-  const [rightRendered, setRightRendered] = useState(layout.rightDockedOpen);
+  const [rightRenderedFor, setRightRenderedFor] = useState(layout.rightDockedOpen ? activeSessionId : null);
   const lastRightWidthRef = useRef(layout.rightTrackWidth || RIGHTBAR_DEFAULT);
   if (layout.rightDockedOpen && layout.rightTrackWidth > 0) {
     lastRightWidthRef.current = layout.rightTrackWidth;
   }
   useEffect(() => {
     if (layout.rightMode !== 'dock') {
-      setRightRendered(false);
+      setRightRenderedFor(null);
       return;
     }
     if (layout.rightDockedOpen) {
-      setRightRendered(true);
+      setRightRenderedFor(activeSessionId);
       return;
     }
-    const timer = window.setTimeout(() => setRightRendered(false), TRACK_TRANSITION_MS);
+    const timer = window.setTimeout(() => setRightRenderedFor(null), TRACK_TRANSITION_MS);
     return () => window.clearTimeout(timer);
-  }, [layout.rightMode, layout.rightDockedOpen]);
+  }, [layout.rightMode, layout.rightDockedOpen, activeSessionId]);
 
   const [leftRendered, setLeftRendered] = useState(layout.leftDockedOpen);
   useEffect(() => {
@@ -303,8 +314,10 @@ export function App() {
     prevViewportRef.current === frameWidth && prevToggleKeyRef.current !== toggleKey;
   const easeTrack = !rightDragging && (animatingTracks || isDiscreteToggle);
   const showLeft = layout.leftMode === 'dock' && (layout.leftDockedOpen || leftRendered);
-  const showRight =
-    layout.rightMode === 'dock' && Boolean(activeSession) && (layout.rightDockedOpen || rightRendered);
+  // An outgoing panel may animate only in its own session. Mounting a hidden
+  // replacement here would start workspace or browser requests for the next one.
+  const showRight = layout.rightMode === 'dock' && Boolean(activeSession)
+    && (layout.rightDockedOpen || rightRenderedFor === activeSessionId);
   const innerRightWidth = layout.rightDockedOpen
     ? layout.rightTrackWidth
     : lastRightWidthRef.current;
@@ -444,6 +457,7 @@ export function App() {
                   <div
                     style={{ width: `${layout.rightTrackWidth}px` }}
                     aria-hidden={!layout.rightDockedOpen}
+                    ref={node => { node?.toggleAttribute('inert', !layout.rightDockedOpen); }}
                     className={clsx(
                       'shrink-0 h-full overflow-hidden',
                       easeTrack && 'hh-track-transition',

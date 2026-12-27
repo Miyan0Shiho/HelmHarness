@@ -508,7 +508,7 @@ export function LeftSidebar({
         open={deleteTarget !== null}
         onOpenChange={open => { if (!open) setDeleteTarget(null); }}
         title="删除会话？"
-        description={`将永久移除「${deleteTarget?.title?.trim() || '未命名会话'}」的对话记录，工作区中的本地文件不会被删除。`}
+        description={`将永久移除「${deleteTarget?.title?.trim() || '未命名会话'}」的对话记录和未保存的草稿。工作区中的本地文件会保留。`}
         maxWidth="max-w-sm"
         footer={
           <>

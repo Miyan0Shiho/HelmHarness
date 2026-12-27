@@ -1,4 +1,6 @@
 import { create } from 'zustand';
+import { useUiStore } from './ui-store.ts';
+import { clearWorkspaceEdits } from './workspace-drafts.ts';
 import {
   cancelSession,
   compactSession,
@@ -644,6 +646,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         if (activeId) void get().refreshBranches();
         break;
       case 'session.deleted':
+        useUiStore.getState().forgetSession(ev.sessionId);
+        clearWorkspaceEdits(ev.sessionId);
         if (get().sessionsLoading) void get().loadSessions(false);
         else listRevision++;
         set(state => ({
@@ -916,6 +920,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
 
     async deleteTargetSession(sessionId) {
       await deleteSession(sessionId);
+      useUiStore.getState().forgetSession(sessionId);
+      clearWorkspaceEdits(sessionId);
       listRevision++;
       const wasActive = get().activeSessionId === sessionId;
       const remaining = get().sessions.filter(s => s.sessionId !== sessionId);

@@ -4,9 +4,11 @@
 
 `pnpm --filter helmharness-web test` 随 `pnpm test` 运行，检查延迟确认、事件丢失与重连、会话切换和辅助请求乱序。通过手动控制模型事件、网络回包、定时器和绘制顺序复现竞态。
 
-先执行 `pnpm build`，再执行 `node scripts/verification/session-ui.ts`。它在本机无头 Chrome、临时工作区和 SQLite 上运行受控 Provider，禁止浏览器对外请求。检查输入时的快捷键、明确审批后的文件效果、停止请求晚于新一轮审批时的保护、发出消息后继续编辑和切换会话、载入失败后的重试。此命令不使用真实模型。
+先执行 `pnpm build`，再执行 `node scripts/verification/session-ui.ts`。它在本机无头 Chrome、临时工作区和 SQLite 上运行受控 Provider，禁止浏览器对外请求。检查输入时的快捷键、明确审批后的文件效果、停止请求晚于新一轮审批时的保护、发出消息后继续编辑和切换会话、载入失败后的重试、编辑草稿跨面板与会话的隔离、保存冲突恢复以及 BOM 和 CRLF 的保留。文件草稿只留在当前页面内存中，刷新或关闭前请保存或复制。此命令不使用真实模型。
 
 Web 停止按钮向 `POST /api/sessions/:id/cancel` 发送当前界面的 `target`，值为 `{ "kind": "run", "runId": "…" }` 或 `{ "kind": "compaction", "compactionId": "…" }`。服务端先核对活动再暂停持续目标。过期请求返回 409 `SESSION_ACTIVITY_CHANGED`，不会取消或暂停新任务。旧客户端的空请求体仍按会话停止。用 `node --test apps/server/tests/cancel-target.test.ts` 验证目标自动继续、压缩、跨会话和待审批状态。
+
+工作区 `GET /api/sessions/:id/workspace/file` 仅为完整 UTF-8 文本返回原文件字节的 SHA-256 `version`。同一路径的 `PUT` 可传入预览返回的规范相对路径 `relPath` 作为 `path`、新文本 `content` 与原 `expectedVersion`。文件删除、替换为目录、路径转向或内容改变时返回 409 `WORKSPACE_FILE_CONFLICT`。不带版本的兼容请求仍可创建或直接写入文件。用 `node --test apps/server/tests/workspace-save.test.ts` 核对精确字节、保护路径和并发保存。同一服务进程同步核对并重命名，外部编辑器仍有可能在最后一次核对与重命名之间写入。
 
 ## v0.6.0 P0 模型验收
 
