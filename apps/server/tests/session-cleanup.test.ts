@@ -69,6 +69,23 @@ test('a rejected session delete retains the live policy, files, checkpoints and 
   assert.deepEqual(store.pendingSessionCleanups(), []);
 });
 
+test('an unknown upload neighbor blocks cleanup across restart until preserved separately', async t => {
+  const { service, sessionId, restart, file, observed, path } = await setup(t);
+  const neighbor = join(file.storedPath, '..', 'not-managed.txt');
+  writeFileSync(neighbor, 'private');
+  await assert.rejects(service.deleteSession({ sessionId }), { code: 'SESSION_CLEANUP_INCOMPLETE' });
+  const after = await restart();
+  assert.deepEqual(after.store.pendingSessionCleanups(), [sessionId]);
+  assert.equal(readFileSync(neighbor, 'utf8'), 'private');
+  assert.equal(readFileSync(file.storedPath, 'utf8'), 'test');
+  rmSync(neighbor);
+  await after.service.deleteSession({ sessionId });
+  assert.deepEqual(after.store.pendingSessionCleanups(), []);
+  assert.deepEqual(observed, [sessionId]);
+  assert.equal(existsSync(file.storedPath), false);
+  assert.equal(readFileSync(path, 'utf8'), 'current');
+});
+
 for (const mode of ['retry', 'restart']) {
   test('post-commit cleanup failure remains visible and can finish on ' + mode, async t => {
     const { service, store, sessionId, restart, path, cwd, file, observed } = await setup(t);

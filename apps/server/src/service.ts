@@ -650,9 +650,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     clear('permissions', () => permissions.deleteSession(id));
     clear('goals', () => { goals.deleteForSession(id); });
     clear('checkpoints', () => checkpoints.deleteSession(id));
-    clear('files', () => {
-      for (const file of files.listFiles(id)) files.deleteFile(id, file.fileId);
-    });
+    clear('files', () => files.deleteSession(id));
     clear('profile', () => profiles.delete(id));
     clear('trace', () => {
       if (!traces.deleteSession(id)) throw new Error('Cannot confirm trace cleanup.');
