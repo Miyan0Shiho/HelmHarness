@@ -9,6 +9,8 @@ node_modules/
 dist/
 .helmharness/
 .helmharness-demo/
+private-review-*/
+/token.txt
 test-results/
 playwright-report/
 *.sqlite

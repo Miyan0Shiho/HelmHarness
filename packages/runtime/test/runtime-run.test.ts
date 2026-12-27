@@ -94,6 +94,37 @@ describe('runtime agent loop', () => {
     expect(runtime.getRun(handle.runId)?.status).toBe('completed');
   });
 
+  it.each([
+    { finishReason: 'length', content: '' },
+    { finishReason: 'length', content: 'unfinished' },
+    { finishReason: 'content_filter', content: 'partial' },
+    { finishReason: 'unknown', content: '' },
+  ] as const)('retains an incomplete $finishReason response without declaring success or retrying ($content)', async ({ finishReason, content }) => {
+    const { store, provider, runtime } = setup({ maxProviderRetries: 2 });
+    provider.enqueueEvents(textEvents(content, { finishReason, reasoning: 'fixture' }));
+    provider.enqueueEvents(textEvents('recovered'));
+    const first = await start(runtime, 'limited', 'first');
+    const expected = {
+      status: 'failed', finishReason,
+      error: { code: 'INCOMPLETE_RESPONSE', details: { finishReason, outputEmpty: !content } },
+    };
+    expect(await first.done).toMatchObject(expected);
+    expect(runtime.getRun(first.runId)).toMatchObject(expected);
+    expect(eventsOfType(store, 'run.status').at(-1)).toMatchObject(expected);
+    expect(store.messagesOf('limited').at(-1)).toMatchObject({ role: 'assistant', content, finishReason });
+    expect(eventsOfType(store, 'provider.retrying')).toHaveLength(0);
+    expect(provider.requests).toHaveLength(1);
+    const reopened = createRuntime({ store, provider, tools: new ScriptedTools(), config: { model: 'fixture-model' } });
+    cleanups.push(() => reopened.close());
+    const replay = await start(reopened, 'limited', 'first');
+    expect(replay.duplicate).toBe(true);
+    expect(await replay.done).toMatchObject(expected);
+    expect(provider.requests).toHaveLength(1);
+    const next = await start(runtime, 'limited', 'next', 'continue');
+    expect(await next.done).toMatchObject({ status: 'completed', finishReason: 'stop' });
+    expect(provider.requests).toHaveLength(2);
+  });
+
   it('deduplicates a requestId and allows only one active run per session', async () => {
     const { store, provider, runtime } = setup();
     provider.enqueueEvents(textEvents('once'));

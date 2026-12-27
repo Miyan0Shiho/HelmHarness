@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { buildModelMessages } from '../src/context/projection.js';
+import { estimateMessagesTokens } from '../src/internal/estimate.js';
 import type { HistoryMessage } from '../src/domain/messages.js';
 import { ProviderError } from '../src/domain/errors.js';
+import { DEFAULT_COMPACTION_CONFIG } from '../src/context/compaction.js';
 import { createRuntime, type RuntimeConfigOverrides } from '../src/runtime.js';
 import { MemoryStore } from './support/memory-store.js';
 import { ScriptedProvider, textEvents } from './support/scripted-provider.js';
@@ -83,6 +86,65 @@ const conversation: HistoryMessage[] = [
 ];
 
 describe('context compaction', () => {
+  it.each([true, false])('applies measured pressure before sending the second request (calibration %s)', async enabled => {
+    const { runtime, provider } = setup({ systemPrompt: 's', contextWindowTokens: 1000, reservedOutputTokens: 260,
+      contextSafetyMarginTokens: 40, calibrateInputTokens: enabled,
+      compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 1 } });
+    const usage = { promptTokens: 640, completionTokens: 5, totalTokens: 645 };
+    provider.enqueueEvents([{ type: 'usage', usage }, ...textEvents('done')]);
+    if (enabled) provider.enqueueEvents(textEvents('Summary of the earlier task.'));
+    provider.enqueueEvents(textEvents('end'));
+    for (const [requestId, text] of [['a', 'A'.repeat(1600)], ['b', 'B'.repeat(360)]] as const) {
+      const result = await (await runtime.submit({ sessionId: 'cal', requestId, text })).done;
+      expect(result.status).toBe('completed');
+    }
+    expect(provider.requests).toHaveLength(enabled ? 3 : 2);
+    expect(provider.requests.at(-1)?.messages.at(-1)?.content).toBe('B'.repeat(360));
+    expect(provider.requests.at(-1)?.messages[0]?.role).toBe(enabled ? 'system' : 'user');
+  });
+
+  it.each([0, 256, 512, 513, 8192])('selects summary guidance using %i reserved output tokens', async reservedOutputTokens => {
+    const { store, provider, runtime } = setup({ reservedOutputTokens });
+    store.seed('short', conversation);
+    provider.enqueueEvents(textEvents('Project BLUE-WHALE, saved.'));
+    const outcome = await (await runtime.compact({ sessionId: 'short', requestId: 'c' })).done;
+    expect(outcome.status).toBe('compacted');
+    const prompt = provider.requests[0]!.instructions;
+    if (reservedOutputTokens > 0 && reservedOutputTokens <= 512) {
+      expect(prompt).toContain('1-3 short lines');
+      expect(prompt).toContain('exact');
+      expect(prompt.length).toBeLessThanOrEqual(DEFAULT_COMPACTION_CONFIG.summaryInstructions.length);
+    } else {
+      expect(prompt).toBe(DEFAULT_COMPACTION_CONFIG.summaryInstructions);
+      expect(prompt).toContain('only this prefix');
+      expect(prompt).toContain('exact IDs, even those deferred');
+      expect(prompt).toContain('Do not solve tasks');
+    }
+  });
+
+  it('keeps an explicit summary policy even for small output budgets', async () => {
+    const { store, provider, runtime } = setup({
+      reservedOutputTokens: 512, compaction: { ...SMALL_COMPACTION, summaryInstructions: 'Use the custom policy.' },
+    });
+    store.seed('short', conversation);
+    provider.enqueueEvents(textEvents('Project BLUE-WHALE.'));
+    await (await runtime.compact({ sessionId: 'short', requestId: 'c' })).done;
+    expect(provider.requests[0]!.instructions).toBe('Use the custom policy.');
+  });
+
+  it('refuses to install a short answer when its system wrapper grows the projection', async () => {
+    const { store, provider, runtime } = setup();
+    store.seed('tiny', [
+      { role: 'user', content: 'a'.repeat(48) },
+      { role: 'assistant', content: 'ok', finishReason: 'stop', reasoning: '', toolCalls: [] },
+      ...conversation.slice(-2),
+    ]);
+    provider.enqueueEvents(textEvents('ok'));
+    const result = await (await runtime.compact({ sessionId: 'tiny', requestId: 'compact' })).done;
+    expect(result).toMatchObject({ status: 'skipped', reason: 'no_shrink' });
+    expect(store.checkpointOf('tiny')).toBeNull();
+  });
+
   it('checkpoints old history at a closed tool boundary, keeps everything durable, and continues with summary plus recent turns', async () => {
     const { store, provider, runtime } = setup();
     store.seed('s1', conversation);
@@ -95,6 +157,9 @@ describe('context compaction', () => {
     expect(outcome.status).toBe('compacted');
     if (outcome.status !== 'compacted') return;
 
+    expect(outcome.checkpoint.estimatedTokensAfter).toBe(
+      estimateMessagesTokens(buildModelMessages(conversation, outcome.checkpoint)),
+    );
     expect(outcome.checkpoint.cutIndex).toBe(4);
     expect(outcome.checkpoint.coveredMessages).toBe(4);
     expect(outcome.checkpoint.estimatedTokensAfter).toBeLessThan(
@@ -175,6 +240,66 @@ describe('context compaction', () => {
     if (noShrink.status === 'skipped') expect(noShrink.reason).toBe('no_shrink');
     expect(store.checkpointOf('s1')).toBeNull();
     expect(store.messagesOf('s1')).toHaveLength(conversation.length);
+  });
+
+  it.each(['length', 'content_filter', 'unknown'] as const)(
+    'rejects a nonempty but unfinished %s summary and keeps the previous checkpoint',
+    async finishReason => {
+      const { store, provider, runtime } = setup();
+      const old = {
+        checkpointId: 'keep', sessionId: 's1', summary: 'Original fact.', cutIndex: 2,
+        coveredMessages: 2, createdAt: 1, estimatedTokensBefore: 80, estimatedTokensAfter: 12,
+      };
+      const history = [...conversation.slice(-2), ...conversation];
+      store.seed('s1', history, old);
+      provider.enqueueEvents(textEvents('The deadline is', { finishReason }));
+      const outcome = await (await runtime.compact({ sessionId: 's1', requestId: 'partial' })).done;
+      expect(outcome).toMatchObject({
+        status: 'failed', error: { code: 'provider_protocol',
+          message: 'Summary did not finish normally (' + finishReason + '). Previous context retained.', details: { finishReason } },
+      });
+      expect(provider.requests).toHaveLength(1);
+      expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
+      expect(store.checkpointOf('s1')).toEqual(old);
+      expect(store.messagesOf('s1')).toEqual(history);
+    },
+  );
+
+  it('stops automatic compaction at a reasoning-only length limit without requesting the next chunk', async () => {
+    const { store, provider, runtime } = setup({
+      contextWindowTokens: 512, reservedOutputTokens: 64, contextSafetyMarginTokens: 16,
+    });
+    const history: HistoryMessage[] = [{ role: 'user', content: 'Long task. '.repeat(900) }, ...conversation];
+    store.seed('s1', history);
+    provider.enqueueEvents(textEvents('', { finishReason: 'length', reasoning: 'budget exhausted' }));
+    const outcome = await (await runtime.submit({ sessionId: 's1', requestId: 'r1', text: 'Continue.' })).done;
+    expect(outcome).toMatchObject({
+      status: 'failed', error: { code: 'CONTEXT_BUDGET_EXCEEDED', details: { reason: 'summary_failed', summaryCode: 'provider_protocol' } },
+    });
+    expect(provider.requests).toHaveLength(1);
+    expect(store.checkpointOf('s1')).toBeNull();
+    expect(store.messagesOf('s1').slice(0, history.length)).toEqual(history);
+    expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
+  });
+
+  it.each([1, 10])('rejects an unrecorded leading exchange of %i call(s) even on stop', async count => {
+    const { store, provider, runtime } = setup();
+    const old = {
+      checkpointId: 'keep', sessionId: 's1', summary: 'Original fact.', cutIndex: 2,
+      coveredMessages: 2, createdAt: 1, estimatedTokensBefore: 80, estimatedTokensAfter: 12,
+    };
+    const history = [...conversation.slice(-2), ...conversation];
+    store.seed('s1', history, old);
+    const batch = Array.from({ length: count }, (_, n) => 'TOOL CALL read_file({"path":"missing' + n + '"})');
+    provider.enqueueEvents(textEvents(batch.join('\n') + '\nTOOL RESULT (ok):\nnever observed'));
+    const outcome = await (await runtime.compact({ sessionId: 's1', requestId: 'invented' })).done;
+    expect(outcome).toMatchObject({
+      status: 'failed', error: { code: 'provider_protocol', details: { reason: 'unverified_exchange' } },
+    });
+    expect(provider.requests).toHaveLength(1);
+    expect(store.checkpointOf('s1')).toEqual(old);
+    expect(store.messagesOf('s1')).toEqual(history);
+    expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
   });
 
   it('keeps the original history when the summary provider fails', async () => {

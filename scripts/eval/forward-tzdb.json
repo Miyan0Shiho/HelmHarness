@@ -1,0 +1,537 @@
+{
+  "start": "2026-10-31T00:00Z",
+  "until": "2026-11-03T00:00Z",
+  "licenseSha256": "0613408568889f5739e5ae252b722a2659c02002839ad970a63dc5e9174b27cf",
+  "releases": {
+    "2026b": {
+      "release": "2026-04-22",
+      "titles": [
+        [
+          "2026a",
+          "2026-04-22"
+        ],
+        [
+          "2026a",
+          "2026-03-01"
+        ]
+      ],
+      "sha256": "114543d9f19a6bfeb5bca43686aea173d38755a3db1f2eec112647ae92c6f544",
+      "tzdata": "2026.2",
+      "tzdataZi": "2026b-dirty",
+      "wheelSha256": "bbe9af844f658da81a5f95019480da3a89415801f6cc966806612cc7169bffe7",
+      "zones": {
+        "America/Vancouver": {
+          "file": "northamerica",
+          "rows": [
+            [
+              2023,
+              "-8:00 Canada P%sT 2026 Mar 9"
+            ],
+            [
+              2025,
+              "-8:00 1:00 PDT 2026 Nov 1 02:00"
+            ],
+            [
+              2027,
+              "-7:00 - MST"
+            ],
+            [
+              1391,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1392,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -420
+            ]
+          ]
+        },
+        "America/Edmonton": {
+          "file": "northamerica",
+          "rows": [
+            [
+              1922,
+              "-7:00 Canada M%sT"
+            ],
+            [
+              1391,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1392,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -360
+            ],
+            [
+              "2026-11-01T08:00Z",
+              -420
+            ]
+          ]
+        },
+        "America/Inuvik": {
+          "file": "northamerica",
+          "rows": [
+            [
+              2394,
+              "-7:00 Canada M%sT"
+            ],
+            [
+              1391,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1392,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -360
+            ],
+            [
+              "2026-11-01T08:00Z",
+              -420
+            ]
+          ]
+        },
+        "America/Winnipeg": {
+          "file": "northamerica",
+          "rows": [
+            [
+              1792,
+              "-6:00 Canada C%sT"
+            ],
+            [
+              1391,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1392,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -300
+            ],
+            [
+              "2026-11-01T07:00Z",
+              -360
+            ]
+          ]
+        },
+        "America/Toronto": {
+          "file": "northamerica",
+          "rows": [
+            [
+              1739,
+              "-5:00 Canada E%sT"
+            ],
+            [
+              1391,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1392,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -240
+            ],
+            [
+              "2026-11-01T06:00Z",
+              -300
+            ]
+          ]
+        },
+        "America/St_Johns": {
+          "file": "northamerica",
+          "rows": [
+            [
+              1462,
+              "-3:30 Canada N%sT"
+            ],
+            [
+              1391,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1392,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -150
+            ],
+            [
+              "2026-11-01T04:30Z",
+              -210
+            ]
+          ]
+        },
+        "America/Havana": {
+          "file": "northamerica",
+          "rows": [
+            [
+              3376,
+              "-5:00 Cuba C%sT"
+            ],
+            [
+              3370,
+              "Rule Cuba 2012 max - Nov Sun>=1 0:00s 0 S"
+            ],
+            [
+              3371,
+              "Rule Cuba 2013 max - Mar Sun>=8 0:00s 1:00 D"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -240
+            ],
+            [
+              "2026-11-01T05:00Z",
+              -300
+            ]
+          ]
+        },
+        "Africa/Casablanca": {
+          "file": "africa",
+          "rows": [
+            [
+              1075,
+              "1:00 Morocco %z"
+            ],
+            [
+              937,
+              "Rule Morocco 2026 only - Feb 15 3:00 -1:00 -"
+            ],
+            [
+              938,
+              "Rule Morocco 2026 only - Mar 22 2:00 0 -"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              60
+            ]
+          ]
+        },
+        "Pacific/Kiritimati": {
+          "file": "australasia",
+          "rows": [
+            [
+              495,
+              "14:00 - %z"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              840
+            ]
+          ]
+        }
+      }
+    },
+    "2026c": {
+      "release": "2026-07-08",
+      "titles": [
+        [
+          "2026c",
+          "2026-07-08"
+        ],
+        [
+          "2026b",
+          "2026-04-22"
+        ]
+      ],
+      "sha256": "e4a178a4477f3d0ea77cc31828ff72aa38feff8d61aa13e7e99e142e9d902be4",
+      "tzdata": "2026.3",
+      "tzdataZi": "2026c",
+      "wheelSha256": "dc096730c87af6cab1b171c9d532be840741ff5d459015e7f6947bd7d7e54931",
+      "zones": {
+        "America/Edmonton": {
+          "file": "northamerica",
+          "rows": [
+            [
+              1988,
+              "-7:00 Canada M%sT 2026 Jun 18"
+            ],
+            [
+              1990,
+              "-7:00 1:00 MDT 2026 Nov 1 2:00"
+            ],
+            [
+              1992,
+              "-6:00 - CST"
+            ],
+            [
+              1391,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1392,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -360
+            ]
+          ]
+        },
+        "America/Inuvik": {
+          "file": "northamerica",
+          "rows": [
+            [
+              2483,
+              "-7:00 Canada M%sT"
+            ],
+            [
+              1391,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1392,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -360
+            ],
+            [
+              "2026-11-01T08:00Z",
+              -420
+            ]
+          ]
+        },
+        "Africa/Casablanca": {
+          "file": "africa",
+          "rows": [
+            [
+              946,
+              "1:00 Morocco %z 2026 Sep 20 2:00"
+            ],
+            [
+              947,
+              "0:00 - %z"
+            ],
+            [
+              938,
+              "Rule Morocco 2026 only - Feb 15 3:00 -1:00 -"
+            ],
+            [
+              939,
+              "Rule Morocco 2026 only - Mar 22 2:00 0 -"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              0
+            ]
+          ]
+        }
+      }
+    },
+    "2026d": {
+      "release": "2026-09-11",
+      "titles": [
+        [
+          "2026d",
+          "2026-09-11"
+        ],
+        [
+          "2026c",
+          "2026-07-08"
+        ]
+      ],
+      "sha256": "0cb2aa8e333c3dc049badc42a0c61f21987b8cd44e107fa900bad764aacc7767",
+      "tzdata": "2026.4",
+      "tzdataZi": "2026d",
+      "wheelSha256": "c2169a8b0a7a5e9674da5a135ccdfb2b3e671b333ed9fed17b41f73c34476e81",
+      "zones": {
+        "America/Inuvik": {
+          "file": "northamerica",
+          "rows": [
+            [
+              2517,
+              "-7:00 Canada M%sT 2026 Aug 21"
+            ],
+            [
+              2519,
+              "-7:00 Canada MDT 2026 Nov 1 2:00"
+            ],
+            [
+              2521,
+              "-6:00 - CST"
+            ],
+            [
+              1400,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1401,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -360
+            ]
+          ]
+        }
+      }
+    },
+    "2026e": {
+      "release": "2026-09-29",
+      "titles": [
+        [
+          "2026e",
+          "2026-09-29"
+        ],
+        [
+          "2026d",
+          "2026-09-11"
+        ]
+      ],
+      "sha256": "b26882805f26aac59d5b222978e6580484b834ccdc98be89df2f05a6dc53a652",
+      "tzdata": "2026.5",
+      "tzdataZi": "2026e",
+      "wheelSha256": "b683bd1b6659ddcd810ff02ad09ba821d4bf1065072805063eb35c49617905ac",
+      "zones": {
+        "America/Winnipeg": {
+          "file": "northamerica",
+          "rows": [
+            [
+              1875,
+              "-6:00 Canada C%sT 2026 Oct 31"
+            ],
+            [
+              1877,
+              "-6:00 Canada CDT 2026 Nov 1 2:00"
+            ],
+            [
+              1879,
+              "-5:00 - EST"
+            ],
+            [
+              1400,
+              "Rule Canada 2007 max - Mar Sun>=8 2:00 1:00 D"
+            ],
+            [
+              1401,
+              "Rule Canada 2007 max - Nov Sun>=1 2:00 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -300
+            ]
+          ]
+        }
+      }
+    },
+    "2026f": {
+      "release": "2026-10-27",
+      "titles": [
+        [
+          "2026f",
+          "2026-10-27"
+        ],
+        [
+          "2026e",
+          "2026-09-29"
+        ]
+      ],
+      "sha256": "01b4a91cec5167ed48c11e8ab78f2048cead78ce94b0cafcad0ae8c5a3044d3d",
+      "tzdata": "2026.6",
+      "tzdataZi": "2026f",
+      "wheelSha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec",
+      "zones": {
+        "America/Havana": {
+          "file": "northamerica",
+          "rows": [
+            [
+              3608,
+              "-5:00 Cuba C%sT"
+            ],
+            [
+              3600,
+              "Rule Cuba 2012 2025 - Nov Sun>=1 0:00s 0 S"
+            ],
+            [
+              3601,
+              "Rule Cuba 2013 2026 - Mar Sun>=8 0:00s 1:00 D"
+            ],
+            [
+              3602,
+              "Rule Cuba 2027 max - Nov Sun>=1 0:00s 0 S"
+            ]
+          ],
+          "offsets": [
+            [
+              "2026-10-31T00:00Z",
+              -240
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "links": {
+    "Canada/Central": [
+      "America/Winnipeg",
+      51
+    ],
+    "Canada/Eastern": [
+      "America/Toronto",
+      55
+    ],
+    "Canada/Mountain": [
+      "America/Edmonton",
+      56
+    ],
+    "Canada/Newfoundland": [
+      "America/St_Johns",
+      57
+    ],
+    "Canada/Pacific": [
+      "America/Vancouver",
+      58
+    ],
+    "Cuba": [
+      "America/Havana",
+      63
+    ],
+    "America/Yellowknife": [
+      "America/Edmonton",
+      285
+    ]
+  }
+}

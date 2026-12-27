@@ -72,6 +72,7 @@ export interface ListSessionsOptions {
 }
 
 export interface ListEventsOptions {
+  readonly runId?: string;
   readonly sessionId: string;
   readonly afterSeq?: number;
   readonly limit?: number;
@@ -173,6 +174,7 @@ const ReserveRunSchema = z.object({
   at: z.number().int().nonnegative(),
 }).strict();
 const ListEventsSchema = z.object({
+  runId: IdSchema.optional(),
   sessionId: IdSchema,
   afterSeq: z.number().int().nonnegative().default(0),
   limit: z.number().int().min(1).max(10_000).default(1000),
@@ -238,6 +240,7 @@ function storedRun(row: RunRow): RunRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     error,
+    finishReason: storedFinishReason(row),
   };
 }
 
@@ -282,6 +285,7 @@ export class SqliteStore implements Store {
   readonly #db: DatabaseHandle;
   readonly #now: () => number;
   readonly #filePath: string;
+  readonly #recovered: string[] = [];
   #closed = false;
 
   private constructor(db: DatabaseHandle, now: () => number, filePath: string) {
@@ -953,8 +957,18 @@ export class SqliteStore implements Store {
       sessionId: run.sessionId,
       status: run.status,
       error: run.error,
-      finishReason: storedFinishReason(row),
+      finishReason: run.finishReason ?? null,
     };
+  }
+
+  /** One statement, three indexed lookups. Never deserialize old history for the diagnostic observer. */
+  diagnosticAnchor(sessionId: string) {
+    this.#assertOpen();
+    return this.#db.prepare<[string, string, string], { cursor: number; position: number | null; checkpoint: string | null }>(`
+      SELECT (SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?) AS cursor,
+             (SELECT MAX(position) FROM messages WHERE session_id=?) AS position,
+             latest_checkpoint_id AS checkpoint FROM sessions WHERE session_id=?
+    `).get(sessionId, sessionId, sessionId);
   }
 
   async lastEventSeq(sessionId: string): Promise<number> {
@@ -970,20 +984,30 @@ export class SqliteStore implements Store {
   async listEvents(options: ListEventsOptions): Promise<StoredRuntimeEvent[]> {
     const parsed = parseInput(ListEventsSchema, 'listEvents', options);
     this.#assertOpen();
-    if (parsed.excludeTypes && parsed.excludeTypes.length > 0) {
-      const placeholders = parsed.excludeTypes.map(() => '?').join(', ');
-      const rows = this.#db.prepare<unknown[], EventRow>(
-        `SELECT event_id, session_id, run_id, seq, type, at, payload_json
-         FROM events
-         WHERE session_id = ? AND seq > ? AND type NOT IN (${placeholders})
-         ORDER BY seq ASC LIMIT ?`,
-      ).all(parsed.sessionId, parsed.afterSeq, ...parsed.excludeTypes, parsed.limit);
-      return rows.map(row => ({ event: storedEvent(row.payload_json), seq: row.seq }));
-    }
-    const rows = this.#db.prepare<[string, number, number], EventRow>(
-      'SELECT event_id, session_id, run_id, seq, type, at, payload_json FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?',
-    ).all(parsed.sessionId, parsed.afterSeq, parsed.limit);
+    const exclude = parsed.excludeTypes ?? [];
+    const scope = parsed.runId === undefined ? '' : ' AND run_id = ?';
+    const exclusions = exclude.length ? ' AND type NOT IN (' + exclude.map(() => '?').join(', ') + ')' : '';
+    const rows = this.#db.prepare<unknown[], EventRow>(
+      'SELECT event_id, session_id, run_id, seq, type, at, payload_json FROM events' +
+      ' WHERE session_id = ? AND seq > ?' + scope + exclusions + ' ORDER BY seq ASC LIMIT ?',
+    ).all(parsed.sessionId, parsed.afterSeq, ...(parsed.runId === undefined ? [] : [parsed.runId]), ...exclude, parsed.limit);
     return rows.map(row => ({ event: storedEvent(row.payload_json), seq: row.seq }));
+  }
+
+  /** Join only authenticated, same-session compaction references from the read-side index. */
+  linkedCompactions(sessionId: string, links: ReadonlyMap<number, string>): StoredRuntimeEvent[] {
+    this.#assertOpen();
+    const result: StoredRuntimeEvent[] = [];
+    if (!links.size) return result;
+    const statement = this.#db.prepare<[string, number], EventRow>(
+      "SELECT * FROM events WHERE session_id=? AND seq=? AND run_id IS NULL AND type LIKE 'compaction.%'");
+    for (const [seq, expectedId] of links) {
+      const row = statement.get(sessionId, seq);
+      if (!row) continue;
+      const event = storedEvent(row.payload_json);
+      if ('compactionId' in event && event.compactionId === expectedId) result.push({ seq, event });
+    }
+    return result;
   }
 
   async listPendingApprovals(sessionId?: string): Promise<ApprovalRequest[]> {
@@ -1015,13 +1039,28 @@ export class SqliteStore implements Store {
    */
   async recover(): Promise<RecoveryReport> {
     try {
-      return this.#transaction(() => this.#recoverInTransaction());
+      const committed: string[] = [];
+      const result = this.#transaction(() => this.#recoverInTransaction(committed));
+      for (const id of committed) this.#recovered.push(id);
+      return result;
     } catch (error) {
       throw storeFailure(error);
     }
   }
 
-  #recoverInTransaction(): RecoveryReport {
+  /** Called by the composition root after recovery commits. Only references
+   * to compensation records are buffered, never original stream content. */
+  takeRecoveredEvents(read = true): StoredRuntimeEvent[] {
+    const ids = this.#recovered.splice(0);
+    if (!read || !ids.length) return [];
+    const statement = this.#db.prepare<[string], EventRow>('SELECT * FROM events WHERE event_id = ?');
+    return ids.flatMap(id => {
+      const row = statement.get(id);
+      return row ? [{ event: storedEvent(row.payload_json), seq: row.seq }] : [];
+    });
+  }
+
+  #recoverInTransaction(committed: string[]): RecoveryReport {
     const interruptedRuns: string[] = [];
     const closedToolCalls: string[] = [];
     const expiredApprovals: string[] = [];
@@ -1029,7 +1068,7 @@ export class SqliteStore implements Store {
       "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC",
     ).all();
     for (const run of unfinished) {
-      const closed = this.#closeIncompleteToolCalls(run);
+      const closed = this.#closeIncompleteToolCalls(run, committed);
       closedToolCalls.push(...closed);
       const statusEvent: RuntimeEvent = {
         type: 'run.status',
@@ -1047,7 +1086,7 @@ export class SqliteStore implements Store {
         },
         finishReason: null,
       };
-      this.#appendValidated(parseRuntimeEvent(statusEvent));
+      committed.push(this.#appendValidated(parseRuntimeEvent(statusEvent)).event.id);
       interruptedRuns.push(run.run_id);
     }
     const pending = this.#db.prepare<[], ApprovalRow>(
@@ -1064,7 +1103,7 @@ export class SqliteStore implements Store {
         decision: 'cancelled',
         reason: 'expired_after_restart',
       };
-      this.#appendValidated(parseRuntimeEvent(resolved));
+      committed.push(this.#appendValidated(parseRuntimeEvent(resolved)).event.id);
       expiredApprovals.push(approval.approval_id);
     }
     // Accepted steering survives a crash even when the active tool group never reached its safe boundary.
@@ -1078,15 +1117,15 @@ export class SqliteStore implements Store {
       const applied = this.#db.prepare<[string, string], { count: number }>(
         "SELECT COUNT(*) AS count FROM events WHERE session_id = ? AND type = 'message.user' AND json_extract(payload_json, '$.requestId') = ?",
       ).get(event.sessionId, event.requestId)?.count ?? 0;
-      if (applied === 0) this.#appendValidated({
+      if (applied === 0) committed.push(this.#appendValidated({
         type: 'message.user', id: 'evt_' + randomUUID(), at: Math.max(this.#now(), event.at),
         sessionId: event.sessionId, runId: event.runId, requestId: event.requestId, message: event.message,
-      });
+      }).event.id);
     }
     return { interruptedRuns, closedToolCalls, expiredApprovals };
   }
 
-  #closeIncompleteToolCalls(run: RunRow): string[] {
+  #closeIncompleteToolCalls(run: RunRow, committed: string[]): string[] {
     const rows = this.#db.prepare<[string], MessageRow>(
       'SELECT payload_json FROM messages WHERE session_id = ? ORDER BY position ASC',
     ).all(run.session_id);
@@ -1129,7 +1168,7 @@ export class SqliteStore implements Store {
           isError: true,
         },
       };
-      this.#appendValidated(parseRuntimeEvent(event));
+      committed.push(this.#appendValidated(parseRuntimeEvent(event)).event.id);
       closedIds.push(call.toolCallId);
     }
     return closedIds;

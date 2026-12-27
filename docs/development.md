@@ -10,6 +10,7 @@ pnpm build           # 构建 @helmharness/contracts、@helmharness/runtime 与 
 pnpm check           # 运行 Runtime + Server 全部单测、四包 typecheck、4 包 DAG 架构门禁与文档链接检查
 pnpm verify:v040     # 真实 Chrome Playwright 28 项核心交互回归（受控 Provider，零付费调用）
 pnpm verify:v050     # 真实 Chrome Playwright 12 项 v0.5.0 全新能力验收（权限/Shadow-Git/DAG/IDE/MCP/Hooks/Memory）
+pnpm verify:offline  # 核心流程与 20 道任务的无网络回放，使用本地合成数据
 pnpm eval:run        # 运行 8 场景 + 4 对照受控评估套件（零付费调用）
 pnpm start           # 启动生产入口（默认 http://127.0.0.1:4317）
 pnpm demo            # 启动显式无网络演示（默认数据目录 .helmharness-demo）
@@ -45,7 +46,7 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 - **M2 Hooks 生命周期**：用户级规则存放在 `<dataDir>/hooks-config.json`（0600 原子写），项目级配置位于 `<projectRoot>/.helmharness/hooks.json`（须在“设置 → Hooks 生命周期”或 `POST /api/hooks/trust` 显式信任当前 SHA-256 指纹后才执行），执行日志持久化在 `<dataDir>/hooks.sqlite` 并通过 `GET /api/hooks/logs` 与 M5 观测面板查看。
 - **M3 文件处理与成果交付**：会话顶部“文件与成果”支持拖拽、多文件上传、剪贴板粘贴图片与工作区路径引用（单文件上限 25 MiB），REST 入口为 `/api/sessions/:id/files`、`/api/sessions/:id/artifacts` 与 `/api/files/capabilities`；Agent 通过 `doc_inspect`/`doc_read`/`doc_generate`/`doc_edit`/`latex_compile`/`artifact_publish` 处理 PDF/DOCX/XLSX/PPTX/图片/Markdown/CSV/JSON/LaTeX 并自动渲染持久化预览。缺少外部依赖（如 `soffice`/`tesseract`/`pdflatex`）时返回结构化 `MISSING_DEPENDENCY`。
 - **M4 Checkpoint 与恢复**：会话顶部“恢复点”通过 `GET /api/sessions/:id/checkpoints` 与 `POST /api/sessions/:id/checkpoints/:checkpointId/restore` 提供差异预览、单文件及阶段恢复；快照保存在 `<dataDir>/checkpoints.sqlite` 与 `checkpoints/blobs/`。检测到外部并发修改时返回 `409 CHECKPOINT_CONFLICT`，不静默覆盖用户工作。
-- **M5 观测与 M6 评估**：会话顶部“观测”读取 `GET /api/sessions/:id/observability`；运行可复跑评估与对照实验使用 `pnpm eval:baseline`（写基线 `scripts/eval/baseline-v0.3.0.json`）与 `pnpm eval:run`（写终版报告 `scripts/eval/report-v0.3.0.json` 与 `output/eval/`）。真浏览器全界面验收运行 `pnpm verify:v030`（产物写入 `output/v0.3.0/ui-*/`）。上述命令均使用本地受控 Provider，零付费真实模型请求。
+- **M5 观测与 M6 评估**：会话顶部“观测”读取 `GET /api/sessions/:id/observability`；受控实验通过 `pnpm eval:baseline` 记录基线，`pnpm eval:run` 记录后续结果。每次运行在 `output/eval/v<包版本>/<完整提交>[-dirty]/` 创建独立目录，保留原有 v0.3.0 归档。单个场景异常会记录为失败并继续其余场景，场景失败或对照组缺失时命令返回非零。真浏览器全界面验收运行 `pnpm verify:v030`（产物写入 `output/v0.3.0/ui-*/`）。上述命令均使用本地受控 Provider，零付费真实模型请求。
 
 ## 长期记忆（v0.3.0 M1）
 
@@ -131,10 +132,103 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 
 模型与origin/key/effort/预算在左下角“设置 → HelmHarness 模型”修改；审批直接在聊天composer卡片批准一次或拒绝，会话顶部可停止或压缩。窗口很窄时可先展开原生侧栏进入设置，或使用原生设置快捷键 Cmd/Ctrl+Alt+,。新建指定工作目录的会话使用顶部“新建会话…”；空目录输入使用默认工作区。
 
-真实API验收单独运行 `HELMHARNESS_ALLOW_REAL_API=1 pnpm verify:real`，没有标记时在加载凭据前非零退出；不属于任何默认检查。本次已获得明确批准并执行4次请求全部通过；记录在工作状态，后续调用沿用适用授权边界。脚本只允许已绑定的官方origin、deepseek-flash/low、最多4个HTTP模型请求、每次JSON体≤16000字节、输出≤512token、SDK不重试、拒绝重定向；用独立临时工作区验证真实read_file、全部旧消息压缩、无重读续行，保存脱敏报告。它不改根.env或用户配置，也不调用余额/计费API。
+## 诊断记录与单运行查询
 
-按2026-12-03[官方峰时牌价](https://api-docs.deepseek.com/quick_start/pricing/)（输入未缓存$0.30/百万、输出$1.20/百万），上述小请求方案预算估计低于US$0.03；这是一组请求与token限制，不是远端账户的硬金额闸。实际账单不由本地报告编造，价格变化需重新核对。
+见[诊断记录](trace.md)了解采集、保留、只读查询、单请求检查和分卷导出。[复测记录](work/v0.6.0-trace-retest.md)列出实测范围、异常与剩余缺口。以下命令用本地模拟响应和临时工作区，无需 API 密钥。开发依赖需已安装。脚本会创建新目录，换一次目录名才能再次使用同一命令。
 
+```bash
+pnpm trace:audit --out=output/check-trace
+pnpm trace:endurance --sheets=2 --out=output/check-small
+pnpm trace:endurance --out=output/check-inventory
+pnpm trace:reader output/reader.html
+node scripts/eval/audit-tool-timing.mjs --out=output/compare-waits
+```
+
+- `trace:audit` 构建两个基础包，验证阅读器，运行传输、工具、压缩、恢复、目标、记忆等对照。`captures/evidence` 是匿名应用导出，`captures/controls` 是验收记录。分析进程只能读取前者与分析脚本。先在 `sealed` 固定诊断和摘要，再交给独立对照程序。`result.json` 汇总，`checks.json` 记录各样本核对数。重跑默认集不依赖付费记录。可选 `--packets=目录` 与 `--historical=目录` 仅适用于预先核准的交接回放和固定的历史题目资料，缺少材料不能宣称复现历史样本。
+- `trace:endurance` 按固定的 `pnpm-lock.yaml` 清单在一个会话里执行本地文件任务。2 批可检查入口，完整 26 批共 624 次受控请求。用量由程序生成。中途重开并重复提交，按独立传输、逐行文件结果和完整导出检查来源。见 `captures/archive.jsonl.gz`、`sealed/index.json` 和 `verified.json`。整包分析需要较多内存，建议至少留出 2 GiB 可用内存。变更锁文件前先确认清单语义与固定摘要。
+- [等待归因对照](../scripts/eval/audit-tool-timing.mjs)需已构建 contracts、runtime。只在独立测试进程运行 1 批清单，将 60 ms 等待随机放入同步采集内或其后，并保留短时对照。先看 `inventory/sheet-1.json` 原件、`inference.json` 隔离判读，再揭开 `assignments.json` 和 `comparison.json`。40 ms 分类阈值仅用于注入测试。机器自身负载导致混淆时，保留原记录核查。
+- `trace:reader` 生成单个可离线使用的网页，读取一份 JSON 或事件 JSONL，不需要连接本地服务。先用 `node scripts/trace/unpack.mjs` 拆分压缩归档，或将整包交给 `scripts/trace/inspect.mjs` 保留跨卷关联。
+
+按范围回归时，先执行 `pnpm build`。浏览器验证另需本机 Chrome。性能脚本在标准输出写 JSON，不含服务商延迟。
+
+```bash
+pnpm --filter @helmharness/runtime check
+node --test --test-concurrency=1 apps/server/tests/trace-store.test.ts apps/server/tests/trace-http.test.ts apps/server/tests/trace-effects.test.ts apps/server/tests/trace-memory.test.ts apps/server/tests/observability.test.ts apps/server/tests/eval-audit.test.ts apps/server/tests/goals-driver.test.ts apps/server/tests/goals-store.test.ts apps/server/tests/goals-runtime.test.ts apps/server/tests/questions.test.ts
+node --test scripts/trace/reader.test.mjs
+node scripts/verification/trace-ui.ts
+node scripts/verification/offline-trace.mjs
+node scripts/eval/benchmark-trace.ts --pairs=10
+node scripts/eval/benchmark-endurance.mjs --pairs=10 --out=output/inventory-pairs
+node scripts/eval/benchmark-trace-checkpoints.mjs --mode=returned --pairs=4 --sheets=26 --out=output/checkpoint-returns
+```
+
+`benchmark-endurance.mjs` 按与清单任务一致的工作负载交替采集开关。默认先预热一对，再计十对，每次使用新进程，完整 26 批，参数 `--sheets=2` 只用于快速自检。`comparison.json` 单列开关顺序、每批耗时、统计和请求规模与产物的摘要。执行时间包含审批轮询，排除导出、搭建、重启和事后查询。命令先检查请求规模、工具、模拟用量、保留数和文件结果，工作量不匹配就中止比较。
+
+`benchmark-trace-checkpoints.mjs` 比较两种都开启元数据的本地库存运行。对照组沿用原写入行为。实验组仅在临时库存诊断库另开一个连接，`--mode=returned` 在末条记录为工具返回的提交后发信号，`--mode=paced` 每 12 笔提交发一次。原自动检查点与提交边界保留。空闲工作线程在至少 1,460 个新页帧尚未写回时尝试 PASSIVE 检查点，已有探测时合并信号。四对按 AB、BA、BA、AB 交替，不剔除首轮。建议先用 `--sheets=2 --pairs=2`。只接受新输出目录，`comparison.json` 保留工作负载摘要、各轮事务统计、尾部耗时与后台忙计数。仅用于[性能对照](work/v0.6.0-trace-perf.md)，不接受业务数据库路径，不修改服务行为。
+
+应用变更仍需运行 `pnpm check`。若前置套件失败，另跑 `pnpm typecheck`、`pnpm check:architecture` 和 `python3 scripts/check_repository.py` 并记录阻塞。Windows 可用 `py -3.12 scripts/check_repository.py` 单独核对文档。
+
+### 只为指定会话保留 DeepSeek 返回的推理
+
+普通诊断不保存推理原文。需要核实模型写过什么时，先在工作台找到会话 ID，按[单会话录制与恢复](work/v0.6.0-private-recording.md)关闭使用同一数据目录的宿主，选择下面一种命令。保留原来的工作区和数据目录参数，用实际 ID 替换 `session-01`。
+
+```bash
+pnpm trace:record --session session-01 --minutes 30
+pnpm trace:record --session session-01 --minutes 30 --include-inputs
+```
+
+打开命令打印的本机 `private.html`。第一条单独记录接口实际返回的字段。第二条还会在当前请求里记录过去的对话、工具内容与历史推理，须明确接受这些数据被保存在本机。文件可能含密钥、个人信息或未公开的工作材料。不要上传、提交、外发或作为下一个模型的默认输入。正常使用模型仍会产生费用。
+
+### 在宿主中比较上下文选项
+
+直接嵌入 [createApplication](../apps/server/src/application.ts) 的宿主可以传入与服务层相同的 `runtimeConfig`。例如在相同录制环境先保留默认配置，再传 `{ compaction: { summarySplit: 'legacy' } }` 对照旧切分方式。见[选项与限制](trace.md)及[SDK 离线对照](../scripts/trace/local-splits-sdk.test.mjs)。仅由可信启动方配置，不从浏览器请求读取覆盖值。模型、窗口、输出上限和安全余量仍以服务的会话设置与固定配置为准。
+
+### 在不调用模型的情况下检查本轮复盘
+
+```bash
+node scripts/eval/check-findings.mjs
+node --test scripts/eval/check-findings.test.mjs scripts/eval/check-replay-evidence.test.mjs scripts/eval/release-*.test.mjs
+node --test --test-concurrency=2 scripts/trace/local-*.test.mjs scripts/trace/reader.test.mjs
+node scripts/verification/trace-ui.ts
+```
+
+先构建各包。第一条只核对[问题索引](work/v0.6.0-findings.json)中的版本、证据引用、计费序号与对照分组。已持有相应材料时才可另加 `--archives output/v06-source/official output/v06-field/official`，核查实际归档。用 `node scripts/eval/check-replay-evidence.mjs --diagnostics 目录` 对本机 `trace:audit` 的 `captures/evidence` 重查每条提示在其事件号能否成立。对已有私密归档做逐次截断的用法见[分段与交接对照](work/v0.6.0-ruff-review.md)、[长会话](work/v0.6.0-long-session.md)和[成本测试](work/v0.6.0-trace-cost.md)。上面的 UI 测试监听本机端口并使用受控响应。
+
+## 长流程与观测边界的离线核对
+
+本机保留相应授权记录时，`node scripts/eval/replay-transcript-batch.mjs <旧归档根目录> <新录制的会话目录> 22 <新建输出目录>` 可复核成批仿工具记录。第一支逐字节核对输入并回放真实响应，验证未替换旧检查点。第二支在前一步停住，核对新提示在摘要材料末尾，禁止送出新请求。两支均为离线验证，不说明模型会怎样回答修改后的输入。
+
+压缩后的来源匹配可用 `pnpm --filter @helmharness/runtime test read-evidence` 验证。构建后再运行 `node --test scripts/eval/review-source-evidence.test.mjs`，通过服务重开、真实文件、受控 SSE 事件与私密浏览器数据核对触发词、回执和附注三者的关系。[配置与限制](trace.md#压缩后的历史原行)也适用于自建宿主。
+
+本机已有获准的旧录制时，`node scripts/eval/mechanism-replay.mjs <旧归档根目录> scope <新建输出目录>` 在禁网下固定旧响应，对比同一步的输入。`loop` 检查旧循环，`tour` 检查旧巡展。只有前缀逐字节相同才算精确回放，后续只观察在旧动作序列下机制改变了什么。请求用途、阶段或工具集变化时停止配对。旧录制和新目录都含私密原文，只在受控本地目录使用，不随仓库分发。
+
+新增运行时行为可用 `pnpm --filter @helmharness/runtime test read-progress` 验证。先构建，再用 `node --test scripts/eval/review-anomalies.test.mjs` 通过真实本地文件工具和受控模型流复核。重复采样与历史回放的策略见[诊断记录](trace.md#重复读取的运行时处理)。
+
+已安装依赖时从仓库根目录运行以下命令。先构建两个包，确保服务端加载当前源码对应的产物。
+
+```bash
+pnpm --filter @helmharness/contracts build
+pnpm --filter @helmharness/runtime build
+node scripts/eval/audit-observability.ts
+node scripts/eval/audit-long-session.ts
+node scripts/eval/audit-tool-boundaries.ts
+```
+
+可给三条脚本分别追加同一个全新的 `--trace-dir=output/trace-run`。脚本将应用导出的 JSON 放在 `evidence`，文件名使用随机 ID。独立测试记录放在 `controls`，两组资料分开读取。重复使用目录会追加样本，比较两轮时请指定不同目录。
+
+三条诊断命令没有真实模式，无需密钥。它们禁用默认 fetch，使用合成材料、隔离临时工作区和独立 SQLite，退出时清理本次临时目录。结果以 JSON 输出到标准输出。不要把模拟用量和项目真实 API 开销相加。
+
+- `audit-observability.ts` 用本地 SSE 对照终态和已观察用量，还会检查分段压缩、重试、并行工具耗时、Hook 上下文、记忆分摊、保留上限和单运行查询返回的事件数。时间值受机器负载影响。
+- `audit-tool-boundaries.ts` 分别在三次只读操作的不同位置要求审批，并设置无需审批对照，核对每个前置 Hook、策略和准备动作的次数。
+- `audit-long-session.ts` 各组在同一次运行中做 64 个主步骤，用固定复制规则检查不同位置的证据能否到达末次请求。包含插话、拒签、不同写入、自动压缩、重复提交和完整分叉的用量核对。不要把复制规则解读为真实模型能力。
+
+脚本对输入刺激和关键执行条件做断言，报告观察值，不把旧缺陷固化成必须通过的测试。变更采集或运行行为时先保存旧版结果，在同一平台重跑，并为预期的新行为另加回归用例。
+
+## 模型验收与费用
+
+[Harness-Bench 工作区复核](work/v0.6.0-harness-bench.md)使用专用入口 `scripts/eval/harness-bench.ts` 与 Python 离线判分，分开核对输入快照、写入产物和预算。该入口使用独立的 32,000 字节和 2,048 输出 Token 上限。下面的命令适用于早期小额验收。
+
+先运行 `pnpm verify:offline`。已安装 Chrome 并完成生产构建时，可用 `pnpm verify:compaction-ui` 复测正常压缩、摘要截断、续行和普通回答触顶后的历史提示。[公开题复核](work/v0.6.0-evidence.md)说明离线复算与按提交分列的方法。单独验证时可执行 `node --test apps/server/tests/real-api-verification.test.ts`。真实调用必须先确认范围与预算，再显式设置进程开关。默认 `pnpm verify:real` 只做核心验收，扩展套件另加 `--suite=pilot` 或 `--suite=baseline`。三档分别最多 4、16、84 次模型请求。单独使用 `--recheck=<逗号分隔的题号>` 可复测 1–6 题，含核心校验最多 40 次。每次 JSON 最多 16,000 字节，输出最多 512 Token，SDK 与 Runtime 都不重试。具体命令、报告路径和停止条件见 [v0.6.0 验收与任务基线](work/v0.6.0.md)。历史真实请求只适用于对应提交。
 
 ## 状态与来源
 

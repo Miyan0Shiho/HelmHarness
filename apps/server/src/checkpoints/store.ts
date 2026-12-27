@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import Database from 'better-sqlite3';
 import type {
   FileCheckpointEntry,
@@ -9,6 +9,12 @@ import type {
 } from './types.ts';
 
 const DB_FILE = 'checkpoints.sqlite';
+
+// Older Windows databases use native separators in both tables. Keep that
+// key stable so a new edit still finds the pre-stage blob and conflict hash.
+function storedPath(relPath: string): string {
+  return relPath.replaceAll('/', sep);
+}
 
 export class CheckpointStore {
   readonly #db: Database.Database;
@@ -127,9 +133,10 @@ export class CheckpointStore {
   }
 
   upsertFileEntry(entry: FileCheckpointEntry): void {
+    const relPath = storedPath(entry.relPath);
     const existing = this.#db.prepare(
       'SELECT * FROM file_checkpoints WHERE checkpoint_id = ? AND rel_path = ?',
-    ).get(entry.checkpointId, entry.relPath) as Record<string, unknown> | undefined;
+    ).get(entry.checkpointId, relPath) as Record<string, unknown> | undefined;
 
     if (existing === undefined) {
       this.#db.prepare(`
@@ -142,6 +149,7 @@ export class CheckpointStore {
         )
       `).run({
         ...entry,
+        relPath,
         beforeExists: entry.beforeExists ? 1 : 0,
         afterExists: entry.afterExists ? 1 : 0,
       });
@@ -158,7 +166,7 @@ export class CheckpointStore {
         WHERE checkpoint_id = @checkpointId AND rel_path = @relPath
       `).run({
         checkpointId: entry.checkpointId,
-        relPath: entry.relPath,
+        relPath,
         toolCallId: entry.toolCallId,
         toolName: entry.toolName,
         afterExists: entry.afterExists ? 1 : 0,
@@ -173,13 +181,13 @@ export class CheckpointStore {
   recordTrackedHash(sessionId: string, relPath: string, sha256: string | null, at: number): void {
     this.#db.prepare(
       'INSERT INTO tracked_hashes (session_id, rel_path, sha256, recorded_at) VALUES (?, ?, ?, ?)',
-    ).run(sessionId, relPath, sha256, at);
+    ).run(sessionId, storedPath(relPath), sha256, at);
   }
 
   latestTrackedHash(sessionId: string, relPath: string): { readonly found: boolean; readonly sha256: string | null } {
     const row = this.#db.prepare(
       'SELECT sha256 FROM tracked_hashes WHERE session_id = ? AND rel_path = ? ORDER BY rowid DESC LIMIT 1',
-    ).get(sessionId, relPath) as { sha256: string | null } | undefined;
+    ).get(sessionId, storedPath(relPath)) as { sha256: string | null } | undefined;
     if (row === undefined) return { found: false, sha256: null };
     return { found: true, sha256: row.sha256 };
   }
@@ -194,7 +202,7 @@ export class CheckpointStore {
   getFileEntry(checkpointId: string, relPath: string): FileCheckpointEntry | null {
     const row = this.#db.prepare(
       'SELECT * FROM file_checkpoints WHERE checkpoint_id = ? AND rel_path = ?',
-    ).get(checkpointId, relPath) as Record<string, unknown> | undefined;
+    ).get(checkpointId, storedPath(relPath)) as Record<string, unknown> | undefined;
     return row === undefined ? null : mapFileRow(row);
   }
 
@@ -261,7 +269,7 @@ function mapFileRow(row: Record<string, unknown>): FileCheckpointEntry {
     runId: String(row['run_id']),
     toolCallId: String(row['tool_call_id']),
     toolName: String(row['tool_name']),
-    relPath: String(row['rel_path']),
+    relPath: String(row['rel_path']).replaceAll(sep, '/'),
     beforeExists: Number(row['before_exists']) === 1,
     beforeSha256: row['before_sha256'] === null ? null : String(row['before_sha256']),
     beforeMode: row['before_mode'] === null ? null : Number(row['before_mode']),

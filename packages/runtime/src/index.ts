@@ -88,7 +88,7 @@ export type {
   ToolRegistry,
 } from './ports/tools.js';
 export type { PermissionGateOutcome, PermissionGatePort } from './ports/permissions.js';
-export type { InstructionSource } from './ports/instructions.js';
+export type { InstructionPart, InstructionSource } from './ports/instructions.js';
 export type {
   HookGateDecision,
   PostToolHookDecision,
@@ -108,6 +108,13 @@ export {
 export type { Clock, IdFactory } from './ports/clock.js';
 export { systemClock, systemIds } from './ports/clock.js';
 
+export type { ArtifactFormat, DifferenceLocation, DraftComparison } from './context/derived-diff.js';
+export { compareArtifactVersions, createArtifactDerivation, createArtifactReview } from './context/artifact-review.js';
+export type {
+  ArtifactDerivation, ArtifactReview, ArtifactReviewInput, ReviewDocument, ReviewFinding, ReviewInspection, ReviewVersion,
+} from './context/artifact-review.js';
+export { ReadIndex } from './context/read-index.js';
+export type { ReadEvidence, EvidenceSource } from './context/read-index.js';
 export { AgentRuntime, createRuntime, DEFAULT_RUNTIME_CONFIG } from './runtime.js';
 export type {
   RuntimeConfig,
@@ -165,3 +172,10 @@ export { AssistantMessageSchema, FinishReasonSchema, ToolCallSchema, assertAssis
 export { collectHistoricalToolCallIds, validateToolCalls } from './loop/tool-validation.js';
 export type { ToolValidationResult, ValidatedToolCall } from './loop/tool-validation.js';
 export { normalizeToolResult } from './loop/tool-result.js';
+export { observe } from './diagnostics.js';
+export type {
+  TraceScope, EvidenceClass, DiagnosticPort, EvidenceEncoder,
+  TraceFieldsFactory, TransportObserver, ProtocolIssue,
+} from './diagnostics.js';
+export { observeModel } from './provider/observe.js';
+export { linkJournal } from './journal-diagnostics.js';

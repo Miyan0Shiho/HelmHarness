@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { observe, type DiagnosticPort } from '@helmharness/runtime';
+import { MEMORY_BACKGROUND } from './model.ts';
 import { chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { createDatabaseHandle, type DatabaseHandle } from '../storage/database.ts';
@@ -138,6 +140,7 @@ CREATE INDEX session_audit_session_idx
 `;
 
 export interface MemoryStoreOptions {
+  readonly diagnostics?: DiagnosticPort;
   readonly dataDir: string;
   readonly filePath?: string;
   readonly now?: () => number;
@@ -259,7 +262,9 @@ export class MemoryStore {
   readonly #now: () => number;
   #closed = false;
 
-  private constructor(db: DatabaseHandle, now: () => number) {
+  readonly #diagnostics: DiagnosticPort | undefined;
+  private constructor(db: DatabaseHandle, now: () => number, diagnostics?: DiagnosticPort) {
+    this.#diagnostics = diagnostics;
     this.#db = db;
     this.#now = now;
   }
@@ -282,7 +287,8 @@ export class MemoryStore {
         throw new MemoryError('MEMORY_SCHEMA', 'Unsupported memory database schema version ' + String(version) + '.');
       }
       chmodSync(filePath, 0o600);
-      return new MemoryStore(db, options.now ?? Date.now);
+      db.exec('CREATE INDEX IF NOT EXISTS audit_by_run ON session_audit(session_id,run_id,created_at,event_id)');
+      return new MemoryStore(db, options.now ?? Date.now, options.diagnostics);
     } catch (error) {
       try { db.close(); } catch { /* keep the original error */ }
       throw error;
@@ -376,6 +382,7 @@ export class MemoryStore {
         claim.sourceSessionId, claim.session.updatedAt, now, output.slug, fileName, output.summary,
         previous?.usage_count ?? 0, previous?.last_usage ?? null,
       );
+      if (previous) this.#markScopeStale(claim.scope);
       this.#syncFts(claim.session.sessionId, fileName, output.slug, output.summary);
       this.#markJob(claim, 'succeeded', null, null);
       return true;
@@ -391,6 +398,7 @@ export class MemoryStore {
       this.#deleteFts(claim.session.sessionId);
       if (existing !== undefined) {
         this.#scrubSummaryPointers(scopeOfRow(existing), [existing.file_name, existing.session_id]);
+        this.#markScopeStale(scopeOfRow(existing));
       }
       this.#markJob(claim, 'succeeded_no_output', null, null);
       return true;
@@ -653,6 +661,12 @@ export class MemoryStore {
 
   // ---- notes ----------------------------------------------------------------
 
+  #noteControl(action: 'note_added' | 'note_retracted' | 'scope_cleared' | 'all_cleared', id?: string): void {
+    observe(this.#diagnostics, { sessionId: MEMORY_BACKGROUND, purpose: 'memory' }, 'control.changed', e => ({
+      control: 'memory', action, note: id ? e.ref(id) : null,
+    }));
+  }
+
   addNote(input: {
     readonly kind: NoteKind;
     readonly text: string;
@@ -683,12 +697,16 @@ export class MemoryStore {
         + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ).run(note.noteId, note.userId, note.agentId, note.projectScope, note.kind, note.provenance,
         note.text, note.userQuote, note.sessionId, note.createdAt);
+      // A plain addition changes the next input signature without withdrawing
+      // the prior basis. Corrections and forget requests invalidate that basis.
+      if (note.kind === 'remember') return;
       if (note.projectScope === GLOBAL_PROJECT_SCOPE) {
         this.#markIdentityStale({ userId: note.userId, agentId: note.agentId });
       } else {
         this.#markScopeStale(scope);
       }
     })();
+    this.#noteControl('note_added', note.noteId);
     return note;
   }
 
@@ -712,7 +730,7 @@ export class MemoryStore {
   }
 
   retractNote(noteId: string): boolean {
-    return this.#db.transaction(() => {
+    const retracted = this.#db.transaction(() => {
       const row = this.#db.prepare<[string], NoteRow>(
         'SELECT note_id, user_id, agent_id, project_scope, kind, provenance, text, user_quote, session_id, created_at FROM notes WHERE note_id = ? AND retracted_at IS NULL',
       ).get(noteId);
@@ -725,6 +743,8 @@ export class MemoryStore {
       }
       return true;
     })();
+    if (retracted) this.#noteControl('note_retracted', noteId);
+    return retracted;
   }
 
   // ---- phase 2 --------------------------------------------------------------
@@ -772,6 +792,22 @@ export class MemoryStore {
     ).all().map(summaryFromRow);
   }
 
+  /** Older stores can contain a summary committed after a source was withdrawn.
+   * A non-stale signature alone cannot rule out that race. */
+  missingSummarySource(scope: MemoryScope): boolean {
+    return this.#db.prepare<[string], { missing: number }>(`
+      SELECT 1 AS missing FROM phase2_baseline b
+      WHERE b.scope_key = ? AND (
+        (b.kind = 'note' AND NOT EXISTS (
+          SELECT 1 FROM notes n WHERE n.note_id = b.item_id AND n.retracted_at IS NULL
+        )) OR
+        (b.kind = 'summary' AND NOT EXISTS (
+          SELECT 1 FROM stage1_outputs s WHERE s.session_id = b.item_id
+        ))
+      ) LIMIT 1
+    `).get(scopeKey(scope)) !== undefined;
+  }
+
   baselineItems(scope: MemoryScope): Phase2Item[] {
     return this.#db.prepare<[string], { kind: 'summary' | 'note'; item_id: string; label: string; content_hash: string }>(
       'SELECT kind, item_id, label, content_hash FROM phase2_baseline WHERE scope_key = ? ORDER BY kind, item_id',
@@ -797,16 +833,22 @@ export class MemoryStore {
     })();
   }
 
-  /** Atomically replace the summary and the consumed-input baseline. False when the lease was lost. */
+  /** Atomically check both the lease and the input versions before replacing the summary. */
   finishPhase2Success(
     scope: MemoryScope,
     owner: string,
     result: { readonly text: string; readonly signature: string; readonly items: readonly Phase2Item[] },
+    unchanged?: () => boolean,
   ): boolean {
     const now = this.#now();
     const key = scopeKey(scope);
     return this.#db.transaction(() => {
       if (!this.#ownsPhase2(key, owner)) return false;
+      if (unchanged && !unchanged()) {
+        // No retry or backoff for superseded work. A later explicit run can claim the new inputs.
+        this.#db.prepare('DELETE FROM phase2_jobs WHERE scope_key = ? AND lease_owner = ?').run(key, owner);
+        return false;
+      }
       this.#db.prepare(
         'INSERT INTO memory_summaries (scope_key, user_id, agent_id, project_scope, text, input_signature, generated_at) VALUES (?, ?, ?, ?, ?, ?, ?) '
         + 'ON CONFLICT(scope_key) DO UPDATE SET text = excluded.text, input_signature = excluded.input_signature, generated_at = excluded.generated_at',
@@ -876,10 +918,12 @@ export class MemoryStore {
     return entry;
   }
 
-  listAudit(sessionId: string): MemoryAuditEntry[] {
-    return this.#db.prepare<[string], AuditRow>(
-      'SELECT event_id, session_id, run_id, scope_key, kind, target_id, detail_json, created_at FROM session_audit WHERE session_id = ? ORDER BY created_at ASC, event_id ASC',
-    ).all(sessionId).map(row => ({
+  listAudit(sessionId: string, runId?: string): MemoryAuditEntry[] {
+    const filter = runId === undefined ? '' : ' AND run_id = ?';
+    return this.#db.prepare<unknown[], AuditRow>(
+      'SELECT event_id, session_id, run_id, scope_key, kind, target_id, detail_json, created_at FROM session_audit' +
+      ' WHERE session_id = ?' + filter + ' ORDER BY created_at ASC, event_id ASC',
+    ).all(sessionId, ...(runId === undefined ? [] : [runId])).map(row => ({
       eventId: row.event_id,
       sessionId: row.session_id,
       runId: row.run_id,
@@ -914,6 +958,7 @@ export class MemoryStore {
       this.#db.prepare('DELETE FROM phase2_jobs WHERE scope_key = ?').run(key);
       this.#db.prepare('DELETE FROM session_audit WHERE scope_key = ?').run(key);
     })();
+    this.#noteControl(scope ? 'scope_cleared' : 'all_cleared');
   }
 }
 

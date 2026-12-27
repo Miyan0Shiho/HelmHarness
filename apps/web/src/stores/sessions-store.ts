@@ -443,7 +443,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
             next.pendingQuestions = [];
             next.workbenchRevision = prev.workbenchRevision + 1;
             if (event.status === 'failed' && event.error) {
-              next.lastRunError = event.error.message;
+              // The transcript renders this warning beside the partial reply, including after reload.
+              const last = prev.messages.at(-1);
+              const shownInTurn = event.error.code === 'INCOMPLETE_RESPONSE' && last?.role === 'assistant'
+                && last.finishReason === event.finishReason;
+              next.lastRunError = shownInTurn ? null : event.error.message;
             } else if (event.status === 'cancelled') {
               next.lastRunError = null;
             }
@@ -1020,9 +1024,15 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     },
 
     async triggerCompaction() {
-      const id = get().activeSessionId;
+      const { activeSessionId: id, lastSeq } = get();
       if (!id) return;
+      const generation = loadGeneration;
       const res = await compactSession(id, crypto.randomUUID());
+      // The event stream can finish before this POST resolves. A late acknowledgement
+      // must not revive a finished operation, even if the banner has been dismissed.
+      const current = get();
+      if (generation !== loadGeneration || current.activeSessionId !== id
+        || current.lastSeq !== lastSeq || current.activity.kind !== 'idle') return;
       expectedCompactionId = res.compactionId;
       set({
         activity: { kind: 'compaction', compactionId: res.compactionId },

@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants, closeSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { z } from 'zod';
 import type {
   JsonObject,
@@ -12,13 +12,15 @@ import type {
   ToolRegistry,
   ToolResult,
 } from '@helmharness/runtime';
-import { ToolInputError } from '@helmharness/runtime';
+import { isJsonObject, ToolInputError } from '@helmharness/runtime';
+import type { FileGrantPolicy } from './file-grants.ts';
 import { PathGuard } from './path-guard.ts';
 import { assertGlobPattern, compileGrepPattern, globWorkspace, grepWorkspace } from './file-search.ts';
 import { FileChangedError, readFileSnapshot, writeFileAtomicChecked } from './file-snapshot.ts';
 import { describePatchPlan, planPatch, runGitApply, type PatchPlan } from './patch-apply.ts';
 import { ProcessTaskManager, type ProcessTaskView, type TaskOutputPage } from './process-tasks.ts';
 import { killExecutionGroup, launchExecution } from '../execution/launcher.ts';
+import { hostGit } from '../execution/host-process.ts';
 import { describeExecutionPolicy, executionEnvironment, snapshotExecutionPolicy, type ExecutionPolicy, type ExecutionPolicySnapshot } from '../execution/policy.ts';
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
@@ -503,6 +505,10 @@ function formatTaskPage(view: ProcessTaskView, page: TaskOutputPage): string {
 
 export interface CreateLocalToolsOptions {
   readonly workspace: string;
+  /** Restrict the entire registry to the host's public file paths. */
+  readonly fileGrants?: FileGrantPolicy;
+  /** Host-only switch for frozen offline replays. Never a read_file argument. */
+  readonly legacyReadHeader?: boolean;
   /** Service data directories, credential files and other paths the file tools must never touch. */
   readonly protectedPaths?: readonly string[];
   readonly environment?: NodeJS.ProcessEnv;
@@ -543,6 +549,9 @@ export interface CreateLocalToolsOptions {
  */
 export class LocalToolRegistry implements ToolRegistry {
   readonly #guard: PathGuard;
+  readonly #grants: FileGrantPolicy | undefined;
+  readonly #definitions: readonly ToolDefinition[];
+  readonly #legacyReadHeader: boolean;
   readonly #environment: NodeJS.ProcessEnv;
   readonly #executionPolicy: ExecutionPolicySnapshot;
   readonly #shellPath: string;
@@ -555,6 +564,9 @@ export class LocalToolRegistry implements ToolRegistry {
   readonly #prepared = new Map<string, PreparedState>();
 
   constructor(options: CreateLocalToolsOptions) {
+    this.#grants = options.fileGrants;
+    this.#definitions = this.#grants?.definitions(DEFINITIONS) ?? DEFINITIONS;
+    this.#legacyReadHeader = options.legacyReadHeader === true;
     const defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000;
     const maxTimeoutMs = options.maxTimeoutMs ?? 300_000;
     const maxOutputBytes = options.maxOutputBytes ?? 1_048_576;
@@ -595,7 +607,7 @@ export class LocalToolRegistry implements ToolRegistry {
     this.#environment = executionEnvironment(options.environment ?? process.env, options.environment !== undefined);
     this.#executionPolicy = snapshotExecutionPolicy(this.#guard.workspace, options.executionPolicy, options.protectedPaths);
     this.#shellPath = options.shellPath ?? '/bin/sh';
-    this.#gitPath = options.gitPath ?? 'git';
+    this.#gitPath = options.gitPath ?? hostGit;
     this.#tempDir = options.tempDir ?? (options.dataDir === undefined ? null : join(options.dataDir, 'tmp'));
     const taskLogDir = options.taskLogDir
       ?? (options.dataDir === undefined ? null : join(options.dataDir, 'task-logs'));
@@ -621,6 +633,24 @@ export class LocalToolRegistry implements ToolRegistry {
     return this.#guard.workspace;
   }
 
+  /** Revalidate a historical path against this registry's current workspace.
+   * Metadata only. No capability is minted and file bytes are never loaded. */
+  acceptsEvidencePath(relative: string): boolean {
+    try {
+      const path = this.#resolvePath('read_file', relative);
+      return this.#guard.relativePath(path) === relative && statSync(path).isFile();
+    } catch { return false; }
+  }
+
+  #resolvePath(name: string, path: string): string {
+    return this.#grants ? this.#grants.resolve(this.#guard, name, path) : this.#guard.resolve(path);
+  }
+
+  /** A checkpoint can read an existing write target before execute runs. */
+  checkFileGrant(name: string, input: JsonValue): void {
+    this.#grants?.resolve(this.#guard, name, isJsonObject(input) ? input['path'] : undefined);
+  }
+
   get tasks(): ProcessTaskManager {
     return this.#tasks;
   }
@@ -641,10 +671,13 @@ export class LocalToolRegistry implements ToolRegistry {
   }
 
   list(): readonly ToolDefinition[] {
-    return DEFINITIONS;
+    return this.#definitions;
   }
 
   async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
+    if (this.#grants && !this.#grants.hasTool(call.name)) {
+      throw new ToolInputError('Tool unavailable under file grants.', ['name']);
+    }
     switch (call.name) {
       case 'list': {
         const parsed = parseToolInput(ListInput, 'list', input);
@@ -654,7 +687,7 @@ export class LocalToolRegistry implements ToolRegistry {
       }
       case 'read_file': {
         const parsed = parseToolInput(ReadInput, 'read_file', input);
-        const canonical = this.#guard.resolve(parsed.path);
+        const canonical = this.#resolvePath(call.name, parsed.path);
         this.#prepared.set(call.id, {
           tool: 'read_file', source: parsed.path, canonical, offset: parsed.offset, limit: parsed.limit,
         });
@@ -662,11 +695,11 @@ export class LocalToolRegistry implements ToolRegistry {
       }
       case 'write_file': {
         const parsed = parseToolInput(WriteInput, 'write_file', input);
-        const canonical = this.#guard.resolve(parsed.path);
+        const canonical = this.#resolvePath(call.name, parsed.path);
         this.#prepared.set(call.id, {
           tool: 'write_file', source: parsed.path, canonical, content: parsed.content,
         });
-        return { call, input: { path: parsed.path, content: parsed.content } };
+        return { call, input: { path: parsed.path, content: parsed.content }, backslashSeparates: sep === '\\' };
       }
       case 'shell': {
         const parsed = parseToolInput(ShellInput, 'shell', input);
@@ -865,7 +898,7 @@ export class LocalToolRegistry implements ToolRegistry {
         case 'list':
           return this.#list(this.#recheckSource(state));
         case 'read_file':
-          return this.#read(this.#recheckSource(state), state.offset, state.limit);
+          return this.#read(this.#recheckSource(state), state.offset, state.limit, context.onFileRead);
         case 'write_file':
           return this.#write(this.#recheckSource(state), state.content);
         case 'shell':
@@ -1016,8 +1049,8 @@ export class LocalToolRegistry implements ToolRegistry {
     }
   }
 
-  #recheckSource(state: { readonly source: string; readonly canonical: string }): string {
-    const canonical = this.#guard.resolve(state.source);
+  #recheckSource(state: { readonly tool: string; readonly source: string; readonly canonical: string }): string {
+    const canonical = this.#resolvePath(state.tool, state.source);
     if (canonical !== state.canonical) {
       throw new ToolInputError('Path changed between preparation and execution.', ['path']);
     }
@@ -1376,21 +1409,27 @@ export class LocalToolRegistry implements ToolRegistry {
     return { content: lines.join('\n'), isError: false };
   }
 
-  #read(canonical: string, offset: number, limit: number): ToolResult {
+  #fileError(error: unknown): string {
+    // Native filesystem messages can include absolute host and temporary paths.
+    return this.#grants ? errnoCode(error) ?? 'File operation failed.' : errorMessage(error);
+  }
+
+  #read(canonical: string, offset: number, limit: number, onRead: ToolExecutionContext['onFileRead']): ToolResult {
     let buffer: Buffer;
     let descriptor: number | null = null;
     try {
       descriptor = openSync(canonical, constants.O_RDONLY | constants.O_NOFOLLOW);
       const info = fstatSync(descriptor);
+      if (this.#grants && info.nlink !== 1) return errorResult('File grants require a single link.');
       if (!info.isFile()) {
         return errorResult('Not a regular file: ' + this.#guard.relativePath(canonical));
       }
       if (info.size > MAX_READ_BYTES) {
-        return errorResult('File is larger than ' + MAX_READ_BYTES + ' bytes; use shell for large files.');
+        return errorResult('File is larger than ' + MAX_READ_BYTES + (this.#grants ? ' bytes.' : ' bytes; use shell for large files.'));
       }
       buffer = readFileSync(descriptor);
     } catch (error) {
-      return errorResult('Cannot read ' + this.#guard.relativePath(canonical) + ': ' + errorMessage(error));
+      return errorResult('Cannot read ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
     } finally {
       if (descriptor !== null) {
         try {
@@ -1405,18 +1444,46 @@ export class LocalToolRegistry implements ToolRegistry {
     }
     const text = buffer.toString('utf8');
     const lines = text.split('\n');
+    // Selection still addresses LF split positions. The empty position after a
+    // final LF is addressable but must not be advertised as another line.
+    const endsWithLf = buffer.at(-1) === 0x0a;
+    const physicalLines = buffer.length === 0 ? 0 : lines.length - Number(endsWithLf);
+    const total = this.#legacyReadHeader ? lines.length : physicalLines;
+    const countLabel = total + (total === 1 && !this.#legacyReadHeader ? ' line' : ' lines');
+    const path = this.#guard.relativePath(canonical);
+    // No second filesystem read. Measure exactly the adapter input and how
+    // much of its decoded text made it past line selection and the char cap.
+    const measure = (count: number, chars: number) => {
+      if (!onRead) return;
+      try {
+        const start = Math.min(offset, lines.length);
+        const terminatorBytes = endsWithLf ? (buffer.at(-2) === 0x0d ? 2 : 1) : 0;
+        const contentEnd = buffer.length - terminatorBytes;
+        const lastPhysicalLineEmpty = physicalLines === 0 ? null : contentEnd === 0 || buffer[contentEnd - 1] === 0x0a;
+        onRead({
+          relativePath: path, sha256: createHash('sha256').update(buffer).digest('hex'),
+          bytes: buffer.length, exactUtf8: buffer.equals(Buffer.from(text)), lines: lines.length,
+          headerMode: this.#legacyReadHeader ? 'positions' : 'physical',
+          physicalLines, endsWithLf, lastPhysicalLineEmpty,
+          start, end: start + count, selectedChars: chars, returnedChars: Math.min(chars, MAX_READ_CHARS),
+        });
+      } catch { /* A failed observation must not change the tool result. */ }
+    };
     if (offset >= lines.length) {
+      measure(0, 0);
       return {
-        content: this.#guard.relativePath(canonical) + ': offset ' + offset + ' is past the end (' + lines.length + ' lines).',
+        content: path + ': offset ' + offset + ' is past the end (' + countLabel + ').',
         isError: false,
       };
     }
     const selected = lines.slice(offset, offset + limit);
     let body = selected.join('\n');
+    measure(selected.length, body.length);
     if (body.length > MAX_READ_CHARS) {
       body = body.slice(0, MAX_READ_CHARS) + '\n... (output truncated)';
     }
-    const header = this.#guard.relativePath(canonical) + ' — lines ' + (offset + 1) + '-' + (offset + selected.length) + ' of ' + lines.length;
+    const header = offset === total ? path + ' — EOF (' + countLabel + ')'
+      : path + ' — lines ' + (offset + 1) + '-' + Math.min(total, offset + selected.length) + ' of ' + total;
     return { content: header + '\n' + body, isError: false };
   }
 
@@ -1425,13 +1492,13 @@ export class LocalToolRegistry implements ToolRegistry {
     try {
       mkdirSync(directory, { recursive: true });
     } catch (error) {
-      return errorResult('Cannot create ' + this.#guard.relativePath(directory) + ': ' + errorMessage(error));
+      return errorResult('Cannot create ' + this.#guard.relativePath(directory) + ': ' + this.#fileError(error));
     }
     let canonicalDirectory: string;
     try {
       canonicalDirectory = this.#guard.canonicalizeExisting(directory);
     } catch (error) {
-      return errorResult('Cannot write through ' + this.#guard.relativePath(directory) + ': ' + errorMessage(error));
+      return errorResult('Cannot write through ' + this.#guard.relativePath(directory) + ': ' + this.#fileError(error));
     }
     if (canonicalDirectory !== directory) {
       return errorResult('Path changed between preparation and execution.');
@@ -1439,13 +1506,16 @@ export class LocalToolRegistry implements ToolRegistry {
     let targetMode = 0o600;
     try {
       const existing = lstatSync(canonical);
+      if (this.#grants && (!existing.isFile() || existing.nlink !== 1)) {
+        return errorResult('File grants require a regular file with a single link.');
+      }
       if (existing.isDirectory()) {
         return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': target is a directory.');
       }
       targetMode = existing.mode & 0o777;
     } catch (error) {
       if (errnoCode(error) !== 'ENOENT') {
-        return errorResult('Cannot inspect ' + this.#guard.relativePath(canonical) + ': ' + errorMessage(error));
+        return errorResult('Cannot inspect ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
       }
     }
     const temporary = join(directory, '.' + basename(canonical) + '.' + randomUUID().slice(0, 8) + '.tmp');
@@ -1470,7 +1540,7 @@ export class LocalToolRegistry implements ToolRegistry {
       } catch {
         // The temp file may never have been created.
       }
-      return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': ' + errorMessage(error));
+      return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
     }
     return {
       content: 'Wrote ' + Buffer.byteLength(content) + ' bytes to ' + this.#guard.relativePath(canonical),

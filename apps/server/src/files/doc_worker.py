@@ -29,6 +29,17 @@ def disabled_deps() -> set:
 def has_cmd(name: str) -> Optional[str]:
     if name.lower() in disabled_deps():
         return None
+    if os.name == "nt":
+        # Only native executables. Never hand document paths to a .bat/.cmd shim.
+        found = shutil.which(name + ".exe")
+        if found and found.lower().endswith(".exe"):
+            return found
+        extra = {"soffice": "LibreOffice/program", "tesseract": "Tesseract-OCR"}.get(name)
+        if extra:
+            candidate = Path(os.environ["ProgramFiles"]) / extra / (name + ".exe")
+            if candidate.is_file():
+                return str(candidate)
+        return None
     found = shutil.which(name)
     if found:
         return found
@@ -214,6 +225,9 @@ def _register_cjk_font() -> Optional[str]:
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
         ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
     ]
+    if os.name == "nt":
+        fonts = Path(os.environ["SystemRoot"]) / "Fonts"
+        candidates = [(str(fonts / name), 0) for name in ("msyh.ttc", "simsun.ttc", "YuGothM.ttc")]
     for font_path, subfont_idx in candidates:
         if not os.path.isfile(font_path):
             continue
@@ -1078,7 +1092,7 @@ def render_preview(path: str, out_dir: str, max_pages: int = 5) -> Dict[str, Any
                 [
                     soffice,
                     "--headless",
-                    f"-env:UserInstallation=file://{profile_dir}",
+                    f"-env:UserInstallation={Path(profile_dir).resolve().as_uri()}",
                     "--convert-to", "pdf",
                     "--outdir", out_dir,
                     path,

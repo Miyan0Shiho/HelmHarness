@@ -120,3 +120,33 @@ test('ask_user handles dismiss and abort cleanly', async () => {
   await assert.rejects(p2);
   assert.equal(manager.listPending('s2').length, 0);
 });
+
+test('an unmatched or empty answer cannot settle a question, partial answers remain supported', async () => {
+  const manager = new QuestionManager();
+  const events: string[] = [];
+  manager.subscribe(event => events.push(event.kind === 'resolved' ? event.action + '/' + event.filled : event.kind));
+  const abort = new AbortController();
+  const result = manager.ask({
+    sessionId: 's', runId: 'r', toolCallId: 't', signal: abort.signal,
+    questions: [
+      { id: 'q', question: 'Side?', options: [{ label: 'A' }, { label: 'B' }], multiSelect: false, allowCustom: false },
+      { id: 'v', question: 'Reason?', options: [], multiSelect: false, allowCustom: true },
+    ],
+  });
+  const id = manager.listPending('s')[0]!.questionId;
+  const first = { id: 'q', selected: ['A'] };
+  for (const answers of [
+    [{ id: 'absent', selected: ['A'] }], [first, first], [{ id: 'q', selected: ['C'] }],
+    [{ id: 'q', selected: ['A', 'B'] }], [{ id: 'q', selected: [], customText: 'Other' }],
+    [{ id: 'v', selected: [], customText: '   ' }],
+  ]) {
+    assert.throws(() => manager.resolve(id, { action: 'answer', answers }),
+      (e: unknown) => e instanceof QuestionError && e.code === 'QUESTION_INVALID_RESPONSE' && e.status === 400);
+    assert.equal(manager.listPending('s')[0]?.questionId, id);
+  }
+  const partial = { action: 'answer' as const, answers: [first, { id: 'v', selected: [] }] };
+  manager.resolve(id, partial);
+  assert.deepEqual(await result, partial);
+  assert.deepEqual(events, ['asked', ...Array(6).fill('rejected'), 'answer/1']);
+  assert.equal(manager.listPending('s').length, 0);
+});

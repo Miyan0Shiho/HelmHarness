@@ -38,8 +38,9 @@ test('fork copies closed durable history, metadata and checkpoint with new ident
   const filePath = join(directory(), 'state.sqlite');
   let store = SqliteStore.open({ filePath });
   await populate(store);
-  const record = await store.forkSession({ sourceSessionId: 'source', sessionId: 'fork', cwd: '/private/tmp' });
-  assert.equal(record.cwd, '/private/tmp');
+  const forkCwd = directory();
+  const record = await store.forkSession({ sourceSessionId: 'source', sessionId: 'fork', cwd: forkCwd });
+  assert.equal(record.cwd, forkCwd);
   const snapshot = await store.loadSession('fork');
   assert.deepEqual(snapshot.messages, history);
   assert.equal(snapshot.activeRun, null);
@@ -53,6 +54,7 @@ test('fork copies closed durable history, metadata and checkpoint with new ident
   assert.equal(events.find(item => item.event.type === 'message.assistant')?.event.type, 'message.assistant');
   store.close();
   store = SqliteStore.open({ filePath });
+  assert.equal((await store.getSession('fork'))?.cwd, forkCwd);
   assert.deepEqual((await store.loadSession('fork')).messages, history);
   assert.equal((await store.getSessionLineage('fork'))?.sourceMessageCount, 4);
   const next = await store.reserveRun({ sessionId: 'fork', runId: 'next', requestId: 'next', at: 20 });

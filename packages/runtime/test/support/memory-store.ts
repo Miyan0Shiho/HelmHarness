@@ -116,6 +116,7 @@ export class MemoryStore implements Store {
             status: event.status,
             updatedAt: event.at,
             error: event.error,
+            finishReason: event.finishReason,
           });
         }
         if (isTerminalStatus(event.status)) {

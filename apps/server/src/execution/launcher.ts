@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, mkdirSync, realpathSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, relative, isAbsolute } from 'node:path';
+import { join, relative, isAbsolute, sep } from 'node:path';
 import * as nodePty from 'node-pty';
 // Pinned package API: the per-invocation builder avoids SandboxManager's global
 // mutable configuration and proxy state crossing session/approval boundaries.
@@ -74,7 +74,7 @@ function executionCommand(request: ExecutionRequest): { file: string; args: stri
   const policy = request.policy;
   assertExecutionPolicyPaths(policy);
   const path = relative(policy.workspace, request.cwd);
-  if (path === '..' || path.startsWith('../') || isAbsolute(path)) {
+  if (path === '..' || path.startsWith('..' + sep) || isAbsolute(path)) {
     throw new Error('Execution cwd escapes the policy workspace.');
   }
   const restricted = policy.explicit || policy.mode !== 'full-access' || policy.network === 'off' || policy.protectedPaths.length > 0;

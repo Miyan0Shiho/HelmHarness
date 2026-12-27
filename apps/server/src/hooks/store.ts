@@ -1,3 +1,5 @@
+import { observe, type DiagnosticPort } from '@helmharness/runtime';
+import type { HookCommandResult } from './executor.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -47,9 +49,11 @@ export function findProjectRoot(cwd: string): string {
 export class HooksStore {
   readonly #configPath: string;
   readonly #db: Database.Database;
+  readonly #diagnostics: DiagnosticPort | undefined;
   #config: HooksConfig;
 
-  constructor(dataDir: string, initialConfig?: Partial<HooksConfig>) {
+  constructor(dataDir: string, initialConfig?: Partial<HooksConfig>, diagnostics?: DiagnosticPort) {
+    this.#diagnostics = diagnostics;
     mkdirSync(dataDir, { recursive: true });
     this.#configPath = join(dataDir, CONFIG_FILE);
     this.#config = this.#loadConfig(initialConfig);
@@ -82,6 +86,7 @@ export class HooksStore {
       );
       CREATE INDEX IF NOT EXISTS idx_hook_logs_session ON hook_logs(session_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_hook_logs_started ON hook_logs(started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_hook_logs_run ON hook_logs(session_id,run_id,started_at DESC);
     `);
   }
 
@@ -166,7 +171,25 @@ export class HooksStore {
     }
   }
 
-  recordLog(entry: HookExecutionRecord): void {
+  recordLog(entry: HookExecutionRecord, result?: HookCommandResult): void {
+    let stored = false;
+    try {
+      this.#insert(entry);
+      stored = true;
+    } finally {
+      observe(this.#diagnostics, { sessionId: entry.sessionId, runId: entry.runId }, 'hook.finished', e => ({
+        hook: e.ref(entry.hookId), execution: e.ref(entry.executionId), event: entry.event,
+        call: entry.toolCallId ? e.ref(entry.toolCallId) : null, tool: entry.toolName ? e.tool(entry.toolName) : null,
+        source: entry.source, mode: entry.mode, startedAt: entry.startedAt, durationMs: entry.durationMs,
+        outcome: entry.outcome, blocked: entry.blocked, addedContextChars: entry.addedContextChars, stored,
+        ...(result ? { requestedBlock: result.blocked, requestedPermission: result.permissionDecision,
+          proposedChange: result.updatedInput !== null, errorClass: result.errorClass ?? null } : {}),
+        reason: entry.reason ? e.text('error', entry.reason) : null, hasError: !!entry.errorMessage,
+      }));
+    }
+  }
+
+  #insert(entry: HookExecutionRecord): void {
     this.#db.prepare(`
       INSERT INTO hook_logs (
         execution_id, hook_id, event, source, mode, session_id, run_id, tool_name, tool_call_id,

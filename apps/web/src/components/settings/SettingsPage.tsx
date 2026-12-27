@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   RefreshCw,
   Trash2,
@@ -53,6 +53,7 @@ import { toast } from '../../stores/toast-store.ts';
 import { formatMemoryKind, formatTokenWindowHint, isImeComposing } from '../../lib/format.ts';
 import { Badge, Button, Input, ModalDialog, SelectField, Switch, Textarea } from '../ui/primitives.tsx';
 import { MarkdownView } from '../chat/MarkdownView.tsx';
+import { FreshSessionDialog } from './FreshSessionDialog.tsx';
 
 function ThemeThumbnail({ mode }: { readonly mode: ThemePreference }) {
   if (mode === 'system') {
@@ -797,10 +798,15 @@ const NOTE_KIND_OPTIONS = [
   { value: 'forget', label: '遗忘' },
 ] as const;
 
+const MEMORY_LIMITS = '撤回、删除、清空或停用只影响长期记忆。继续旧会话时，原对话、工具回执和历史推理仍可能发给模型。已导出的副本不会删除。';
+
 export function MemorySection() {
   const sessions = useSessionsStore(s => s.sessions);
   const activeSessionId = useSessionsStore(s => s.activeSessionId);
-  const [selectedSessionId, setSelectedSessionId] = useState(activeSessionId ?? sessions[0]?.sessionId ?? '');
+  const [chosenSessionId, setChosenSessionId] = useState<string | null>(null);
+  const selectedSessionId = chosenSessionId ?? activeSessionId ?? sessions[0]?.sessionId ?? '';
+  const [freshSourceId, setFreshSourceId] = useState<string | null>(null);
+  const [outcome, setOutcome] = useState<string | null>(null);
   const [scopeFilter, setScopeFilter] = useState<string>('__all__');
   const [scopes, setScopes] = useState<MemoryScope[]>([]);
   const [status, setStatus] = useState<MemoryStatusView | null>(null);
@@ -817,81 +823,128 @@ export function MemorySection() {
   const [noteKind, setNoteKind] = useState<'remember' | 'forget' | 'correct'>('remember');
   const [noteText, setNoteText] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [mutating, setMutating] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const loadGeneration = useRef(0);
+  const busy = mutating || loading || searching;
   const [error, setError] = useState<string | null>(null);
 
   const activeScopeParam = scopeFilter === '__all__' ? undefined : scopeFilter;
 
   const load = useCallback(async () => {
+    const generation = ++loadGeneration.current;
+    setLoading(true);
     try {
-      const [st, outRes, noteRes, scopesRes] = await Promise.all([
+      const [st, outRes, noteRes, scopesRes, sm] = await Promise.all([
         fetchMemoryStatus(),
         fetchMemoryOutputs(activeScopeParam),
         fetchMemoryNotes(activeScopeParam),
         fetchMemoryScopes().catch(() => ({ scopes: [] as MemoryScope[], summaries: [] })),
+        selectedSessionId ? fetchSessionMemory(selectedSessionId).catch(() => null) : null,
       ]);
+      if (generation !== loadGeneration.current) return;
       setStatus(st);
       setOutputs(outRes.outputs);
       setNotes(noteRes.notes);
       setScopes(scopesRes.scopes);
-      if (selectedSessionId) {
-        const sm = await fetchSessionMemory(selectedSessionId).catch(() => null);
-        setSessionMem(sm);
-      } else {
-        setSessionMem(null);
-      }
+      setSessionMem(sm?.sessionId === selectedSessionId ? sm : null);
       setError(null);
     } catch (err) {
+      if (generation !== loadGeneration.current) return;
+      setSessionMem(null);
+      setOutputs([]);
+      setNotes([]);
       setError(describeError(err));
+    } finally {
+      if (generation === loadGeneration.current) setLoading(false);
     }
   }, [selectedSessionId, activeScopeParam]);
 
   useEffect(() => { void load(); }, [load]);
 
+  useEffect(() => {
+    if (editingId && !outputs.some(out => out.sessionId === editingId)) {
+      setEditingId(null);
+      setEditText('');
+    }
+  }, [outputs, editingId]);
+
   const toggleGlobal = async (patch: { enabled?: boolean; generate?: boolean; use?: boolean }) => {
-    setBusy(true); setError(null);
+    setMutating(true); setError(null); setOutcome(null);
     try {
       const next = await updateMemoryConfig(patch);
       setStatus(next);
-      toast.success('已更新长期记忆设置');
+      if (patch.enabled === false && !next.config.enabled) setOutcome('已停用长期记忆，已有记忆仍保留。');
+      else if (patch.use === false && !next.config.use) setOutcome('已关闭自动引用，已有记忆仍保留。');
+      else if (patch.generate === false && !next.config.generate) setOutcome('已关闭自动提取，已有记忆仍保留。');
+      else setOutcome('已更新长期记忆设置。');
     } catch (err) {
       setError(describeError(err));
     } finally {
-      setBusy(false);
+      setMutating(false);
     }
   };
 
   const toggleSessionFlag = async (patch: { use?: boolean; generate?: boolean }) => {
     if (!selectedSessionId) return;
-    setBusy(true); setError(null);
+    setMutating(true); setError(null); setOutcome(null);
     try {
       const next = await updateSessionMemory(selectedSessionId, patch);
+      if (next.sessionId !== selectedSessionId) throw new Error('会话已变化，请刷新后核对记忆设置。');
       setSessionMem(next);
+      if (patch.use === false && !next.flags.use) setOutcome('所选会话已停用记忆引用，其他会话不受影响。');
+      else if (patch.generate === false && !next.flags.generate) setOutcome('所选会话已停止参与提取，已有记忆仍保留。');
+      else setOutcome('已更新所选会话的记忆设置。');
     } catch (err) {
       setError(describeError(err));
     } finally {
-      setBusy(false);
+      setMutating(false);
+    }
+  };
+
+  const removeMemory = async (remove: () => Promise<boolean>, success: string, unchanged: string) => {
+    if (busy) return;
+    setMutating(true); setError(null); setOutcome(null);
+    try {
+      const changed = await remove();
+      setOutcome(changed === true ? success : unchanged);
+      setSearchHits(null);
+      setQuoteDetail(null);
+      await load();
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setConfirmClear(false);
+      setMutating(false);
     }
   };
 
   const runConsolidate = async () => {
-    setBusy(true); setError(null);
+    setMutating(true); setError(null);
     try {
       const report = await triggerMemoryConsolidation(true);
       if (report.skipped) {
-        toast.info(`跳过整理：${report.skipped}`);
+        toast.info(`跳过整理（${report.skipped}）`);
       } else {
-        toast.success(`整理完成：提取 ${report.withOutput} 条，更新 ${report.scopesUpdated} 个作用域`);
+        const outcomes = Object.values(report.scopeReports ?? {});
+        const superseded = outcomes.filter(o => o === 'superseded').length || Number(report.phase2 === 'superseded');
+        const failed = outcomes.filter(o => o === 'failed').length || Number(report.phase2 === 'failed');
+        const summary = `提取 ${report.withOutput} 条，更新 ${report.scopesUpdated} 个作用域`;
+        const reasons = [superseded ? `${superseded} 个作用域的来源或任务归属已变，旧结果未写回` : '',
+          report.failed ? `${report.failed} 次提取失败` : '', failed ? `${failed} 个作用域整理失败` : ''].filter(Boolean);
+        if (reasons.length) toast.info([summary, ...reasons].join('。'));
+        else toast.success(summary);
       }
       await load();
     } catch (err) {
       setError(describeError(err));
     } finally {
-      setBusy(false);
+      setMutating(false);
     }
   };
 
   const runSearch = async () => {
+    if (busy) return;
     const q = searchQuery.trim();
     if (!q) {
       setSearchHits(null);
@@ -915,12 +968,12 @@ export function MemorySection() {
   };
 
   const addNote = async () => {
-    if (!noteText.trim()) return;
+    if (busy || !noteText.trim()) return;
     const targetProjectScope =
       noteScope === 'global'
         ? 'global'
         : sessionMem?.scope.projectScope ?? (activeScopeParam && activeScopeParam !== 'global' ? activeScopeParam : outputs[0]?.projectScope ?? 'global');
-    setBusy(true); setError(null);
+    setMutating(true); setError(null);
     try {
       await createMemoryNote({
         scope: noteScope,
@@ -930,18 +983,19 @@ export function MemorySection() {
         ...(selectedSessionId && noteScope === 'project' ? { sessionId: selectedSessionId } : {}),
       });
       setNoteText('');
-      toast.success(noteScope === 'global' ? '已添加全局记忆笔记（下次对话即生效）' : '已添加项目记忆笔记');
+      toast.success(noteScope === 'global' ? '已添加全局记忆笔记' : '已添加项目记忆笔记');
       await load();
     } catch (err) {
       setError(describeError(err));
     } finally {
-      setBusy(false);
+      setMutating(false);
     }
   };
 
   const sessionOptions = sessions.map(s => ({
     value: s.sessionId,
     label: s.title?.trim() || '未命名会话',
+    description: s.cwd,
   }));
 
   const uniqueProjectScopes = Array.from(new Set(['global', ...scopes.map(sc => sc.projectScope)]));
@@ -966,13 +1020,36 @@ export function MemorySection() {
           <Button size="xs" variant="secondary" disabled={busy || !status?.config.enabled} onClick={() => { void runConsolidate(); }}>
             立即整理
           </Button>
-          <Button size="xs" variant="ghost" onClick={() => { void load(); }} title="刷新">
+          <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void load(); }} title="刷新">
             <RefreshCw className="w-3.5 h-3.5" />
           </Button>
         </div>
       </div>
 
-      {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
+      <aside
+        aria-label="长期记忆与会话历史"
+        className="sticky top-0 z-10 rounded-[10px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] px-3.5 py-3 text-[13px] leading-relaxed"
+      >
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <span className="font-medium">长期记忆与会话历史</span>
+          <Button
+            size="xs"
+            disabled={busy || !sessions.length}
+            onClick={() => setFreshSourceId(selectedSessionId)}
+            aria-haspopup="dialog"
+          >
+            <Plus className="w-3.5 h-3.5" /> 同目录新会话
+          </Button>
+        </div>
+        <div role="status" aria-atomic="true" className="mt-1.5 text-[var(--hh-text-secondary)]">
+          {outcome && <div className="font-medium text-[var(--hh-text-primary)]">{outcome}</div>}
+          <span id="memory-limits" className="block text-balance">{MEMORY_LIMITS}</span>
+        </div>
+        {error && <div role="alert" className="mt-1.5 max-h-20 overflow-auto break-all text-[var(--hh-err)]">{error}</div>}
+      </aside>
+      {freshSourceId !== null && (
+        <FreshSessionDialog initialSourceId={freshSourceId} onClose={() => setFreshSourceId(null)} />
+      )}
 
       {status && (
         <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-3.5">
@@ -1019,9 +1096,16 @@ export function MemorySection() {
             <span className="text-[13px] font-medium text-[var(--hh-text-primary)]">项目记忆摘要</span>
             <SelectField
               size="sm"
-              className="w-56"
+              className="w-56 max-w-full"
               value={selectedSessionId}
-              onValueChange={setSelectedSessionId}
+              disabled={busy}
+              onValueChange={id => {
+                if (id === selectedSessionId) return;
+                setChosenSessionId(id);
+                setSessionMem(null);
+                setOutcome(null);
+                setSearchHits(null);
+              }}
               options={sessionOptions}
               placeholder="选择会话"
             />
@@ -1038,7 +1122,11 @@ export function MemorySection() {
                   <span>本会话参与提取</span>
                 </label>
               </div>
-              {sessionMem.summary ? (
+              {sessionMem.summaryState === 'stale' || sessionMem.summaryState === 'source_missing' ? (
+                <div className="text-[12px] text-[var(--hh-text-secondary)]">
+                  来源已变化，暂停使用旧摘要。仍有效的笔记可单独使用，重新整理后检查新摘要。
+                </div>
+              ) : sessionMem.summary ? (
                 <div className="p-4 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] max-h-64 overflow-y-auto">
                   <MarkdownView content={sessionMem.summary.text} />
                 </div>
@@ -1052,11 +1140,12 @@ export function MemorySection() {
 
       {/* Scope Filter & Memory Search Bar */}
       <section className="rounded-[10px] border border-[var(--hh-border)] p-3.5 space-y-3">
-        <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+        <div className="flex items-center gap-2 flex-wrap lg:flex-nowrap">
           <SelectField
             size="sm"
             className="w-44 shrink-0"
             value={scopeFilter}
+            disabled={busy}
             onValueChange={v => { setScopeFilter(v); setSearchHits(null); }}
             options={scopeOptions}
             placeholder="作用域筛选"
@@ -1074,7 +1163,7 @@ export function MemorySection() {
               className="pl-8"
             />
           </div>
-          <Button size="sm" variant="secondary" disabled={searching || !searchQuery.trim()} onClick={() => { void runSearch(); }}>
+          <Button size="sm" variant="secondary" disabled={busy || !searchQuery.trim()} onClick={() => { void runSearch(); }}>
             {searching ? '检索中…' : '检索'}
           </Button>
         </div>
@@ -1147,12 +1236,15 @@ export function MemorySection() {
                       size="xs"
                       variant="ghost"
                       disabled={busy}
+                      aria-label="删除记忆条目"
+                      aria-describedby="memory-limits"
+                      title="只删除此记忆条目，保留会话历史和导出副本"
                       onClick={() => {
-                        setBusy(true);
-                        void deleteMemoryOutput(out.sessionId)
-                          .then(() => { toast.info('已删除记忆条目'); return load(); })
-                          .catch(err => setError(describeError(err)))
-                          .finally(() => setBusy(false));
+                        void removeMemory(
+                          async () => (await deleteMemoryOutput(out.sessionId)).deleted,
+                          '已删除记忆条目。',
+                          '本次未删除记忆条目，请核对列表。',
+                        );
                       }}
                     >
                       <Trash2 className="w-3 h-3 text-[var(--hh-err)]" />
@@ -1170,11 +1262,11 @@ export function MemorySection() {
                         variant="primary"
                         disabled={busy}
                         onClick={() => {
-                          setBusy(true);
+                          setMutating(true);
                           void editMemoryOutput(out.sessionId, editText)
                             .then(() => { setEditingId(null); toast.success('已保存修改'); return load(); })
                             .catch(err => setError(describeError(err)))
-                            .finally(() => setBusy(false));
+                            .finally(() => setMutating(false));
                         }}
                       >
                         保存
@@ -1206,9 +1298,9 @@ export function MemorySection() {
       <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">手工笔记 · {notes.length}</div>
-          <span className="text-[11px] text-[var(--hh-text-tertiary)]">添加后下次对话立即注入上下文</span>
+          <span className="text-[12px] text-[var(--hh-text-secondary)]">对话按记忆设置引用有效笔记</span>
         </div>
-        <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+        <div className="flex items-center gap-2 flex-wrap lg:flex-nowrap">
           <SelectField
             size="md"
             className="w-24 shrink-0"
@@ -1251,15 +1343,18 @@ export function MemorySection() {
                   </div>
                   <button
                     type="button"
+                    disabled={busy}
+                    aria-label="撤回笔记"
+                    aria-describedby="memory-limits"
+                    title="只撤回此笔记，保留会话历史和导出副本"
                     onClick={() => {
-                      void deleteMemoryNote(n.noteId)
-                        .then(() => {
-                          toast.info('已删除笔记');
-                          return load();
-                        })
-                        .catch(err => setError(describeError(err)));
+                      void removeMemory(
+                        async () => (await deleteMemoryNote(n.noteId)).retracted,
+                        '已撤回笔记。',
+                        '本次未撤回笔记，请核对列表。',
+                      );
                     }}
-                    className="p-1 rounded-[5px] hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] cursor-pointer shrink-0"
+                    className="p-1 rounded-[5px] hover:bg-[var(--hh-err-bg)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] cursor-pointer shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -1275,26 +1370,26 @@ export function MemorySection() {
           <div className="text-[13px] font-medium text-[var(--hh-err)]">清空全部记忆</div>
           <div className="text-[12px] text-[var(--hh-text-secondary)] mt-0.5">删除所有记忆条目、摘要和笔记，不影响对话记录</div>
         </div>
-        <Button size="sm" variant="danger" onClick={() => setConfirmClear(true)}>清空全部</Button>
+        <Button size="sm" variant="danger" disabled={busy} aria-describedby="memory-limits" onClick={() => setConfirmClear(true)}>清空全部</Button>
       </section>
 
       <ModalDialog
         open={confirmClear}
-        onOpenChange={setConfirmClear}
+        onOpenChange={open => { if (!busy) setConfirmClear(open); }}
         title="清空全部长期记忆？"
         description="该操作会立即清除所有记忆条目与笔记，且无法撤销。"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setConfirmClear(false)}>取消</Button>
+            <Button variant="ghost" disabled={busy} onClick={() => setConfirmClear(false)}>取消</Button>
             <Button
               variant="danger"
               disabled={busy}
               onClick={() => {
-                setBusy(true);
-                void deleteAllMemory()
-                  .then(() => { setConfirmClear(false); toast.info('已清空全部长期记忆'); return load(); })
-                  .catch(err => setError(describeError(err)))
-                  .finally(() => setBusy(false));
+                void removeMemory(
+                  async () => (await deleteAllMemory()).ok,
+                  '已清空全部长期记忆。',
+                  '未确认清空，请核对列表。',
+                );
               }}
             >
               确认清空
@@ -1302,7 +1397,7 @@ export function MemorySection() {
           </>
         }
       >
-        <p className="m-0 text-[12px] text-[var(--hh-text-secondary)]">现有会话历史与工作区文件不会受到影响。</p>
+        <p className="m-0 text-[13px] leading-relaxed text-[var(--hh-text-secondary)]">{MEMORY_LIMITS}工作区文件会保留。</p>
       </ModalDialog>
     </div>
   );

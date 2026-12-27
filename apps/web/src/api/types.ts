@@ -1,6 +1,7 @@
 import type {
   ApprovalResolutionAction,
   GlobalDomainEvent,
+  TraceOverview,
   PermissionMode,
   PermissionRule,
   SessionPermissionPolicy,
@@ -505,6 +506,8 @@ export interface RunObservabilityTotals {
   readonly toolCalls: number;
   readonly subcalls: number;
   readonly toolFailures: number;
+  readonly toolsNotStarted?: number;
+  readonly toolDenials?: number;
   readonly toolRetries: number;
   readonly compactionCount: number;
   readonly hookCalls: number;
@@ -513,6 +516,8 @@ export interface RunObservabilityTotals {
 }
 
 export interface ContextBreakdownTrace {
+  readonly memorySource?: 'step' | 'unknown';
+  readonly hookTailTokens?: number;
   readonly baseSystemTokens: number;
   readonly instructionTokens: number;
   readonly memoryTokens: number;
@@ -595,6 +600,7 @@ export interface MemoryObservationTrace {
 }
 
 export interface RunObservabilityTrace {
+  readonly inherited?: boolean;
   readonly runId: string;
   readonly sessionId: string;
   readonly requestId: string | null;
@@ -614,6 +620,7 @@ export interface RunObservabilityTrace {
 }
 
 export interface SessionObservabilityView {
+  readonly diagnostics?: TraceOverview;
   readonly sessionId: string;
   readonly generatedAt: number;
   readonly totals: RunObservabilityTotals;
@@ -829,6 +836,7 @@ export interface SessionMemoryView {
   readonly scope: MemoryScope;
   readonly flags: { readonly use: boolean; readonly generate: boolean };
   readonly summary: { readonly text: string; readonly generatedAt: number; readonly scopeKey: string } | null;
+  readonly summaryState?: 'absent' | 'stale' | 'empty' | 'source_missing' | 'current';
   readonly audit: {
     readonly injections: readonly { readonly eventId: string; readonly createdAt: number; readonly detail: Record<string, unknown> }[];
     readonly reads: readonly { readonly eventId: string; readonly createdAt: number; readonly targetId: string | null }[];

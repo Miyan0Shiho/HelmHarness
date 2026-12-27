@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import { linkJournal } from './journal-diagnostics.js';
+import { observe, type DiagnosticPort, type TraceScope } from './diagnostics.js';
+import { observeModel } from './provider/observe.js';
 import type {
   ApprovalDecision,
   ApprovalRequest,
@@ -27,18 +31,27 @@ import type { SessionSnapshot, Store } from './ports/store.js';
 import type { Provider, ProviderRequest } from './ports/provider.js';
 import { providerImageTokensPerImage } from './ports/provider.js';
 import type { ToolDefinition, ToolRegistry, PreparedToolCall, ToolResult } from './ports/tools.js';
-import type { InstructionSource } from './ports/instructions.js';
+import type { InstructionPart, InstructionSource } from './ports/instructions.js';
 import type { LifecycleHookPort, PostToolHookDecision } from './ports/hooks.js';
 import type { PermissionGatePort } from './ports/permissions.js';
 import type { Clock, IdFactory } from './ports/clock.js';
 import { systemClock, systemIds } from './ports/clock.js';
 import {
   DEFAULT_COMPACTION_CONFIG,
+  SHORT_SUMMARY_INSTRUCTIONS,
   planCompaction,
-  type CompactionConfig,
+  type CompactionConfig, type CompactionPlanSuccess,
 } from './context/compaction.js';
-import { buildModelMessages } from './context/projection.js';
+import { readLocations } from './context/read-locations.js';
+import type { ReadEvidence } from './context/read-index.js';
+import { closingReadHistory, recallEvidence } from './context/read-evidence.js';
+import { recentReads } from './context/recent-reads.js';
+import { activeRequest, closingReminder, forFinalReport, type ActiveRequest } from './context/active-request.js';
+import { buildModelMessages, summaryMessage } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
+import { noteSummaryOutput, quoteTranscript, startsUnverifiedExchange } from './context/summary-evidence.js';
+import { InputCalibration, inputIdentity, promptReportsAgree, usablePromptCount } from './context/input-calibration.js';
+import { noteBudget, notePlan, noteRender, noteSegment, noteSources, type StepInput } from './context/provenance.js';
 import {
   estimateMessagesTokens,
   estimateTokens,
@@ -49,6 +62,8 @@ import {
   validateToolCalls,
 } from './loop/tool-validation.js';
 import { normalizeToolResult } from './loop/tool-result.js';
+import { ToolObservation } from './loop/tool-observation.js';
+import { ReadBatch, ReadProgress, type ReadPolicy } from './loop/read-progress.js';
 
 export interface RuntimeConfig {
   readonly model: string;
@@ -79,6 +94,27 @@ export interface RuntimeConfigOverrides {
   readonly contextWindowTokens?: number;
   readonly reservedOutputTokens?: number;
   readonly contextSafetyMarginTokens?: number;
+  /** Use a previous prompt measurement on a matching, growing history (default for DeepSeek). */
+  readonly calibrateInputTokens?: boolean;
+  /** Keep short, current-run user instructions when an automatic checkpoint covers them. */
+  readonly preserveActiveRequest?: boolean;
+  /** Opt-in: show one recently summarized read-only batch to the next answer, when it fits. */
+  readonly preserveRecentReads?: boolean;
+  /** Opt in to a tool-free handoff on the last step of a multi-step tool run. */
+  readonly reserveFinalReport?: boolean;
+  /** Reinforce the transition from a tool receipt to a terminal reply. Disable for historical replay. */
+  readonly remindAfterTools?: boolean;
+  /** Corroborate a hidden write when its matching full read is still in context. */
+  readonly writeReceiptPolicy?: 'off' | 'handoff' | 'auto';
+  /** Observe actual local reader results. Use 'guide' for intentional polling or 'off' for exact legacy playback. */
+  readonly readLoopPolicy?: ReadPolicy;
+  /** Offer evidence checks after failed lookups or a verified readback. Set false for older projections. */
+  readonly contextualReadAdvice?: boolean;
+  /** Opaque historical tools need source verification. Only a host grant can also recover text. */
+  readonly contextEvidence?: 'off' | 'notice' | 'recover';
+  /** Optional host allowlist of immutable, non-private sources. Empty by default.
+   * This does not grant tool access or expose anything from the diagnostics store. */
+  readonly immutableReadReferences?: readonly string[];
   readonly compaction?: Partial<CompactionConfig>;
 }
 
@@ -147,6 +183,7 @@ export type RuntimeEventListener = (event: StoredRuntimeEvent) => void;
 export interface RuntimeDeps {
   readonly store: Store;
   readonly provider: Provider;
+  readonly diagnostics?: DiagnosticPort;
   readonly tools: ToolRegistry;
   readonly instructions?: InstructionSource;
   readonly hooks?: LifecycleHookPort;
@@ -154,6 +191,8 @@ export interface RuntimeDeps {
   readonly clock?: Clock;
   readonly ids?: IdFactory;
   readonly config?: RuntimeConfigOverrides;
+  /** Explicit, in-memory host authority for public, immutable sources. Never configured by a model. */
+  readonly readEvidence?: ReadEvidence;
 }
 
 interface Deferred<T> {
@@ -183,6 +222,8 @@ interface PendingApproval {
 }
 
 interface ActiveRun {
+  currentStep?: number;
+  currentCallId?: string | undefined;
   readonly runId: string;
   readonly sessionId: string;
   readonly requestId: string;
@@ -204,6 +245,8 @@ interface ActiveRun {
 }
 
 interface CompactionEventState {
+  readonly triggerRunId?: string;
+  readonly triggerStep?: number | null;
   readonly compactionId: string;
   readonly sessionId: string;
   readonly requestId: string;
@@ -218,6 +261,16 @@ interface CompactionState extends CompactionEventState {
 }
 
 type ContextBudget = ContextBudgetSnapshot;
+interface BudgetedCall {
+  readonly checkpoint: CompactionCheckpoint | null;
+  readonly budget: ContextBudget;
+  readonly raw: ContextBudget;
+  readonly identity: string;
+  readonly tailTokens: number;
+  readonly transientTokens: number;
+  readonly messages: readonly ModelMessage[];
+  readonly scoped: boolean;
+}
 
 /**
  * Owns every run's lifecycle: reserve/dedupe, provider streaming, tool
@@ -227,6 +280,7 @@ type ContextBudget = ContextBudgetSnapshot;
 export class AgentRuntime {
   private readonly store: Store;
   private readonly provider: Provider;
+  private readonly diagnostics: DiagnosticPort | undefined;
   private readonly tools: ToolRegistry;
   private readonly instructions: InstructionSource | undefined;
   private readonly hooks: LifecycleHookPort | undefined;
@@ -234,7 +288,18 @@ export class AgentRuntime {
   private readonly clock: Clock;
   private readonly ids: IdFactory;
   private readonly config: RuntimeConfig;
-  private tokenCalibration = 1;
+  private readonly fitShortTails: boolean;
+  private readonly calibration: InputCalibration | undefined;
+  private readonly preserveActiveRequest: boolean;
+  private readonly preserveRecentReads: boolean;
+  private readonly reserveFinalReport: boolean;
+  private readonly remindAfterTools: boolean;
+  private readonly writeReceiptPolicy: 'off' | 'handoff' | 'auto';
+  private readonly readLoopPolicy: ReadPolicy;
+  private readonly contextualReadAdvice: boolean;
+  private readonly readEvidence: ReadEvidence | undefined;
+  private readonly contextEvidence: 'off' | 'notice' | 'recover';
+  private readonly immutableReadReferences: ReadonlySet<string>;
 
   private readonly runs = new Map<string, ActiveRun>();
   private readonly activeBySession = new Map<string, ActiveRun>();
@@ -250,6 +315,7 @@ export class AgentRuntime {
   constructor(deps: RuntimeDeps) {
     this.store = deps.store;
     this.provider = deps.provider;
+    this.diagnostics = deps.diagnostics;
     this.tools = deps.tools;
     this.instructions = deps.instructions;
     this.hooks = deps.hooks;
@@ -257,6 +323,21 @@ export class AgentRuntime {
     this.clock = deps.clock ?? systemClock;
     this.ids = deps.ids ?? systemIds;
     const overrides = deps.config ?? {};
+    this.preserveActiveRequest = overrides.preserveActiveRequest ?? true;
+    this.preserveRecentReads = overrides.preserveRecentReads === true;
+    this.reserveFinalReport = overrides.reserveFinalReport === true;
+    this.remindAfterTools = overrides.remindAfterTools ?? true;
+    this.writeReceiptPolicy = overrides.writeReceiptPolicy ?? 'auto';
+    this.readLoopPolicy = overrides.readLoopPolicy ?? 'guard';
+    this.contextualReadAdvice = overrides.contextualReadAdvice ?? true;
+    this.readEvidence = deps.readEvidence;
+    this.contextEvidence = overrides.contextEvidence ?? (deps.readEvidence ? 'recover' : 'notice');
+    // Never let the older, path-only hint bypass a current version grant.
+    this.immutableReadReferences = new Set(this.readEvidence ? [] : overrides.immutableReadReferences ?? []);
+    this.fitShortTails = overrides.compaction?.maxToolResultChars === undefined;
+    this.calibration = (overrides.calibrateInputTokens ?? (this.provider.id === 'deepseek-chat-completions'))
+      ? new InputCalibration() : undefined;
+    const reservedOutputTokens = overrides.reservedOutputTokens ?? DEFAULT_RUNTIME_CONFIG.reservedOutputTokens;
     this.config = {
       model: overrides.model ?? DEFAULT_RUNTIME_CONFIG.model,
       ...(overrides.compactionModel === undefined ? {} : { compactionModel: overrides.compactionModel }),
@@ -266,11 +347,15 @@ export class AgentRuntime {
       cancelTimeoutMs: overrides.cancelTimeoutMs ?? DEFAULT_RUNTIME_CONFIG.cancelTimeoutMs,
       contextWindowTokens:
         overrides.contextWindowTokens ?? DEFAULT_RUNTIME_CONFIG.contextWindowTokens,
-      reservedOutputTokens:
-        overrides.reservedOutputTokens ?? DEFAULT_RUNTIME_CONFIG.reservedOutputTokens,
+      reservedOutputTokens,
       contextSafetyMarginTokens:
         overrides.contextSafetyMarginTokens ?? DEFAULT_RUNTIME_CONFIG.contextSafetyMarginTokens,
-      compaction: { ...DEFAULT_COMPACTION_CONFIG, ...overrides.compaction },
+      compaction: {
+        ...DEFAULT_COMPACTION_CONFIG,
+        ...(reservedOutputTokens > 0 && reservedOutputTokens <= 512
+          ? { summaryInstructions: SHORT_SUMMARY_INSTRUCTIONS } : {}),
+        ...overrides.compaction,
+      },
     };
     validateRuntimeConfig(this.config);
   }
@@ -293,6 +378,7 @@ export class AgentRuntime {
       createdAt: run.createdAt,
       updatedAt: this.clock.now(),
       error: run.error,
+      finishReason: run.finishReason,
     };
   }
 
@@ -320,7 +406,10 @@ export class AgentRuntime {
       const indexed = this.requestIndex.get(key);
       if (indexed !== undefined) {
         const existing = this.runs.get(indexed);
-        if (existing !== undefined) return this.handleFor(existing, true);
+        if (existing !== undefined) {
+          this.noteDuplicate(sessionId, existing.runId, requestId, 'local');
+          return this.handleFor(existing, true);
+        }
       }
 
       const busy = this.activeBySession.get(sessionId);
@@ -346,6 +435,7 @@ export class AgentRuntime {
       const storeActive = snapshot.activeRun;
       if (storeActive !== null && !isTerminalStatus(storeActive.status)) {
         if (storeActive.requestId === requestId) {
+          this.noteDuplicate(sessionId, storeActive.runId, requestId, 'active');
           return {
             runId: storeActive.runId,
             sessionId,
@@ -382,6 +472,7 @@ export class AgentRuntime {
       }
 
       if (reservation.kind === 'existing') {
+        this.noteDuplicate(sessionId, reservation.run.runId, requestId, 'stored');
         const local = this.runs.get(reservation.run.runId);
         if (local !== undefined) return this.handleFor(local, true);
         return {
@@ -422,6 +513,7 @@ export class AgentRuntime {
       const previous = run.steeringIds.get(input.requestId);
       if (previous !== undefined) {
         if (previous !== input.text) throw new RuntimeError('INVALID_INPUT', 'Steering requestId already has different text.');
+        this.noteDuplicate(run.sessionId, run.runId, input.requestId, 'steering');
         return { runId: run.runId, duplicate: true };
       }
       if (run.steering.length >= 32) throw new RuntimeError('INVALID_INPUT', 'Too many pending steering messages.');
@@ -470,6 +562,8 @@ export class AgentRuntime {
       return run.completion;
     }
 
+    observe(this.diagnostics, { sessionId: run.sessionId, runId, step: run.currentStep ?? null },
+      'control.changed', () => ({ control: 'cancel', stage: 'requested', pendingApprovals: run.pendingApprovals.size }));
     run.stopRequested = true;
     run.abort.abort();
     this.resolvePendingApprovals(run, 'cancelled', 'Run cancelled');
@@ -479,6 +573,8 @@ export class AgentRuntime {
     if (timedOut === TIMED_OUT) {
       // A tool may ignore AbortSignal. Finalize anyway; late results are
       // dropped by the terminal guard and are never recorded as success.
+      observe(this.diagnostics, { sessionId: run.sessionId, runId, step: run.currentStep ?? null }, 'control.changed',
+        () => ({ control: 'cancel', stage: 'timeout', timeoutMs: this.config.cancelTimeoutMs, externalEffect: 'unknown' }));
       await this.finish(run, 'cancelled', null, null, 'cancelled_after_timeout');
     }
     return run.completion;
@@ -715,21 +811,44 @@ export class AgentRuntime {
 
   private async runLoop(run: ActiveRun, snapshot: SessionSnapshot): Promise<void> {
     const tools = this.tools.list();
+    const names = Object.freeze(tools.map(t => t.name));
     const history: HistoryMessage[] = [...snapshot.messages];
     let checkpoint = snapshot.checkpoint;
+    // This snapshot already includes the new submission. Steering is appended during the run.
+    const requestStart = history.length - 1;
+    // A bounded, run-local index over past successful read receipts. Do not
+    // recompute it against each newly generated response or across steering.
+    const locations = checkpoint && tools.some(t => t.name === 'read_file') && this.immutableReadReferences.size
+      ? readLocations(history, requestStart, checkpoint.cutIndex, checkpoint.summary, this.immutableReadReferences)
+      : undefined;
+    const locationLimit = Math.min(512, Math.floor(this.summaryInputBudget() / 16));
     const existingToolCallIds = collectHistoricalToolCallIds(history);
+    const progress = this.readLoopPolicy !== 'off' && names.includes('read_file')
+      ? new ReadProgress(this.readLoopPolicy, this.contextualReadAdvice) : undefined;
 
     for (let step = 0; step < this.config.maxSteps; step += 1) {
+      run.currentStep = step;
+      run.currentCallId = undefined;
       if (run.stopRequested) {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
         return;
       }
 
+      const beforeSteering = history.length;
       await this.applySteering(run, history);
+      if (history.length !== beforeSteering) progress?.reset('steering');
       // Take one snapshot for both the hard budget and this request. A skill
       // activated by the preceding tool is visible immediately on the next step.
+      const stalled = progress?.stalled === true;
+      const reportOnly = stalled || (this.reserveFinalReport && tools.length > 0 && step > 0 && step === this.config.maxSteps - 1);
+      const allowed = reportOnly ? [] : tools;
+      const availableTools = reportOnly ? Object.freeze([]) : names;
+      const rendered = this.instructions?.base?.(availableTools);
+      const base = rendered?.text ?? this.config.systemPrompt;
+      const sources: InstructionPart[] = [];
       const additional = await this.instructions?.load({
-        sessionId: run.sessionId, runId: run.runId, signal: run.abort.signal,
+        sessionId: run.sessionId, runId: run.runId, signal: run.abort.signal, step,
+        availableTools, report: part => { sources.push(part); },
       });
       if (run.stopRequested) {
         await this.finish(run, 'cancelled', null, null, 'cancelled_by_user');
@@ -738,36 +857,79 @@ export class AgentRuntime {
       const promptHookBlock = run.promptHookContexts.length > 0
         ? `[Hook context]\n${run.promptHookContexts.join('\n')}`
         : '';
-      const extraParts = [additional, promptHookBlock].filter((p): p is string => Boolean(p && p.trim() !== ''));
+      const references = locations && !run.steeringIds.size && estimateTokens(locations.text) <= locationLimit
+        ? locations : undefined;
+      const extraParts = [additional, promptHookBlock, references?.text].filter((p): p is string => Boolean(p && p.trim() !== ''));
       const instructions = extraParts.length > 0
-        ? `${this.config.systemPrompt}\n\n${extraParts.join('\n\n')}`
-        : this.config.systemPrompt;
-      checkpoint = await this.ensureContextBudget(run, history, checkpoint, tools, instructions);
-      const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
-      const baseMessages = buildModelMessages(history, checkpoint);
-      // Keep mid-run dynamic hook notes at the tail so the stable system + history KV prefix stays cached.
-      const messages: ModelMessage[] = run.toolHookContexts.length > 0
-        ? [...baseMessages, { role: 'system', content: `[Hook context]\n${run.toolHookContexts.join('\n')}` }]
-        : baseMessages;
+        ? `${base}\n\n${extraParts.join('\n\n')}`
+        : base;
+      // Capture exactly one snapshot of dynamic instruction and hook inputs.
+      const tail: ModelMessage[] = run.toolHookContexts.length > 0
+        ? [{ role: 'system', content: `[Hook context]\n${run.toolHookContexts.join('\n')}` }] : [];
+      const input: StepInput = { base, instructions, promptHook: promptHookBlock, sources, tail, availableTools,
+        ...(rendered ? { toolHints: rendered.toolHints } : {}),
+        ...(references ? { references } : {}) };
+      noteSources(this.diagnostics, { sessionId: run.sessionId, runId: run.runId, step, purpose: 'answer' }, input);
+      const project = await this.ensureContextBudget(run, history, checkpoint, tools, input, requestStart, reportOnly, progress);
+      // Check authority after *all* compaction awaits, immediately before use.
+      const checked = project();
+      checkpoint = checked.checkpoint;
+      const budget = checked.budget;
+      const messages = checked.messages;
       const turn = await this.consumeProvider(
         run,
         {
           model: this.config.model,
           instructions,
           messages,
-          tools,
+          tools: allowed,
         },
-        { step, budget },
+        { step, budget, reportOnly, scoped: checked.scoped },
       );
+      if (!reportOnly) this.calibration?.record(run.sessionId, checked.identity, history.length, turn.message, turn.callId,
+        checked.raw, checked.tailTokens, turn.actual, checked.transientTokens);
       history.push(turn.message);
 
       if (turn.message.toolCalls.length === 0) {
+        const { finishReason, content } = turn.message;
+        // The terminal message and usage are already durable. An interrupted answer
+        // is still useful for inspection, but must not trigger success hooks or retries.
+        if (finishReason !== 'stop') {
+          const error = new RuntimeError('INCOMPLETE_RESPONSE',
+            'Assistant response did not finish normally (' + finishReason + ').',
+            { finishReason, outputEmpty: content.trim().length === 0 });
+          await this.finish(run, 'failed', serializeError(error), finishReason, 'incomplete_response');
+          return;
+        }
+        if (reportOnly) {
+          if (stalled && this.hasPendingSteering(run)) continue;
+          const error = new RuntimeError('TOOL_LOOP_LIMIT',
+            stalled ? 'Repeated unchanged reads led to a handoff. Completion is unverified.'
+              : 'The last model step was reserved for a handoff. Completion is unverified.',
+            { reportOnly: true, outputEmpty: content.trim().length === 0, ...(stalled ? { stalledReads: true } : {}) });
+          await this.finish(run, 'failed', serializeError(error), finishReason, stalled ? 'read_stalled' : 'max_steps');
+          return;
+        }
         if (this.hasPendingSteering(run)) continue;
-        if (await this.finish(run, 'completed', null, turn.message.finishReason, 'completed')) return;
+        if (await this.finish(run, 'completed', null, finishReason, 'completed')) return;
         continue;
       }
 
-      await this.executeToolGroup(run, turn.message, tools, history, existingToolCallIds);
+      // Reject even unsolicited calls on a closed step using normal validation
+      // and durable error receipts. Never dispatch against the original tools.
+      const batch = progress?.batch() ?? (this.readEvidence ? new ReadBatch() : undefined);
+      const beforeHooks = run.toolHookContexts.length;
+      await this.executeToolGroup(run, turn.message, allowed, history, existingToolCallIds, batch);
+      if (batch) {
+        if (run.toolHookContexts.length !== beforeHooks) batch.uncertain = true;
+        progress?.accept(batch, turn.message.toolCalls.length);
+      }
+      if (stalled && !this.hasPendingSteering(run) && !run.stopRequested) {
+        const error = new RuntimeError('TOOL_LOOP_LIMIT', 'Tools are unavailable during a read loop handoff.',
+          { reportOnly: true, stalledReads: true });
+        await this.finish(run, 'failed', serializeError(error), turn.message.finishReason, 'read_stalled');
+        return;
+      }
     }
 
     throw new RuntimeError(
@@ -788,13 +950,118 @@ export class AgentRuntime {
     history: readonly HistoryMessage[],
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
-    instructions: string,
-  ): Promise<CompactionCheckpoint | null> {
-    const budget = this.measureContextBudget(history, checkpoint, tools, instructions);
-    if (budget.inputTokens <= budget.availableInputTokens) return checkpoint;
+    input: StepInput,
+    requestStart: number,
+    reportOnly: boolean,
+    progress?: ReadProgress,
+  ): Promise<() => BudgetedCall> {
+    const { instructions, tail } = input;
+    const tailTokens = estimateMessagesTokens(tail);
+    const scope = { sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null, purpose: 'answer' as const };
+    const settings = {
+      includeAllReasoning: tools.length > 0, imageTokensPerImage: this.imageTokensPerImage(),
+      memoryTokens: input.sources.reduce((total, part) =>
+        part.kind === 'memory' && part.text && instructions.includes(part.text) ? total + estimateTokens(part.text) : total, 0),
+    };
+    const currentAt = (cut: number) => activeRequest(history, requestStart, cut,
+      this.summaryInputBudget(), this.preserveActiveRequest);
+    const layout = (c: CompactionCheckpoint | null, continuation: readonly ModelMessage[]) => this.calibration
+      ? inputIdentity(this.config.model, c?.checkpointId ?? null, instructions, tools, [...continuation, ...tail]) : '';
+    const current = currentAt(checkpoint?.cutIndex ?? 0);
+    const identity = layout(checkpoint, current.messages);
+    const raw = this.measureContextBudget(history, checkpoint, tools, input, tailTokens, current.messages);
+    const correction = this.calibration?.take(run.sessionId, identity, history, raw, tailTokens);
+    const budget = correction ? { ...raw, projectionTokens: raw.projectionTokens + correction.correction,
+      inputTokens: raw.inputTokens + correction.correction } : raw;
+    // Preserve the ordinary compaction decision and its inputs. The guide
+    // cannot start another summary or spend an extra answer step. Remeasure
+    // the actual, tool-free projection without reusing a tool-call calibration.
+    const complete = (
+      at: CompactionCheckpoint | null, request: ActiveRequest, measured: ContextBudget, unadjusted: ContextBudget,
+      continuation: readonly ModelMessage[], recent?: ReturnType<typeof recentReads>,
+    ) => (): BudgetedCall => {
+      const stage = at === checkpoint ? 'before' : 'after';
+      const sample = !reportOnly && stage === 'before' ? correction : null;
+      const context = reportOnly ? { ...settings, includeAllReasoning: false } : settings;
+      if (measured.inputTokens > measured.availableInputTokens) {
+        noteBudget(this.diagnostics, scope, stage, measured, history, at, tail, context, sample, request, recent);
+        throw this.budgetError('still_over', measured, { previousInputTokens: budget.inputTokens });
+      }
+
+      // Optional aids can use spare room but cannot trigger compaction or displace
+      // a retained turn. Count every projected token, including a separate margin.
+      const room = measured.availableInputTokens - measured.inputTokens;
+      const visible = recent?.state === 'carried' ? recent.start : at?.cutIndex ?? 0;
+      const guideCost = (content: string) => estimateMessagesTokens([{ role: 'system', content }]);
+      const read = progress?.project(visible, text => guideCost(text) + 32 <= room, reportOnly);
+      const progressCost = read?.guide ? guideCost(read.guide) : 0;
+      const withReads = tools.some(t => t.name === 'read_file');
+      const recall = this.contextEvidence !== 'off' && withReads && !reportOnly
+        ? recallEvidence({ sessionId: run.sessionId, history, start: requestStart, visible,
+          room: room - progressCost, available: measured.availableInputTokens,
+          warn: stage === 'after' || run.currentStep === 0,
+          blocked: run.stopRequested || this.hasPendingSteering(run) || !!run.steeringIds.size
+            || request.state !== 'retained' && request.state !== 'carried',
+          evidence: this.contextEvidence === 'recover' ? this.readEvidence : undefined })
+        : undefined;
+      const reminder = reportOnly && this.remindAfterTools && visible < history.length && history.at(-1)?.role === 'tool'
+        ? closingReminder(room - progressCost) : undefined;
+      const reserved = progressCost + (recall?.tokens ?? 0) + (reminder?.tokens ?? 0);
+      const canReportWrites = this.writeReceiptPolicy === 'auto' || (reportOnly && this.writeReceiptPolicy === 'handoff');
+      const confirmed = canReportWrites && !run.stopRequested && !this.hasPendingSteering(run)
+        && (request.state === 'retained' || request.state === 'carried')
+        ? progress?.writeNotice(visible, reportOnly, room - reserved) : undefined;
+      const afterWrites = reserved + (confirmed?.tokens ?? 0);
+      const priorReads = reportOnly && withReads && this.contextEvidence === 'recover'
+        ? closingReadHistory({ sessionId: run.sessionId, history, start: requestStart, visible,
+          room: room - afterWrites, evidence: this.readEvidence,
+          blocked: run.stopRequested || this.hasPendingSteering(run) || !!run.steeringIds.size
+            || request.state !== 'retained' && request.state !== 'carried' })
+        : undefined;
+      const extra = afterWrites + (priorReads?.tokens ?? 0);
+      const notes: ModelMessage[] = [];
+      if (read?.guide) notes.push({ role: 'system', content: read.guide });
+      if (recall?.guide) notes.push({ role: 'system', content: recall.guide });
+      if (confirmed?.guide) notes.push({ role: 'system', content: confirmed.guide });
+      if (priorReads?.guide) notes.push({ role: 'system', content: priorReads.guide });
+      if (reminder?.message) notes.push(reminder.message);
+      // Post-tool hooks keep the final slot and their original precedence.
+      const actualTail = notes.length ? [...notes, ...tail] : tail;
+      const add = (b: ContextBudget) => !extra ? b : { ...b, projectionTokens: b.projectionTokens + extra,
+        inputTokens: b.inputTokens + extra };
+      const final = add(measured);
+      const messages = buildModelMessages(history, at, continuation);
+      if (recall?.anchor) {
+        const { position, original, projected } = recall.anchor;
+        const slot = messages.length - history.length + position;
+        if (messages[slot] !== original) throw new RuntimeError('INTERNAL', 'Read evidence projection is misaligned.');
+        messages[slot] = projected;
+      }
+      messages.push(...actualTail);
+      noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample,
+        request, recent, read, recall, reminder, confirmed, priorReads);
+      const scoped = recall?.state === 'lines' || recall?.state === 'locations' || priorReads?.state === 'included';
+      // The comparison key covers the stable projection (including hooks
+      // and carried turns). Optional, fully measured material expires here.
+      return { checkpoint: at, budget: final, raw: add(unadjusted), messages, scoped,
+        tailTokens, transientTokens: extra,
+        identity: reportOnly ? '' : at === checkpoint ? identity : layout(at, continuation) };
+    };
+    const close = (at: CompactionCheckpoint | null, request: ActiveRequest, recent?: ReturnType<typeof recentReads>) => {
+      const final = forFinalReport(request, progress?.stalled);
+      const continuation = recent?.state === 'carried'
+        ? [...final.messages, ...history.slice(recent.start, recent.end)] : final.messages;
+      const measured = this.measureContextBudget(history, at, [], input, tailTokens, continuation);
+      return complete(at, final, measured, measured, continuation, recent);
+    };
+    if (budget.inputTokens <= budget.availableInputTokens) {
+      if (reportOnly) return close(checkpoint, current);
+      return complete(checkpoint, current, budget, raw, current.messages);
+    }
+    noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings, correction, current);
 
     const availableProjectionTokens =
-      budget.availableInputTokens - budget.instructionTokens - budget.toolTokens;
+      budget.availableInputTokens - budget.instructionTokens - budget.toolTokens - tailTokens;
     if (availableProjectionTokens <= 0) {
       throw this.budgetError('no_projection_budget', budget, {});
     }
@@ -809,14 +1076,20 @@ export class AgentRuntime {
       tools,
       budget,
       maxRetainedTokens,
+      currentAt,
     );
-    const after = this.measureContextBudget(history, next, tools, instructions);
-    if (after.inputTokens > after.availableInputTokens) {
-      throw this.budgetError('still_over', after, {
-        previousInputTokens: budget.inputTokens,
-      });
-    }
-    return next;
+    const resumed = currentAt(next.cutIndex);
+    const base = this.measureContextBudget(history, next, tools, input, tailTokens, resumed.messages);
+    const recent = this.preserveRecentReads && resumed.state === 'carried' && tools.some(t => t.name === 'read_file')
+      ? recentReads(history, requestStart, next.cutIndex, base.availableInputTokens - base.inputTokens) : undefined;
+    if (reportOnly) return close(next, resumed, recent);
+    const continuation = recent?.state === 'carried'
+      ? [...resumed.messages, ...history.slice(recent.start, recent.end)] : resumed.messages;
+    // This continuation is never journalled and is deliberately excluded from
+    // subsequent steps. Include it in the calibration identity for that reason.
+    const after = continuation === resumed.messages ? base
+      : this.measureContextBudget(history, next, tools, input, tailTokens, continuation);
+    return complete(next, resumed, after, after, continuation, recent);
   }
 
   /** Zero unless the provider declares image input for the selected model. */
@@ -828,16 +1101,19 @@ export class AgentRuntime {
     history: readonly HistoryMessage[],
     checkpoint: CompactionCheckpoint | null,
     tools: readonly ToolDefinition[],
-    instructions: string,
+    input: StepInput,
+    tailTokens: number,
+    continuation: readonly ModelMessage[],
   ): ContextBudget {
-    const projection = buildModelMessages(history, checkpoint);
+    const projection = buildModelMessages(history, checkpoint, continuation);
     const includeAllReasoning = tools.length > 0;
-    const projectionTokens = estimateMessagesTokens(projection, {
+    // Post-tool notes are real messages, outside the history slice that a summary can shrink.
+    const projectionTokens = tailTokens + estimateMessagesTokens(projection, {
       includeAllReasoning,
       imageTokensPerImage: this.imageTokensPerImage(),
     });
-    const instructionTokens = estimateTokens(instructions);
-    const baseSystemTokens = estimateTokens(this.config.systemPrompt);
+    const instructionTokens = estimateTokens(input.instructions);
+    const baseSystemTokens = estimateTokens(input.base);
     const additionalInstructionTokens = Math.max(0, instructionTokens - baseSystemTokens);
     const toolTokens = estimateToolDefinitionsTokens(tools);
     const inputTokens = projectionTokens + instructionTokens + toolTokens;
@@ -866,19 +1142,30 @@ export class AgentRuntime {
     tools: readonly ToolDefinition[],
     budget: ContextBudget,
     maxRetainedTokens: number,
+    currentAt: (cut: number) => ActiveRequest,
   ): Promise<CompactionCheckpoint> {
     if (run.stopRequested) {
       throw new RuntimeError('INTERNAL', 'Run cancelled before automatic compaction');
     }
     const compactionId = this.ids.compactionId();
     const state = this.createAutoCompactionState(run, compactionId);
-    const plan = planCompaction(history, checkpoint, this.config.compaction, {
+    const selected = planCompaction(history, checkpoint, this.config.compaction, {
       allowEmptyTail: true,
       maxRetainedTokens,
       includeAllReasoning: tools.length > 0,
       imageTokensPerImage: this.imageTokensPerImage(),
     });
 
+    // Compare the actual projection on both sides of the cut. A carried
+    // instruction is not an extra history record or another user submission.
+    const resumeTokens = selected.ok ? currentAt(selected.cutIndex).tokens : 0;
+    const plan = !selected.ok ? selected : {
+      ...selected,
+      estimatedTokensBefore: selected.estimatedTokensBefore + currentAt(checkpoint?.cutIndex ?? 0).tokens,
+      estimatedTokensAfterSummaryPlaceholder: selected.estimatedTokensAfterSummaryPlaceholder + resumeTokens,
+      estimatedSuffixTokens: selected.estimatedSuffixTokens + resumeTokens,
+    };
+    notePlan(this.diagnostics, this.summaryScope(state), plan, checkpoint, history.length, maxRetainedTokens);
     if (!plan.ok) {
       await this.emitCompactionEvent(state, {
         ...this.compactionEventBase(state),
@@ -941,11 +1228,7 @@ export class AgentRuntime {
 
     let summary: string;
     try {
-      summary = await this.summarizeForCompaction(
-        run.abort.signal,
-        plan.prefix,
-        plan.priorSummary,
-      );
+      summary = await this.summarizeForCompaction(state, plan);
     } catch (error) {
       if (run.stopRequested) {
         await this.emitAutoCompactionCancelled(state);
@@ -983,7 +1266,7 @@ export class AgentRuntime {
       throw this.budgetError('empty_summary', budget, { compactionId });
     }
 
-    const estimatedTokensAfter = estimateTokens(summary) + plan.estimatedSuffixTokens + 8;
+    const estimatedTokensAfter = this.measureCompaction(state, plan, summary);
     if (estimatedTokensAfter >= plan.estimatedTokensBefore) {
       await this.emitCompactionEvent(state, {
         ...this.compactionEventBase(state),
@@ -1040,6 +1323,8 @@ export class AgentRuntime {
     return {
       compactionId,
       sessionId: run.sessionId,
+      triggerRunId: run.runId,
+      triggerStep: run.currentStep ?? null,
       requestId: `auto:${run.runId}`,
       // The run's controller is the single cancellation owner: cancelling the
       // run aborts the summary call as well.
@@ -1083,14 +1368,20 @@ export class AgentRuntime {
   private async consumeProvider(
     run: ActiveRun,
     request: ProviderRequest,
-    telemetry: { readonly step: number; readonly budget: ContextBudget },
-  ): Promise<{ readonly message: AssistantMessage }> {
+    telemetry: { readonly step: number; readonly budget: ContextBudget; readonly reportOnly: boolean; readonly scoped: boolean },
+  ): Promise<{ readonly message: AssistantMessage; readonly callId: string; readonly actual: number | null }> {
+    const modelCallId = randomUUID();
+    run.currentCallId = modelCallId;
     for (let attempt = 0; ; attempt += 1) {
       const startedAt = this.clock.now();
       let terminal: AssistantMessage | null = null;
       let usage: import('./domain/messages.js').TokenUsage | null = null;
+      let inconsistent = false;
       let emittedOutput = false;
-      const iterator = this.provider.stream(request, { signal: run.abort.signal })[Symbol.asyncIterator]();
+      const iterator = observeModel(this.diagnostics, {
+        sessionId: run.sessionId, runId: run.runId, step: telemetry.step, purpose: 'answer',
+        modelCallId, attemptIndex: attempt, reserve: telemetry.budget.availableInputTokens,
+      }, this.provider, request, run.abort.signal)[Symbol.asyncIterator]();
 
       try {
         while (true) {
@@ -1128,6 +1419,7 @@ export class AgentRuntime {
               emittedOutput = true;
               break;
             case 'usage':
+              if (usage && !promptReportsAgree(usage, event.usage)) inconsistent = true;
               usage = event.usage;
               break;
             case 'turn':
@@ -1135,13 +1427,17 @@ export class AgentRuntime {
                 throw new ProviderError('provider_protocol', 'Provider emitted more than one terminal turn');
               }
               terminal = assertAssistantMessage(event.message);
-              if (event.usage !== null) usage = event.usage;
+              if (event.usage !== null) {
+                if (usage && !promptReportsAgree(usage, event.usage)) inconsistent = true;
+                usage = event.usage;
+              }
               break;
           }
         }
       } catch (error) {
         await iterator.return?.().catch(() => undefined);
-        const canRetry = !emittedOutput
+        // A later attempt could fall outside a short-lived source grant.
+        const canRetry = !telemetry.scoped && !telemetry.reportOnly && !emittedOutput
           && !run.stopRequested
           && !run.abort.signal.aborted
           && attempt < this.config.maxProviderRetries
@@ -1173,14 +1469,6 @@ export class AgentRuntime {
         throw new ProviderError('provider_protocol', 'Provider stream ended without a terminal turn');
       }
 
-      // Online calibration from provider-reported prompt tokens
-      if (usage !== null && usage.promptTokens > 0 && telemetry.budget.inputTokens > 0) {
-        const ratio = usage.promptTokens / telemetry.budget.inputTokens;
-        if (Number.isFinite(ratio) && ratio > 0.2 && ratio < 4) {
-          this.tokenCalibration = Math.max(0.85, Math.min(2.0, this.tokenCalibration * 0.7 + ratio * 0.3));
-        }
-      }
-
       const latencyMs = Math.max(0, this.clock.now() - startedAt);
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
@@ -1193,8 +1481,15 @@ export class AgentRuntime {
         message: terminal,
         usage,
       });
-      return { message: terminal };
+      return { message: terminal, callId: modelCallId, actual: inconsistent ? null : usablePromptCount(usage) };
     }
+  }
+
+  private toolObservation(run: ActiveRun, parent: string | null = null) {
+    return new ToolObservation(this.diagnostics, {
+      sessionId: run.sessionId, runId: run.runId, step: run.currentStep ?? null,
+      ...(run.currentCallId ? { modelCallId: run.currentCallId } : {}),
+    }, parent);
   }
 
   private async executeToolGroup(
@@ -1203,8 +1498,15 @@ export class AgentRuntime {
     tools: readonly ToolDefinition[],
     history: HistoryMessage[],
     existingToolCallIds: Set<string>,
+    reads?: ReadBatch,
   ): Promise<void> {
+    const timing = this.toolObservation(run);
+    const proposal = history.length - 1;
+    const excluded = new Set<ToolCall>();
     const validation = validateToolCalls(assistant.toolCalls, tools, existingToolCallIds);
+    for (const call of assistant.toolCalls) {
+      timing.decision(call, 'validate', validation.fatal ? 'fatal' : validation.invalid.has(call.id) ? 'rejected' : 'valid');
+    }
     if (validation.fatal !== null) throw validation.fatal;
 
     for (const call of assistant.toolCalls) existingToolCallIds.add(call.id);
@@ -1224,13 +1526,21 @@ export class AgentRuntime {
           ? {}
           : { structuredContent: result.structuredContent }),
       };
-      await this.appendRunEvent(run, {
+      const stored = await this.appendRunEvent(run, {
         ...this.runEventBase(run),
         type: 'tool.finished',
         toolName: call.name,
         message,
       });
-      if (!run.terminal) history.push(message);
+      timing.delivered(call, stored?.seq);
+      if (!run.terminal) {
+        reads?.delivered(call, message, history.length);
+        if (this.readEvidence && reads && call.name === 'read_file') {
+          this.readEvidence.index.record(run.sessionId, proposal, history.length, call, message, reads.snapshot(call),
+            !excluded.has(call) && !run.stopRequested && !this.hasPendingSteering(run));
+        }
+        history.push(message);
+      }
     };
 
     for (const call of assistant.toolCalls) {
@@ -1248,6 +1558,7 @@ export class AgentRuntime {
       effectiveInput: JsonValue,
       prepared: PreparedToolCall,
       approvalId: string | null,
+      batch?: string,
     ): Promise<ToolResult> => {
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
@@ -1264,12 +1575,20 @@ export class AgentRuntime {
       let childPersistenceFailure: RuntimeError | null = null;
       const childAbort = new AbortController();
       const children = new Set<Promise<ToolResult>>();
+      timing.start(prepared, effectiveInput, approvalId, batch);
+      reads?.executing(item.call, effectiveInput, prepared);
+      const onRead = timing.fileRead(item.call);
+      if (reads && approvalId !== null && item.call.name !== 'write_file') {
+        reads.uncertain = true;
+        excluded.add(item.call);
+      }
       try {
         result = await this.tools.execute(prepared, {
           runId: run.runId,
           sessionId: run.sessionId,
           toolCallId: item.call.id,
           signal: run.abort.signal,
+          onFileRead: reads ? reads.tap(item.call, onRead) : onRead,
           onProgress: chunk => {
             if (run.stopRequested || run.terminal || !chunk.text) return;
             void this.appendRunEvent(run, {
@@ -1282,6 +1601,8 @@ export class AgentRuntime {
             }).catch(() => {});
           },
           invokeTool: (name, input, options) => {
+            excluded.add(item.call);
+            if (reads) reads.uncertain = true;
             if (childAdmissionClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
               return Promise.reject(new Error('Parent tool is no longer accepting calls.'));
             }
@@ -1303,7 +1624,9 @@ export class AgentRuntime {
             return child;
           },
         });
+        timing.returned(item.call, result, run.abort.signal.aborted);
       } catch (error) {
+        timing.returned(item.call, null, run.abort.signal.aborted || isAbortError(error));
         if (run.stopRequested || isAbortError(error)) {
           result = {
             content:
@@ -1345,249 +1668,141 @@ export class AgentRuntime {
           result,
           signal: run.abort.signal,
         }).catch((): PostToolHookDecision => ({}));
+        timing.decision(item.call, 'post_hook', 'processed', {
+          feedback: !!post.feedback, extraChars: post.additionalContext?.length ?? 0,
+        });
         this.addHookContext(run, post.additionalContext);
+        if (post.additionalContext || post.feedback) excluded.add(item.call);
         if (typeof post.feedback === 'string' && post.feedback.trim() !== '') {
+          if (reads) reads.uncertain = true;
           result = {
             ...result,
             content: `${result.content}\n\n[Hook feedback] ${post.feedback.trim().slice(0, 2048)}`,
           };
         }
       }
+      timing.ready(item.call);
       return result;
     };
 
-    try {
-      let idx = 0;
-      while (idx < validation.valid.length) {
-        // Group consecutive read-only parallelizable tools into a concurrent batch
-        const first = validation.valid[idx]!;
-        if (
-          first.definition.concurrency === 'read_only_parallel'
-          && !this.hasPendingSteering(run)
-          && !run.stopRequested
-        ) {
-          const batch: Array<(typeof validation.valid)[number]> = [first];
-          while (
-            idx + batch.length < validation.valid.length
-            && validation.valid[idx + batch.length]!.definition.concurrency === 'read_only_parallel'
-            && batch.length < 8
-          ) {
-            batch.push(validation.valid[idx + batch.length]!);
-          }
+    type Item = (typeof validation.valid)[number];
+    type Ready = { item: Item; effectiveInput: JsonValue; prepared: PreparedToolCall; ask: boolean };
+    type Entry = Ready | { item: Item; result: ToolResult };
+    const superseded = () => run.stopRequested || run.terminal || this.hasPendingSteering(run);
+    const cancelled = (item: Item): { item: Item; result: ToolResult } => {
+      timing.decision(item.call, 'admission', this.hasPendingSteering(run) ? 'superseded' : 'cancelled');
+      return { item, result: {
+        content: this.hasPendingSteering(run)
+          ? 'Tool execution superseded by new user instructions before start.'
+          : 'Tool execution cancelled before start.',
+        isError: true,
+      } };
+    };
 
-          if (batch.length > 1) {
-            const ready: Array<{
-              item: (typeof validation.valid)[number];
-              effectiveInput: JsonValue;
-              prepared: PreparedToolCall;
-            }> = [];
-            const immediateClose = new Map<string, ToolResult>();
-            let fallbackToSequential = false;
-
-            for (const item of batch) {
-              if (this.hasPendingSteering(run) || run.stopRequested) {
-                immediateClose.set(item.call.id, { content: 'Tool execution cancelled or superseded before start.', isError: true });
-                continue;
-              }
-              let effectiveInput: JsonValue = item.input;
-              let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
-              if (this.hooks?.beforeToolUse !== undefined) {
-                const gate = await this.hooks.beforeToolUse({
-                  sessionId: run.sessionId,
-                  runId: run.runId,
-                  toolCallId: item.call.id,
-                  parentToolCallId: null,
-                  toolName: item.call.name,
-                  input: effectiveInput,
-                  signal: run.abort.signal,
-                });
-                if (run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
-                  immediateClose.set(item.call.id, { content: 'Tool execution cancelled or superseded during PreToolUse hook.', isError: true });
-                  continue;
-                }
-                this.addHookContext(run, gate.additionalContext);
-                if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
-                hookPerm = gate.permissionDecision;
-                if (gate.decision === 'block' || hookPerm === 'deny') {
-                  const reason = gate.reason?.trim() || 'Blocked by PreToolUse hook.';
-                  immediateClose.set(item.call.id, { content: `Tool execution blocked by hook: ${reason}`, isError: true });
-                  continue;
-                }
-              }
-
-              const permOutcome = hookPerm === 'allow'
-                ? { kind: 'allow' as const }
-                : hookPerm === 'ask'
-                  ? { kind: 'ask' as const }
-                  : this.permissions !== undefined
-                    ? await this.permissions.evaluate({
-                        sessionId: run.sessionId,
-                        runId: run.runId,
-                        toolCallId: item.call.id,
-                        toolName: item.call.name,
-                        input: effectiveInput,
-                        definitionRequiresApproval: item.definition.requiresApproval,
-                      })
-                    : { kind: item.definition.requiresApproval ? ('ask' as const) : ('allow' as const) };
-
-              if (permOutcome.kind === 'deny') {
-                immediateClose.set(item.call.id, { content: `Tool execution denied by permission policy: ${permOutcome.reason}`, isError: true });
-                continue;
-              }
-              if (permOutcome.kind === 'ask') {
-                fallbackToSequential = true;
-                break;
-              }
-
-              try {
-                const prepared = await this.tools.prepare(item.call, effectiveInput);
-                if (prepared.call.id !== item.call.id || prepared.call.name !== item.call.name) {
-                  throw new Error('ToolRegistry.prepare returned a different tool call');
-                }
-                ready.push({ item, effectiveInput, prepared });
-              } catch (error) {
-                immediateClose.set(item.call.id, { content: `Tool call was rejected before execution: ${messageOf(error)}`, isError: true });
-              }
-            }
-
-            if (!fallbackToSequential) {
-              const executedResults = new Map<string, ToolResult>();
-              await Promise.all(
-                ready.map(async entry => {
-                  const res = await executePreparedItem(entry.item, entry.effectiveInput, entry.prepared, null);
-                  executedResults.set(entry.item.call.id, res);
-                }),
-              );
-              for (const item of batch) {
-                const res = immediateClose.get(item.call.id) ?? executedResults.get(item.call.id) ?? {
-                  content: 'Tool execution skipped.',
-                  isError: true,
-                };
-                await close(item.call, res);
-              }
-              idx += batch.length;
-              continue;
-            }
-          }
+    // Admit each proposal exactly once. A prompt closes the preceding batch
+    // without replaying PreToolUse, policy checks or prepare on any member.
+    const admit = async (item: Item): Promise<Entry> => {
+      if (superseded()) return cancelled(item);
+      const reject = (content: string): Entry => ({ item, result: { content, isError: true } });
+      let effectiveInput: JsonValue = item.input;
+      let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
+      if (this.hooks?.beforeToolUse !== undefined) {
+        const gate = await this.hooks.beforeToolUse({
+          sessionId: run.sessionId, runId: run.runId, toolCallId: item.call.id,
+          parentToolCallId: null, toolName: item.call.name, input: effectiveInput, signal: run.abort.signal,
+        });
+        if (gate.updatedInput !== undefined || gate.additionalContext || gate.permissionDecision) excluded.add(item.call);
+        if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
+        hookPerm = gate.permissionDecision;
+        timing.decision(item.call, 'pre_hook', gate.decision, {
+          changed: gate.updatedInput !== undefined, input: effectiveInput, extraChars: gate.additionalContext?.length ?? 0,
+        });
+        if (superseded()) return cancelled(item);
+        this.addHookContext(run, gate.additionalContext);
+        if (gate.decision === 'block' || hookPerm === 'deny') {
+          timing.decision(item.call, 'permission', 'deny', { source: 'hook' });
+          return reject('Tool execution blocked by hook: ' + (gate.reason?.trim() || 'Blocked by PreToolUse hook.'));
         }
-
-        const item = validation.valid[idx]!;
-        idx += 1;
-
-        if (this.hasPendingSteering(run)) {
-          await close(item.call, { content: 'Tool execution superseded by new user instructions before start.', isError: true });
-          continue;
-        }
-        if (run.stopRequested) {
-          await close(item.call, {
-            content: 'Tool execution cancelled before start.',
-            isError: true,
-          });
-          continue;
-        }
-
-        let effectiveInput: JsonValue = item.input;
-        let hookPerm: 'allow' | 'deny' | 'ask' | undefined;
-        if (this.hooks?.beforeToolUse !== undefined) {
-          const gate = await this.hooks.beforeToolUse({
-            sessionId: run.sessionId,
-            runId: run.runId,
-            toolCallId: item.call.id,
-            parentToolCallId: null,
-            toolName: item.call.name,
-            input: effectiveInput,
-            signal: run.abort.signal,
-          });
-          if (run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
-            await close(item.call, {
-              content: 'Tool execution cancelled or superseded during PreToolUse hook.',
-              isError: true,
-            });
-            continue;
-          }
-          this.addHookContext(run, gate.additionalContext);
-          if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
-          hookPerm = gate.permissionDecision;
-          if (gate.decision === 'block' || hookPerm === 'deny') {
-            const reason = gate.reason?.trim() || 'Blocked by PreToolUse hook.';
-            await close(item.call, {
-              content: `Tool execution blocked by hook: ${reason}`,
-              isError: true,
-            });
-            continue;
-          }
-        }
-
-        let prepared: PreparedToolCall;
-        try {
-          prepared = await this.tools.prepare(item.call, effectiveInput);
-          if (prepared.call.id !== item.call.id || prepared.call.name !== item.call.name) {
-            throw new Error('ToolRegistry.prepare returned a different tool call');
-          }
-        } catch (error) {
-          await close(item.call, {
-            content: `Tool call was rejected before execution: ${messageOf(error)}`,
-            isError: true,
-          });
-          continue;
-        }
-
-        const permOutcome = hookPerm === 'allow'
-          ? { kind: 'allow' as const }
-          : hookPerm === 'ask'
-            ? { kind: 'ask' as const }
-            : this.permissions !== undefined
-              ? await this.permissions.evaluate({
-                  sessionId: run.sessionId,
-                  runId: run.runId,
-                  toolCallId: item.call.id,
-                  toolName: item.call.name,
-                  input: effectiveInput,
-                  definitionRequiresApproval: item.definition.requiresApproval,
-                })
-              : { kind: item.definition.requiresApproval ? ('ask' as const) : ('allow' as const) };
-
-        if (permOutcome.kind === 'deny') {
-          await close(item.call, {
-            content: `Tool execution denied by permission policy: ${permOutcome.reason}`,
-            isError: true,
-          });
-          continue;
-        }
-
-        let approvalId: string | null = null;
-        if (permOutcome.kind === 'ask') {
-          const approval = await this.requestApproval(run, item.call, effectiveInput);
-          approvalId = approval.approvalId;
-          if (approval.decision === 'cancelled') {
-            await close(item.call, {
-              content: 'Tool execution cancelled while awaiting approval.',
-              isError: true,
-            });
-            continue;
-          }
-          if (approval.decision === 'denied') {
-            await close(item.call, {
-              content: approval.reason === null || approval.reason === ''
-                ? 'Tool execution denied by the user.'
-                : `Tool execution denied by the user: ${approval.reason}`,
-              isError: true,
-            });
-            continue;
-          }
-        }
-
-        if (run.stopRequested || this.hasPendingSteering(run)) {
-          await close(item.call, {
-            content: 'Tool execution cancelled before start.',
-            isError: true,
-          });
-          continue;
-        }
-
-        const result = await executePreparedItem(item, effectiveInput, prepared, approvalId);
-        await close(item.call, result);
       }
+      const permission = hookPerm === 'allow'
+        ? { kind: 'allow' as const }
+        : hookPerm === 'ask'
+          ? { kind: 'ask' as const }
+          : this.permissions !== undefined
+            ? await this.permissions.evaluate({
+                sessionId: run.sessionId, runId: run.runId, toolCallId: item.call.id, toolName: item.call.name,
+                input: effectiveInput, definitionRequiresApproval: item.definition.requiresApproval,
+              })
+            : { kind: item.definition.requiresApproval ? ('ask' as const) : ('allow' as const) };
+      timing.decision(item.call, 'permission', permission.kind, {
+        source: hookPerm ? 'hook' : this.permissions ? 'policy' : 'definition',
+      });
+      if (permission.kind === 'deny') return reject('Tool execution denied by permission policy: ' + permission.reason);
+      if (superseded()) return cancelled(item);
+      try {
+        const prepared = await this.tools.prepare(item.call, effectiveInput);
+        if (prepared.call.id !== item.call.id || prepared.call.name !== item.call.name) {
+          throw new Error('ToolRegistry.prepare returned a different tool call');
+        }
+        timing.decision(item.call, 'prepare', 'ready', { input: prepared.input });
+        if (superseded()) return cancelled(item);
+        return { item, effectiveInput, prepared, ask: permission.kind === 'ask' };
+      } catch (error) {
+        timing.decision(item.call, 'prepare', 'rejected');
+        return reject('Tool call was rejected before execution: ' + messageOf(error));
+      }
+    };
+
+    const execute = async (entry: Entry, batchId?: string): Promise<ToolResult> => {
+      if ('result' in entry) return entry.result;
+      const { item, effectiveInput, prepared, ask } = entry;
+      let approvalId: string | null = null;
+      if (ask) {
+        const approval = await this.requestApproval(run, item.call, effectiveInput);
+        approvalId = approval.approvalId;
+        if (approval.decision === 'cancelled') {
+          return { content: 'Tool execution cancelled while awaiting approval.', isError: true };
+        }
+        if (approval.decision === 'denied') {
+          return {
+            content: approval.reason ? 'Tool execution denied by the user: ' + approval.reason : 'Tool execution denied by the user.',
+            isError: true,
+          };
+        }
+      }
+      if (superseded()) return cancelled(item).result;
+      return executePreparedItem(item, effectiveInput, prepared, approvalId, batchId);
+    };
+
+    const queue: Entry[] = [];
+    const drain = async (): Promise<void> => {
+      if (!queue.length) return;
+      const batch = queue.splice(0);
+      const batchId = batch.length > 1 ? randomUUID() : undefined;
+      // Await all children even on a journal failure. A concurrent sibling
+      // must not be mistaken for an unstarted tool by the abort cleanup.
+      const results = await Promise.allSettled(batch.map(entry => execute(entry, batchId)));
+      let failure: PromiseRejectedResult | undefined;
+      for (const [index, settled] of results.entries()) {
+        if (settled.status === 'fulfilled') await close(batch[index]!.item.call, settled.value);
+        else failure ??= settled;
+      }
+      if (failure) throw failure.reason;
+    };
+    try {
+      for (const item of validation.valid) {
+        const parallel = item.definition.concurrency === 'read_only_parallel';
+        if (!parallel) await drain();
+        const entry = await admit(item);
+        if (!parallel || ('ask' in entry && entry.ask)) {
+          await drain();
+          await close(item.call, await execute(entry));
+        } else {
+          queue.push(entry);
+          if (queue.length === 8) await drain();
+        }
+      }
+      await drain();
     } finally {
       if (!run.terminal) {
         for (const call of assistant.toolCalls) {
@@ -1618,12 +1833,16 @@ export class AgentRuntime {
   ): Promise<ToolResult> {
     const signal = childSignal === undefined ? run.abort.signal : AbortSignal.any([run.abort.signal, childSignal]);
     const call: ToolCall = { id: childId, name, argumentsJson: JSON.stringify(input) };
+    const timing = this.toolObservation(run, parentToolCallId);
+    timing.decision(call, 'propose', 'child', { input });
     const finish = async (result: ToolResult): Promise<ToolResult> => {
       const normalized = normalizeToolResult(name, result);
-      await this.appendRunEvent(run, {
+      timing.ready(call);
+      const stored = await this.appendRunEvent(run, {
         ...this.runEventBase(run), type: 'tool.subcall.finished', parentToolCallId, toolName: name,
         message: { role: 'tool', toolCallId: call.id, ...normalized },
       });
+      timing.delivered(call, stored?.seq);
       return normalized;
     };
     if (name === 'run_code') return finish({ content: 'Recursive run_code calls are not allowed.', isError: true });
@@ -1631,6 +1850,7 @@ export class AgentRuntime {
     const checked = validateToolCalls([call], tools, new Set());
     if (checked.fatal !== null) throw checked.fatal;
     const item = checked.valid[0];
+    timing.decision(call, 'validate', item ? 'valid' : 'rejected');
     if (item === undefined) return finish({ content: checked.invalid.get(call.id) ?? 'Invalid programmatic tool call.', isError: true });
     if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) return finish({ content: 'Programmatic tool call cancelled or superseded before preparation.', isError: true });
     let effectiveInput: JsonValue = item.input;
@@ -1651,6 +1871,9 @@ export class AgentRuntime {
       this.addHookContext(run, gate.additionalContext);
       if (gate.updatedInput !== undefined) effectiveInput = gate.updatedInput;
       hookPerm = gate.permissionDecision;
+      timing.decision(call, 'pre_hook', gate.decision, {
+        changed: gate.updatedInput !== undefined, input: effectiveInput, extraChars: gate.additionalContext?.length ?? 0,
+      });
       if (gate.decision === 'block' || hookPerm === 'deny') {
         const reason = gate.reason?.trim() || 'Blocked by PreToolUse hook.';
         return finish({ content: `Tool execution blocked by hook: ${reason}`, isError: true });
@@ -1660,7 +1883,9 @@ export class AgentRuntime {
     try {
       prepared = await this.tools.prepare(call, effectiveInput);
       if (prepared.call.id !== call.id || prepared.call.name !== name) throw new Error('Prepared tool identity changed.');
+      timing.decision(call, 'prepare', 'ready', { input: prepared.input });
     } catch (error) {
+      timing.decision(call, 'prepare', 'rejected');
       return finish({ content: `Tool call rejected: ${messageOf(error)}`, isError: true });
     }
     const permOutcome = hookPerm === 'allow'
@@ -1677,6 +1902,9 @@ export class AgentRuntime {
               definitionRequiresApproval: item.definition.requiresApproval,
             })
           : { kind: item.definition.requiresApproval ? ('ask' as const) : ('allow' as const) };
+    timing.decision(call, 'permission', permOutcome.kind, {
+      source: hookPerm ? 'hook' : this.permissions ? 'policy' : 'definition',
+    });
     if (permOutcome.kind === 'deny') {
       return finish({ content: `Tool execution denied by permission policy: ${permOutcome.reason}`, isError: true });
     }
@@ -1692,10 +1920,15 @@ export class AgentRuntime {
       toolCallId: call.id, toolName: name, input: effectiveInput, approvalId,
     });
     let result: ToolResult;
+    timing.start(prepared, effectiveInput, approvalId);
     try {
-      result = await this.tools.execute(prepared, { runId: run.runId, sessionId: run.sessionId, toolCallId: call.id, signal });
+      result = await this.tools.execute(prepared, {
+        runId: run.runId, sessionId: run.sessionId, toolCallId: call.id, signal, onFileRead: timing.fileRead(call),
+      });
+      timing.returned(call, result, signal.aborted);
       result = normalizeToolResult(name, result);
     } catch (error) {
+      timing.returned(call, null, signal.aborted || isAbortError(error));
       result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
     }
     if (signal.aborted || run.stopRequested) result = { content: 'Tool cancelled; partial external effects are unknown and are not rolled back.', isError: true };
@@ -1706,10 +1939,13 @@ export class AgentRuntime {
         toolCallId: call.id,
         parentToolCallId,
         toolName: name,
-        input: item.input,
+        input: effectiveInput,
         result,
         signal,
       }).catch((): PostToolHookDecision => ({}));
+      timing.decision(call, 'post_hook', 'processed', {
+        feedback: !!post.feedback, extraChars: post.additionalContext?.length ?? 0,
+      });
       this.addHookContext(run, post.additionalContext);
       if (typeof post.feedback === 'string' && post.feedback.trim() !== '') {
         result = {
@@ -1733,6 +1969,7 @@ export class AgentRuntime {
       return { approvalId: null, decision: 'cancelled', reason: 'Cancelled before approval registration.' };
     }
     const approvalId = this.ids.approvalId();
+    const requestedAt = performance.now();
     const request: ApprovalRequest = {
       approvalId,
       runId: run.runId,
@@ -1777,6 +2014,9 @@ export class AgentRuntime {
     signal?.addEventListener('abort', abortApproval, { once: true });
     if (signal?.aborted) abortApproval();
     const result = await deferred.promise.finally(() => signal?.removeEventListener('abort', abortApproval));
+    this.toolObservation(run).decision(call, 'approval', result.decision, {
+      approvalId, durationMs: performance.now() - requestedAt,
+    });
     run.pendingApprovals.delete(approvalId);
     this.pendingApprovals.delete(approvalId);
 
@@ -1808,8 +2048,10 @@ export class AgentRuntime {
   ): Promise<void> {
     try {
       const plan = planCompaction(snapshot.messages, snapshot.checkpoint, this.config.compaction, {
+        includeAllReasoning: this.tools.list().length > 0,
         imageTokensPerImage: this.imageTokensPerImage(),
       });
+      notePlan(this.diagnostics, this.summaryScope(state), plan, snapshot.checkpoint, snapshot.messages.length, null);
       if (!plan.ok) {
         await this.emitCompactionEvent(state, {
           ...this.compactionEventBase(state),
@@ -1865,11 +2107,7 @@ export class AgentRuntime {
         trigger: 'manual',
       });
 
-      const summary = await this.summarizeForCompaction(
-        state.abort.signal,
-        plan.prefix,
-        plan.priorSummary,
-      );
+      const summary = await this.summarizeForCompaction(state, plan);
 
       if (state.abort.signal.aborted) {
         await this.finishCompactionCancelled(state);
@@ -1881,8 +2119,7 @@ export class AgentRuntime {
         return;
       }
 
-      const estimatedTokensAfter =
-        estimateTokens(summary) + plan.estimatedSuffixTokens + 8;
+      const estimatedTokensAfter = this.measureCompaction(state, plan, summary);
       if (estimatedTokensAfter >= plan.estimatedTokensBefore) {
         await this.skipCompaction(state, 'no_shrink');
         return;
@@ -1956,6 +2193,18 @@ export class AgentRuntime {
     }
   }
 
+  private measureCompaction(state: CompactionEventState, plan: CompactionPlanSuccess, summary: string): number {
+    const envelope = summaryMessage(summary);
+    const projectedSummary = estimateMessagesTokens([envelope]);
+    const after = projectedSummary + plan.estimatedSuffixTokens;
+    observe(this.diagnostics, this.summaryScope(state), 'context.segment', e => ({
+      stage: 'shrink_check', before: plan.estimatedTokensBefore, after, projectedSummary,
+      body: estimateTokens(summary), suffix: plan.estimatedSuffixTokens,
+      shrinks: after < plan.estimatedTokensBefore, envelope: e.text('schema', envelope.content),
+    }));
+    return after;
+  }
+
   private summaryInputBudget(): number {
     return (
       this.config.contextWindowTokens
@@ -1964,34 +2213,56 @@ export class AgentRuntime {
     );
   }
 
-  private async summarizeForCompaction(
-    signal: AbortSignal,
-    prefix: readonly HistoryMessage[],
-    priorSummary: string | null,
-  ): Promise<string> {
+  private summaryScope(state: CompactionEventState): TraceScope {
+    return {
+      sessionId: state.sessionId, runId: state.triggerRunId ?? null,
+      step: state.triggerStep ?? null, compactionId: state.compactionId, purpose: 'summary',
+    };
+  }
+
+  private async summarizeForCompaction(state: CompactionEventState, plan: CompactionPlanSuccess): Promise<string> {
+    const signal = state.abort.signal;
+    const scope = this.summaryScope(state);
+    const firstKept = plan.retained[0];
+    const pendingRequest = plan.prefix.at(-1)?.role === 'user' &&
+      firstKept?.role === 'assistant' && firstKept.toolCalls.length > 0;
     return summarizeBounded({
-      prefix,
-      priorSummary,
+      pendingRequest,
+      prefix: plan.prefix, priorSummary: plan.priorSummary,
       config: this.config.compaction,
       maxInputTokens: this.summaryInputBudget(),
       signal,
-      summarize: (messages) => this.summarizeOne(signal, messages),
+      fitShortTails: this.fitShortTails,
+      onRender: (units, ranges, limit) => {
+        if (this.diagnostics) noteRender(this.diagnostics, scope, plan, units, ranges, limit,
+          this.config.compaction.maxToolResultChars);
+      },
+      summarize: (messages, part) => {
+        const call = { ...scope, modelCallId: randomUUID() };
+        noteSegment(this.diagnostics, call, part, plan.cutIndex - plan.prefix.length);
+        return this.summarizeOne(signal, messages, call, part.segment);
+      },
     });
   }
 
   private async summarizeOne(
     signal: AbortSignal,
     messages: readonly ModelMessage[],
+    scope: TraceScope & { readonly modelCallId: string },
+    segment: number,
   ): Promise<string> {
     let terminal: AssistantMessage | null = null;
-    for await (const event of this.provider.stream(
+    for await (const event of observeModel(
+      this.diagnostics, {
+        ...scope, purpose: 'summary', segment, reserve: this.summaryInputBudget(),
+      }, this.provider,
       {
         model: this.config.compactionModel ?? this.config.model,
         instructions: this.config.compaction.summaryInstructions,
         messages,
         tools: [],
       },
-      { signal },
+      signal,
     )) {
       if (event.type === 'turn') {
         if (terminal !== null) {
@@ -2009,7 +2280,23 @@ export class AgentRuntime {
     if (terminal.toolCalls.length > 0) {
       throw new ProviderError('provider_protocol', 'Summary provider returned tool calls');
     }
-    return terminal.content;
+    // Even a nonempty fragment can end mid-fact. Never roll it into the next
+    // segment or let it replace a previously verified checkpoint.
+    if (terminal.finishReason !== 'stop') {
+      noteSummaryOutput(this.diagnostics, scope, segment, messages, terminal.content, null, 'incomplete');
+      throw new ProviderError('provider_protocol',
+        'Summary did not finish normally (' + terminal.finishReason + '). Previous context retained.',
+        { details: { finishReason: terminal.finishReason } });
+    }
+    if (startsUnverifiedExchange(messages, terminal.content)) {
+      noteSummaryOutput(this.diagnostics, scope, segment, messages, terminal.content, null, 'unverified_exchange');
+      throw new ProviderError('provider_protocol',
+        'Summary starts with an unverified tool exchange. Previous context retained.',
+        { details: { reason: 'unverified_exchange' } });
+    }
+    const candidate = quoteTranscript(terminal.content);
+    noteSummaryOutput(this.diagnostics, scope, segment, messages, terminal.content, candidate);
+    return candidate;
   }
 
   private async skipCompaction(
@@ -2098,17 +2385,27 @@ export class AgentRuntime {
     };
   }
 
-  private async appendRunEvent(run: ActiveRun, event: RuntimeEvent): Promise<void> {
+  private noteDuplicate(sessionId: string, runId: string, requestId: string, source: string): void {
+    observe(this.diagnostics, { sessionId, runId }, 'request.duplicate', (e) => ({
+      request: e.ref(requestId), source, executed: false,
+    }));
+  }
+
+  private async appendRunEvent(run: ActiveRun, event: RuntimeEvent): Promise<StoredRuntimeEvent | undefined> {
     if (run.terminal) return;
-    await this.appendAndPublish(event);
+    return this.appendAndPublish(event, {
+      step: run.currentStep ?? null, ...(run.currentCallId ? { modelCallId: run.currentCallId } : {}),
+    });
   }
 
   private async emitCompactionEvent(state: CompactionEventState, event: RuntimeEvent): Promise<void> {
     if (state.terminal) return;
-    await this.appendAndPublish(event);
+    await this.appendAndPublish(event, { runId: state.triggerRunId ?? null, step: state.triggerStep ?? null });
   }
 
-  private async appendAndPublish(event: RuntimeEvent): Promise<void> {
+  private async appendAndPublish(
+    event: RuntimeEvent, ownership: Pick<TraceScope, 'runId' | 'step' | 'modelCallId'>,
+  ): Promise<StoredRuntimeEvent> {
     let stored: StoredRuntimeEvent;
     try {
       stored = await this.store.appendEvent(event);
@@ -2118,6 +2415,7 @@ export class AgentRuntime {
         `Failed to persist ${event.type}: ${messageOf(error)}`,
       );
     }
+    linkJournal(this.diagnostics, stored, ownership);
     for (const listener of [...this.listeners]) {
       try {
         listener(stored);
@@ -2125,6 +2423,7 @@ export class AgentRuntime {
         // A subscriber must never break the run loop or block persistence.
       }
     }
+    return stored;
   }
 
   private async transition(run: ActiveRun, status: RunStatus, reason: string): Promise<void> {
@@ -2195,6 +2494,9 @@ export class AgentRuntime {
         error,
         finishReason,
       });
+      linkJournal(this.diagnostics, stored, {
+        step: run.currentStep ?? null, ...(run.currentCallId ? { modelCallId: run.currentCallId } : {}),
+      });
       for (const listener of [...this.listeners]) {
         try {
           listener(stored);
@@ -2203,6 +2505,9 @@ export class AgentRuntime {
         }
       }
     } catch (cause) {
+      observe(this.diagnostics, { sessionId: run.sessionId, runId: run.runId }, 'capture.gap', () => ({
+        reason: 'terminal_persistence', intended: status,
+      }));
       // In-memory ownership is already released above, but the terminal state
       // is not durable. Never report a persisted completion. The store still
       // owns the unfinished run and its adapter must recover it; the outcome
@@ -2354,7 +2659,7 @@ function outcomeFromRecord(record: RunRecord): RunOutcome {
     sessionId: record.sessionId,
     status: record.status,
     error: record.error,
-    finishReason: null,
+    finishReason: record.finishReason ?? null,
   };
 }
 
@@ -2373,5 +2678,3 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
     signal.addEventListener('abort', onAbort, { once: true });
   });
 }
-
-

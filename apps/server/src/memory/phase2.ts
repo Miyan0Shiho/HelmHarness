@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { noteMemory, memoryCause, type MemoryCause } from './model.ts';
 import { loadPrompt } from './prompts.ts';
 import { redactSecrets, utf8Bytes } from './redact.ts';
 import { MemoryStore, diffItems, hashText, type Phase2Item } from './store.ts';
@@ -28,6 +30,74 @@ export interface Phase2Dependencies {
  */
 export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status> {
   const { store, config, scope } = deps;
+  const { outputs, notes, items, signature } = snapshot(store, scope, config);
+  const current = store.summary(scope);
+
+  if (items.length === 0 && current === null) return 'skipped_no_input';
+  if (current !== null && current.inputSignature === signature) return 'unchanged';
+
+  const owner = store.claimPhase2(scope, config.leaseSeconds);
+  if (owner === null) return 'busy';
+  const diagnostic = { phase: 'consolidate' as const, operationId: randomUUID(), sources: outputs.map((output) => output.sessionId) };
+  let attempted = false;
+  let stage: MemoryCause = 'provider';
+  const context = { notes: notes.map(n => n.noteId), previous: false };
+  const commit = (text: string, localOnly: boolean, removed = 0, changed = 0): Phase2Status => {
+    let inputsCurrent: boolean | undefined;
+    const stored = store.finishPhase2Success(scope, owner, { text, signature, items }, () => {
+      inputsCurrent = snapshot(store, scope, config).signature === signature;
+      return inputsCurrent;
+    });
+    const report = stored ? 'updated' : 'superseded';
+    noteMemory(deps.model, diagnostic, stored ? 'stored' : 'skipped', {
+      ...context, removed, changed, localOnly, report,
+      cause: stored ? localOnly ? 'cleared' : 'stored' : inputsCurrent === false ? 'inputs_changed' : 'ownership_lost',
+      ...(inputsCurrent !== undefined ? { inputsCurrent } : {}),
+    });
+    return report;
+  };
+  try {
+    if (deps.signal.aborted) {
+      store.failPhase2(scope, owner, 'Aborted before consolidation.', 60);
+      return 'failed';
+    }
+    if (items.length === 0) {
+      // Nothing supported remains (everything was deleted or expired): no model needed.
+      return commit(MINIMAL_SUMMARY, true);
+    }
+    const diff = diffItems(store.baselineItems(scope), items);
+    // A removed source can leave unsupported prose outside pointer lines.
+    // Rebuild from the surviving sources, without sending the old prose again.
+    const previous = current && !current.inputSignature.startsWith('stale:') && !diff.removed.length && !diff.changed.length
+      ? current.text : null;
+    context.previous = previous !== null;
+    attempted = true;
+    const reply = await deps.model.complete({
+      ...(deps.model.diagnostics ? { diagnostic } : {}),
+      system: loadPrompt('consolidation'),
+      user: buildPhase2Input({ scope, diff, previous, outputs, notes }),
+      signal: deps.signal,
+    });
+    stage = 'invalid_shape';
+    const text = normalizeSummary(reply);
+    const limitBytes = Math.max(config.maxSummaryBytes + 2_000, 12_000);
+    const problem = validateSummary(text, diff.removed, limitBytes);
+    if (problem !== null) throw new Error('Rejected consolidation: ' + problem);
+    stage = 'storage';
+    return commit(text, false, diff.removed.length, diff.changed.length);
+  } catch (error) {
+    if (attempted) noteMemory(deps.model, diagnostic, 'failed', { ...context, cause: memoryCause(error, stage), report: 'failed' });
+    store.failPhase2(
+      scope,
+      owner,
+      error instanceof Error ? error.message : String(error),
+      deps.signal.aborted ? 60 : config.retryDelaySeconds,
+    );
+    return 'failed';
+  }
+}
+
+function snapshot(store: MemoryStore, scope: MemoryScope, config: MemoryConfig) {
   const outputs = store.selectPhase2Inputs(scope, config.maxSummariesForConsolidation, config.maxUnusedDays);
   const notes = store.activeNotesForScope(scope);
   const items: Phase2Item[] = [
@@ -39,45 +109,7 @@ export async function runPhase2(deps: Phase2Dependencies): Promise<Phase2Status>
       hash: hashText(note.kind + '\n' + note.projectScope + '\n' + note.text + '\n' + (note.userQuote ?? '')),
     })),
   ];
-  const signature = signatureOf(items);
-  const current = store.summary(scope);
-
-  if (items.length === 0 && current === null) return 'skipped_no_input';
-  if (current !== null && current.inputSignature === signature) return 'unchanged';
-
-  const owner = store.claimPhase2(scope, config.leaseSeconds);
-  if (owner === null) return 'busy';
-  try {
-    if (deps.signal.aborted) {
-      store.failPhase2(scope, owner, 'Aborted before consolidation.', 60);
-      return 'failed';
-    }
-    if (items.length === 0) {
-      // Nothing supported remains (everything was deleted or expired): no model needed.
-      store.finishPhase2Success(scope, owner, { text: MINIMAL_SUMMARY, signature, items });
-      return 'updated';
-    }
-    const diff = diffItems(store.baselineItems(scope), items);
-    const reply = await deps.model.complete({
-      system: loadPrompt('consolidation'),
-      user: buildPhase2Input({ scope, diff, previous: current?.text ?? null, outputs, notes }),
-      signal: deps.signal,
-    });
-    const text = normalizeSummary(reply);
-    const limitBytes = Math.max(config.maxSummaryBytes + 2_000, 12_000);
-    const problem = validateSummary(text, diff.removed, limitBytes);
-    if (problem !== null) throw new Error('Rejected consolidation: ' + problem);
-    store.finishPhase2Success(scope, owner, { text, signature, items });
-    return 'updated';
-  } catch (error) {
-    store.failPhase2(
-      scope,
-      owner,
-      error instanceof Error ? error.message : String(error),
-      deps.signal.aborted ? 60 : config.retryDelaySeconds,
-    );
-    return 'failed';
-  }
+  return { outputs, notes, items, signature: signatureOf(items) };
 }
 
 function summaryItem(output: Stage1Output): Phase2Item {
@@ -111,7 +143,8 @@ export function buildPhase2Input(input: {
     '# TARGET SCOPE',
     'user_id=' + input.scope.userId + '\nagent_id=' + input.scope.agentId + '\nproject_scope=' + input.scope.projectScope,
     '# CHANGES since the previous consolidation',
-    input.previous === null ? '(first consolidation: everything below is new)' : changes || '(no source changes)',
+    input.previous === null && !input.diff.changed.length && !input.diff.removed.length
+      ? '(build from the current sources below)' : changes || '(no source changes)',
     '# PREVIOUS memory_summary.md',
     input.previous ?? '(none)',
     '# ROLLOUT SUMMARIES',

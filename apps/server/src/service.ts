@@ -1,13 +1,15 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { isNativeError } from 'node:util/types';
 import { dirname, join, resolve } from 'node:path';
-import { DEEPSEEK_MODELS, findDeepSeekModelSpec } from '@helmharness/contracts';
+import { DEEPSEEK_MODELS, findDeepSeekModelSpec, type TraceBundle, type TraceQuery } from '@helmharness/contracts';
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
-  type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
-  type RuntimeConfigOverrides, type ToolContentBlock, type ToolRegistry,
+  linkJournal, type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
+  type ReadEvidence, type RuntimeConfigOverrides, type ToolContentBlock, type ToolRegistry,
 } from '@helmharness/runtime';
 import { createCompositeTools, createImageTools, createLocalTools } from './tools/index.ts';
+import { FileGrantPolicy, type FileGrants } from './tools/file-grants.ts';
 import type { ProcessTaskManager } from './tools/process-tasks.ts';
 import { stripAnsi } from './tools/process-tasks.ts';
 import { createLspTools } from './lsp/index.ts';
@@ -25,6 +27,8 @@ import {
   type MemoryModel,
 } from './memory/index.ts';
 import { buildSessionObservability } from './observability/index.ts';
+import { TraceStore, type TraceOptions } from './observability/trace-store.ts';
+import { MEMORY_BACKGROUND } from './memory/model.ts';
 import { HookManager, type HooksConfig } from './hooks/index.ts';
 import { FileArtifactManager, createFileTools } from './files/index.ts';
 import { CheckpointManager, wrapToolsWithCheckpoints } from './checkpoints/index.ts';
@@ -34,7 +38,7 @@ import { BrowserSessionManager, type BrowserSessionManagerOptions } from './brow
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
-import { restoreSessionSkills } from './session-instructions.ts';
+import { attachmentGuide, sessionBase, restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
 import {
@@ -50,6 +54,7 @@ interface RuntimeEntry {
 
 interface SessionResources {
   createTools(): ToolRegistry;
+  acceptsEvidencePath(relative: string): boolean;
   readonly instructions: InstructionSource;
   readonly agents: AgentsResolver;
   readonly skills: SkillLibrary;
@@ -59,12 +64,34 @@ interface SessionResources {
 
 export interface CreateServiceOptions {
   readonly store: SqliteStore;
+  readonly trace?: TraceOptions;
   readonly settings: SettingsStore;
   readonly dataDir: string;
   readonly defaultWorkspace: string;
   readonly demo?: boolean;
   readonly protectedPaths?: readonly string[];
   readonly runtimeConfig?: RuntimeConfigOverrides;
+  /** Host-only authority for immutable, non-private source versions. Not a file access grant. */
+  readonly readEvidence?: ReadEvidence;
+  /** Frozen offline studies only. Independent of tool definitions and instructions. */
+  readonly legacyReadHeader?: boolean;
+  /** Opt in to read_file/write_file only. Names are public, exact and never bypass other checks. */
+  readonly fileGrants?: FileGrants;
+  /** Optional host restriction. An empty list exposes no tools. Never overrides review or approval policy. */
+  readonly toolAllowlist?: readonly string[];
+  /** Optional additional restriction by name, e.g. a read-only stage of a local study. */
+  readonly toolAvailable?: (name: string) => boolean;
+  /** Optional host restriction on effective arguments. Pure, synchronous and deny-only. */
+  readonly toolInputAllowed?: (name: string, input: unknown) => boolean;
+  /** Local host only. Excludes background memory, sibling sessions and ordinary exports. */
+  readonly localRecording?: {
+    readonly sessionId: string;
+    readonly wrap: (provider: Provider) => Provider;
+    /** Last read after normal cancellation. Only the granted session remains addressable. */
+    readonly beforeTraceClose?: (
+      read: (range: Pick<TraceQuery, 'after' | 'through'>) => Promise<TraceBundle>, signal: AbortSignal,
+    ) => Promise<void>;
+  };
   readonly executionPolicy?: ExecutionPolicy;
   readonly worktreeRoot?: string;
   readonly browser?: Omit<BrowserSessionManagerOptions, 'artifactsRoot'>;
@@ -72,6 +99,8 @@ export interface CreateServiceOptions {
   /** Explicit user locations; project rules and skills are discovered in the session's project. */
   readonly instructions?: {
     readonly userInstructionFiles?: readonly string[];
+    /** Compatibility for exact offline input replays. Does not grant tool access. */
+    readonly legacyToolHints?: boolean;
     readonly userSkillDirectories?: readonly string[];
   };
   readonly memory?: {
@@ -89,9 +118,45 @@ export interface CreateServiceOptions {
   }) => Provider;
 }
 
+// Exporting through the public service is no longer possible once close() has
+// fenced new requests. Keep this final read scoped, bounded and best effort.
+async function finishRecording(local: NonNullable<CreateServiceOptions['localRecording']>, store: SqliteStore, traces: TraceStore) {
+  if (!local.beforeTraceClose) return;
+  const { sessionId } = local;
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = new Promise<void>(resolve => {
+      timer = setTimeout(() => { controller.abort(); resolve(); }, 2500);
+    });
+    const finished = local.beforeTraceClose(async ({ after, through }) => {
+      signal.throwIfAborted();
+      const journal = await store.lastEventSeq(sessionId);
+      signal.throwIfAborted();
+      return traces.export({ sessionId, ...(after === undefined ? {} : { after }),
+        ...(through === undefined ? {} : { through }) }, journal);
+    }, signal);
+    await Promise.race([finished, timeout]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
 /** One runtime owns both runs and compaction in each session. Storage owns durable state. */
 export function createHarnessService(options: CreateServiceOptions): HarnessService {
   const { store, settings } = options;
+  const grants = options.fileGrants === undefined ? null : new FileGrantPolicy(options.fileGrants);
+  const allowed = options.toolAllowlist === undefined ? null : new Set(options.toolAllowlist);
+  const permitted = (name: string) => (!grants || grants.hasTool(name)) && (!allowed || allowed.has(name)) &&
+    (!options.toolAvailable || options.toolAvailable(name) === true);
+  const checkTool = (name: string, input: unknown) => {
+    if (!permitted(name)) throw new Error('Tool unavailable in this session.');
+    if (options.toolInputAllowed && options.toolInputAllowed(name, input) !== true) {
+      throw new Error('Tool input not permitted in this session.');
+    }
+  };
   const defaultWorkspace = workspacePath(options.defaultWorkspace);
   const entries = new Map<string, RuntimeEntry>();
   // Session extensions outlive a provider/configuration replacement. In
@@ -99,6 +164,25 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const resources = new Map<string, SessionResources>();
   const locks = new Map<string, Promise<void>>();
   const listeners = new Set<(notification: ServiceNotification) => void>();
+  const traces = new TraceStore(options.dataDir, options.trace);
+  const diagnostics = traces.port;
+  // The business store has already recovered. Never infer a successful
+  // external effect, re-issue a tool or synthesize provider usage here.
+  const resumed = new Set<string>();
+  const compensation = () => {
+    try { return store.takeRecoveredEvents(!!diagnostics); }
+    catch { return []; } // The durable journal cursor still exposes the missing diagnostic links.
+  };
+  for (const recovered of compensation()) {
+    const { sessionId, runId } = recovered.event;
+    if (!resumed.has(sessionId)) {
+      diagnostics?.record({ sessionId, runId }, 'session.resume', () => ({
+        reason: 'startup_recovery', replayed: false, externalEffect: 'unknown',
+      }));
+      resumed.add(sessionId);
+    }
+    linkJournal(diagnostics, recovered, {}, true);
+  }
   const goals = GoalStore.open({ dataDir: options.dataDir });
   const profiles = new WorkflowProfiles(join(options.dataDir, 'workflow-profiles'));
   const worktrees = new ManagedWorktrees({ root: options.worktreeRoot ?? resolve(options.dataDir) + '-worktrees' });
@@ -110,6 +194,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const browsers = new BrowserSessionManager({ ...options.browser, artifactsRoot: join(options.dataDir, 'artifacts', 'browser') });
   const desktops = new DesktopManager({ ...options.desktop, artifactsRoot: join(options.dataDir, 'artifacts', 'desktop'), defaultWorkspace });
   const hooks = new HookManager({
+    ...(diagnostics ? { diagnostics } : {}),
     dataDir: options.dataDir,
     ...(options.hooks?.initialConfig === undefined ? {} : { initialConfig: options.hooks.initialConfig }),
   });
@@ -124,6 +209,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     protectedPaths: serviceProtectedPaths,
   });
   const checkpoints = new CheckpointManager({
+    ...(diagnostics ? { diagnostics } : {}),
     dataDir: options.dataDir,
     protectedPaths: serviceProtectedPaths,
   });
@@ -136,6 +222,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   });
   const memory = new MemoryManager({
     dataDir: options.dataDir,
+    ...(diagnostics ? { diagnostics } : {}),
     ...(options.memory?.identity === undefined ? {} : { identity: options.memory.identity }),
     ...(options.memory?.initialConfig === undefined ? {} : { initialConfig: options.memory.initialConfig }),
     ...(options.memory?.environment === undefined ? {} : { environment: options.memory.environment }),
@@ -171,17 +258,18 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const memoryModel = view.provider.fastModel || view.provider.model;
       if (options.providerFactory !== undefined) {
         const apiKey = view.hasApiKey ? settings.credentials().apiKey : undefined;
-        return providerMemoryModel(options.providerFactory({ provider: view.provider, apiKey }), memoryModel);
+        return providerMemoryModel(options.providerFactory({ provider: view.provider, apiKey }), memoryModel, diagnostics);
       }
       if (!view.hasApiKey) return null;
       const credentials = settings.credentials();
       return providerMemoryModel(createDeepSeekProvider({
+        legacyErrorBrand: isNativeError,
         apiKey: credentials.apiKey,
         baseURL: credentials.provider.baseUrl,
         reasoningEffort: credentials.provider.reasoningEffort,
         maxOutputTokens: Math.min(credentials.provider.maxOutputTokens, 4096),
         maxRetries: 0,
-      }), credentials.provider.fastModel || credentials.provider.model);
+      }), credentials.provider.fastModel || credentials.provider.model, diagnostics);
     },
   });
 
@@ -253,6 +341,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const protectedPaths = [resolve(options.dataDir), join(defaultWorkspace, '.env'),
         join(defaultWorkspace, '.helmharness'), ...(options.protectedPaths ?? [])];
       const local = createLocalTools({ workspace: record.cwd, protectedPaths, dataDir: resolve(options.dataDir),
+        ...(grants ? { fileGrants: grants } : {}),
+        legacyReadHeader: options.legacyReadHeader === true,
         ...(options.executionPolicy === undefined ? {} : { executionPolicy: options.executionPolicy }) });
       const images = createImageTools({ workspace: record.cwd, protectedPaths });
       const lsp = createLspTools({ workspace: record.cwd, protectedPaths });
@@ -265,6 +355,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         agents,
         skills,
         tasks: local.tasks,
+        acceptsEvidencePath: path => local.acceptsEvidencePath(path),
         createTools() {
           // A new Runtime gets the current endpoint, while durable session
           // resources remain alive. Pending approvals keep their old registry.
@@ -282,9 +373,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             execute: (prepared, context) => mcpTools.execute(prepared, context),
           };
           const includeDesktop = process.platform === 'darwin';
-          const combined = createCompositeTools([
+          // Under file grants there is no secondary route, including run_code.
+          const combined = createCompositeTools(grants ? [local] : [
             local, createSkillToolRegistry({ skills, activationResult: 'receipt' }), lsp,
-            createGoalTools(goals, createDriverGoalControl(goalDriver)), images, ...web,
+            createGoalTools(goals, createDriverGoalControl(goalDriver), diagnostics), images, ...web,
             dynamicMcpTools,
             browsers.tools(id),
             ...(includeDesktop ? [desktop.tools] : []),
@@ -297,9 +389,20 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             // Runtime calls list once, after reserving a genuinely new run.
             // This publishes only a fully staged local snapshot: no discovery
             // wait before run admission, and no change on duplicate submissions.
-            list() { mcp.publishReadyTurn(id); return selected.list(); },
-            prepare: selected.prepare.bind(selected),
-            execute: selected.execute.bind(selected),
+            list() {
+              if (!grants) mcp.publishReadyTurn(id);
+              const tools = selected.list();
+              return allowed === null && !options.toolAvailable ? tools : tools.filter(tool => permitted(tool.name));
+            },
+            async prepare(call, input) {
+              checkTool(call.name, input);
+              return selected.prepare(call, input);
+            },
+            async execute(prepared, context) {
+              checkTool(prepared.call.name, prepared.input);
+              if (grants) local.checkFileGrant(prepared.call.name, prepared.input);
+              return selected.execute(prepared, context);
+            },
           };
         },
         async close() {
@@ -308,37 +411,74 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             throw new ServiceFailure('RESOURCE_CLOSE_FAILED', 'Session tools could not all be closed.', 500);
           }
         },
-        instructions: { async load(context) {
-          const text = await instructions.load(context);
-          const active = skills.activated();
-          const unavailable = unavailableSkills.filter(previous => !active.some(current =>
-            current.name === previous.name && (previous.source === undefined || current.source === previous.source)));
-          const notice = unavailable.length === 0 ? ''
-            : 'Previously activated skills are unavailable in the current configuration: '
-              + unavailable.map(skill => skill.name).join(', ') + '. Their instructions are not loaded.';
-          const memoryBlock = memory.instructionForSession({
-            sessionId: id,
-            runId: context.runId,
-            cwd: record.cwd,
-          })?.text ?? '';
-          const uploadedFiles = files.listFiles(id);
-          const filesBlock = uploadedFiles.length === 0
-            ? ''
-            : [
-                '<session_files>',
-                'The user has attached/referenced the following files in this session. Use `doc_inspect`/`doc_read` with `fileId` (or `list_session_files`) to inspect or read them directly:',
-                ...uploadedFiles.map(f =>
-                  `- fileId=${f.fileId} name="${f.originalName}" format=${f.format} mime=${f.mimeType} size=${f.sizeBytes}B${f.workspaceRelPath ? ` path="${f.workspaceRelPath}"` : ''}`,
-                ),
-                '</session_files>',
-              ].join('\n');
-          return [text, notice, filesBlock, memoryBlock].filter(Boolean).join('\n\n');
-        } },
+        instructions: {
+          ...(options.runtimeConfig?.systemPrompt !== undefined ? {} : {
+            base: (names: readonly string[]) => sessionBase(record.cwd, options.instructions?.legacyToolHints ? undefined : names),
+          }),
+          async load(context) {
+            const availableTools = options.instructions?.legacyToolHints ? undefined : context.availableTools;
+            const text = await instructions.load(context);
+            const active = skills.activated();
+            const unavailable = unavailableSkills.filter(previous => !active.some(current =>
+              current.name === previous.name && (previous.source === undefined || current.source === previous.source)));
+            const notice = unavailable.length === 0 ? ''
+              : 'Previously activated skills are unavailable in the current configuration: '
+                + unavailable.map(skill => skill.name).join(', ') + '. Their instructions are not loaded.';
+            let selection: import('./memory/read-path.ts').MemorySelection | undefined;
+            const injected = memory.instructionForSession({
+              ...(availableTools ? { availableTools } : {}),
+              ...(context.report ? { onSelection: value => { selection = value; } } : {}),
+              sessionId: id,
+              runId: context.runId,
+              cwd: record.cwd,
+            });
+            const memoryBlock = injected?.text ?? '';
+            const uploadedFiles = files.listFiles(id);
+            const guide = attachmentGuide(availableTools);
+            const filesBlock = uploadedFiles.length === 0
+              ? ''
+              : [
+                  '<session_files>',
+                  guide.text,
+                  ...uploadedFiles.map(f =>
+                    `- fileId=${f.fileId} name="${f.originalName}" format=${f.format} mime=${f.mimeType} size=${f.sizeBytes}B${f.workspaceRelPath ? ` path="${f.workspaceRelPath}"` : ''}`,
+                  ),
+                  '</session_files>',
+                ].join('\n');
+            context.report?.({
+              kind: 'skill_notice', text: notice,
+              items: unavailable.map(skill => ({ id: skill.name })),
+            });
+            context.report?.({
+              kind: 'files', text: filesBlock, toolHints: guide.toolHints,
+              items: uploadedFiles.map(file => ({ id: file.fileId, bytes: file.sizeBytes })),
+            });
+            context.report?.({
+              kind: 'memory', text: memoryBlock, selection: injected ? 'included'
+                : selection?.state === 'disabled' || selection?.state === 'session_disabled' ? 'disabled' : 'absent',
+              ...(selection ? { memory: selection } : {}),
+              ...(injected ? { toolHints: injected.toolHints } : {}),
+              items: injected ? [{ id: injected.summaryHash, bytes: injected.bytes }] : [],
+            });
+            return [text, notice, filesBlock, memoryBlock].filter(Boolean).join('\n\n');
+          },
+        },
       };
       resources.set(id, extensions);
     }
     return extensions;
   }
+  function noteBoundary(sessionId: string, stage: 'open' | 'closed' | 'duplicate' | 'replacement') {
+    diagnostics?.record({ sessionId }, 'control.changed', e => {
+      const point = store.diagnosticAnchor(sessionId);
+      if (!point) throw new Error('Missing anchor');
+      return {
+        control: 'runtime', stage, cursor: point.cursor, lastPosition: point.position,
+        checkpoint: point.checkpoint ? e.ref(point.checkpoint) : null,
+      };
+    });
+  }
+
   async function runtimeFor(id: string): Promise<RuntimeEntry> {
     const record = await session(id);
     const existing = entries.get(id);
@@ -352,33 +492,48 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
     const view = settings.view();
     const apiKey = view.hasApiKey ? settings.credentials().apiKey : undefined;
-    const provider = options.providerFactory?.({ provider: view.provider, apiKey })
+    const baseProvider = options.providerFactory?.({ provider: view.provider, apiKey })
       ?? (() => {
         const credentials = settings.credentials();
         return createDeepSeekProvider({
+          legacyErrorBrand: isNativeError,
           apiKey: credentials.apiKey, baseURL: credentials.provider.baseUrl,
           reasoningEffort: credentials.provider.reasoningEffort,
           maxOutputTokens: credentials.provider.maxOutputTokens,
           maxRetries: 0,
         });
       })();
+    const provider = diagnostics && options.localRecording?.sessionId === id
+      ? options.localRecording.wrap(baseProvider) : baseProvider;
     const extensions = await resourcesFor(record);
     const isReview = profiles.get(id).kind === 'review';
+    // A grant for another session must not switch this runtime into recovery mode.
+    const evidence = options.readEvidence?.index.belongsTo(id) ? options.readEvidence : undefined;
     const runtime = createRuntime({
+      ...(evidence ? { readEvidence: { index: evidence.index, ...(evidence.phrases === false ? { phrases: false } : {}),
+        ...(evidence.handoffReads === false ? { handoffReads: false } : {}),
+        ...(evidence.allowExtraUserGroup === true ? { allowExtraUserGroup: true } : {}),
+        authorize(source) {
+          if (source.sessionId !== id || !permitted('read_file')
+            || (grants && !grants.allows('read_file', source.path))) return false;
+          // The authority applies to complete source files. A sliced permission,
+          // an approval prompt or an active hook cannot authorize this reuse.
+          const policy = hooks.getConfig();
+          if (policy.enabled && (policy.userRules.some(rule => rule.enabled)
+            || Object.keys(policy.trustedProjects).length)) return false;
+          for (const input of [{ path: source.path }, { path: source.path, offset: 0, limit: 2000 }]) {
+            checkTool('read_file', input);
+            if (permissions.evaluate({ sessionId: id, toolName: 'read_file', input, definitionRequiresApproval: false })
+              .kind !== 'allow') return false;
+          }
+          return evidence.authorize(source) === true && extensions.acceptsEvidencePath(source.path);
+        },
+      } } : {}),
+      ...(diagnostics ? { diagnostics } : {}),
       store, provider, tools: extensions.createTools(), instructions: extensions.instructions,
       ...(isReview ? {} : { hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }) }),
-      permissions: permissions.createRuntimeGate(id),
+      permissions: permissions.createRuntimeGate(id, diagnostics),
       config: {
-        systemPrompt: [
-          'You are HelmHarness, a local general-purpose autonomous agent powered by DeepSeek.',
-          `Active workspace directory: ${record.cwd}`,
-          'Execution principles:',
-          '- Use tools proactively to inspect real files, code, documents, web sources, and command outputs before making claims. Never fabricate tool success or file contents.',
-          '- When the user attaches or pastes files/images, inspect them directly (images are provided visually when supported, and all uploaded files are listed under <session_files> or via list_session_files / doc_inspect / doc_read).',
-          '- When producing deliverable documents, charts, PDFs, reports, or images in the workspace, publish them with artifact_publish (or doc_generate/doc_edit/latex_compile) so the user can preview and export them cleanly.',
-          '- When requirements are ambiguous and multiple choices exist, use ask_user to clarify concisely instead of guessing.',
-          '- Keep responses clear, well-structured, and concise.',
-        ].join('\n'),
         maxProviderRetries: options.demo ? 0 : 2,
         ...(view.provider.fastModel ? { compactionModel: view.provider.fastModel } : {}),
         ...options.runtimeConfig,
@@ -388,6 +543,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         contextSafetyMarginTokens: CONTEXT_SAFETY_MARGIN_TOKENS,
       },
     });
+    noteBoundary(id, existing ? 'replacement' : 'open');
+    diagnostics?.record({ sessionId: id }, 'control.changed', e => ({
+      control: 'settings', revision, model: e.model(view.provider.model),
+      auxiliary: view.provider.fastModel ? e.model(view.provider.fastModel) : null,
+      effort: view.provider.reasoningEffort, window: view.provider.contextWindow,
+      maxOutput: view.provider.maxOutputTokens, customProvider: !!options.providerFactory,
+      mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on',
+      toolsRestricted: !!grants || allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
+    }));
     const entry: RuntimeEntry = {
       runtime, revision, compaction: null,
       unsubscribe: runtime.subscribe(runtimeRecord => {
@@ -441,6 +605,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const record = await store.createSession({
         ...input, cwd: workspacePath(input.cwd ?? defaultWorkspace),
       });
+      diagnostics?.record({ sessionId: record.sessionId }, 'session.opened', (e) => ({
+        workspace: e.ref(record.cwd), origin: options.demo ? 'demo' : 'local',
+      }));
       notify({ kind: 'session-created', session: record });
       void hooks.fireSessionStart({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
       return record;
@@ -496,7 +663,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         await mcp.closeSession(sessionId).catch(() => {});
         void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
         await store.deleteSession(sessionId);
+        const purged = traces.deleteSession(sessionId);
         notify({ kind: 'session-deleted', sessionId });
+        if (!purged) throw new ServiceFailure('TRACE_PURGE_FAILED',
+          'The session was deleted. Removal of its diagnostic data could not be confirmed.', 500);
       }));
     },
     async listSessions(listOptions) { ensureOpen(); return store.listSessions(listOptions); },
@@ -656,6 +826,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const ext = await resourcesFor(record);
         try {
           ext.skills.load(name);
+          diagnostics?.record({ sessionId }, 'control.changed', e => ({
+            control: 'skill', action: 'activate', skill: e.ref(name),
+          }));
         } catch (err) {
           throw new ServiceFailure('SKILL_ACTIVATE_FAILED', err instanceof Error ? err.message : 'Unable to activate skill.', 400);
         }
@@ -667,6 +840,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const record = await session(sessionId);
         const ext = await resourcesFor(record);
         ext.skills.deactivate(name);
+        diagnostics?.record({ sessionId }, 'control.changed', e => ({
+          control: 'skill', action: 'deactivate', skill: e.ref(name),
+        }));
         return service.getInstructions({ sessionId });
       }));
     },
@@ -723,6 +899,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       if (mode !== undefined) permissions.setMode(sessionId, mode);
       if (addRule !== undefined) permissions.addRule(sessionId, addRule);
       if (removeRuleId !== undefined) permissions.removeRule(sessionId, removeRuleId);
+      diagnostics?.record({ sessionId }, 'control.changed', e => ({
+        control: 'permission', version: e.ref(JSON.stringify(permissions.getPolicy(sessionId))),
+        mode: mode ?? null, added: !!addRule, removed: !!removeRuleId,
+      }));
       return permissions.getPolicy(sessionId);
     },
     async submit(input) {
@@ -731,11 +911,17 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         // Resolve attached/uploaded files & bind images directly to UserMessage.contentBlocks for DeepSeek Vision.
         const blocks: ToolContentBlock[] = [...(input.contentBlocks ?? [])];
         const attachedLines: string[] = [];
+        const selected: { id: string; included: boolean; image: boolean }[] = [];
         if (input.attachments && input.attachments.length > 0) {
           let totalImageBytes = 0;
           for (const fileId of input.attachments) {
             const rec = files.getFile(input.sessionId, fileId);
-            if (!rec) continue;
+            if (!rec) {
+              selected.push({ id: fileId, included: false, image: false });
+              continue;
+            }
+            const selection = { id: fileId, included: true, image: false };
+            selected.push(selection);
             attachedLines.push(
               `- fileId=${rec.fileId} name="${rec.originalName}" format=${rec.format} mime=${rec.mimeType} size=${rec.sizeBytes}B${rec.workspaceRelPath ? ` path="${rec.workspaceRelPath}"` : ''}`,
             );
@@ -752,6 +938,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
                 && totalImageBytes + stat.size <= TOOL_CONTENT_LIMITS.maxTotalImageBytes
               ) {
                 totalImageBytes += stat.size;
+                selection.image = true;
                 blocks.push({
                   type: 'image',
                   mimeType: rec.mimeType,
@@ -765,6 +952,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const submitText = attachedLines.length > 0
           ? `${input.text}\n\n[本轮附加文件]\n${attachedLines.join('\n')}`
           : input.text;
+        diagnostics?.record({ sessionId: input.sessionId }, 'control.changed', e => ({
+          control: 'submit', stage: 'received', request: e.ref(input.requestId),
+          content: e.text('user', input.text), rendered: e.text('user', submitText),
+          attachments: selected.map(x => ({ id: e.ref(x.id), included: x.included, image: x.image })),
+          blocks: blocks.length,
+        }));
         const { attachments: _ignoredAttachments, ...runtimeInput } = input;
         const handle = await entry.runtime.submit({
           ...runtimeInput,
@@ -773,6 +966,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         });
         const run = await store.getRun(handle.runId);
         if (run === null) throw new ServiceFailure('RUN_NOT_FOUND', 'Reserved run was not persisted.', 500);
+        if (handle.duplicate) noteBoundary(input.sessionId, 'duplicate');
         return { run, duplicate: handle.duplicate };
       }));
     },
@@ -789,14 +983,46 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       return { profile: profiles.get(sessionId), lineage: await store.getSessionLineage(sessionId),
         execution: { mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on' } };
     },
-    async getObservability({ sessionId }) {
+    recordDelivery({ sessionId, connection, ...value }) {
+      diagnostics?.record({ sessionId }, 'control.changed', e => ({
+        control: 'sse', connection: e.ref(connection), ...value, clientAck: 'unknown',
+      }));
+    },
+    async getTrace(query) {
+      ensureOpen();
+      await session(query.sessionId);
+      return traces.overview(query, await store.lastEventSeq(query.sessionId));
+    },
+    async listTraceEvents(query) {
+      ensureOpen();
+      await session(query.sessionId);
+      return traces.page(query, await store.lastEventSeq(query.sessionId));
+    },
+    async exportTrace(query) {
+      ensureOpen();
+      await session(query.sessionId);
+      try { return traces.export(query, await store.lastEventSeq(query.sessionId)); }
+      catch (error) {
+        if (error instanceof RangeError) throw new ServiceFailure('TRACE_TOO_LARGE', 'Export one run at a time.', 413);
+        throw error;
+      }
+    },
+    async getBackgroundTrace() {
+      ensureOpen();
+      return traces.overview({ sessionId: MEMORY_BACKGROUND }, 0);
+    },
+    async exportBackgroundTrace() {
+      ensureOpen();
+      return traces.export({ sessionId: MEMORY_BACKGROUND }, 0, true);
+    },
+    async getObservability({ sessionId, runId }) {
       ensureOpen();
       const record = await session(sessionId);
       const allEvents: import('@helmharness/runtime').StoredRuntimeEvent[] = [];
       let cursor = 0;
       for (;;) {
         const batch = await store.listEvents({
-          sessionId,
+          sessionId, ...(runId === undefined ? {} : { runId }),
           afterSeq: cursor,
           limit: 500,
           excludeTypes: ['assistant.delta', 'tool.progress', 'tool.call.delta'],
@@ -807,14 +1033,24 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         if (last === undefined || batch.length < 500) break;
         cursor = last.seq;
       }
-      const memView = memory.sessionView(sessionId, record.cwd);
-      return buildSessionObservability({
-        sessionId,
+      const attribution = traces.attribution({ sessionId, ...(runId === undefined ? {} : { runId }) });
+      if (runId && attribution.related.size) {
+        allEvents.push(...store.linkedCompactions(sessionId, attribution.related));
+        allEvents.sort((a, b) => a.seq - b.seq);
+      }
+      const memView = memory.sessionView(sessionId, record.cwd, undefined, runId);
+      const view = buildSessionObservability({
+        sessionId, attribution,
         events: allEvents,
         memoryAudit: memView.audit,
         lastPipelineReport: memory.status().lastReport,
-        hooks: hooks.observationsForSession(sessionId),
+        hooks: hooks.observationsForSession(sessionId, runId),
       });
+      const summary = traces.overview({ sessionId, ...(runId === undefined ? {} : { runId }) },
+        await store.lastEventSeq(sessionId));
+      return { ...view, diagnostics: summary,
+        ...(runId ? { runs: view.runs.map(run => ({ ...run, diagnostics: summary })) } : {}),
+      };
     },
     async forkSession(input) {
       return admitted(() => locked(input.sessionId, async () => {
@@ -831,6 +1067,13 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             cwd: worktree?.path ?? source.cwd,
             ...(input.title === undefined ? {} : { title: input.title }),
             ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) });
+          if (diagnostics) {
+            const copyThrough = await store.lastEventSeq(fork.sessionId).catch(() => 0);
+            diagnostics.record({ sessionId: fork.sessionId, journalSeq: copyThrough }, 'session.forked', () => ({
+              parentTraceId: traces.traceId(source.sessionId), copyThrough,
+              messageCount: input.messageCount ?? null, inheritedUsage: 'excluded',
+            }));
+          }
           notify({ kind: 'session-created', session: fork });
           return fork;
         } catch (error) {
@@ -981,6 +1224,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           scope: input.decision === 'approve_rule' ? 'persistent' : 'session',
         });
       }
+      diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
+        control: 'approval', stage: 'submitted', action: input.decision,
+        approval: e.ref(input.approvalId), call: e.ref(approval.toolCallId),
+        ruleGranted: input.decision === 'approve_rule' || input.decision === 'approve_session',
+      }));
       await entry.runtime.resolveApproval({
         approvalId: input.approvalId,
         decision: input.decision === 'deny' ? 'deny' : 'approve',
@@ -1019,6 +1267,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         .filter(s => entries.has(s.sessionId) || resources.has(s.sessionId))
         .map(s => hooks.fireSessionEnd({ sessionId: s.sessionId, cwd: s.cwd })));
       const closedCapabilities = await Promise.allSettled([mcp.close(), browsers.closeAll(), desktops.close(), memory.close(), hooks.close()]);
+      for (const id of entries.keys()) noteBoundary(id, 'closed');
+      try {
+        if (diagnostics && options.localRecording) await finishRecording(options.localRecording, store, traces);
+      } catch { /* A failed private report cannot veto normal shutdown. */ }
+      finally { traces.close(); }
       files.close();
       checkpoints.close();
       questions.close();
@@ -1031,6 +1284,38 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   };
   const goalHost = createServiceGoalHost(service);
   goalDriver = new GoalDriver({ store: goals, host: goalHost });
+  if (diagnostics) {
+    goals.subscribe(goal => diagnostics.record({ sessionId: goal.sessionId }, 'control.changed', e => ({
+      control: 'goal', goal: e.ref(goal.goalId), status: goal.status, revision: goal.revision,
+      objective: e.text('user', goal.objective), source: e.ref(goal.sourceRequest),
+      used: goal.roundsUsed, limit: goal.maxRounds, remaining: Math.max(0, goal.maxRounds - goal.roundsUsed),
+      blockers: goal.blockers.length, evidence: goal.evidence.length, progress: goal.progress.length,
+      completed: goal.completionSummary !== null,
+    })));
+    goalDriver.subscribe(event => diagnostics.record({
+      sessionId: event.sessionId, runId: 'runId' in event ? event.runId : null,
+    }, 'control.changed', e => ({
+      control: 'goal_driver', action: event.type, goal: e.ref(event.goalId), at: event.at,
+      ...('round' in event ? { round: event.round } : {}),
+      ...(event.type === 'continuation-submitted'
+        ? { basisRevision: event.basisRevision, revisionInPrompt: event.revisionInPrompt } : {}),
+      ...('status' in event ? { status: event.status } : {}),
+      ...(event.type === 'retry-scheduled'
+        ? { reason: event.reason, attempt: event.attempt, delayMs: event.delayMs } : {}),
+      ...(event.type === 'budget-exhausted' ? { used: event.roundsUsed, limit: event.maxRounds } : {}),
+      ...(event.type === 'driver-error' ? { error: e.text('error', event.message) } : {}),
+    })));
+    questions.subscribe(event => diagnostics.record({
+      sessionId: event.prompt.sessionId, runId: event.prompt.runId,
+    }, 'control.changed', e => ({
+      control: 'question', stage: event.kind, question: e.ref(event.prompt.questionId),
+      call: e.ref(event.prompt.toolCallId), count: event.prompt.questions.length,
+      ...(event.kind !== 'asked' ? { answers: event.answers, filled: event.filled,
+        unmatched: event.unmatched, duplicate: event.duplicate } : {}),
+      ...(event.kind === 'resolved' ? { action: event.action, waitMs: event.waitMs } : {}),
+      ...(event.kind === 'rejected' ? { reason: event.reason } : {}),
+    })));
+  }
   return service;
 }
 

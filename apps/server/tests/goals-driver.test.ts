@@ -204,6 +204,34 @@ test('pause followed immediately by resume starts a fresh pump without duplicati
   } finally { await f.close(); }
 });
 
+test('a continuation prompt cannot lend out the pre-reservation revision for a goal write', async () => {
+  const f = fixture(1);
+  try {
+    const ref = { sessionId: 'session-a', goalId: f.goal.goalId };
+    const submissions: [number, number | null][] = [];
+    f.driver.subscribe(event => {
+      if (event.type !== 'continuation-submitted') return;
+      submissions.push([event.basisRevision, event.revisionInPrompt]);
+    });
+    await f.driver.arm(ref);
+    await waitFor(() => f.store.get(ref.sessionId, ref.goalId)?.roundsUsed === 1);
+    const prompt = f.host.submissions[0]!.text;
+    assert.match(prompt, /call get_goal/);
+    assert.doesNotMatch(prompt, /Goal revision: \d+/i);
+    assert.deepEqual(submissions, [[f.goal.revision, null]]);
+    assert.throws(() => f.store.update({ ...ref, expectedRevision: f.goal.revision,
+      action: { kind: 'progress', note: 'Stale' } }), (e: unknown) =>
+      e instanceof GoalStoreError && e.code === 'GOAL_REVISION_CONFLICT');
+    const current = f.store.get(ref.sessionId, ref.goalId)!;
+    assert.equal(current.revision, f.goal.revision + 1);
+    assert.equal(current.progress.length, 0);
+    const saved = f.store.update({ ...ref, expectedRevision: current.revision,
+      action: { kind: 'progress', note: 'Fresh' } });
+    assert.equal(saved.progress.length, 1);
+    assert.equal(saved.roundsUsed, 1);
+  } finally { await f.close(); }
+});
+
 test('driver never submits while the session is busy or compacting', async () => {
   const f = fixture(1, { maxIdleWaits: 100 });
   f.host.idle = false;

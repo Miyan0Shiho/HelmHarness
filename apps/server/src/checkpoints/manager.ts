@@ -1,8 +1,9 @@
+import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, resolve, sep } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
-import { ShadowGitStore } from './shadow-git.ts';
+import { ShadowGitStore, type ShadowTree } from './shadow-git.ts';
 import { CheckpointStore } from './store.ts';
 import {
   CheckpointError,
@@ -17,7 +18,7 @@ import {
 const MAX_DIFF_BYTES = 512 * 1024;
 const MAX_DIFF_PREVIEW_CHARS = 8_000;
 const SCOPE_NOTICE =
-  '恢复范围覆盖工作区所有文件修改（包括直接文件工具及 Shell / Python / MCP 通过影子快照捕获的改动）；不撤销数据库、网络请求或远程服务等外部副作用。';
+  '恢复只覆盖检查点中已记录的文件改动。数据库、网络请求、远程服务等外部副作用无法撤销。';
 
 export interface PreEditSnapshot {
   readonly relPath: string;
@@ -26,10 +27,20 @@ export interface PreEditSnapshot {
   readonly sha256: string | null;
   readonly mode: number | null;
   readonly data: Buffer | null;
+  readonly missingParents?: readonly string[];
 }
 
 function hashBuffer(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex');
+}
+
+/** A checkpoint records a file name, never a grant to follow a later alias. */
+function checkpointPath(guard: PathGuard, relPath: string): string {
+  const canonical = guard.resolve(relPath);
+  if (guard.relativePath(canonical) !== relPath || (existsSync(canonical) && !lstatSync(canonical).isFile())) {
+    throw new CheckpointError('CHECKPOINT_CONFLICT', 'Checkpoint path has changed identity or file type.', 409);
+  }
+  return canonical;
 }
 
 function looksBinary(data: Buffer): boolean {
@@ -83,19 +94,20 @@ function writeAtomic(targetPath: string, data: Buffer, mode: number | null): voi
   renameSync(tmp, targetPath);
 }
 
-function removeEmptyParents(filePath: string, workspaceRoot: string): void {
-  let root: string;
-  try { root = realpathSync(workspaceRoot); } catch { root = resolve(workspaceRoot); }
-  let dir = dirname(resolve(filePath));
-  while (dir !== root && dir.startsWith(root + '/')) {
-    try {
-      if (readdirSync(dir).length > 0) break;
-      rmdirSync(dir);
-      dir = dirname(dir);
-    } catch {
-      break;
-    }
+function missingParents(guard: PathGuard, file: string, present: (dir: string) => boolean): string[] {
+  const result: string[] = [];
+  for (let dir = dirname(file); guard.contains(dir) && guard.relativePath(dir) !== '.'; dir = dirname(dir)) {
+    if (present(dir)) break;
+    result.push(dir);
   }
+  return result;
+}
+
+function directoryIdentity(path: string): string | null {
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isDirectory() || stat.ino === 0n) return null;
+  // Some POSIX filesystems expose a changing ctime as birthtime.
+  return [stat.dev, stat.ino, process.platform === 'win32' ? stat.birthtimeNs : 0n].join('/');
 }
 
 export interface CheckpointManagementApi {
@@ -113,16 +125,49 @@ export interface CheckpointManagementApi {
 
 export class CheckpointManager implements CheckpointManagementApi {
   readonly #store: CheckpointStore;
+  readonly #diagnostics: DiagnosticPort | undefined;
   readonly #shadow: ShadowGitStore;
   readonly #protectedPaths: readonly string[];
+  // Cleanup is optional. Never infer ownership from an empty directory or
+  // from a historical file-only checkpoint after the service has restarted.
+  readonly #createdParents = new Map<string, { sessionId: string; checkpointId: string; identity: string }>();
 
-  constructor(options: { readonly dataDir: string; readonly protectedPaths?: readonly string[] }) {
+  constructor(options: { readonly dataDir: string; readonly protectedPaths?: readonly string[]; readonly diagnostics?: DiagnosticPort }) {
+    this.#diagnostics = options.diagnostics;
     this.#store = new CheckpointStore(options.dataDir);
-    this.#shadow = new ShadowGitStore(options.dataDir);
+    this.#shadow = new ShadowGitStore(options.dataDir, options.protectedPaths);
     this.#protectedPaths = [resolve(options.dataDir), ...(options.protectedPaths ?? [])];
   }
 
-  captureShadowBefore(sessionId: string, cwd: string): string | null {
+  captureEvidence(
+    context: { readonly sessionId: string; readonly runId: string; readonly toolCallId: string },
+    tool: string, stage: 'before' | 'checkpoint_error' | 'uncaptured', snapshots: readonly PreEditSnapshot[],
+    shadow: ShadowTree | null,
+  ): void {
+    observe(this.#diagnostics, { sessionId: context.sessionId, runId: context.runId }, 'tool.effect', e => ({
+      stage, call: e.ref(context.toolCallId), tool: e.tool(tool), shadow: shadow ? e.ref(shadow.sha) : null,
+      targets: snapshots.map(snap => ({
+        path: e.text('path', snap.relPath.replaceAll('\\', '/')), exists: snap.exists,
+        version: snap.sha256 ? e.ref(snap.sha256) : null, bytes: snap.data?.length ?? null,
+      })),
+    }));
+  }
+
+  #fileEvidence(entry: FileCheckpointEntry, effectiveEntryId: string, source: 'shadow' | 'direct', data: Buffer | null) {
+    observe(this.#diagnostics, { sessionId: entry.sessionId, runId: entry.runId }, 'tool.effect', e => ({
+      stage: 'changed', source, call: e.ref(entry.toolCallId), tool: e.tool(entry.toolName),
+      checkpoint: e.ref(entry.checkpointId), entry: e.ref(effectiveEntryId),
+      path: e.text('path', entry.relPath.replaceAll('\\', '/')),
+      beforeExists: entry.beforeExists, afterExists: entry.afterExists,
+      beforeVersion: entry.beforeSha256 ? e.ref(entry.beforeSha256) : null,
+      afterVersion: entry.afterSha256 ? e.ref(entry.afterSha256) : null,
+      bytes: data?.length ?? null,
+      ...(data && data.length <= 262144 && !looksBinary(data)
+        ? { observed: e.text('artifact', data.toString('utf8')) } : {}),
+    }));
+  }
+
+  captureShadowBefore(sessionId: string, cwd: string): ShadowTree | null {
     return this.#shadow.captureTree(sessionId, cwd);
   }
 
@@ -132,12 +177,30 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly runId: string;
     readonly toolCallId: string;
     readonly toolName: string;
-    readonly beforeTree: string;
-  }): void {
+    readonly beforeTree: ShadowTree;
+  }): boolean {
+    const unavailable = (issue: 'after_tree_unavailable' | 'diff_unavailable' | 'before_blob_unavailable' | 'unsafe_path' | 'already_present', path?: string) => {
+      observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
+        stage: 'checkpoint_error', source: 'shadow', issue, call: e.ref(input.toolCallId),
+        tool: e.tool(input.toolName), shadow: e.ref(input.beforeTree.sha),
+        ...(path === undefined ? {} : { path: e.text('path', path) }),
+      }));
+      return false;
+    };
     const afterTree = this.#shadow.captureTree(input.sessionId, input.cwd);
-    if (afterTree === null || afterTree === input.beforeTree) return;
-    const changes = this.#shadow.diffTrees(input.sessionId, input.cwd, input.beforeTree, afterTree);
-    if (changes.length === 0) return;
+    if (afterTree === null) return unavailable('after_tree_unavailable');
+    const before = input.beforeTree;
+    let complete = true;
+    for (const path of afterTree.links) {
+      if (!before.links.has(path)) complete = unavailable('unsafe_path', path);
+    }
+    for (const path of before.links) {
+      if (!afterTree.links.has(path)) complete = unavailable('unsafe_path', path);
+    }
+    if (afterTree.sha === before.sha) return complete;
+    const changes = this.#shadow.diffTrees(input.sessionId, input.cwd, before.sha, afterTree.sha);
+    if (changes === null) return unavailable('diff_unavailable');
+    if (changes.length === 0) return complete;
 
     const guard = this.#guard(input.cwd);
     const now = Date.now();
@@ -149,16 +212,32 @@ export class CheckpointManager implements CheckpointManagementApi {
     });
 
     for (const change of changes) {
+      // Removing a gitignore rule can make a pre-existing file look new.
+      if (change.status === 'A' && before.mayHaveExisted(change.path)) {
+        complete = unavailable('already_present', change.path);
+        continue;
+      }
+      if (change.status === 'unsupported') {
+        complete = unavailable('unsafe_path', change.path);
+        continue;
+      }
       let canonical: string;
       try {
-        canonical = guard.resolve(change.path);
+        canonical = checkpointPath(guard, change.path);
       } catch {
+        complete = unavailable('unsafe_path', change.path);
         continue;
       }
       const relPath = guard.relativePath(canonical);
       const beforeData = change.status === 'A'
         ? null
-        : this.#shadow.readBlobAtTree(input.sessionId, input.cwd, input.beforeTree, change.path);
+        : this.#shadow.readBlobAtTree(input.sessionId, input.cwd, before.sha, change.path);
+      // Only Git's explicit addition status authorizes deletion on restore.
+      // A missing or oversized blob must never turn a modification into an add.
+      if (change.status !== 'A' && beforeData === null) {
+        complete = unavailable('before_blob_unavailable', relPath);
+        continue;
+      }
       const beforeExists = beforeData !== null;
       const beforeSha256 = beforeData === null ? null : this.#store.saveBlob(beforeData);
 
@@ -179,7 +258,7 @@ export class CheckpointManager implements CheckpointManagementApi {
         ? (existingEntry.beforeSha256 === null ? null : this.#store.readBlob(existingEntry.beforeSha256))
         : beforeData;
 
-      this.#store.upsertFileEntry({
+      const entry: FileCheckpointEntry = {
         entryId: randomUUID(),
         checkpointId: stage.checkpointId,
         sessionId: input.sessionId,
@@ -194,13 +273,47 @@ export class CheckpointManager implements CheckpointManagementApi {
         afterSha256,
         diffPreview: buildDiffPreview(relPath, effectiveBeforeData, afterData),
         updatedAt: now,
-      });
+      };
+      this.#store.upsertFileEntry(entry);
+      if (!beforeExists && afterExists) {
+        this.#observeParents(entry, missingParents(guard, canonical, dir => before.mayHaveExisted(guard.relativePath(dir))));
+      }
+      this.#fileEvidence(entry, existingEntry?.entryId ?? entry.entryId, 'shadow', afterData);
     }
+    return complete;
   }
 
   deleteSession(sessionId: string): void {
     this.#store.deleteSession(sessionId);
     this.#shadow.deleteSession(sessionId);
+    for (const [path, proof] of this.#createdParents) {
+      if (proof.sessionId === sessionId) this.#createdParents.delete(path);
+    }
+  }
+
+  #observeParents(entry: FileCheckpointEntry, parents: readonly string[]) {
+    for (const path of parents) {
+      try {
+        const identity = directoryIdentity(path);
+        if (identity === null) break;
+        this.#createdParents.set(path, { sessionId: entry.sessionId, checkpointId: entry.checkpointId, identity });
+      } catch { break; }
+    }
+  }
+
+  #removeEmptyParents(file: string, guard: PathGuard, checkpoints: ReadonlySet<string>) {
+    for (let dir = dirname(file); guard.contains(dir) && guard.relativePath(dir) !== '.'; dir = dirname(dir)) {
+      const proof = this.#createdParents.get(dir);
+      if (!proof || !checkpoints.has(proof.checkpointId)) break;
+      try {
+        if (guard.resolve(dir) !== dir || directoryIdentity(dir) !== proof.identity) {
+          this.#createdParents.delete(dir);
+          break;
+        }
+        rmdirSync(dir); // Non-recursive. Concurrent additions keep the directory intact.
+        this.#createdParents.delete(dir);
+      } catch { break; }
+    }
   }
 
   #guard(cwd: string): PathGuard {
@@ -232,7 +345,10 @@ export class CheckpointManager implements CheckpointManagementApi {
         const sha256 = this.#store.saveBlob(data);
         snapshots.push({ relPath, canonicalPath: canonical, exists: true, sha256, mode: stat.mode, data });
       } else {
-        snapshots.push({ relPath, canonicalPath: canonical, exists: false, sha256: null, mode: null, data: null });
+        snapshots.push({
+          relPath, canonicalPath: canonical, exists: false, sha256: null, mode: null, data: null,
+          missingParents: missingParents(guard, canonical, existsSync),
+        });
       }
     }
     return snapshots;
@@ -240,6 +356,7 @@ export class CheckpointManager implements CheckpointManagementApi {
 
   recordAfter(input: {
     readonly sessionId: string;
+    readonly cwd?: string;
     readonly runId: string;
     readonly toolCallId: string;
     readonly toolName: string;
@@ -254,7 +371,11 @@ export class CheckpointManager implements CheckpointManagementApi {
       now,
     });
 
+    const guard = input.cwd ? this.#guard(input.cwd) : null;
     for (const snap of input.snapshots) {
+      if (guard && guard.resolve(snap.relPath) !== snap.canonicalPath) {
+        throw new CheckpointError('CHECKPOINT_CONFLICT', 'Path changed while the tool was running.', 409);
+      }
       let afterExists = false;
       let afterSha256: string | null = null;
       let afterData: Buffer | null = null;
@@ -264,14 +385,21 @@ export class CheckpointManager implements CheckpointManagementApi {
         afterSha256 = this.#store.saveBlob(afterData);
       }
       // Skip if file neither existed nor changed
-      if (snap.exists === afterExists && snap.sha256 === afterSha256) continue;
+      if (snap.exists === afterExists && snap.sha256 === afterSha256) {
+        observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
+          stage: 'unchanged', call: e.ref(input.toolCallId), tool: e.tool(input.toolName),
+          path: e.text('path', snap.relPath.replaceAll('\\', '/')), exists: afterExists,
+          version: afterSha256 ? e.ref(afterSha256) : null,
+        }));
+        continue;
+      }
 
       const existingEntry = this.#store.getFileEntry(stage.checkpointId, snap.relPath);
       const effectiveBeforeData = existingEntry !== null
         ? (existingEntry.beforeSha256 === null ? null : this.#store.readBlob(existingEntry.beforeSha256))
         : snap.data;
 
-      this.#store.upsertFileEntry({
+      const entry: FileCheckpointEntry = {
         entryId: randomUUID(),
         checkpointId: stage.checkpointId,
         sessionId: input.sessionId,
@@ -286,7 +414,10 @@ export class CheckpointManager implements CheckpointManagementApi {
         afterSha256,
         diffPreview: buildDiffPreview(snap.relPath, effectiveBeforeData, afterData),
         updatedAt: now,
-      });
+      };
+      this.#store.upsertFileEntry(entry);
+      if (afterExists && snap.missingParents) this.#observeParents(entry, snap.missingParents);
+      this.#fileEvidence(entry, existingEntry?.entryId ?? entry.entryId, 'direct', afterData);
     }
   }
 
@@ -304,8 +435,9 @@ export class CheckpointManager implements CheckpointManagementApi {
       runId: input.runId,
       now,
     });
+    const opId = randomUUID();
     this.#store.recordNonRecoverableOp({
-      opId: randomUUID(),
+      opId,
       checkpointId: stage.checkpointId,
       sessionId: input.sessionId,
       runId: input.runId,
@@ -314,17 +446,32 @@ export class CheckpointManager implements CheckpointManagementApi {
       summary: input.summary,
       at: now,
     });
+    observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
+      stage: 'not_recoverable', operation: e.ref(opId), checkpoint: e.ref(stage.checkpointId),
+      call: e.ref(input.toolCallId), tool: e.tool(input.toolName), externalEffect: 'unknown',
+    }));
   }
 
-  #inspectDisk(guard: PathGuard, relPath: string): { readonly exists: boolean; readonly sha256: string | null } {
+  #restoreTarget(guard: PathGuard, entry: FileCheckpointEntry): string {
+    const canonical = checkpointPath(guard, entry.relPath);
+    const parent = dirname(canonical);
+    const proof = this.#createdParents.get(parent);
+    if (proof?.checkpointId === entry.checkpointId && existsSync(parent)
+      && directoryIdentity(parent) !== proof.identity) {
+      throw new CheckpointError('CHECKPOINT_CONFLICT', 'Checkpoint parent was replaced.', 409);
+    }
+    return canonical;
+  }
+
+  #inspectDisk(guard: PathGuard, entry: FileCheckpointEntry): { readonly exists: boolean; readonly sha256: string | null; readonly unsafe?: true } {
     try {
-      const canonical = guard.resolve(relPath);
-      if (!existsSync(canonical) || !statSync(canonical).isFile()) {
+      const canonical = this.#restoreTarget(guard, entry);
+      if (!existsSync(canonical)) {
         return { exists: false, sha256: null };
       }
       return { exists: true, sha256: hashBuffer(readFileSync(canonical)) };
     } catch {
-      return { exists: false, sha256: null };
+      return { exists: false, sha256: null, unsafe: true };
     }
   }
 
@@ -334,9 +481,9 @@ export class CheckpointManager implements CheckpointManagementApi {
     return stages.map(stage => {
       const entries = this.#store.listFileEntries(stage.checkpointId);
       const files: FileCheckpointView[] = entries.map(entry => {
-        const disk = this.#inspectDisk(guard, entry.relPath);
+        const disk = this.#inspectDisk(guard, entry);
         const latest = this.#store.latestTrackedHash(sessionId, entry.relPath);
-        const externallyModified = latest.found ? disk.sha256 !== latest.sha256 : disk.sha256 !== entry.afterSha256;
+        const externallyModified = disk.unsafe || disk.sha256 !== (latest.found ? latest.sha256 : entry.afterSha256);
         return {
           ...entry,
           externallyModified,
@@ -373,7 +520,8 @@ export class CheckpointManager implements CheckpointManagementApi {
       ? (() => {
           if (!input.path) throw new CheckpointError('INVALID_INPUT', 'Single-file restore requires path.', 400);
           const allFiles = this.#store.listFileEntries(stage.checkpointId);
-          const matched = allFiles.find(f => f.relPath === input.path);
+          const requestedPath = input.path.replaceAll(sep, '/');
+          const matched = allFiles.find(f => f.relPath === requestedPath);
           if (matched === undefined) {
             throw new CheckpointError('CHECKPOINT_FILE_NOT_FOUND', `File "${input.path}" was not modified in this checkpoint.`, 404);
           }
@@ -401,20 +549,30 @@ export class CheckpointManager implements CheckpointManagementApi {
     // Pre-flight external concurrent edit detection across ALL target files before touching disk!
     const conflicts: RestoreConflict[] = [];
     for (const entry of targets) {
-      const disk = this.#inspectDisk(guard, entry.relPath);
+      const disk = this.#inspectDisk(guard, entry);
       const latest = this.#store.latestTrackedHash(input.sessionId, entry.relPath);
       const expected = latest.found ? latest.sha256 : entry.afterSha256;
-      if (!input.force && disk.sha256 !== expected) {
+      if (disk.unsafe || (!input.force && disk.sha256 !== expected)) {
         conflicts.push({
           relPath: entry.relPath,
           expectedSha256: expected,
           actualSha256: disk.sha256,
-          reason: 'File was modified externally since the last checkpoint; refusing to silently overwrite user edits.',
+          reason: disk.unsafe
+            ? 'Path changed identity, type or accessibility. Force cannot redirect a restore.'
+            : 'File was modified externally since the last checkpoint; refusing to silently overwrite user edits.',
         });
       }
     }
 
     if (conflicts.length > 0) {
+      observe(this.#diagnostics, { sessionId: input.sessionId }, 'tool.effect', e => ({
+        stage: 'restore_conflict', checkpoint: e.ref(stage.checkpointId), scope: input.scope,
+        conflicts: conflicts.map(c => ({
+          path: e.text('path', c.relPath.replaceAll('\\', '/')),
+          expected: c.expectedSha256 ? e.ref(c.expectedSha256) : null,
+          actual: c.actualSha256 ? e.ref(c.actualSha256) : null,
+        })),
+      }));
       throw new CheckpointError(
         'CHECKPOINT_CONFLICT',
         `External modifications detected on ${String(conflicts.length)} file(s); restore aborted to protect user work.`,
@@ -423,19 +581,29 @@ export class CheckpointManager implements CheckpointManagementApi {
       );
     }
 
+    const recordRestore = (entry: FileCheckpointEntry) => {
+      observe(this.#diagnostics, { sessionId: input.sessionId }, 'tool.effect', e => ({
+        stage: 'restore_applied', scope: input.scope, force: input.force ?? false,
+        checkpoint: e.ref(stage.checkpointId), entry: e.ref(entry.entryId),
+        path: e.text('path', entry.relPath.replaceAll('\\', '/')), exists: entry.beforeExists,
+        version: entry.beforeSha256 ? e.ref(entry.beforeSha256) : null, externalEffect: 'unknown',
+      }));
+    };
     const restored: string[] = [];
     const skipped: string[] = [];
+    const checkpoints = new Set(targets.map(entry => entry.checkpointId));
     const now = Date.now();
 
     for (const entry of targets) {
-      const canonical = guard.resolve(entry.relPath);
+      const canonical = this.#restoreTarget(guard, entry);
       if (!entry.beforeExists) {
         if (existsSync(canonical)) {
           unlinkSync(canonical);
-          removeEmptyParents(canonical, input.cwd);
+          this.#removeEmptyParents(canonical, guard, checkpoints);
         }
         this.#store.recordTrackedHash(input.sessionId, entry.relPath, null, now);
         restored.push(entry.relPath);
+        recordRestore(entry);
         continue;
       }
       if (entry.beforeSha256 === null) {
@@ -449,6 +617,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       writeAtomic(canonical, blob, entry.beforeMode);
       this.#store.recordTrackedHash(input.sessionId, entry.relPath, entry.beforeSha256, now);
       restored.push(entry.relPath);
+      recordRestore(entry);
     }
 
     // Collect non-recoverable ops from this stage and any later stages in the session
@@ -467,6 +636,7 @@ export class CheckpointManager implements CheckpointManagementApi {
   }
 
   close(): void {
+    this.#createdParents.clear();
     this.#store.close();
   }
 }

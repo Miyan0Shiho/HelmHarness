@@ -255,7 +255,7 @@ export class AgentsResolver {
         });
         continue;
       }
-      const scope = relativePath(this.workspaceRoot, directory) || '.';
+      const scope = toPosix(relativePath(this.workspaceRoot, directory)) || '.';
       const result = readInstructionFile(canonical, this.#maxFileBytes, candidate);
       if (result.diagnostic !== undefined) diagnostics.push(result.diagnostic);
       if (result.content !== undefined) {

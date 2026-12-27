@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
+import Database from 'better-sqlite3';
 import type { ToolRegistry } from '@helmharness/runtime';
 import { createDemoProvider } from '../src/demo-provider.ts';
 import { createHttpServer } from '../src/http.ts';
@@ -69,6 +70,78 @@ test('Phase 3: Shadow-Git captures shell file mutations and restores them cleanl
   manager.deleteSession('ses-shadow');
   assert.equal(manager.listCheckpoints('ses-shadow', workspace).length, 0);
   manager.close();
+});
+
+test('shadow checkpoints restore raw CJK and CRLF bytes without applying workspace Git attributes', () => {
+  const dataDir = tempDir('hh-shadow-bytes-');
+  const cwd = tempDir('hh-shadow-ws-');
+  const sessionId = 'ses-raw';
+  const attributes = '*.txt text eol=lf ident\n';
+  const raw = Buffer.from('原始文本\r\n$Id: literal $\r\n');
+  const path = join(cwd, '中文 file.txt');
+  git(cwd, 'init');
+  writeFileSync(path, raw);
+  writeFileSync(join(cwd, '.gitattributes'), attributes);
+  git(cwd, 'add', '--', '.gitattributes');
+  const realIndex = readFileSync(join(cwd, '.git', 'index'));
+  const manager = new CheckpointManager({ dataDir });
+  try {
+    const beforeTree = manager.captureShadowBefore(sessionId, cwd);
+    assert.ok(beforeTree);
+    writeFileSync(path, 'changed\n');
+    manager.recordShadowAfter({ sessionId, cwd, runId: 'r', toolCallId: 'c', toolName: 'shell', beforeTree });
+    const stage = manager.listCheckpoints(sessionId, cwd)[0]!;
+    assert.deepEqual(stage.files.map(file => file.relPath), ['中文 file.txt']);
+    manager.restore({ sessionId, cwd, checkpointId: stage.checkpointId, scope: 'stage' });
+    assert.deepEqual(readFileSync(path), raw);
+    assert.equal(readFileSync(join(cwd, '.gitattributes'), 'utf8'), attributes);
+    assert.deepEqual(readFileSync(join(cwd, '.git', 'index')), realIndex);
+  } finally { manager.close(); }
+});
+
+test('nested checkpoints keep a single identity and conflict hash across native and displayed paths after restart', () => {
+  const dataDir = tempDir('hh-nested-data-');
+  const cwd = tempDir('hh-nested-ws-');
+  const native = join('子目录', 'test.txt');
+  const displayed = '子目录/test.txt';
+  const path = join(cwd, native);
+  mkdirSync(join(cwd, '子目录'));
+  writeFileSync(path, 'original');
+  const sessionId = 'ses-nested';
+  let manager = new CheckpointManager({ dataDir });
+  try {
+    const edit = (name: string, runId: string, text: string) => {
+      const snapshots = manager.captureBefore({ cwd, paths: [name] });
+      writeFileSync(path, text);
+      manager.recordAfter({ sessionId, runId, toolCallId: text, toolName: 'edit', cwd, snapshots });
+    };
+    edit(native, 'run-1', 'first');
+    manager.close();
+    const db = new Database(join(dataDir, 'checkpoints.sqlite'), { readonly: true });
+    try {
+      for (const table of ['file_checkpoints', 'tracked_hashes']) {
+        assert.deepEqual(db.prepare('SELECT rel_path FROM ' + table).pluck().all(), [native]);
+      }
+    } finally { db.close(); }
+    manager = new CheckpointManager({ dataDir });
+    edit(displayed, 'run-1', 'second');
+    edit(native, 'run-2', 'third');
+    const stage = manager.listCheckpoints(sessionId, cwd)[0]!;
+    assert.deepEqual(stage.files.map(entry => entry.relPath), [displayed]);
+    assert.equal(stage.files[0]!.externallyModified, false);
+    const restore = (name: string) => manager.restore({
+      sessionId, cwd, checkpointId: stage.checkpointId, scope: 'file', path: name,
+    });
+    writeFileSync(path, 'external');
+    assert.throws(() => restore(native), { code: 'CHECKPOINT_CONFLICT' });
+    assert.equal(readFileSync(path, 'utf8'), 'external');
+    writeFileSync(path, 'third');
+    assert.deepEqual(restore(displayed).restored, [displayed]);
+    assert.equal(readFileSync(path, 'utf8'), 'original');
+    assert.deepEqual(restore(native).restored, [displayed]);
+  } finally {
+    manager.close();
+  }
 });
 
 test('Phase 3: Multi-stage restore rolls back later stages in one atomic stage restore', () => {

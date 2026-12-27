@@ -59,7 +59,15 @@ export class CompositeToolRegistry implements ToolRegistry {
         ['name'],
       );
     }
-    const prepared: PreparedToolCall = { call: inner.call, input: inner.input };
+    // A missing or ambiguous hint can only disable alias matching.
+    let windowsPath = false;
+    if (call.name === 'write_file') {
+      try { windowsPath = Object.getOwnPropertyDescriptor(inner, 'backslashSeparates')?.value === true; }
+      catch { /* Optional metadata cannot interrupt preparation. */ }
+    }
+    const prepared: PreparedToolCall = {
+      call: inner.call, input: inner.input, ...(windowsPath ? { backslashSeparates: true } : {}),
+    };
     Object.defineProperty(prepared, COMPOSITE_PREPARED, {
       value: { owner: this, registry, inner } satisfies PreparedRoute,
       enumerable: false,

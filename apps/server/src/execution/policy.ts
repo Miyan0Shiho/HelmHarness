@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { systemDirectory } from './host-process.ts';
 
 export type ExecutionMode = 'read-only' | 'workspace-write' | 'full-access';
 export type ExecutionNetwork = 'off' | 'on';
@@ -104,10 +105,19 @@ export function executionEnvironment(
 ): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
-    if (value === undefined || CREDENTIAL_NAME.test(key) || LOADER_ENV.test(key)) continue;
-    if (explicit || REQUIRED_ENV.has(key.toUpperCase()) || /^LC_[A-Z_]+$/u.test(key)) environment[key] = value;
+    const name = process.platform === 'win32' ? key.toUpperCase() : key;
+    if (value === undefined || CREDENTIAL_NAME.test(key) || LOADER_ENV.test(name)) continue;
+    // Windows commonly spells this "Path". Node sorts names before
+    // spawning and keeps only the first case-insensitive match.
+    if (name === 'PATH') {
+      if (key === 'PATH' || environment.PATH === undefined) environment.PATH = value;
+    } else if (explicit || REQUIRED_ENV.has(key.toUpperCase()) || /^LC_[A-Z_]+$/u.test(key)) {
+      environment[key] = value;
+    }
   }
-  if (environment.PATH === undefined) environment.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+  environment.PATH ??= process.platform === 'win32'
+    ? systemDirectory
+    : '/usr/bin:/bin:/usr/sbin:/sbin';
   return environment;
 }
 

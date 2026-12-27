@@ -20,6 +20,8 @@ export interface ContextBreakdownTrace {
   readonly baseSystemTokens: number;
   readonly instructionTokens: number;
   readonly memoryTokens: number;
+  readonly memorySource: 'step' | 'unknown';
+  readonly hookTailTokens: number;
   readonly toolTokens: number;
   readonly historyTokens: number;
   readonly totalInputTokens: number;
@@ -57,6 +59,10 @@ export interface ToolCallTrace {
   readonly toolCallId: string;
   readonly parentToolCallId: string | null;
   readonly toolName: string;
+  readonly execution: 'returned' | 'execution_error' | 'denied' | 'cancelled' | 'not_started' | 'pending' | 'inherited' | 'unknown';
+  readonly executionMs: number | null;
+  readonly returnToJournalMs: number | null;
+  readonly journalDurationMs: number | null;
   readonly startedAt: number | null;
   readonly finishedAt: number | null;
   readonly durationMs: number | null;
@@ -147,6 +153,8 @@ export interface RunObservabilityTotals {
   readonly toolCalls: number;
   readonly subcalls: number;
   readonly toolFailures: number;
+  readonly toolsNotStarted: number;
+  readonly toolDenials: number;
   readonly toolRetries: number;
   readonly compactionCount: number;
   readonly hookCalls: number;
@@ -155,11 +163,13 @@ export interface RunObservabilityTotals {
 }
 
 export interface RunObservabilityTrace {
+  readonly diagnostics?: import('@helmharness/contracts').TraceOverview;
   readonly runId: string;
   readonly sessionId: string;
   readonly requestId: string | null;
   readonly status: RunStatus | 'unknown';
   readonly stopReason: string | null;
+  readonly inherited: boolean;
   readonly finishReason: FinishReason | null;
   readonly error: SerializedError | null;
   readonly startedAt: number;
@@ -174,6 +184,8 @@ export interface RunObservabilityTrace {
 }
 
 export interface SessionObservabilityView {
+  /** Independent of the legacy assistant-turn totals. */
+  readonly diagnostics?: import('@helmharness/contracts').TraceOverview;
   readonly sessionId: string;
   readonly generatedAt: number;
   readonly totals: RunObservabilityTotals;

@@ -348,7 +348,7 @@ async function main() {
       await page.locator('[data-workbench-tab="observability"]').waitFor({ state: 'visible' });
     }
     await page.locator('[data-workbench-tab="observability"]').click();
-    await page.locator('[data-observability-tab]').getByText('估算费用').waitFor();
+    await page.locator('[data-observability-tab] [data-trace-panel]').getByText(/已计价/).waitFor();
     checks.observabilityDeepSeekCost = true;
 
     await page.screenshot({ path: join(outDir, 'v050-final.png'), fullPage: false });

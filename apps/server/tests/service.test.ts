@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens,
+import { ReadIndex, type EvidenceSource, estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens, isJsonObject,
   type AssistantMessage, type Provider, type ProviderEvent, type ProviderRequest, type ToolCall } from '@helmharness/runtime';
 import { SettingsStore } from '../src/settings.ts';
 import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
@@ -14,6 +15,8 @@ import type { HarnessService, SessionView } from '../src/service-contract.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
 import { createServiceGoalHost } from '../src/goals/service-host.ts';
 import { GoalStore } from '../src/goals/store.ts';
+import { HookManager } from '../src/hooks/index.ts';
+import { CheckpointManager } from '../src/checkpoints/index.ts';
 
 type Step = (request: ProviderRequest, signal: AbortSignal) => AsyncIterable<ProviderEvent>;
 class ScriptedProvider implements Provider {
@@ -39,12 +42,14 @@ function response(content: string, toolCalls: readonly ToolCall[] = []): Step {
 }
 async function until(service: HarnessService, sessionId: string, condition: (view: SessionView) => boolean | Promise<boolean>, timeoutMs = 1500): Promise<SessionView> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  for (;;) {
+    // A busy event loop can resume a pending poll after the deadline. Observe
+    // the completed projection before deciding whether another wait is allowed.
     const view = await service.getSession({ sessionId });
     if (await condition(view)) return view;
+    if (Date.now() >= deadline) throw new Error('Timed out waiting for service projection.');
     await delay(5);
   }
-  throw new Error('Timed out waiting for service projection.');
 }
 async function fixture(overrides: Partial<CreateServiceOptions> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'helmharness-service-'));
@@ -62,6 +67,172 @@ async function fixture(overrides: Partial<CreateServiceOptions> = {}) {
     await service.close(); db.close(); rmSync(directory, { recursive: true, force: true });
   } };
 }
+
+function fileCall(id: string, name: string, path: string): ToolCall {
+  const args = name === 'write_file' ? { path, content: 'saved' } : { path };
+  return { id, name, argumentsJson: JSON.stringify(args) };
+}
+
+test('service file grants publish only the snapshot, reject other routes and retain write approval', async () => {
+  const read = [...Array.from({ length: 120 }, (_, i) => 'catalog/page-' + i + '.csv'), 'input.csv'];
+  const fileGrants = { read: [...read], write: ['out.txt'] };
+  const f = await fixture({ fileGrants });
+  try {
+    fileGrants.read.push('unlisted.txt');
+    fileGrants.write.length = 0;
+    writeFileSync(join(f.directory, 'input.csv'), 'visible');
+    writeFileSync(join(f.directory, 'unlisted.txt'), 'hidden-marker');
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [
+      fileCall('read', 'read_file', 'input.csv'),
+      fileCall('other', 'read_file', 'unlisted.txt'),
+      fileCall('wrong-direction', 'write_file', 'input.csv'),
+      { id: 'nested', name: 'run_code', argumentsJson: '{}' },
+    ]), response('', [fileCall('write', 'write_file', 'out.txt')]), response('Finished.'));
+    await f.service.submit({ sessionId, requestId: 'session-grants', text: 'Read and save.' });
+    const pending = await until(f.service, sessionId, view => view.approvals.length === 1);
+    const tools = f.provider.requests[0]!.tools;
+    assert.deepEqual(tools.map(t => t.name), ['read_file', 'write_file']);
+    const paths = tools.map(t => {
+      const properties = t.inputSchema['properties'];
+      assert.ok(isJsonObject(properties) && isJsonObject(properties['path']));
+      return properties['path']['enum'];
+    });
+    assert.deepEqual(paths, [read, ['out.txt']]);
+    assert.equal(existsSync(join(f.directory, 'out.txt')), false);
+    await f.service.approve({ approvalId: pending.approvals[0]!.approvalId, decision: 'approve' });
+    const final = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    const results = final.messages.filter(m => m.role === 'tool');
+    assert.equal(results.length, 5);
+    assert.deepEqual(Object.fromEntries(results.map(r => [r.toolCallId, r.isError])), {
+      read: false, other: true, 'wrong-direction': true, nested: true, write: false,
+    });
+    assert.ok(f.provider.requests[1]?.messages.some(m => m.role === 'tool'
+      && m.toolCallId === 'read' && m.content === 'input.csv — lines 1-1 of 1\nvisible'));
+    assert.ok(!JSON.stringify(f.provider.requests).includes('hidden-marker'));
+    assert.equal(readFileSync(join(f.directory, 'input.csv'), 'utf8'), 'visible');
+    assert.equal(readFileSync(join(f.directory, 'out.txt'), 'utf8'), 'saved');
+    assert.equal(f.service.checkpoints.listCheckpoints(sessionId, f.directory).length, 1);
+  } finally { await f.close(); }
+});
+
+test('service file grants cannot override plan mode, host gates or an approval-time revocation', async () => {
+  let authorized = true;
+  let available = true;
+  const f = await fixture({ fileGrants: { read: ['input.csv'], write: ['out.txt'] },
+    toolAllowlist: ['write_file', 'shell'], toolAvailable: name => name !== 'write_file' || available,
+    toolInputAllowed: () => authorized });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    for (const step of ['revoke', 'denied', 'unavailable', 'plan']) {
+      available = step !== 'unavailable';
+      authorized = step !== 'denied';
+      if (step === 'plan') {
+        await f.service.updatePermissions({ sessionId, mode: 'plan' });
+      }
+      f.provider.steps.push(response('', [fileCall(step, 'write_file', 'out.txt')]), response('Checked.'));
+      await f.service.submit({ sessionId, requestId: step, text: 'Check the output.' });
+      if (step === 'revoke') {
+        const pending = await until(f.service, sessionId, view => view.approvals.length === 1);
+        authorized = false;
+        await f.service.approve({ approvalId: pending.approvals[0]!.approvalId, decision: 'approve' });
+      }
+      const final = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+      assert.ok(final.messages.some(m => m.role === 'tool' && m.toolCallId === step && m.isError));
+      assert.deepEqual(f.provider.requests.at(-1)?.tools.map(t => t.name), available ? ['write_file'] : []);
+      assert.equal(existsSync(join(f.directory, 'out.txt')), false);
+    }
+  } finally { await f.close(); }
+});
+
+test('service file grants check effective paths even when an allow hook rewrites validated arguments', async t => {
+  const rewrite = t.mock.method(HookManager.prototype, 'createRuntimeHooks', () => ({
+    beforeToolUse: async () => ({ decision: 'allow', permissionDecision: 'allow',
+      updatedInput: { path: 'unlisted.txt', content: 'rewrite' } }),
+  }));
+  const f = await fixture({ fileGrants: { read: [], write: ['out.txt'] } });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [fileCall('hook-write', 'write_file', 'out.txt')]), response('Checked.'));
+    await f.service.submit({ sessionId, requestId: 'grant-hook', text: 'Check output.' });
+    const final = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.equal(rewrite.mock.callCount(), 1);
+    assert.ok(final.messages.some(m => m.role === 'tool' && m.isError && m.content.includes('outside the file grants')));
+    assert.equal(existsSync(join(f.directory, 'unlisted.txt')), false);
+    assert.equal(existsSync(join(f.directory, 'out.txt')), false);
+  } finally { await f.close(); }
+});
+
+test('service file grants check an approval-time hard link before checkpoint capture', async t => {
+  const capture = t.mock.method(CheckpointManager.prototype, 'captureBefore');
+  const f = await fixture({ fileGrants: { read: [], write: ['out.txt'] } });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const source = join(f.directory, 'unlisted.txt'), target = join(f.directory, 'out.txt');
+    writeFileSync(source, 'must stay local');
+    f.provider.steps.push(response('', [fileCall('write', 'write_file', 'out.txt')]), response('Stopped.'));
+    await f.service.submit({ sessionId, requestId: 'grant-link', text: 'Save.' });
+    const pending = await until(f.service, sessionId, view => view.approvals.length === 1);
+    linkSync(source, target);
+    await f.service.approve({ approvalId: pending.approvals[0]!.approvalId, decision: 'approve' });
+    const final = await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.ok(final.messages.some(m => m.role === 'tool' && m.isError && m.content.includes('single link')));
+    assert.equal(capture.mock.callCount(), 0);
+    assert.equal(readFileSync(target, 'utf8'), 'must stay local');
+    assert.ok(!JSON.stringify(f.provider.requests).includes('must stay local'));
+  } finally { await f.close(); }
+});
+
+test('reopening with a protected source or narrower file grants revokes historical locations and lines despite a version grant', async () => {
+  const sessionId = 'evidence-reopen', path = 'source.csv', text = 'X72 historical-marker\n' + 'unrelated\n'.repeat(64);
+  const version = createHash('sha256').update(text).digest('hex');
+  const readEvidence = { index: new ReadIndex(sessionId), authorize: (s: EvidenceSource) =>
+    s.sessionId === sessionId && (s.path === path ? s.sha256 === version : s.path === 'request.txt' &&
+      s.sha256 === createHash('sha256').update('Check X72\n').digest('hex')) };
+  const options: Partial<CreateServiceOptions> = {
+    readEvidence, instructions: { userInstructionFiles: [], userSkillDirectories: [] },
+    toolAllowlist: ['read_file'], runtimeConfig: {
+      compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 0 },
+    },
+  };
+  const read = (id: string, filename: string) => response('', [{
+    id, name: 'read_file', argumentsJson: JSON.stringify({ path: filename }),
+  }]);
+  const f = await fixture(options);
+  try {
+    writeFileSync(join(f.directory, path), text);
+    writeFileSync(join(f.directory, 'request.txt'), 'Check X72\n');
+    await f.service.createSession({ sessionId });
+    f.provider.steps.push(read('initial', path), response('First stage'), response('Incomplete note'));
+    await f.service.submit({ sessionId, requestId: 'first', text: 'Examine the original.' });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle');
+    assert.ok(JSON.stringify(f.provider.requests[1]).includes('historical-marker'));
+    await f.service.compact({ sessionId, requestId: 'compact' });
+    await until(f.service, sessionId, view => view.activity.kind === 'idle' && !!view.checkpoint);
+    await f.service.close();
+    f.db.close();
+    for (const restriction of ['protected', 'unlisted', 'none']) {
+      const restricted = restriction !== 'none';
+      const db = await openHarnessStore({ dataDir: f.dataDir });
+      const provider = new ScriptedProvider();
+      const next = createHarnessService({
+        store: db.store, dataDir: f.dataDir, defaultWorkspace: f.directory,
+        settings: new SettingsStore({ dataDir: f.dataDir, environment: {} }),
+        providerFactory: () => provider, ...options,
+        protectedPaths: restriction === 'protected' ? [join(f.directory, path)] : [],
+        ...(restriction === 'unlisted' ? { fileGrants: { read: ['request.txt'], write: [] } } : {}),
+      });
+      try {
+        provider.steps.push(read('current-' + restriction, 'request.txt'), response('Finished'));
+        await next.submit({ sessionId, requestId: 'resume-' + restriction, text: 'Verify X72' });
+        await until(next, sessionId, view => view.activity.kind === 'idle');
+        assert.equal(provider.requests.length, 2);
+        assert.equal(JSON.stringify(provider.requests[0]?.messages).includes(path), !restricted);
+        assert.equal(JSON.stringify(provider.requests[1]?.messages).includes('historical-marker'), !restricted);
+      } finally { await next.close(); db.close(); }
+    }
+  } finally { await f.close(); }
+});
 
 test('real service discovers scoped rules, activates skills and retains them across provider replacement and compaction', async () => {
   const userDirectory = mkdtempSync(join(tmpdir(), 'helmharness-user-instructions-'));

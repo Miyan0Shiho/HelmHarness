@@ -1,9 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { reportFile, revision, saveReport } from './evidence.ts';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import type { Provider, ProviderEvent, ProviderRequest } from '@helmharness/runtime';
+import { join } from 'node:path';
+import type { Provider, ProviderEvent, ProviderRequest } from '../../packages/runtime/dist/index.js';
 import { createHarnessService } from '../../apps/server/src/service.ts';
 import { SettingsStore } from '../../apps/server/src/settings.ts';
 import { openHarnessStore } from '../../apps/server/src/storage/index.ts';
@@ -13,17 +12,6 @@ import type {
   EvalReport,
   EvalScenarioResult,
 } from './types.ts';
-
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(HERE, '../..');
-
-function gitHead(): string {
-  try {
-    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
-  } catch {
-    return 'unknown';
-  }
-}
 
 async function waitForIdle(
   service: ReturnType<typeof createHarnessService>,
@@ -35,6 +23,10 @@ async function waitForIdle(
   const approved = new Set<string>();
   while (Date.now() < deadline) {
     const view = await service.getSession({ sessionId });
+    if (!autoApprove && view.approvals.length) {
+      // A blocking hook must settle before approval. Never approve a failed guard.
+      return;
+    }
     if (autoApprove) {
       for (const req of view.approvals) {
         if (!approved.has(req.approvalId)) {
@@ -811,6 +803,7 @@ async function evalHooksScenario(): Promise<EvalScenarioResult> {
     await service.submit({ sessionId: s.sessionId, requestId: 'hk-req', text: 'Attempt writes' });
     await waitForIdle(service, s.sessionId, false);
     const obs = await service.getObservability({ sessionId: s.sessionId });
+    const missingShell = obs.hooks.some(h => h.errorMessage?.includes('spawn /bin/sh ENOENT'));
     const passed = !existsSync(join(workspace, 'blocked.txt'))
       && !existsSync(join(workspace, 'sub-blocked.txt'))
       && obs.totals.hookBlocked >= 2;
@@ -833,7 +826,7 @@ async function evalHooksScenario(): Promise<EvalScenarioResult> {
         memoryInjectedCount: 0,
         memoryCitations: 0,
       },
-      failureSample: passed ? null : 'Hook failed to block normal or Code Mode write_file.',
+      failureSample: passed ? null : missingShell ? 'Hook host could not start /bin/sh' : 'Hook failed to block normal or Code Mode write_file.',
     };
   } finally {
     await service.close();
@@ -897,6 +890,9 @@ async function evalFileArtifactsScenario(): Promise<EvalScenarioResult> {
     await waitForIdle(service, s.sessionId, true, 20_000);
     const artifacts = service.files.listArtifacts(s.sessionId);
     const obs = await service.getObservability({ sessionId: s.sessionId });
+    const view = await service.getSession({ sessionId: s.sessionId });
+    const error = view.messages.find(m => m.role === 'tool' && m.isError);
+    const code = error?.content.match(/^([A-Z_]{3,40}):/)?.[1];
     const passed = artifacts.length === 1 && artifacts[0]!.format === 'pdf' && artifacts[0]!.previewPages.length >= 1;
     return {
       id: 'file_processing_and_artifact_delivery',
@@ -917,7 +913,7 @@ async function evalFileArtifactsScenario(): Promise<EvalScenarioResult> {
         memoryInjectedCount: 0,
         memoryCitations: 0,
       },
-      failureSample: passed ? null : 'Artifact delivery or preview rendering failed.',
+      failureSample: passed ? null : (code ?? 'Artifact delivery or preview rendering failed.'),
     };
   } finally {
     await service.close();
@@ -1111,29 +1107,47 @@ async function evalCompactionComparison(): Promise<EvalComparisonResult> {
 
 async function main(): Promise<void> {
   const writeBaseline = process.argv.includes('--write-baseline');
-  const writeFinal = process.argv.includes('--write-final');
+  const rev = revision();
   const scenarios: EvalScenarioResult[] = [];
   const comparisons: EvalComparisonResult[] = [];
 
-  scenarios.push(await evalToolSelection());
-  scenarios.push(await evalCompactionContinuation());
-  const mem = await evalMemoryScenarioAndComparison();
-  scenarios.push(mem.scenario);
-  comparisons.push(mem.comparison);
-  comparisons.push(await evalCompactionComparison());
-  const cm = await evalCodeModeAndComparison();
-  scenarios.push(cm.scenario);
-  comparisons.push(cm.batchComparison, cm.smallTaskComparison);
-  scenarios.push(await evalLongTaskFaultRecovery());
-  scenarios.push(await evalHooksScenario());
-  scenarios.push(await evalFileArtifactsScenario());
-  scenarios.push(await evalCheckpointRestoreScenario());
+  // A missing platform dependency must not discard evidence from the other scenarios.
+  async function collect(id: string, category: EvalScenarioResult['category'], run: () => Promise<EvalScenarioResult>) {
+    const started = Date.now();
+    try { scenarios.push(await run()); }
+    catch (error) {
+      const reason = error instanceof Error && error.message.startsWith('Timed out waiting for idle')
+        ? 'Session timed out waiting for idle' : error instanceof TypeError ? 'Scenario raised a TypeError' : 'Scenario could not complete';
+      scenarios.push({
+        id, category, description: id, status: 'failed', expectedBehavior: 'Complete all scenario assertions',
+        actualOutcome: reason, durationMs: Date.now() - started, metrics: emptyMetrics(), failureSample: reason,
+      });
+    }
+  }
+
+  await collect('tool_selection_edit_verify', 'tool_selection', evalToolSelection);
+  await collect('compaction_continuation_recall', 'compaction', evalCompactionContinuation);
+  await collect('memory_cross_session_boundary_and_delete', 'memory', async () => {
+    const mem = await evalMemoryScenarioAndComparison();
+    comparisons.push(mem.comparison);
+    return mem.scenario;
+  });
+  try { comparisons.push(await evalCompactionComparison()); }
+  catch { console.error('Compaction comparison could not complete.'); }
+  await collect('code_mode_batch_filtering', 'code_mode', async () => {
+    const cm = await evalCodeModeAndComparison();
+    comparisons.push(cm.batchComparison, cm.smallTaskComparison);
+    return cm.scenario;
+  });
+  await collect('long_task_fault_and_restart_recovery', 'long_task_recovery', evalLongTaskFaultRecovery);
+  await collect('hooks_lifecycle_blocking_and_subcalls', 'hooks', evalHooksScenario);
+  await collect('file_processing_and_artifact_delivery', 'file_artifacts', evalFileArtifactsScenario);
+  await collect('checkpoint_and_safe_file_restore', 'checkpoint_restore', evalCheckpointRestoreScenario);
 
   const report: EvalReport = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
-    gitCommit: gitHead(),
-    nodeVersion: process.version,
+    ...rev,
     mode: 'controlled_provider',
     modelConfig: {
       providerId: 'controlled-eval-provider',
@@ -1152,24 +1166,11 @@ async function main(): Promise<void> {
     comparisons,
   };
 
-  const outDir = join(ROOT, 'output', 'eval');
-  mkdirSync(outDir, { recursive: true });
-  const stamped = join(outDir, `eval-${new Date().toISOString().replaceAll(':', '-')}.json`);
-  writeFileSync(stamped, JSON.stringify(report, null, 2) + '\n', 'utf8');
-
-  if (writeBaseline) {
-    const baselinePath = join(HERE, 'baseline-v0.3.0.json');
-    writeFileSync(baselinePath, JSON.stringify(report, null, 2) + '\n', 'utf8');
-    console.log(`Saved reproducible baseline to ${baselinePath}`);
-  }
-  if (writeFinal) {
-    const finalPath = join(HERE, 'report-v0.3.0.json');
-    writeFileSync(finalPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
-    console.log(`Saved v0.3.0 evaluation report to ${finalPath}`);
-  }
+  const stamped = reportFile(writeBaseline ? 'controlled-baseline' : 'controlled', rev);
+  saveReport(stamped, report);
   console.log(`Eval report written to ${stamped}`);
   console.log(JSON.stringify(report.summary));
-  if (report.summary.failed > 0) {
+  if (report.summary.failed > 0 || comparisons.length !== 4) {
     process.exitCode = 1;
   }
 }

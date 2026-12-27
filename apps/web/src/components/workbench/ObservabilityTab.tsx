@@ -4,7 +4,8 @@ import { clsx } from 'clsx';
 import { fetchObservability } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
 import type { ContextBreakdownTrace, SessionObservabilityView } from '../../api/types.ts';
-import { formatCny, formatDuration, formatRunStatus, formatTokens, formatUsd } from '../../lib/format.ts';
+import { TracePanel } from './TracePanel.tsx';
+import { formatDuration, formatRunStatus, formatTokens } from '../../lib/format.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { Badge } from '../ui/primitives.tsx';
 
@@ -17,6 +18,7 @@ function ContextCapacitySection({ breakdown }: { readonly breakdown: ContextBrea
     { label: '系统与规则', tokens: breakdown.baseSystemTokens + breakdown.instructionTokens, color: 'bg-zinc-500' },
     { label: '长期记忆', tokens: breakdown.memoryTokens, color: 'bg-violet-500/80' },
     { label: '工具定义', tokens: breakdown.toolTokens, color: 'bg-amber-500/80' },
+    { label: 'Hook 追加', tokens: breakdown.hookTailTokens ?? 0, color: 'bg-teal-500/80' },
     { label: '对话历史', tokens: breakdown.historyTokens, color: 'bg-[var(--hh-accent)]' },
   ] as const;
 
@@ -43,6 +45,7 @@ function ContextCapacitySection({ breakdown }: { readonly breakdown: ContextBrea
         ))}
       </div>
 
+      {breakdown.memorySource !== 'step' && <p className="text-[11px] text-[var(--hh-text-secondary)]">缺少本步的记忆与 Hook 拆分，相关用量无法单列。</p>}
       <div className="grid grid-cols-2 gap-x-5 gap-y-1.5 pt-0.5 text-[12px] tabular-nums">
         {legend.map(item => (
           <div key={item.label} className="flex items-center justify-between gap-2">
@@ -50,7 +53,7 @@ function ContextCapacitySection({ breakdown }: { readonly breakdown: ContextBrea
               <span className={clsx('w-1.5 h-1.5 rounded-full shrink-0', item.color)} />
               <span className="truncate">{item.label}</span>
             </span>
-            <span className="text-[var(--hh-text-primary)] shrink-0">{formatTokens(item.tokens)}</span>
+            <span className="text-[var(--hh-text-primary)] shrink-0">{breakdown.memorySource !== 'step' && (item.label === '长期记忆' || item.label === 'Hook 追加') ? '未知' : formatTokens(item.tokens)}</span>
           </div>
         ))}
       </div>
@@ -66,7 +69,8 @@ export function ObservabilityTab({
   readonly revision: number;
 }) {
   const storeObs = useSessionsStore(s => (s.activeSessionId === sessionId ? s.sessionObservability : null));
-  const [data, setData] = useState<SessionObservabilityView | null>(storeObs);
+  const [current, setData] = useState<SessionObservabilityView | null>(storeObs);
+  const data = current?.sessionId === sessionId ? current : null;
   const [loading, setLoading] = useState(storeObs === null);
   const [error, setError] = useState<string | null>(null);
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
@@ -82,6 +86,7 @@ export function ObservabilityTab({
     setLoading(true);
     try {
       const view = await fetchObservability(sessionId, signal);
+      if (signal?.aborted) return;
       setData(view);
       setError(null);
     } catch (err) {
@@ -101,6 +106,7 @@ export function ObservabilityTab({
   const latestBreakdown = (() => {
     if (!data) return null;
     for (let i = data.runs.length - 1; i >= 0; i -= 1) {
+      if (data.runs[i]!.inherited) continue;
       const calls = data.runs[i]!.modelCalls;
       for (let j = calls.length - 1; j >= 0; j -= 1) {
         if (calls[j]!.contextBreakdown) return calls[j]!.contextBreakdown;
@@ -160,13 +166,16 @@ export function ObservabilityTab({
 
       {data && (
         <>
-          {/* 1. Hero Context Capacity Visualization */}
+          {data.diagnostics && (
+            <TracePanel key={sessionId} sessionId={sessionId} overview={data.diagnostics}
+              runs={data.runs} hookPreview={data.hooks.length} />
+          )}
           {latestBreakdown && <ContextCapacitySection breakdown={latestBreakdown} />}
 
-          {/* 2. Breathable KPI Strip: Usage, Cache, DeepSeek Cost & Tools (2×2 Grid) */}
+          <p className="px-4 pt-3 text-[11px] text-[var(--hh-text-secondary)]">业务历史 · 用量只统计本会话的助手消息</p>
           <section className="px-4 py-4 border-b border-[var(--hh-border)] grid grid-cols-2 gap-x-4 gap-y-3.5">
             <div>
-              <div className="text-[11px] text-[var(--hh-text-tertiary)]">累计用量</div>
+              <div className="text-[11px] text-[var(--hh-text-tertiary)]">助手消息用量</div>
               <div className="mt-1 text-[15px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
                 {data.totals.providerReportedCalls > 0
                   ? formatTokens(data.totals.providerTotalTokens)
@@ -191,15 +200,11 @@ export function ObservabilityTab({
             </div>
 
             <div>
-              <div className="text-[11px] text-[var(--hh-text-tertiary)]">估算费用</div>
+              <div className="text-[11px] text-[var(--hh-text-tertiary)]">工具拒绝 / 未启动</div>
               <div className="mt-1 text-[15px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
-                {formatCny(data.totals.estimatedCostCny)}
+                {data.totals.toolDenials ?? '—'} / {data.totals.toolsNotStarted ?? '—'}
               </div>
-              <div className="mt-0.5 text-[11px] text-[var(--hh-ok)] tabular-nums" title={data.totals.estimatedCostUsd ? `约 ${formatUsd(data.totals.estimatedCostUsd)}` : undefined}>
-                {data.totals.cacheSavingsUsd && data.totals.cacheSavingsUsd > 0
-                  ? `省 ${formatUsd(data.totals.cacheSavingsUsd)}`
-                  : formatUsd(data.totals.estimatedCostUsd)}
-              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--hh-text-tertiary)]">未启动包含拒绝</div>
             </div>
 
             <div>
@@ -214,7 +219,7 @@ export function ObservabilityTab({
                   ? `${data.totals.toolFailures} 次失败`
                   : data.totals.subcalls > 0
                     ? `含 ${data.totals.subcalls} 子调用`
-                    : '运行正常'}
+                    : '未记录工具执行错误'}
               </div>
             </div>
           </section>
@@ -276,12 +281,12 @@ export function ObservabilityTab({
                               )}
                             />
                             <span className="font-medium text-[var(--hh-text-primary)] tabular-nums">
-                              第 {turnNumber} 轮
+                              第 {turnNumber} 轮{run.inherited ? ' · 继承' : ''}
                             </span>
                             <Badge tone={st.tone}>{st.label}</Badge>
                           </div>
                           <div className="flex items-center gap-2.5 shrink-0 tabular-nums text-[11px] text-[var(--hh-text-tertiary)]">
-                            <span className="text-[var(--hh-text-secondary)]">{formatTokens(runTokens)}</span>
+                            <span className="text-[var(--hh-text-secondary)]">{run.inherited ? '未计入' : formatTokens(runTokens)}</span>
                             <span>{formatDuration(run.durationMs)}</span>
                           </div>
                         </button>

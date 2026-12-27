@@ -17,6 +17,10 @@ export interface ToolDefinition {
 
 export interface PreparedToolCall {
   readonly call: ToolCall;
+  /** Local file adapter hint. Backslashes in submitted paths are literal
+   * characters unless the adapter resolves them as separators. Read snapshots
+   * always use '/' between path components. Not part of the model input. */
+  readonly backslashSeparates?: boolean;
   /** Parsed and schema-validated arguments passed to the executor. */
   readonly input: JsonValue;
 }
@@ -34,6 +38,21 @@ export interface ToolExecutionContext {
   readonly signal: AbortSignal;
   /** Optional streaming progress callback for live shell output or long-running tools. */
   readonly onProgress?: ((chunk: ToolProgressChunk) => void) | undefined;
+  /** Optional observation of the exact buffer used by the built-in reader.
+   * The digest stays local to the adapter boundary, outside ToolResult. */
+  readonly onFileRead?: ((snapshot: {
+    readonly relativePath: string; readonly sha256: string; readonly bytes: number;
+    /** LF split positions, including the one after a final LF. Selection is [start, end). */
+    readonly lines: number; readonly start: number; readonly end: number;
+    /** Count shown by the adapter, independent of the LF split positions used for selection. */
+    readonly headerMode?: 'physical' | 'positions';
+    /** Whole-buffer facts, independent of selection, clipping and UTF-8 validity. */
+    readonly physicalLines?: number;
+    readonly endsWithLf?: boolean;
+    /** Empty after excluding one LF or CRLF terminator. Null for a zero-byte file. */
+    readonly lastPhysicalLineEmpty?: boolean | null;
+    readonly selectedChars: number; readonly returnedChars: number; readonly exactUtf8: boolean;
+  }) => void) | undefined;
   /** Runtime-owned dispatch for programmatic calls; adapters must never bypass it. */
   readonly invokeTool?: (name: string, input: JsonValue, options?: { readonly signal?: AbortSignal }) => Promise<ToolResult>;
 }

@@ -1,8 +1,14 @@
 import type { CompactionCheckpoint } from '../domain/compaction.js';
 import type { HistoryMessage, ModelMessage, SystemMessage } from '../domain/messages.js';
+import { quoteTranscript } from './summary-evidence.js';
 
 export const SUMMARY_PREAMBLE =
   'Earlier conversation summary provided by HelmHarness. It replaces older turns in the model-visible history; the full transcript remains stored locally.';
+
+/** The shrink check must include exactly the system envelope used on the next turn. */
+export function summaryMessage(summary: string): SystemMessage {
+  return { role: 'system', content: SUMMARY_PREAMBLE + '\n\n' + quoteTranscript(summary) };
+}
 
 /**
  * The only place that turns durable history into provider-visible messages.
@@ -12,16 +18,14 @@ export const SUMMARY_PREAMBLE =
 export function buildModelMessages(
   history: readonly HistoryMessage[],
   checkpoint: CompactionCheckpoint | null,
+  continuation: readonly ModelMessage[] = [],
 ): ModelMessage[] {
   const cut = checkpoint === null ? 0 : clampCut(checkpoint.cutIndex, history.length);
   const messages: ModelMessage[] = [];
   if (checkpoint !== null && checkpoint.summary.trim() !== '') {
-    const system: SystemMessage = {
-      role: 'system',
-      content: `${SUMMARY_PREAMBLE}\n\n${checkpoint.summary}`,
-    };
-    messages.push(system);
+    messages.push(summaryMessage(checkpoint.summary));
   }
+  messages.push(...continuation);
   for (let index = cut; index < history.length; index += 1) {
     const message = history[index];
     if (message !== undefined) messages.push(message);

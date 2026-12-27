@@ -62,6 +62,9 @@ export interface EvalReport {
   readonly schemaVersion: 1;
   readonly generatedAt: string;
   readonly gitCommit: string;
+  readonly version: string;
+  readonly dirty: boolean;
+  readonly platform: string;
   readonly nodeVersion: string;
   readonly mode: EvalMode;
   readonly modelConfig: {

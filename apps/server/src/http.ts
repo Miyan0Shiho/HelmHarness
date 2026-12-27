@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import Fastify from 'fastify';
@@ -8,7 +9,7 @@ import {
   isDeepSeekVisionModel,
 } from '@helmharness/contracts';
 import { RuntimeError, type StoredRuntimeEvent } from '@helmharness/runtime';
-import { EventStreams, GlobalEventBus } from './event-stream.ts';
+import { EventStreams, GlobalEventBus, SlowEventConsumerError } from './event-stream.ts';
 import { createLocalRequestPolicy, verifyRequestAuthToken } from './request-policy.ts';
 import { ModelNotConfiguredError } from './settings.ts';
 import { ServiceFailure, type HarnessService } from './service-contract.ts';
@@ -161,7 +162,8 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   });
 
   const unsubQuestions = 'subscribe' in service.questions && typeof service.questions.subscribe === 'function'
-    ? (service.questions as { subscribe(fn: (ev: { kind: 'asked' | 'resolved'; prompt: { sessionId: string; questionId: string } }) => void): () => void }).subscribe(ev => {
+    ? (service.questions as { subscribe(fn: (ev: { kind: 'asked' | 'resolved' | 'rejected'; prompt: { sessionId: string; questionId: string } }) => void): () => void }).subscribe(ev => {
+        if (ev.kind === 'rejected') return; // the same question is still pending
         bus.publish({
           type: ev.kind === 'asked' ? 'question.asked' : 'question.resolved',
           sessionId: ev.prompt.sessionId,
@@ -183,7 +185,12 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     },
   });
   registerObservabilityRoutes(app, {
-    getSessionObservability: sessionId => service.getObservability({ sessionId }),
+    getSessionObservability: (sessionId, runId) => service.getObservability({ sessionId, ...(runId ? { runId } : {}) }),
+    getTrace: query => service.getTrace(query),
+    listTraceEvents: query => service.listTraceEvents(query),
+    exportTrace: query => service.exportTrace(query),
+    getBackgroundTrace: () => service.getBackgroundTrace(),
+    exportBackgroundTrace: () => service.exportBackgroundTrace(),
   });
   registerHooksRoutes(app, {
     manager: service.hooks,
@@ -609,10 +616,21 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       connection: 'keep-alive', 'x-accel-buffering': 'no',
     });
     reply.raw.flushHeaders();
+    const connection = randomUUID();
+    type Delivery = Parameters<NonNullable<typeof service.recordDelivery>>[0];
+    let reason: Delivery['reason'] = 'closed';
+    let written = 0;
+    let backpressure = 0;
+    let lastWritten: number | null = null;
+    const report = (stage: Delivery['stage'], state: Delivery['reason']) => {
+      try { service.recordDelivery?.({ sessionId, connection, after, lastWritten, written, backpressure, stage, reason: state }); }
+      catch { /* delivery must not depend on the optional observer */ }
+    };
+    report('opened', 'open');
     const cleanup = () => { abort.abort(); activeStreams.delete(abort); };
     reply.raw.once('close', cleanup);
     const heartbeat = setInterval(() => {
-      if (reply.raw.writableLength > 1024 * 1024) { cleanup(); reply.raw.end(); }
+      if (reply.raw.writableLength > 1024 * 1024) { reason = 'slow_consumer'; cleanup(); reply.raw.end(); }
       else reply.raw.write(': heartbeat\n\n');
     }, 15_000);
     heartbeat.unref();
@@ -622,7 +640,12 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
         load: cursor => service.events({ sessionId, afterSeq: cursor, limit: 500 }),
       })) {
         if (abort.signal.aborted) break;
-        if (!reply.raw.write(`id: ${item.record.seq}\nevent: record\ndata: ${item.serialized}\n\n`)) {
+        const writable = reply.raw.write(`id: ${item.record.seq}\nevent: record\ndata: ${item.serialized}\n\n`);
+        lastWritten = item.record.seq;
+        written++;
+        if (!writable) backpressure++;
+        if (written === 1 || written % 128 === 0 || !writable) report('progress', 'progress');
+        if (!writable) {
           await new Promise<void>(resolve => {
             const done = () => { reply.raw.off('drain', done); abort.signal.removeEventListener('abort', done); resolve(); };
             reply.raw.once('drain', done); abort.signal.addEventListener('abort', done, { once: true });
@@ -630,8 +653,12 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
           });
         }
       }
-    } catch { /* The persisted cursor permits a reconnect after a slow or disconnected reader. */ }
-    finally { clearInterval(heartbeat); cleanup(); reply.raw.end(); }
+    } catch (error) {
+      if (!abort.signal.aborted) reason = error instanceof SlowEventConsumerError ? 'slow_consumer' : 'stream_error';
+    } finally {
+      if (abort.signal.aborted && activeStreams.has(abort) && reason === 'closed') reason = 'server_shutdown';
+      clearInterval(heartbeat); cleanup(); report('closed', reason); reply.raw.end();
+    }
   });
 
   app.addHook('preClose', async () => {

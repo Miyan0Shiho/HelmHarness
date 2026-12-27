@@ -576,6 +576,11 @@ function TurnView({
   const [editDraft, setEditDraft] = useState('');
   const [dagBusy, setDagBusy] = useState(false);
   const finalMsg = turn.finalReport?.message ?? null;
+  const interrupted = finalMsg?.finishReason === 'length'
+    ? '达到输出上限'
+    : finalMsg?.finishReason === 'content_filter'
+      ? '模型服务过滤了输出'
+      : finalMsg?.finishReason === 'unknown' ? '模型未说明结束原因' : null;
   const showFooter = !isLiveTurn && (finalMsg !== null || turn.rewind !== null);
   const userImages = (turn.userMessage?.contentBlocks ?? []).filter(
     (b): b is Extract<NonNullable<typeof turn.userMessage>['contentBlocks'] extends readonly (infer U)[] | undefined ? U : never, { type: 'image' }> => b.type === 'image',
@@ -687,8 +692,21 @@ function TurnView({
               {finalMsg.reasoning && (
                 <ReasoningBlock text={finalMsg.reasoning} />
               )}
+              {interrupted && (
+                <div
+                  role="alert"
+                  data-incomplete-response={finalMsg.finishReason}
+                  className="flex items-start gap-2 rounded-[8px] border border-[var(--hh-err-border)] bg-[var(--hh-err-bg)] px-3 py-2.5 text-[13px] text-[var(--hh-err)]"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    {interrupted}，回复未完成。{finalMsg.content.trim() ? '下方仅保留已生成的片段。' : '本次没有生成正文。'}
+                    {finalMsg.finishReason === 'length' && '可以缩小问题范围，或调整输出上限后再试。'}
+                  </span>
+                </div>
+              )}
               {finalMsg.content && (
-                <div className="py-0.5" data-final-report>
+                <div className="py-0.5" data-final-report={interrupted ? undefined : true} data-partial-reply={interrupted ? true : undefined}>
                   <MarkdownView
                     content={finalMsg.content}
                     onOpenFile={onOpenFile}

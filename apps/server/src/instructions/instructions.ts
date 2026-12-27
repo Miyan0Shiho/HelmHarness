@@ -4,6 +4,7 @@ import type { InstructionSource } from '@helmharness/runtime';
 export type { InstructionSource } from '@helmharness/runtime';
 
 export interface InstructionsContext {
+  readonly report?: InstructionSourceContext['report'];
   /** Overrides the resolver cwd for this composition; the next call resolves again. */
   readonly cwd?: string;
 }
@@ -75,12 +76,23 @@ export function createInstructionsProvider(options: InstructionsProviderOptions)
     const sections: string[] = [];
     if (options.basePrompt !== undefined && options.basePrompt.trim() !== '') sections.push(options.basePrompt);
     if (effective.text !== '') sections.push(effective.text);
+    context?.report?.({
+      kind: 'rules', text: effective.text.trim(),
+      items: effective.files.map(f => ({ id: f.path, content: f.content })),
+    });
     if (includeCatalog) {
       const catalog = options.skills.renderCatalog();
-      if (catalog !== '') sections.push('## Available skills\n' + catalog);
+      const text = catalog ? '## Available skills\n' + catalog : '';
+      if (text) sections.push(text);
+      context?.report?.({ kind: 'catalog', text: text.trim() });
     }
     if (includeActivated) {
-      const activated = activatedSection(options.skills.activated());
+      const skills = options.skills.activated();
+      const activated = activatedSection(skills);
+      context?.report?.({
+        kind: 'skills', text: activated.trim(),
+        items: skills.map(s => ({ id: s.directory, content: s.body, truncated: s.truncated })),
+      });
       if (activated !== '') sections.push(activated);
     }
     const text = joinSections(sections);
@@ -104,7 +116,7 @@ export function createInstructionSource(options: InstructionsProviderOptions): I
   return {
     async load(context: InstructionSourceContext): Promise<string> {
       if (context.signal.aborted) throw abortError();
-      const text = provider();
+      const text = provider({ report: context.report });
       if (context.signal.aborted) throw abortError();
       return text;
     },

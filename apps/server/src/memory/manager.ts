@@ -2,7 +2,7 @@ import type { ToolRegistry } from '@helmharness/runtime';
 import { applyMemoryCitations } from './citations.ts';
 import { MemoryConfigStore } from './config.ts';
 import { runMemoryPipeline } from './pipeline.ts';
-import { buildMemoryInjection, type RenderedMemoryInjection } from './read-path.ts';
+import { buildMemoryInjection, summaryState, type MemorySelection, type RenderedMemoryInjection } from './read-path.ts';
 import { redactSecrets } from './redact.ts';
 import { MemoryStore, type StoredSummary } from './store.ts';
 import { createMemoryTools, loadUserQuotes } from './tools.ts';
@@ -49,6 +49,7 @@ export interface SessionMemoryView {
   readonly scope: MemoryScope;
   readonly flags: { readonly use: boolean; readonly generate: boolean };
   readonly summary: StoredSummary | null;
+  readonly summaryState?: ReturnType<typeof summaryState>;
   readonly audit: SessionMemoryAudit;
 }
 
@@ -81,6 +82,7 @@ export interface MemoryManagementApi {
 }
 
 export interface MemoryManagerOptions {
+  readonly diagnostics?: import('@helmharness/runtime').DiagnosticPort;
   readonly dataDir: string;
   readonly sessions: MemorySessionSource;
   readonly getModel: () => MemoryModel | null;
@@ -115,7 +117,8 @@ export class MemoryManager implements MemoryManagementApi {
 
   constructor(options: MemoryManagerOptions) {
     this.#now = options.now ?? Date.now;
-    this.#store = MemoryStore.open({ dataDir: options.dataDir, now: this.#now });
+    this.#store = MemoryStore.open({ dataDir: options.dataDir, now: this.#now,
+      ...(options.diagnostics ? { diagnostics: options.diagnostics } : {}) });
     this.#configStore = new MemoryConfigStore({
       dataDir: options.dataDir,
       ...(options.initialConfig === undefined ? {} : { initialConfig: options.initialConfig }),
@@ -252,10 +255,10 @@ export class MemoryManager implements MemoryManagementApi {
     this.#store.deleteAll(scope);
   }
 
-  sessionView(sessionId: string, cwd: string, identity?: MemoryIdentity): SessionMemoryView {
+  sessionView(sessionId: string, cwd: string, identity?: MemoryIdentity, runId?: string): SessionMemoryView {
     this.#assertOpen();
     const scope = this.scopeForCwd(cwd, identity);
-    const entries = this.#store.listAudit(sessionId);
+    const entries = this.#store.listAudit(sessionId, runId);
     const audit: SessionMemoryAudit = {
       injections: entries.filter(e => e.kind === 'injected'),
       reads: entries.filter(e => e.kind === 'read'),
@@ -263,11 +266,14 @@ export class MemoryManager implements MemoryManagementApi {
       searches: entries.filter(e => e.kind === 'search'),
       notes: entries.filter(e => e.kind === 'note'),
     };
+    const summary = this.#store.summary(scope);
+    const state = summaryState(this.#store, summary);
     return {
       sessionId,
       scope,
       flags: this.#store.sessionFlags(sessionId),
-      summary: this.#store.summary(scope),
+      summary: state === 'stale' || state === 'source_missing' ? null : summary,
+      summaryState: state,
       audit,
     };
   }
@@ -288,6 +294,8 @@ export class MemoryManager implements MemoryManagementApi {
     readonly runId: string;
     readonly cwd: string;
     readonly identity?: MemoryIdentity;
+    readonly onSelection?: (selection: MemorySelection) => void;
+    readonly availableTools?: readonly string[];
   }): RenderedMemoryInjection | null {
     if (this.#closed) return null;
     const scope = this.scopeForCwd(input.cwd, input.identity);
@@ -296,6 +304,8 @@ export class MemoryManager implements MemoryManagementApi {
       config: this.#configStore.get(),
       sessionId: input.sessionId,
       scope,
+      ...(input.onSelection ? { onSelection: input.onSelection } : {}),
+      ...(input.availableTools ? { availableTools: input.availableTools } : {}),
     });
     if (rendered !== null) {
       const dedupeKey = input.sessionId + ':' + input.runId + ':' + rendered.summaryHash;

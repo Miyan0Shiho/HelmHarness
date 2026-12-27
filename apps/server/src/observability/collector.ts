@@ -16,7 +16,8 @@ function computeCallCost(model: string | null, usage: TokenUsage | null): {
 } {
   if (usage === null) return { estimatedCostUsd: null, estimatedCostCny: null, cacheSavingsUsd: null };
   const spec = model ? findDeepSeekModelSpec(model) : undefined;
-  const pricing = spec?.pricingUsdPerMillion ?? { inputMiss: 0.27, inputCacheHit: 0.07, output: 1.1 };
+  const pricing = spec?.pricingUsdPerMillion;
+  if (!pricing) return { estimatedCostUsd: null, estimatedCostCny: null, cacheSavingsUsd: null };
   const cached = Math.max(0, Math.min(usage.promptTokens, usage.cachedPromptTokens ?? 0));
   const miss = Math.max(0, usage.promptTokens - cached);
   const usd =
@@ -60,6 +61,7 @@ interface MutableRun {
   toolsById: Map<string, MutableTool>;
   toolOrder: string[];
   approvals: Map<string, ApprovalDecision>;
+  approvalByCall: Map<string, string>;
   compactions: Map<string, MutableCompaction>;
 }
 
@@ -73,6 +75,8 @@ interface MutableTool {
   approvalDecision: ApprovalDecision | null;
   isError: boolean;
   outputChars: number;
+  executionMs?: number | null;
+  returnToJournalMs?: number | null;
 }
 
 interface MutableCompaction {
@@ -163,9 +167,10 @@ function flattenMemoryAudit(audit: SessionMemoryAudit | null): MemoryAuditEntry[
 
 function buildBreakdown(
   budget: NonNullable<Extract<StoredRuntimeEvent['event'], { type: 'message.assistant' }>['budget']>,
-  memoryTokensForStep: number,
+  measured: { memoryTokens: number; tailTokens: number } | undefined,
 ): ContextBreakdownTrace {
-  const clampedMemory = Math.min(memoryTokensForStep, budget.additionalInstructionTokens);
+  const clampedMemory = Math.min(measured?.memoryTokens ?? 0, budget.additionalInstructionTokens);
+  const hookTailTokens = Math.min(measured?.tailTokens ?? 0, budget.projectionTokens);
   const instructionTokens = Math.max(0, budget.instructionTokens - clampedMemory);
   const ratio = budget.contextWindowTokens > 0
     ? Number((budget.inputTokens / budget.contextWindowTokens).toFixed(4))
@@ -175,7 +180,9 @@ function buildBreakdown(
     instructionTokens,
     memoryTokens: clampedMemory,
     toolTokens: budget.toolTokens,
-    historyTokens: budget.projectionTokens,
+    historyTokens: budget.projectionTokens - hookTailTokens,
+    memorySource: measured === undefined ? 'unknown' : 'step',
+    hookTailTokens,
     totalInputTokens: budget.inputTokens,
     availableInputTokens: budget.availableInputTokens,
     contextWindowTokens: budget.contextWindowTokens,
@@ -186,35 +193,37 @@ function buildBreakdown(
 }
 
 function finalizeTools(run: MutableRun): ToolCallTrace[] {
-  const lastFailedByTool = new Map<string, string>();
+  const inherited = run.stopReason === 'fork_history_snapshot';
   const result: ToolCallTrace[] = [];
   for (const id of run.toolOrder) {
     const item = run.toolsById.get(id);
     if (item === undefined) continue;
-    const retryOf = lastFailedByTool.get(item.toolName) ?? null;
-    const isRetry = retryOf !== null;
-    if (item.isError) {
-      lastFailedByTool.set(item.toolName, item.toolCallId);
-    } else {
-      lastFailedByTool.delete(item.toolName);
-    }
     const approvalDecision = item.approvalId !== null
       ? (run.approvals.get(item.approvalId) ?? item.approvalDecision)
       : null;
+    const journalDurationMs = item.startedAt !== null && item.finishedAt !== null
+      ? Math.max(0, item.finishedAt - item.startedAt) : null;
+    const execution: ToolCallTrace['execution'] = inherited ? 'inherited'
+      : approvalDecision === 'denied' ? 'denied' : approvalDecision === 'cancelled' ? 'cancelled'
+        : run.status === 'interrupted' && item.executionMs == null ? 'unknown'
+          : item.startedAt === null ? 'not_started' : item.finishedAt === null ? 'pending'
+            : item.isError ? 'execution_error' : 'returned';
     result.push({
       toolCallId: item.toolCallId,
       parentToolCallId: item.parentToolCallId,
       toolName: item.toolName,
       startedAt: item.startedAt,
       finishedAt: item.finishedAt,
-      durationMs: item.startedAt !== null && item.finishedAt !== null
-        ? Math.max(0, item.finishedAt - item.startedAt)
-        : null,
+      execution, executionMs: item.executionMs ?? null,
+      returnToJournalMs: item.returnToJournalMs ?? null, journalDurationMs,
+      durationMs: item.executionMs ?? journalDurationMs,
       approvalId: item.approvalId,
       approvalDecision,
       isError: item.isError,
-      isRetry,
-      retryOfToolCallId: retryOf,
+      // No current executor emits explicit retry ancestry for a tool invocation.
+      // A second proposal with the same tool name need not even address the same resource.
+      isRetry: false,
+      retryOfToolCallId: null,
       outputChars: item.outputChars,
     });
   }
@@ -306,7 +315,7 @@ function computeTotals(
   let toolRetries = 0;
   for (const tool of tools) {
     if (tool.parentToolCallId !== null) subcalls += 1;
-    if (tool.isError) toolFailures += 1;
+    if (tool.execution === 'execution_error') toolFailures += 1;
     if (tool.isRetry) toolRetries += 1;
   }
 
@@ -341,6 +350,8 @@ function computeTotals(
     toolCalls: tools.length,
     subcalls,
     toolFailures,
+    toolsNotStarted: tools.filter(t => ['denied', 'cancelled', 'not_started'].includes(t.execution)).length,
+    toolDenials: tools.filter(t => t.execution === 'denied').length,
     toolRetries,
     compactionCount: compactions.length,
     hookCalls: hooks.length,
@@ -350,6 +361,7 @@ function computeTotals(
 }
 
 export function buildSessionObservability(input: {
+  readonly attribution?: import('./trace-reader.ts').TraceAttribution;
   readonly sessionId: string;
   readonly events: readonly StoredRuntimeEvent[];
   readonly memoryAudit: SessionMemoryAudit | null;
@@ -379,6 +391,7 @@ export function buildSessionObservability(input: {
         toolsById: new Map(),
         toolOrder: [],
         approvals: new Map(),
+        approvalByCall: new Map(),
         compactions: new Map(),
       };
       runsById.set(runId, run);
@@ -387,18 +400,11 @@ export function buildSessionObservability(input: {
     return run;
   };
 
-  const memoryInjectedByRun = new Map<string, number>();
-  for (const entry of memoryEntries) {
-    if (entry.kind === 'injected' && entry.runId !== null) {
-      const bytes = numericDetail(entry.detail, 'bytes');
-      const explicit = numericDetail(entry.detail, 'estimatedTokens');
-      const tokens = explicit > 0 ? explicit : Math.ceil(bytes / 3);
-      memoryInjectedByRun.set(entry.runId, Math.max(memoryInjectedByRun.get(entry.runId) ?? 0, tokens));
-    }
-  }
-
   for (const record of input.events) {
-    const ev = record.event;
+    const source = record.event;
+    const owner = 'compactionId' in source ? input.attribution?.compactions.get(source.compactionId) : undefined;
+    // Only the derived view attaches a trigger run. Persisted compactions keep their original session scope.
+    const ev = owner && source.runId === null ? { ...source, runId: owner } : source;
     const run = ev.runId !== null ? getOrCreateRun(ev.runId, ev.at) : null;
 
     switch (ev.type) {
@@ -423,8 +429,8 @@ export function buildSessionObservability(input: {
             : ev.budget !== undefined
               ? 'estimated'
               : 'missing';
-          const memTokens = memoryInjectedByRun.get(run.runId) ?? 0;
-          const breakdown = ev.budget === undefined ? null : buildBreakdown(ev.budget, memTokens);
+          const measured = ev.step === undefined ? undefined : input.attribution?.steps.get(run.runId)?.get(ev.step);
+          const breakdown = ev.budget === undefined ? null : buildBreakdown(ev.budget, measured);
           const estimatedOutputTokens = estimateTokens(
             ev.message.content + (ev.message.reasoning ? '\n' + ev.message.reasoning : ''),
           );
@@ -458,6 +464,10 @@ export function buildSessionObservability(input: {
             contextBreakdown: breakdown,
           });
         }
+        break;
+      case 'approval.requested':
+        // Denials emit tool.finished without tool.started. Keep the link, not the input.
+        if (run !== null) run.approvalByCall.set(ev.toolCallId, ev.approvalId);
         break;
       case 'approval.resolved':
         if (run !== null) {
@@ -496,7 +506,7 @@ export function buildSessionObservability(input: {
               toolName: ev.toolName,
               startedAt: null,
               finishedAt: ev.at,
-              approvalId: null,
+              approvalId: run.approvalByCall.get(ev.message.toolCallId) ?? null,
               approvalDecision: null,
               isError: ev.message.isError,
               outputChars: ev.message.content.length,
@@ -508,6 +518,8 @@ export function buildSessionObservability(input: {
             tool.isError = ev.message.isError;
             tool.outputChars = ev.message.content.length;
           }
+          const delivery = input.attribution?.delivery.get(record.seq);
+          if (delivery) Object.assign(tool, delivery);
         }
         break;
       case 'compaction.started': {
@@ -619,12 +631,15 @@ export function buildSessionObservability(input: {
       requestId: run.requestId,
       status: run.status,
       stopReason: run.stopReason,
+      inherited: run.stopReason === 'fork_history_snapshot',
       finishReason: run.finishReason,
       error: run.error,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
       durationMs: run.finishedAt !== null ? Math.max(0, run.finishedAt - run.startedAt) : null,
-      totals: computeTotals(run.modelCalls, tools, compactions, runHooks),
+      totals: run.stopReason === 'fork_history_snapshot'
+        ? computeTotals([], [], [], [])
+        : computeTotals(run.modelCalls, tools, compactions, runHooks),
       modelCalls: run.modelCalls,
       tools,
       compactions,
@@ -633,10 +648,12 @@ export function buildSessionObservability(input: {
     };
   });
 
-  const allModelCalls = runs.flatMap(r => r.modelCalls);
-  const allTools = runs.flatMap(r => r.tools);
+  // A fork preserves history for inspection. It did not make the parent's calls.
+  const local = runs.filter(run => !run.inherited);
+  const allModelCalls = local.flatMap(r => r.modelCalls);
+  const allTools = local.flatMap(r => r.tools);
   const topCompactions = finalizeCompactions(sessionCompactions);
-  const allCompactions = [...runs.flatMap(r => r.compactions), ...topCompactions];
+  const allCompactions = [...local.flatMap(r => r.compactions), ...topCompactions];
 
   return {
     sessionId: input.sessionId,

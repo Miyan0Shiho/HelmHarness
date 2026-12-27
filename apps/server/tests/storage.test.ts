@@ -363,6 +363,7 @@ test('reserveRun deduplicates requestId and allows only one active run per sessi
   const oldReplay = await store.reserveRun({ runId: 'run_5', sessionId, requestId: 'req_1', at: 106 });
   assert.equal(oldReplay.kind, 'existing');
   assert.equal(oldReplay.kind === 'existing' ? oldReplay.run.status : null, 'completed');
+  assert.equal(oldReplay.kind === 'existing' ? oldReplay.run.finishReason : null, 'stop');
 
   const otherSession = await store.createSession({ cwd: directory, at: 107 });
   const independent = await store.reserveRun({
@@ -404,6 +405,7 @@ test('appendEvent projects messages, checkpoints and approvals atomically and is
   assert.equal(snapshot.checkpoint?.summary, 'summary of earlier work');
   assert.equal(snapshot.activeRun, null);
   assert.equal((await store.getRun(runId))?.status, 'completed');
+  assert.equal((await store.getRun(runId))?.finishReason, 'stop');
   assert.equal((await store.getRunOutcome(runId))?.finishReason, 'stop');
   assert.deepEqual((await store.listEvents({ sessionId })).map(row => row.seq), [1, 2, 3, 4, 5, 6, 7]);
   assert.deepEqual((await store.listEvents({ sessionId, afterSeq: 5 })).map(row => row.seq), [6, 7]);
@@ -621,11 +623,14 @@ test('a second instance is rejected and a killed owner releases its lock', async
   const script = join(directory, 'lock-holder.ts');
   writeFileSync(script, [
     'import { acquireInstanceLock } from ' + JSON.stringify(lockModule) + ';',
-    'acquireInstanceLock(process.argv[2]);',
+    // Keep ownership reachable until the process is killed, as openHarnessStore does.
+    // A discarded better-sqlite3 handle can release the OS lock during garbage collection.
+    'globalThis.heldOwnership = acquireInstanceLock(process.argv[2]);',
+    'globalThis.gc();',
     "console.log('locked');",
     'setInterval(() => {}, 1000);',
   ].join('\n') + '\n');
-  const child = spawn(process.execPath, [script, directory], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--expose-gc', script, directory], { stdio: ['ignore', 'pipe', 'pipe'] });
   try {
     await waitForLine(child, 'locked');
     assert.throws(() => acquireInstanceLock(directory), InstanceLockedError);

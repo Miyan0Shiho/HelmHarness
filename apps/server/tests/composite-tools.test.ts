@@ -81,6 +81,22 @@ test('composite routes by provider, not by reused call id', async () => {
   assert.deepEqual(browser.executions, [{ name: 'browser_screenshot', id: 'same-id', aborted: false }]);
 });
 
+test('composite preserves host write path semantics without changing the approved input', async () => {
+  const host = new FakeRegistry('files', ['write_file', 'read_file'], true);
+  const nested = createCompositeTools([createCompositeTools([host])]);
+  const name = { path: 'a\\b', content:'x' };
+  host.prepare = async (call, input) => ({ call, input, backslashSeparates:true });
+  const file = await nested.prepare(call('w', 'write_file'), name);
+  assert.equal(file.input, name);
+  assert.equal(file.backslashSeparates, true);
+  assert.equal((await nested.prepare(call('r', 'read_file'), {})).backslashSeparates, undefined);
+  assert.equal((await nested.execute(file, context('w'))).content, 'files:write_file');
+  host.prepare = async (call, input) => ({ call, input, get backslashSeparates(): boolean {
+    return assert.fail('do not inspect optional accessors');
+  } });
+  assert.equal((await nested.prepare(call('w2', 'write_file'), name)).backslashSeparates, undefined);
+});
+
 test('composite rejects forged prepared values and values from another composite', async () => {
   const registry = new FakeRegistry('files', ['read_file']);
   const composite = createCompositeTools([registry]);
