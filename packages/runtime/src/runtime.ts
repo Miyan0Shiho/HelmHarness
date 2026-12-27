@@ -1669,7 +1669,12 @@ export class AgentRuntime {
 
     const closed = new Set<ToolCall>();
     const dispatched = new Set<ToolCall>();
+    const progress = new Map<ToolCall, Promise<void>>();
     const close = async (call: ToolCall, result: ToolResult): Promise<void> => {
+      // Drain admitted chunks even when a sibling's journal failure prevents
+      // this receipt. Never let pending progress outlive the run.
+      const writes = progress.get(call);
+      if (writes) await writes;
       if (closed.has(call) || run.unclosedToolGroup) return;
       closed.add(call);
       if (run.terminal) return;
@@ -1746,13 +1751,14 @@ export class AgentRuntime {
 
       let result: ToolResult;
       let subcallSequence = 0;
-      let childAdmissionClosed = false;
+      let callbacksClosed = false;
       let childPersistenceFailure: RuntimeError | null = null;
       const childAbort = new AbortController();
       const children = new Set<Promise<ToolResult>>();
       timing.start(prepared, effectiveInput, approvalId, batch);
       reads?.executing(item.call, effectiveInput, prepared);
-      const onRead = timing.fileRead(item.call);
+      const observer = timing.fileRead(item.call);
+      const onRead = reads ? reads.tap(item.call, observer) : observer;
       if (reads && approvalId !== null && item.call.name !== 'write_file') {
         reads.uncertain = true;
         excluded.add(item.call);
@@ -1764,22 +1770,34 @@ export class AgentRuntime {
           sessionId: run.sessionId,
           toolCallId: item.call.id,
           signal: run.abort.signal,
-          onFileRead: reads ? reads.tap(item.call, onRead) : onRead,
+          onFileRead: onRead && (snapshot => {
+            if (!callbacksClosed && !run.stopRequested && !run.terminal) onRead(snapshot);
+          }),
           onProgress: chunk => {
-            if (childAdmissionClosed || run.stopRequested || run.terminal || !chunk.text) return;
-            void this.appendRunEvent(run, {
+            if (callbacksClosed || run.stopRequested || run.terminal || !chunk.text) return;
+            const event: RuntimeEvent = {
               ...this.runEventBase(run),
               type: 'tool.progress',
               toolCallId: item.call.id,
               toolName: item.call.name,
               stream: chunk.stream ?? 'stdout',
               text: chunk.text.length > 8192 ? chunk.text.slice(0, 8192) : chunk.text,
-            }).catch(() => {});
+            };
+            // Adapters emit synchronously; the store is allowed to yield.
+            // Serialize only this call's writes. Progress stays best-effort.
+            const preceding = progress.get(item.call) ?? Promise.resolve();
+            progress.set(item.call, preceding.then(async () => {
+              try { await this.appendRunEvent(run, event); }
+              catch {
+                observe(this.diagnostics, { sessionId: run.sessionId, runId: run.runId }, 'capture.gap',
+                  () => ({ reason: 'progress_persistence', lostKind: event.type }));
+              }
+            }));
           },
           invokeTool: (name, input, options) => {
             excluded.add(item.call);
             if (reads) reads.uncertain = true;
-            if (childAdmissionClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
+            if (callbacksClosed || childPersistenceFailure !== null || run.stopRequested || run.terminal || this.hasPendingSteering(run)) {
               return Promise.reject(new Error('Parent tool is no longer accepting calls.'));
             }
             subcallSequence += 1;
@@ -1813,7 +1831,7 @@ export class AgentRuntime {
           result = { content: `Tool execution failed: ${messageOf(error)}`, isError: true };
         }
       } finally {
-        childAdmissionClosed = true;
+        callbacksClosed = true;
         await Promise.allSettled([...children]);
       }
 

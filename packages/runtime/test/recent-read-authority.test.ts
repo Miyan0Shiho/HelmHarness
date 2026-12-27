@@ -9,7 +9,7 @@ import { MemoryStore } from './support/memory-store.js';
 import { textEvents, toolCall, toolEvents } from './support/scripted-provider.js';
 import { ScriptedTools } from './support/scripted-tools.js';
 
-type Variant = 'granted' | 'legacy' | 'revoked' | 'throws' | 'unknown' | 'retry';
+type Variant = 'granted' | 'legacy' | 'revoked' | 'throws' | 'unknown' | 'late' | 'retry';
 async function exercise(variant: Variant, reportOnly = false) {
   const store = new MemoryStore();
   const tools = new ScriptedTools();
@@ -21,16 +21,19 @@ async function exercise(variant: Variant, reportOnly = false) {
   const checks: string[] = [];
   let summarized = false;
   let retry = false;
+  let lateSnapshot: (() => void) | undefined;
   store.seed('s', [{ role: 'user', content: 'old '.repeat(740) },
     { role: 'assistant', content: 'done', reasoning: '', toolCalls: [], finishReason: 'stop' }]);
   tools.add('read_file', { async run(input, ctx) {
     const { path } = input as { path: string };
     const body = content(path);
     if (variant !== 'unknown' || path !== files[0]) {
-      ctx.onFileRead?.({
+      const observe = () => ctx.onFileRead?.({
         relativePath: path, sha256: hash(body), bytes: Buffer.byteLength(body), start: 0, end: 1, lines: 1,
         headerMode: 'physical', physicalLines: 1, exactUtf8: true, selectedChars: body.length, returnedChars: body.length,
       });
+      if (variant === 'late' && path === files[0]) lateSnapshot = observe;
+      else observe();
     }
     return { content: path + ' — lines 1-1 of 1\n' + body, isError: false };
   } });
@@ -56,6 +59,11 @@ async function exercise(variant: Variant, reportOnly = false) {
   };
   const runtime = createRuntime({
     store, tools, provider,
+    ...(variant === 'late' ? { hooks: { async afterToolUse() {
+      lateSnapshot?.();
+      lateSnapshot = undefined;
+      return {};
+    } } } : {}),
     config: {
       systemPrompt: 'answer', maxSteps: 2, reserveFinalReport: reportOnly, preserveRecentReads: true,
       maxProviderRetries: 1, contextWindowTokens: 1024, reservedOutputTokens: 128, contextSafetyMarginTokens: 8,
@@ -81,10 +89,11 @@ async function exercise(variant: Variant, reportOnly = false) {
 }
 
 describe.each([false, true])('recent reads across a full automatic cut (reportOnly=%s)', reportOnly => {
-  it.each(['granted', 'legacy', 'revoked', 'throws', 'unknown'] as const)('projects the complete group conservatively in %s mode', async variant => {
+  it.each(['granted', 'legacy', 'revoked', 'throws', 'unknown', 'late'] as const)('projects the complete group conservatively in %s mode', async variant => {
     const { store, outcome, requests, last, checks } = await exercise(variant, reportOnly);
     expect(requests).toHaveLength(2);
-    expect(checks).toEqual(variant === 'legacy' ? [] : variant === 'unknown' ? ['right.txt'] : ['left.txt', 'right.txt']);
+    const missing = variant === 'unknown' || variant === 'late';
+    expect(checks).toEqual(variant === 'legacy' ? [] : missing ? ['right.txt'] : ['left.txt', 'right.txt']);
     expect(outcome.status).toBe(reportOnly ? 'failed' : 'completed');
     if (reportOnly) expect(outcome.error?.code).toBe('TOOL_LOOP_LIMIT');
     const carried = variant === 'granted' || variant === 'legacy';
