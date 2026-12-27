@@ -8,13 +8,14 @@ import { offlineGate } from './review-offline.mjs';
 import { runStudy } from './review-session.mjs';
 import { diagnose } from '../trace/diagnose.mjs';
 
-async function exercise(t, policy, closing, handoffReads = false) {
+async function exercise(t, policy, closing, handoffReads) {
   const root = mkdtempSync(join(tmpdir(), 'hh-verified-'));
   t.after(() => rmSync(root, { recursive:true, force:true }));
   const folder = join(root,'trace');
   const output = 'observed.md';
-  const plan = { ...corePlan(), id:'hidden-receipt', captureToolIds:true, adviceFromPhase:1,
-    fieldStudy:true, handoffReads, ...(handoffReads ? { contextEvidence:'recover' } : {}),
+  // Keep the synthetic summary identical across the two service configurations.
+  const plan = { ...corePlan(), id:'hidden-receipt', answer:'sample', captureToolIds:true, adviceFromPhase:1,
+    fieldStudy:true, ...(handoffReads == null ? {} : { handoffReads, contextEvidence:'recover' }),
     files:{ 'input.md':'本地测试隔离材料'.repeat(1000) },
     markers:[], steps:8, maxRequests:14, inputBudget:4096,
     outputs:[output], allowed:['read_file','write_file'],
@@ -65,6 +66,21 @@ for (const [policy,closing,included] of [['off',true,false], ['handoff',false,fa
     assert.equal(diagnose(data).requests.at(-1).inputs.some(i => i.kind === 'write_receipt_guide'),false);
   });
 }
+
+test('service preserves an explicit handoff opt-out when history recovery remains enabled', async t => {
+  const on = await exercise(t,'auto',true,true);
+  const off = await exercise(t,'auto',true,false);
+  const last = v => v.report.requests.at(-1);
+  const guide = last(on).inputs.find(m => m.kind === 'read_history_guide');
+  assert(guide && on.report.budgets.at(-1).readHistory.positions.length === 1);
+  assert(!last(off).inputs.some(m => m.kind === 'read_history_guide'));
+  assert(!off.report.budgets.at(-1).readHistory);
+  assert(off.report.budgets.some(b => b.readEvidence));
+  const expected = structuredClone(on.final);
+  const [note] = expected.messages.splice(guide.position,1);
+  assert.match(note.content,/Verified read history/);
+  assert.deepEqual(off.final,expected);
+});
 
 for (const closing of [false,true]) {
   test('only a closed step refers to earlier authorized whole reads, closing=' + closing, async t => {
