@@ -128,6 +128,38 @@ test('newly read terms recover missing source lines without changing the durable
   assert.equal(diagnose(corrupt).requests.at(-1).inputs.at(-1).kind, 'unknown');
 });
 
+test('only the current request body outside its own excerpt can supply another literal copy', async t => {
+  for (const [follow, second, role] of [
+    ['Check the document.', 'W-712, possibly amber.\n', null],
+    ['Check the document.', '🍃 The W-712 amber entry.\n', 'tool'],
+    ['Review 🍃 W-712 amber in the new file.', 'Include W-712 now.\n', 'user'],
+  ]) {
+    const { data, report, rows, final } = await exercise(t, 'recover', follow, false, 8, { second });
+    const proof = localSourceEvidence(rows, report, data.events);
+    const current = proof.requests.at(-1);
+    assert.equal(current.full, true);
+    assert.equal(current.items.length, 1);
+    assert.equal(proof.incomplete, false);
+    assert.ok(proof.requests.filter(r => !r.full).every(r => r.items.every(i => i.sameText === undefined)));
+    const other = current.items[0].sameText;
+    if (!role) {
+      assert.equal(other, null);
+      continue;
+    }
+    const m = final.body.messages[other.position];
+    assert.equal(m.role, role);
+    assert.equal(m.content.slice(other.at, other.at + other.chars), expected);
+    assert.equal(other.at, m.content.indexOf(expected));
+    assert.equal(other.chars, expected.length);
+    if (role === 'tool') {
+      assert.equal(current.position, other.position);
+      assert.ok(other.at + other.chars <= report.budgets.at(-1).readEvidence.anchor.start);
+    }
+    assert.deepEqual(Object.keys(other).sort(), ['at','chars','position']);
+    assert.doesNotMatch(JSON.stringify(proof), /W-712 amber/);
+  }
+});
+
 for (const mode of ['network','arguments']) {
   test('a failed forward stays out of accounting and delivered source proofs: ' + mode, async t => {
     const { report, rows, data } = await exercise(t, 'recover', undefined, false, 8, { failure: mode });
@@ -150,6 +182,7 @@ for (const mode of ['network','arguments']) {
     assert.equal(proof.unconfirmed.length, 1);
     assert.equal(localEvidenceReuse(proof, scan.records).matches, 0);
     assert.equal(proof.unconfirmed[0].items[0].term, 'W-712');
+    assert.equal(proof.unconfirmed[0].items[0].sameText, undefined);
     assert.equal(proof.unconfirmed[0].items[0].lineMatches, true);
     assert.equal(proof.unconfirmed[0].items[0].queryMatches, true);
     const absent = r => {
@@ -305,12 +338,20 @@ test('after a second cut the private proof pairs a hidden trigger with both loca
   assert.equal(all.repeats[0].to, last.q);
   assert.equal(all.repeats[0].moved, true);
   assert.equal(all.moved, 1);
+  assert.deepEqual(all.copies, { lines:2, checked:2, absent:2 });
+  assert.deepEqual(all.repeats[0].copies, all.copies);
+  const partial = structuredClone(evidence);
+  delete partial.requests.at(-1).items[0].sameText;
+  const restricted = localEvidenceReuse(partial, scan.records);
+  assert.deepEqual(restricted.copies, { lines:2, checked:1, absent:1 });
+  assert.equal(restricted.repeatedBytes, all.repeatedBytes);
   const carrier = JSON.parse(rows.at(-1).saved.inputs[0].body).messages.at(-1).content;
   const size = Buffer.byteLength(carrier.slice(carrier.indexOf('\n\n[HelmHarness context')));
   assert.equal(all.repeatedBytes, size);
   assert(all.bytes > 2 * size);
   const subset = localEvidenceReuse(evidence, [last]);
   assert.equal(subset.repeats.length, 0);
+  assert.deepEqual(subset.copies, { lines:0, checked:0, absent:0 });
   assert.equal(subset.bytes, size);
   assert.equal(localEvidenceReuse(evidence, []).matches, 0);
   assert.equal(localEvidenceReuse(evidence, [{ ...last, wire: last.wire+1 }]).matches, 0);
@@ -328,6 +369,7 @@ test('a private cursor can verify old text, trigger and exact wire position with
   assert.equal(hit.queryMatches, true);
   assert.equal(hit.term, 'W-712');
   assert.equal(hit.line, 61);
+  assert.equal(hit.sameText, null);
   assert.equal(hit.priorQ, 2);
   assert.equal(hit.queryQ, 5);
   assert.equal(evidence.incomplete, false);

@@ -914,6 +914,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
         + '同一触发行可关联多处。请另查原回执、摘要和本次输入。') : null,
       p(proof.full ? '按工具消息的原始长度把回执和附注分开，再用更早的主答或摘要输入逐行比对。'
         : '只核对文件位置。定位信息没有附上该行内容。'),
+      proof.attachment && proof.full ? p('移除本段附注，在同次请求各消息正文中查找完全相同的原行。'
+        + '另见同文不证明出处相同，未见同文也可能有转述。工具参数、推理字段和返回不参与。') : null,
       ...proof.items.map(item => {
         const cite = item.mention;
         return line('物理行 ' + item.line,
@@ -924,6 +926,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           item.query ? row('触发', link(item.query),
             item.trigger ? (item.trigger.state === 'absent' ? tag('列表缺触发行', 'amber')
               : tag((item.trigger.state === 'excerpt' ? '同带原行 ' : '同列位置 ') + item.trigger.line)) : null) : null),
+          proof.attachment && proof.full ? (item.sameText === null ? tag('其余正文未见同文')
+            : item.sameText ? btn('同文在消息 ' + (item.sameText.position + 1), () => {
+              const v = item.sameText;
+              if (!showOriginal('m' + (v.position + 1), v.at, v.chars)) {
+                $('boundary').textContent += '　同文位置不可用或有多个候选。';
+              }
+            }, 'link') : tag('同文未核对')) : null,
           cite ? row(cite.reasoning != null ? tag('推理 +' + cite.reasoning) : null,
             cite.text != null ? tag('答复 +' + cite.text) : null,
             ...cite.arguments.map((at, i) => at != null ? tag('工具槽 ' + i + ' +' + at) : null),
@@ -1482,9 +1491,15 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           ]),
           p('只比当前区间内可核对的附注。须在同一轮运行、相同传输类型下，原件回执位置、行号、顺序和附注全文都相同。'
            + '按附注文本的 UTF-8 字节计，含提示语。重复不代表可以安全删除，也不等于计费用量。'),
+          v.copies.lines ? p('重复附注中的 ' + fmt(v.copies.lines) + ' 行原文已核对 ' + fmt(v.copies.checked)
+            + ' 行，其中 ' + fmt(v.copies.absent) + ' 行在该次请求的其余正文未见同文。'
+            + '逐条查看后一次请求的原行可定位同文。只查消息正文，排除本段附注、工具参数和推理。'
+            + '未核对的行不算缺失，同文可能出自转述。') : null,
           v.repeats.length ? details('逐次核对重复附注',
             ...v.repeats.map(x => row(qLink(x.from), '→', qLink(x.to), tag(x.full ? '原行' : '位置'),
-              x.moved ? tag('换了工具回执') : null, bytes(x.bytes)))) : null,
+              x.moved ? tag('换了工具回执') : null, bytes(x.bytes),
+              x.copies ? tag('其余正文未见同文 ' + x.copies.absent + ' / ' + x.copies.checked
+                + (x.copies.lines > x.copies.checked ? '，另有 ' + (x.copies.lines - x.copies.checked) + ' 行未核对' : '')) : null))) : null,
           v.gaps.length ? details('哪些附注缺少触发行',
             ...v.gaps.map(g => row(qLink(g.q), tag('匹配 ' + fmt(g.missing) + ' 处','amber')))) : null,
           evidence.incomplete ? p('存在缺少证据或未核销的请求，未计入这些数字。') : null));

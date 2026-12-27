@@ -37,6 +37,35 @@ export function localSourceEvidence(rows, report, current) {
     };
     let work = 24 * 1024 * 1024;
     const spend = n => { if ((work -= n) < 0) throw Error('work'); };
+    // Compare a verified physical line with the remaining message bodies
+    // in this request, without joining messages. Independent budget so a
+    // large search cannot turn good delivery evidence into a missing proof.
+    let searchLeft = 64 * 1024 * 1024;
+    function checkCopies(messages, carrier, start, lines, items) {
+      if (!searchLeft || !lines.length || lines.length !== items.length) return;
+      const bodies = [];
+      let size = 0;
+      for (const [i,m] of messages.entries()) {
+        if (m.role === 'assistant' && m.content == null) { bodies.push(''); size++; continue; }
+        if (typeof m.content !== 'string') return;
+        const text = i === carrier ? m.content.slice(0,start) : m.content;
+        bodies.push(text);
+        size += text.length + 1;
+      }
+      if (lines.some(text => !text.length || text.length > 512 || /[\ud800-\udfff]/u.test(text))) return;
+      const cost = size * lines.length;
+      if (cost > searchLeft) return;
+      searchLeft -= cost;
+      for (const [i,text] of lines.entries()) {
+        items[i].sameText = null;
+        for (const [position,body] of bodies.entries()) {
+          const at = body.indexOf(text);
+          if (at < 0) continue;
+          items[i].sameText = { position, at, chars:text.length };
+          break;
+        }
+      }
+    }
     function remember(seq, n, text, target = copies) {
       if (!seq || typeof text !== 'string' || text.length > 200_000) return;
       const row = events.get(seq);
@@ -149,6 +178,7 @@ export function localSourceEvidence(rows, report, current) {
           || typeof end.content !== 'string' || typeof end.reasoning_content !== 'string')) return;
       const out = { q: b.q, seq: b.seq, wire: q.wire, end: point.end, replay: point.replay,
         boundary: point.boundary, position: slot.position, full, items: [], ...(unconfirmed ? { unconfirmed } : {}) };
+      const excerpts = [];
       for (const [i,h] of ev.items.entries()) {
         const value = JSON.parse(parts[i]);
         if (!Array.isArray(value) || value.length !== (full ? 3 : 2) || typeof value[0] !== 'string'
@@ -168,6 +198,7 @@ export function localSourceEvidence(rows, report, current) {
             || h.range[0] + text.length !== h.range[1] || !number(h.termStart,text.length)
             || !valid(h.termChars) || h.termChars < 3 || h.termChars > 64 || h.termStart + h.termChars > text.length) continue;
         item.lineMatches = true;
+        if (full) excerpts.push(text);
         if (!query || query.n > q.q || !valid(h.queryStart) || from.runId !== q.run || from.traceSeq >= b.seq) continue;
         const token = text.slice(h.termStart,h.termStart + h.termChars);
         if (query.text.slice(h.queryStart,h.queryStart + h.termChars) !== token) continue;
@@ -211,6 +242,7 @@ export function localSourceEvidence(rows, report, current) {
       // runs, kinds of transport or source versions with different receipts.
       if (!unconfirmed && q.run && out.items.every(x => x.lineMatches && x.queryMatches)
           && JSON.stringify(ev) === JSON.stringify(f.readEvidence)) {
+        if (full) checkCopies(get(b.q), slot.position, ev.anchor.start, excerpts, out.items);
         const identity = JSON.stringify([q.run, point.boundary, point.replay, full,
           out.items.map(item => [item.source, item.line]), info]);
         if (!attachments.has(identity)) attachments.set(identity, attachments.size + 1);
@@ -243,7 +275,7 @@ export function localEvidenceReuse(proof, records) {
   const selected = new Map(records.map(p => [p.q,p]));
   if (selected.size !== records.length) return null;
   const out = { count:0, matches:0, lines:0, locations:0, missing:0, bytes:0, repeatedBytes:0,
-    moved:0, repeats:[], gaps:[] };
+    moved:0, repeats:[], gaps:[], copies:{ lines:0, checked:0, absent:0 } };
   const last = new Map();
   let previous = 0;
   for (const r of proof.requests) {
@@ -265,7 +297,17 @@ export function localEvidenceReuse(proof, records) {
     }
     if (prior) {
       const moved = r.full && a.carrier !== prior.attachment.carrier;
-      out.repeats.push({ from:prior.q, to:r.q, moved, full:r.full, bytes:a.bytes });
+      const pair = { from:prior.q, to:r.q, moved, full:r.full, bytes:a.bytes };
+      if (r.full) {
+        const lines = r.items.length;
+        const checked = r.items.filter(i => i.sameText !== undefined).length;
+        const absent = r.items.filter(i => i.sameText === null).length;
+        pair.copies = { lines, checked, absent };
+        out.copies.lines += lines;
+        out.copies.checked += checked;
+        out.copies.absent += absent;
+      }
+      out.repeats.push(pair);
       out.moved += Number(moved);
       out.repeatedBytes += a.bytes;
     }
