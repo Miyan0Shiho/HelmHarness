@@ -2,7 +2,10 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isNativeError } from 'node:util/types';
 import { dirname, join, resolve } from 'node:path';
-import { DEEPSEEK_MODELS, findDeepSeekModelSpec, type TraceBundle, type TraceQuery } from '@helmharness/contracts';
+import {
+  ApprovalResolutionBodySchema, DEEPSEEK_MODELS, UpdateSessionPermissionBodySchema,
+  findDeepSeekModelSpec, type TraceBundle, type TraceQuery,
+} from '@helmharness/contracts';
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
   linkJournal, type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
@@ -1277,30 +1280,38 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         await entry.runtime.cancel(run.runId);
       });
     },
-    async approve(input) {
+    async approve({ approvalId, ...raw }) {
       ensureOpen();
-      const approval = (await store.listPendingApprovals()).find(item => item.approvalId === input.approvalId);
+      const input = ApprovalResolutionBodySchema.parse(raw);
+      const approval = (await store.listPendingApprovals()).find(item => item.approvalId === approvalId);
       if (approval === undefined) throw new ServiceFailure('APPROVAL_NOT_FOUND', 'Approval is no longer pending.', 409);
       const entry = entries.get(approval.sessionId);
       if (entry === undefined) throw new ServiceFailure('APPROVAL_NOT_OWNED', 'Approval expired after restart.', 409);
-      if (input.decision === 'approve_session' || input.decision === 'approve_rule') {
-        const pattern = input.rulePattern ?? suggestRulePattern(approval.toolName, approval.input);
-        permissions.addRule(approval.sessionId, {
+      // Validate the complete rule before consuming the pending approval. Only
+      // the winning decision may publish it, after the runtime's policy recheck.
+      const remember = input.decision === 'approve_session' || input.decision === 'approve_rule';
+      const rule = remember
+        ? UpdateSessionPermissionBodySchema.shape.addRule.unwrap().parse({
           effect: 'allow',
           tool: approval.toolName,
-          ...(pattern ? { pattern } : {}),
+          pattern: input.rulePattern ?? suggestRulePattern(approval.toolName, approval.input),
           scope: input.decision === 'approve_rule' ? 'persistent' : 'session',
-        });
-      }
+        })
+        : null;
       diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
         control: 'approval', stage: 'submitted', action: input.decision,
-        approval: e.ref(input.approvalId), call: e.ref(approval.toolCallId),
-        ruleGranted: input.decision === 'approve_rule' || input.decision === 'approve_session',
+        approval: e.ref(approvalId), call: e.ref(approval.toolCallId), ruleRequested: remember,
       }));
       await entry.runtime.resolveApproval({
-        approvalId: input.approvalId,
+        approvalId,
         decision: input.decision === 'deny' ? 'deny' : 'approve',
         ...(input.reason === undefined ? {} : { reason: input.reason }),
+      }, rule === null ? undefined : () => {
+        permissions.addRule(approval.sessionId, rule);
+        diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
+          control: 'approval', stage: 'granted', action: input.decision,
+          approval: e.ref(approvalId), call: e.ref(approval.toolCallId), ruleGranted: true,
+        }));
       });
     },
     async compact(input) {

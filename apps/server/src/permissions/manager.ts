@@ -305,6 +305,10 @@ export class PermissionManager {
         input: ctx.input,
         definitionRequiresApproval: ctx.definitionRequiresApproval,
       }, diagnostics ? { port: diagnostics, runId: ctx.runId, toolCallId: ctx.toolCallId } : undefined),
+      recheck: ctx => this.evaluate({
+        sessionId, toolName: ctx.toolName, input: ctx.input,
+        definitionRequiresApproval: ctx.definitionRequiresApproval,
+      }),
     };
   }
 }

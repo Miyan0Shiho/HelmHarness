@@ -73,6 +73,85 @@ function fileCall(id: string, name: string, path: string): ToolCall {
   return { id, name, argumentsJson: JSON.stringify(args) };
 }
 
+async function pendingWrite() {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [fileCall('pending', 'write_file', 'out.txt')]), response('Checked.'));
+    await f.service.submit({ sessionId, requestId: 'decide', text: 'Write the file.' });
+    const view = await until(f.service, sessionId, v => v.approvals.length === 1, 5000);
+    const approvalId = view.approvals[0]!.approvalId;
+    const done = () => until(f.service, sessionId, v => v.activity.kind === 'idle', 5000);
+    const policy = () => f.service.getPermissions({ sessionId });
+    return { ...f, approvalId, sessionId, done, policy, path: join(f.directory, 'out.txt') };
+  } catch (error) {
+    await f.close();
+    throw error;
+  }
+}
+
+for (const decision of ['approve_session', 'approve_rule'] as const) {
+  test('service losing ' + decision + ' cannot grant a rule after a racing denial', async t => {
+    const f = await pendingWrite();
+    t.after(() => f.close());
+    const { service, approvalId } = f;
+    const before = await f.policy();
+    const [denied, grant] = await Promise.allSettled([
+      service.approve({ approvalId, decision: 'deny' }),
+      service.approve({ approvalId, decision }),
+    ]);
+    assert.equal(denied.status, 'fulfilled');
+    assert.equal(grant.status, 'rejected');
+    await f.done();
+    assert.equal(existsSync(f.path), false);
+    assert.deepEqual(await f.policy(), before);
+    assert.equal(existsSync(join(f.dataDir, 'permissions-v1.json')), false);
+  });
+}
+
+test('service invalid rule requests leave approval available for a valid decision', async t => {
+  const f = await pendingWrite();
+  t.after(() => f.close());
+  const { service, approvalId, sessionId } = f;
+  const before = await f.policy();
+  await assert.rejects(service.approve({ approvalId, decision: 'approve_rule', rulePattern: 'p'.repeat(513) }));
+  assert.equal((await service.getSession({ sessionId })).approvals[0]?.approvalId, approvalId);
+  assert.deepEqual(await f.policy(), before);
+  await service.approve({ approvalId, decision: 'approve_session', rulePattern: 'out.txt' });
+  await f.done();
+  assert.equal(readFileSync(f.path, 'utf8'), 'saved');
+  assert.equal((await f.policy()).sessionRules[0]?.pattern, 'out.txt');
+});
+
+for (const revoke of ['plan', 'deny'] as const) {
+  test('service rechecks ' + revoke + ' before granting a rule for a pending approval', async t => {
+    const f = await pendingWrite();
+    t.after(() => f.close());
+    const { sessionId, approvalId, service } = f;
+    const current = await service.updatePermissions(revoke === 'plan'
+      ? { sessionId, mode: 'plan' }
+      : { sessionId, addRule: { effect: 'deny', scope: 'session', tool: 'write_file' } });
+    await assert.rejects(service.approve({ approvalId, decision: 'approve_rule' }));
+    const final = await f.done();
+    assert.ok(final.messages.some(m => m.role === 'tool' && m.toolCallId === 'pending' && m.isError));
+    assert.equal(existsSync(f.path), false);
+    assert.deepEqual(await f.policy(), current);
+  });
+}
+
+test('service rule publication failure closes the approval without executing the tool', async t => {
+  const f = await pendingWrite();
+  t.after(() => f.close());
+  const before = await f.policy();
+  mkdirSync(join(f.dataDir, 'permissions-v1.json'));
+  await assert.rejects(f.service.approve({ approvalId: f.approvalId, decision: 'approve_rule' }));
+  const final = await f.done();
+  assert.deepEqual(final.approvals, []);
+  assert.ok(final.messages.some(m => m.role === 'tool' && m.toolCallId === 'pending' && m.isError));
+  assert.equal(existsSync(f.path), false);
+  assert.deepEqual(await f.policy(), before);
+});
+
 test('service file grants publish only the snapshot, reject other routes and retain write approval', async () => {
   const read = [...Array.from({ length: 120 }, (_, i) => 'catalog/page-' + i + '.csv'), 'input.csv'];
   const fileGrants = { read: [...read], write: ['out.txt'] };
