@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { classifyToolName } from './tools.ts';
 
 /**
  * Four-tier session permission modes:
@@ -64,3 +65,49 @@ export const UpdateSessionPermissionBodySchema = z.object({
   removeRuleId: z.string().min(1).max(128).optional(),
 }).strict();
 export type UpdateSessionPermissionBody = z.infer<typeof UpdateSessionPermissionBodySchema>;
+
+export type ApprovalRuleScope =
+  | { kind: 'tool' }
+  | { kind: 'command' | 'pattern'; pattern: string }
+  | { kind: 'unsupported' };
+
+/** Shared by the preview and host policy. No shell expansion or command execution. */
+export function permissionTarget(toolName: string, input: unknown): string {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return '';
+  const record = input as Record<string, unknown>;
+  if (toolName === 'shell' || toolName === 'task_start') {
+    return typeof record.command === 'string' ? record.command.trim() : '';
+  }
+  for (const key of ['path', 'filePath', 'outputPath', 'texPath', 'url', 'query']) {
+    const value = record[key];
+    if (typeof value === 'string') return value;
+  }
+  return '';
+}
+
+/** Prefix rules apply only to simple commands. Ambiguous forms need individual review. */
+export function isSimplePermissionCommand(command: string): boolean {
+  return command.length > 0 && !/[<>|;&`$()\\\r\n\0]/u.test(command);
+}
+
+const multiVerbPrograms = new Set(['git', 'pnpm', 'npm', 'cargo', 'python3', 'python', 'go']);
+
+export function getApprovalRuleScope(toolName: string, input: unknown): ApprovalRuleScope {
+  if (!toolName || toolName.length > 128 || /[*?]/u.test(toolName)) return { kind: 'unsupported' };
+  const target = permissionTarget(toolName, input);
+  if (toolName === 'shell' || toolName === 'task_start') {
+    if (!isSimplePermissionCommand(target)) return { kind: 'unsupported' };
+    const [program, action] = target.split(/[ \t]+/u, 2);
+    if (!program || !/^[a-zA-Z0-9_.+-]+$/u.test(program)) return { kind: 'unsupported' };
+    let pattern = program;
+    if (multiVerbPrograms.has(program)) {
+      if (!action || !/^[a-zA-Z0-9_.][a-zA-Z0-9_.:/-]*$/u.test(action)) return { kind: 'unsupported' };
+      pattern += ' ' + action;
+    }
+    return pattern.length <= 512 ? { kind: 'command', pattern } : { kind: 'unsupported' };
+  }
+  const { category } = classifyToolName(toolName);
+  if (category === 'write' || category === 'web' || !target) return { kind: 'tool' };
+  if (target.length > 512 || /[*?]/u.test(target) || target.trim() !== target) return { kind: 'unsupported' };
+  return { kind: 'pattern', pattern: target };
+}
