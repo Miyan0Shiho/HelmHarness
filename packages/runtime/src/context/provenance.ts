@@ -116,6 +116,7 @@ export function noteBudget(
       } } : {}),
       ...(recall ? { readEvidence: {
         state: recall.state, tokens: recall.tokens, room: recall.room, omitted: recall.omitted,
+        ...(recall.scan ? { scan: { ...recall.scan } } : {}),
         ...(recall.narrowed ? { narrowed: { ...recall.narrowed } } : {}),
         ...(recall.extraUserGroup ? { extraUserGroup: { ...recall.extraUserGroup } } : {}),
         ...(recall.skipped ? { skipped: recall.skipped.map(({ user, ...counts }) =>
@@ -131,6 +132,7 @@ export function noteBudget(
       ...(confirmed ? { writeReceipts: { state: confirmed.state, pairs: confirmed.pairs.map(pair => [...pair]),
         tokens: confirmed.tokens, ...(confirmed.guide ? { guide: e.ref(confirmed.guide) } : {}) } } : {}),
       ...(priorReads ? { readHistory: { state: priorReads.state, positions: [...priorReads.positions],
+        ...(priorReads.scan ? { scan: { ...priorReads.scan } } : {}),
         tokens: priorReads.tokens, ...(priorReads.guide ? { guide: e.ref(priorReads.guide) } : {}) } } : {}),
       ...(reminder ? { closingReminder: { state: reminder.state, tokens: reminder.tokens,
         ...(reminder.message ? { guide: e.ref(reminder.message.content) } : {}) } } : {}),

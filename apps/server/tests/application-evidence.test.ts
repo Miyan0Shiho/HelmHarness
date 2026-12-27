@@ -105,6 +105,15 @@ for (const mode of ['granted', 'default', 'demo', 'other-session'] as const) {
       assert.equal(checked.some(s => s.path === source), active);
       assert.ok(messages(6).includes('Look up J83'));
       for (const i of [5, 6]) assert.ok(!messages(i).includes(source) && !messages(i).includes(marker));
+      const { events } = await application.service.exportTrace({ sessionId });
+      const budgets = events.filter(e => e.kind === 'context.budget');
+      assert.ok(budgets.length >= 6);
+      const projection = budgets.at(-1)!.fields['readEvidence'];
+      if (active) assert.partialDeepStrictEqual(projection, { scan: {
+        indexed: 2, invalid: 0, denied: 1, errors: 0, eligible: 1, candidates: 0,
+      } });
+      else assert.ok(budgets.every(e => !JSON.stringify(e.fields['readEvidence'] ?? {}).includes('"scan"')));
+      assert.doesNotMatch(JSON.stringify(events), /original\.tsv|J83 suspended|Look up J83/);
     } finally { await application.close(); }
   });
 }

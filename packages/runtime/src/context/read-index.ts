@@ -28,6 +28,12 @@ interface Stamp extends EvidenceSource {
   readonly receipt: string;
 }
 
+/** Aggregate outcomes only. Never identify a refused path, digest or exception. */
+export type EvidenceScan =
+  | { readonly limit: 'history' | 'identifiers' | 'content' }
+  | { readonly indexed: number; readonly invalid: number; readonly denied: number; readonly errors: number;
+      readonly eligible: number };
+
 export interface SourceText {
   readonly path: string;
   readonly position: number;
@@ -119,12 +125,20 @@ export class ReadIndex {
   }
 
   available(sessionId: string, history: readonly HistoryMessage[], authorize: ReadEvidence['authorize']): SourceText[] {
-    if (!this.belongsTo(sessionId) || history.length > 8192 || !this.#sources.size) return [];
+    return this.inspect(sessionId, history, authorize).sources;
+  }
+
+  inspect(sessionId: string, history: readonly HistoryMessage[], authorize: ReadEvidence['authorize']):
+    { sources: SourceText[]; scan?: EvidenceScan } {
+    if (!this.belongsTo(sessionId)) return { sources: [] };
+    if (history.length > 8192) return { sources: [], scan: { limit: 'history' } };
+    const scan = { indexed: this.#sources.size, invalid: 0, denied: 0, errors: 0, eligible: 0 };
+    if (!scan.indexed) return { sources: [], scan };
     const calls = new Set<string>(), receipts = new Set<string>(), duplicates = new Set<string>();
     for (const m of history) {
       if (m.role === 'assistant') for (const c of m.toolCalls) unique(calls, duplicates, c.id);
       if (m.role === 'tool') unique(receipts, duplicates, m.toolCallId);
-      if (calls.size > 8192 || receipts.size > 8192) return [];
+      if (calls.size > 8192 || receipts.size > 8192) return { sources: [], scan: { limit: 'identifiers' } };
     }
     const sources: SourceText[] = [];
     let size = 0;
@@ -133,14 +147,18 @@ export class ReadIndex {
       const r = history[position];
       if (r?.role !== 'tool' || r.toolCallId !== stamp.id || r.isError || r.contentBlocks?.length
         || r.structuredContent !== undefined || r.content.length > maxBytes + 256
-        || !closed(history, stamp, duplicates) || hash(r.content) !== stamp.receipt) continue;
+        || !closed(history, stamp, duplicates) || hash(r.content) !== stamp.receipt) {
+        scan.invalid++;
+        continue;
+      }
       try {
-        if (authorize({ sessionId, path, sha256 }) !== true) continue;
-      } catch { continue; }
+        if (authorize({ sessionId, path, sha256 }) !== true) { scan.denied++; continue; }
+      } catch { scan.errors++; continue; }
       size += r.content.length;
-      if (size > 512 * 1024) return [];
+      if (size > 512 * 1024) return { sources: [], scan: { limit: 'content' } };
       sources.push({ path, position, proposal, bodyAt, body: r.content.slice(bodyAt) });
     }
-    return sources;
+    scan.eligible = sources.length;
+    return { sources, scan };
   }
 }

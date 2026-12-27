@@ -59,6 +59,8 @@ for (const [cap, state] of [[3, 'locations'], [4, 'lines']]) {
     const { report, data, rows } = await exercise(t, 'recover', cap === 3 ? 'Look up W-712.' : undefined, false, cap);
     const b = report.budgets.at(-1), q = report.requests.at(-1), turn = q.tries[0];
     assert.equal(b.readEvidence.state, state);
+    const eligible = cap - 2;
+    assert.deepEqual(b.readEvidence.scan, { indexed:eligible, invalid:0, denied:0, errors:0, eligible, candidates:1 });
     const check = (r = report, raw = rows, events = data.events) => localSourceEvidence(raw, r, events);
     const proof = check();
     assert.deepEqual(proof.requests, []);

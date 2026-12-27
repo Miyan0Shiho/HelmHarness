@@ -97,6 +97,10 @@ for (const closing of [false,true]) {
     }
     assert.deepEqual(plan.positions,[4]);
     assert.equal(plan.state,'included');
+    assert.equal(plan.scan.candidates,1);
+    assert.equal(plan.scan.eligible,1);
+    assert.equal(plan.scan.indexed,plan.scan.eligible+plan.scan.denied);
+    assert.doesNotMatch(JSON.stringify(plan.scan),/input\.md|observed\.md/);
     assert(origin && origin.source === b.seq && origin.role === 'system');
     assert.equal(final.tools,undefined);
     const note = final.messages[origin.position].content;

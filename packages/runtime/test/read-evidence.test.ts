@@ -42,6 +42,60 @@ function create() {
   return { index, known, history, user, append, input };
 }
 
+describe('source checks before matching or a closed handoff', () => {
+  it('counts invalid receipts, denials and exceptions once, without copying their labels or error text', () => {
+    const w = create();
+    const bad = w.append('bad.csv', 'X47 changed');
+    w.history[2] = { ...bad, content: bad.content + '!' };
+    w.append('denied.txt', 'X47 no longer allowed');
+    w.append('failure.md', 'X47 cause unknown');
+    w.append('valid.md', 'unrelated');
+    const start = w.user('X47');
+    const calls: string[] = [];
+    const evidence = { index: w.index, authorize: ({ path }: EvidenceSource) => {
+      calls.push(path);
+      if (path === 'failure.md') throw Error('DO-NOT-SAVE');
+      return path === 'valid.md';
+    } };
+    const input = w.input(start, { evidence });
+    const normal = recallEvidence(input)!;
+    expect(normal).toMatchObject({ state: 'no_match', items: [], scan: {
+      indexed: 4, invalid: 1, denied: 1, errors: 1, eligible: 1, candidates: 0,
+    } });
+    expect(calls).toEqual(['denied.txt','failure.md','valid.md']);
+    const handoff = closingReadHistory({ ...input, start: 0, history: w.history.slice(0, start) })!;
+    expect(handoff).toMatchObject({ state: 'included', positions: [8], scan: { ...normal.scan, candidates: 1 } });
+    expect(JSON.stringify({ normal, handoff })).not.toMatch(/bad\.csv|failure|denied\.txt|X47|DO-NOT-SAVE/);
+    expect(recallEvidence({ ...input, blocked: true })?.scan).toBeUndefined();
+    expect(recallEvidence({ ...input, sessionId: 'other' })?.scan).toBeUndefined();
+    expect(recallEvidence({ ...input, evidence: undefined })).toBeUndefined();
+    expect(calls).toHaveLength(6);
+  });
+
+  it('distinguishes an empty index and a scan limit from no literal match', () => {
+    const w = create();
+    w.append('skipped.txt','X47',{ approved:false });
+    const start = w.user('X47');
+    const input = w.input(start);
+    expect(recallEvidence(input)?.scan).toEqual({
+      indexed: 0, invalid: 0, denied: 0, errors: 0, eligible: 0, candidates: 0,
+    });
+    expect(recallEvidence({ ...input, history: [...w.history, ...Array(8192).fill(w.history[1])] })?.scan)
+      .toEqual({ limit:'history', candidates:0 });
+    const big = create();
+    const text = ('X47' + 'a'.repeat(60) + '\n').repeat(1024);
+    for (let n=0; n<9; n++) big.append('file-' + n, text);
+    const overflow = big.input(big.user('X47'));
+    expect(recallEvidence(overflow)).toMatchObject({ scan:{ limit:'content', candidates:0 }, items:[] });
+    expect(big.index.available('original',big.history,overflow.evidence!.authorize)).toEqual([]);
+    const many = create();
+    many.append('file','X47');
+    many.history.push({ role:'assistant', content:'', reasoning:'', finishReason:'tool_calls',
+      toolCalls:Array.from({length:8192},(_,i)=>toolCall('many-' + i,'read_file',{path:'file'})) });
+    expect(recallEvidence(many.input(many.user('X47')))?.scan).toEqual({ limit:'identifiers', candidates:0 });
+  });
+});
+
 describe('verified whole reads in a tool-free handoff', () => {
   it('lists only hidden whole-file reads under this request and grants, without file content', () => {
     const w = create();
@@ -60,11 +114,16 @@ describe('verified whole reads in a tool-free handoff', () => {
     expect(JSON.stringify(w.history)).toEqual(before);
     expect(notice.tokens).toBeGreaterThan(0);
     expect(closingReadHistory({ ...v, room:notice.tokens + 31 })?.positions).toEqual([9]);
-    expect(closingReadHistory({ ...v, room:32 })).toEqual({ state:'no_room', tokens:0, positions:[] });
+    expect(closingReadHistory({ ...v, room:32 })).toMatchObject({
+      state:'no_room', tokens:0, positions:[], scan:{ candidates:2 },
+    });
     expect(closingReadHistory({ ...v, blocked:true })).toBeUndefined();
-    expect(closingReadHistory({ ...v, visible:5 })).toBeUndefined();
+    expect(closingReadHistory({ ...v, visible:5 })).toMatchObject({
+      state:'no_match', tokens:0, positions:[], scan:{ candidates:0 },
+    });
     expect(closingReadHistory({ ...v, evidence:{ ...v.evidence!, handoffReads:false } })).toBeUndefined();
-    expect(closingReadHistory({ ...v, evidence:{ ...v.evidence!, authorize:() => { throw Error(); } } })).toBeUndefined();
+    expect(closingReadHistory({ ...v, evidence:{ ...v.evidence!, authorize:() => { throw Error(); } } }))
+      .toMatchObject({ state:'no_match', tokens:0, positions:[], scan:{ errors:4, eligible:0 } });
     w.known.delete('alpha.csv');
     expect(closingReadHistory(v)?.positions).toEqual([9]);
     w.user('Stop');
@@ -84,7 +143,13 @@ describe('verified whole reads in a tool-free handoff', () => {
       if (what === 'malformed') w.history[0] = m;
       if (what === 'other') Object.assign(input,{sessionId:'different'});
       if (what === 'revoked') w.known.clear();
-      expect(closingReadHistory(input),what).toBeUndefined();
+      const decision = closingReadHistory(input);
+      if (what === 'malformed' || what === 'other') expect(decision,what).toBeUndefined();
+      else {
+        expect(decision,what).toMatchObject({ state:'no_match', tokens:0, positions:[] });
+        expect(decision?.guide,what).toBeUndefined();
+        expect(JSON.stringify(decision),what).not.toMatch(/one\.txt|visible once/);
+      }
     }
   });
 
@@ -96,6 +161,7 @@ describe('verified whole reads in a tool-free handoff', () => {
     expect(notice.tokens).toBeLessThanOrEqual(384);
     expect(notice.positions.length).toBeGreaterThan(0);
     expect(notice.positions.length).toBeLessThanOrEqual(32);
+    expect(notice.scan?.candidates).toBe(80);
     expect(notice.positions[0]).toBe(160);
     const paths = JSON.parse(notice.guide!.slice(notice.guide!.indexOf('[')));
     expect(paths).toHaveLength(notice.positions.length);

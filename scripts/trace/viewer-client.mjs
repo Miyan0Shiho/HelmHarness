@@ -831,6 +831,31 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
     }
     return checkedSources;
   }
+  function scanView(v, handoff = false) {
+    const s = v.scan;
+    if (s == null) return null;
+    const invalid = () => p('来源计数不一致，无法核对本次筛选。');
+    if (typeof s !== 'object' || Array.isArray(s)) return invalid();
+    const n = (handoff ? v.positions : v.items)?.length ?? 0;
+    const count = x => Number.isSafeInteger(x) && x >= 0;
+    if (!count(n) || !count(s.candidates)) return invalid();
+    if ('limit' in s) {
+      const label = new Map([['history','历史消息'],['identifiers','工具标识'],['content','获准回执总长度']]).get(s.limit);
+      return label && !n && !s.candidates && Object.keys(s).length === 2
+        ? p(label + '超过核对上限，本次未使用索引。') : invalid();
+    }
+    if (![s.indexed,s.invalid,s.denied,s.errors,s.eligible].every(count) || s.indexed > 256
+        || s.invalid + s.denied + s.errors + s.eligible !== s.indexed
+        || (!s.eligible && s.candidates) || (n && !s.candidates)
+        || (handoff ? s.candidates > s.eligible || n > s.candidates
+          : s.candidates > 640 || !count(v.omitted) || v.omitted > s.candidates)) return invalid();
+    if (!s.indexed) return p('当前索引中没有完整来源记录。仅凭这一点不能推断此前没有读过。');
+    return row('索引 ' + s.indexed + ' 份，本次可用 ' + s.eligible + ' 份',
+      s.invalid ? tag('回执未通过 ' + s.invalid + ' 份','amber') : null,
+      s.denied ? tag('授权未通过 ' + s.denied + ' 份','amber') : null,
+      s.errors ? tag('授权检查异常 ' + s.errors + ' 份','amber') : null,
+      handoff ? '本轮已隐藏的完整读取 ' + s.candidates + ' 份' : '形成 ' + s.candidates + ' 个匹配组');
+  }
   function skipView(v, q) {
     if (v.skipped == null) return null;
     const reasons = new Map([
@@ -883,6 +908,8 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
       slot ? tag('投影第 ' + (slot.position + 1) + ' 条消息') : null,
       v.narrowed ? p('候选超限，收窄 ' + fmt(v.narrowed.groups) + ' 组，移除 ' + fmt(v.narrowed.implicitTerms)
         + ' 个从文件自动扩展的不含数字的词。保留用户词和含数字标识，重新按整组筛选。') : null));
+    const scan = scanView(v);
+    if (scan) head.append(scan);
     const skipped = skipView(v, q);
     if (skipped) head.append(skipped);
     if (!matches || !frame.local || !privateChecks?.evidence) return head;
@@ -985,11 +1012,13 @@ export function mount(frame, analyse, matchLocal, traceLiteral, scanIds, history
           if (!notice) return null;
           const found = q.inputs.find(m => m.kind === kind && m.source === b.seq);
           return line(tr(kind),row(tag(found ? '消息 ' + (found.position + 1) + ' 与记录一致' :
-            notice.state === 'no_room' ? '空间不足' : '未核对',found ? '' : 'amber'),
+            notice.state === 'no_room' ? '空间不足' :
+              kind === 'read_history_guide' && notice.state === 'no_match' ? '没有符合条件的读取' : '未核对',found ? '' : 'amber'),
             fmt(notice.tokens) + ' 个估算 Token',
             kind === 'read_history_guide' && Array.isArray(notice.positions) ? tag(notice.positions.length + ' 条原读回执') : null,
             frame.local && ['write_receipt_guide','read_history_guide'].includes(kind) && privateChecks?.writes
-              ? btn('交付核验', () => go('w', 7), 'link') : null));
+              ? btn('交付核验', () => go('w', 7), 'link') : null),
+            kind === 'read_history_guide' ? scanView(notice, true) : null);
         }),
         evidenceView(b, q),
         b.readProgress ? line('上一组读取', row(

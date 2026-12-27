@@ -141,6 +141,8 @@ try {
   await open('at'+(end-1)+'-q'+last.q);
   assert.equal(await focus.getByText('其余正文未见同文',{exact:true}).count(),0);
   await open('at'+end+'-q'+last.q);
+  assert.match(await focus.innerText(), /索引 \d+ 份，本次可用 \d+ 份/);
+  assert.match(await focus.innerText(), /形成 [1-9]\d* 个匹配组/);
   await focus.getByText(/^原行与检索来源 · 已核对/).first().click();
   assert.equal(await focus.getByText('其余正文未见同文',{exact:true}).count(),1);
   await focus.getByRole('button',{name:'同文在消息 '+(pos+1),exact:true}).click();
@@ -149,6 +151,23 @@ try {
   assert.equal(await mark.textContent(),revised);
   await client.setViewportSize({width:360,height:850});
   await highlight(pin,revised);
+  // Only the aggregate is displayed in a non-private trace. A damaged count
+  // must not be presented as a successful validation.
+  const standard = snapshot(readExport(join(task,'trace.json')).bundle, shared.through);
+  const change = standard.data.events.find(row => row.traceSeq === last.inputs.find(m => m.kind === 'supplemented_read').budget);
+  assert(change?.fields?.readEvidence?.scan);
+  const normalFile = join(root,'normal.html');
+  writeFileSync(normalFile,normalCopy,{flag:'wx',mode:0o600});
+  url = pathToFileURL(normalFile).href;
+  await open('q'+last.q);
+  assert.match(await focus.innerText(),/形成 [1-9]\d* 个匹配组/);
+  assert(!((await focus.innerText()).includes(revised)));
+  const altered = join(root,'inconsistent.html');
+  change.fields.readEvidence.scan.denied++;
+  writeFileSync(altered,page(standard),{flag:'wx',mode:0o600});
+  url = pathToFileURL(altered).href;
+  await open('q'+last.q);
+  assert.match(await focus.innerText(),/来源计数不一致/);
   assert.equal(tally.errors,0);
   assert.equal(tally.external,0);
   console.log(JSON.stringify(tally));

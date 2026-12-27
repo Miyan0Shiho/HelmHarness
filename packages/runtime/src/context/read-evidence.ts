@@ -1,6 +1,6 @@
 import type { HistoryMessage, ToolMessage } from '../domain/messages.js';
 import { estimateMessageTokens, estimateMessagesTokens, estimateTokens } from '../internal/estimate.js';
-import type { ReadEvidence, SourceText } from './read-index.js';
+import type { EvidenceScan, ReadEvidence, SourceText } from './read-index.js';
 
 interface Query {
   readonly term: string;
@@ -34,7 +34,11 @@ interface SkippedGroup {
   user?: { query: number; queryStart: number; termChars: number };
 }
 
+/** Match groups for an answer or hidden receipts for a handoff, before display limits. */
+type Scan = EvidenceScan & { readonly candidates: number };
+
 export interface Recall {
+  readonly scan?: Scan;
   readonly state: 'notice' | 'locations' | 'lines' | 'no_room' | 'no_match' | 'withheld';
   readonly tokens: number;
   readonly room: number;
@@ -63,7 +67,8 @@ export interface RecallInput {
 }
 
 export interface ReadHistoryNotice {
-  readonly state: 'included' | 'no_room';
+  readonly state: 'included' | 'no_room' | 'no_match';
+  readonly scan?: Scan;
   /** Verified hidden receipts, in label order. No plaintext or version references. */
   readonly positions: readonly number[];
   readonly tokens: number;
@@ -83,10 +88,12 @@ export function closingReadHistory(input: Pick<RecallInput,
       || !Number.isSafeInteger(visible) || visible <= start || visible > history.length
       || !Number.isFinite(room) || history.length > 8192
       || history.slice(start + 1).some(m => m.role === 'user')) return;
-  const sources = evidence.index.available(sessionId, history, evidence.authorize)
-    .filter(s => s.proposal > start && s.position < visible)
-    .sort((a,b) => b.position - a.position).slice(0,32);
-  if (!sources.length) return;
+  const { sources: eligible, scan } = evidence.index.inspect(sessionId, history, evidence.authorize);
+  if (!scan) return;
+  const hidden = eligible.filter(s => s.proposal > start && s.position < visible);
+  const counts = { ...scan, candidates: hidden.length };
+  if (!hidden.length) return { state: 'no_match', tokens: 0, positions: [], scan: counts };
+  const sources = hidden.sort((a,b) => b.position - a.position).slice(0,32);
   const intro = 'Verified read history for this user request. Before compaction, read_file returned each listed source in full. '
     + 'Distinguish an earlier read from what remains visible in the last step. '
     + 'This does not prove understanding, use, source precedence or current disk state. '
@@ -96,11 +103,11 @@ export function closingReadHistory(input: Pick<RecallInput,
     const guide = intro + JSON.stringify(sources.map(s => s.path));
     const tokens = estimateMessagesTokens([{ role: 'system', content: guide }]);
     if (tokens <= 384 && tokens + 32 <= room) {
-      return { state:'included', tokens, guide, positions:sources.map(s => s.position) };
+      return { state:'included', tokens, guide, positions:sources.map(s => s.position), scan: counts };
     }
     sources.pop();
   }
-  return { state:'no_room', tokens:0, positions:[] };
+  return { state:'no_room', tokens:0, positions:[], scan: counts };
 }
 
 // Exact, case-sensitive identifiers including versions, namespaced keys,
@@ -328,12 +335,15 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
   const request = history[start];
   if (request?.role !== 'user' || request.contentBlocks?.length || request.content.length > 8192 ||
       history.slice(start + 1).some(m => m.role === 'user')) return;
-  const sources = evidence ? evidence.index.available(sessionId, history, evidence.authorize) : [];
+  const inspection = evidence?.index.inspect(sessionId, history, evidence.authorize);
+  const sources = inspection?.sources ?? [];
   const { groups, ...selection } = sources.length
     ? matches(queries(request.content, start, sources, evidence?.phrases !== false, visible), sources, visible, start)
     : { groups: [] };
   const skipped: SkippedGroup[] = [];
-  const details = () => skipped.length ? { ...selection, skipped } : selection;
+  const details = () => ({ ...selection,
+    ...(inspection?.scan ? { scan: { ...inspection.scan, candidates: groups.length } } : {}),
+    ...(skipped.length ? { skipped } : {}) });
   const fallback = (omitted: number): Recall | undefined => {
     const note = warn && history.slice(Math.max(0, visible - 2048), visible).some(m => m.role === 'tool');
     if (!note && !evidence) return;
