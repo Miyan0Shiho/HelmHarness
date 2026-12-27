@@ -45,7 +45,7 @@ import {
   type CompactionConfig, type CompactionPlanSuccess,
 } from './context/compaction.js';
 import { readLocations } from './context/read-locations.js';
-import type { ReadEvidence } from './context/read-index.js';
+import type { ReadEvidence, ReadInspection } from './context/read-index.js';
 import { closingReadHistory, recallEvidence } from './context/read-evidence.js';
 import { recentReads } from './context/recent-reads.js';
 import { activeRequest, closingReminder, forFinalReport, type ActiveRequest } from './context/active-request.js';
@@ -1033,10 +1033,11 @@ export class AgentRuntime {
     // Preserve the ordinary compaction decision and its inputs. The guide
     // cannot start another summary or spend an extra answer step. Remeasure
     // the actual, tool-free projection without reusing a tool-call calibration.
+    let inspection: ReadInspection | undefined;
     const complete = (
       at: CompactionCheckpoint | null, request: ActiveRequest, measured: ContextBudget, unadjusted: ContextBudget,
       continuation: readonly ModelMessage[], recent?: ReturnType<typeof recentReads>,
-    ) => (): BudgetedCall => {
+    ): BudgetedCall => {
       const stage = at === checkpoint ? 'before' : 'after';
       const sample = !reportOnly && stage === 'before' ? correction : null;
       const context = reportOnly ? { ...settings, includeAllReasoning: false } : settings;
@@ -1054,7 +1055,7 @@ export class AgentRuntime {
       const progressCost = read?.guide ? guideCost(read.guide) : 0;
       const withReads = tools.some(t => t.name === 'read_file');
       const recall = this.contextEvidence !== 'off' && withReads && !reportOnly
-        ? recallEvidence({ sessionId: run.sessionId, history, start: requestStart, visible,
+        ? recallEvidence({ sessionId: run.sessionId, history, start: requestStart, visible, inspection,
           room: room - progressCost, available: measured.availableInputTokens,
           warn: stage === 'after' || run.currentStep === 0,
           blocked: run.stopRequested || this.hasPendingSteering(run) || !!run.steeringIds.size
@@ -1070,7 +1071,7 @@ export class AgentRuntime {
         ? progress?.writeNotice(visible, reportOnly, room - reserved) : undefined;
       const afterWrites = reserved + (confirmed?.tokens ?? 0);
       const priorReads = reportOnly && withReads && this.contextEvidence === 'recover'
-        ? closingReadHistory({ sessionId: run.sessionId, history, start: requestStart, visible,
+        ? closingReadHistory({ sessionId: run.sessionId, history, start: requestStart, visible, inspection,
           room: room - afterWrites, evidence: this.readEvidence,
           blocked: run.stopRequested || this.hasPendingSteering(run) || !!run.steeringIds.size
             || request.state !== 'retained' && request.state !== 'carried' })
@@ -1097,7 +1098,8 @@ export class AgentRuntime {
       messages.push(...actualTail);
       noteBudget(this.diagnostics, scope, stage, final, history, at, actualTail, context, sample,
         request, recent, read, recall, reminder, confirmed, priorReads);
-      const scoped = recall?.state === 'lines' || recall?.state === 'locations' || priorReads?.state === 'included';
+      const scoped = recall?.state === 'lines' || recall?.state === 'locations' || priorReads?.state === 'included'
+        || (recent?.state === 'carried' && this.readEvidence !== undefined);
       // The comparison key covers the stable projection (including hooks
       // and carried turns). Optional, fully measured material expires here.
       return { checkpoint: at, budget: final, raw: add(unadjusted), messages, scoped,
@@ -1112,8 +1114,7 @@ export class AgentRuntime {
       return complete(at, final, measured, measured, continuation, recent);
     };
     if (budget.inputTokens <= budget.availableInputTokens) {
-      if (reportOnly) return close(checkpoint, current);
-      return complete(checkpoint, current, budget, raw, current.messages);
+      return () => reportOnly ? close(checkpoint, current) : complete(checkpoint, current, budget, raw, current.messages);
     }
     noteBudget(this.diagnostics, scope, 'before', budget, history, checkpoint, tail, settings, correction, current);
 
@@ -1137,16 +1138,25 @@ export class AgentRuntime {
     );
     const resumed = currentAt(next.cutIndex);
     const base = this.measureContextBudget(history, next, tools, input, tailTokens, resumed.messages);
-    const recent = this.preserveRecentReads && resumed.state === 'carried' && tools.some(t => t.name === 'read_file')
-      ? recentReads(history, requestStart, next.cutIndex, base.availableInputTokens - base.inputTokens) : undefined;
-    if (reportOnly) return close(next, resumed, recent);
-    const continuation = recent?.state === 'carried'
-      ? [...resumed.messages, ...history.slice(recent.start, recent.end)] : resumed.messages;
-    // This continuation is never journalled and is deliberately excluded from
-    // subsequent steps. Include it in the calibration identity for that reason.
-    const after = continuation === resumed.messages ? base
-      : this.measureContextBudget(history, next, tools, input, tailTokens, continuation);
-    return complete(next, resumed, after, after, continuation, recent);
+    // Check host authority synchronously in the final projection, after all
+    // compaction and budget awaits. Withhold the entire group on any gap.
+    return () => {
+      const evidence = this.readEvidence;
+      const currentSources = evidence && (() => {
+        inspection = evidence.index.inspect(run.sessionId, history, evidence.authorize);
+        return inspection.sources;
+      });
+      const recent = this.preserveRecentReads && resumed.state === 'carried' && tools.some(t => t.name === 'read_file')
+        ? recentReads(history, requestStart, next.cutIndex, base.availableInputTokens - base.inputTokens, currentSources) : undefined;
+      if (reportOnly) return close(next, resumed, recent);
+      const continuation = recent?.state === 'carried'
+        ? [...resumed.messages, ...history.slice(recent.start, recent.end)] : resumed.messages;
+      // This continuation is never journalled and is deliberately excluded from
+      // subsequent steps. Include it in the calibration identity for that reason.
+      const after = continuation === resumed.messages ? base
+        : this.measureContextBudget(history, next, tools, input, tailTokens, continuation);
+      return complete(next, resumed, after, after, continuation, recent);
+    };
   }
 
   /** Zero unless the provider declares image input for the selected model. */
