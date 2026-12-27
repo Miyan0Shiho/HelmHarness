@@ -61,6 +61,8 @@ export interface SessionView {
   readonly messages: readonly HistoryMessage[];
   /** Aligned with messages; null when a legacy record has no verifiable run. */
   readonly messageRunIds: readonly (string | null)[];
+  /** Journal deltas from the active run after the last committed message, through lastSeq. */
+  readonly partialAssistant?: { readonly runId: string; readonly content: string; readonly reasoning: string };
   readonly checkpoint: CompactionCheckpoint | null;
   readonly approvals: readonly ApprovalRequest[];
   readonly activity: SessionActivity;

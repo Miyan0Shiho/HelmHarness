@@ -295,6 +295,31 @@ test('an applied steer cannot reappear as pending after a delayed acknowledgemen
   assert.equal(state().messages.at(-1)?.content, message.content);
 });
 
+test('reopening a run restores its visible prefix exactly once and ignores mismatched or inactive prefixes', async () => {
+  const activity = { kind: 'run', run };
+  const partialAssistant = { runId: run.runId, content: 'first', reasoning: 'thinking' };
+  const get = 'GET /api/sessions/A';
+  overrides.set(get, () => json({ ...snapshot('A', 4), activity, partialAssistant }));
+  await state().selectSession('A');
+  const source = sources.at(-1)!;
+  assert.ok(source.url.endsWith('after=4'));
+  assert.equal(state().streamingContent, 'first');
+  assert.equal(state().streamingReasoning, 'thinking');
+  source.record(4, { type: 'assistant.delta', channel: 'content', text: 'first' });
+  source.record(5, { type: 'assistant.delta', channel: 'content', text: ' next' });
+  paint();
+  assert.equal(state().streamingContent, 'first next');
+  await state().selectSession('B');
+  assert.equal(state().streamingContent, '');
+  overrides.set(get, () => json({ ...snapshot('A', 5), activity, partialAssistant: { ...partialAssistant, runId: 'old' } }));
+  await state().selectSession('A');
+  assert.equal(state().streamingContent, '');
+  await state().selectSession('B');
+  overrides.set(get, () => json({ ...snapshot('A', 6), partialAssistant }));
+  await state().selectSession('A');
+  assert.equal(state().streamingReasoning, '');
+});
+
 test('an HTTP snapshot ahead of buffered or replayed deltas must not skip the stream prefix', async () => {
   await state().selectSession('A');
   const stream = sources.at(-1)!;
