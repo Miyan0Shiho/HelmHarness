@@ -255,6 +255,7 @@ export interface SessionView {
   readonly session: SessionRecord;
   readonly lastSeq: number;
   readonly messages: readonly HistoryMessage[];
+  readonly messageRunIds?: readonly (string | null)[];
   readonly checkpoint: CompactionCheckpoint | null;
   readonly approvals: readonly ApprovalRequest[];
   readonly activity: SessionActivity;

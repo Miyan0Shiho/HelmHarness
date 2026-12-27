@@ -49,6 +49,7 @@ import type {
   SessionObservabilityView,
   SessionPermissionPolicy,
   SessionRecord,
+  SessionView,
   StageCheckpointView,
   StoredRuntimeEvent,
   WorkflowView,
@@ -65,11 +66,12 @@ export interface LiveSubcall {
 }
 
 export interface LiveToolEntry {
+  readonly runId: string | null;
   readonly toolCallId: string;
   readonly toolName: string;
   readonly input: unknown;
   readonly status: 'running' | 'done' | 'error';
-  readonly startedAt: number;
+  readonly startedAt: number | null;
   readonly finishedAt: number | null;
   readonly progress?: string;
   readonly message?: Extract<HistoryMessage, { role: 'tool' }>;
@@ -80,6 +82,23 @@ export interface CompactionBanner {
   readonly compactionId: string;
   readonly tone: 'running' | 'completed' | 'skipped' | 'failed' | 'cancelled';
   readonly text: string;
+}
+
+// Treat missing or malformed journal references as unknown. Never guess a
+// checkpoint owner from model-produced tool call ids or message positions.
+function snapshotRunIds({ messages, messageRunIds }: SessionView): readonly (string | null)[] {
+  if (!Array.isArray(messageRunIds) || messageRunIds.length !== messages.length ||
+    !messageRunIds.every(id => id === null || (typeof id === 'string' && id.length > 0))) {
+    return messages.map(() => null);
+  }
+  return messageRunIds;
+}
+
+function runningTool(
+  tools: Readonly<Record<string, LiveToolEntry>>, id: string, runId: string | null,
+): LiveToolEntry | undefined {
+  const tool = Object.hasOwn(tools, id) ? tools[id] : undefined;
+  return tool && tool.runId === runId && tool.status === 'running' ? tool : undefined;
 }
 
 const ACTIVE_SESSION_KEY = 'helmharness.v2.activeSessionId';
@@ -135,6 +154,7 @@ interface SessionsState {
   activeSessionId: string | null;
   activeSession: SessionRecord | null;
   messages: HistoryMessage[];
+  messageRunIds: readonly (string | null)[];
   checkpoint: CompactionCheckpoint | null;
   approvals: ApprovalRequest[];
   pendingQuestions: PendingQuestionPrompt[];
@@ -373,6 +393,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       switch (event.type) {
         case 'message.user': {
           next.messages = [...prev.messages, event.message];
+          next.messageRunIds = [...prev.messageRunIds, event.runId ?? null];
           next.steerNotice = null;
           next.lastRunError = null;
           next.liveTools = {};
@@ -384,16 +405,18 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         }
         case 'message.assistant': {
           next.messages = [...prev.messages, event.message];
+          next.messageRunIds = [...prev.messageRunIds, event.runId ?? null];
           next.streamingContent = '';
           next.streamingReasoning = '';
           if (event.budget) next.lastBudget = event.budget;
           break;
         }
         case 'tool.started': {
-          const existing = prev.liveTools[event.toolCallId];
+          const existing = runningTool(prev.liveTools, event.toolCallId, event.runId);
           next.liveTools = {
             ...prev.liveTools,
             [event.toolCallId]: {
+              runId: event.runId,
               toolCallId: event.toolCallId,
               toolName: event.toolName,
               input: event.input,
@@ -407,15 +430,17 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         }
         case 'tool.finished': {
           next.messages = [...prev.messages, event.message];
-          const existing = prev.liveTools[event.message.toolCallId];
+          next.messageRunIds = [...prev.messageRunIds, event.runId ?? null];
+          const existing = runningTool(prev.liveTools, event.message.toolCallId, event.runId);
           next.liveTools = {
             ...prev.liveTools,
             [event.message.toolCallId]: {
+              runId: event.runId,
               toolCallId: event.message.toolCallId,
               toolName: event.toolName,
-              input: existing?.input ?? {},
+              input: existing?.input,
               status: event.message.isError ? 'error' : 'done',
-              startedAt: existing?.startedAt ?? event.at,
+              startedAt: existing?.startedAt ?? null,
               finishedAt: event.at,
               message: event.message,
               subcalls: existing?.subcalls ?? [],
@@ -425,7 +450,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           break;
         }
         case 'tool.subcall.started': {
-          const parent = prev.liveTools[event.parentToolCallId];
+          const parent = runningTool(prev.liveTools, event.parentToolCallId, event.runId);
           const sub: LiveSubcall = {
             toolCallId: event.toolCallId,
             toolName: event.toolName,
@@ -437,11 +462,12 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           const parentEntry: LiveToolEntry = parent
             ? { ...parent, subcalls: [...parent.subcalls.filter(s => s.toolCallId !== event.toolCallId), sub] }
             : {
+              runId: event.runId,
               toolCallId: event.parentToolCallId,
               toolName: 'run_code',
-              input: {},
+              input: undefined,
               status: 'running',
-              startedAt: event.at,
+              startedAt: null,
               finishedAt: null,
               subcalls: [sub],
             };
@@ -449,7 +475,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           break;
         }
         case 'tool.subcall.finished': {
-          const parent = prev.liveTools[event.parentToolCallId];
+          const parent = runningTool(prev.liveTools, event.parentToolCallId, event.runId);
           if (parent) {
             const updatedSubs = parent.subcalls.map(s =>
               s.toolCallId === event.message.toolCallId
@@ -608,8 +634,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       // Handle live shell progress events transparently (typed loosely for forward compat)
       const rawType = (event as { type: string }).type;
       if (rawType === 'tool.progress') {
-        const pEvt = event as unknown as { toolCallId: string; text: string };
-        const existing = prev.liveTools[pEvt.toolCallId];
+        const pEvt = event as unknown as { toolCallId: string; text: string; runId: string | null };
+        const existing = runningTool(prev.liveTools, pEvt.toolCallId, pEvt.runId);
         if (existing) {
           const combined = ((existing.progress ?? '') + pEvt.text).slice(-4000);
           next.liveTools = {
@@ -712,6 +738,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     activeSessionId: readStoredSessionId(),
     activeSession: null,
     messages: [],
+    messageRunIds: [],
     checkpoint: null,
     approvals: [],
     pendingQuestions: [],
@@ -802,6 +829,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         activeSessionId: sessionId,
         activeSession: null,
         messages: [],
+        messageRunIds: [],
         checkpoint: null,
         approvals: [],
         pendingQuestions: [],
@@ -841,6 +869,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         set({
           activeSession: view.session,
           messages: [...view.messages],
+          messageRunIds: snapshotRunIds(view),
           checkpoint: view.checkpoint,
           approvals: [...view.approvals],
           activity: view.activity,
@@ -887,6 +916,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           return {
             activeSession: view.session,
             messages: [...view.messages],
+            messageRunIds: snapshotRunIds(view),
             checkpoint: view.checkpoint,
             approvals: [...view.approvals],
             activity: view.activity,

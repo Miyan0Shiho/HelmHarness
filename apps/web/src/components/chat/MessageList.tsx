@@ -50,8 +50,8 @@ import {
   pathBasename,
 } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
+import { previewRestore, type RestorePreview } from '../../lib/checkpoint-restore.ts';
 import {
-  buildToolDurationMap,
   groupMessagesIntoTurns,
   type ConversationTurn,
   type ProcessStep,
@@ -60,7 +60,7 @@ import {
 import { Badge, Button, HelmMark, ModalDialog } from '../ui/primitives.tsx';
 import { FileRefChip, SkillRefChip, UrlRefChip } from '../ui/InlineRefChip.tsx';
 import { MarkdownView, parseInlineRef } from './MarkdownView.tsx';
-import { ImageGallery, ToolTimeline, buildToolNodes } from './ToolTimeline.tsx';
+import { ImageGallery, ToolTimeline } from './ToolTimeline.tsx';
 
 /**
  * Renders human prompt text with compressed clickable blue chips for
@@ -299,17 +299,11 @@ const PROCESS_SLICE_INCREMENT = 20;
 
 function ProcessStepView({
   step,
-  toolResultMap,
-  liveTools,
-  persistedDurations,
   knownSkills,
   onOpenFile,
   onOpenSkill,
 }: {
   readonly step: ProcessStep;
-  readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
-  readonly liveTools: Record<string, LiveToolEntry>;
-  readonly persistedDurations: Map<string, number>;
   readonly knownSkills: ReadonlySet<string>;
   readonly onOpenFile?: (relPath: string, line?: number | null) => void;
   readonly onOpenSkill?: (skillName: string) => void;
@@ -333,7 +327,7 @@ function ProcessStepView({
       )}
       {msg.toolCalls.length > 0 && (
         <ToolTimeline
-          nodes={buildToolNodes(msg.toolCalls, toolResultMap, liveTools, persistedDurations)}
+          nodes={step.tools}
           onOpenFile={onOpenFile}
           disableAutoCollapse
         />
@@ -352,9 +346,6 @@ function WorkProcessSection({
   turn,
   isLiveTurn,
   hasPendingApproval,
-  toolResultMap,
-  liveTools,
-  persistedDurations,
   knownSkills,
   onOpenFile,
   onOpenSkill,
@@ -362,9 +353,6 @@ function WorkProcessSection({
   readonly turn: ConversationTurn;
   readonly isLiveTurn: boolean;
   readonly hasPendingApproval: boolean;
-  readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
-  readonly liveTools: Record<string, LiveToolEntry>;
-  readonly persistedDurations: Map<string, number>;
   readonly knownSkills: ReadonlySet<string>;
   readonly onOpenFile?: (relPath: string, line?: number | null) => void;
   readonly onOpenSkill?: (skillName: string) => void;
@@ -425,9 +413,6 @@ function WorkProcessSection({
                   <ProcessStepView
                     key={`${step.kind}-${step.messageIndex}`}
                     step={step}
-                    toolResultMap={toolResultMap}
-                    liveTools={liveTools}
-                    persistedDurations={persistedDurations}
                     knownSkills={knownSkills}
                     onOpenFile={onOpenFile}
                     onOpenSkill={onOpenSkill}
@@ -443,9 +428,6 @@ function WorkProcessSection({
             <ProcessStepView
               key={`${step.kind}-${step.messageIndex}`}
               step={step}
-              toolResultMap={toolResultMap}
-              liveTools={liveTools}
-              persistedDurations={persistedDurations}
               knownSkills={knownSkills}
               onOpenFile={onOpenFile}
               onOpenSkill={onOpenSkill}
@@ -525,9 +507,6 @@ function WorkProcessSection({
             <ProcessStepView
               key={`${step.kind}-${step.messageIndex}`}
               step={step}
-              toolResultMap={toolResultMap}
-              liveTools={liveTools}
-              persistedDurations={persistedDurations}
               knownSkills={knownSkills}
               onOpenFile={onOpenFile}
               onOpenSkill={onOpenSkill}
@@ -545,9 +524,6 @@ function TurnView({
   isLiveTurn,
   isBusy,
   hasPendingApproval,
-  toolResultMap,
-  liveTools,
-  persistedDurations,
   knownSkills,
   onOpenFile,
   onOpenSkill,
@@ -561,9 +537,6 @@ function TurnView({
   readonly isLiveTurn: boolean;
   readonly isBusy: boolean;
   readonly hasPendingApproval: boolean;
-  readonly toolResultMap: Map<string, Extract<HistoryMessage, { role: 'tool' }>>;
-  readonly liveTools: Record<string, LiveToolEntry>;
-  readonly persistedDurations: Map<string, number>;
   readonly knownSkills: ReadonlySet<string>;
   readonly onOpenFile?: (relPath: string, line?: number | null) => void;
   readonly onOpenSkill?: (skillName: string) => void;
@@ -585,11 +558,7 @@ function TurnView({
   const userImages = (turn.userMessage?.contentBlocks ?? []).filter(
     (b): b is Extract<NonNullable<typeof turn.userMessage>['contentBlocks'] extends readonly (infer U)[] | undefined ? U : never, { type: 'image' }> => b.type === 'image',
   );
-  const turnEndCount = Math.max(
-    turn.startIndex + (turn.userMessage ? 1 : 0),
-    turn.finalReport ? turn.finalReport.messageIndex + 1 : 0,
-    ...turn.processSteps.map(s => s.messageIndex + 1),
-  );
+  const turnEndCount = turn.endIndex;
 
   const submitEdit = async () => {
     const trimmed = editDraft.trim();
@@ -679,9 +648,6 @@ function TurnView({
             turn={turn}
             isLiveTurn={isLiveTurn}
             hasPendingApproval={hasPendingApproval}
-            toolResultMap={toolResultMap}
-            liveTools={liveTools}
-            persistedDurations={persistedDurations}
             knownSkills={knownSkills}
             onOpenFile={onOpenFile}
             onOpenSkill={onOpenSkill}
@@ -765,12 +731,13 @@ function TurnView({
                   <span>分叉</span>
                 </button>
               )}
-              {turn.rewind && (
+              {turn.rewind && !isBusy && (
                 <button
                   type="button"
-                  data-turn-rewind={turn.rewind.checkpoints[0]!.checkpointId}
+                  disabled={dagBusy}
+                  data-turn-rewind={turn.rewind.checkpointId}
                   onClick={() => onRequestRewind(turn.rewind!, turn.startIndex)}
-                  title={`回退本轮修改的 ${turn.rewind.files.length} 个文件`}
+                  title="回退本轮及之后各轮的文件修改"
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer"
                 >
                   <RotateCcw className="w-3 h-3" />
@@ -816,7 +783,9 @@ function LiveWaitingStatus({
 
   if (!isRunning) return null;
 
-  const runningTool = Object.values(liveTools).find(t => t.status === 'running') ?? null;
+  const runningTool = Object.values(liveTools).find(t =>
+    t.runId === activity.run.runId && t.status === 'running',
+  );
   const phaseLabel =
     hasPendingQuestion
       ? '等待你的回答'
@@ -1025,18 +994,18 @@ function StreamingTurnLeaf({
 
   const orphanLiveNodes = useMemo(() => {
     return Object.values(liveTools)
-      .filter(entry => !attachedToolIds.has(entry.toolCallId))
+      .filter(entry => activity.kind === 'run' && entry.runId === activity.run.runId && !attachedToolIds.has(entry.toolCallId))
       .map(entry => ({
         id: entry.toolCallId,
         name: entry.toolName,
         input: entry.input,
         status: entry.status,
         startedAt: entry.startedAt,
-        durationMs: entry.finishedAt !== null ? entry.finishedAt - entry.startedAt : null,
+        durationMs: entry.finishedAt !== null && entry.startedAt !== null ? entry.finishedAt - entry.startedAt : null,
         result: entry.message,
         subcalls: entry.subcalls,
       }));
-  }, [liveTools, attachedToolIds]);
+  }, [activity, liveTools, attachedToolIds]);
 
   useEffect(() => {
     if (stickBottomRef.current && (streamingContent || streamingReasoning || orphanLiveNodes.length > 0)) {
@@ -1125,6 +1094,7 @@ export function MessageList({
   const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
   const openView = useUiStore(s => s.openView);
   const liveTools = useSessionsStore(s => s.liveTools);
+  const messageRunIds = useSessionsStore(s => s.messageRunIds);
   const rewindToTurn = useSessionsStore(s => s.rewindToTurn);
   const selectSession = useSessionsStore(s => s.selectSession);
   const loadSessions = useSessionsStore(s => s.loadSessions);
@@ -1136,7 +1106,11 @@ export function MessageList({
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [showCompactedHistory, setShowCompactedHistory] = useState(false);
 
-  const [pendingRewind, setPendingRewind] = useState<{ readonly info: TurnRewindInfo; readonly startIndex: number } | null>(null);
+  const [pendingRewind, setPendingRewind] = useState<{
+    readonly info: RestorePreview;
+    readonly checkpointId: string;
+    readonly startIndex: number;
+  } | null>(null);
   const [rewindAlsoConversation, setRewindAlsoConversation] = useState(false);
   const [rewindBusy, setRewindBusy] = useState(false);
   const [rewindError, setRewindError] = useState<string | null>(null);
@@ -1150,29 +1124,14 @@ export function MessageList({
     setRewindConflicts(null);
   }, [sessionId]);
 
-  const toolResultMap = useMemo(() => {
-    const map = new Map<string, Extract<HistoryMessage, { role: 'tool' }>>();
-    for (const msg of messages) {
-      if (msg.role === 'tool') map.set(msg.toolCallId, msg);
-    }
-    return map;
-  }, [messages]);
-
-  const persistedDurations = useMemo(() => buildToolDurationMap(observability), [observability]);
-
-  const { compactedTurns, activeTurns } = useMemo(() => {
-    if (checkpoint !== null && checkpoint.cutIndex > 0) {
-      const cut = Math.min(checkpoint.cutIndex, messages.length);
-      return {
-        compactedTurns: groupMessagesIntoTurns(messages.slice(0, cut), 0, stageCheckpoints, toolResultMap, liveTools, observability),
-        activeTurns: groupMessagesIntoTurns(messages.slice(cut), cut, stageCheckpoints, toolResultMap, liveTools, observability),
-      };
-    }
-    return {
-      compactedTurns: [] as ConversationTurn[],
-      activeTurns: groupMessagesIntoTurns(messages, 0, stageCheckpoints, toolResultMap, liveTools, observability),
-    };
-  }, [messages, checkpoint, stageCheckpoints, toolResultMap, liveTools, observability]);
+  const { compactedTurns, activeTurns, attachedToolIds } = useMemo(() => groupMessagesIntoTurns({
+    messages,
+    messageRunIds,
+    cutIndex: checkpoint?.cutIndex ?? 0,
+    checkpoints: stageCheckpoints,
+    liveTools,
+    observability,
+  }), [messages, messageRunIds, checkpoint, stageCheckpoints, liveTools, observability]);
 
   useEffect(() => {
     if (stickBottomRef.current) {
@@ -1194,22 +1153,14 @@ export function MessageList({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   };
 
-  const attachedToolIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const m of messages) {
-      if (m.role === 'assistant') {
-        for (const c of m.toolCalls) set.add(c.id);
-      }
-    }
-    return set;
-  }, [messages]);
-
-  const openRewindModal = useCallback((info: TurnRewindInfo, startIndex: number) => {
+  const openRewindModal = useCallback((target: TurnRewindInfo, startIndex: number) => {
+    const info = previewRestore(stageCheckpoints, { scope: 'stage', checkpointId: target.checkpointId });
+    if (!info) return;
     setRewindError(null);
     setRewindConflicts(null);
     setRewindAlsoConversation(false);
-    setPendingRewind({ info, startIndex });
-  }, []);
+    setPendingRewind({ info, checkpointId: target.checkpointId, startIndex });
+  }, [stageCheckpoints]);
 
   const executeRewind = async (force: boolean) => {
     if (!sessionId || !pendingRewind) return;
@@ -1218,13 +1169,7 @@ export function MessageList({
     setRewindError(null);
     setRewindConflicts(null);
     try {
-      const cps = pendingRewind.info.checkpoints.filter(cp => cp.files.length > 0);
-      const earliest = cps[cps.length - 1];
-      if (!earliest) {
-        setPendingRewind(null);
-        return;
-      }
-      const res = await restoreCheckpoint(sessionId, earliest.checkpointId, {
+      const res = await restoreCheckpoint(sessionId, pendingRewind.checkpointId, {
         scope: 'stage',
         force,
         ...(rewindAlsoConversation ? { rewindConversation: true, messageCount: pendingRewind.startIndex } : {}),
@@ -1363,9 +1308,6 @@ export function MessageList({
                   isLiveTurn={false}
                   isBusy={isBusy}
                   hasPendingApproval={false}
-                  toolResultMap={toolResultMap}
-                  liveTools={liveTools}
-                  persistedDurations={persistedDurations}
                   knownSkills={knownSkills}
                   onOpenFile={sessionId ? handleOpenFile : undefined}
                   onOpenSkill={handleOpenSkill}
@@ -1399,9 +1341,6 @@ export function MessageList({
                 isLiveTurn={isLive}
                 isBusy={isBusy}
                 hasPendingApproval={isLast && hasPendingApproval}
-                toolResultMap={toolResultMap}
-                liveTools={liveTools}
-                persistedDurations={persistedDurations}
                 knownSkills={knownSkills}
                 onOpenFile={sessionId ? handleOpenFile : undefined}
                 onOpenSkill={handleOpenSkill}
@@ -1508,10 +1447,10 @@ export function MessageList({
             setRewindConflicts(null);
           }
         }}
-        title="回退本轮文件修改？"
+        title="回退本轮及之后各轮的文件修改？"
         description={
           pendingRewind
-            ? `以下 ${pendingRewind.info.files.length} 个工作区文件将还原为本轮执行前的状态。`
+            ? `含后续快照在内，共 ${pendingRewind.info.files.length} 个工作区文件将还原为本轮执行前的状态。`
             : undefined
         }
         maxWidth="max-w-md"

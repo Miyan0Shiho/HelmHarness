@@ -97,6 +97,54 @@ afterEach(async () => {
   payloads.clear();
 });
 
+test('snapshot and SSE run ids stay aligned with durable messages across refresh and selection', async () => {
+  const inherited = { role: 'user', content: 'inherited' };
+  const prompt = { role: 'user', content: 'current' };
+  const assistant = {
+    role: 'assistant', content: '', reasoning: '', finishReason: 'tool_calls',
+    toolCalls: [{ id: 'constructor', name: 'read_file', argumentsJson: '{"path":"one"}' }],
+  };
+  const result = { role: 'tool', toolCallId: 'constructor', content: 'first', isError: false };
+  overrides.set('GET /api/sessions/A', () => json({ ...snapshot(), messages: [inherited], messageRunIds: [null] }));
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'message.user', message: prompt });
+  stream.record(2, { type: 'message.assistant', message: assistant });
+  stream.record(3, { type: 'tool.started', toolCallId: result.toolCallId, toolName: 'read_file', input: { path: 'one' } });
+  stream.record(4, { type: 'tool.finished', toolName: 'read_file', message: result });
+  assert.deepEqual(state().messages, [inherited, prompt, assistant, result]);
+  assert.deepEqual(state().messageRunIds, [null, 'run-a', 'run-a', 'run-a']);
+  assert.equal(state().liveTools[result.toolCallId]?.runId, 'run-a');
+
+  const durable = { ...snapshot('A', 4), messages: state().messages, messageRunIds: [null, 'r', 'r', 'r'] };
+  overrides.set('GET /api/sessions/A', () => json(durable));
+  await state().refreshActiveSession();
+  assert.deepEqual(state().messageRunIds, durable.messageRunIds);
+  await state().selectSession('B');
+  assert.deepEqual(state().messageRunIds, []);
+  for (const messageRunIds of [undefined, ['r'], ['r', 'r', 1, 'r']]) {
+    overrides.set('GET /api/sessions/A', () => json({ ...durable, messageRunIds }));
+    await state().selectSession('A');
+    assert.deepEqual(state().messageRunIds, [null, null, null, null]);
+  }
+});
+
+test('an unmatched finish cannot claim an earlier run input, timing or nested tool', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'tool.started', toolCallId: 'parent', toolName: 'run_code', input: { code: 'old' } });
+  stream.record(2, { type: 'tool.subcall.started', toolCallId: 'nested', parentToolCallId: 'parent', toolName: 'read_file' });
+  stream.record(3, {
+    type: 'tool.finished', runId: 'run-b', toolName: 'run_code',
+    message: { role: 'tool', toolCallId: 'parent', content: 'rejected', isError: true },
+  });
+  const entry = state().liveTools.parent;
+  assert.equal(entry?.runId, 'run-b');
+  assert.equal(entry?.input, undefined);
+  assert.equal(entry?.startedAt, null);
+  assert.deepEqual(entry?.subcalls, []);
+});
+
 test('a prompt acknowledgement starts the run when it precedes the event stream', async () => {
   await state().selectSession('A');
   overrides.set('POST /api/sessions/A/messages', () => json({ run, duplicate: false }));
