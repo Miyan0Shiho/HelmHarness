@@ -1,4 +1,6 @@
 import { reportFile, revision, saveReport } from './evidence.ts';
+import { callsMatch, recoveryAnswer, scenarioMetrics } from './controlled-checks.ts';
+import { isDeepStrictEqual } from 'node:util';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -133,17 +135,7 @@ async function evalToolSelection(): Promise<EvalScenarioResult> {
       expectedBehavior: 'read_file followed by approved edit_file producing PORT = 4317',
       actualOutcome: `file=${content.trim()} toolCalls=${obs.totals.toolCalls}`,
       durationMs: Date.now() - started,
-      metrics: {
-        modelCalls: obs.totals.modelCalls,
-        toolCalls: obs.totals.toolCalls,
-        toolFailures: obs.totals.toolFailures,
-        toolRetries: obs.totals.toolRetries,
-        estimatedInputTokens: obs.totals.estimatedInputTokens,
-        providerTotalTokens: obs.totals.providerTotalTokens,
-        compactionCount: obs.totals.compactionCount,
-        memoryInjectedCount: obs.memory.injectionCount,
-        memoryCitations: obs.memory.citationCount,
-      },
+      metrics: scenarioMetrics(obs),
       failureSample: passed ? null : `Unexpected file content: ${content}`,
     };
   } finally {
@@ -241,17 +233,7 @@ async function evalCompactionContinuation(): Promise<EvalScenarioResult> {
       expectedBehavior: 'Checkpoint shrinks tokens and continuation recalls CANARY-EVAL-9472 without re-reading',
       actualOutcome: `checkpoint=${view.checkpoint ? `${view.checkpoint.estimatedTokensBefore}->${view.checkpoint.estimatedTokensAfter}` : 'none'} sawSummary=${String(sawSummaryInContinuation)}`,
       durationMs: Date.now() - started,
-      metrics: {
-        modelCalls: obs.totals.modelCalls,
-        toolCalls: obs.totals.toolCalls,
-        toolFailures: obs.totals.toolFailures,
-        toolRetries: obs.totals.toolRetries,
-        estimatedInputTokens: obs.totals.estimatedInputTokens,
-        providerTotalTokens: obs.totals.providerTotalTokens,
-        compactionCount: obs.totals.compactionCount,
-        memoryInjectedCount: obs.memory.injectionCount,
-        memoryCitations: obs.memory.citationCount,
-      },
+      metrics: scenarioMetrics(obs),
       failureSample: passed ? null : 'Compaction did not shrink or continuation missed canary.',
     };
   } finally {
@@ -372,17 +354,7 @@ async function evalMemoryScenarioAndComparison(): Promise<{
       expectedBehavior: 'Memory-on recalls dual boundaries; memory-off misses; deletion removes output',
       actualOutcome: `onOk=${String(onOk)} offOk=${String(offOk)} deletedRemoved=${String(deletedRemoved)} auxCalls=${memoryAuxCalls}`,
       durationMs: Date.now() - started,
-      metrics: {
-        modelCalls: obsOn.totals.modelCalls,
-        toolCalls: obsOn.totals.toolCalls,
-        toolFailures: obsOn.totals.toolFailures,
-        toolRetries: obsOn.totals.toolRetries,
-        estimatedInputTokens: obsOn.totals.estimatedInputTokens,
-        providerTotalTokens: obsOn.totals.providerTotalTokens,
-        compactionCount: obsOn.totals.compactionCount,
-        memoryInjectedCount: obsOn.memory.injectionCount,
-        memoryCitations: obsOn.memory.citationCount,
-      },
+      metrics: scenarioMetrics(obsOn),
       failureSample: passed ? null : 'Memory boundary retention or deletion check failed.',
     };
 
@@ -546,17 +518,7 @@ async function evalCodeModeAndComparison(): Promise<{
       expectedBehavior: '8 audited subcalls, outer tool returns filtered hit list, fewer model steps than sequential reads',
       actualOutcome: `subcalls=${cmBatch.obs.totals.subcalls} cmSteps=${cmBatch.obs.totals.modelCalls} directSteps=${dirBatch.obs.totals.modelCalls}`,
       durationMs: Date.now() - started,
-      metrics: {
-        modelCalls: cmBatch.obs.totals.modelCalls,
-        toolCalls: cmBatch.obs.totals.toolCalls,
-        toolFailures: cmBatch.obs.totals.toolFailures,
-        toolRetries: cmBatch.obs.totals.toolRetries,
-        estimatedInputTokens: cmBatch.obs.totals.estimatedInputTokens,
-        providerTotalTokens: null,
-        compactionCount: 0,
-        memoryInjectedCount: 0,
-        memoryCitations: 0,
-      },
+      metrics: scenarioMetrics(cmBatch.obs),
       failureSample: passed ? null : 'Code Mode batch filtering did not record expected subcalls or output.',
     };
 
@@ -656,7 +618,7 @@ async function evalLongTaskFaultRecovery(): Promise<EvalScenarioResult> {
   let step = 0;
   const provider: Provider = {
     id: 'eval-recovery-provider',
-    async *stream(): AsyncIterable<ProviderEvent> {
+    async *stream(request: ProviderRequest): AsyncIterable<ProviderEvent> {
       step += 1;
       if (step === 1) {
         yield {
@@ -676,7 +638,8 @@ async function evalLongTaskFaultRecovery(): Promise<EvalScenarioResult> {
       }
       yield {
         type: 'turn',
-        message: { role: 'assistant', content: 'Recovered after missing file error: ok-recovery', reasoning: '', toolCalls: [], finishReason: 'stop' },
+        message: { role: 'assistant', content: recoveryAnswer(request.messages) ?? 'Missing recovery evidence.',
+          reasoning: '', toolCalls: [], finishReason: 'stop' },
         usage: null,
       };
     },
@@ -695,6 +658,8 @@ async function evalLongTaskFaultRecovery(): Promise<EvalScenarioResult> {
     const s = await service.createSession({ cwd: workspace, title: 'eval-recovery' });
     await service.submit({ sessionId: s.sessionId, requestId: 'rec-1', text: 'Read notes and recover from errors.' });
     await waitForIdle(service, s.sessionId);
+    const before = await service.getSession({ sessionId: s.sessionId });
+    const beforeObs = await service.getObservability({ sessionId: s.sessionId });
     await service.close();
     db.close();
 
@@ -709,30 +674,27 @@ async function evalLongTaskFaultRecovery(): Promise<EvalScenarioResult> {
     });
     const view = await service.getSession({ sessionId: s.sessionId });
     const obs = await service.getObservability({ sessionId: s.sessionId });
-    const passed = obs.totals.toolFailures === 1
-      && obs.totals.toolRetries === 1
-      && view.messages.at(-1)?.content.includes('ok-recovery') === true;
+    const preserved = isDeepStrictEqual(before.messages, view.messages)
+      && isDeepStrictEqual(beforeObs.runs[0]?.tools, obs.runs[0]?.tools);
+    const answer = recoveryAnswer(view.messages);
+    const last = view.messages.at(-1);
+    const passed = preserved && answer !== null && last?.role === 'assistant' && last.content === answer
+      && step === 3 && obs.totals.modelCalls === 3 && obs.totals.toolFailures === 1 && obs.totals.toolRetries === 0
+      && callsMatch(obs.runs, [
+        { id: 'r-fail', name: 'read_file', execution: 'execution_error' },
+        { id: 'r-ok', name: 'read_file' },
+      ]);
 
     return {
       id: 'long_task_fault_and_restart_recovery',
       category: 'long_task_recovery',
-      description: 'Tool failure followed by retry and full state/observability preservation across service restart',
+      description: 'Recovery by reading a different file, with history and execution evidence preserved across restart',
       status: passed ? 'passed' : 'failed',
-      expectedBehavior: '1 failure, 1 retry recorded; persisted history and traces intact after restart',
-      actualOutcome: `failures=${obs.totals.toolFailures} retries=${obs.totals.toolRetries} messages=${view.messages.length}`,
+      expectedBehavior: 'One missing file, one independent successful read, no retry ancestry and unchanged receipts after restart',
+      actualOutcome: `failures=${obs.totals.toolFailures} retries=${obs.totals.toolRetries} messages=${view.messages.length} preserved=${preserved}`,
       durationMs: Date.now() - started,
-      metrics: {
-        modelCalls: obs.totals.modelCalls,
-        toolCalls: obs.totals.toolCalls,
-        toolFailures: obs.totals.toolFailures,
-        toolRetries: obs.totals.toolRetries,
-        estimatedInputTokens: obs.totals.estimatedInputTokens,
-        providerTotalTokens: obs.totals.providerTotalTokens,
-        compactionCount: obs.totals.compactionCount,
-        memoryInjectedCount: obs.memory.injectionCount,
-        memoryCitations: obs.memory.citationCount,
-      },
-      failureSample: passed ? null : 'Recovery or retry observability assertion failed.',
+      metrics: scenarioMetrics(obs),
+      failureSample: passed ? null : 'Recovery, tool attribution or restart evidence did not match.',
     };
   } finally {
     await service.close();
@@ -815,17 +777,7 @@ async function evalHooksScenario(): Promise<EvalScenarioResult> {
       expectedBehavior: 'Same PreToolUse rule blocks write_file and Code Mode subcall with zero disk side effects',
       actualOutcome: `blockedHooks=${obs.totals.hookBlocked} sideEffects=${String(existsSync(join(workspace, 'blocked.txt')) || existsSync(join(workspace, 'sub-blocked.txt')))}`,
       durationMs: Date.now() - started,
-      metrics: {
-        modelCalls: obs.totals.modelCalls,
-        toolCalls: obs.totals.toolCalls,
-        toolFailures: obs.totals.toolFailures,
-        toolRetries: obs.totals.toolRetries,
-        estimatedInputTokens: obs.totals.estimatedInputTokens,
-        providerTotalTokens: obs.totals.providerTotalTokens,
-        compactionCount: 0,
-        memoryInjectedCount: 0,
-        memoryCitations: 0,
-      },
+      metrics: scenarioMetrics(obs),
       failureSample: passed ? null : missingShell ? 'Hook host could not start /bin/sh' : 'Hook failed to block normal or Code Mode write_file.',
     };
   } finally {
@@ -902,17 +854,7 @@ async function evalFileArtifactsScenario(): Promise<EvalScenarioResult> {
       expectedBehavior: 'Generate PDF artifact with rendered PNG preview page',
       actualOutcome: `artifacts=${artifacts.length} previewPages=${artifacts[0]?.previewPages.length ?? 0}`,
       durationMs: Date.now() - started,
-      metrics: {
-        modelCalls: obs.totals.modelCalls,
-        toolCalls: obs.totals.toolCalls,
-        toolFailures: obs.totals.toolFailures,
-        toolRetries: obs.totals.toolRetries,
-        estimatedInputTokens: obs.totals.estimatedInputTokens,
-        providerTotalTokens: obs.totals.providerTotalTokens,
-        compactionCount: 0,
-        memoryInjectedCount: 0,
-        memoryCitations: 0,
-      },
+      metrics: scenarioMetrics(obs),
       failureSample: passed ? null : (code ?? 'Artifact delivery or preview rendering failed.'),
     };
   } finally {
@@ -991,17 +933,7 @@ async function evalCheckpointRestoreScenario(): Promise<EvalScenarioResult> {
       expectedBehavior: 'Restores pre-edit uncommitted content and refuses silent overwrite after external edit',
       actualOutcome: `restoredExact=${String(restoredText === 'original-uncommitted\n')} conflictBlocked=${String(conflictBlocked)}`,
       durationMs: Date.now() - started,
-      metrics: {
-        modelCalls: obs.totals.modelCalls,
-        toolCalls: obs.totals.toolCalls,
-        toolFailures: obs.totals.toolFailures,
-        toolRetries: obs.totals.toolRetries,
-        estimatedInputTokens: obs.totals.estimatedInputTokens,
-        providerTotalTokens: obs.totals.providerTotalTokens,
-        compactionCount: 0,
-        memoryInjectedCount: 0,
-        memoryCitations: 0,
-      },
+      metrics: scenarioMetrics(obs),
       failureSample: passed ? null : 'Checkpoint restore or conflict guard failed.',
     };
   } finally {
@@ -1146,6 +1078,7 @@ async function main(): Promise<void> {
 
   const report: EvalReport = {
     schemaVersion: 1,
+    suiteRevision: 2,
     generatedAt: new Date().toISOString(),
     ...rev,
     mode: 'controlled_provider',
