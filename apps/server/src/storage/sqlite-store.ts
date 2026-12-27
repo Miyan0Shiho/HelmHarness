@@ -19,12 +19,14 @@ import type {
 } from '@helmharness/runtime';
 import { RuntimeError, isTerminalStatus } from '@helmharness/runtime';
 import { HARNESS_DATABASE_FILE, openDatabase, type DatabaseHandle } from './database.ts';
+import { readForkHistory } from './fork-history.ts';
+import { prepareJournal } from './journal-statements.ts';
 import { acquireInstanceLock, type InstanceOwnership } from './instance-lock.ts';
 import {
   ApprovalDecisionSchema,
   FinishReasonSchema,
   RunStatusSchema,
-  RuntimeEventSchema,
+  storedEvent,
   canonicalJson,
   invalidInput,
   parseCheckpoint,
@@ -124,6 +126,13 @@ interface MessageRow {
   payload_json: string;
 }
 
+function storedMessage(row: MessageRow): HistoryMessage {
+  let value: unknown;
+  try { value = JSON.parse(row.payload_json); }
+  catch { throw new RuntimeError('STORE_FAILURE', 'Stored history message is not valid JSON.'); }
+  return parseHistoryMessage(value);
+}
+
 interface CheckpointRow {
   checkpoint_id: string;
   session_id: string;
@@ -187,28 +196,6 @@ function parseInput<T>(schema: z.ZodType<T>, what: string, value: unknown): T {
   return parsed.data;
 }
 
-function assertClosedHistory(messages: readonly HistoryMessage[]): void {
-  const pending = new Set<string>();
-  const used = new Set<string>();
-  for (const message of messages) {
-    if (message.role === 'tool') {
-      if (!pending.delete(message.toolCallId)) {
-        throw new RuntimeError('INVALID_INPUT', 'Fork boundary contains an unmatched or repeated tool result.');
-      }
-      continue;
-    }
-    if (pending.size > 0) throw new RuntimeError('INVALID_INPUT', 'Fork boundary splits a tool call group.');
-    if (message.role === 'assistant') {
-      for (const call of message.toolCalls) {
-        if (used.has(call.id)) throw new RuntimeError('INVALID_INPUT', 'Fork history contains duplicate tool call ids.');
-        pending.add(call.id);
-        used.add(call.id);
-      }
-    }
-  }
-  if (pending.size > 0) throw new RuntimeError('INVALID_INPUT', 'Fork boundary splits a tool call group.');
-}
-
 function sessionRecord(row: SessionRow): SessionRecord {
   return {
     sessionId: row.session_id,
@@ -251,18 +238,6 @@ function storedFinishReason(row: RunRow): FinishReason | null {
   return parsed.data;
 }
 
-function storedEvent(payloadJson: string): RuntimeEvent {
-  let value: unknown;
-  try {
-    value = JSON.parse(payloadJson);
-  } catch {
-    throw new RuntimeError('STORE_FAILURE', 'Stored event payload is not valid JSON.');
-  }
-  const parsed = RuntimeEventSchema.safeParse(value);
-  if (!parsed.success) throw new RuntimeError('STORE_FAILURE', 'Stored event payload failed runtime validation.');
-  return parsed.data;
-}
-
 function sqliteCode(error: unknown): string | null {
   if (typeof error !== 'object' || error === null) return null;
   const code = Reflect.get(error, 'code');
@@ -283,6 +258,7 @@ function storeFailure(error: unknown): RuntimeError {
  */
 export class SqliteStore implements Store {
   readonly #db: DatabaseHandle;
+  readonly #journal: ReturnType<typeof prepareJournal>;
   readonly #now: () => number;
   readonly #filePath: string;
   readonly #recovered: string[] = [];
@@ -290,12 +266,18 @@ export class SqliteStore implements Store {
 
   private constructor(db: DatabaseHandle, now: () => number, filePath: string) {
     this.#db = db;
+    this.#journal = prepareJournal(db);
     this.#now = now;
     this.#filePath = filePath;
   }
 
   static open(options: SqliteStoreOptions): SqliteStore {
-    return new SqliteStore(openDatabase(options.filePath), options.now ?? Date.now, options.filePath);
+    const db = openDatabase(options.filePath);
+    try { return new SqliteStore(db, options.now ?? Date.now, options.filePath); }
+    catch (error) {
+      db.close();
+      throw storeFailure(error);
+    }
   }
 
   get filePath(): string {
@@ -354,6 +336,7 @@ export class SqliteStore implements Store {
     this.#assertOpen();
     const parsed = parseInput(CreateSessionSchema, 'createSession', input);
     const sessionId = parsed.sessionId ?? 'ses_' + randomUUID();
+    this.#assertNotPendingCleanup(sessionId);
     const cwd = resolve(parsed.cwd);
     const title = parsed.title === undefined || parsed.title === null || parsed.title.trim() === ''
       ? null
@@ -379,9 +362,7 @@ export class SqliteStore implements Store {
   async getSession(sessionId: string): Promise<SessionRecord | null> {
     const id = parseInput(IdSchema, 'getSession', sessionId);
     this.#assertOpen();
-    const row = this.#db.prepare<[string], SessionRow>(
-      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
-    ).get(id);
+    const row = this.#sessionRow(id);
     return row === undefined ? null : sessionRecord(row);
   }
 
@@ -406,7 +387,25 @@ export class SqliteStore implements Store {
     });
   }
 
-  async deleteSession(sessionId: string): Promise<boolean> {
+  #assertNotPendingCleanup(id: string): void {
+    if (this.#db.prepare('SELECT 1 FROM pending_session_cleanup WHERE session_id = ?').get(id)) {
+      throw new RuntimeError('SESSION_BUSY', 'This session identifier still has pending cleanup.');
+    }
+  }
+
+  pendingSessionCleanups(): string[] {
+    this.#assertOpen();
+    return this.#db.prepare<[], { session_id: string }>(
+      'SELECT session_id FROM pending_session_cleanup WHERE session_id NOT IN (SELECT session_id FROM sessions)',
+    ).all().map(row => row.session_id);
+  }
+
+  finishSessionCleanup(sessionId: string): void {
+    this.#assertOpen();
+    this.#db.prepare('DELETE FROM pending_session_cleanup WHERE session_id = ?').run(sessionId);
+  }
+
+  async deleteSession(sessionId: string, options: { queueCleanup?: boolean } = {}): Promise<boolean> {
     const id = parseInput(IdSchema, 'deleteSession', sessionId);
     return this.#transaction(() => {
       const existing = this.#db.prepare<[string], { session_id: string }>(
@@ -422,6 +421,9 @@ export class SqliteStore implements Store {
       // Remove child lineage pointers referencing this session as source so FK delete succeeds cleanly.
       this.#db.prepare('DELETE FROM session_lineage WHERE source_session_id = ?').run(id);
       const result = this.#db.prepare('DELETE FROM sessions WHERE session_id = ?').run(id);
+      if (options.queueCleanup && result.changes > 0) {
+        this.#db.prepare('INSERT INTO pending_session_cleanup (session_id) VALUES (?)').run(id);
+      }
       return result.changes > 0;
     });
   }
@@ -452,86 +454,44 @@ export class SqliteStore implements Store {
   }>> {
     this.#assertOpen();
     const id = parseInput(IdSchema, 'listSessionBranches', sessionId);
-    return this.#readTransaction(() => {
-      const exists = this.#db.prepare<[string], { session_id: string }>(
-        'SELECT session_id FROM sessions WHERE session_id = ?',
-      ).get(id);
-      if (exists === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session.');
-
-      // 1. Walk up lineage to find the root ancestor that still exists in `sessions`.
-      let rootId = id;
-      const seenAncestors = new Set<string>([rootId]);
-      while (true) {
-        const parentRow = this.#db.prepare<[string], { source_session_id: string }>(
-          'SELECT source_session_id FROM session_lineage WHERE session_id = ?',
-        ).get(rootId);
-        if (parentRow === undefined || seenAncestors.has(parentRow.source_session_id)) break;
-        const parentSession = this.#db.prepare<[string], { session_id: string }>(
-          'SELECT session_id FROM sessions WHERE session_id = ?',
-        ).get(parentRow.source_session_id);
-        if (parentSession === undefined) break;
-        rootId = parentRow.source_session_id;
-        seenAncestors.add(rootId);
-      }
-
-      // 2. BFS downward from rootId to collect all existing descendants.
-      const visited = new Set<string>([rootId]);
-      const queue: string[] = [rootId];
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        const children = this.#db.prepare<[string], { session_id: string }>(
-          'SELECT l.session_id FROM session_lineage l INNER JOIN sessions s ON s.session_id = l.session_id WHERE l.source_session_id = ? ORDER BY l.created_at ASC',
-        ).all(current);
-        for (const child of children) {
-          if (!visited.has(child.session_id)) {
-            visited.add(child.session_id);
-            queue.push(child.session_id);
-          }
-        }
-      }
-
-      // 3. Hydrate branch metadata for every node in the DAG family.
-      const result: Array<{
-        readonly sessionId: string;
-        readonly title: string | null;
-        readonly cwd: string;
-        readonly createdAt: number;
-        readonly updatedAt: number;
-        readonly parentSessionId: string | null;
-        readonly forkMessageCount: number | null;
-        readonly messageCount: number;
-        readonly isCurrent: boolean;
-      }> = [];
-      for (const nodeId of visited) {
-        const session = this.#db.prepare<[string], SessionRow>(
-          'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
-        ).get(nodeId);
-        if (session === undefined) continue;
-        const lineage = this.#db.prepare<[string], { source_session_id: string; source_message_count: number }>(
-          'SELECT source_session_id, source_message_count FROM session_lineage WHERE session_id = ?',
-        ).get(nodeId);
-        const msgCount = this.#db.prepare<[string], { count: number }>(
-          'SELECT COUNT(*) AS count FROM messages WHERE session_id = ?',
-        ).get(nodeId)?.count ?? 0;
-        result.push({
-          sessionId: session.session_id,
-          title: session.title,
-          cwd: session.cwd,
-          createdAt: session.created_at,
-          updatedAt: session.updated_at,
-          parentSessionId: lineage?.source_session_id ?? null,
-          forkMessageCount: lineage?.source_message_count ?? null,
-          messageCount: msgCount,
-          isCurrent: session.session_id === id,
-        });
-      }
-      result.sort((a, b) => a.createdAt - b.createdAt);
-      return result;
-    });
+    // Traverse parent and child links in one SQLite snapshot. UNION (not
+    // UNION ALL) visits each ID once, including when an old lineage cycles.
+    // The indexes on both link directions bound the work to this family.
+    const rows = this.#db.prepare<[string], {
+      sessionId: string; title: string | null; cwd: string; createdAt: number; updatedAt: number;
+      parentSessionId: string | null; forkMessageCount: number | null; messageCount: number;
+    }>(`
+      WITH RECURSIVE family(id) AS (
+        SELECT session_id FROM sessions WHERE session_id = ?
+        UNION
+        SELECT l.source_session_id FROM session_lineage l
+        JOIN family f ON f.id = l.session_id
+        JOIN sessions p ON p.session_id = l.source_session_id
+        UNION
+        SELECT l.session_id FROM session_lineage l
+        JOIN family f ON f.id = l.source_session_id
+        JOIN sessions c ON c.session_id = l.session_id
+      )
+      SELECT s.session_id AS sessionId, s.title, s.cwd,
+             s.created_at AS createdAt, s.updated_at AS updatedAt,
+             l.source_session_id AS parentSessionId, l.source_message_count AS forkMessageCount,
+             (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS messageCount
+      FROM family f
+      JOIN sessions s ON s.session_id = f.id
+      LEFT JOIN session_lineage l ON l.session_id = s.session_id
+      ORDER BY s.created_at, s.rowid
+    `).all(id);
+    if (!rows.length) throw new RuntimeError('INVALID_INPUT', 'Unknown session.');
+    return rows.map(row => ({ ...row, isCurrent: row.sessionId === id }));
   }
 
   /** Copy a closed snapshot atomically. Historical events cannot restart effects or carry pending approvals. */
   async forkSession(input: ForkSessionInput): Promise<SessionRecord> {
+    return this.forkSessionSync(input);
+  }
+
+  /** Synchronous so a host can prepare related local effects before publishing the new session. */
+  forkSessionSync(input: ForkSessionInput): SessionRecord {
     const parsed = parseInput(ForkSessionSchema, 'forkSession', input);
     return this.#transaction(() => {
       const source = this.#db.prepare<[string], SessionRow>('SELECT * FROM sessions WHERE session_id = ?').get(parsed.sourceSessionId);
@@ -541,19 +501,11 @@ export class SqliteStore implements Store {
       ).get(parsed.sourceSessionId)?.count !== 0) {
         throw new RuntimeError('SESSION_BUSY', 'Pause or finish the source run before forking.');
       }
-      const rows = this.#db.prepare<[string], { payload_json: string; event_id: string }>(
-        'SELECT payload_json, event_id FROM messages WHERE session_id = ? ORDER BY position ASC',
-      ).all(parsed.sourceSessionId);
-      const count = parsed.messageCount ?? rows.length;
-      if (count > rows.length) throw new RuntimeError('INVALID_INPUT', 'Fork message boundary exceeds source history.');
-      const selected = rows.slice(0, count).map(row => ({
-        message: parseHistoryMessage(parseJsonValue(row.payload_json)),
-        event: this.#db.prepare<[string], EventRow>('SELECT * FROM events WHERE event_id = ?').get(row.event_id),
-      }));
-      assertClosedHistory(selected.map(item => item.message));
-      if (selected.some(item => item.event === undefined)) throw new RuntimeError('STORE_FAILURE', 'Fork history has no source journal entry.');
+      const selected = readForkHistory(this.#db, source.session_id, parsed.messageCount);
+      const count = selected.length;
       const at = this.#now();
       const id = parsed.sessionId ?? 'ses_' + randomUUID();
+      this.#assertNotPendingCleanup(id);
       const cwd = resolve(parsed.cwd ?? source.cwd);
       const title = parsed.title === undefined ? source.title : parsed.title.trim() || null;
       this.#db.prepare(
@@ -564,55 +516,55 @@ export class SqliteStore implements Store {
       ).get(parsed.sourceSessionId)?.seq ?? 0;
       this.#db.prepare('INSERT INTO session_lineage VALUES (?, ?, ?, ?, ?)').run(id, source.session_id, count, last, at);
 
-      const sourceEvents = this.#db.prepare<[string], EventRow>(
-        'SELECT * FROM events WHERE session_id = ? ORDER BY seq',
-      ).all(source.session_id).map(row => parseRuntimeEvent(parseJsonValue(row.payload_json)));
-      let previousRun: { id: string; sourceId: string | null } | null = null;
+      const resultAt = this.#db.prepare<[number, string, string], RunRow & { partial: number }>(
+        `SELECT r.*, EXISTS(
+           SELECT 1 FROM events e WHERE e.session_id = r.session_id AND e.run_id = r.run_id
+             AND e.seq > ? AND e.type IN ('message.user','message.assistant','tool.finished')
+         ) AS partial FROM runs r WHERE r.session_id = ? AND r.run_id = ?`,
+      );
+      let previousRun: { id: string; sourceId: string | null; through: number } | null = null;
       const finishRun = (): void => {
-        if (previousRun === null) return;
-        const sourceRun = previousRun.sourceId === null ? undefined : this.#db.prepare<[string], RunRow>(
-          'SELECT * FROM runs WHERE run_id = ?',
-        ).get(previousRun.sourceId);
-        const sourceMessageIds = sourceEvents.filter(event => event.runId === previousRun?.sourceId
-          && (event.type === 'message.user' || event.type === 'message.assistant' || event.type === 'tool.finished')).map(event => event.id);
-        const selectedIds = new Set(selected.map(item => item.event?.event_id));
-        const complete = sourceMessageIds.every(eventId => selectedIds.has(eventId));
-        const status = sourceRun !== undefined && complete && isTerminalStatus(storedRun(sourceRun).status)
-          ? storedRun(sourceRun).status : 'interrupted';
+        if (!previousRun) return;
+        let terminal: RunRecord | null = null;
+        if (previousRun.sourceId !== null) {
+          const row = resultAt.get(previousRun.through, source.session_id, previousRun.sourceId);
+          if (!row) throw new RuntimeError('STORE_FAILURE', 'Fork message has no matching source run.');
+          if (!row.partial) {
+            const run = storedRun(row);
+            if (isTerminalStatus(run.status)) terminal = run;
+          }
+        }
         this.#appendValidated({
           type: 'run.status', id: 'evt_' + randomUUID(), sessionId: id, runId: previousRun.id, at,
-          status, reason: 'fork_history_snapshot', error: sourceRun === undefined ? null : storedRun(sourceRun).error,
-          finishReason: sourceRun === undefined ? null : FinishReasonSchema.nullable().parse(sourceRun.finish_reason),
+          status: terminal?.status ?? 'interrupted', reason: 'fork_history_snapshot',
+          error: terminal?.error ?? null, finishReason: terminal?.finishReason ?? null,
         });
       };
-      for (const item of selected) {
-        if (item.event === undefined) throw new RuntimeError('STORE_FAILURE', 'Missing fork event.');
-        const event = parseRuntimeEvent(parseJsonValue(item.event.payload_json));
+      for (const { event, start, seq } of selected) {
         if (previousRun === null || previousRun.sourceId !== event.runId) {
           finishRun();
           const runId = 'run_' + randomUUID();
           this.#db.prepare(
             "INSERT INTO runs (run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason) VALUES (?, ?, ?, 'running', ?, ?, NULL, NULL)",
           ).run(runId, id, 'fork_' + randomUUID(), at, at);
-          previousRun = { id: runId, sourceId: event.runId };
+          previousRun = { id: runId, sourceId: event.runId, through: seq };
           this.#appendValidated({ type: 'run.status', id: 'evt_' + randomUUID(), sessionId: id, runId, at,
             status: 'running', reason: 'fork_history_snapshot', error: null, finishReason: null });
         }
+        previousRun.through = seq;
         const base = { id: 'evt_' + randomUUID(), sessionId: id, runId: previousRun.id, at: event.at };
         if (event.type === 'message.user') {
           this.#appendValidated({ ...event, ...base, requestId: 'fork_' + randomUUID() });
         } else if (event.type === 'message.assistant') {
           this.#appendValidated({ ...event, ...base });
-        } else if (event.type === 'tool.finished') {
-          const start = sourceEvents.find(candidate => candidate.type === 'tool.started'
-            && candidate.runId === event.runId && candidate.toolCallId === event.message.toolCallId);
-          if (start?.type === 'tool.started') this.#appendValidated({ ...start, ...base, id: 'evt_' + randomUUID(), approvalId: null });
+        } else {
+          if (start) this.#appendValidated({ ...start, ...base, id: 'evt_' + randomUUID(), at: start.at, approvalId: null });
           this.#appendValidated({ ...event, ...base });
-        } else throw new RuntimeError('STORE_FAILURE', 'Message projection points at a non-message event.');
+        }
       }
       finishRun();
       if (source.latest_checkpoint_id !== null) {
-        const checkpoint = this.#loadCheckpoint(source.latest_checkpoint_id);
+        const checkpoint = this.#loadCheckpoint(source.latest_checkpoint_id, source.session_id);
         if (checkpoint.cutIndex <= count) this.#appendValidated({
           type: 'compaction.completed', id: 'evt_' + randomUUID(), sessionId: id, runId: null, at,
           compactionId: 'cmp_' + randomUUID(), checkpoint: { ...checkpoint, sessionId: id, checkpointId: 'checkpoint_' + randomUUID() },
@@ -620,6 +572,12 @@ export class SqliteStore implements Store {
       }
       return { sessionId: id, cwd, title, createdAt: at, updatedAt: at };
     });
+  }
+
+  /** Automatic checkout removal must account for all live workspaces. */
+  sessionWorkspaces(): string[] {
+    this.#assertOpen();
+    return this.#db.prepare<[], { cwd: string }>('SELECT DISTINCT cwd FROM sessions').all().map(row => row.cwd);
   }
 
   async listSessions(options: ListSessionsOptions = {}): Promise<SessionRecord[]> {
@@ -646,37 +604,66 @@ export class SqliteStore implements Store {
   async loadSession(sessionId: string): Promise<SessionSnapshot> {
     const id = parseInput(IdSchema, 'loadSession', sessionId);
     return this.#readTransaction(() => {
-      const session = this.#db.prepare<[string], SessionRow>(
-        'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
-      ).get(id);
+      const session = this.#sessionRow(id);
       if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session.');
-      const messageRows = this.#db.prepare<[string], MessageRow>(
+      const rows = this.#db.prepare<[string], MessageRow>(
         'SELECT payload_json FROM messages WHERE session_id = ? ORDER BY position ASC',
       ).all(id);
-      const messages: HistoryMessage[] = [];
-      for (const row of messageRows) {
-        let value: unknown;
-        try {
-          value = JSON.parse(row.payload_json);
-        } catch {
-          throw new RuntimeError('STORE_FAILURE', 'Stored history message is not valid JSON.');
-        }
-        messages.push(parseHistoryMessage(value));
-      }
-      let checkpoint: CompactionCheckpoint | null = null;
-      if (session.latest_checkpoint_id !== null) {
-        checkpoint = this.#loadCheckpoint(session.latest_checkpoint_id);
-      }
-      const active = this.#db.prepare<[string], RunRow>(
-        "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC LIMIT 1",
-      ).get(id);
+      return this.#snapshot(session, rows);
+    });
+  }
+
+  /** One read snapshot for the HTTP cursor, messages, run links and pending decisions.
+   * Runtime reads above avoid the journal join and never receive UI metadata. */
+  sessionProjection(sessionId: string) {
+    const id = parseInput(IdSchema, 'sessionProjection', sessionId);
+    return this.#readTransaction(() => {
+      const session = this.#sessionRow(id);
+      if (!session) return null;
+      const rows = this.#db.prepare<[string], MessageRow & { run_id: string | null }>(
+        `SELECT m.payload_json, r.run_id FROM messages m
+         LEFT JOIN events e ON e.event_id = m.event_id AND e.session_id = m.session_id
+         LEFT JOIN runs r ON r.run_id = e.run_id AND r.session_id = m.session_id
+         WHERE m.session_id = ? ORDER BY m.position`,
+      ).all(id);
       return {
-        sessionId: id,
-        messages,
-        checkpoint,
-        activeRun: active === undefined ? null : storedRun(active),
+        session: sessionRecord(session),
+        lastSeq: this.#lastEventSeq(id),
+        snapshot: this.#snapshot(session, rows),
+        messageRunIds: rows.map(row => row.run_id),
+        approvals: this.#pendingApprovals(id),
       };
     });
+  }
+
+  #sessionRow(id: string): SessionRow | undefined {
+    return this.#db.prepare<[string], SessionRow>(
+      'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
+    ).get(id);
+  }
+
+  /** Active-run checks and restore cursors do not require decoding chat history. */
+  sessionStatus(sessionId: string) {
+    const id = parseInput(IdSchema, 'sessionStatus', sessionId);
+    return this.#readTransaction(() => {
+      const session = this.#sessionRow(id);
+      if (!session) return null;
+      return { session: sessionRecord(session), activeRun: this.#activeRun(id), lastSeq: this.#lastEventSeq(id) };
+    });
+  }
+
+  #snapshot(session: SessionRow, rows: readonly MessageRow[]): SessionSnapshot {
+    const messages = rows.map(storedMessage);
+    const checkpoint = session.latest_checkpoint_id === null
+      ? null : this.#loadCheckpoint(session.latest_checkpoint_id, session.session_id);
+    return { sessionId: session.session_id, messages, checkpoint, activeRun: this.#activeRun(session.session_id) };
+  }
+
+  #activeRun(sessionId: string): RunRecord | null {
+    const active = this.#db.prepare<[string], RunRow>(
+      "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE session_id = ? AND status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC LIMIT 1",
+    ).get(sessionId);
+    return active === undefined ? null : storedRun(active);
   }
 
   async reserveRun(input: ReserveRunInput): Promise<ReserveRunResult> {
@@ -730,48 +717,41 @@ export class SqliteStore implements Store {
 
   #appendValidated(event: RuntimeEvent): StoredRuntimeEvent {
     const payload = canonicalJson(event);
-    const existing = this.#db.prepare<[string], EventRow>(
-      'SELECT event_id, session_id, run_id, seq, type, at, payload_json FROM events WHERE event_id = ?',
-    ).get(event.id);
+    const existing = this.#journal.event.get(event.id);
     if (existing !== undefined) {
       if (existing.session_id !== event.sessionId || existing.payload_json !== payload) {
         throw new RuntimeError('STORE_FAILURE', 'Duplicate event id with different content.');
       }
       return { event, seq: existing.seq };
     }
-    const session = this.#db.prepare<[string], { session_id: string }>(
-      'SELECT session_id FROM sessions WHERE session_id = ?',
-    ).get(event.sessionId);
-    if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session for runtime event.');
-    const sequence = this.#db.prepare<[string], { next_seq: number }>(
-      'SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM events WHERE session_id = ?',
-    ).get(event.sessionId);
-    const seq = sequence?.next_seq ?? 1;
-    this.#db.prepare(
-      'INSERT INTO events (event_id, session_id, run_id, seq, type, at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(event.id, event.sessionId, event.runId, seq, event.type, event.at, payload);
+    const cursor = this.#journal.cursor.get(event.sessionId);
+    if (!cursor) throw new RuntimeError('INVALID_INPUT', 'Unknown session for runtime event.');
+    const seq = cursor.next_seq;
+    this.#journal.insert.run(event.id, event.sessionId, event.runId, seq, event.type, event.at, payload);
     this.#project(event);
     return { event, seq };
   }
 
   #project(event: RuntimeEvent): void {
-    this.#db.prepare(
-      'UPDATE sessions SET updated_at = MAX(updated_at, ?) WHERE session_id = ?',
-    ).run(event.at, event.sessionId);
+    this.#journal.touchSession.run(event.at, event.sessionId);
+    const run = event.runId === null ? undefined : this.#journal.run.get(event.runId);
     if (event.runId !== null) {
-      const run = this.#db.prepare<[string], { run_id: string }>(
-        'SELECT run_id FROM runs WHERE run_id = ?',
-      ).get(event.runId);
-      if (run === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown run for runtime event.');
+      if (!run) throw new RuntimeError('INVALID_INPUT', 'Unknown run for runtime event.');
+      if (run.session_id !== event.sessionId) {
+        throw new RuntimeError('STORE_FAILURE', 'Runtime event session does not match the stored run.');
+      }
     }
     switch (event.type) {
       case 'run.status':
-        this.#applyRunStatus(event);
+        if (!run || event.runId === null) throw new RuntimeError('INVALID_INPUT', 'Run status events require a run id.');
+        this.#applyRunStatus(event, event.runId, run.status);
         return;
       case 'message.user':
         this.#appendMessage(event.sessionId, event.message, event.id);
-        this.#db.prepare('UPDATE sessions SET title = ? WHERE session_id = ? AND title IS NULL')
-          .run([...((event.message.origin?.label ?? event.message.content).trim().split(/\r?\n/u)[0] ?? '')].slice(0, 60).join(''), event.sessionId);
+        this.#journal.setTitle.run(
+          [...((event.message.origin?.label ?? event.message.content).trim().split(/\r?\n/u)[0] ?? '')].slice(0, 60).join(''),
+          event.sessionId,
+        );
         break;
       case 'message.assistant':
       case 'tool.finished':
@@ -789,36 +769,21 @@ export class SqliteStore implements Store {
       default:
         break;
     }
-    if (event.runId !== null) {
-      this.#db.prepare(
-        'UPDATE runs SET updated_at = MAX(updated_at, ?) WHERE run_id = ?',
-      ).run(event.at, event.runId);
-    }
+    if (event.runId !== null) this.#journal.touchRun.run(event.at, event.runId);
   }
 
-  #applyRunStatus(event: Extract<RuntimeEvent, { type: 'run.status' }>): void {
-    const runId = event.runId;
-    if (runId === null) throw new RuntimeError('INVALID_INPUT', 'Run status events require a run id.');
-    const row = this.#db.prepare<[string], RunRow>(
-      'SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE run_id = ?',
-    ).get(runId);
-    if (row === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown run for status event.');
-    if (row.session_id !== event.sessionId) {
-      throw new RuntimeError('STORE_FAILURE', 'Run status event session does not match the stored run.');
-    }
-    const current = RunStatusSchema.safeParse(row.status);
+  #applyRunStatus(event: Extract<RuntimeEvent, { type: 'run.status' }>, runId: string, status: string): void {
+    const current = RunStatusSchema.safeParse(status);
     if (!current.success) throw new RuntimeError('STORE_FAILURE', 'Stored run status failed runtime validation.');
     if (isTerminalStatus(current.data)) {
       if (current.data !== event.status) {
         throw new RuntimeError('STORE_FAILURE', 'A terminal run cannot be updated with a different status.');
       }
       // Terminal evidence is immutable; a repeated terminal event only refreshes liveness.
-      this.#db.prepare('UPDATE runs SET updated_at = MAX(updated_at, ?) WHERE run_id = ?').run(event.at, runId);
+      this.#journal.touchRun.run(event.at, runId);
       return;
     }
-    this.#db.prepare(
-      'UPDATE runs SET status = ?, updated_at = MAX(updated_at, ?), error_json = ?, finish_reason = ? WHERE run_id = ?',
-    ).run(
+    this.#journal.setStatus.run(
       event.status,
       event.at,
       event.error === null ? null : canonicalJson(event.error),
@@ -828,13 +793,7 @@ export class SqliteStore implements Store {
   }
 
   #appendMessage(sessionId: string, message: HistoryMessage, eventId: string): void {
-    const next = this.#db.prepare<[string], { next_position: number }>(
-      'SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM messages WHERE session_id = ?',
-    ).get(sessionId);
-    const position = next?.next_position ?? 0;
-    this.#db.prepare(
-      'INSERT INTO messages (session_id, position, role, payload_json, event_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(sessionId, position, message.role, canonicalJson(message), eventId);
+    this.#journal.appendMessage.run(sessionId, sessionId, message.role, canonicalJson(message), eventId);
   }
 
   #applyApprovalRequested(event: Extract<RuntimeEvent, { type: 'approval.requested' }>): void {
@@ -889,7 +848,7 @@ export class SqliteStore implements Store {
     ).get(event.sessionId);
     if (session === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session for checkpoint.');
     if (session.latest_checkpoint_id !== null) {
-      const previous = this.#loadCheckpoint(session.latest_checkpoint_id);
+      const previous = this.#loadCheckpoint(session.latest_checkpoint_id, session.session_id);
       if (checkpoint.cutIndex < previous.cutIndex) {
         throw new RuntimeError('STORE_FAILURE', 'Checkpoint cut index would move backwards.');
       }
@@ -918,10 +877,10 @@ export class SqliteStore implements Store {
     ).run(checkpoint.checkpointId, event.sessionId);
   }
 
-  #loadCheckpoint(checkpointId: string): CompactionCheckpoint {
-    const row = this.#db.prepare<[string], CheckpointRow>(
-      'SELECT checkpoint_id, session_id, summary, cut_index, covered_messages, created_at, estimated_tokens_before, estimated_tokens_after FROM checkpoints WHERE checkpoint_id = ?',
-    ).get(checkpointId);
+  #loadCheckpoint(checkpointId: string, sessionId: string): CompactionCheckpoint {
+    const row = this.#db.prepare<[string, string], CheckpointRow>(
+      'SELECT checkpoint_id, session_id, summary, cut_index, covered_messages, created_at, estimated_tokens_before, estimated_tokens_after FROM checkpoints WHERE checkpoint_id = ? AND session_id = ?',
+    ).get(checkpointId, sessionId);
     if (row === undefined) throw new RuntimeError('STORE_FAILURE', 'Session references a missing checkpoint.');
     return parseCheckpoint({
       checkpointId: row.checkpoint_id,
@@ -974,6 +933,10 @@ export class SqliteStore implements Store {
   async lastEventSeq(sessionId: string): Promise<number> {
     const id = parseInput(IdSchema, 'lastEventSeq', sessionId);
     this.#assertOpen();
+    return this.#lastEventSeq(id);
+  }
+
+  #lastEventSeq(id: string): number {
     const row = this.#db.prepare<[string], { seq: number }>(
       'SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?',
     ).get(id);
@@ -1013,6 +976,10 @@ export class SqliteStore implements Store {
   async listPendingApprovals(sessionId?: string): Promise<ApprovalRequest[]> {
     const id = sessionId === undefined ? null : parseInput(IdSchema, 'listPendingApprovals', sessionId);
     this.#assertOpen();
+    return this.#pendingApprovals(id);
+  }
+
+  #pendingApprovals(id: string | null): ApprovalRequest[] {
     const rows = id === null
       ? this.#db.prepare<[], ApprovalRow>(
         'SELECT approval_id, run_id, session_id, tool_call_id, tool_name, input_json, created_at, decision, resolved_at, reason FROM approvals WHERE decision IS NULL ORDER BY created_at ASC, approval_id ASC',
@@ -1111,13 +1078,28 @@ export class SqliteStore implements Store {
     const steering = this.#db.prepare<[], EventRow>(
       "SELECT * FROM events WHERE type = 'steering.queued' ORDER BY session_id, seq",
     ).all();
+    if (!steering.length) return { interruptedRuns, closedToolCalls, expiredApprovals };
+    const candidates = this.#db.prepare<[string, string | null, number, string], EventRow>(
+      `SELECT * FROM events WHERE session_id = ? AND run_id IS ? AND seq > ? AND type = 'message.user'
+       AND json_extract(payload_json, '$.requestId') = ? ORDER BY seq`,
+    );
     for (const row of steering) {
-      const event = parseRuntimeEvent(parseJsonValue(row.payload_json));
-      if (event.type !== 'steering.queued') throw new RuntimeError('STORE_FAILURE', 'Steering journal type mismatch.');
-      const applied = this.#db.prepare<[string, string], { count: number }>(
-        "SELECT COUNT(*) AS count FROM events WHERE session_id = ? AND type = 'message.user' AND json_extract(payload_json, '$.requestId') = ?",
-      ).get(event.sessionId, event.requestId)?.count ?? 0;
-      if (applied === 0) committed.push(this.#appendValidated({
+      const event = storedEvent(row.payload_json);
+      if (event.type !== 'steering.queued' || event.sessionId !== row.session_id || event.runId !== row.run_id ||
+          event.id !== row.event_id) throw new RuntimeError('STORE_FAILURE', 'Steering journal identity mismatch.');
+      // A primary prompt and a correction may share a request ID. Even
+      // when the correction was queued first, only its own body settles it.
+      let applied = false;
+      for (const candidate of candidates.iterate(event.sessionId, event.runId, row.seq, event.requestId)) {
+        const later = storedEvent(candidate.payload_json);
+        if (later.type !== 'message.user' || later.sessionId !== event.sessionId || later.runId !== event.runId ||
+            later.id !== candidate.event_id) throw new RuntimeError('STORE_FAILURE', 'Steering application identity mismatch.');
+        if (canonicalJson(later.message) === canonicalJson(event.message)) {
+          applied = true;
+          break;
+        }
+      }
+      if (!applied) committed.push(this.#appendValidated({
         type: 'message.user', id: 'evt_' + randomUUID(), at: Math.max(this.#now(), event.at),
         sessionId: event.sessionId, runId: event.runId, requestId: event.requestId, message: event.message,
       }).event.id);
@@ -1126,31 +1108,31 @@ export class SqliteStore implements Store {
   }
 
   #closeIncompleteToolCalls(run: RunRow, committed: string[]): string[] {
-    const rows = this.#db.prepare<[string], MessageRow>(
-      'SELECT payload_json FROM messages WHERE session_id = ? ORDER BY position ASC',
-    ).all(run.session_id);
-    const expected: Array<{ toolCallId: string; toolName: string }> = [];
-    const closed = new Set<string>();
+    // A rejected duplicate proposal can be persisted before its error
+    // receipt. Only consume a preceding proposal from this very run.
+    const rows = this.#db.prepare<[string, string], MessageRow>(
+      `SELECT m.payload_json FROM events e JOIN messages m
+         ON m.event_id = e.event_id AND m.session_id = e.session_id
+       WHERE e.run_id = ? AND e.session_id = ? AND m.role IN ('assistant', 'tool')
+       ORDER BY m.position ASC`,
+    ).all(run.run_id, run.session_id);
+    type Proposal = { toolCallId: string; toolName: string };
+    const missing = new Set<Proposal>();
+    const pending = new Map<string, Proposal[]>();
     for (const row of rows) {
-      let value: unknown;
-      try {
-        value = JSON.parse(row.payload_json);
-      } catch {
-        throw new RuntimeError('STORE_FAILURE', 'Stored history message is not valid JSON.');
-      }
-      const message = parseHistoryMessage(value);
+      const message = storedMessage(row);
       if (message.role === 'assistant') {
-        for (const call of message.toolCalls) expected.push({ toolCallId: call.id, toolName: call.name });
+        for (const call of message.toolCalls) {
+          const proposal = { toolCallId: call.id, toolName: call.name };
+          const queue = pending.get(call.id) ?? [];
+          queue.push(proposal);
+          pending.set(call.id, queue);
+          missing.add(proposal);
+        }
       } else if (message.role === 'tool') {
-        closed.add(message.toolCallId);
+        const proposal = pending.get(message.toolCallId)?.shift();
+        if (proposal) missing.delete(proposal);
       }
-    }
-    const missing: Array<{ toolCallId: string; toolName: string }> = [];
-    const seen = new Set<string>();
-    for (const call of expected) {
-      if (closed.has(call.toolCallId) || seen.has(call.toolCallId)) continue;
-      seen.add(call.toolCallId);
-      missing.push(call);
     }
     const closedIds: string[] = [];
     for (const call of missing) {

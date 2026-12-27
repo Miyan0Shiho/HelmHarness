@@ -6,6 +6,8 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { windowsStagedFile } from './private-path.ts';
 
+export class FileChangedDuringWriteError extends Error {}
+
 function sameFile(expected: BigIntStats, actual: BigIntStats | undefined): boolean {
   return actual !== undefined && actual.isFile() && actual.nlink === 1n
     && actual.dev === expected.dev && actual.ino === expected.ino;
@@ -26,7 +28,7 @@ export function writeAtomicFile(
   const changed = new Error('Temporary file changed while writing.');
   const expected = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (!parent.isDirectory() || (expected && !expected.isFile())) throw new Error('Invalid file or directory.');
-  if (options.preserveMode !== undefined && !expected) throw new Error('File disappeared while writing.');
+  if (options.preserveMode !== undefined && !expected) throw new FileChangedDuringWriteError('File disappeared while writing.');
   let owned: BigIntStats | undefined;
   let fd: number | undefined;
   try {
@@ -54,7 +56,7 @@ export function writeAtomicFile(
     const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     if (current?.dev !== expected?.dev || current?.ino !== expected?.ino ||
         current?.ctimeNs !== expected?.ctimeNs || current?.mtimeNs !== expected?.mtimeNs) {
-      throw new Error('Target file changed while writing.');
+      throw new FileChangedDuringWriteError('Target file changed while writing.');
     }
     renameSync(temporary, path);
   } catch (error) {

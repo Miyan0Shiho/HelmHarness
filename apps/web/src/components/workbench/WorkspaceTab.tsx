@@ -7,35 +7,26 @@ import {
   Image as ImageIcon,
   Search,
   RefreshCw,
-  ArrowLeft,
   AtSign,
   Eye,
   EyeOff,
-  Copy,
-  Check,
   ChevronRight,
   ChevronDown,
   GitBranch,
-  Pencil,
-  Save,
-  X,
 } from 'lucide-react';
 import {
-  fetchWorkspaceFile,
   fetchWorkspaceGit,
   fetchWorkspaceTree,
   grepWorkspaceFiles,
-  saveWorkspaceFile,
   searchWorkspaceFiles,
 } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
-import type { WorkspaceFilePreview, WorkspaceGitView, WorkspaceGrepResult, WorkspaceTreeEntry } from '../../api/types.ts';
+import type { WorkspaceGitView, WorkspaceGrepResult, WorkspaceTreeEntry } from '../../api/types.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
-import { toast } from '../../stores/toast-store.ts';
 import { formatBytes } from '../../lib/format.ts';
-import { Badge, Button } from '../ui/primitives.tsx';
+import { Badge } from '../ui/primitives.tsx';
 import { DiffView } from '../ui/DiffView.tsx';
-import { CodeBlock, MarkdownView } from '../chat/MarkdownView.tsx';
+import { WorkspacePreview } from './WorkspacePreview.tsx';
 
 export function WorkspaceTab({
   sessionId,
@@ -44,10 +35,8 @@ export function WorkspaceTab({
   readonly sessionId: string;
   readonly revision: number;
 }) {
-  const previewPath = useUiStore(s => s.workspacePreviewPath);
-  const previewLine = useUiStore(s => s.workspacePreviewLine);
+  const selection = useUiStore(s => s.workspacePreviewBySession[sessionId]);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
-  const clearWorkspacePreview = useUiStore(s => s.clearWorkspacePreview);
   const queueComposerInsert = useUiStore(s => s.queueComposerInsert);
 
   const [mode, setMode] = useState<'files' | 'grep' | 'git'>('files');
@@ -63,14 +52,6 @@ export function WorkspaceTab({
   const [gitView, setGitView] = useState<WorkspaceGitView | null>(null);
   const [gitSelectedPath, setGitSelectedPath] = useState<string | null>(null);
   const [gitLoading, setGitLoading] = useState(false);
-  const [selectedFile, setSelectedFile] = useState<string | null>(previewPath);
-  const [preview, setPreview] = useState<WorkspaceFilePreview | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [editContent, setEditContent] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [svgSourceMode, setSvgSourceMode] = useState(false);
-  const [copiedContent, setCopiedContent] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadDir = useCallback(async (dirPath: string, hidden: boolean) => {
@@ -89,8 +70,6 @@ export function WorkspaceTab({
   useEffect(() => {
     setChildrenByDir({});
     setExpanded({});
-    setSelectedFile(null);
-    setPreview(null);
     setSearchQuery('');
     setSearchMatches(null);
     void loadDir('', showHidden);
@@ -145,50 +124,6 @@ export function WorkspaceTab({
   }, [mode, grepQuery, sessionId]);
 
   useEffect(() => {
-    if (previewPath) setSelectedFile(previewPath);
-  }, [previewPath]);
-
-  useEffect(() => {
-    if (!selectedFile) {
-      setPreview(null);
-      setEditing(false);
-      return;
-    }
-    const abort = new AbortController();
-    setPreviewLoading(true);
-    setEditing(false);
-    setSvgSourceMode(false);
-    setError(null);
-    void fetchWorkspaceFile(sessionId, selectedFile, abort.signal)
-      .then(data => {
-        if (!abort.signal.aborted) setPreview(data);
-      })
-      .catch(err => {
-        if (!abort.signal.aborted) setError(describeError(err));
-      })
-      .finally(() => {
-        if (!abort.signal.aborted) setPreviewLoading(false);
-      });
-    return () => abort.abort();
-  }, [sessionId, selectedFile, revision]);
-
-  const handleSaveEdit = async () => {
-    if (!selectedFile || saving) return;
-    setSaving(true);
-    try {
-      await saveWorkspaceFile(sessionId, selectedFile, editContent);
-      toast.success(`已保存 ${selectedFile}`);
-      setEditing(false);
-      const refreshed = await fetchWorkspaceFile(sessionId, selectedFile);
-      setPreview(refreshed);
-    } catch (err) {
-      toast.error(describeError(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  useEffect(() => {
     const trimmed = searchQuery.trim();
     if (!trimmed) {
       setSearchMatches(null);
@@ -216,15 +151,6 @@ export function WorkspaceTab({
     }
   };
 
-  const copyPreviewText = async () => {
-    if (!preview?.content) return;
-    try {
-      await navigator.clipboard.writeText(preview.content);
-      setCopiedContent(true);
-      setTimeout(() => setCopiedContent(false), 1600);
-    } catch { /* ignore */ }
-  };
-
   const renderTree = (dirPath: string, depth: number) => {
     const entries = childrenByDir[dirPath];
     if (!entries) return null;
@@ -234,15 +160,10 @@ export function WorkspaceTab({
     return entries.map(entry => {
       const isDir = entry.kind === 'dir';
       const isOpen = Boolean(expanded[entry.relPath]);
-      const isSelected = selectedFile === entry.relPath;
       return (
         <div key={entry.relPath}>
           <div
-            className={`group flex items-center rounded-[6px] transition-colors ${
-              isSelected
-                ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)] font-medium'
-                : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]'
-            }`}
+            className="group flex items-center rounded-[6px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors"
           >
             <button
               type="button"
@@ -286,7 +207,7 @@ export function WorkspaceTab({
             {!isDir && (
               <button
                 type="button"
-                onClick={() => queueComposerInsert(`@${entry.relPath}`)}
+                onClick={() => queueComposerInsert(sessionId, `@${entry.relPath}`)}
                 title={`引用 @${entry.relPath} 到输入框`}
                 aria-label={`引用 ${entry.relPath}`}
                 className="hidden group-hover:inline-flex items-center justify-center p-1 mr-1 rounded-[4px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-muted)] cursor-pointer shrink-0"
@@ -312,147 +233,15 @@ export function WorkspaceTab({
     });
   };
 
-  if (selectedFile) {
+  if (selection) {
     return (
-      <div className="h-full flex flex-col" data-workspace-preview>
-        {/* Single Consolidated Preview Header — zero duplicate metadata bars */}
-        <div className="px-3 py-2 border-b border-[var(--hh-border)] flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedFile(null);
-              clearWorkspacePreview();
-            }}
-            className="inline-flex items-center gap-1 text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] cursor-pointer shrink-0 transition-colors"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>目录</span>
-          </button>
-          <span className="text-[var(--hh-border-strong)] select-none">/</span>
-          <span className="font-mono text-[12px] text-[var(--hh-text-primary)] truncate flex-1" title={selectedFile}>
-            {selectedFile}
-          </span>
-          {preview && (
-            <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0 hidden sm:inline">
-              {formatBytes(preview.sizeBytes)}
-            </span>
-          )}
-          {preview?.truncated && <Badge tone="warn">截断</Badge>}
-          {preview?.kind === 'text' && preview.content !== undefined && !preview.truncated && !editing && (
-            <button
-              type="button"
-              onClick={() => {
-                setEditContent(preview.content ?? '');
-                setEditing(true);
-              }}
-              title="在线编辑并保存"
-              className="p-1.5 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0 transition-colors"
-            >
-              <Pencil className="w-3.5 h-3.5" />
-            </button>
-          )}
-          {editing && (
-            <>
-              <Button size="xs" variant="primary" disabled={saving} onClick={() => { void handleSaveEdit(); }}>
-                <Save className="w-3 h-3" /> {saving ? '保存中…' : '保存'}
-              </Button>
-              <button
-                type="button"
-                onClick={() => setEditing(false)}
-                title="取消编辑"
-                className="p-1.5 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
-          {preview?.kind === 'text' && preview.content !== undefined && !editing && (
-            <button
-              type="button"
-              onClick={() => { void copyPreviewText(); }}
-              title="复制文件内容"
-              className="p-1.5 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0 transition-colors"
-            >
-              {copiedContent ? <Check className="w-3.5 h-3.5 text-[var(--hh-ok)]" /> : <Copy className="w-3.5 h-3.5" />}
-            </button>
-          )}
-          <Button
-            size="xs"
-            variant="secondary"
-            onClick={() => queueComposerInsert(`@${selectedFile}`)}
-            title="引用到输入框"
-          >
-            <AtSign className="w-3 h-3" />
-            引用
-          </Button>
-        </div>
-
-        <div className="flex-1 overflow-auto">
-          {previewLoading && (
-            <div className="p-4 space-y-2.5">
-              <div className="hh-skeleton h-3.5 w-3/4" />
-              <div className="hh-skeleton h-3.5 w-full" />
-              <div className="hh-skeleton h-3.5 w-5/6" />
-              <div className="hh-skeleton h-3.5 w-2/3" />
-            </div>
-          )}
-          {error && <div role="alert" className="p-4 text-[12px] text-[var(--hh-err)]">{error}</div>}
-          {!previewLoading && preview && (
-            <>
-              {preview.kind === 'image' && preview.dataUrl && (
-                <div className="p-4 flex justify-center">
-                  <img src={preview.dataUrl} alt={preview.name} className="max-w-full max-h-[65vh] object-contain rounded-[6px] border border-[var(--hh-border)]" />
-                </div>
-              )}
-
-              {preview.kind === 'binary_unsupported' && (
-                <div className="p-6 text-center text-[12px] text-[var(--hh-text-tertiary)]">
-                  二进制文件暂不支持文本预览
-                </div>
-              )}
-
-              {preview.kind === 'text' && preview.content !== undefined && (
-                editing ? (
-                  <textarea
-                    value={editContent}
-                    onChange={e => setEditContent(e.target.value)}
-                    spellCheck={false}
-                    className="w-full h-full min-h-[300px] p-3.5 bg-[var(--hh-bg-canvas)] font-mono text-[12px] leading-[1.6] text-[var(--hh-text-primary)] focus:outline-none resize-none"
-                  />
-                ) : preview.mimeType === 'image/svg+xml' && preview.dataUrl && !svgSourceMode ? (
-                  <div className="p-4 space-y-3">
-                    <div className="flex justify-end">
-                      <Button size="xs" variant="ghost" onClick={() => setSvgSourceMode(true)}>查看 XML 源码</Button>
-                    </div>
-                    <div className="flex justify-center p-4 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)]">
-                      <img src={preview.dataUrl} alt={preview.name} className="max-w-full max-h-[55vh] object-contain" />
-                    </div>
-                  </div>
-                ) : preview.language === 'markdown' ? (
-                  <div className="p-4">
-                    <MarkdownView content={preview.content} />
-                  </div>
-                ) : (
-                  <div className="h-full">
-                    {preview.mimeType === 'image/svg+xml' && preview.dataUrl && (
-                      <div className="px-3 pt-2 flex justify-end">
-                        <Button size="xs" variant="ghost" onClick={() => setSvgSourceMode(false)}>预览矢量图</Button>
-                      </div>
-                    )}
-                    <CodeBlock
-                      bare
-                      showLineNumbers
-                      highlightLine={selectedFile === previewPath ? previewLine : null}
-                      code={preview.content}
-                      language={preview.language ?? 'text'}
-                    />
-                  </div>
-                )
-              )}
-            </>
-          )}
-        </div>
-      </div>
+      <WorkspacePreview
+        key={JSON.stringify([sessionId, selection.path])}
+        sessionId={sessionId}
+        path={selection.path}
+        line={selection.line}
+        revision={revision}
+      />
     );
   }
 
@@ -611,7 +400,7 @@ export function WorkspaceTab({
                   >
                     <button
                       type="button"
-                      onClick={() => m.kind === 'file' && setSelectedFile(m.relPath)}
+                      onClick={() => m.kind === 'file' && openWorkspaceFile(sessionId, m.relPath)}
                       className="flex-1 min-w-0 flex items-center gap-2 px-2.5 py-1.5 text-left text-[12px] text-[var(--hh-text-primary)] cursor-pointer"
                     >
                       {m.kind === 'dir' ? (
@@ -624,7 +413,7 @@ export function WorkspaceTab({
                     {m.kind === 'file' && (
                       <button
                         type="button"
-                        onClick={() => queueComposerInsert(`@${m.relPath}`)}
+                        onClick={() => queueComposerInsert(sessionId, `@${m.relPath}`)}
                         title={`引用 @${m.relPath}`}
                         className="hidden group-hover:inline-flex p-1 mr-1 rounded-[4px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-muted)] cursor-pointer shrink-0"
                       >

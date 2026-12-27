@@ -1,8 +1,11 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isNativeError } from 'node:util/types';
-import { dirname, join, resolve } from 'node:path';
-import { DEEPSEEK_MODELS, findDeepSeekModelSpec, type TraceBundle, type TraceQuery } from '@helmharness/contracts';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  ApprovalResolutionBodySchema, DEEPSEEK_MODELS, UpdateSessionPermissionBodySchema,
+  findDeepSeekModelSpec, getApprovalRuleScope, type TraceBundle, type TraceQuery,
+} from '@helmharness/contracts';
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
   linkJournal, type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
@@ -33,7 +36,7 @@ import { HookManager, type HooksConfig } from './hooks/index.ts';
 import { FileArtifactManager, createFileTools } from './files/index.ts';
 import { CheckpointManager, wrapToolsWithCheckpoints } from './checkpoints/index.ts';
 import { QuestionManager, createQuestionTools } from './questions/index.ts';
-import { PermissionManager, suggestRulePattern } from './permissions/index.ts';
+import { PermissionManager } from './permissions/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
@@ -41,6 +44,7 @@ import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolR
 import { attachmentGuide, sessionBase, restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
+import { probeModelConnection } from './model-connection.ts';
 import {
   ServiceFailure, type HarnessService, type InstructionsView, type ServiceNotification, type SessionView,
 } from './service-contract.ts';
@@ -158,6 +162,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
   };
   const defaultWorkspace = workspacePath(options.defaultWorkspace);
+  const permissions = new PermissionManager(options.dataDir);
   const entries = new Map<string, RuntimeEntry>();
   // Session extensions outlive a provider/configuration replacement. In
   // particular a model settings update must not silently deactivate a skill.
@@ -214,11 +219,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     protectedPaths: serviceProtectedPaths,
   });
   const questions = new QuestionManager();
-  const permissions = new PermissionManager(options.dataDir);
   const mcp = new McpManagement({
     store: new McpConfigStore({ dataDir: options.dataDir }),
     sessionExists: async id => (await store.getSession(id)) !== null,
-    isSessionIdle: async id => (await store.loadSession(id)).activeRun === null && entries.get(id)?.compaction == null,
+    isSessionIdle: async id => statusFor(id).activeRun === null && entries.get(id)?.compaction == null,
   });
   const memory = new MemoryManager({
     dataDir: options.dataDir,
@@ -249,7 +253,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         return (await store.loadSession(id)).messages;
       },
       async isActive(id) {
-        return (await store.loadSession(id)).activeRun !== null || entries.get(id)?.compaction != null;
+        return statusFor(id).activeRun !== null || entries.get(id)?.compaction != null;
       },
     },
     getModel() {
@@ -303,6 +307,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const record = await store.getSession(sessionId);
     if (record === null) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
     return record;
+  }
+  function statusFor(id: string) {
+    const snapshot = store.sessionStatus(id);
+    if (!snapshot) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+    return snapshot;
   }
   async function locked<T>(id: string, operation: () => Promise<T>): Promise<T> {
     ensureOpen();
@@ -483,9 +492,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const record = await session(id);
     const existing = entries.get(id);
     if (existing !== undefined) {
-      const snapshot = await store.loadSession(id);
       // Never change provider/key or execution ownership underneath an active operation.
-      if (existing.revision === revision || snapshot.activeRun !== null || existing.compaction !== null) return existing;
+      if (existing.revision === revision || existing.compaction !== null || statusFor(id).activeRun !== null) return existing;
       await existing.runtime.close();
       existing.unsubscribe();
       entries.delete(id);
@@ -575,6 +583,111 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     return entry;
   }
 
+  function idleSource(sessionId: string, expectedLastSeq?: number) {
+    const { session: source, activeRun, lastSeq } = statusFor(sessionId);
+    if (activeRun !== null || entries.get(sessionId)?.compaction != null) {
+      throw new ServiceFailure('SESSION_BUSY', '请先停止当前运行或压缩，再执行回退或分叉。', 409);
+    }
+    if (expectedLastSeq !== undefined && expectedLastSeq !== lastSeq) {
+      throw new ServiceFailure('CHECKPOINT_HISTORY_CHANGED', '会话历史已变化，请刷新并重新确认回退范围。', 409);
+    }
+    return source;
+  }
+
+  const retiring = new Set<string>();
+  const contains = (root: string, cwd: string): boolean => {
+    const path = relative(root, cwd);
+    return !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep);
+  };
+  // A fork need not have its own checkout. Check even idle sessions and
+  // nested workspaces without paging. Registration is synchronous until
+  // SQLite inserts the session, so the fence covers the entire Git operation.
+  async function retireUnusedCheckout(cwd: string): Promise<void> {
+    const managed = (await worktrees.list()).find(wt => relative(wt.path, cwd) === '');
+    if (!managed || retiring.has(managed.path)) return;
+    const workspaces = [defaultWorkspace, resolve(options.dataDir), ...store.sessionWorkspaces()];
+    if (workspaces.some(path => contains(managed.path, path))) return;
+    retiring.add(managed.path);
+    try { await worktrees.remove(managed.id); }
+    finally { retiring.delete(managed.path); }
+  }
+
+  type ForkInput = Parameters<HarnessService['forkSession']>[0];
+  /** The caller holds the source lock. Publish only after all synchronous local effects
+   * are ready. No new execution is started in this window. */
+  async function forkLocked<T>(
+    source: SessionRecord, input: ForkInput, beforePublish: (fork: SessionRecord) => T,
+  ): Promise<{ fork: SessionRecord; result: T }> {
+    const sessionId = randomUUID();
+    const profile = profiles.get(source.sessionId);
+    const worktree = input.worktree ? await worktrees.create({ cwd: source.cwd }) : null;
+    let fork: SessionRecord | undefined;
+    let result: T;
+    try {
+      profiles.create(sessionId, profile);
+      fork = store.forkSessionSync({ sourceSessionId: source.sessionId, sessionId,
+        cwd: worktree?.path ?? source.cwd,
+        ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) });
+      result = beforePublish(fork);
+    } catch (error) {
+      if (fork) {
+        // Retain the immutable workflow profile if removing the branch itself fails.
+        try { await store.deleteSession(sessionId); }
+        catch {
+          throw new ServiceFailure('FORK_CLEANUP_FAILED', '检查未完成的回退分支后再重试。分支 ID 为 ' + sessionId, 500);
+        }
+      }
+      if (worktree !== null) await retireUnusedCheckout(worktree.path).catch(() => {});
+      try { profiles.delete(sessionId); } catch { /* Preserve the original failure. */ }
+      try { permissions.deleteSession(sessionId); } catch { /* A discarded ID cannot grant a new session permissions. */ }
+      throw error;
+    }
+    if (diagnostics) {
+      const copyThrough = await store.lastEventSeq(fork.sessionId).catch(() => 0);
+      diagnostics.record({ sessionId: fork.sessionId, journalSeq: copyThrough }, 'session.forked', () => ({
+        parentTraceId: traces.traceId(source.sessionId), copyThrough,
+        messageCount: input.messageCount ?? null, inheritedUsage: 'excluded',
+      }));
+    }
+    notify({ kind: 'session-created', session: fork });
+    return { fork, result };
+  }
+
+  function inheritRewindMode(sourceId: string, forkId: string) {
+    const mode = permissions.getPolicy(sourceId).mode;
+    if (permissions.getPolicy(forkId).mode !== mode) permissions.setMode(forkId, mode);
+  }
+
+/** Only idempotent, session-scoped local maintenance belongs here. Never
+   * rerun a hook, remove a checkout or dispatch a tool on startup. */
+  function finishSessionCleanup(id: string): void {
+    const pending: string[] = [];
+    const clear = (area: string, operation: () => void) => {
+      try { operation(); } catch { pending.push(area); }
+    };
+    clear('permissions', () => permissions.deleteSession(id));
+    clear('goals', () => { goals.deleteForSession(id); });
+    clear('checkpoints', () => checkpoints.deleteSession(id));
+    clear('files', () => files.deleteSession(id));
+    clear('profile', () => profiles.delete(id));
+    clear('trace', () => {
+      if (!traces.deleteSession(id)) throw new Error('Cannot confirm trace cleanup.');
+    });
+    if (pending.length === 0) clear('receipt', () => store.finishSessionCleanup(id));
+    if (pending.length) {
+      const code = pending.length === 1 && pending[0] === 'trace' ? 'TRACE_PURGE_FAILED'
+        : pending.length === 1 && pending[0] === 'profile' ? 'PROFILE_PURGE_FAILED' : 'SESSION_CLEANUP_INCOMPLETE';
+      throw new ServiceFailure(code,
+        '会话已删除。以下本地数据仍需清理，重试删除或重启服务可再次处理。' + pending.join(', '), 500);
+    }
+  }
+
+  for (const id of store.pendingSessionCleanups()) {
+    try { finishSessionCleanup(id); }
+    catch { process.emitWarning('A deleted session still needs local cleanup.', { code: 'SESSION_CLEANUP_INCOMPLETE' }); }
+  }
+
   const service: HarnessService = {
     browsers, desktops, memory, hooks, files, checkpoints, questions,
     protectedPaths: serviceProtectedPaths,
@@ -602,9 +715,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async createSession(input) {
       ensureOpen();
-      const record = await store.createSession({
-        ...input, cwd: workspacePath(input.cwd ?? defaultWorkspace),
-      });
+      const cwd = workspacePath(input.cwd ?? defaultWorkspace);
+      if ([...retiring].some(root => contains(root, cwd))) {
+        throw new ServiceFailure('WORKTREE_REMOVING', 'This managed checkout is being removed.', 409);
+      }
+      const record = await store.createSession({ ...input, cwd });
       diagnostics?.record({ sessionId: record.sessionId }, 'session.opened', (e) => ({
         workspace: e.ref(record.cwd), origin: options.demo ? 'demo' : 'local',
       }));
@@ -621,9 +736,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async deleteSession({ sessionId }) {
       return admitted(() => locked(sessionId, async () => {
-        const record = await session(sessionId);
-        const snapshot = await store.loadSession(sessionId);
-        if (snapshot.activeRun !== null || entries.get(sessionId)?.compaction != null) {
+        if (store.pendingSessionCleanups().includes(sessionId)) {
+          finishSessionCleanup(sessionId);
+          return;
+        }
+        const { session: record, activeRun } = statusFor(sessionId);
+        if (activeRun !== null || entries.get(sessionId)?.compaction != null) {
           throw new ServiceFailure('SESSION_BUSY', 'Stop the active run or compaction before deleting this session.', 409);
         }
         const entry = entries.get(sessionId);
@@ -640,18 +758,6 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         await browsers.close(sessionId).catch(() => {});
         await desktops.closeSession(sessionId).catch(() => {});
         questions.cancelSession(sessionId);
-        permissions.deleteSession(sessionId);
-        goals.deleteForSession(sessionId);
-        checkpoints.deleteSession(sessionId);
-        for (const f of files.listFiles(sessionId)) {
-          files.deleteFile(sessionId, f.fileId);
-        }
-        const managedList = await worktrees.list().catch(() => []);
-        const ownedWorktree = managedList.find(wt => resolve(wt.path) === resolve(record.cwd));
-        if (ownedWorktree !== undefined) {
-          // Only auto-remove if clean; dirty worktrees are preserved so user edits are never lost.
-          await worktrees.remove(ownedWorktree.id, { force: false, deleteBranch: false }).catch(() => {});
-        }
         const mcpState = await mcp.sessionView(sessionId).catch(() => null);
         if (mcpState !== null) {
           for (const srv of mcpState.servers) {
@@ -661,69 +767,23 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           }
         }
         await mcp.closeSession(sessionId).catch(() => {});
+        if (!await store.deleteSession(sessionId, { queueCleanup: true })) {
+          throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+        }
         void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
-        await store.deleteSession(sessionId);
-        const purged = traces.deleteSession(sessionId);
-        notify({ kind: 'session-deleted', sessionId });
-        if (!purged) throw new ServiceFailure('TRACE_PURGE_FAILED',
-          'The session was deleted. Removal of its diagnostic data could not be confirmed.', 500);
+        try { finishSessionCleanup(sessionId); }
+        finally { notify({ kind: 'session-deleted', sessionId }); }
+        // Defer any uncertain, changed or shared checkout to explicit user management.
+        await retireUnusedCheckout(record.cwd).catch(() => {});
       }));
     },
     async listSessions(listOptions) { ensureOpen(); return store.listSessions(listOptions); },
     async testModelConnection(input) {
       ensureOpen();
-      const current = settings.view();
-      const rawBase = input?.baseUrl?.trim() || current.provider.baseUrl;
-      const apiKey = input?.apiKey?.trim() || (current.hasApiKey ? settings.credentials().apiKey : undefined);
-      if (!apiKey) {
-        return { ok: false, latencyMs: 0, models: [], error: '请先填写或保存 DeepSeek API 密钥后再测试连接。' };
+      if (options.demo) {
+        return { ok: false, latencyMs: 0, models: [], error: '演示模式不连接外部模型服务。' };
       }
-      let targetUrl: URL;
-      try {
-        const cleanBase = rawBase.replace(/\/+$/, '');
-        const modelsPath = cleanBase.endsWith('/v1') ? `${cleanBase}/models` : `${cleanBase}/v1/models`;
-        targetUrl = new URL(modelsPath);
-        if (!['http:', 'https:'].includes(targetUrl.protocol)) throw new Error('仅支持 HTTP/HTTPS 地址。');
-      } catch (err) {
-        return { ok: false, latencyMs: 0, models: [], error: err instanceof Error ? err.message : '服务地址格式无效。' };
-      }
-      const started = Date.now();
-      const abort = new AbortController();
-      const timer = setTimeout(() => abort.abort(), 8_000);
-      timer.unref?.();
-      try {
-        const res = await fetch(targetUrl, {
-          method: 'GET',
-          headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
-          signal: abort.signal,
-          redirect: 'error',
-        });
-        const latencyMs = Math.max(0, Date.now() - started);
-        if (!res.ok) {
-          return {
-            ok: false,
-            latencyMs,
-            models: [],
-            error: res.status === 401 ? 'API 密钥无效或已过期 (401)。' : `DeepSeek 接口返回 HTTP ${res.status}。`,
-          };
-        }
-        const json = await res.json().catch(() => ({})) as { data?: Array<{ id?: unknown }> };
-        const models = Array.isArray(json.data)
-          ? json.data.map(item => (typeof item?.id === 'string' ? item.id : null)).filter((id): id is string => id !== null)
-          : [];
-        return { ok: true, latencyMs, models };
-      } catch (err) {
-        const latencyMs = Math.max(0, Date.now() - started);
-        const isTimeout = err instanceof Error && err.name === 'AbortError';
-        return {
-          ok: false,
-          latencyMs,
-          models: [],
-          error: isTimeout ? '连接超时（8 秒），请检查网络或代理设置。' : '无法连接到指定的 DeepSeek 服务地址。',
-        };
-      } finally {
-        clearTimeout(timer);
-      }
+      return probeModelConnection(settings, input);
     },
     async listAvailableModels() {
       ensureOpen();
@@ -846,15 +906,18 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         return service.getInstructions({ sessionId });
       }));
     },
+    async getSessionRecord({ sessionId }) {
+      ensureOpen();
+      return session(sessionId);
+    },
     async getSession({ sessionId }): Promise<SessionView> {
       ensureOpen();
-      const record = await session(sessionId);
-      const lastSeq = await store.lastEventSeq(sessionId);
-      const snapshot = await store.loadSession(sessionId);
-      const approvals = await store.listPendingApprovals(sessionId);
+      const projection = store.sessionProjection(sessionId);
+      if (!projection) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+      const { session: record, lastSeq, snapshot, messageRunIds, approvals } = projection;
       const compaction = entries.get(sessionId)?.compaction;
       return {
-        session: record, lastSeq, messages: snapshot.messages, checkpoint: snapshot.checkpoint, approvals,
+        session: record, lastSeq, messages: snapshot.messages, messageRunIds, checkpoint: snapshot.checkpoint, approvals,
         activity: snapshot.activeRun !== null ? { kind: 'run', run: snapshot.activeRun }
           : compaction != null ? { kind: 'compaction', compactionId: compaction.compactionId }
           : { kind: 'idle' },
@@ -894,16 +957,16 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ensureOpen(); await session(sessionId);
       return permissions.getPolicy(sessionId);
     },
-    async updatePermissions({ sessionId, mode, addRule, removeRuleId }) {
-      ensureOpen(); await session(sessionId);
-      if (mode !== undefined) permissions.setMode(sessionId, mode);
-      if (addRule !== undefined) permissions.addRule(sessionId, addRule);
-      if (removeRuleId !== undefined) permissions.removeRule(sessionId, removeRuleId);
-      diagnostics?.record({ sessionId }, 'control.changed', e => ({
-        control: 'permission', version: e.ref(JSON.stringify(permissions.getPolicy(sessionId))),
-        mode: mode ?? null, added: !!addRule, removed: !!removeRuleId,
-      }));
-      return permissions.getPolicy(sessionId);
+    async updatePermissions({ sessionId, ...changes }) {
+      return locked(sessionId, async () => {
+        await session(sessionId);
+        const policy = permissions.update(sessionId, changes);
+        diagnostics?.record({ sessionId }, 'control.changed', e => ({
+          control: 'permission', version: e.ref(JSON.stringify(policy)),
+          mode: changes.mode ?? null, added: !!changes.addRule, removed: !!changes.removeRuleId,
+        }));
+        return policy;
+      });
     },
     async submit(input) {
       return admitted(() => locked(input.sessionId, async () => {
@@ -912,6 +975,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const blocks: ToolContentBlock[] = [...(input.contentBlocks ?? [])];
         const attachedLines: string[] = [];
         const selected: { id: string; included: boolean; image: boolean }[] = [];
+        let readImages = false;
         if (input.attachments && input.attachments.length > 0) {
           const { cwd } = await session(input.sessionId);
           let totalImageBytes = 0;
@@ -932,6 +996,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
               && blocks.length < TOOL_CONTENT_LIMITS.maxBlocks
             ) {
               const available = Math.min(TOOL_CONTENT_LIMITS.maxImageBytes, TOOL_CONTENT_LIMITS.maxTotalImageBytes - totalImageBytes);
+              readImages = true;
               const image = await files.readAttachment(cwd, rec, available);
               if (image) {
                 totalImageBytes += image.length;
@@ -945,6 +1010,18 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
               }
             }
           }
+        }
+        // DELETE /files can run while an image stream is being read. A
+        // message with an explicit selection must not become a partial one.
+        const unavailable = selected.some(item =>
+          !item.included || (readImages && !files.getFile(input.sessionId, item.id)));
+        if (unavailable) {
+          diagnostics?.record({ sessionId: input.sessionId }, 'control.changed', e => ({
+            control: 'submit', stage: 'rejected', reason: 'attachment_unavailable', request: e.ref(input.requestId),
+            attachments: selected.map(x => ({ id: e.ref(x.id), included: false, image: false })),
+            blocks: 0,
+          }));
+          throw new ServiceFailure('ATTACHMENT_UNAVAILABLE', '附件已移除或不属于此会话，请移除失效的附件或重新上传。', 409);
         }
         const submitText = attachedLines.length > 0
           ? `${input.text}\n\n[本轮附加文件]\n${attachedLines.join('\n')}`
@@ -1051,32 +1128,21 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async forkSession(input) {
       return admitted(() => locked(input.sessionId, async () => {
-        const source = await session(input.sessionId);
-        if ((await store.loadSession(input.sessionId)).activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
-          throw new ServiceFailure('SESSION_BUSY', 'Stop the source session before forking it.', 409);
-        }
-        const sessionId = randomUUID();
-        const profile = profiles.get(input.sessionId);
-        profiles.create(sessionId, profile);
-        const worktree = input.worktree ? await worktrees.create({ cwd: source.cwd }) : null;
-        try {
-          const fork = await store.forkSession({ sourceSessionId: source.sessionId, sessionId,
-            cwd: worktree?.path ?? source.cwd,
-            ...(input.title === undefined ? {} : { title: input.title }),
-            ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) });
-          if (diagnostics) {
-            const copyThrough = await store.lastEventSeq(fork.sessionId).catch(() => 0);
-            diagnostics.record({ sessionId: fork.sessionId, journalSeq: copyThrough }, 'session.forked', () => ({
-              parentTraceId: traces.traceId(source.sessionId), copyThrough,
-              messageCount: input.messageCount ?? null, inheritedUsage: 'excluded',
-            }));
-          }
-          notify({ kind: 'session-created', session: fork });
-          return fork;
-        } catch (error) {
-          if (worktree !== null) await worktrees.remove(worktree.id).catch(() => {});
-          throw error;
-        }
+        const source = idleSource(input.sessionId);
+        return (await forkLocked(source, input, () => undefined)).fork;
+      }));
+    },
+    async restoreCheckpoint(input) {
+      return admitted(() => locked(input.sessionId, async () => {
+        const source = idleSource(input.sessionId, input.expectedLastSeq);
+        const restore = () => checkpoints.restore({ ...input, cwd: source.cwd });
+        if (input.scope === 'file' || input.rewindTo === undefined) return restore();
+        const { fork, result } = await forkLocked(source,
+          { sessionId: source.sessionId, messageCount: input.rewindTo }, branch => {
+            inheritRewindMode(source.sessionId, branch.sessionId);
+            return restore();
+          });
+        return { ...result, rewoundSession: { sessionId: fork.sessionId, title: fork.title } };
       }));
     },
     async listBranches({ sessionId }) {
@@ -1085,15 +1151,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       return store.listSessionBranches(sessionId);
     },
     async rewindSession(input) {
-      const forked = await service.forkSession({
-        sessionId: input.sessionId,
-        messageCount: input.messageCount,
-        ...(input.title === undefined ? {} : { title: input.title }),
-      });
-      const sourcePerm = permissions.getPolicy(input.sessionId);
-      if (sourcePerm.mode !== 'ask') {
-        permissions.setMode(forked.sessionId, sourcePerm.mode);
-      }
+      const { fork: forked } = await admitted(() => locked(input.sessionId, async () => {
+        const source = idleSource(input.sessionId);
+        // Uploaded files belong to the source session. A branch receives
+        // history only, so reject before creating an unusable new branch.
+        if (input.attachments?.length) {
+          throw new ServiceFailure('ATTACHMENT_UNAVAILABLE', '附件仅属于原会话，请先创建分支再重新上传。', 409);
+        }
+        return forkLocked(source, input, branch => inheritRewindMode(input.sessionId, branch.sessionId));
+      }));
       if (input.skills && input.skills.length > 0) {
         for (const skillName of input.skills) {
           await service.activateSkill({ sessionId: forked.sessionId, name: skillName });
@@ -1104,7 +1170,6 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           sessionId: forked.sessionId,
           requestId: input.requestId ?? randomUUID(),
           text: input.newPrompt,
-          ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
         });
         return { session: forked, run: submitted.run };
       }
@@ -1112,8 +1177,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async listWorktrees() {
       ensureOpen();
-      const records = await worktrees.list();
-      return Promise.all(records.map(r => worktrees.status(r.id)));
+      return worktrees.statuses();
     },
     async getWorktreeDiff({ id }) {
       ensureOpen();
@@ -1169,8 +1233,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async startReview(input) {
       const record = await locked(input.sessionId, async () => {
-        const source = await session(input.sessionId);
-        if ((await store.loadSession(input.sessionId)).activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
+        const { session: source, activeRun } = statusFor(input.sessionId);
+        if (activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
           throw new ServiceFailure('SESSION_BUSY', 'Wait for the source session to finish before collecting a review snapshot.', 409);
         }
         const snapshot = await collectReview({ cwd: source.cwd, target: input.target,
@@ -1184,52 +1248,86 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const result = await service.submit({ sessionId: record.review.sessionId, requestId: randomUUID(), text: record.text });
       return { session: record.review, run: result.run };
     },
-    async cancel({ sessionId, runId }) {
-      // Invalidate autonomous continuation before waiting for any terminal
-      // event. The driver's own scoped cancellation must not recurse here.
+    async cancel({ sessionId, runId, target }) {
+      const expectedRunId = target?.kind === 'run' ? target.runId : runId;
       if (runId === undefined) {
-        ensureOpen(); await session(sessionId);
-        const goal = goals.getOpen(sessionId);
-        if (goal !== null) await goalDriver.stop({ sessionId, goalId: goal.goalId });
+        // Check the rendered activity before pausing a goal. The driver disarms
+        // synchronously, then re-enters cancel(runId) through the same lock.
+        // Return its promise inside an object so the lock is released first.
+        const { stopping } = await locked(sessionId, async () => {
+          await session(sessionId);
+          if (target) {
+            const run = target.kind === 'run' ? await store.getRun(target.runId) : null;
+            const matches = target.kind === 'run'
+              ? run !== null && run.sessionId === sessionId && !isTerminalStatus(run.status)
+              : entries.get(sessionId)?.compaction?.compactionId === target.compactionId;
+            if (!matches) {
+              throw new ServiceFailure('SESSION_ACTIVITY_CHANGED', '目标已结束或更换，请核对当前任务后再停止。', 409);
+            }
+          }
+          const goal = goals.getOpen(sessionId);
+          return { stopping: goal === null ? null : goalDriver.stop({ sessionId, goalId: goal.goalId }) };
+        });
+        await stopping;
       }
       await locked(sessionId, async () => {
         await session(sessionId);
         const entry = entries.get(sessionId);
-        if (runId === undefined && entry?.compaction != null) {
+        // Activity may have changed again while the driver stopped its own
+        // continuation. Never fall through from a finished compaction to a run.
+        if (target?.kind === 'compaction') {
+          if (entry?.compaction?.compactionId === target.compactionId) {
+            await entry.runtime.cancelCompaction(target.compactionId);
+          }
+          return;
+        }
+        if (expectedRunId === undefined && entry?.compaction != null) {
           await entry.runtime.cancelCompaction(entry.compaction.compactionId);
           return;
         }
-        const snapshot = await store.loadSession(sessionId);
-        if (snapshot.activeRun === null) return;
-        if (runId !== undefined && snapshot.activeRun.runId !== runId) return;
+        const run = expectedRunId === undefined
+          ? statusFor(sessionId).activeRun : await store.getRun(expectedRunId);
+        if (run === null || run.sessionId !== sessionId || isTerminalStatus(run.status)) return;
         if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'Run needs recovery after restart.', 409);
-        await entry.runtime.cancel(snapshot.activeRun.runId);
+        await entry.runtime.cancel(run.runId);
       });
     },
-    async approve(input) {
+    async approve({ approvalId, ...raw }) {
       ensureOpen();
-      const approval = (await store.listPendingApprovals()).find(item => item.approvalId === input.approvalId);
+      const input = ApprovalResolutionBodySchema.parse(raw);
+      const approval = (await store.listPendingApprovals()).find(item => item.approvalId === approvalId);
       if (approval === undefined) throw new ServiceFailure('APPROVAL_NOT_FOUND', 'Approval is no longer pending.', 409);
       const entry = entries.get(approval.sessionId);
       if (entry === undefined) throw new ServiceFailure('APPROVAL_NOT_OWNED', 'Approval expired after restart.', 409);
-      if (input.decision === 'approve_session' || input.decision === 'approve_rule') {
-        const pattern = input.rulePattern ?? suggestRulePattern(approval.toolName, approval.input);
-        permissions.addRule(approval.sessionId, {
+      // Validate the complete rule before consuming the pending approval. Only
+      // the winning decision may publish it, after the runtime's policy recheck.
+      const scope = input.decision === 'approve_session' || input.decision === 'approve_rule'
+        ? getApprovalRuleScope(approval.toolName, approval.input) : null;
+      if (scope?.kind === 'unsupported') {
+        throw new ServiceFailure('APPROVAL_SCOPE_UNAVAILABLE', '此调用无法生成明确的允许规则，请选择允许一次或拒绝。', 400);
+      }
+      const rule = scope !== null
+        ? UpdateSessionPermissionBodySchema.shape.addRule.unwrap().parse({
           effect: 'allow',
           tool: approval.toolName,
-          ...(pattern ? { pattern } : {}),
+          pattern: input.rulePattern ?? ('pattern' in scope ? scope.pattern : undefined),
           scope: input.decision === 'approve_rule' ? 'persistent' : 'session',
-        });
-      }
+        })
+        : null;
       diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
         control: 'approval', stage: 'submitted', action: input.decision,
-        approval: e.ref(input.approvalId), call: e.ref(approval.toolCallId),
-        ruleGranted: input.decision === 'approve_rule' || input.decision === 'approve_session',
+        approval: e.ref(approvalId), call: e.ref(approval.toolCallId), ruleRequested: rule !== null,
       }));
       await entry.runtime.resolveApproval({
-        approvalId: input.approvalId,
+        approvalId,
         decision: input.decision === 'deny' ? 'deny' : 'approve',
         ...(input.reason === undefined ? {} : { reason: input.reason }),
+      }, rule === null ? undefined : () => {
+        permissions.addRule(approval.sessionId, rule);
+        diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
+          control: 'approval', stage: 'granted', action: input.decision,
+          approval: e.ref(approvalId), call: e.ref(approval.toolCallId), ruleGranted: true,
+        }));
       });
     },
     async compact(input) {

@@ -178,9 +178,8 @@ function migrate(db: DatabaseHandle, filePath: string): void {
 }
 
 /**
- * Open the harness database in place. WAL keeps readers live, FULL synchronous
- * makes appendEvent durable before it resolves, and foreign keys keep
- * projections from pointing at deleted runs.
+ * WAL permits concurrent readers. NORMAL preserves transaction boundaries
+ * on process failure, but a power loss can still lose recent commits.
  */
 export function openDatabase(filePath: string): DatabaseHandle {
   assertDatabaseFiles(filePath);
@@ -193,7 +192,12 @@ export function openDatabase(filePath: string): DatabaseHandle {
     migrate(db, filePath);
     // Composite index eliminates full-table delta scans on observability & startup recovery.
     db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_type ON events (session_id, type, seq);');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_lineage_children ON session_lineage (source_session_id, session_id);');
     db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_run ON events (session_id, run_id, seq);');
+    db.exec("CREATE INDEX IF NOT EXISTS idx_events_steering ON events (session_id, seq) WHERE type = 'steering.queued';");
+    // Additive host metadata, separate from the v2 runtime projections.
+    // A pending row is committed in the very transaction deleting a session.
+    db.exec('CREATE TABLE IF NOT EXISTS pending_session_cleanup (session_id TEXT PRIMARY KEY) STRICT;');
     return db;
   } catch (error) {
     try {

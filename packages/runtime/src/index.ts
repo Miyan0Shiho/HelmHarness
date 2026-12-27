@@ -11,6 +11,7 @@ export { isJsonObject } from './domain/json.js';
 
 export type { FinishReason, ToolCall, UserMessageOrigin, UserMessage, AssistantMessage, ToolMessage, HistoryMessage, SystemMessage, ModelMessage, TokenUsage } from './domain/messages.js';
 export { EMPTY_USAGE, UserMessageOriginSchema } from './domain/messages.js';
+export { checkedTokenUsage } from './domain/token-usage.js';
 
 export type {
   ToolContentBlock,
@@ -87,7 +88,7 @@ export type {
   ToolResult,
   ToolRegistry,
 } from './ports/tools.js';
-export type { PermissionGateOutcome, PermissionGatePort } from './ports/permissions.js';
+export type { PermissionGateInput, PermissionGateOutcome, PermissionGatePort } from './ports/permissions.js';
 export type { InstructionPart, InstructionSource } from './ports/instructions.js';
 export type {
   HookGateDecision,

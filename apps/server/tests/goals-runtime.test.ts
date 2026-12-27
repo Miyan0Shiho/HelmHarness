@@ -124,7 +124,7 @@ test('real runtime bridge: driver performs multiple autonomous rounds and stops 
       idleWaitTimeoutMs: 20, maxIdleWaits: 100,
     });
     await driver.arm({ sessionId: session.sessionId, goalId: goal.goalId });
-    await waitFor(() => f.goals.get(session.sessionId, goal.goalId)?.roundsUsed === 2);
+    await waitFor(() => f.goals.get(session.sessionId, goal.goalId)?.roundsUsed === 2 && f.provider.requests.length >= 2);
     assert.equal(f.provider.requests.length, 2);
 
     const latest = f.goals.get(session.sessionId, goal.goalId);
@@ -140,11 +140,17 @@ test('real runtime bridge: driver performs multiple autonomous rounds and stops 
         }],
       },
     });
+    // Completing the goal disarms future rounds immediately. The already
+    // admitted turn still owns the session until its final journal commit.
+    const settling = await driver.report({ sessionId: session.sessionId, goalId: goal.goalId });
+    assert.equal(settling.armed, false);
+    assert.equal(settling.status, 'complete');
+    assert.ok(settling.pendingRunId);
     releaseSecond();
 
     await waitFor(async () => {
       const report = await driver!.report({ sessionId: session.sessionId, goalId: goal.goalId });
-      return report.status === 'complete' && !report.armed;
+      return report.status === 'complete' && !report.armed && report.pendingRunId === null;
     });
     const report = await driver.report({ sessionId: session.sessionId, goalId: goal.goalId });
     assert.equal(report.lastAction, 'completed');
@@ -156,6 +162,8 @@ test('real runtime bridge: driver performs multiple autonomous rounds and stops 
       assert.equal(typeof last?.content === 'string' && last.content.includes('persistent goal'), true);
     }
     const view = await f.service.getSession({ sessionId: session.sessionId });
+    assert.equal(view.activity.kind, 'idle');
+    assert.equal((await f.db.store.getRun(settling.pendingRunId))?.status, 'completed');
     assert.equal(view.messages.filter(message => message.role === 'user').length, 2);
     assert.equal(view.messages.filter(message => message.role === 'assistant').length, 2);
     const persisted = f.goals.get(session.sessionId, goal.goalId);

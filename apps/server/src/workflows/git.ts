@@ -13,7 +13,23 @@ export interface GitOptions {
 }
 
 /** Built-in argv commands only; external diff, text conversion, hooks and fsmonitor stay disabled. */
-export function git(args: readonly string[], options: GitOptions): Promise<string> {
+export async function git(args: readonly string[], options: GitOptions): Promise<string> {
+  const command = args[0];
+  const usesWorkingCopy = command === 'status' || command === 'diff' ||
+    (command === 'worktree' && (args[1] === 'add' || args[1] === 'remove'));
+  if (!usesWorkingCopy) return invokeGit(args, options);
+  // Status, diff and removal can ask Git to apply a clean filter just as
+  // checkout can apply a smudge filter. Keep all these operations local.
+  const keys = await invokeGit(['config', '--includes', '--null', '--name-only', '--get-regexp',
+    '^filter\\..*\\.(clean|smudge|process|required)$'], { ...options, acceptedExitCodes: [1] });
+  const filters = new Set(keys.split('\0').filter(Boolean).map(key => key.replace(/\.[^.]+$/u, '')));
+  const suppressed = [...filters].flatMap(key => [
+    '-c', key + '.clean=', '-c', key + '.smudge=', '-c', key + '.process=', '-c', key + '.required=false',
+  ]);
+  return invokeGit([...suppressed, ...args], options);
+}
+
+function invokeGit(args: readonly string[], options: GitOptions): Promise<string> {
   const environment = { ...process.env };
   for (const key of Object.keys(environment)) if (key.startsWith('GIT_')) delete environment[key];
   Object.assign(environment, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', GIT_NO_LAZY_FETCH: '1' });

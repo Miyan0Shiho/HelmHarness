@@ -76,6 +76,85 @@ function fileCall(id: string, name: string, path: string): ToolCall {
   return { id, name, argumentsJson: JSON.stringify(args) };
 }
 
+async function pendingWrite() {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [fileCall('pending', 'write_file', 'out.txt')]), response('Checked.'));
+    await f.service.submit({ sessionId, requestId: 'decide', text: 'Write the file.' });
+    const view = await until(f.service, sessionId, v => v.approvals.length === 1, 5000);
+    const approvalId = view.approvals[0]!.approvalId;
+    const done = () => until(f.service, sessionId, v => v.activity.kind === 'idle', 5000);
+    const policy = () => f.service.getPermissions({ sessionId });
+    return { ...f, approvalId, sessionId, done, policy, path: join(f.directory, 'out.txt') };
+  } catch (error) {
+    await f.close();
+    throw error;
+  }
+}
+
+for (const decision of ['approve_session', 'approve_rule'] as const) {
+  test('service losing ' + decision + ' cannot grant a rule after a racing denial', async t => {
+    const f = await pendingWrite();
+    t.after(() => f.close());
+    const { service, approvalId } = f;
+    const before = await f.policy();
+    const [denied, grant] = await Promise.allSettled([
+      service.approve({ approvalId, decision: 'deny' }),
+      service.approve({ approvalId, decision }),
+    ]);
+    assert.equal(denied.status, 'fulfilled');
+    assert.equal(grant.status, 'rejected');
+    await f.done();
+    assert.equal(existsSync(f.path), false);
+    assert.deepEqual(await f.policy(), before);
+    assert.equal(existsSync(join(f.dataDir, 'permissions-v1.json')), false);
+  });
+}
+
+test('service invalid rule requests leave approval available for a valid decision', async t => {
+  const f = await pendingWrite();
+  t.after(() => f.close());
+  const { service, approvalId, sessionId } = f;
+  const before = await f.policy();
+  await assert.rejects(service.approve({ approvalId, decision: 'approve_rule', rulePattern: 'p'.repeat(513) }));
+  assert.equal((await service.getSession({ sessionId })).approvals[0]?.approvalId, approvalId);
+  assert.deepEqual(await f.policy(), before);
+  await service.approve({ approvalId, decision: 'approve_session', rulePattern: 'out.txt' });
+  await f.done();
+  assert.equal(readFileSync(f.path, 'utf8'), 'saved');
+  assert.equal((await f.policy()).sessionRules[0]?.pattern, 'out.txt');
+});
+
+for (const revoke of ['plan', 'deny'] as const) {
+  test('service rechecks ' + revoke + ' before granting a rule for a pending approval', async t => {
+    const f = await pendingWrite();
+    t.after(() => f.close());
+    const { sessionId, approvalId, service } = f;
+    const current = await service.updatePermissions(revoke === 'plan'
+      ? { sessionId, mode: 'plan' }
+      : { sessionId, addRule: { effect: 'deny', scope: 'session', tool: 'write_file' } });
+    await assert.rejects(service.approve({ approvalId, decision: 'approve_rule' }));
+    const final = await f.done();
+    assert.ok(final.messages.some(m => m.role === 'tool' && m.toolCallId === 'pending' && m.isError));
+    assert.equal(existsSync(f.path), false);
+    assert.deepEqual(await f.policy(), current);
+  });
+}
+
+test('service rule publication failure closes the approval without executing the tool', async t => {
+  const f = await pendingWrite();
+  t.after(() => f.close());
+  const before = await f.policy();
+  mkdirSync(join(f.dataDir, 'permissions-v1.json'));
+  await assert.rejects(f.service.approve({ approvalId: f.approvalId, decision: 'approve_rule' }));
+  const final = await f.done();
+  assert.deepEqual(final.approvals, []);
+  assert.ok(final.messages.some(m => m.role === 'tool' && m.toolCallId === 'pending' && m.isError));
+  assert.equal(existsSync(f.path), false);
+  assert.deepEqual(await f.policy(), before);
+});
+
 test('service file grants publish only the snapshot, reject other routes and retain write approval', async () => {
   const read = [...Array.from({ length: 120 }, (_, i) => 'catalog/page-' + i + '.csv'), 'input.csv'];
   const fileGrants = { read: [...read], write: ['out.txt'] };
@@ -160,7 +239,15 @@ test('service file grants check effective paths even when an allow hook rewrites
     await f.service.submit({ sessionId, requestId: 'grant-hook', text: 'Check output.' });
     const final = await until(f.service, sessionId, view => view.activity.kind === 'idle');
     assert.equal(rewrite.mock.callCount(), 1);
-    assert.ok(final.messages.some(m => m.role === 'tool' && m.isError && m.content.includes('outside the file grants')));
+    // The effective path now fails the published grant enum before the
+    // local adapter's independent file-grant check can run.
+    const receipt = final.messages.find(m => m.role === 'tool' && m.toolCallId === 'hook-write');
+    assert.ok(receipt?.role === 'tool' && receipt.isError);
+    assert.match(receipt.content, /PreToolUse hook.*schema of "write_file".*\/path must be equal to one of the allowed values/);
+    assert.doesNotMatch(receipt.content, /unlisted\.txt/);
+    const events = await f.db.store.listEvents({ sessionId });
+    assert.equal(events.some(({ event }) => event.type === 'approval.requested' || event.type === 'tool.started'), false);
+    assert.equal(f.service.checkpoints.listCheckpoints(sessionId, f.directory).length, 0);
     assert.equal(existsSync(join(f.directory, 'unlisted.txt')), false);
     assert.equal(existsSync(join(f.directory, 'out.txt')), false);
   } finally { await f.close(); }

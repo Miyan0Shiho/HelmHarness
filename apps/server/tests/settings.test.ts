@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -50,6 +50,137 @@ test('same-origin environment fallback is bound when persisted, including after 
   } });
   assert.equal(different.view().hasApiKey, false);
   assert.throws(() => different.credentials(), ModelNotConfiguredError);
+});
+
+function temporaryVault() {
+  const values = new Map<string, string>();
+  const vault = {
+    backend: 'macos-keychain' as const,
+    get: (account: string) => values.get(account) ?? null,
+    set(account: string, key: string) { values.set(account, key); return true; },
+    delete: (account: string) => values.delete(account),
+  };
+  return { values, vault };
+}
+
+test('Keychain rotation and clearing publish only after a durable settings replacement', () => {
+  const dataDir = directory();
+  const { values, vault } = temporaryVault();
+  const settings = new SettingsStore({ dataDir, vault, environment: {} });
+  settings.update({ apiKey: 'fixture-initial' });
+  const file = join(dataDir, 'settings-v1.json');
+  assert.equal(readFileSync(file, 'utf8').includes('fixture-initial'), false);
+  const first = [...values.keys()][0];
+  assert.ok(first);
+  renameSync(file, file + '.saved');
+  mkdirSync(file);
+  for (const input of [
+    { provider: { baseUrl: 'https://second.example/' }, apiKey: 'fixture-new' },
+    { apiKey: null }, { provider: { baseUrl: 'https://third.example/' } },
+  ]) {
+    assert.throws(() => settings.update(input));
+    assert.equal(settings.credentials().apiKey, 'fixture-initial');
+    assert.deepEqual([...values], [[first, 'fixture-initial']]);
+  }
+  rmdirSync(file);
+  renameSync(file + '.saved', file);
+  const reopened = new SettingsStore({ dataDir, vault, environment: {} });
+  assert.equal(reopened.credentials().apiKey, 'fixture-initial');
+  const view = reopened.update({ apiKey: 'fixture-next' });
+  assert.equal(view.secretStorage, 'macos-keychain');
+  assert.equal(values.has(first), false);
+  assert.deepEqual([...values.values()], ['fixture-next']);
+  reopened.update({ apiKey: null });
+  assert.equal(values.size, 0);
+});
+
+test('an unavailable configured keychain never silently switches to a disk credential', () => {
+  const dataDir = directory();
+  const { values, vault } = temporaryVault();
+  const settings = new SettingsStore({ dataDir, vault, environment: original });
+  settings.update({ provider: { model: 'fixture-test' } });
+  const read = () => readFileSync(join(dataDir, 'settings-v1.json'), 'utf8');
+  const before = read();
+  vault.set = () => false;
+  assert.throws(() => settings.update({ apiKey: 'fixture-bind-failed' }), /Keychain/);
+  assert.equal(read(), before);
+  assert.equal(settings.credentials().apiKey, 'fixture-key-first');
+  assert.equal(values.size, 0);
+});
+
+test('a file credential is labelled accurately after enabling the Keychain backend', () => {
+  const dataDir = directory();
+  new SettingsStore({ dataDir, environment: { HELMHARNESS_SECRET_STORE: 'file' } }).update({ apiKey: 'fixture-on-disk' });
+  const { vault } = temporaryVault();
+  const settings = new SettingsStore({ dataDir, vault, environment: {} });
+  assert.equal(settings.view().secretStorage, 'file-fallback');
+  settings.update({ apiKey: 'fixture-migrated' });
+  assert.equal(settings.view().secretStorage, 'macos-keychain');
+  assert.ok(!readFileSync(join(dataDir, 'settings-v1.json'), 'utf8').includes('fixture-'));
+});
+
+test('a failed Keychain readback restores the previous settings and retires the new account', () => {
+  const dataDir = directory();
+  const { values, vault } = temporaryVault();
+  const settings = new SettingsStore({ dataDir, vault, environment: original });
+  vault.get = () => null;
+  assert.throws(() => settings.update({ apiKey: 'fixture-unconfirmed' }), /Keychain/);
+  assert.equal(settings.credentials().apiKey, 'fixture-key-first');
+  assert.equal(values.size, 0);
+});
+
+test('an unavailable retirement is reported without reviving a cleared key and retried on save', () => {
+  const dataDir = directory();
+  const { values, vault } = temporaryVault();
+  const settings = new SettingsStore({ dataDir, vault, environment: {} });
+  settings.update({ apiKey: 'fixture-stale' });
+  const remove = vault.delete;
+  vault.delete = () => false;
+  const cleared = settings.update({ apiKey: null });
+  assert.equal(cleared.credentialCleanupPending, true);
+  assert.equal(cleared.hasApiKey, false);
+  assert.throws(() => settings.credentials(), ModelNotConfiguredError);
+  assert.equal(new SettingsStore({ dataDir, vault, environment: {} }).view().hasApiKey, false);
+  vault.delete = remove;
+  assert.equal(settings.update({}).credentialCleanupPending, undefined);
+  assert.equal(values.size, 0);
+});
+
+test('connection probes apply origin binding before reading the vault and never persist one-shot overrides', () => {
+  const dataDir = directory();
+  const { vault } = temporaryVault();
+  const settings = new SettingsStore({ dataDir, vault, environment: original });
+  settings.update({ apiKey: 'fixture-saved' });
+  const get = vault.get;
+  let reads = 0;
+  vault.get = account => { reads++; return get(account); };
+  for (const baseUrl of ['https://different.example', 'http://first.example', 'https://first.example:8443',
+    'file:///demo', 'http://first.example/?param=x', 'https://first.example/proxy#suffix']) {
+    assert.ok(settings.probeTarget({ baseUrl }).error);
+  }
+  assert.equal(reads, 0);
+  const independent = settings.probeTarget({ baseUrl: 'https://second.example/proxy/', apiKey: 'fixture-session' });
+  assert.equal(independent.url?.href, 'https://second.example/proxy/v1/models');
+  assert.equal(independent.apiKey, 'fixture-session');
+  assert.equal(reads, 0);
+  const current = settings.probeTarget({ baseUrl: 'https://FIRST.EXAMPLE:443/v1/' });
+  assert.equal(current.url?.href, 'https://first.example/v1/models');
+  assert.equal(current.apiKey, 'fixture-saved');
+  assert.equal(reads, 1);
+});
+
+test('a stale client cannot overwrite an origin or key changed in another tab or before restart', () => {
+  const dataDir = directory();
+  const { vault, values } = temporaryVault();
+  const settings = new SettingsStore({ dataDir, vault, environment: original });
+  const expectedRevision = settings.view().revision;
+  const saved = settings.update({ expectedRevision, apiKey: 'fixture-active' });
+  assert.notEqual(saved.revision, expectedRevision);
+  assert.throws(() => settings.update({ expectedRevision, apiKey: null }), { code: 'SETTINGS_CHANGED' });
+  const restarted = new SettingsStore({ dataDir, vault, environment: original });
+  assert.throws(() => restarted.update({ expectedRevision: saved.revision, apiKey: 'fixture-conflict' }), { code: 'SETTINGS_CHANGED' });
+  assert.deepEqual([...values.values()], ['fixture-active']);
+  assert.equal(restarted.credentials().apiKey, 'fixture-active');
 });
 
 test('a saved key stays with its provider and does not inherit an unrelated environment key', () => {

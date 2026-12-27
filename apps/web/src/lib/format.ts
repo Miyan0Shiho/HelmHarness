@@ -263,6 +263,16 @@ export function isImeComposing(event: { nativeEvent?: KeyboardEvent; isComposing
   return Boolean(native.isComposing || (native as KeyboardEvent).keyCode === 229);
 }
 
+/** Global prompt shortcuts must yield to editing, focused controls and modal dialogs. */
+export function canHandlePromptShortcut(event: KeyboardEvent, scope: string): boolean {
+  if (event.defaultPrevented || event.repeat || isImeComposing(event)) return false;
+  const target = event.target;
+  if (!(target instanceof Element)) return false;
+  if (target !== document.body && !target.closest(scope)) return false;
+  if (target.closest('input, textarea, select, [contenteditable], [role="textbox"], [role="combobox"]')) return false;
+  return !document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]');
+}
+
 export function formatUsd(usd: number | null | undefined): string {
   if (usd == null || !Number.isFinite(usd)) return '—';
   if (usd === 0) return '$0.00';

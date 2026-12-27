@@ -7,13 +7,14 @@
 ```bash
 pnpm bootstrap       # 安装统一 workspace 锁定依赖并构建 contracts、runtime 与 web 前端
 pnpm build           # 构建 @helmharness/contracts、@helmharness/runtime 与 apps/web 生产包
-pnpm check           # 运行 Runtime + Server 全部单测、四包 typecheck、4 包 DAG 架构门禁与文档链接检查
+pnpm check           # 应用与脚本测试、四包类型、架构、文档。单项失败仍继续独立检查
+pnpm test:scripts    # 评估与录制、离线回放、桌面验证器、架构和检查脚本的本地测试
 pnpm verify:v040     # 真实 Chrome Playwright 28 项核心交互回归（受控 Provider，零付费调用）
-pnpm verify:v050     # 真实 Chrome Playwright 12 项 v0.5.0 全新能力验收（权限/Shadow-Git/DAG/IDE/MCP/Hooks/Memory）
+pnpm verify:v050     # Chrome 运行权限、恢复点、分支、编辑器、MCP、Hooks、记忆等交互验收
 pnpm verify:offline  # 核心流程与 20 道任务的无网络回放，使用本地合成数据
 pnpm eval:run        # 运行 8 场景 + 4 对照受控评估套件（零付费调用）
 pnpm start           # 启动生产入口（默认 http://127.0.0.1:4317）
-pnpm demo            # 启动显式无网络演示（默认数据目录 .helmharness-demo）
+pnpm demo            # 调用 --demo 启动本地受控模型，默认使用独立应用数据目录
 pnpm demo:showcase   # 启动 2 工作区 / 8 会话全功能交互演示环境（可通过 HELMHARNESS_PORT 指定端口）
 ```
 
@@ -21,6 +22,10 @@ v0.5.0 新增核心服务端接口：
 - **全局同步与存储**：`GET /api/stream`（全局多会话 SSE）、`GET /api/blobs/:blobId`（内容寻址富媒体二进制）、macOS Keychain 密钥加密存储。
 - **DeepSeek 设置与诊断**：`POST /api/settings/test`（连接延迟与可用模型检测）、`GET /api/settings/models`（模型目录发现）、`fastModel` 轻量副模型与 `medium` 推理强度。
 - **四档权限与规则**：`GET/PUT /api/sessions/:id/permissions`、`POST /api/approvals/:id` 支持 `approve` / `approve_session` / `approve_rule` / `deny` 与可选 `rulePattern`。
+  - 同一次 PUT 的模式、增删规则在持久化成功后一起生效。会话规则只在本进程内生效，持久规则跨会话。已有 `permissions-v1.json` 无法读取或不符合格式时，服务会停止启动，避免忽略已有拒绝项。先保留原件，核对数据目录权限或从可信备份恢复该文件，再重启。
+  - 客户端并发答复同一审批时，只有获采纳的同意操作能新增规则。等待中改为 Plan 或增加匹配的拒绝规则时，执行前复核仍会阻止写入。规则落盘失败会返回错误，工具不执行，日志分别保留用户决定和工具结果。
+  - Plan 依工具的只读分类限制写入，包括记忆、目标和后台进程。外部只读操作仍保留工具要求的审批。只有明确识别的前台只读命令可免询问，其他命令在 Plan 下拒绝，在自动编辑模式下询问。命令分类不能代替操作系统隔离。
+  - 默认记住授权时，文件编辑和 Web 工具按整个工具放行。简单命令按程序名或程序与子命令的完整词前缀匹配，后续参数可以不同。复杂命令无法明确划定范围时仅支持单次决定。手工添加的路径允许规则按规范化路径匹配，`*` 和 `?` 不跨目录，`**` 可跨目录。旧版拒绝前缀仍有效。
 - **Shadow-Git、DAG 与 Worktrees**：`GET /api/sessions/:id/branches`、`POST /api/sessions/:id/rewind`、`POST .../checkpoints/:cpId/restore` 支持 `force` 与 `rewindConversation`；`GET /api/worktrees`、`GET /api/worktrees/:id/diff`、`DELETE /api/worktrees/:id`。
 - **IDE 工作区与终端任务**：`PUT /api/sessions/:id/workspace/file`、`GET /api/sessions/:id/workspace/{grep,git}`；`GET /api/sessions/:id/tasks`、`GET .../tasks/:taskId/output`（支持 `mode=tail` 与 `stripAnsi`）、`POST .../tasks/:taskId/{input,stop}`。
 - **扩展与目标**：`POST /api/hooks/test`（钩子试运行）、`POST /api/sessions/:id/goal`（直接创建目标）与 `cancel` 动作、`GET /api/memory/{scopes,search}`。
@@ -32,10 +37,10 @@ v0.5.0 新增核心服务端接口：
 ```bash
 pnpm bootstrap       # 安装根 workspace 与 apps/web 锁定依赖，并构建 Runtime 与前端
 pnpm build           # 构建 Runtime 与 apps/web 生产静态包
-pnpm check           # 运行 Runtime + Server 全部单测、全包 typecheck、架构边界门禁、文档链接检查
+pnpm check           # 使用上方当前工作区的完整验证命令
 pnpm verify:v040     # 真实 Chrome Playwright 28 项端到端交互验收（受控 Provider，零付费调用）
 pnpm start           # 启动生产入口（默认 http://127.0.0.1:4317）
-pnpm demo            # 启动显式无网络演示（默认数据目录 .helmharness-demo）
+pnpm demo            # 调用 --demo 启动本地受控模型，默认使用独立应用数据目录
 pnpm demo:showcase   # 启动多工作区/多会话全功能交互演示环境（可通过 HELMHARNESS_PORT 指定端口）
 ```
 
@@ -46,7 +51,28 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 - **M2 Hooks 生命周期**：用户级规则存放在 `<dataDir>/hooks-config.json`（0600 原子写），项目级配置位于 `<projectRoot>/.helmharness/hooks.json`（须在“设置 → Hooks 生命周期”或 `POST /api/hooks/trust` 显式信任当前 SHA-256 指纹后才执行），执行日志持久化在 `<dataDir>/hooks.sqlite` 并通过 `GET /api/hooks/logs` 与 M5 观测面板查看。
 - **M3 文件处理与成果交付**：会话顶部“文件与成果”支持拖拽、多文件上传、剪贴板粘贴图片与工作区路径引用（单文件上限 25 MiB），REST 入口为 `/api/sessions/:id/files`、`/api/sessions/:id/artifacts` 与 `/api/files/capabilities`；Agent 通过 `doc_inspect`/`doc_read`/`doc_generate`/`doc_edit`/`latex_compile`/`artifact_publish` 处理 PDF/DOCX/XLSX/PPTX/图片/Markdown/CSV/JSON/LaTeX 并自动渲染持久化预览。缺少外部依赖（如 `soffice`/`tesseract`/`pdflatex`）时返回结构化 `MISSING_DEPENDENCY`。
 - **M4 Checkpoint 与恢复**：会话顶部“恢复点”通过 `GET /api/sessions/:id/checkpoints` 与 `POST /api/sessions/:id/checkpoints/:checkpointId/restore` 提供差异预览、单文件及阶段恢复；快照保存在 `<dataDir>/checkpoints.sqlite` 与 `checkpoints/blobs/`。检测到外部并发修改时返回 `409 CHECKPOINT_CONFLICT`，不静默覆盖用户工作。
-- **M5 观测与 M6 评估**：会话顶部“观测”读取 `GET /api/sessions/:id/observability`；受控实验通过 `pnpm eval:baseline` 记录基线，`pnpm eval:run` 记录后续结果。每次运行在 `output/eval/v<包版本>/<完整提交>[-dirty]/` 创建独立目录，保留原有 v0.3.0 归档。单个场景异常会记录为失败并继续其余场景，场景失败或对照组缺失时命令返回非零。真浏览器全界面验收运行 `pnpm verify:v030`（产物写入 `output/v0.3.0/ui-*/`）。上述命令均使用本地受控 Provider，零付费真实模型请求。
+  - `force` 只允许覆盖预检时已存在的内容冲突。快照缺失或损坏会在替换文件前返回 `CHECKPOINT_BLOB_MISSING` 或 `CHECKPOINT_BLOB_INVALID`。若报告 `CHECKPOINT_ROLLBACK_FAILED`，先核对所列文件和同目录的 `.helm-restore-*` 备份，避免盲目重试。用 `node --test apps/server/tests/checkpoint-restore.test.ts` 复验。
+  - 阶段恢复设置 `rewindConversation: true` 时必须提供 `messageCount`，表示新分支保留的消息数。边界越界或切断工具组时返回 400，不改文件。服务取得源会话锁后核实空闲状态，先创建分支，再恢复文件，全部完成后才通知界面。文件失败时清理暂建分支，若报告 `FORK_CLEANUP_FAILED`，请按返回的 ID 检查残留分支。该流程无法覆盖进程强退或整机断电。见[联动回退测试](../apps/server/tests/checkpoint-conversation.test.ts)。
+  - 复制对话前缀时，消息顺序、所属会话、运行和日志正文必须一致。跨越分支位置的运行标为 `interrupted`，不会带入后续错误或结束原因。完整复制仍保留原运行结果。工具启动记录保留原始时间，清除旧审批 ID，复制过程不调用任何工具。见[分支边界测试](../apps/server/tests/fork-boundary.test.ts)。
+  - 单文件与整阶段回退可以传入预览时的会话游标 `expectedLastSeq`。服务在会话锁内比对，游标变化返回 409 和 `CHECKPOINT_HISTORY_CHANGED`。客户端需重新展示并确认范围。`force` 只覆盖文件冲突，不能跳过历史校验。省略游标的旧客户端没有这项保护。
+  - 客户端也可传入预览的 `expectedFiles`，逐项给出 `relPath` 与 `currentSha256`，文件当时不存在时填 `null`。范围或磁盘内容自预览后改变会返回 `409 CHECKPOINT_FILES_CHANGED`。此时即使指定 `force`，也需要重新核对完整范围。
+- **M5 观测与 M6 评估**使用 `GET /api/sessions/:id/observability` 读取会话观测。先构建当前提交，再用 `pnpm eval:baseline` 记录基线、`pnpm eval:run` 记录后续结果。两条命令均使用本地受控 Provider，不发起付费请求。每次在 `output/eval/v<包版本>/<完整提交>[-dirty]/` 创建独立目录。单个场景异常会记录为失败并继续其余场景，场景失败或对照组缺失时命令返回非零。
+
+### M6 受控评估的可比范围
+
+含 `suiteRevision: 2` 的报告按回执和执行证据核对恢复过程。一个文件缺失后读取另一个文件，预期一次执行失败、一次独立成功和零重试，并比对重启前后的完整历史与工具观测。旧版 v0.3.0 归档保持原样。其同名工具重试计数、未经执行证据区分的错误统计与新版不可直接比较。缺少任一主答的用量报告时，`providerTotalTokens` 为 `null`。已报告的用量来自受控输入，不含辅助摘要与记忆调用，无法据此推断真实费用或模型效果。
+
+四组对照需要逐组核验。压缩测试仅在首轮用户消息里写入目标值，检查第 5 回合能否从对应来源取回。记忆关闭组预期找不到跨会话材料，删除后的新会话也须验证这一点。Code Mode 两组都核对每次读回执和实际送入模型的筛选结果。新版修改了样例语料、成功条件和对照判定，旧报告的成功率、提示词估计量与本轮不可直接相减。单次耗时只作观测，不能证明某个模式更快。若证据不全，对照标记为 `inconclusive`，汇总的 `allComparisonsVerified` 为假，命令返回非零。PDF 场景需要 ReportLab 和 `pdftoppm`，会核对交付文件与登记的摘要值、大小和 PNG 页面的基本结构。
+
+### 中断后的消息和分支
+
+恢复纠正指令时，同时核对会话、运行、消息顺序、请求编号和正文。重启不会再次调用工具。分支保留模型重复使用工具编号产生的拒绝回执，只有能证明确实没有再次执行、回执明确为错误且整组已闭合时才接受这段历史。断开的调用组仍然不可分叉。用 `node --test apps/server/tests/storage-identity.test.ts apps/server/tests/fork-boundary.test.ts` 验证。
+
+### 会话快照与事件续接
+
+`GET /api/sessions/:id` 在同一次读取中返回 `messages`、与其逐项对齐的 `messageRunIds`、检查点、待审批列表、当前运行和 `lastSeq`。缺少可核对运行的历史行保留原位置，对应 ID 为 `null`。分叉后使用新分支自己的运行 ID。按运行选择恢复点时，不能只靠工具调用 ID 猜测。单独检查会话是否存在或取得工作目录时，服务只读取会话元数据。
+
+这里的游标表示已持久化的事件位置。尚未写成完整助手消息的流式片段可能位于游标之前。客户端重连须考虑仍在显示的片段，完整消息投影不承载这些增量。见[真实套接字回归](../apps/server/tests/http.test.ts)。
 
 ## 长期记忆（v0.3.0 M1）
 
@@ -64,7 +90,7 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 `run_code` 提供无状态 JavaScript 异步函数体，子调用仍需原有审批；不是宿主 Node REPL，也没有跨轮变量持久化，见[代码编排模块](../apps/server/src/code-mode/README.md)。会话顶部的“工作流”可在运行中纠正方向，空闲时分叉或开始审查。DSH 的 session/prompt 使用 steer 模式时必须提交 runId，缺失时返回 gateway/bad-request。
 
-在 Node 26.14+（26.x）环境下先运行 `pnpm build`，再运行 `pnpm verify:workflows`。已准备好隔离构建时可将其 apps/web 绝对路径作为参数传给 `pnpm verify:workflows` 或 `pnpm verify:release`。工作流验证使用本机 Chrome、临时 Git 仓库、随机端口和受控 Provider，报告与截图写入 output/execution-workflows/ui-*/。常规 `pnpm check` 不启动这条浏览器路径。
+先 `pnpm build`，再用 `pnpm verify:v050` 和 `node scripts/verification/session-ui.ts` 在本机 Chrome 检查交互。受控测试使用临时工作区和随机端口。运行 `node --test apps/server/tests/workflows-*.test.ts apps/server/tests/worktree-session.test.ts` 检查分叉、受管工作树、只读审查和纠正指令。常规 `pnpm check` 不启动浏览器。
 
 ## 当前环境
 
@@ -82,6 +108,22 @@ pnpm verify:v050
 `bootstrap` 安装统一 workspace 的锁定依赖并构建全部包与前端产物；`check` 运行 Runtime Vitest 套件、Server Node test 套件、四包 TypeScript 类型检查、4 包 DAG 架构正负门禁及仓库文档链接检查；`verify:v040` 与 `verify:v050` 使用本机 Chrome 与受控 Provider 执行完整端到端浏览器验收，零付费真实模型调用。
 
 `python3 scripts/check_repository.py` 只检查文档结构、入口长度与本地链接。架构门禁是静态模块边检查，不代表任意程序不会联网。
+
+### 会话历史对照
+
+在两个可信本地工作树分别安装依赖并构建 contracts 和 runtime。在候选工作树运行 `node scripts/eval/benchmark-session-history.mjs --base=../baseline --runs=120 --deltas=12 --pairs=8`，将 `../baseline` 换成另一工作树的位置。脚本会加载两边的存储实现，不能传入未审查的代码目录。它只向新建的临时库写合成会话，不读取用户数据或请求模型。
+
+先预热一对，再轮流交换执行顺序。每轮测逐事件提交、复制前四条消息和复制完整历史，计时结束后逐条核对三个会话。输出含提交号、工作树状态、原始样本与每对变化率的中位数，负值代表耗时减少。结果只衡量本地 SQLite 写入与分支，诊断采集、模型响应和服务端渲染需另测。
+
+追加 `--branches=512` 可测试多分支查询。在同一短分支下继续创建 512 个空分支，另建无关会话。从叶节点查询五次取中位数，核对每个父子关系、当前标识、消息条数和家族总数。实现用带去重的 SQLite 递归查询沿两个方向读取有效成员，同一创建时间按插入顺序排列。删除父会话不会把子树接到其他会话。
+
+### 删除恢复
+
+`DELETE /api/sessions/:id` 主库删除失败时保留该会话的权限、检查点和附件。若主库已提交而附属数据清理失败，响应为 `SESSION_CLEANUP_INCOMPLETE`、`TRACE_PURGE_FAILED` 或 `PROFILE_PURGE_FAILED`，会话已从列表移除。可重试相同的 DELETE 请求或重启服务。持续失败时检查本机磁盘空间、文件占用和权限，保留数据库中的待处理标记。详见[删除顺序与恢复](decisions.md)。
+
+文件服务按登记记录核对上传和预览目录的身份。清理不会删除引用的工作区原件。若出现未登记文件、链接或目录已被替换，会保留待处理记录。先核验并单独保存未知内容，再重试删除。
+
+删除会话仅尝试移除位于该会话根目录的受管 Git 工作树，默认保留分支。共享工作目录、嵌套会话、已切换分支、忽略文件、未提交修改、索引隐藏的路径和身份不明确的工作树都会保留。清理期间新建该目录或其子目录的会话会返回 `WORKTREE_REMOVING`。已不存在的工作树只按登记路径注销。通过工作树接口显式指定 `force=true` 可放弃该检出的本地改动，使用前应先核对其他会话和文件。
 
 ## 配置与数据
 
@@ -123,6 +165,26 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 正常会话包含需要审批的`web_search`和`web_fetch`，使用模型设置中的服务地址与已绑定origin的API key；不猜测其他环境凭据。变更地址后，旧待审调用不会携新origin的key发往旧地址；下一Runtime使用新配置。网关须实现对应Search/Fetch协议，否则返回可识别错误。demo不装配这两个网络工具。v0.2.0尚未调用真实付费Search/Fetch。
 
 `task_start/read/input/wait/stop/list`管理本会话后台进程，当前stdin为管道，不是PTY。日志位于数据目录`task-logs`下的私有会话目录，支持byte offset分页；每任务及会话有保留上限，已存开头可继续回读，超限后的输出计数但不保存，进程继续运行。取消等待不停止后台任务；明确停止或服务close结束进程，close清理本会话日志。补丁在审批后才运行git校验/应用；应用阶段取消不能保证回滚，需按返回信息检查磁盘状态。
+
+### 先核对文档处理环境
+
+`pnpm check:documents` 单独启动文档处理进程，输出实际 Python 版本和各项缺少的依赖。缺少必需项会返回非零。探测只确认可发现性，不能代替真实文件、预览和重启验收。它与仓库文档链接检查 `pnpm check:docs` 用途不同。
+
+- DOCX、XLSX、PPTX 转预览需要 LibreOffice 和 Poppler 的 `pdftoppm`。正文处理使用 python-docx、lxml 和 python-pptx。
+- PDF 生成、读取、识别和图片处理涉及 ReportLab、PyMuPDF、Tesseract 和 Pillow。Markdown 转换需要 Pandoc，LaTeX 验收使用 `pdflatex`。
+- 有多个 Python 时，用 `HELMHARNESS_PYTHON` 指向工作区外可信解释器的绝对路径。Windows 使用隔离模式，不加载用户级 site-packages。优先把所需模块装到选定的独立解释器环境。
+
+`node --test apps/server/tests/document-roundtrip.test.ts` 单独核对 DOCX 修订、表格和 XLSX 图表、公式在重启后是否保留。Office 页面渲染、OCR 与转换仍由 `apps/server/tests/files.test.ts` 两项完整验收负责。
+
+### 模型地址、密钥与并发设置
+
+新客户端按 `GET /api/settings` 返回的 `revision` 写入 `expectedRevision`。该值只对当前服务实例有效。其他窗口先保存或服务重启后会返回 `409 SETTINGS_CHANGED`，页面保留草稿，重新载入会丢弃本页输入。旧客户端仍可省略版本。清空副模型时提交 `fastModel: null`。
+
+测试连接遵守保存时的来源约束。协议、主机或端口变更后必须提供该地址的新密钥。一次性测试不会更改绑定。返回的模型列表须符合协议，解码后的响应体上限为 256 KiB。演示模式禁用外部连接测试。修改地址会清除尚未保存的密钥输入。
+
+macOS 默认使用钥匙串。新项写入并读回后才更新配置引用，失败返回 `503 KEYCHAIN_WRITE_FAILED`。非 macOS、测试或显式设置 `HELMHARNESS_SECRET_STORE=file` 时，密钥以明文保存在有访问限制的 `settings-v1.json` 中。使用环境变量可避免在此文件保存密钥。公开设置标明现有存储方式和新密钥的保存位置，均不含密钥内容。
+
+配置已更新而旧项删除未获确认时，`credentialCleanupPending` 提醒检查钥匙串。进程内下次成功保存时重试删除。跨存储写入无法做到崩溃原子性，进程被强制终止可能留下未使用的钥匙串条目，需人工核对。常规验证用 `node --test apps/server/tests/settings.test.ts apps/server/tests/model-connection.test.ts apps/web/tests/system-settings.test.ts`，生产构建后运行 `node scripts/verification/model-settings-ui.ts` 检查双窗口冲突和清空副模型。
 
 `.env.example` 列出配置变量；正常入口加载根 `.env`，key 只按已经绑定的 origin 使用，不读取 OPENAI_API_KEY 作猜测。首版 DeepSeek Chat Completions 显式采用配置的 effort 和输出预算，默认 low/8192。应用公开设置从不返回密钥。
 
@@ -166,7 +228,7 @@ node scripts/eval/benchmark-trace-checkpoints.mjs --mode=returned --pairs=4 --sh
 
 `benchmark-trace-checkpoints.mjs` 比较两种都开启元数据的本地库存运行。对照组沿用原写入行为。实验组仅在临时库存诊断库另开一个连接，`--mode=returned` 在末条记录为工具返回的提交后发信号，`--mode=paced` 每 12 笔提交发一次。原自动检查点与提交边界保留。空闲工作线程在至少 1,460 个新页帧尚未写回时尝试 PASSIVE 检查点，已有探测时合并信号。四对按 AB、BA、BA、AB 交替，不剔除首轮。建议先用 `--sheets=2 --pairs=2`。只接受新输出目录，`comparison.json` 保留工作负载摘要、各轮事务统计、尾部耗时与后台忙计数。仅用于[性能对照](work/v0.6.0-trace-perf.md)，不接受业务数据库路径，不修改服务行为。
 
-应用变更仍需运行 `pnpm check`。若前置套件失败，另跑 `pnpm typecheck`、`pnpm check:architecture` 和 `python3 scripts/check_repository.py` 并记录阻塞。Windows 可用 `py -3.12 scripts/check_repository.py` 单独核对文档。
+应用变更运行 `pnpm check`。测试失败后仍执行其余独立检查，最终列出失败项并返回非零。中断或无法启动子进程时停止。首次运行 `pnpm test:scripts` 前先构建 contracts 和 runtime。Windows 可用 `py -3.12 -X utf8 scripts/check_repository.py` 单独核对文档。
 
 ### 只为指定会话保留 DeepSeek 返回的推理
 

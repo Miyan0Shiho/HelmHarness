@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ContextBudgetSnapshot } from '../domain/events.js';
 import type { AssistantMessage, HistoryMessage, ModelMessage, TokenUsage } from '../domain/messages.js';
+import { checkedTokenUsage } from '../domain/token-usage.js';
 import type { ToolDefinition } from '../ports/tools.js';
 
 export interface Calibration {
@@ -38,20 +39,7 @@ export function inputIdentity(model: string, checkpointId: string | null, instru
 }
 
 export function usablePromptCount(usage: TokenUsage | null): number | null {
-  if (!usage) return null;
-  const { promptTokens: p, completionTokens: c, totalTokens: t, reasoningTokens: r,
-    cachedPromptTokens: h, cacheMissPromptTokens: m } = usage;
-  if (![p, c, t, r ?? 0, h ?? 0, m ?? 0].every(n => Number.isSafeInteger(n) && n >= 0)
-    || p <= 0 || p + c !== t || (r ?? 0) > c || (h ?? 0) > p || (m ?? 0) > p
-    || (h != null && m != null && h + m !== p)) return null;
-  return p;
-}
-
-export function promptReportsAgree(a: TokenUsage, b: TokenUsage) {
-  if (usablePromptCount(a) === null || usablePromptCount(b) === null) return false;
-  return (['promptTokens', 'completionTokens', 'totalTokens', 'reasoningTokens',
-    'cachedPromptTokens', 'cacheMissPromptTokens'] as const).every(k =>
-    a[k] === undefined || b[k] === undefined || a[k] === b[k]);
+  return checkedTokenUsage(usage)?.promptTokens || null;
 }
 
 export class InputCalibration {

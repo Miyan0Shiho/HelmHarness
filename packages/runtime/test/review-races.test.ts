@@ -43,3 +43,44 @@ it('review: failed terminal persistence cannot report completed', async () => {
     expect(outcome.error?.code).toBe('STORE_FAILURE');
   } finally { await runtime.close(); }
 });
+
+it('preserves a committed answer but honors a stop before the success transition', async () => {
+  const store = new MemoryStore();
+  const provider = new ScriptedProvider();
+  provider.enqueueEvents(textEvents('answer'));
+  const stops: string[] = [];
+  const runtime = createRuntime({ store, provider, tools: new ScriptedTools(),
+    hooks: { async onStop({ status }) { stops.push(status); } },
+  });
+  let stopped: Promise<unknown> | undefined;
+  runtime.subscribe(({ event }) => {
+    if (event.type === 'message.assistant' && event.runId !== null) stopped = runtime.cancel(event.runId);
+  });
+  try {
+    const handle = await runtime.submit({ sessionId: 's', requestId: 'stop', text: 'question' });
+    expect((await handle.done).status).toBe('cancelled');
+    await expect(stopped).resolves.toMatchObject({ status: 'cancelled', finishReason: null, error: null });
+    expect(store.eventsOfType('message.assistant').map(e => e.message.content)).toEqual(['answer']);
+    expect(store.eventsOfType('run.status').map(e => e.status)).toEqual(['running', 'cancelled']);
+    expect(stops).toEqual(['cancelled']);
+  } finally { await runtime.close(); }
+});
+
+it('does not begin prompt hooks after a stop while publishing the user message', async () => {
+  const store = new MemoryStore();
+  const provider = new ScriptedProvider();
+  const prompts: string[] = [];
+  const runtime = createRuntime({ store, provider, tools: new ScriptedTools(),
+    hooks: { async beforeUserPrompt({ text }) { prompts.push(text); return { decision: 'allow' }; } },
+  });
+  runtime.subscribe(({ event }) => {
+    if (event.type === 'message.user' && event.runId !== null) void runtime.cancel(event.runId);
+  });
+  try {
+    const handle = await runtime.submit({ sessionId: 's', requestId: 'stop', text: 'question' });
+    expect((await handle.done).status).toBe('cancelled');
+    expect(prompts).toEqual([]);
+    expect(provider.requests).toHaveLength(0);
+    expect(store.messagesOf('s')).toEqual([{ role: 'user', content: 'question' }]);
+  } finally { await runtime.close(); }
+});

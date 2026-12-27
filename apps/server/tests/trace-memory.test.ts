@@ -12,6 +12,19 @@ import { MINIMAL_SUMMARY, runPhase2 } from '../src/memory/phase2.ts';
 import { buildMemoryInjection } from '../src/memory/read-path.ts';
 import type { FinishReason } from '@helmharness/runtime';
 
+test('memory cannot adopt a provider answer with output after the terminal turn', async () => {
+  const model = providerMemoryModel({
+    id: 'fake',
+    async *stream() {
+      yield { type: 'turn', message: { role: 'assistant', content: 'memo', reasoning: '',
+        finishReason: 'stop', toolCalls: [] }, usage: null };
+      yield { type: 'content', delta: 'late' };
+    },
+  }, 'fake');
+  await assert.rejects(model.complete({ system: 'prompt', user: 'history', signal: new AbortController().signal }),
+    error => error instanceof MemoryError && error.code === 'MODEL_INCOMPLETE');
+});
+
 test('memory extraction and consolidation are disjoint and incomplete text cannot become a memory', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'helm-memory-trace-'));
   const store = new TraceStore(dir);

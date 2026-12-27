@@ -319,29 +319,47 @@ export function ModelSection() {
   const [discoveredModels, setDiscoveredModels] = useState<AvailableModelsView | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [baseline, setBaseline] = useState(settings);
+  const isDirty = Boolean(
+    form &&
+    baseline &&
+    (keyInput.trim() !== '' ||
+      form.baseUrl.trim() !== baseline.provider.baseUrl ||
+      form.model.trim() !== baseline.provider.model ||
+      (form.fastModel ?? '').trim() !== (baseline.provider.fastModel ?? '').trim() ||
+      form.reasoningEffort !== baseline.provider.reasoningEffort ||
+      Number(form.contextWindow) !== baseline.provider.contextWindow ||
+      Number(form.maxOutputTokens) !== baseline.provider.maxOutputTokens),
+  );
+
+  const stale = Boolean(settings && baseline && settings.revision !== baseline.revision);
   useEffect(() => {
-    if (settings) setForm({ ...settings.provider });
-  }, [settings]);
+    if (!settings || isDirty || busy || baseline === settings) return;
+    setBaseline(settings);
+    setForm({ ...settings.provider });
+  }, [settings, baseline, isDirty, busy]);
+
+  useEffect(() => {
+    setTestResult(null);
+  }, [form?.baseUrl, keyInput, settings?.revision]);
 
   useEffect(() => {
     const abort = new AbortController();
+    setDiscoveredModels(null);
     void fetchAvailableModels(abort.signal)
       .then(res => { if (!abort.signal.aborted) setDiscoveredModels(res); })
       .catch(() => {});
     return () => abort.abort();
-  }, [settings?.provider.baseUrl, settings?.hasApiKey]);
+  }, [settings?.revision, settings?.provider.baseUrl, settings?.hasApiKey]);
 
-  const isDirty = Boolean(
-    form &&
-    settings &&
-    (keyInput.trim() !== '' ||
-      form.baseUrl.trim() !== settings.provider.baseUrl ||
-      form.model.trim() !== settings.provider.model ||
-      (form.fastModel ?? '').trim() !== (settings.provider.fastModel ?? '').trim() ||
-      form.reasoningEffort !== settings.provider.reasoningEffort ||
-      Number(form.contextWindow) !== settings.provider.contextWindow ||
-      Number(form.maxOutputTokens) !== settings.provider.maxOutputTokens),
-  );
+  const changeEndpoint = (baseUrl: string) => {
+    if (!form) return;
+    setForm({ ...form, baseUrl });
+    if (!keyInput) return;
+    setKeyInput('');
+    setShowKey(false);
+    setSavedHint('服务地址已编辑，请为新地址重新输入密钥');
+  };
 
   const selectDeepSeekModel = (model: DeepSeekModelOption) => {
     if (!form) return;
@@ -357,15 +375,17 @@ export function ModelSection() {
 
   const handleReset = () => {
     if (!settings) return;
+    setBaseline(settings);
     setForm({ ...settings.provider });
     setKeyInput('');
+    setShowKey(false);
     setError(null);
     setSavedHint(null);
     setTestResult(null);
   };
 
   const handleTest = async () => {
-    if (!form) return;
+    if (!form || stale || info?.demo) return;
     setBusy('test');
     setError(null);
     setTestResult(null);
@@ -374,6 +394,7 @@ export function ModelSection() {
         baseUrl: form.baseUrl.trim(),
         ...(keyInput.trim() ? { apiKey: keyInput.trim() } : {}),
       });
+      if (useSystemStore.getState().settings?.revision !== baseline?.revision) return;
       setTestResult(res);
       if (res.ok) {
         toast.success(`连接成功 · 延迟 ${res.latencyMs}ms`);
@@ -388,16 +409,17 @@ export function ModelSection() {
   };
 
   const handleSave = async () => {
-    if (!form || !settings) return;
+    if (!form || !settings || stale) return;
     const prev = settings;
     setBusy('save'); setError(null); setSavedHint(null);
     try {
       const fastModelTrimmed = (form.fastModel ?? '').trim();
       const next = await saveSettings({
+        ...(baseline?.revision ? { expectedRevision: baseline.revision } : {}),
         provider: {
           baseUrl: form.baseUrl.trim(),
           model: form.model.trim(),
-          ...(fastModelTrimmed ? { fastModel: fastModelTrimmed } : { fastModel: undefined }),
+          fastModel: fastModelTrimmed || null,
           reasoningEffort: form.reasoningEffort,
           contextWindow: Number(form.contextWindow),
           maxOutputTokens: Number(form.maxOutputTokens),
@@ -405,6 +427,8 @@ export function ModelSection() {
         ...(keyInput.trim() ? { apiKey: keyInput.trim() } : {}),
       });
       const originChanged = prev.provider.baseUrl !== next.provider.baseUrl;
+      setBaseline(next);
+      setForm({ ...next.provider });
       setKeyInput('');
       setShowKey(false);
       const msg = prev.hasApiKey && !next.hasApiKey && originChanged
@@ -420,11 +444,15 @@ export function ModelSection() {
   };
 
   const handleClear = async () => {
+    if (stale) return;
     setBusy('clear'); setError(null); setSavedHint(null); setTestResult(null);
     try {
-      await saveSettings({ apiKey: null });
+      const next = await saveSettings({ apiKey: null,
+        ...(baseline?.revision ? { expectedRevision: baseline.revision } : {}) });
+      setBaseline(next);
       setKeyInput('');
-      toast.info('已清除本地保存的 API 密钥');
+      setShowKey(false);
+      toast.info(next.credentialCleanupPending ? '密钥已解绑，请检查钥匙串中的旧项' : '已解除此应用的密钥绑定');
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -446,7 +474,8 @@ export function ModelSection() {
   const credLabel = !settings.hasApiKey
     ? '未配置'
     : settings.credentialSource === 'saved'
-      ? '钥匙串 / 本地加密保存'
+      ? settings.secretStorage === 'macos-keychain' ? 'macOS 钥匙串'
+        : settings.secretStorage === 'file-fallback' ? '本地文件（明文）' : '已保存'
       : '环境变量';
 
   const isOfficialEndpoint = form.baseUrl.trim().replace(/\/+$/, '').toLowerCase() === DEEPSEEK_DEFAULT_BASE_URL;
@@ -455,11 +484,11 @@ export function ModelSection() {
     .filter(id => !DEEPSEEK_MODELS.some(dm => dm.id === id));
 
   return (
-    <div className="space-y-6" data-settings-model>
+    <fieldset className="min-w-0 space-y-6" disabled={busy !== null} data-settings-model aria-label="模型与密钥">
       <div>
         <h2 className="text-[18px] font-semibold m-0 tracking-tight">DeepSeek 模型与密钥</h2>
         <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
-          深度优化 DeepSeek 原生能力：视觉多模态、思维链推理、KV 缓存计费与快速副模型。
+          {info?.demo ? '演示模式使用本地回复，连接测试已停用。请使用测试数据。' : '保存后，下次运行使用新配置。正在进行的任务继续使用原配置。'}
         </p>
       </div>
 
@@ -488,6 +517,18 @@ export function ModelSection() {
         </div>
       </div>
 
+      {stale && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-[13px]" data-settings-stale>
+          模型配置已在其他位置更改。当前输入仍保留，重新载入会放弃本页草稿。
+          <Button size="sm" variant="outline" onClick={handleReset}>载入最新配置</Button>
+        </div>
+      )}
+      {settings.credentialCleanupPending && (
+        <p role="alert" className="text-[13px] text-[var(--hh-err)]">
+          原密钥已解绑，钥匙串中的旧项尚未确认删除。请在本次服务关闭前再次保存或检查系统钥匙串。
+        </p>
+      )}
+
       {/* Group 1: DeepSeek Endpoint & Keychain API Key */}
       <section className="rounded-[10px] border border-[var(--hh-border)] p-4 space-y-4">
         <div className="space-y-1.5">
@@ -498,7 +539,7 @@ export function ModelSection() {
             {!isOfficialEndpoint && (
               <button
                 type="button"
-                onClick={() => setForm({ ...form, baseUrl: DEEPSEEK_DEFAULT_BASE_URL })}
+                onClick={() => changeEndpoint(DEEPSEEK_DEFAULT_BASE_URL)}
                 className="text-[11px] text-[var(--hh-link)] hover:underline cursor-pointer"
               >
                 恢复官方地址
@@ -509,7 +550,7 @@ export function ModelSection() {
             id="hh-origin"
             data-setting-origin
             value={form.baseUrl}
-            onChange={e => setForm({ ...form, baseUrl: e.target.value })}
+            onChange={e => changeEndpoint(e.target.value)}
             placeholder={DEEPSEEK_DEFAULT_BASE_URL}
             className="font-mono"
           />
@@ -521,7 +562,10 @@ export function ModelSection() {
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <label htmlFor="hh-apikey" className="text-[12px] font-medium text-[var(--hh-text-secondary)]">API 密钥</label>
-            <span className="text-[11px] text-[var(--hh-text-tertiary)]">macOS 优先写入系统钥匙串，切换地址需重绑</span>
+            <span className="text-[11px] text-[var(--hh-text-tertiary)]">
+              {settings.credentialBackend === 'macos-keychain' ? '新密钥保存在 macOS 钥匙串' :
+                settings.credentialBackend === 'file-fallback' ? '新密钥明文保存在本地设置文件，可改用环境变量' : '更换服务来源需重新绑定'}
+            </span>
           </div>
           <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
             <div className="relative flex-1 min-w-[200px]">
@@ -532,7 +576,7 @@ export function ModelSection() {
                 autoComplete="new-password"
                 value={keyInput}
                 onChange={e => setKeyInput(e.target.value)}
-                placeholder={settings.hasApiKey ? '已安全保存，输入新密钥可替换' : 'sk-...'}
+                placeholder={settings.hasApiKey ? '已绑定，输入新密钥可替换' : 'sk-...'}
                 className="pr-9 font-mono"
               />
               {keyInput && (
@@ -550,7 +594,7 @@ export function ModelSection() {
               size="md"
               variant="secondary"
               data-setting-test-connection
-              disabled={busy !== null || (!settings.hasApiKey && !keyInput.trim())}
+              disabled={busy !== null || stale || info?.demo || (!settings.hasApiKey && !keyInput.trim())}
               onClick={() => { void handleTest(); }}
             >
               <PlugZap className="w-3.5 h-3.5" />
@@ -560,7 +604,7 @@ export function ModelSection() {
               size="md"
               variant="outline"
               data-setting-clear-key
-              disabled={busy !== null || !settings.hasApiKey}
+              disabled={busy !== null || stale || !settings.hasApiKey}
               onClick={() => { void handleClear(); }}
             >
               {busy === 'clear' ? '清除中…' : '清除密钥'}
@@ -781,14 +825,14 @@ export function ModelSection() {
             size="md"
             variant="primary"
             data-setting-save
-            disabled={busy !== null || !isDirty}
+            disabled={busy !== null || stale || !isDirty}
             onClick={() => { void handleSave(); }}
           >
             {busy === 'save' ? '保存中…' : '保存更改'}
           </Button>
         </div>
       </div>
-    </div>
+    </fieldset>
   );
 }
 

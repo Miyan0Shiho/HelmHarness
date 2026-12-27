@@ -14,7 +14,7 @@ import type { McpManagementApi } from './mcp-management/http.ts';
 import type { MemoryManagementApi } from './memory/index.ts';
 import type { HookManagementApi } from './hooks/index.ts';
 import type { FileArtifactManagementApi } from './files/index.ts';
-import type { CheckpointManagementApi } from './checkpoints/index.ts';
+import type { CheckpointManagementApi, FileCheckpointView, RestoreResult } from './checkpoints/index.ts';
 import type { QuestionManagementApi } from './questions/index.ts';
 import type { SessionObservabilityView } from './observability/index.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
@@ -56,9 +56,11 @@ export type SessionActivity =
 
 export interface SessionView {
   readonly session: SessionRecord;
-  /** Durable cursor captured before reading the projection; resume streams after this value. */
+  /** Durable cursor and projection come from the same read transaction. */
   readonly lastSeq: number;
   readonly messages: readonly HistoryMessage[];
+  /** Aligned with messages; null when a legacy record has no verifiable run. */
+  readonly messageRunIds: readonly (string | null)[];
   readonly checkpoint: CompactionCheckpoint | null;
   readonly approvals: readonly ApprovalRequest[];
   readonly activity: SessionActivity;
@@ -154,6 +156,22 @@ export interface RewindSessionResult {
   readonly run?: RunRecord;
 }
 
+export type RestoreCheckpointInput = {
+  readonly sessionId: string;
+  readonly checkpointId: string;
+  /** The history cursor and exact on-disk versions the user reviewed. */
+  readonly expectedLastSeq?: number;
+  readonly expectedFiles?: readonly Pick<FileCheckpointView, 'relPath' | 'currentSha256'>[];
+  readonly force?: boolean;
+} & (
+  | { readonly scope: 'file'; readonly path: string }
+  | { readonly scope: 'stage'; readonly rewindTo?: number }
+);
+
+export type RestoreCheckpointResult = RestoreResult & {
+  readonly rewoundSession?: Pick<SessionRecord, 'sessionId' | 'title'>;
+};
+
 export interface WorktreeStatusView {
   readonly record: ManagedWorktree;
   readonly exists: boolean;
@@ -189,6 +207,7 @@ export interface HarnessService {
   deleteSession(input: { readonly sessionId: string }): Promise<void>;
   listSessions(options?: { readonly limit?: number; readonly offset?: number; readonly query?: string }): Promise<readonly SessionRecord[]>;
   getSession(input: { readonly sessionId: string }): Promise<SessionView>;
+  getSessionRecord(input: { readonly sessionId: string }): Promise<SessionRecord>;
   getInstructions(input: { readonly sessionId?: string; readonly cwd?: string }): Promise<InstructionsView>;
   activateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;
   deactivateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;
@@ -214,6 +233,7 @@ export interface HarnessService {
   forkSession(input: { readonly sessionId: string; readonly title?: string; readonly messageCount?: number; readonly worktree?: boolean }): Promise<SessionRecord>;
   listBranches(input: { readonly sessionId: string }): Promise<readonly SessionBranchNode[]>;
   rewindSession(input: RewindSessionInput): Promise<RewindSessionResult>;
+  restoreCheckpoint(input: RestoreCheckpointInput): Promise<RestoreCheckpointResult>;
   listWorktrees(): Promise<readonly WorktreeStatusView[]>;
   getWorktreeDiff(input: { readonly id: string }): Promise<WorktreeDiffView>;
   removeWorktree(input: { readonly id: string; readonly force?: boolean; readonly deleteBranch?: boolean }): Promise<void>;
@@ -251,8 +271,14 @@ export interface HarnessService {
   exportTrace(input: TraceQuery): Promise<TraceBundle>;
   getBackgroundTrace(): Promise<TraceOverview>;
   exportBackgroundTrace(): Promise<TraceBundle>;
-  /** An expected runId prevents a delayed background cancellation from stopping a newer run. */
-  cancel(input: { readonly sessionId: string; readonly runId?: string }): Promise<void>;
+  /** A user stops the activity they saw and disarms any continuation. The goal
+   * driver's own run-scoped cancellation must not disarm a newer goal. */
+  cancel(input: { readonly sessionId: string } & (
+    | { readonly runId: string; readonly target?: never }
+    | { readonly runId?: never; readonly target?:
+      | { readonly kind: 'run'; readonly runId: string }
+      | { readonly kind: 'compaction'; readonly compactionId: string } }
+  )): Promise<void>;
   approve(input: {
     readonly approvalId: string;
     readonly decision: ApprovalResolutionAction;

@@ -42,6 +42,10 @@ export interface SourceText {
   readonly body: string;
 }
 
+/** Local to one synchronous projection. Never cache across awaits or journal
+ * this value, which includes the approved source text. */
+export type ReadInspection = ReturnType<ReadIndex['inspect']>;
+
 const hash = (x: string) => createHash('sha256').update(x).digest('hex');
 // Location-only advice can contain host-approved simple name components, never free-form text.
 const filename = /^(?!.*(?:secret|credential|password|token|private|auth[-_]?key|api[-_]?key))(?:[a-z0-9][a-z0-9_.-]*\/)*[a-z0-9][a-z0-9_.-]*$/i;

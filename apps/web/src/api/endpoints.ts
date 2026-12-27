@@ -20,7 +20,7 @@ import type {
   PendingQuestionPrompt,
   PermissionMode,
   ProcessTaskView,
-  ProviderSettings,
+  SettingsUpdate,
   QuestionAnswerItem,
   ReviewTarget,
   RunRecord,
@@ -35,6 +35,7 @@ import type {
   SessionView,
   SettingsView,
   Stage1Output,
+  FileCheckpointView,
   StageCheckpointView,
   WorkflowView,
   WorkspaceFilePreview,
@@ -49,7 +50,7 @@ const enc = encodeURIComponent;
 // System & Settings (DeepSeek-focused)
 export const fetchInfo = (signal?: AbortSignal) => apiRequest<ServiceInfo>('/api/info', { signal });
 export const fetchSettings = (signal?: AbortSignal) => apiRequest<SettingsView>('/api/settings', { signal });
-export const updateSettings = (body: { provider?: Partial<ProviderSettings>; apiKey?: string | null }) =>
+export const updateSettings = (body: SettingsUpdate) =>
   apiRequest<SettingsView>('/api/settings', { method: 'PUT', body });
 export const testModelConnection = (body?: { baseUrl?: string; apiKey?: string }) =>
   apiRequest<ModelTestResult>('/api/settings/test', { method: 'POST', body: body ?? {} });
@@ -119,8 +120,10 @@ export const steerSession = (
     method: 'POST',
     body: skills && skills.length > 0 ? { runId, requestId, text, skills: [...skills] } : { runId, requestId, text },
   });
-export const cancelSession = (sessionId: string) =>
-  apiRequest<{ ok: boolean }>(`/api/sessions/${enc(sessionId)}/cancel`, { method: 'POST', body: {} });
+export const cancelSession = (
+  sessionId: string,
+  target: { kind: 'run'; runId: string } | { kind: 'compaction'; compactionId: string },
+) => apiRequest<{ ok: boolean }>(`/api/sessions/${enc(sessionId)}/cancel`, { method: 'POST', body: { target } });
 export const compactSession = (sessionId: string, requestId: string) =>
   apiRequest<{ compactionId: string }>(`/api/sessions/${enc(sessionId)}/compact`, {
     method: 'POST',
@@ -202,10 +205,10 @@ export const fetchWorkspaceTree = (sessionId: string, path = '', showHidden = fa
 };
 export const fetchWorkspaceFile = (sessionId: string, path: string, signal?: AbortSignal) =>
   apiRequest<WorkspaceFilePreview>(`/api/sessions/${enc(sessionId)}/workspace/file?path=${enc(path)}`, { signal });
-export const saveWorkspaceFile = (sessionId: string, path: string, content: string) =>
+export const saveWorkspaceFile = (sessionId: string, path: string, content: string, expectedVersion: string) =>
   apiRequest<{ relPath: string; sizeBytes: number }>(`/api/sessions/${enc(sessionId)}/workspace/file`, {
     method: 'PUT',
-    body: { path, content },
+    body: { path, content, expectedVersion },
   });
 export const searchWorkspaceFiles = (sessionId: string, q: string, limit = 40, signal?: AbortSignal) =>
   apiRequest<WorkspaceSearchResult>(
@@ -310,9 +313,14 @@ export const fetchCheckpoints = (sessionId: string, signal?: AbortSignal) =>
 export const restoreCheckpoint = (
   sessionId: string,
   checkpointId: string,
-  body:
-    | { scope: 'stage'; force?: boolean; rewindConversation?: boolean; messageCount?: number }
-    | { scope: 'file'; path: string; force?: boolean },
+  body: {
+    expectedLastSeq: number;
+    expectedFiles: readonly Pick<FileCheckpointView, 'relPath' | 'currentSha256'>[];
+    force: boolean;
+  } & (
+    | { scope: 'stage'; rewindConversation?: boolean; messageCount?: number }
+    | { scope: 'file'; path: string }
+  ),
 ) =>
   apiRequest<{
     restored: string[];
