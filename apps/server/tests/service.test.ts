@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ReadIndex, type EvidenceSource, estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens, isJsonObject,
+import { createRuntime, ReadIndex, type EvidenceSource, estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens, isJsonObject,
   type AssistantMessage, type Provider, type ProviderEvent, type ProviderRequest, type ToolCall } from '@helmharness/runtime';
 import { SettingsStore } from '../src/settings.ts';
 import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
@@ -17,6 +17,9 @@ import { createServiceGoalHost } from '../src/goals/service-host.ts';
 import { GoalStore } from '../src/goals/store.ts';
 import { HookManager } from '../src/hooks/index.ts';
 import { CheckpointManager } from '../src/checkpoints/index.ts';
+import { sandboxAvailable } from '../src/execution/index.ts';
+import { createLocalTools } from '../src/tools/local-tools.ts';
+import { waitUntilDead } from './tool-harness.ts';
 
 type Step = (request: ProviderRequest, signal: AbortSignal) => AsyncIterable<ProviderEvent>;
 class ScriptedProvider implements Provider {
@@ -364,32 +367,103 @@ test('service executes approved file tool, pairs its result, deduplicates and re
   } finally { await f.close(); }
 });
 
-test('session tasks survive provider replacement and terminate when the service closes', async () => {
+test('admitted session tasks survive runtime and provider replacement until the session registry closes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'helmharness-runtime-tasks-'));
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace);
+  const db = await openHarnessStore({ dataDir: join(root, 'data') });
+  const tools = createLocalTools({ workspace });
+  const firstProvider = new ScriptedProvider();
+  const nextProvider = new ScriptedProvider();
+  const first = createRuntime({ store: db.store, provider: firstProvider, tools, config: { model: 'first' } });
+  let next: ReturnType<typeof createRuntime> | undefined;
+  try {
+    const { sessionId } = await db.store.createSession({ cwd: workspace });
+    firstProvider.steps.push(
+      response('', [{ id: 'start', name: 'task_start', argumentsJson: '{"command":"sleep 30"}' }]), response('Started.'),
+    );
+    let approvals = 0;
+    first.subscribe(({ event }) => {
+      if (event.type === 'approval.requested') {
+        approvals++;
+        void first.resolveApproval({ approvalId: event.approvalId, decision: 'approve' });
+      }
+    });
+    const started = await first.submit({ sessionId, requestId: 'start', text: 'Start the task.' });
+    assert.equal((await started.done).status, 'completed');
+    assert.equal(approvals, 1);
+    const tasks = tools.tasks.list();
+    assert.equal(tasks.length, 1);
+    const task = tasks[0]!;
+    const pid = task.pid;
+    assert.ok(pid !== null && pid > 0);
+    await first.close();
+    assert.doesNotThrow(() => process.kill(pid, 0));
+    next = createRuntime({ store: db.store, provider: nextProvider, tools, config: { model: 'next' } });
+    nextProvider.steps.push(response('', [{ id: 'list', name: 'task_list', argumentsJson: '{}' }]), response('Listed.'));
+    const listed = await next.submit({ sessionId, requestId: 'list', text: 'Inspect the task.' });
+    assert.equal((await listed.done).status, 'completed');
+    assert.equal(firstProvider.requests[0]?.model, 'first');
+    assert.equal(nextProvider.requests[0]?.model, 'next');
+    const result = nextProvider.requests[1]?.messages.find(message => message.role === 'tool' && message.toolCallId === 'list');
+    assert.ok(result?.role === 'tool' && !result.isError && result.content.includes(task.id));
+    assert.doesNotThrow(() => process.kill(pid, 0));
+    await next.close();
+    await tools.close();
+    assert.equal(await waitUntilDead(pid), true);
+  } finally {
+    await first.close(); await next?.close(); await tools.close(); db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('protected service tasks respect OS admission, survive provider replacement when admitted and terminate at close', async () => {
   const f = await fixture();
   try {
     const { sessionId } = await f.service.createSession({});
-    f.provider.steps.push(response('', [{ id: 'background-start', name: 'task_start', argumentsJson: '{"command":"sleep 30"}' }]), response('Task is running.'));
+    const admitted = sandboxAvailable();
+    const command = admitted ? 'sleep 30' : 'echo unexpected > denied-marker';
+    f.provider.steps.push(response('', [{ id: 'background-start', name: 'task_start', argumentsJson: JSON.stringify({ command }) }]), response('Checked.'));
     await f.service.submit({ sessionId, requestId: 'start-background', text: 'Start the background task.' });
     const pending = await until(f.service, sessionId, view => view.approvals.length === 1);
     const approval = pending.approvals[0]; assert.ok(approval);
     await f.service.approve({ approvalId: approval.approvalId, decision: 'approve' });
     const started = await until(f.service, sessionId, view => view.activity.kind === 'idle');
     const result = started.messages.find(message => message.role === 'tool' && message.toolCallId === 'background-start');
-    assert.ok(result?.role === 'tool' && !result.isError);
+    assert.ok(result?.role === 'tool');
     const pidMatch = /pid=(\d+)/.exec(result.content);
     const taskMatch = /task_(?:[a-f0-9-]+)/.exec(result.content);
-    assert.ok(pidMatch?.[1]); assert.ok(taskMatch?.[0]);
-    const pid = Number(pidMatch[1]);
-    assert.doesNotThrow(() => process.kill(pid, 0));
+    if (admitted) {
+      assert.equal(result.isError, false);
+      assert.ok(pidMatch?.[1]); assert.ok(taskMatch?.[0]);
+      assert.doesNotThrow(() => process.kill(Number(pidMatch[1]), 0));
+    } else {
+      assert.equal(result.isError, true);
+      assert.match(result.content, /OS sandbox unavailable.*Execution refused/u);
+      assert.equal(pidMatch, null);
+      assert.equal(taskMatch, null);
+      assert.equal(existsSync(join(f.directory, 'denied-marker')), false);
+      assert.deepEqual(await f.service.listSessionTasks({ sessionId }), []);
+    }
 
     f.service.updateSettings({ provider: { model: 'changed-task-provider' } });
-    f.provider.steps.push(response('', [{ id: 'background-list', name: 'task_list', argumentsJson: '{}' }]), response('The same task is still running.'));
+    f.provider.steps.push(response('', [{ id: 'background-list', name: 'task_list', argumentsJson: '{}' }]), response('Checked.'));
     await f.service.submit({ sessionId, requestId: 'inspect-background', text: 'Inspect the task after switching models.' });
     const listed = await until(f.service, sessionId, view => view.activity.kind === 'idle');
     const listResult = listed.messages.find(message => message.role === 'tool' && message.toolCallId === 'background-list');
-    assert.ok(listResult?.content.includes(taskMatch[0]));
+    assert.equal(f.provider.requests.at(-1)?.model, 'changed-task-provider');
+    assert.ok(listResult?.role === 'tool' && !listResult.isError);
+    if (admitted) {
+      assert.ok(taskMatch && listResult.content.includes(taskMatch[0]));
+    } else {
+      assert.match(listResult.content, /No background tasks/u);
+      assert.deepEqual(await f.service.listSessionTasks({ sessionId }), []);
+    }
     await f.service.close();
-    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    if (admitted) {
+      assert.ok(pidMatch?.[1]);
+      assert.throws(() => process.kill(Number(pidMatch[1]), 0), { code: 'ESRCH' });
+    }
   } finally { await f.close(); }
 });
 
