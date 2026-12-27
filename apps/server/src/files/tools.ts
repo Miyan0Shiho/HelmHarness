@@ -1,4 +1,3 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
 import { z } from 'zod';
 import {
   TOOL_CONTENT_LIMITS,
@@ -298,10 +297,10 @@ export function createFileTools(options: {
             // If the target is an uploaded/referenced image within limits, attach canonical image pixels for DeepSeek Vision.
             if (args.fileId !== undefined) {
               const rec = options.manager.getFile(options.sessionId, args.fileId);
-              if (rec !== null && rec.format === 'image' && isToolImageMediaType(rec.mimeType) && existsSync(rec.storedPath)) {
-                const stat = statSync(rec.storedPath);
-                if (stat.size > 0 && stat.size <= TOOL_CONTENT_LIMITS.maxImageBytes) {
-                  const base64 = readFileSync(rec.storedPath).toString('base64');
+              if (rec !== null && rec.format === 'image' && isToolImageMediaType(rec.mimeType)) {
+                const image = await options.manager.readAttachment(options.cwd, rec, TOOL_CONTENT_LIMITS.maxImageBytes);
+                if (image) {
+                  const base64 = image.toString('base64');
                   return {
                     ...okJson(data),
                     contentBlocks: [{ type: 'image', mimeType: rec.mimeType, data: base64, name: rec.originalName }],

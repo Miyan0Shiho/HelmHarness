@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isNativeError } from 'node:util/types';
 import { dirname, join, resolve } from 'node:path';
@@ -1009,6 +1009,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const attachedLines: string[] = [];
         const selected: { id: string; included: boolean; image: boolean }[] = [];
         if (input.attachments && input.attachments.length > 0) {
+          const { cwd } = await session(input.sessionId);
           let totalImageBytes = 0;
           for (const fileId of input.attachments) {
             const rec = files.getFile(input.sessionId, fileId);
@@ -1024,21 +1025,17 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             if (
               rec.format === 'image'
               && isToolImageMediaType(rec.mimeType)
-              && existsSync(rec.storedPath)
               && blocks.length < TOOL_CONTENT_LIMITS.maxBlocks
             ) {
-              const stat = statSync(rec.storedPath);
-              if (
-                stat.size > 0
-                && stat.size <= TOOL_CONTENT_LIMITS.maxImageBytes
-                && totalImageBytes + stat.size <= TOOL_CONTENT_LIMITS.maxTotalImageBytes
-              ) {
-                totalImageBytes += stat.size;
+              const available = Math.min(TOOL_CONTENT_LIMITS.maxImageBytes, TOOL_CONTENT_LIMITS.maxTotalImageBytes - totalImageBytes);
+              const image = await files.readAttachment(cwd, rec, available);
+              if (image) {
+                totalImageBytes += image.length;
                 selection.image = true;
                 blocks.push({
                   type: 'image',
                   mimeType: rec.mimeType,
-                  data: readFileSync(rec.storedPath).toString('base64'),
+                  data: image.toString('base64'),
                   name: rec.originalName,
                 });
               }
