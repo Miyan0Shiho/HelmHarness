@@ -14,7 +14,7 @@ import type { McpManagementApi } from './mcp-management/http.ts';
 import type { MemoryManagementApi } from './memory/index.ts';
 import type { HookManagementApi } from './hooks/index.ts';
 import type { FileArtifactManagementApi } from './files/index.ts';
-import type { CheckpointManagementApi, RestoreResult } from './checkpoints/index.ts';
+import type { CheckpointManagementApi, FileCheckpointView, RestoreResult } from './checkpoints/index.ts';
 import type { QuestionManagementApi } from './questions/index.ts';
 import type { SessionObservabilityView } from './observability/index.ts';
 import type { BrowserSessionManager } from './browser/index.ts';
@@ -159,8 +159,9 @@ export interface RewindSessionResult {
 export type RestoreCheckpointInput = {
   readonly sessionId: string;
   readonly checkpointId: string;
-  /** History cursor shown with the restore preview. Force only overrides file conflicts. */
+  /** The history cursor and exact on-disk versions the user reviewed. */
   readonly expectedLastSeq?: number;
+  readonly expectedFiles?: readonly Pick<FileCheckpointView, 'relPath' | 'currentSha256'>[];
   readonly force?: boolean;
 } & (
   | { readonly scope: 'file'; readonly path: string }

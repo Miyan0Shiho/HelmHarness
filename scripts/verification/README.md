@@ -16,6 +16,8 @@ Web 停止按钮向 `POST /api/sessions/:id/cancel` 发送当前界面的 `targe
 
 工作区 `GET /api/sessions/:id/workspace/file` 仅为完整 UTF-8 文本返回原文件字节的 SHA-256 `version`。同一路径的 `PUT` 可传入预览返回的规范相对路径 `relPath` 作为 `path`、新文本 `content` 与原 `expectedVersion`。文件删除、替换为目录、路径转向或内容改变时返回 409 `WORKSPACE_FILE_CONFLICT`。不带版本的兼容请求仍可创建或直接写入文件。用 `node --test apps/server/tests/workspace-save.test.ts` 核对精确字节、保护路径和并发保存。同一服务进程同步核对并重命名，外部编辑器仍有可能在最后一次核对与重命名之间写入。
 
+`POST /api/sessions/:id/checkpoints/:checkpointId/restore` 可携带会话游标 `expectedLastSeq` 与预览版本 `expectedFiles`。每项由 `relPath` 和 `currentSha256` 组成，哈希为小写 SHA-256，文件不存在时用 `null`。整轮恢复按日志顺序覆盖该恢复点和所有后续恢复点，每个路径只传一次。单文件恢复只传指定路径。游标过期返回 409 `CHECKPOINT_HISTORY_CHANGED`。路径缺失、重复、多余或内容变化返回 409 `CHECKPOINT_FILES_CHANGED`。两种错误都要求重新预览，`force` 只能覆盖确认时已经存在的冲突。未提供这些字段的旧调用仍按原行为处理。用 `node --test apps/server/tests/checkpoint-conversation.test.ts apps/server/tests/checkpoint-restore.test.ts` 检查冲突期间再次修改、分支与文件的一致性和多轮范围。
+
 ## v0.6.0 P0 模型验收
 
 先用 `pnpm verify:offline` 对核心和 20 道试题执行离线回放。生产构建后用 `pnpm verify:compaction-ui` 在本机 Chrome 验证压缩失败时保留历史和继续操作。两条命令均不调用真实模型。真实模型调用需单独授权，按[验收协议](../../docs/work/v0.6.0.md)选择范围、核对预算。报告按版本和提交保存。离线回放、受控评估、真实请求分别记录。

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import Database from 'better-sqlite3';
-import { CheckpointManager } from '../src/checkpoints/index.ts';
+import { CheckpointManager, CheckpointStore } from '../src/checkpoints/index.ts';
 
 function scenario(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'hh-stage-fault-'));
@@ -75,6 +75,68 @@ test('a late tracking failure preserves external edits, deleted files and all pr
   assert.equal(readFileSync(join(cwd, 'deleted'), 'utf8'), 'before deletion');
   assert.equal(readFileSync(join(cwd, 'edited'), 'utf8'), 'before edit');
   assert.deepEqual(readdirSync(cwd).sort(), ['deleted', 'edited']);
+});
+
+test('stage restore checks the entire path set once, including later creations and deletions', t => {
+  const { cwd, list, edit, state, manager } = scenario(t);
+  const files = list().flatMap(s => s.files).map(({ relPath, currentSha256 }) => ({ relPath, currentSha256 }));
+  const options = { cwd, sessionId: 'one', scope: 'stage', checkpointId: list()[0]!.checkpointId, force: true } as const;
+  assert.equal(files.find(f => f.relPath === 'deleted')?.currentSha256, null);
+  const before = state();
+  for (const expectedFiles of [files.slice(0, -1), [files[0]!, files[0]!, files[2]!],
+    [...files, files[0]!], [...files, { relPath: 'extra', currentSha256: null }]]) {
+    assert.throws(() => manager.restore({ ...options, expectedFiles }), { code: 'CHECKPOINT_FILES_CHANGED' });
+    assert.deepEqual(state(), before);
+  }
+  edit('r4', 'other', 'created since opening');
+  const later = state();
+  assert.throws(() => manager.restore({ ...options, expectedFiles: files }), { code: 'CHECKPOINT_FILES_CHANGED' });
+  assert.deepEqual(state(), later);
+  const extra = list().at(-1)!.files[0]!;
+  const all = [{ relPath: extra.relPath, currentSha256: extra.currentSha256 }, ...files];
+  writeFileSync(join(cwd, 'deleted'), 'reappeared');
+  const appeared = state();
+  assert.throws(() => manager.restore({ ...options, expectedFiles: all }), { code: 'CHECKPOINT_FILES_CHANGED' });
+  assert.deepEqual(state(), appeared);
+  unlinkSync(join(cwd, 'deleted'));
+  assert.deepEqual(manager.restore({ ...options, expectedFiles: all }).restored,
+    ['created', 'deleted', 'edited', 'other']);
+});
+
+test('repeat edits share one current version per path within a listing, never across requests', t => {
+  const { cwd, list, edit } = scenario(t);
+  edit('r4', 'created', 'edited');
+  edit('r5', 'created', 'edited again');
+  const latest = t.mock.method(CheckpointStore.prototype, 'latestTrackedHash');
+  const versions = () => list().flatMap(s => s.files).filter(f => f.relPath === 'created').map(f => f.currentSha256);
+  const first = versions();
+  assert.equal(latest.mock.callCount(), 3);
+  assert.equal(first.length, 3);
+  assert.equal(new Set(first).size, 1);
+  writeFileSync(join(cwd, 'created'), 'external edit');
+  const second = versions();
+  assert.equal(latest.mock.callCount(), 6);
+  assert.equal(new Set(second).size, 1);
+  assert.notEqual(second[0], first[0]);
+});
+
+test('an already-removed addition is checked again before committing a repeated restore', t => {
+  const { cwd, manager, state, list, restore } = scenario(t);
+  restore();
+  const before = state();
+  const first = list()[0]!;
+  assert.equal(first.files[0]!.currentSha256, null);
+  const track = CheckpointStore.prototype.trackRestore;
+  t.mock.method(CheckpointStore.prototype, 'trackRestore', function (this: CheckpointStore, apply: () => void) {
+    writeFileSync(join(cwd, 'created'), 'late external creation');
+    track.call(this, apply);
+  });
+  assert.throws(() => manager.restore({
+    sessionId: 'one', cwd, scope: 'file', checkpointId: first.checkpointId, path: 'created',
+    expectedFiles: [{ relPath: 'created', currentSha256: null }], force: true,
+  }), { code: 'CHECKPOINT_CONFLICT' });
+  assert.equal(readFileSync(join(cwd, 'created'), 'utf8'), 'late external creation');
+  assert.deepEqual(state().history, before.history);
 });
 
 test('stage ordering follows durable insertion order even if the host clock goes backwards', t => {

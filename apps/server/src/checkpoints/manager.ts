@@ -101,17 +101,26 @@ function directoryIdentity(path: string): string | null {
   return [stat.dev, stat.ino, process.platform === 'win32' ? stat.birthtimeNs : 0n].join('/');
 }
 
+interface RestoreInput {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly checkpointId: string;
+  readonly scope: 'file' | 'stage';
+  readonly path?: string;
+  readonly force?: boolean;
+  readonly expectedFiles?: readonly Pick<FileCheckpointView, 'relPath' | 'currentSha256'>[];
+}
+
 export interface CheckpointManagementApi {
   listCheckpoints(sessionId: string, cwd: string): StageCheckpointView[];
-  restore(input: {
-    readonly sessionId: string;
-    readonly cwd: string;
-    readonly checkpointId: string;
-    readonly scope: 'file' | 'stage';
-    readonly path?: string;
-    readonly force?: boolean;
-  }): RestoreResult;
+  restore(input: RestoreInput): RestoreResult;
   deleteSession(sessionId: string): void;
+}
+
+function previewChanged(): never {
+  throw new CheckpointError(
+    'CHECKPOINT_FILES_CHANGED', '受影响的文件范围或内容已变化，请重新查看并确认恢复范围。', 409,
+  );
 }
 
 export class CheckpointManager implements CheckpointManagementApi {
@@ -454,13 +463,21 @@ export class CheckpointManager implements CheckpointManagementApi {
     return canonical;
   }
 
-  #inspectDisk(guard: PathGuard, entry: FileCheckpointEntry): { readonly exists: boolean; readonly sha256: string | null; readonly unsafe?: true } {
+  #inspectDisk(
+    guard: PathGuard,
+    entry: FileCheckpointEntry,
+    hashes?: Map<string, string | null>,
+  ): { readonly exists: boolean; readonly sha256: string | null; readonly unsafe?: true } {
     try {
+      // The parent proof can differ between checkpoints. Always validate
+      // identity for this entry before consulting the per-listing byte cache.
       const canonical = this.#restoreTarget(guard, entry);
-      if (!existsSync(canonical)) {
-        return { exists: false, sha256: null };
+      let sha256 = hashes?.get(canonical);
+      if (sha256 === undefined) {
+        sha256 = existsSync(canonical) ? hashBuffer(readFileSync(canonical)) : null;
+        hashes?.set(canonical, sha256);
       }
-      return { exists: true, sha256: hashBuffer(readFileSync(canonical)) };
+      return { exists: sha256 !== null, sha256 };
     } catch {
       return { exists: false, sha256: null, unsafe: true };
     }
@@ -469,11 +486,17 @@ export class CheckpointManager implements CheckpointManagementApi {
   listCheckpoints(sessionId: string, cwd: string): StageCheckpointView[] {
     const guard = this.#guard(cwd);
     const stages = this.#store.listStages(sessionId);
+    const hashes = new Map<string, string | null>();
+    const tracking = new Map<string, ReturnType<CheckpointStore['latestTrackedHash']>>();
     return stages.map(stage => {
       const entries = this.#store.listFileEntries(stage.checkpointId);
       const files: FileCheckpointView[] = entries.map(entry => {
-        const disk = this.#inspectDisk(guard, entry);
-        const latest = this.#store.latestTrackedHash(sessionId, entry.relPath);
+        const disk = this.#inspectDisk(guard, entry, hashes);
+        let latest = tracking.get(entry.relPath);
+        if (!latest) {
+          latest = this.#store.latestTrackedHash(sessionId, entry.relPath);
+          tracking.set(entry.relPath, latest);
+        }
         const externallyModified = disk.unsafe || disk.sha256 !== (latest.found ? latest.sha256 : entry.afterSha256);
         return {
           ...entry,
@@ -491,14 +514,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     });
   }
 
-  restore(input: {
-    readonly sessionId: string;
-    readonly cwd: string;
-    readonly checkpointId: string;
-    readonly scope: 'file' | 'stage';
-    readonly path?: string;
-    readonly force?: boolean;
-  }): RestoreResult {
+  restore(input: RestoreInput): RestoreResult {
     const guard = this.#guard(input.cwd);
     const stage = this.#store.getStage(input.sessionId, input.checkpointId);
     if (stage === null) {
@@ -537,11 +553,19 @@ export class CheckpointManager implements CheckpointManagementApi {
       throw new CheckpointError('CHECKPOINT_EMPTY', 'This checkpoint has no restorable file changes.', 409);
     }
 
-    // Pre-flight external concurrent edit detection across ALL target files before touching disk!
+    // Force overrides a previously reviewed external edit, never a change
+    // since that review. Callers without a preview keep the legacy contract.
+    const reviewed = input.expectedFiles === undefined ? null :
+      new Map(input.expectedFiles.map(file => [file.relPath, file.currentSha256]));
+    if (reviewed && (reviewed.size !== input.expectedFiles?.length || reviewed.size !== targets.length)) {
+      previewChanged();
+    }
+
     const conflicts: RestoreConflict[] = [];
     const batch: RestoreTarget[] = [];
     for (const entry of targets) {
       const disk = this.#inspectDisk(guard, entry);
+      if (reviewed && (disk.unsafe || reviewed.get(entry.relPath) !== disk.sha256)) previewChanged();
       const latest = this.#store.latestTrackedHash(input.sessionId, entry.relPath);
       const expected = latest.found ? latest.sha256 : entry.afterSha256;
       batch.push({ entry, current: disk.sha256, resolve: () => this.#restoreTarget(guard, entry) });
