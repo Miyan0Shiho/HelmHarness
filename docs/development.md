@@ -21,6 +21,7 @@ v0.5.0 新增核心服务端接口：
 - **全局同步与存储**：`GET /api/stream`（全局多会话 SSE）、`GET /api/blobs/:blobId`（内容寻址富媒体二进制）、macOS Keychain 密钥加密存储。
 - **DeepSeek 设置与诊断**：`POST /api/settings/test`（连接延迟与可用模型检测）、`GET /api/settings/models`（模型目录发现）、`fastModel` 轻量副模型与 `medium` 推理强度。
 - **四档权限与规则**：`GET/PUT /api/sessions/:id/permissions`、`POST /api/approvals/:id` 支持 `approve` / `approve_session` / `approve_rule` / `deny` 与可选 `rulePattern`。
+  - 同一次 PUT 的模式、增删规则在持久化成功后一起生效。会话规则只在本进程内生效，持久规则跨会话。已有 `permissions-v1.json` 无法读取或不符合格式时，服务会停止启动，避免忽略已有拒绝项。先保留原件，核对数据目录权限或从可信备份恢复该文件，再重启。
 - **Shadow-Git、DAG 与 Worktrees**：`GET /api/sessions/:id/branches`、`POST /api/sessions/:id/rewind`、`POST .../checkpoints/:cpId/restore` 支持 `force` 与 `rewindConversation`；`GET /api/worktrees`、`GET /api/worktrees/:id/diff`、`DELETE /api/worktrees/:id`。
 - **IDE 工作区与终端任务**：`PUT /api/sessions/:id/workspace/file`、`GET /api/sessions/:id/workspace/{grep,git}`；`GET /api/sessions/:id/tasks`、`GET .../tasks/:taskId/output`（支持 `mode=tail` 与 `stripAnsi`）、`POST .../tasks/:taskId/{input,stop}`。
 - **扩展与目标**：`POST /api/hooks/test`（钩子试运行）、`POST /api/sessions/:id/goal`（直接创建目标）与 `cancel` 动作、`GET /api/memory/{scopes,search}`。

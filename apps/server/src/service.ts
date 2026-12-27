@@ -158,6 +158,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
   };
   const defaultWorkspace = workspacePath(options.defaultWorkspace);
+  const permissions = new PermissionManager(options.dataDir);
   const entries = new Map<string, RuntimeEntry>();
   // Session extensions outlive a provider/configuration replacement. In
   // particular a model settings update must not silently deactivate a skill.
@@ -214,7 +215,6 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     protectedPaths: serviceProtectedPaths,
   });
   const questions = new QuestionManager();
-  const permissions = new PermissionManager(options.dataDir);
   const mcp = new McpManagement({
     store: new McpConfigStore({ dataDir: options.dataDir }),
     sessionExists: async id => (await store.getSession(id)) !== null,
@@ -956,16 +956,16 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ensureOpen(); await session(sessionId);
       return permissions.getPolicy(sessionId);
     },
-    async updatePermissions({ sessionId, mode, addRule, removeRuleId }) {
-      ensureOpen(); await session(sessionId);
-      if (mode !== undefined) permissions.setMode(sessionId, mode);
-      if (addRule !== undefined) permissions.addRule(sessionId, addRule);
-      if (removeRuleId !== undefined) permissions.removeRule(sessionId, removeRuleId);
-      diagnostics?.record({ sessionId }, 'control.changed', e => ({
-        control: 'permission', version: e.ref(JSON.stringify(permissions.getPolicy(sessionId))),
-        mode: mode ?? null, added: !!addRule, removed: !!removeRuleId,
-      }));
-      return permissions.getPolicy(sessionId);
+    async updatePermissions({ sessionId, ...changes }) {
+      return locked(sessionId, async () => {
+        await session(sessionId);
+        const policy = permissions.update(sessionId, changes);
+        diagnostics?.record({ sessionId }, 'control.changed', e => ({
+          control: 'permission', version: e.ref(JSON.stringify(policy)),
+          mode: changes.mode ?? null, added: !!changes.addRule, removed: !!changes.removeRuleId,
+        }));
+        return policy;
+      });
     },
     async submit(input) {
       return admitted(() => locked(input.sessionId, async () => {

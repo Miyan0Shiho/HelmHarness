@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   PermissionModeSchema,
   PermissionRuleSchema,
+  UpdateSessionPermissionBodySchema,
   classifyToolName,
   type PermissionMode,
   type PermissionRule,
   type SessionPermissionPolicy,
+  type UpdateSessionPermissionBody,
 } from '@helmharness/contracts';
 import { observe, type DiagnosticPort, type JsonValue, type PermissionGateOutcome, type PermissionGatePort } from '@helmharness/runtime';
 import { z } from 'zod';
@@ -132,91 +134,90 @@ export class PermissionManager {
   constructor(dataDir: string) {
     this.#path = join(dataDir, 'permissions-v1.json');
     this.#state = { version: 1, defaultMode: 'ask', sessionModes: {}, persistentRules: [] };
-    if (existsSync(this.#path)) {
-      try {
-        this.#state = StoredPermissionsSchema.parse(JSON.parse(readFileSync(this.#path, 'utf8')));
-      } catch {
-        // Ignore corrupt/legacy file and keep safe defaults.
-      }
+    try {
+      this.#state = StoredPermissionsSchema.parse(JSON.parse(readFileSync(this.#path, 'utf8')));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      // A default policy would silently drop previously configured denials.
+      throw new Error('Cannot load permissions-v1.json. Check access or restore the saved policy before starting.');
     }
   }
 
-  #save(): void {
-    const dir = dirname(this.#path);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${this.#path}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(tmp, JSON.stringify(this.#state, null, 2) + '\n', { mode: 0o600 });
-    renameSync(tmp, this.#path);
+  #publish(next: StoredPermissions): void {
+    if (next === this.#state) return;
+    mkdirSync(dirname(this.#path), { recursive: true, mode: 0o700 });
+    const tmp = this.#path + '.tmp-' + randomUUID();
+    let written = false;
+    try {
+      writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+      written = true;
+      renameSync(tmp, this.#path);
+    } catch (error) {
+      if (written || (error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        try { unlinkSync(tmp); } catch { /* preserve original I/O error */ }
+      }
+      throw error;
+    }
+    this.#state = next;
   }
 
   getPolicy(sessionId: string): SessionPermissionPolicy {
-    const mode = this.#state.sessionModes[sessionId] ?? this.#state.defaultMode;
+    const { sessionModes, defaultMode, persistentRules } = this.#state;
     return {
-      mode,
-      sessionRules: [...(this.#sessionRules.get(sessionId) ?? [])],
-      persistentRules: [...this.#state.persistentRules],
+      mode: Object.hasOwn(sessionModes, sessionId) ? sessionModes[sessionId]! : defaultMode,
+      sessionRules: (this.#sessionRules.get(sessionId) ?? []).map(rule => ({ ...rule })),
+      persistentRules: persistentRules.map(rule => ({ ...rule })),
     };
+  }
+
+  update(sessionId: string, changes: UpdateSessionPermissionBody): SessionPermissionPolicy {
+    const { mode, addRule, removeRuleId } = UpdateSessionPermissionBodySchema.parse(changes);
+    let state = this.#state;
+    let sessionRules = this.#sessionRules.get(sessionId) ?? [];
+    if (mode !== undefined) {
+      state = { ...state, sessionModes: { ...state.sessionModes, [sessionId]: mode } };
+    }
+    if (addRule !== undefined) {
+      const rule: PermissionRule = {
+        ...addRule, id: 'perm_' + randomUUID(), createdAt: Date.now(),
+      };
+      if (rule.scope === 'session') {
+        sessionRules = [...sessionRules, rule];
+      } else {
+        state = { ...state, persistentRules: [...state.persistentRules, rule] };
+      }
+    }
+    if (removeRuleId !== undefined) {
+      sessionRules = sessionRules.filter(rule => rule.id !== removeRuleId);
+      const remaining = state.persistentRules.filter(rule => rule.id !== removeRuleId);
+      if (remaining.length !== state.persistentRules.length) state = { ...state, persistentRules: remaining };
+    }
+    // Never publish any part of an update until all required writes succeed.
+    this.#publish(state);
+    if (sessionRules.length) this.#sessionRules.set(sessionId, sessionRules);
+    else this.#sessionRules.delete(sessionId);
+    return this.getPolicy(sessionId);
   }
 
   setMode(sessionId: string, mode: PermissionMode): SessionPermissionPolicy {
-    this.#state = {
-      ...this.#state,
-      sessionModes: { ...this.#state.sessionModes, [sessionId]: mode },
-    };
-    this.#save();
-    return this.getPolicy(sessionId);
+    return this.update(sessionId, { mode });
   }
 
-  addRule(sessionId: string, input: {
-    readonly effect: 'allow' | 'deny';
-    readonly tool: string;
-    readonly pattern?: string;
-    readonly scope: 'session' | 'persistent';
-    readonly note?: string;
-  }): SessionPermissionPolicy {
-    const rule: PermissionRule = {
-      id: `perm_${randomUUID().slice(0, 12)}`,
-      effect: input.effect,
-      tool: input.tool,
-      ...(input.pattern ? { pattern: input.pattern } : {}),
-      scope: input.scope,
-      createdAt: Date.now(),
-      ...(input.note ? { note: input.note } : {}),
-    };
-    if (input.scope === 'session') {
-      const list = this.#sessionRules.get(sessionId) ?? [];
-      this.#sessionRules.set(sessionId, [...list, rule]);
-    } else {
-      this.#state = {
-        ...this.#state,
-        persistentRules: [...this.#state.persistentRules, rule],
-      };
-      this.#save();
-    }
-    return this.getPolicy(sessionId);
+  addRule(sessionId: string, addRule: NonNullable<UpdateSessionPermissionBody['addRule']>): SessionPermissionPolicy {
+    return this.update(sessionId, { addRule });
   }
 
   removeRule(sessionId: string, ruleId: string): SessionPermissionPolicy {
-    const sessionList = this.#sessionRules.get(sessionId);
-    if (sessionList) {
-      this.#sessionRules.set(sessionId, sessionList.filter(r => r.id !== ruleId));
-    }
-    const nextPersistent = this.#state.persistentRules.filter(r => r.id !== ruleId);
-    if (nextPersistent.length !== this.#state.persistentRules.length) {
-      this.#state = { ...this.#state, persistentRules: nextPersistent };
-      this.#save();
-    }
-    return this.getPolicy(sessionId);
+    return this.update(sessionId, { removeRuleId: ruleId });
   }
 
   deleteSession(sessionId: string): void {
-    this.#sessionRules.delete(sessionId);
-    if (sessionId in this.#state.sessionModes) {
-      const nextModes = { ...this.#state.sessionModes };
-      delete nextModes[sessionId];
-      this.#state = { ...this.#state, sessionModes: nextModes };
-      this.#save();
+    if (Object.hasOwn(this.#state.sessionModes, sessionId)) {
+      const sessionModes = { ...this.#state.sessionModes };
+      delete sessionModes[sessionId];
+      this.#publish({ ...this.#state, sessionModes });
     }
+    this.#sessionRules.delete(sessionId);
   }
 
   evaluate(input: {
