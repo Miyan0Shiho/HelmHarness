@@ -635,37 +635,7 @@ export interface SessionObservabilityView {
   readonly hooks: readonly HookExecutionRecord[];
 }
 
-// Browser
-export interface BrowserTab {
-  readonly id: string;
-  readonly url: string;
-  readonly title: string;
-  readonly active: boolean;
-}
-
-export interface BrowserView {
-  readonly sessionId: string;
-  readonly status: 'stopped' | 'starting' | 'ready' | 'failed';
-  readonly control: 'agent' | 'human' | 'transitioning';
-  readonly revision: number;
-  readonly pageId: string | null;
-  readonly url: string;
-  readonly title: string;
-  readonly tabs: readonly BrowserTab[];
-  readonly viewport: { readonly width: number; readonly height: number };
-  readonly error: { readonly code: string; readonly message: string; readonly retryable?: boolean } | null;
-  readonly updatedAt: number;
-}
-
-export interface BrowserFrame {
-  readonly pageId: string;
-  readonly revision: number;
-  readonly width: number;
-  readonly height: number;
-  readonly mimeType: 'image/jpeg' | 'image/png';
-  readonly data: string;
-  readonly capturedAt: number;
-}
+export type { BrowserTab, BrowserView, BrowserFrame, BrowserActionResponse } from '@helmharness/contracts';
 
 // Desktop
 export type DesktopMode = 'agent' | 'human' | 'draining' | 'releasing';
