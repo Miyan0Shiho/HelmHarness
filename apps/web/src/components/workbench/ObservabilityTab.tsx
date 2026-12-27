@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { callTokens, summarizeUsage } from '../../lib/usage-summary.ts';
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { clsx } from 'clsx';
 import { fetchObservability } from '../../api/endpoints.ts';
@@ -71,6 +72,7 @@ export function ObservabilityTab({
   const storeObs = useSessionsStore(s => (s.activeSessionId === sessionId ? s.sessionObservability : null));
   const [current, setData] = useState<SessionObservabilityView | null>(storeObs);
   const data = current?.sessionId === sessionId ? current : null;
+  const usage = useMemo(() => summarizeUsage(data?.runs ?? []), [data]);
   const [loading, setLoading] = useState(storeObs === null);
   const [error, setError] = useState<string | null>(null);
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
@@ -177,15 +179,13 @@ export function ObservabilityTab({
             <div>
               <div className="text-[11px] text-[var(--hh-text-tertiary)]">助手消息用量</div>
               <div className="mt-1 text-[15px] font-semibold tracking-tight tabular-nums text-[var(--hh-text-primary)]">
-                {data.totals.providerReportedCalls > 0
-                  ? formatTokens(data.totals.providerTotalTokens)
-                  : formatTokens(data.totals.estimatedInputTokens + data.totals.estimatedOutputTokens)}
+                {usage.tokens === null ? '未知' : (usage.partial ? '已知 ' : '') + (usage.estimated ? '约 ' : '') + formatTokens(usage.tokens)}
               </div>
               <div className="mt-0.5 text-[11px] text-[var(--hh-text-tertiary)] tabular-nums">
-                {data.totals.modelCalls} 次
+                {usage.label}
                 {data.totals.providerReasoningTokens
                   ? ` · 思考 ${formatTokens(data.totals.providerReasoningTokens)}`
-                  : ` · ${data.totals.providerReportedCalls > 0 ? '实测' : '估算'}`}
+                  : null}
               </div>
             </div>
 
@@ -257,14 +257,7 @@ export function ObservabilityTab({
                   .map(({ run, turnNumber }) => {
                     const st = formatRunStatus(run.status);
                     const open = Boolean(expandedRuns[run.runId]);
-                    const runTokens = run.modelCalls.reduce(
-                      (sum, call) =>
-                        sum +
-                        (call.providerUsage
-                          ? call.providerUsage.totalTokens
-                          : (call.estimatedInputTokens ?? 0) + call.estimatedOutputTokens),
-                      0,
-                    );
+                    const runUsage = summarizeUsage([run]);
 
                     return (
                       <div key={run.runId} className="text-[12px]">
@@ -286,7 +279,10 @@ export function ObservabilityTab({
                             <Badge tone={st.tone}>{st.label}</Badge>
                           </div>
                           <div className="flex items-center gap-2.5 shrink-0 tabular-nums text-[11px] text-[var(--hh-text-tertiary)]">
-                            <span className="text-[var(--hh-text-secondary)]">{run.inherited ? '未计入' : formatTokens(runTokens)}</span>
+                            <span className="text-[var(--hh-text-secondary)]" title={run.inherited ? undefined : runUsage.label}>
+                              {run.inherited ? '未计入' : runUsage.tokens === null ? '未知'
+                                : (runUsage.partial ? '已知 ' : '') + (runUsage.estimated ? '约 ' : '') + formatTokens(runUsage.tokens)}
+                            </span>
                             <span>{formatDuration(run.durationMs)}</span>
                           </div>
                         </button>
@@ -294,9 +290,7 @@ export function ObservabilityTab({
                         {open && run.modelCalls.length > 0 && (
                           <div className="px-4 pb-3 pt-0.5 space-y-1.5">
                             {run.modelCalls.map((call, stepIdx) => {
-                              const tok = call.providerUsage
-                                ? call.providerUsage.totalTokens
-                                : (call.estimatedInputTokens ?? 0) + call.estimatedOutputTokens;
+                              const tok = callTokens(call);
                               const sourceLabel = call.usageSource === 'provider' ? '实测' : call.usageSource === 'estimated' ? '估算' : '未知';
                               return (
                                 <div
@@ -307,7 +301,7 @@ export function ObservabilityTab({
                                     步骤 {stepIdx + 1} · <span className="font-mono text-[var(--hh-text-tertiary)]">{call.model ?? '模型'}</span>
                                   </span>
                                   <span className="shrink-0 tabular-nums text-[var(--hh-text-tertiary)]">
-                                    {formatTokens(tok)}（{sourceLabel}） · {formatDuration(call.latencyMs)}
+                                    {tok === null ? '未知' : formatTokens(tok) + '（' + sourceLabel + '）'} · {formatDuration(call.latencyMs)}
                                   </span>
                                 </div>
                               );
