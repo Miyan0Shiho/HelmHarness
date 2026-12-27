@@ -60,16 +60,14 @@ interface UiState {
   mobileRightOpen: boolean;
   rightWidth: number;
   workbenchBySession: Record<string, SessionWorkbenchPrefs>;
-  /** Pending preview path in right workbench workspace tab */
-  workspacePreviewPath: string | null;
-  /** Optional 1-based line number to highlight/scroll in workspace preview */
-  workspacePreviewLine: number | null;
+  /** Transient workspace selection, including optional 1-based line. */
+  workspacePreviewBySession: Record<string, { path: string; line: number | null }>;
   /** Optional compaction summary modal/drawer content */
   compactionSummaryOpen: boolean;
   /** Recent workspace paths for quick session creation */
   recentCwds: string[];
   /** Pending mention/file reference queued from right workbench to composer */
-  pendingComposerInsert: string | null;
+  pendingInsertBySession: Record<string, string>;
   /** Per-session persisted composer drafts */
   draftBySession: Record<string, string>;
   /** Global command palette open state */
@@ -89,10 +87,11 @@ interface UiState {
   setWorkbenchOpen: (sessionId: string | null, open: boolean) => void;
   openWorkbenchTab: (sessionId: string | null, tab: WorkbenchTab) => void;
   openWorkspaceFile: (sessionId: string | null, relPath: string, line?: number | null) => void;
-  clearWorkspacePreview: () => void;
+  clearWorkspacePreview: (sessionId: string) => void;
+  forgetSession: (sessionId: string) => void;
   setCompactionSummaryOpen: (open: boolean) => void;
   rememberCwd: (cwd: string) => void;
-  queueComposerInsert: (snippet: string | null) => void;
+  queueComposerInsert: (sessionId: string | null, snippet: string | null) => void;
   setDraft: (sessionId: string, text: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setNewSessionModalOpen: (open: boolean) => void;
@@ -112,11 +111,10 @@ export const useUiStore = create<UiState>((set, get) => ({
   mobileRightOpen: false,
   rightWidth: Math.min(720, Math.max(280, readStorage<number>(RIGHT_WIDTH_KEY, 380))),
   workbenchBySession: readStorage<Record<string, SessionWorkbenchPrefs>>(WORKBENCH_MAP_KEY, {}),
-  workspacePreviewPath: null,
-  workspacePreviewLine: null,
+  workspacePreviewBySession: {},
   compactionSummaryOpen: false,
   recentCwds: readStorage<string[]>(RECENT_CWDS_KEY, []),
-  pendingComposerInsert: null,
+  pendingInsertBySession: {},
   draftBySession: readStorage<Record<string, string>>(DRAFTS_KEY, {}),
   commandPaletteOpen: false,
   newSessionModalOpen: false,
@@ -199,16 +197,31 @@ export const useUiStore = create<UiState>((set, get) => ({
       try { localStorage.setItem(WORKBENCH_MAP_KEY, JSON.stringify(next)); } catch { /* ignore */ }
       return {
         workbenchBySession: next,
-        workspacePreviewPath: relPath,
-        workspacePreviewLine: line ?? null,
+        workspacePreviewBySession: { ...state.workspacePreviewBySession, [sessionId]: { path: relPath, line } },
         mobileRightOpen: true,
         mainView: 'chat',
       };
     });
   },
 
-  clearWorkspacePreview() {
-    set({ workspacePreviewPath: null, workspacePreviewLine: null });
+  clearWorkspacePreview(sessionId) {
+    set(state => {
+      const next = { ...state.workspacePreviewBySession };
+      delete next[sessionId];
+      return { workspacePreviewBySession: next };
+    });
+  },
+
+  forgetSession(sessionId) {
+    get().clearWorkspacePreview(sessionId);
+    get().queueComposerInsert(sessionId, null);
+    get().setDraft(sessionId, '');
+    set(state => {
+      const next = { ...state.workbenchBySession };
+      delete next[sessionId];
+      try { localStorage.setItem(WORKBENCH_MAP_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return { workbenchBySession: next };
+    });
   },
 
   setCompactionSummaryOpen(open) {
@@ -225,8 +238,14 @@ export const useUiStore = create<UiState>((set, get) => ({
     });
   },
 
-  queueComposerInsert(snippet) {
-    set({ pendingComposerInsert: snippet });
+  queueComposerInsert(sessionId, snippet) {
+    if (!sessionId) return;
+    set(state => {
+      const next = { ...state.pendingInsertBySession };
+      if (snippet === null) delete next[sessionId];
+      else next[sessionId] = snippet;
+      return { pendingInsertBySession: next };
+    });
   },
 
   setDraft(sessionId, text) {

@@ -165,7 +165,7 @@ export function Composer({
   const openView = useUiStore(s => s.openView);
   const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
-  const pendingInsert = useUiStore(s => s.pendingComposerInsert);
+  const pendingInsert = useUiStore(s => sessionId ? s.pendingInsertBySession[sessionId] : undefined);
   const queueComposerInsert = useUiStore(s => s.queueComposerInsert);
   const draftBySession = useUiStore(s => s.draftBySession);
   const setStoredDraft = useUiStore(s => s.setDraft);
@@ -318,7 +318,7 @@ export function Composer({
   }, [draftRef, syncFromEditorDom]);
 
   useEffect(() => {
-    if (!pendingInsert) return;
+    if (!pendingInsert || !sessionId || useUiStore.getState().pendingInsertBySession[sessionId] !== pendingInsert) return;
     const el = editorRef.current;
     if (el) {
       el.focus();
@@ -332,8 +332,8 @@ export function Composer({
       }
       syncFromEditorDom();
     }
-    queueComposerInsert(null);
-  }, [pendingInsert, queueComposerInsert, syncFromEditorDom]);
+    queueComposerInsert(sessionId, null);
+  }, [sessionId, pendingInsert, queueComposerInsert, syncFromEditorDom]);
 
   // Keep active keyboard-selected palette item scrolled into view (crucial for 100+ skills)
   useEffect(() => {

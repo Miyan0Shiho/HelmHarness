@@ -204,10 +204,10 @@ export const fetchWorkspaceTree = (sessionId: string, path = '', showHidden = fa
 };
 export const fetchWorkspaceFile = (sessionId: string, path: string, signal?: AbortSignal) =>
   apiRequest<WorkspaceFilePreview>(`/api/sessions/${enc(sessionId)}/workspace/file?path=${enc(path)}`, { signal });
-export const saveWorkspaceFile = (sessionId: string, path: string, content: string) =>
+export const saveWorkspaceFile = (sessionId: string, path: string, content: string, expectedVersion: string) =>
   apiRequest<{ relPath: string; sizeBytes: number }>(`/api/sessions/${enc(sessionId)}/workspace/file`, {
     method: 'PUT',
-    body: { path, content },
+    body: { path, content, expectedVersion },
   });
 export const searchWorkspaceFiles = (sessionId: string, q: string, limit = 40, signal?: AbortSignal) =>
   apiRequest<WorkspaceSearchResult>(
