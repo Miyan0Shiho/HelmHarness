@@ -152,6 +152,27 @@ export function protectDatabaseFiles(filePath: string): void {
   }
 }
 
+/** Auxiliary stores with additive, unversioned schemas. Keep versioned
+ * migrations under their respective store's control. */
+export function openAuxiliaryDatabase(filePath: string, tables: readonly string[], schema: string): DatabaseHandle {
+  assertDatabaseFiles(filePath);
+  const db = createDatabaseHandle(filePath);
+  try {
+    if (readSchemaVersion(db) !== 0 || tableNames(db).some(name => !tables.includes(name))) {
+      throw new RuntimeError('STORE_FAILURE', 'Unrecognized auxiliary database.');
+    }
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = FULL');
+    readSchemaVersion(db); // Read again after switching to WAL to open both auxiliary files.
+    protectDatabaseFiles(filePath);
+    db.transaction(() => db.exec(schema))();
+    return db;
+  } catch (error) {
+    try { db.close(); } catch { /* Preserve the initialization error. */ }
+    throw error;
+  }
+}
+
 function migrate(db: DatabaseHandle, filePath: string): void {
   const version = readSchemaVersion(db);
   if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) {

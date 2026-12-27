@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { JsonValue } from '@helmharness/runtime';
-import { createDatabaseHandle, type DatabaseHandle } from '../storage/database.ts';
+import { assertDatabaseFiles, createDatabaseHandle, protectDatabaseFiles, type DatabaseHandle } from '../storage/database.ts';
 import {
   DEFAULT_GOAL_MAX_ROUNDS,
   GOAL_STATUSES,
@@ -229,11 +229,19 @@ function tableCount(db: DatabaseHandle): number {
   return typeof count === 'number' ? count : 0;
 }
 
-function migrate(db: DatabaseHandle): void {
+function migrate(db: DatabaseHandle, filePath: string): void {
   const version: unknown = db.pragma('user_version', { simple: true });
   if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
     throw new GoalStoreError('GOAL_STORE_FAILURE', 'Could not read the goal SQLite schema version.');
   }
+  const supported = version === 0
+    ? tableCount(db) === 0
+    : (version === 1 || version === GOAL_SCHEMA_VERSION)
+      && db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'goals'").get() !== undefined;
+  if (!supported) {
+    throw new GoalStoreError('GOAL_STORE_FAILURE', 'Existing goals database has an unknown schema; refusing to overwrite it.');
+  }
+  protectDatabaseFiles(filePath);
   if (version === GOAL_SCHEMA_VERSION) return;
   if (version === 1) {
     // Migrate v1 -> v2: allow 'cancelled' terminal status and exclude it from the single-open unique index.
@@ -258,9 +266,6 @@ function migrate(db: DatabaseHandle): void {
       db.pragma('user_version = ' + String(GOAL_SCHEMA_VERSION));
     })();
     return;
-  }
-  if (version !== 0 || tableCount(db) > 0) {
-    throw new GoalStoreError('GOAL_STORE_FAILURE', 'Existing goals database has an unknown schema; refusing to overwrite it.');
   }
   db.transaction(() => {
     db.exec(SCHEMA_SQL);
@@ -292,6 +297,7 @@ export class GoalStore {
     const filePath = options.filePath ?? join(options.dataDir, GOALS_DATABASE_FILE);
     let db: DatabaseHandle;
     try {
+      assertDatabaseFiles(filePath);
       db = createDatabaseHandle(filePath);
     } catch (error) {
       throw new GoalStoreError('GOAL_STORE_FAILURE', 'Could not open the goals database: ' + messageOf(error));
@@ -301,8 +307,7 @@ export class GoalStore {
       db.pragma('journal_mode = WAL');
       db.pragma('synchronous = FULL');
       db.pragma('foreign_keys = ON');
-      migrate(db);
-      chmodSync(filePath, 0o600);
+      migrate(db, filePath);
     } catch (error) {
       try { db.close(); } catch { /* Preserve the open/migration error. */ }
       if (error instanceof GoalStoreError) throw error;

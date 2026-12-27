@@ -1,9 +1,9 @@
 import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import type { HookCommandResult } from './executor.ts';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import Database from 'better-sqlite3';
+import { openAuxiliaryDatabase, type DatabaseHandle } from '../storage/database.ts';
 import { writeAtomicFile } from '../atomic-file.ts';
 import {
   HooksConfigSchema,
@@ -46,22 +46,18 @@ export function findProjectRoot(cwd: string): string {
 
 export class HooksStore {
   readonly #configPath: string;
-  readonly #db: Database.Database;
+  readonly #db: DatabaseHandle;
   readonly #diagnostics: DiagnosticPort | undefined;
   #config: HooksConfig;
 
   constructor(dataDir: string, initialConfig?: Partial<HooksConfig>, diagnostics?: DiagnosticPort) {
     this.#diagnostics = diagnostics;
-    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.#configPath = join(dataDir, CONFIG_FILE);
     this.#config = this.#loadConfig(initialConfig);
 
     const dbPath = join(dataDir, LOG_DB_FILE);
-    this.#db = new Database(dbPath);
-    try { chmodSync(dbPath, 0o600); } catch { /* ignore */ }
-    this.#db.pragma('journal_mode = WAL');
-    this.#db.pragma('synchronous = FULL');
-    this.#db.exec(`
+    this.#db = openAuxiliaryDatabase(dbPath, ['hook_logs'], `
       CREATE TABLE IF NOT EXISTS hook_logs (
         execution_id TEXT PRIMARY KEY,
         hook_id TEXT NOT NULL,

@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
-import Database from 'better-sqlite3';
+import { writeAtomicFile } from '../atomic-file.ts';
+import { openAuxiliaryDatabase, type DatabaseHandle } from '../storage/database.ts';
 import { CheckpointError } from './types.ts';
 import type {
   FileCheckpointEntry,
@@ -18,20 +19,18 @@ function storedPath(relPath: string): string {
 }
 
 export class CheckpointStore {
-  readonly #db: Database.Database;
+  readonly #db: DatabaseHandle;
   readonly #blobsDir: string;
 
   constructor(dataDir: string) {
-    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.#blobsDir = join(dataDir, 'checkpoints', 'blobs');
-    mkdirSync(this.#blobsDir, { recursive: true });
+    mkdirSync(this.#blobsDir, { recursive: true, mode: 0o700 });
 
     const dbPath = join(dataDir, DB_FILE);
-    this.#db = new Database(dbPath);
-    try { chmodSync(dbPath, 0o600); } catch { /* ignore */ }
-    this.#db.pragma('journal_mode = WAL');
-    this.#db.pragma('synchronous = FULL');
-    this.#db.exec(`
+    this.#db = openAuxiliaryDatabase(dbPath, [
+      'stage_checkpoints', 'file_checkpoints', 'non_recoverable_ops', 'tracked_hashes',
+    ], `
       CREATE TABLE IF NOT EXISTS stage_checkpoints (
         checkpoint_id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -90,13 +89,7 @@ export class CheckpointStore {
       // An interrupted historical write can leave a matching filename with incomplete bytes.
       if (this.readBlob(sha256) !== null) return sha256;
     }
-    const tmp = blobPath + '.' + randomUUID();
-    try {
-      writeFileSync(tmp, data, { flag: 'wx', mode: 0o600 });
-      renameSync(tmp, blobPath);
-    } finally {
-      if (existsSync(tmp)) unlinkSync(tmp);
-    }
+    writeAtomicFile(blobPath, data);
     return sha256;
   }
 
@@ -106,7 +99,8 @@ export class CheckpointStore {
     }
     const blobPath = join(this.#blobsDir, sha256);
     if (!existsSync(blobPath)) return null;
-    if (!lstatSync(blobPath).isFile()) {
+    const stat = lstatSync(blobPath);
+    if (!stat.isFile() || stat.nlink !== 1) {
       throw new CheckpointError('CHECKPOINT_BLOB_INVALID', 'Snapshot is not a regular file.', 500);
     }
     const data = readFileSync(blobPath);

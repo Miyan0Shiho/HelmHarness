@@ -1,6 +1,7 @@
-import { chmodSync, mkdirSync, existsSync } from 'node:fs';
+import { mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { assertDatabaseFiles, protectDatabaseFiles } from '../storage/database.ts';
 
 export const stepExpression = "CASE WHEN json_valid(payload) THEN json_extract(payload,'$.step') END";
 export const attributionFilter = `run IS NOT NULL AND
@@ -69,9 +70,9 @@ export function openTraceDatabase(dataDir: string, disabled: boolean): TraceData
   const path = join(dataDir, 'diagnostics.sqlite');
   if (disabled && !existsSync(path)) return;
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  assertDatabaseFiles(path);
   const db = new Database(path, { timeout: 20 });
   try {
-    try { chmodSync(path, 0o600); } catch { /* Non-POSIX filesystem. */ }
     const version = db.pragma('user_version', { simple: true });
     if (version !== 0 && version !== 1) throw new Error('Unsupported diagnostic schema');
     // Many tiny transactions touch multiple index pages. Smaller pages reduce
@@ -86,6 +87,8 @@ export function openTraceDatabase(dataDir: string, disabled: boolean): TraceData
     // Keep the automatic checkpoint threshold close to 4 MiB on both layouts.
     db.pragma('wal_autocheckpoint=' + Math.max(1, Math.floor(4194304 / pageBytes)));
     db.pragma('journal_size_limit=4194304');
+    db.pragma('user_version', { simple: true });
+    protectDatabaseFiles(path);
     db.transaction(() => db.exec(SCHEMA))();
     return db;
   } catch (error) {

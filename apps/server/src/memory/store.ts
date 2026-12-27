@@ -1,9 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import { MEMORY_BACKGROUND } from './model.ts';
-import { chmodSync } from 'node:fs';
 import { join } from 'node:path';
-import { createDatabaseHandle, type DatabaseHandle } from '../storage/database.ts';
+import { assertDatabaseFiles, createDatabaseHandle, protectDatabaseFiles, type DatabaseHandle } from '../storage/database.ts';
 import {
   DEFAULT_MEMORY_IDENTITY,
   GLOBAL_PROJECT_SCOPE,
@@ -271,6 +270,7 @@ export class MemoryStore {
 
   static open(options: MemoryStoreOptions): MemoryStore {
     const filePath = options.filePath ?? join(options.dataDir, MEMORY_DATABASE_FILE);
+    assertDatabaseFiles(filePath);
     const db = createDatabaseHandle(filePath);
     try {
       db.pragma('busy_timeout = 5000');
@@ -278,15 +278,21 @@ export class MemoryStore {
       db.pragma('synchronous = FULL');
       db.pragma('foreign_keys = ON');
       const version = db.pragma('user_version', { simple: true });
+      if (version !== 0 && version !== MEMORY_SCHEMA_VERSION) {
+        throw new MemoryError('MEMORY_SCHEMA', 'Unsupported memory database schema version ' + String(version) + '.');
+      }
+      const marker = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'" +
+        (version === 0 ? '' : " AND name = 'session_audit'") + ' LIMIT 1').get();
+      if (version === 0 ? marker !== undefined : marker === undefined) {
+        throw new MemoryError('MEMORY_SCHEMA', 'Unrecognized memory database.');
+      }
+      protectDatabaseFiles(filePath);
       if (version === 0) {
         db.transaction(() => {
           db.exec(SCHEMA_SQL);
           db.pragma('user_version = ' + String(MEMORY_SCHEMA_VERSION));
         })();
-      } else if (version !== MEMORY_SCHEMA_VERSION) {
-        throw new MemoryError('MEMORY_SCHEMA', 'Unsupported memory database schema version ' + String(version) + '.');
       }
-      chmodSync(filePath, 0o600);
       db.exec('CREATE INDEX IF NOT EXISTS audit_by_run ON session_audit(session_id,run_id,created_at,event_id)');
       return new MemoryStore(db, options.now ?? Date.now, options.diagnostics);
     } catch (error) {
