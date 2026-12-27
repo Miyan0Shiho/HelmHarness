@@ -9,6 +9,7 @@ pnpm bootstrap       # 安装统一 workspace 锁定依赖并构建 contracts、
 pnpm build           # 构建 @helmharness/contracts、@helmharness/runtime 与 apps/web 生产包
 pnpm check           # 应用与脚本测试、四包类型、架构、文档。单项失败仍继续独立检查
 pnpm test:scripts    # 评估与录制、离线回放、桌面验证器、架构和检查脚本的本地测试
+pnpm verify:web      # 构建后串行运行受控浏览器回归，覆盖下列单项
 pnpm verify:v040     # 真实 Chrome Playwright 28 项核心交互回归（受控 Provider，零付费调用）
 pnpm verify:v050     # Chrome 运行权限、恢复点、分支、编辑器、MCP、Hooks、记忆等交互验收
 pnpm verify:offline  # 核心流程与 20 道任务的无网络回放，使用本地合成数据
@@ -101,11 +102,10 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 ```bash
 pnpm bootstrap
 pnpm check
-pnpm verify:v040
-pnpm verify:v050
+pnpm verify:web
 ```
 
-`bootstrap` 安装统一 workspace 的锁定依赖并构建全部包与前端产物；`check` 运行 Runtime Vitest 套件、Server Node test 套件、四包 TypeScript 类型检查、4 包 DAG 架构正负门禁及仓库文档链接检查；`verify:v040` 与 `verify:v050` 使用本机 Chrome 与受控 Provider 执行完整端到端浏览器验收，零付费真实模型调用。
+`bootstrap` 安装工作区依赖并构建。 `check` 运行应用和离线脚本测试、四包类型检查、架构与文档门禁。`verify:web` 重新构建后用本机 Chrome 和受控 Provider 复测，覆盖 `verify:v040`、`verify:v050`、切换、断线重连、工作区、附件、记忆、压缩与诊断导出等。独立复测命令和边界见[验证入口](../scripts/verification/README.md)。
 
 `python3 scripts/check_repository.py` 只检查文档结构、入口长度与本地链接。架构门禁是静态模块边检查，不代表任意程序不会联网。
 

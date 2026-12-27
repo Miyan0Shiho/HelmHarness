@@ -2,6 +2,10 @@
 
 ## Web 会话与交互回归
 
+`pnpm verify:web` 先构建生产包，再在本机 Chrome 中逐组运行受控用例。先安装项目依赖与 Chrome，准备可用的 Git、Shell 和文档处理环境。每组用独立 Node 进程。某组断言失败时继续其余检查，命令最终返回非零。用户中断或子进程无法启动时停止派发。运行清单见[浏览器入口](web.mjs)，不读取真实模型配置，不使用付费模型。
+
+需要单独复查时可在 `pnpm build` 后运行本节对应的脚本。核心交互用 `pnpm verify:v040`，停止检查同时核对接口回执与实际传到受控模型的中止信号。记忆页面用 `node apps/web/tests/memory-session-ui.mjs`，浏览器响应由本地静态文件和模拟接口提供。诊断导出用 `node scripts/verification/trace-ui.ts`。
+
 `pnpm --filter helmharness-web test` 随 `pnpm test` 运行，检查延迟确认、事件丢失与重连、会话切换和辅助请求乱序。通过手动控制模型事件、网络回包、定时器和绘制顺序复现竞态。
 
 会话快照的 `messageRunIds` 与 `messages` 逐条对应，SSE 增量事件追加相同来源的运行 ID。工具结果只关联前一个助手调用批次，耗时与文件恢复点按运行归属。运行归属缺失或一轮运行被纠正指令、压缩边界拆分时，界面保留可确认的历史，不提供可能跨轮误用的行内回退。用 `node --test apps/web/tests/turns.test.ts` 验证重复调用 ID、自动续行、嵌套工具、压缩和按历史长度线性读取的索引。
@@ -42,8 +46,8 @@ Web 停止按钮向 `POST /api/sessions/:id/cancel` 发送当前界面的 `targe
 
 | 验证路径 | 仓库根运行命令 | 覆盖范围 |
 | --- | --- | --- |
-| 全量工程检查 | `pnpm check` | Runtime 83 项 + Server 328 项单测、4 包 `typecheck`、218 源文件 DAG 架构正负门禁、仓库文档链接检查 |
-| v0.5.0 真浏览器全链路 | `pnpm verify:v050` | Real Chrome 12 项验收：DeepSeek 专属设置、Memory 全局笔记、MCP 信任指纹、Hooks 用户 CRUD 与试运行、四档权限与 `approve_session`、Shadow-Git `shell` 捕获与 409 强制覆盖、IDE Grep/内联保存/Git Diff/终端 Tab、多模态图片上传、对话 DAG 编辑重发与分支切换、DeepSeek 成本 KPI |
+| 工程检查 | `pnpm check` | 应用与离线脚本测试、4 包类型、架构正反例和仓库文档链接 |
+| v0.5.0 真浏览器全链路 | `pnpm verify:v050` | Chrome 验证 DeepSeek 专属设置、Memory 全局笔记、MCP 信任指纹、Hooks 用户 CRUD 与试运行、四档权限与 `approve_session`、Shadow-Git `shell` 捕获与 409 强制覆盖、IDE Grep/内联保存/Git Diff/终端 Tab、多模态图片上传、对话 DAG 编辑重发与分支切换、DeepSeek 成本 KPI |
 | v0.4.0 核心 UI 回归 | `pnpm verify:v040` | Real Chrome 28 项核心交互回归（含 390px 零溢出与亮暗主题） |
 | Agent 行为受控评估 | `pnpm eval:run` | 8 场景 + 4 组 A/B 对照实验 |
 
@@ -51,45 +55,6 @@ Web 停止按钮向 `POST /api/sessions/:id/cancel` 发送当前界面的 `targe
 
 ## v0.2 历史验证入口（保留备查）
 
-基础检查为 `pnpm check`（Runtime、服务端、类型、架构、文档），前端回归为 `pnpm check:compat`。以下完整路径使用真实应用与本地受控 Provider；按顺序运行，避免同时占用多个 Chrome 或物理桌面。不把 `pnpm verify:release` 的 v0.1.0 基线当作 v0.2 全版证明。
+当时的 DSH 端到端脚本已从现行前端移除。`check:compat`、`verify:release` 与旧版 `apps/web/tests/*-real*.ts` 均不能用于当前验收。历史环境和覆盖范围见 [v0.2.0 验收](v02-acceptance.md)、[证据清单](v02-evidence.json)、[组合任务](workflow-acceptance.md)、[图片与共享面板](capabilities-acceptance.md)和[桌面报告](desktop-acceptance.md)。
 
-本次最终结果见 [v0.2.0 验收](v02-acceptance.md)与[原始证据清单](v02-evidence.json)。
-
-| 完整路径 | 仓库根运行命令 | 证据范围 |
-| --- | --- | --- |
-| 代码、研究、目标与后台进程/压缩 | `node apps/web/tests/workflow-combinations.ts` | [组合报告](workflow-acceptance.md) |
-| 目标预算、服务重启与证据完成 | `node apps/web/tests/goal-real-backend.ts` | `apps/web/test-results/goal-real-backend/` |
-| MCP 图片与实际共享浏览器面板 | `node apps/web/tests/capabilities-real.ts` | [图片与共享面板报告](capabilities-acceptance.md) |
-| macOS 完整桌面路径 | `node apps/web/tests/desktop-real-backend.ts` | [桌面报告](desktop-acceptance.md) |
-| macOS 长按取消与输入释放 | `node scripts/desktop/verify-native.mjs --act` | `output/desktop-native/` |
-
-前四项需要已构建 Runtime 与真实 Web 前端。桌面两项还要求已构建 helper 和项目 fixture、用户为准确的 helper 路径授予辅助功能与屏幕录制；构建与权限入口见 [desktop README](../desktop/README.md)。只操作脚本创建的窗口，验收时不要与其他桌面输入任务并行。`desktop-real-backend.ts` 可用 `HELMHARNESS_VERIFY_WEB_ROOT` 指向隔离树的已构建 `apps/web`，避免覆盖正在使用的前端资源。
-
-## 组合任务
-
-本轮结果见[验收报告](workflow-acceptance.md)，执行入口为[组合任务脚本](../../apps/web/tests/workflow-combinations.ts)。
-
-在仓库根目录、Node 26.14+ 环境下运行：
-
-```sh
-pnpm install --frozen-lockfile
-pnpm --dir apps/web install --frozen-lockfile
-pnpm build
-node apps/web/tests/workflow-combinations.ts
-```
-
-需要已安装 Google Chrome。单次运行先后使用真实 DSH 界面 Chrome 与产品受控 Chrome，最多两个实例；不要与其他浏览器验收并发运行。
-
-脚本按三个完整任务组织：
-
-- 代码：真实项目 AGENTS 与 Skill 目录、按需正文和资源 → TS 跨文件 LSP 定义 → 精确编辑与补丁 → 后台命令 → 输出及文件回读。
-- 持续目标：在同一代码会话中真实 `create_goal` → 后台任务 → 自动续行 → DSH 暂停 → DSH 手动压缩 → 显式恢复后读取同一任务和 PID、验证有效 Skill → 停止且无暗中续行 → 明确清理原任务。
-- 研究：实际本地 HTTP Search/Fetch 协议请求 → 来源 URL → 真实 Chrome 点击触发动态请求与 DOM → 带引用文件 → 上游 HTTP 404 与凭据脱敏 → 取消实际未完成 HTTP 请求。
-
-所有有副作用的 Agent 工具经 Runtime 审批，使用真实 DSH“允许一次”入口。REST 用于创建空会话与读取状态；不以私有 setter、修改 SQLite 或测试 adapter 替代业务操作。结束后关闭应用，通过公开 Store 重新打开 SQLite 读取历史和压缩结果。
-
-边界：模型为至多 64 步的明确脚本；Search/Fetch 对端是遵守现有生产客户端协议的本地 HTTP fixture。文件、进程、LSP、Chrome、Service、Runtime、DSH 和 SQLite 真实运行。该验收不证明真实模型规划质量、外部搜索供应商或公网可达性；不读取根 `.env`，不使用真实产品 API、账户、用户桌面或固定 4317 端口。
-
-每次输出到 `apps/web/test-results/workflow-combinations/<UTC时间>/`：`evidence.json`、Provider 请求记录、Runtime 事件、UI 截图、Playwright trace 及资料产物。证据绑定 Git 输入版本、验收脚本与生产源文件哈希，标明受控边界和实际失败。临时工作区、应用数据和本次子进程会清理，不提交二进制证据。
-
-本组合补足后台任务与压缩的交叉路径；目标重启、预算等单独路径复用 `apps/web/tests/goal-real-backend.ts`，不声称在本脚本中再次覆盖。
+当前 macOS 的原生桌面验证仍需构建 helper，明确授予辅助功能和屏幕录制权限。步骤见 [desktop README](../desktop/README.md)。物理桌面验收单独执行，禁止和其他桌面输入并发。

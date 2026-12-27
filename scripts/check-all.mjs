@@ -6,8 +6,12 @@ import { pathToFileURL } from 'node:url';
 const gates = ['test', 'test:scripts', 'typecheck', 'check:architecture', 'check:docs'];
 
 export function checkAll(run) {
+  return runChecks(gates, run);
+}
+
+export function runChecks(names, run) {
   const failures = [];
-  for (const gate of gates) {
+  for (const gate of names) {
     const { status, error, signal } = run(gate);
     if (status !== 0 || error || signal) failures.push(gate);
     if (signal || error || status === 130 || status === 143 || status === 0xc000013a) break;

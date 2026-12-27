@@ -25,6 +25,7 @@
     "demo:showcase": "node scripts/check-runtime.mjs && node scripts/demo-showcase.ts",
     "verify:v040": "node scripts/check-runtime.mjs && node scripts/verification/v040-ui.ts",
     "verify:v050": "node scripts/check-runtime.mjs && node scripts/verification/v050-ui.ts",
+    "verify:web": "node scripts/check-runtime.mjs && pnpm build && node scripts/verification/web.mjs",
     "verify:compaction-ui": "node scripts/check-runtime.mjs && node scripts/verification/compaction-ui.ts",
     "trace:endurance": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && node scripts/eval/run-endurance.mjs",
     "trace:record": "node scripts/check-runtime.mjs && node scripts/trace/record.mjs",

@@ -23,7 +23,7 @@ pnpm start
 pnpm check          # 应用与离线脚本测试、全包类型、架构边界、文档链接
 pnpm check:documents # 探测文档处理所需 Python 模块和命令行工具
 pnpm verify:offline # 核心流程 + 20 道任务离线回放，不需要密钥
-pnpm verify:v050    # 自研 Web 前端真实 Chrome 端到端验收（受控 Provider，零付费调用）
+pnpm verify:web     # 构建并串行验证本机 Chrome 的交互、断线重连、恢复与导出
 ```
 
 - [运行、数据与验证](docs/development.md)
