@@ -7,7 +7,7 @@ const suites = [
   { id: 'xlsx', commands: ['soffice', 'pdftoppm'], packages: ['lxml'] },
   { id: 'pptx', commands: ['soffice', 'pdftoppm'], packages: ['pptx'] },
   { id: 'pdfPreview', commands: ['pdftoppm'], packages: ['reportlab'] },
-  { id: 'pdfReadOcr', commands: ['tesseract'], packages: ['pymupdf'] },
+  { id: 'pdfReadOcr', commands: ['tesseract', 'pdftoppm'], packages: ['pymupdf'] },
   { id: 'image', commands: [], packages: ['pillow'] },
   { id: 'markdown', commands: ['pandoc'], packages: [] },
   { id: 'latex', commands: ['pdflatex', 'pdftoppm'], packages: [] },
