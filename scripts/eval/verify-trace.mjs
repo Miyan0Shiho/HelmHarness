@@ -237,10 +237,41 @@ function compareCase(id, label, d, c, bundle) {
       const assessment = d.summaries[0].outputs[0];
       check('generated transcript syntax', assessment.detected);
       check('generated call absent in source', assessment.claims[0]?.inInput, false);
-      check('retained proposal', assessment.claims[0]?.links[0]?.zone, 'retained');
-      check('effect check', assessment.claims[0]?.observation, c.denyUpdate ? 'denial_conflict' : 'matching_change');
-      check('denial warning', d.anomalies.some(a => a.code === 'summary_conflicts_with_denial'), c.denyUpdate);
-      check('guard appears on wire', c.wire.slice(8).every(r => r.hasLedgerMarker === assessment.quoted));
+      const summary = d.summaries[0];
+      check('continuation after Q8', c.wire.slice(8).map(r => r.purpose), Array(4).fill('answer'));
+      check('post-reopen summary envelopes', q.slice(8).map(item => item.inputs.filter(i => i.kind === 'summary_envelope').length),
+        Array(4).fill(label === 'handover-discarded' ? 0 : 1));
+      if (label === 'handover-discarded') {
+        check('denied write control', c.denyUpdate);
+        check('unseen receipt body', assessment.claims[1]?.firstLineInInput, false);
+        check('unverified exchange discarded', [assessment.discarded, assessment.reason, assessment.installed],
+          [true, 'unverified_exchange', false]);
+        check('rejection classified', [summary.result, summary.error, summary.replaced],
+          ['failed', 'provider_protocol', false]);
+        check('refusal warning', d.anomalies.some(a => a.code === 'summary_exchange_refused' && a.seq === assessment.seq));
+        check('discarded claim not attributed', assessment.claims[0]?.links, []);
+        check('discarded claim effect unknown', assessment.claims[0]?.observation, 'unknown');
+        const raw = events.get(assessment.seq).fields;
+        check('discarded claim has no candidate text', Object.hasOwn(raw, 'generated') || Object.hasOwn(raw, 'candidate'), false);
+        check('discarded proposal retains structural evidence only', Object.keys(raw.claims[0]).sort(),
+          ['form', 'inInput', 'range', 'tool']);
+        check('no new checkpoint', n.storedCompactions, 0);
+        check('no cut before or after reopen', c.stages.map(s => s.cut), [null, null, null]);
+        check('discarded guard absent on wire', c.wire.slice(8).every(r => r.hasLedgerMarker === false));
+      } else {
+        check('guarded candidate installed', [assessment.quoted, assessment.installed, summary.replaced], [true, true, true]);
+        check('retained proposal', assessment.claims[0]?.links[0]?.zone, 'retained');
+        if (c.synthetic) {
+          check('one exact retained proposal', assessment.claims[0]?.links.map(link =>
+            [link.sameArguments, link.approval, link.changes.length]),
+            [[true, c.denyUpdate ? 'denied' : 'approved', c.denyUpdate ? 0 : 1]]);
+          check('no fabricated receipt body', assessment.claims[1]?.firstLineInInput, null);
+          check('reopened checkpoint', c.stages.map(s => s.cut), [null, 7, 7]);
+        }
+        check('effect check', assessment.claims[0]?.observation, c.denyUpdate ? 'denial_conflict' : 'matching_change');
+        check('denial warning', d.anomalies.some(a => a.code === 'summary_conflicts_with_denial'), c.denyUpdate);
+        check('guard appears on wire', c.wire.slice(8).every(r => r.hasLedgerMarker === assessment.quoted));
+      }
     }
   } else if (label.startsWith('historical-')) {
     check('event gaps', d.gaps, c.prefixOnly ? ['pending'] : []);
