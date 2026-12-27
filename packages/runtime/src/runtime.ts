@@ -73,6 +73,7 @@ type ReadyTool = {
   effectiveInput: JsonValue;
   prepared: PreparedToolCall;
   ask: boolean;
+  allowedByHook: boolean;
 };
 type ToolAdmission = ReadyTool | { item: ValidatedToolCall; result: ToolResult };
 
@@ -229,6 +230,11 @@ interface PendingApproval {
   readonly request: ApprovalRequest;
   readonly run: ActiveRun;
   decided: boolean;
+  reply?: {
+    readonly onAccepted: (() => void) | undefined;
+    readonly accept: () => void;
+    readonly reject: (error: unknown) => void;
+  };
   readonly resolve: (result: { decision: ApprovalDecision; reason: string | null }) => void;
 }
 
@@ -591,7 +597,9 @@ export class AgentRuntime {
     return run.completion;
   }
 
-  async resolveApproval(input: ApprovalResolution): Promise<void> {
+  /** The winning vote waits for the durable receipt. A synchronous grant runs
+   * once on an approved, still-current action, before dispatch. */
+  async resolveApproval(input: ApprovalResolution, onAccepted?: () => void): Promise<void> {
     requireNonEmpty(input.approvalId, 'approvalId');
     const pending = this.pendingApprovals.get(input.approvalId);
     if (pending === undefined) {
@@ -609,10 +617,16 @@ export class AgentRuntime {
         `Run "${pending.run.runId}" has already finished`,
       );
     }
-    pending.decided = true;
-    pending.resolve({
-      decision: input.decision === 'approve' ? 'approved' : 'denied',
-      reason: input.reason ?? null,
+    if (input.decision !== 'approve' && input.decision !== 'deny') {
+      throw new RuntimeError('INVALID_INPUT', 'Unknown approval decision.');
+    }
+    return new Promise<void>((accept, reject) => {
+      pending.decided = true;
+      pending.reply = { onAccepted, accept, reject };
+      pending.resolve({
+        decision: input.decision === 'approve' ? 'approved' : 'denied',
+        reason: input.reason ?? null,
+      });
     });
   }
 
@@ -1571,7 +1585,7 @@ export class AgentRuntime {
       }
       timing.decision(call, 'prepare', 'ready', { input: prepared.input });
       if (stopped()) return this.cancelTool(run, item, timing);
-      return { item, effectiveInput, prepared, ask: permission === 'ask' };
+      return { item, effectiveInput, prepared, ask: permission === 'ask', allowedByHook: hookPerm === 'allow' };
     } catch (error) {
       timing.decision(call, 'prepare', 'rejected');
       return reject('Tool call was rejected before execution: ' + messageOf(error));
@@ -1651,12 +1665,11 @@ export class AgentRuntime {
     }
 
     const executePreparedItem = async (
-      item: (typeof validation.valid)[number],
-      effectiveInput: JsonValue,
-      prepared: PreparedToolCall,
+      entry: ReadyTool,
       approvalId: string | null,
       batch?: string,
     ): Promise<ToolResult> => {
+      const { item, effectiveInput, prepared } = entry;
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
         type: 'tool.started',
@@ -1668,6 +1681,8 @@ export class AgentRuntime {
       // The journal may yield or synchronously notify a subscriber that stops
       // the run. A committed intent does not authorize a now-stale dispatch.
       if (superseded()) return cancelled(item).result;
+      const denied = this.recheckPermission(run, item, effectiveInput, approvalId !== null || entry.allowedByHook);
+      if (denied) return { content: denied, isError: true };
 
       let result: ToolResult;
       let subcallSequence = 0;
@@ -1795,13 +1810,13 @@ export class AgentRuntime {
 
     const execute = async (entry: ToolAdmission, batchId?: string): Promise<ToolResult> => {
       if ('result' in entry) return entry.result;
-      const { item, effectiveInput, prepared, ask } = entry;
+      const { item, effectiveInput, ask } = entry;
       let approvalId: string | null = null;
       if (ask) {
-        const approval = await this.requestApproval(run, item.call, effectiveInput);
+        const approval = await this.requestApproval(run, item, effectiveInput);
         approvalId = approval.approvalId;
         if (approval.decision === 'cancelled') {
-          return { content: 'Tool execution cancelled while awaiting approval.', isError: true };
+          return { content: approval.reason ?? 'Tool execution cancelled while awaiting approval.', isError: true };
         }
         if (approval.decision === 'denied') {
           return {
@@ -1811,7 +1826,7 @@ export class AgentRuntime {
         }
       }
       if (superseded()) return cancelled(item).result;
-      return executePreparedItem(item, effectiveInput, prepared, approvalId, batchId);
+      return executePreparedItem(entry, approvalId, batchId);
     };
 
     const queue: ToolAdmission[] = [];
@@ -1897,8 +1912,9 @@ export class AgentRuntime {
     const { effectiveInput, prepared, ask } = entry;
     let approvalId: string | null = null;
     if (ask && !signal.aborted && !run.stopRequested) {
-      const approval = await this.requestApproval(run, call, effectiveInput, signal);
+      const approval = await this.requestApproval(run, item, effectiveInput, signal);
       approvalId = approval.approvalId;
+      if (approval.decision === 'cancelled' && approval.reason) return finish({ content: approval.reason, isError: true });
       if (approval.decision !== 'approved') return finish({ content: `Tool execution ${approval.decision} by the user or execution cancellation.`, isError: true });
     }
     if (signal.aborted || run.stopRequested || run.terminal || this.hasPendingSteering(run)) return finish({ content: 'Programmatic tool call cancelled or superseded before execution.', isError: true });
@@ -1910,6 +1926,8 @@ export class AgentRuntime {
       timing.decision(call, 'admission', this.hasPendingSteering(run) ? 'superseded' : 'cancelled');
       return finish({ content: 'Programmatic tool call cancelled or superseded before execution.', isError: true });
     }
+    const denied = this.recheckPermission(run, item, effectiveInput, approvalId !== null || entry.allowedByHook);
+    if (denied) return finish({ content: denied, isError: true });
     let result: ToolResult;
     timing.start(prepared, effectiveInput, approvalId);
     try {
@@ -1948,10 +1966,28 @@ export class AgentRuntime {
     return finish(result);
   }
 
+  private recheckPermission(
+    run: ActiveRun, item: ValidatedToolCall, input: JsonValue, hasApproval: boolean,
+  ): string | null {
+    if (!this.permissions?.recheck) return null;
+    try {
+      const current = this.permissions.recheck({
+        sessionId: run.sessionId, runId: run.runId, toolCallId: item.call.id, toolName: item.call.name,
+        input, definitionRequiresApproval: item.definition.requiresApproval,
+      });
+      if (current.kind === 'allow') return null;
+      if (current.kind === 'ask') return hasApproval ? null : 'Tool execution cancelled because the current policy requires approval.';
+      if (current.kind === 'deny') return 'Tool execution denied by current permission policy: ' + current.reason;
+    } catch {
+      // If current authority cannot be established, the old grant cannot be used.
+    }
+    return 'Tool execution cancelled because the current permission policy could not be verified.';
+  }
+
   private async requestApproval(
     run: ActiveRun,
-    call: ToolCall,
-    input: import('./domain/json.js').JsonValue,
+    item: ValidatedToolCall,
+    input: JsonValue,
     signal?: AbortSignal,
   ): Promise<ApprovalDecisionResult> {
     // Steering or cancellation may have cleared pending approvals while prepare was awaiting.
@@ -1959,6 +1995,7 @@ export class AgentRuntime {
     if (run.stopRequested || run.terminal || signal?.aborted || this.hasPendingSteering(run)) {
       return { approvalId: null, decision: 'cancelled', reason: 'Cancelled before approval registration.' };
     }
+    const { call } = item;
     const approvalId = this.ids.approvalId();
     const requestedAt = performance.now();
     const request: ApprovalRequest = {
@@ -1980,54 +2017,91 @@ export class AgentRuntime {
     run.pendingApprovals.set(approvalId, pending);
     this.pendingApprovals.set(approvalId, pending);
 
-    await this.transition(run, 'awaiting_approval', 'approval_requested');
-    await this.appendRunEvent(run, {
-      ...this.runEventBase(run),
-      type: 'approval.requested',
-      approvalId,
-      toolCallId: call.id,
-      toolName: call.name,
-      input,
-    });
-    void this.hooks?.onNotification?.({
-      sessionId: run.sessionId,
-      runId: run.runId,
-      kind: 'approval.requested',
-      message: `Approval requested for tool ${call.name}`,
-      detail: { approvalId, toolCallId: call.id, toolName: call.name },
-    }).catch(() => {});
-
     const abortApproval = () => {
       if (pending.decided) return;
       pending.decided = true;
       pending.resolve({ decision: 'cancelled', reason: 'Programmatic execution cancelled.' });
     };
     signal?.addEventListener('abort', abortApproval, { once: true });
-    if (signal?.aborted) abortApproval();
-    const result = await deferred.promise.finally(() => signal?.removeEventListener('abort', abortApproval));
-    this.toolObservation(run).decision(call, 'approval', result.decision, {
-      approvalId, durationMs: performance.now() - requestedAt,
-    });
-    run.pendingApprovals.delete(approvalId);
-    this.pendingApprovals.delete(approvalId);
+    const stale = () => run.stopRequested || run.terminal || signal?.aborted || this.hasPendingSteering(run);
+    const revoked = () => stale()
+      ? 'Tool execution cancelled or superseded while awaiting approval.'
+      : this.recheckPermission(run, item, input, true);
+    const cancel = (reason: string): ApprovalDecisionResult => {
+      pending.reply?.reject(new RuntimeError('APPROVAL_ALREADY_RESOLVED', reason));
+      return { approvalId, decision: 'cancelled', reason };
+    };
 
-    await this.appendRunEvent(run, {
-      ...this.runEventBase(run),
-      type: 'approval.resolved',
-      approvalId,
-      decision: result.decision,
-      reason: result.reason,
-    });
+    try {
+      await this.transition(run, 'awaiting_approval', 'approval_requested');
+      await this.appendRunEvent(run, {
+        ...this.runEventBase(run),
+        type: 'approval.requested',
+        approvalId,
+        toolCallId: call.id,
+        toolName: call.name,
+        input,
+      });
+      if (!stale()) {
+        try {
+          void this.hooks?.onNotification?.({
+            sessionId: run.sessionId,
+            runId: run.runId,
+            kind: 'approval.requested',
+            message: `Approval requested for tool ${call.name}`,
+            detail: { approvalId, toolCallId: call.id, toolName: call.name },
+          }).catch(() => {});
+        } catch {
+          // Notification adapters cannot consume or break an approval.
+        }
+      }
 
-    if (!run.terminal && !run.stopRequested && run.pendingApprovals.size === 0) {
-      await this.transition(
-        run,
-        'running',
-        result.decision === 'approved' ? 'approval_granted' : 'approval_denied',
-      );
+      const vote = await deferred.promise;
+      const reason = vote.decision === 'approved' ? revoked() : null;
+      const result = reason === null ? vote : { decision: 'cancelled' as const, reason };
+      this.toolObservation(run).decision(call, 'approval', result.decision, {
+        approvalId, durationMs: performance.now() - requestedAt,
+      });
+      const receipt = await this.appendRunEvent(run, {
+        ...this.runEventBase(run),
+        type: 'approval.resolved',
+        approvalId,
+        decision: result.decision,
+        reason: result.reason,
+      });
+      if (!receipt) return cancel('The run ended before the approval was recorded.');
+
+      if (!run.terminal && !run.stopRequested && run.pendingApprovals.size === 1) {
+        await this.transition(
+          run,
+          'running',
+          result.decision === 'approved' ? 'approval_granted' : 'approval_denied',
+        );
+      }
+
+      if (reason !== null) return cancel(reason);
+      if (result.decision === 'approved') {
+        // The receipt and transition may yield to cancellation, steering, a
+        // child timeout or a policy update. No await between this and the grant.
+        const expired = revoked();
+        if (expired !== null) return cancel(expired);
+        try {
+          pending.reply?.onAccepted?.();
+        } catch (error) {
+          pending.reply?.reject(error);
+          return { approvalId, decision: 'cancelled', reason: 'Tool execution cancelled because the approval could not be applied.' };
+        }
+      }
+      pending.reply?.accept();
+      return { approvalId, decision: result.decision, reason: result.reason };
+    } catch (error) {
+      pending.reply?.reject(error);
+      throw error;
+    } finally {
+      signal?.removeEventListener('abort', abortApproval);
+      run.pendingApprovals.delete(approvalId);
+      this.pendingApprovals.delete(approvalId);
     }
-
-    return { approvalId, decision: result.decision, reason: result.reason };
   }
 
   // -------------------------------------------------------------------------
@@ -2566,6 +2640,8 @@ export class AgentRuntime {
       if (!pending.decided) {
         pending.decided = true;
         pending.resolve({ decision, reason });
+      } else if (decision === 'cancelled') {
+        pending.reply?.reject(new RuntimeError('APPROVAL_ALREADY_RESOLVED', reason));
       }
       this.pendingApprovals.delete(pending.request.approvalId);
     }

@@ -88,7 +88,7 @@ export type {
   ToolResult,
   ToolRegistry,
 } from './ports/tools.js';
-export type { PermissionGateOutcome, PermissionGatePort } from './ports/permissions.js';
+export type { PermissionGateInput, PermissionGateOutcome, PermissionGatePort } from './ports/permissions.js';
 export type { InstructionPart, InstructionSource } from './ports/instructions.js';
 export type {
   HookGateDecision,
