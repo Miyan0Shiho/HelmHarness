@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { linkJournal } from './journal-diagnostics.js';
 import { observe, type DiagnosticPort, type TraceScope } from './diagnostics.js';
 import { observeModel } from './provider/observe.js';
@@ -239,6 +240,7 @@ interface PendingApproval {
 }
 
 interface ActiveRun {
+  unclosedToolGroup?: boolean;
   currentStep?: number;
   currentCallId?: string | undefined;
   readonly runId: string;
@@ -1618,13 +1620,12 @@ export class AgentRuntime {
     for (const call of assistant.toolCalls) {
       timing.decision(call, 'validate', validation.fatal ? 'fatal' : validation.invalid.has(call.id) ? 'rejected' : 'valid');
     }
-    if (validation.fatal !== null) throw validation.fatal;
-
     for (const call of assistant.toolCalls) existingToolCallIds.add(call.id);
 
     const closed = new Set<ToolCall>();
+    const dispatched = new Set<ToolCall>();
     const close = async (call: ToolCall, result: ToolResult): Promise<void> => {
-      if (closed.has(call)) return;
+      if (closed.has(call) || run.unclosedToolGroup) return;
       closed.add(call);
       if (run.terminal) return;
       const message: ToolMessage = {
@@ -1637,12 +1638,36 @@ export class AgentRuntime {
           ? {}
           : { structuredContent: result.structuredContent }),
       };
-      const stored = await this.appendRunEvent(run, {
+      const event: RuntimeEvent = {
         ...this.runEventBase(run),
         type: 'tool.finished',
         toolName: call.name,
         message,
-      });
+      };
+      let stored: StoredRuntimeEvent | undefined;
+      try {
+        stored = await this.appendRunEvent(run, event);
+      } catch (error) {
+        // A failed acknowledgement does not tell us whether the result is
+        // durable. Repair only a proven absence at this exact message offset.
+        // Never replay the tool or convert a journal failure into run success.
+        try {
+          const snapshot = await this.store.loadSession(run.sessionId);
+          const offset = history.length;
+          if (snapshot.messages.length === offset) {
+            const repaired = await this.appendRunEvent(run, event);
+            if (!repaired) throw new Error('Run ended before the result could be recorded.');
+            timing.delivered(call, repaired.seq);
+          } else if (snapshot.messages.length !== offset + 1 ||
+            !isDeepStrictEqual(snapshot.messages[offset], message)) {
+            throw new Error('Unexpected message at the pending tool result offset.');
+          }
+          history.push(message);
+        } catch {
+          run.unclosedToolGroup = true;
+        }
+        throw error;
+      }
       timing.delivered(call, stored?.seq);
       if (!run.terminal) {
         reads?.delivered(call, message, history.length);
@@ -1653,16 +1678,6 @@ export class AgentRuntime {
         history.push(message);
       }
     };
-
-    for (const call of assistant.toolCalls) {
-      const reason = validation.invalid.get(call.id);
-      if (reason !== undefined) {
-        await close(call, {
-          content: `Tool call was rejected before execution: ${reason}`,
-          isError: true,
-        });
-      }
-    }
 
     const executePreparedItem = async (
       entry: ReadyTool,
@@ -1698,6 +1713,7 @@ export class AgentRuntime {
         excluded.add(item.call);
       }
       try {
+        dispatched.add(item.call);
         result = await this.tools.execute(prepared, {
           runId: run.runId,
           sessionId: run.sessionId,
@@ -1839,12 +1855,29 @@ export class AgentRuntime {
       const results = await Promise.allSettled(batch.map(entry => execute(entry, batchId)));
       let failure: PromiseRejectedResult | undefined;
       for (const [index, settled] of results.entries()) {
-        if (settled.status === 'fulfilled') await close(batch[index]!.item.call, settled.value);
-        else failure ??= settled;
+        if (settled.status === 'rejected') {
+          failure ??= settled;
+          continue;
+        }
+        try {
+          await close(batch[index]!.item.call, settled.value);
+        } catch (reason) {
+          failure ??= { status: 'rejected', reason };
+        }
       }
       if (failure) throw failure.reason;
     };
     try {
+      if (validation.fatal !== null) throw validation.fatal;
+      for (const call of assistant.toolCalls) {
+        const reason = validation.invalid.get(call.id);
+        if (reason !== undefined) {
+          await close(call, {
+            content: `Tool call was rejected before execution: ${reason}`,
+            isError: true,
+          });
+        }
+      }
       for (const item of validation.valid) {
         const parallel = item.definition.concurrency === 'read_only_parallel';
         if (!parallel) await drain();
@@ -1864,7 +1897,9 @@ export class AgentRuntime {
           if (!closed.has(call)) {
             try {
               await close(call, {
-                content: 'Tool call was not executed because the run aborted.',
+                content: dispatched.has(call)
+                  ? 'Tool execution was interrupted. External effects are unknown and are not rolled back.'
+                  : 'Tool call was not executed because the run aborted.',
                 isError: true,
               });
             } catch {
@@ -2533,7 +2568,7 @@ export class AgentRuntime {
     if (status === 'completed' && run.steering.length > 0) return false;
     // On stop, retain accepted corrections without executing them. An unfinished
     // tool group is closed by crash recovery before it applies queued messages.
-    if (run.steering.length > 0) {
+    if (run.steering.length > 0 && !run.unclosedToolGroup) {
       try {
         const snapshot = await this.store.loadSession(run.sessionId);
         const pending = new Set<string>();
@@ -2559,6 +2594,9 @@ export class AgentRuntime {
 
     let persistenceFailure: import('./domain/errors.js').SerializedError | null = null;
     try {
+      // Recovery scans unfinished runs only. A terminal commit here would
+      // unlock a session with a broken model transcript, even after restart.
+      if (run.unclosedToolGroup) throw new Error('An incomplete tool group requires store recovery.');
       const stored = await this.store.appendEvent({
         ...this.runEventBase(run),
         type: 'run.status',
