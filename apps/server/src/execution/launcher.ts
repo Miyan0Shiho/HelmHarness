@@ -1,6 +1,7 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, mkdirSync, realpathSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, relative, isAbsolute, sep } from 'node:path';
 import * as nodePty from 'node-pty';
@@ -29,13 +30,45 @@ export type ExecutionHandle =
 const ownedGroups = new WeakMap<ExecutionHandle, Set<number>>();
 const runningWindowsTerminals = new WeakSet<ExecutionHandle>();
 
+type WindowsTerminal = nodePty.IPty & {
+  _agent?: {
+    _conoutSocketWorker?: { dispose(): void };
+    inSocket?: { destroy(): void };
+    outSocket?: Socket;
+    readonly exitCode?: number;
+  };
+};
+
+// In node-pty 1.1.0 the ConPTY DLL reports the native exit separately
+// from the public onExit, which waits for the output relay's socket close.
+// A killed command can leave that pipe open indefinitely. Only after the
+// owned native handle has signalled exit, let pending output drain and
+// release a stalled relay. Never infer process death from elapsed time.
+function drainKilledWindowsTerminal(terminal: WindowsTerminal): void {
+  const agent = terminal._agent;
+  const socket = agent?.outSocket;
+  if (!agent || !socket || socket.destroyed) return;
+  let previous: number | undefined;
+  const timer = setInterval(() => {
+    if (typeof agent.exitCode !== 'number' || socket.readableLength !== 0) {
+      previous = undefined;
+      return;
+    }
+    if (socket.bytesRead === previous) {
+      clearInterval(timer);
+      socket.destroy();
+      return;
+    }
+    previous = socket.bytesRead;
+  }, 200);
+  timer.unref();
+  socket.once('close', () => clearInterval(timer));
+}
+
 // node-pty 1.1.0 leaves the ConPTY output worker listening after a normal
 // shell exit. Its DLL kill() path disposes the worker only on more data.
 // Output has already drained here, so release only this terminal's worker.
-function disposeWindowsTerminal(terminal: nodePty.IPty): void {
-  const windows = terminal as nodePty.IPty & {
-    _agent?: { _conoutSocketWorker?: { dispose(): void }; inSocket?: { destroy(): void } };
-  };
+function disposeWindowsTerminal(windows: WindowsTerminal): void {
   windows._agent?.inSocket?.destroy();
   windows._agent?._conoutSocketWorker?.dispose();
 }
@@ -223,6 +256,7 @@ export function killExecutionGroup(handle: ExecutionHandle, signal: NodeJS.Signa
       }
     } else if (runningWindowsTerminals.delete(handle)) {
       handle.terminal.kill();
+      drainKilledWindowsTerminal(handle.terminal);
     }
     return;
   }
