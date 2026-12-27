@@ -15,8 +15,7 @@ $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
 $allowed = @($sid.Value, 'S-1-5-18', 'S-1-5-32-544') | Sort-Object -Unique
 $flags = if ($directory) { 3 } else { 0 }
 $type = [System.Security.Principal.SecurityIdentifier]
-$copy = $env:HELM_PRIVATE_SOURCE
-if ($env:HELM_PRIVATE_OPERATION -eq 'create') {
+function New-HelmPrivateSecurity {
   $acl = if ($directory) { [System.Security.AccessControl.DirectorySecurity]::new() }
          else { [System.Security.AccessControl.FileSecurity]::new() }
   $acl.SetOwner($sid)
@@ -26,6 +25,47 @@ if ($env:HELM_PRIVATE_OPERATION -eq 'create') {
     $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
       $principal, 'FullControl', $flags, 'None', 'Allow'))
   }
+  return $acl
+}
+function Assert-HelmPrivateSecurity($actual) {
+  if (!$actual.AreAccessRulesProtected -or $actual.GetOwner($type).Value -ne $sid.Value) { exit 1 }
+  $remaining = $allowed
+  foreach ($rule in $actual.GetAccessRules($true, $true, $type)) {
+    if ($rule.IsInherited -or $rule.AccessControlType -ne 'Allow' -or
+        $rule.FileSystemRights -ne 'FullControl' -or [int]$rule.InheritanceFlags -ne $flags -or
+        [int]$rule.PropagationFlags -ne 0 -or $remaining -notcontains $rule.IdentityReference.Value) { exit 1 }
+    $remaining = @($remaining | Where-Object { $_ -ne $rule.IdentityReference.Value })
+  }
+  if ($remaining.Count) { exit 1 }
+}
+if ($env:HELM_PRIVATE_OPERATION -eq 'database') {
+  # SQLite creates the WAL and shared memory files itself. Protect the
+  # open files, never the caller's directory or an unrelated parent.
+  $acl = New-HelmPrivateSecurity
+  $rights = [System.Security.AccessControl.FileSystemRights]'ReadData, ReadPermissions, ChangePermissions'
+  foreach ($suffix in @('', '-wal', '-shm')) {
+    $item = [System.IO.FileInfo]::new($path + $suffix)
+    if (!$item.Exists -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { exit 1 }
+    $stream = [System.IO.FileStream]::new($item.FullName, 'Open', $rights, 'ReadWrite, Delete', 4096, 'None')
+    try {
+      $current = $stream.GetAccessControl()
+      if ($current.GetOwner($type).Value -ne $sid.Value) { exit 1 }
+      if (!$current.AreAccessRulesProtected) {
+        foreach ($rule in $current.GetAccessRules($true, $true, $type)) {
+          if ($rule.AccessControlType -ne 'Allow' -or !$rule.IsInherited) { exit 1 }
+        }
+        $current.SetSecurityDescriptorBinaryForm($acl.GetSecurityDescriptorBinaryForm(), 'Access')
+        $stream.SetAccessControl($current)
+      }
+      Assert-HelmPrivateSecurity ($stream.GetAccessControl())
+    } finally { $stream.Dispose() }
+  }
+  [System.Console]::Write('confirmed')
+  exit 0
+}
+$copy = $env:HELM_PRIVATE_SOURCE
+if ($env:HELM_PRIVATE_OPERATION -eq 'create') {
+  $acl = New-HelmPrivateSecurity
   if ($directory) {
     [void][System.IO.Directory]::CreateDirectory($path, $acl)
   } else {
@@ -63,15 +103,7 @@ if ($copy) {
   [System.Console]::Write('confirmed')
   exit 0
 }
-if (!$actual.AreAccessRulesProtected -or $actual.GetOwner($type).Value -ne $sid.Value) { exit 1 }
-$rules = $actual.GetAccessRules($true, $true, $type)
-foreach ($rule in $rules) {
-  if ($rule.IsInherited -or $rule.AccessControlType -ne 'Allow' -or
-      $rule.FileSystemRights -ne 'FullControl' -or [int]$rule.InheritanceFlags -ne $flags -or
-      [int]$rule.PropagationFlags -ne 0 -or $allowed -notcontains $rule.IdentityReference.Value) { exit 1 }
-  $allowed = @($allowed | Where-Object { $_ -ne $rule.IdentityReference.Value })
-}
-if ($allowed.Count) { exit 1 }
+Assert-HelmPrivateSecurity $actual
 [System.Console]::Write('confirmed')
 `;
 
@@ -89,8 +121,22 @@ export function windowsStagedFile(path: string, source?: string): BigIntStats {
   return windowsLeaf(path, 'file', 'create', source);
 }
 
+/** Only after SQLite recognizes the schema and has opened its WAL files. */
+export function windowsPrivateDatabase(path: string): void {
+  const paths = [path, path + '-wal', path + '-shm'];
+  const snapshot = paths.map(file => lstatSync(file, { bigint: true }));
+  const error = new Error('Windows database files changed while checking their permissions.');
+  if (snapshot.some(item => !item.isFile() || item.nlink !== 1n)) throw error;
+  windowsLeaf(path, 'file', 'database');
+  paths.forEach((file, index) => {
+    const after = lstatSync(file, { bigint: true });
+    const before = snapshot[index]!;
+    if (!after.isFile() || after.nlink !== 1n || before.ino !== after.ino || before.dev !== after.dev) throw error;
+  });
+}
+
 function windowsLeaf(
-  path: string, kind: 'directory' | 'file', operation: 'create' | 'verify', source?: string,
+  path: string, kind: 'directory' | 'file', operation: 'create' | 'verify' | 'database', source?: string,
 ): BigIntStats {
   const parent = dirname(path);
   const before = lstatSync(parent, { bigint: true });

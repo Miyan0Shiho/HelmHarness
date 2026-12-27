@@ -1,8 +1,9 @@
-import { chmodSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import type BetterSqlite3 from 'better-sqlite3';
 import { RuntimeError } from '@helmharness/runtime';
+import { windowsPrivateDatabase } from '../private-path.ts';
 
 const require = createRequire(import.meta.url);
 /** better-sqlite3 is CommonJS. createRequire keeps the ESM/verbatim-module build honest. */
@@ -130,8 +131,33 @@ function tableNames(db: DatabaseHandle): string[] {
   return names;
 }
 
-function migrate(db: DatabaseHandle): void {
+/** Reject aliases before SQLite can follow them or change their permissions. */
+function assertDatabaseFiles(filePath: string): void {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const file = lstatSync(filePath + suffix, { bigint: true, throwIfNoEntry: false });
+    if (file && (!file.isFile() || file.nlink !== 1n)) {
+      throw new RuntimeError('STORE_FAILURE', 'Database files must be regular files with a single link.');
+    }
+  }
+}
+
+function migrate(db: DatabaseHandle, filePath: string): void {
   const version = readSchemaVersion(db);
+  if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) {
+    throw new RuntimeError('STORE_FAILURE', 'Unsupported SQLite schema version ' + String(version) + '.');
+  }
+  const tables = tableNames(db);
+  if (version === 0 ? tables.length > 0 : !['sessions', 'events', 'messages'].every(name => tables.includes(name))) {
+    throw new RuntimeError('STORE_FAILURE', 'Existing database has an unknown schema; refusing to overwrite it.');
+  }
+  // The first schema read opens SQLite's own WAL and shared memory. Protect
+  // all three files before migration, recovery or storing a single turn.
+  assertDatabaseFiles(filePath);
+  if (process.platform === 'win32') {
+    windowsPrivateDatabase(resolve(filePath));
+  } else {
+    for (const suffix of ['', '-wal', '-shm']) chmodSync(filePath + suffix, 0o600);
+  }
   if (version === SCHEMA_VERSION) return;
   if (version === 1) {
     db.transaction(() => {
@@ -139,12 +165,6 @@ function migrate(db: DatabaseHandle): void {
       db.pragma('user_version = ' + String(SCHEMA_VERSION));
     })();
     return;
-  }
-  if (version !== 0) {
-    throw new RuntimeError('STORE_FAILURE', 'Unsupported SQLite schema version ' + String(version) + '.');
-  }
-  if (tableNames(db).length > 0) {
-    throw new RuntimeError('STORE_FAILURE', 'Existing database has an unknown schema; refusing to overwrite it.');
   }
   db.transaction(() => {
     db.exec(SCHEMA_SQL);
@@ -159,18 +179,17 @@ function migrate(db: DatabaseHandle): void {
  * projections from pointing at deleted runs.
  */
 export function openDatabase(filePath: string): DatabaseHandle {
+  assertDatabaseFiles(filePath);
   const db = createDatabaseHandle(filePath);
   try {
     db.pragma('busy_timeout = 5000');
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
     db.pragma('foreign_keys = ON');
-    migrate(db);
+    migrate(db, filePath);
     // Composite index eliminates full-table delta scans on observability & startup recovery.
     db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_type ON events (session_id, type, seq);');
     db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_run ON events (session_id, run_id, seq);');
-    // Conversation and tool output data is private to the local user.
-    chmodSync(filePath, 0o600);
     return db;
   } catch (error) {
     try {
