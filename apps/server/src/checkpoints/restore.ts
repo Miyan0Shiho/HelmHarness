@@ -1,0 +1,134 @@
+import { createHash } from 'node:crypto';
+import {
+  chmodSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
+  readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import type { CheckpointStore } from './store.ts';
+import { CheckpointError, type FileCheckpointEntry } from './types.ts';
+
+export interface RestoreTarget {
+  readonly entry: FileCheckpointEntry;
+  /** The disk state actually authorized during preflight, including when force was set. */
+  readonly current: string | null;
+  readonly resolve: () => string;
+}
+
+interface Prepared extends RestoreTarget {
+  readonly path: string;
+  readonly dir: string;
+  readonly backup: string;
+  readonly replacement: string;
+  preserve: boolean;
+}
+
+function checkDisk(file: Prepared, expected: string | null): void {
+  if (file.resolve() !== file.path
+    || (existsSync(file.path) ? createHash('sha256').update(readFileSync(file.path)).digest('hex') : null) !== expected) {
+    throw new CheckpointError('CHECKPOINT_CONFLICT', 'File changed during restore: ' + file.entry.relPath, 409);
+  }
+}
+
+function prepareBytes(store: CheckpointStore, file: Prepared): void {
+  const { beforeExists, beforeSha256, beforeMode, relPath } = file.entry;
+  if (beforeExists !== (beforeSha256 !== null)) {
+    throw new CheckpointError('CHECKPOINT_BLOB_INVALID', 'Inconsistent snapshot reference for ' + relPath, 500);
+  }
+  if (beforeSha256 === null) return;
+  const bytes = store.readBlob(beforeSha256);
+  if (bytes === null) {
+    throw new CheckpointError('CHECKPOINT_BLOB_MISSING', 'Snapshot blob missing for ' + relPath, 500);
+  }
+  writeFileSync(file.replacement, bytes, { flag: 'wx', mode: 0o600 });
+  if (beforeMode !== null) chmodSync(file.replacement, beforeMode & 0o777);
+}
+
+function apply(file: Prepared): void {
+  checkDisk(file, file.current);
+  if (!file.entry.beforeExists) {
+    if (file.current !== null) renameSync(file.path, file.backup);
+    return;
+  }
+  if (file.current !== null) {
+    // Retain the original inode where possible, without first removing the live name.
+    try { linkSync(file.path, file.backup); }
+    catch { copyFileSync(file.path, file.backup, constants.COPYFILE_EXCL); }
+  }
+  renameSync(file.replacement, file.path);
+}
+
+function undo(file: Prepared): void {
+  checkDisk(file, file.entry.beforeSha256);
+  if (file.current !== null) renameSync(file.backup, file.path);
+  else if (file.entry.beforeExists) unlinkSync(file.path);
+}
+
+/**
+ * Stage verified replacements on each destination filesystem, then publish
+ * with a single tracking transaction. Filesystem renames and SQLite cannot
+ * share a crash-atomic commit. Compensate synchronous failures in reverse
+ * order, keeping undo bytes if another writer has since changed a target.
+ */
+export function restoreFiles(store: CheckpointStore, targets: readonly RestoreTarget[]): void {
+  const prepared: Prepared[] = [];
+  const applied: Prepared[] = [];
+  const parents = new Map<string, bigint>();
+  try {
+    for (const target of targets) {
+      const path = target.resolve();
+      // A second restore of an already removed addition must not recreate its parents.
+      if (target.current === null && !target.entry.beforeExists && target.entry.beforeSha256 === null) continue;
+      const parent = dirname(path);
+      const created = mkdirSync(parent, { recursive: true, mode: 0o700 });
+      if (created) {
+        for (let dir = parent; ; dir = dirname(dir)) {
+          parents.set(dir, lstatSync(dir, { bigint: true }).ino);
+          if (dir === created || dir === dirname(dir)) break;
+        }
+      }
+      const dir = mkdtempSync(join(parent, '.helm-restore-'));
+      const file = { ...target, path, dir, backup: join(dir, 'original'), replacement: join(dir, 'new'), preserve: false };
+      prepared.push(file);
+      prepareBytes(store, file);
+    }
+    store.trackRestore(() => {
+      const now = Date.now();
+      for (const file of prepared) {
+        apply(file);
+        applied.push(file);
+      }
+      for (const { entry } of targets) {
+        const { sessionId, relPath, beforeSha256 } = entry;
+        store.recordTrackedHash(sessionId, relPath, beforeSha256, now);
+      }
+    });
+  } catch (error) {
+    const incomplete: string[] = [];
+    for (const file of applied.reverse()) {
+      try { undo(file); }
+      catch {
+        file.preserve = true;
+        incomplete.push(file.entry.relPath + ' (' + basename(file.dir) + ')');
+      }
+    }
+    if (incomplete.length) {
+      throw new CheckpointError('CHECKPOINT_ROLLBACK_FAILED',
+        'Restore rollback incomplete. Inspect before retrying: ' + incomplete.join(', '), 500);
+    }
+    throw error;
+  } finally {
+    for (const file of prepared) {
+      if (file.preserve) continue;
+      try {
+        if (file.resolve() !== file.path || !lstatSync(file.dir).isDirectory()) continue;
+        for (const path of [file.backup, file.replacement]) if (existsSync(path)) unlinkSync(path);
+        rmdirSync(file.dir);
+      } catch { /* Do not turn committed data into an apparent failed request. */ }
+    }
+    for (const [dir, ino] of parents) {
+      try {
+        if (ino !== 0n && lstatSync(dir, { bigint: true }).ino === ino) rmdirSync(dir);
+      } catch { /* Successful restores and concurrent additions keep the directory nonempty. */ }
+    }
+  }
+}

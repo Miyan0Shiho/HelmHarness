@@ -1,10 +1,11 @@
 import { observe, type DiagnosticPort } from '@helmharness/runtime';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, rmdirSync, statSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
 import { ShadowGitStore, type ShadowTree } from './shadow-git.ts';
 import { CheckpointStore } from './store.ts';
+import { restoreFiles, type RestoreTarget } from './restore.ts';
 import {
   CheckpointError,
   type FileCheckpointEntry,
@@ -82,16 +83,6 @@ function buildDiffPreview(relPath: string, before: Buffer | null, after: Buffer 
 
   const joined = lines.join('\n');
   return joined.length > MAX_DIFF_PREVIEW_CHARS ? joined.slice(0, MAX_DIFF_PREVIEW_CHARS) + '\n…(truncated)' : joined;
-}
-
-function writeAtomic(targetPath: string, data: Buffer, mode: number | null): void {
-  mkdirSync(dirname(targetPath), { recursive: true });
-  const tmp = targetPath + '.helm-restore-' + randomUUID();
-  writeFileSync(tmp, data);
-  if (mode !== null) {
-    try { chmodSync(tmp, mode & 0o777); } catch { /* ignore */ }
-  }
-  renameSync(tmp, targetPath);
 }
 
 function missingParents(guard: PathGuard, file: string, present: (dir: string) => boolean): string[] {
@@ -548,10 +539,12 @@ export class CheckpointManager implements CheckpointManagementApi {
 
     // Pre-flight external concurrent edit detection across ALL target files before touching disk!
     const conflicts: RestoreConflict[] = [];
+    const batch: RestoreTarget[] = [];
     for (const entry of targets) {
       const disk = this.#inspectDisk(guard, entry);
       const latest = this.#store.latestTrackedHash(input.sessionId, entry.relPath);
       const expected = latest.found ? latest.sha256 : entry.afterSha256;
+      batch.push({ entry, current: disk.sha256, resolve: () => this.#restoreTarget(guard, entry) });
       if (disk.unsafe || (!input.force && disk.sha256 !== expected)) {
         conflicts.push({
           relPath: entry.relPath,
@@ -589,48 +582,25 @@ export class CheckpointManager implements CheckpointManagementApi {
         version: entry.beforeSha256 ? e.ref(entry.beforeSha256) : null, externalEffect: 'unknown',
       }));
     };
-    const restored: string[] = [];
-    const skipped: string[] = [];
-    const checkpoints = new Set(targets.map(entry => entry.checkpointId));
-    const now = Date.now();
-
-    for (const entry of targets) {
-      const canonical = this.#restoreTarget(guard, entry);
-      if (!entry.beforeExists) {
-        if (existsSync(canonical)) {
-          unlinkSync(canonical);
-          this.#removeEmptyParents(canonical, guard, checkpoints);
-        }
-        this.#store.recordTrackedHash(input.sessionId, entry.relPath, null, now);
-        restored.push(entry.relPath);
-        recordRestore(entry);
-        continue;
-      }
-      if (entry.beforeSha256 === null) {
-        skipped.push(entry.relPath);
-        continue;
-      }
-      const blob = this.#store.readBlob(entry.beforeSha256);
-      if (blob === null) {
-        throw new CheckpointError('CHECKPOINT_BLOB_MISSING', `Snapshot blob missing for ${entry.relPath}.`, 500);
-      }
-      writeAtomic(canonical, blob, entry.beforeMode);
-      this.#store.recordTrackedHash(input.sessionId, entry.relPath, entry.beforeSha256, now);
-      restored.push(entry.relPath);
-      recordRestore(entry);
-    }
-
     // Collect non-recoverable ops from this stage and any later stages in the session
     const nonRecoverableWarning: NonRecoverableOpEntry[] = [];
     for (const s of stageIdx >= 0 ? allStages.slice(stageIdx) : [stage]) {
       nonRecoverableWarning.push(...this.#store.listNonRecoverableOps(s.checkpointId));
     }
 
+    const checkpoints = new Set(targets.map(entry => entry.checkpointId));
+    restoreFiles(this.#store, batch);
+    for (const { entry, current } of batch) {
+      if (!entry.beforeExists && current !== null) {
+        this.#removeEmptyParents(resolve(guard.workspace, entry.relPath), guard, checkpoints);
+      }
+      recordRestore(entry);
+    }
     return {
       checkpointId: stage.checkpointId,
       scope: input.scope,
-      restored,
-      skipped,
+      restored: targets.map(entry => entry.relPath),
+      skipped: [],
       nonRecoverableWarning,
     };
   }

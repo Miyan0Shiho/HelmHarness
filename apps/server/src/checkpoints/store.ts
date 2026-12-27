@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import Database from 'better-sqlite3';
+import { CheckpointError } from './types.ts';
 import type {
   FileCheckpointEntry,
   NonRecoverableOpEntry,
@@ -85,16 +86,39 @@ export class CheckpointStore {
   saveBlob(data: Buffer): string {
     const sha256 = createHash('sha256').update(data).digest('hex');
     const blobPath = join(this.#blobsDir, sha256);
-    if (!existsSync(blobPath)) {
-      writeFileSync(blobPath, data, { mode: 0o600 });
+    if (existsSync(blobPath)) {
+      // An interrupted historical write can leave a matching filename with incomplete bytes.
+      if (this.readBlob(sha256) !== null) return sha256;
+    }
+    const tmp = blobPath + '.' + randomUUID();
+    try {
+      writeFileSync(tmp, data, { flag: 'wx', mode: 0o600 });
+      renameSync(tmp, blobPath);
+    } finally {
+      if (existsSync(tmp)) unlinkSync(tmp);
     }
     return sha256;
   }
 
   readBlob(sha256: string): Buffer | null {
+    if (!/^[a-f0-9]{64}$/u.test(sha256)) {
+      throw new CheckpointError('CHECKPOINT_BLOB_INVALID', 'Invalid snapshot reference.', 500);
+    }
     const blobPath = join(this.#blobsDir, sha256);
     if (!existsSync(blobPath)) return null;
-    return readFileSync(blobPath);
+    if (!lstatSync(blobPath).isFile()) {
+      throw new CheckpointError('CHECKPOINT_BLOB_INVALID', 'Snapshot is not a regular file.', 500);
+    }
+    const data = readFileSync(blobPath);
+    if (createHash('sha256').update(data).digest('hex') !== sha256) {
+      throw new CheckpointError('CHECKPOINT_BLOB_INVALID', 'Snapshot failed its integrity check.', 500);
+    }
+    return data;
+  }
+
+  /** The caller compensates filesystem writes if the transaction or its commit fails. */
+  trackRestore(apply: () => void): void {
+    this.#db.transaction(apply).immediate();
   }
 
   ensureStage(input: { readonly checkpointId: string; readonly sessionId: string; readonly runId: string; readonly now: number }): StageCheckpointRecord {
@@ -127,12 +151,16 @@ export class CheckpointStore {
 
   listStages(sessionId: string): StageCheckpointRecord[] {
     const rows = this.#db.prepare(
-      'SELECT * FROM stage_checkpoints WHERE session_id = ? ORDER BY created_at ASC',
+      'SELECT * FROM stage_checkpoints WHERE session_id = ? ORDER BY rowid ASC',
     ).all(sessionId) as Array<Record<string, unknown>>;
     return rows.map(mapStageRow);
   }
 
   upsertFileEntry(entry: FileCheckpointEntry): void {
+    this.#db.transaction(() => this.#upsertFileEntry(entry)).immediate();
+  }
+
+  #upsertFileEntry(entry: FileCheckpointEntry): void {
     const relPath = storedPath(entry.relPath);
     const existing = this.#db.prepare(
       'SELECT * FROM file_checkpoints WHERE checkpoint_id = ? AND rel_path = ?',
