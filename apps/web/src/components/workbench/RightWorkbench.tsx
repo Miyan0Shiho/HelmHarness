@@ -188,7 +188,7 @@ export function RightWorkbench({
       <div className="flex-1 min-h-0 overflow-hidden relative">
         {mountedTabs.workspace && (
           <div className={clsx('h-full w-full', workbench.tab !== 'workspace' && 'hidden')}>
-            <WorkspaceTab sessionId={sessionId} revision={revision} />
+            <WorkspaceTab key={sessionId} sessionId={sessionId} revision={revision} active={workbench.tab === 'workspace'} />
           </div>
         )}
         {mountedTabs.sources && (
