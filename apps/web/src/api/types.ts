@@ -110,10 +110,20 @@ export interface WorkspaceGrepResult {
   readonly skippedBinaryFiles: number;
 }
 
+export interface SettingsUpdate {
+  readonly expectedRevision?: string;
+  readonly provider?: Partial<Omit<ProviderSettings, 'fastModel'>> & { readonly fastModel?: string | null };
+  readonly apiKey?: string | null;
+}
+
 export interface SettingsView {
+  readonly revision?: string;
   readonly provider: ProviderSettings;
   readonly hasApiKey: boolean;
   readonly credentialSource: 'none' | 'environment' | 'saved';
+  readonly secretStorage?: 'macos-keychain' | 'file-fallback';
+  readonly credentialBackend?: 'macos-keychain' | 'file-fallback';
+  readonly credentialCleanupPending?: boolean;
 }
 
 export interface ServiceInfo {

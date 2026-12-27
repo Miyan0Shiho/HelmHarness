@@ -160,6 +160,16 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 
 `task_start/read/input/wait/stop/list`管理本会话后台进程，当前stdin为管道，不是PTY。日志位于数据目录`task-logs`下的私有会话目录，支持byte offset分页；每任务及会话有保留上限，已存开头可继续回读，超限后的输出计数但不保存，进程继续运行。取消等待不停止后台任务；明确停止或服务close结束进程，close清理本会话日志。补丁在审批后才运行git校验/应用；应用阶段取消不能保证回滚，需按返回信息检查磁盘状态。
 
+### 模型地址、密钥与并发设置
+
+新客户端按 `GET /api/settings` 返回的 `revision` 写入 `expectedRevision`。该值只对当前服务实例有效。其他窗口先保存或服务重启后会返回 `409 SETTINGS_CHANGED`，页面保留草稿，重新载入会丢弃本页输入。旧客户端仍可省略版本。清空副模型时提交 `fastModel: null`。
+
+测试连接遵守保存时的来源约束。协议、主机或端口变更后必须提供该地址的新密钥。一次性测试不会更改绑定。返回的模型列表须符合协议，解码后的响应体上限为 256 KiB。演示模式禁用外部连接测试。修改地址会清除尚未保存的密钥输入。
+
+macOS 默认使用钥匙串。新项写入并读回后才更新配置引用，失败返回 `503 KEYCHAIN_WRITE_FAILED`。非 macOS、测试或显式设置 `HELMHARNESS_SECRET_STORE=file` 时，密钥以明文保存在有访问限制的 `settings-v1.json` 中。使用环境变量可避免在此文件保存密钥。公开设置标明现有存储方式和新密钥的保存位置，均不含密钥内容。
+
+配置已更新而旧项删除未获确认时，`credentialCleanupPending` 提醒检查钥匙串。进程内下次成功保存时重试删除。跨存储写入无法做到崩溃原子性，进程被强制终止可能留下未使用的钥匙串条目，需人工核对。常规验证用 `node --test apps/server/tests/settings.test.ts apps/server/tests/model-connection.test.ts apps/web/tests/system-settings.test.ts`，生产构建后运行 `node scripts/verification/model-settings-ui.ts` 检查双窗口冲突和清空副模型。
+
 `.env.example` 列出配置变量；正常入口加载根 `.env`，key 只按已经绑定的 origin 使用，不读取 OPENAI_API_KEY 作猜测。首版 DeepSeek Chat Completions 显式采用配置的 effort 和输出预算，默认 low/8192。应用公开设置从不返回密钥。
 
 新实现使用数据目录中的 `settings-v1.json` 与 `harness-v2.sqlite`，不覆盖清理前的旧 settings.json/harness.sqlite。启动顺序是实例锁、业务库、恢复、监听；不要删除 instance-lock.sqlite 以绕过单实例保护。显式 demo 使用独立默认目录 `.helmharness-demo` 且不加载根 `.env`，受控模型结果不作为真实 API 验收。

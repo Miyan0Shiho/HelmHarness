@@ -20,7 +20,7 @@ import type {
   PendingQuestionPrompt,
   PermissionMode,
   ProcessTaskView,
-  ProviderSettings,
+  SettingsUpdate,
   QuestionAnswerItem,
   ReviewTarget,
   RunRecord,
@@ -50,7 +50,7 @@ const enc = encodeURIComponent;
 // System & Settings (DeepSeek-focused)
 export const fetchInfo = (signal?: AbortSignal) => apiRequest<ServiceInfo>('/api/info', { signal });
 export const fetchSettings = (signal?: AbortSignal) => apiRequest<SettingsView>('/api/settings', { signal });
-export const updateSettings = (body: { provider?: Partial<ProviderSettings>; apiKey?: string | null }) =>
+export const updateSettings = (body: SettingsUpdate) =>
   apiRequest<SettingsView>('/api/settings', { method: 'PUT', body });
 export const testModelConnection = (body?: { baseUrl?: string; apiKey?: string }) =>
   apiRequest<ModelTestResult>('/api/settings/test', { method: 'POST', body: body ?? {} });

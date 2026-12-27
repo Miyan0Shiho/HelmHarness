@@ -44,6 +44,7 @@ import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolR
 import { attachmentGuide, sessionBase, restoreSessionSkills } from './session-instructions.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
+import { probeModelConnection } from './model-connection.ts';
 import {
   ServiceFailure, type HarnessService, type InstructionsView, type ServiceNotification, type SessionView,
 } from './service-contract.ts';
@@ -779,58 +780,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     async listSessions(listOptions) { ensureOpen(); return store.listSessions(listOptions); },
     async testModelConnection(input) {
       ensureOpen();
-      const current = settings.view();
-      const rawBase = input?.baseUrl?.trim() || current.provider.baseUrl;
-      const apiKey = input?.apiKey?.trim() || (current.hasApiKey ? settings.credentials().apiKey : undefined);
-      if (!apiKey) {
-        return { ok: false, latencyMs: 0, models: [], error: '请先填写或保存 DeepSeek API 密钥后再测试连接。' };
+      if (options.demo) {
+        return { ok: false, latencyMs: 0, models: [], error: '演示模式不连接外部模型服务。' };
       }
-      let targetUrl: URL;
-      try {
-        const cleanBase = rawBase.replace(/\/+$/, '');
-        const modelsPath = cleanBase.endsWith('/v1') ? `${cleanBase}/models` : `${cleanBase}/v1/models`;
-        targetUrl = new URL(modelsPath);
-        if (!['http:', 'https:'].includes(targetUrl.protocol)) throw new Error('仅支持 HTTP/HTTPS 地址。');
-      } catch (err) {
-        return { ok: false, latencyMs: 0, models: [], error: err instanceof Error ? err.message : '服务地址格式无效。' };
-      }
-      const started = Date.now();
-      const abort = new AbortController();
-      const timer = setTimeout(() => abort.abort(), 8_000);
-      timer.unref?.();
-      try {
-        const res = await fetch(targetUrl, {
-          method: 'GET',
-          headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
-          signal: abort.signal,
-          redirect: 'error',
-        });
-        const latencyMs = Math.max(0, Date.now() - started);
-        if (!res.ok) {
-          return {
-            ok: false,
-            latencyMs,
-            models: [],
-            error: res.status === 401 ? 'API 密钥无效或已过期 (401)。' : `DeepSeek 接口返回 HTTP ${res.status}。`,
-          };
-        }
-        const json = await res.json().catch(() => ({})) as { data?: Array<{ id?: unknown }> };
-        const models = Array.isArray(json.data)
-          ? json.data.map(item => (typeof item?.id === 'string' ? item.id : null)).filter((id): id is string => id !== null)
-          : [];
-        return { ok: true, latencyMs, models };
-      } catch (err) {
-        const latencyMs = Math.max(0, Date.now() - started);
-        const isTimeout = err instanceof Error && err.name === 'AbortError';
-        return {
-          ok: false,
-          latencyMs,
-          models: [],
-          error: isTimeout ? '连接超时（8 秒），请检查网络或代理设置。' : '无法连接到指定的 DeepSeek 服务地址。',
-        };
-      } finally {
-        clearTimeout(timer);
-      }
+      return probeModelConnection(settings, input);
     },
     async listAvailableModels() {
       ensureOpen();
