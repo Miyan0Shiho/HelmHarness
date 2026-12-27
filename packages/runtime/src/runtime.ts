@@ -25,6 +25,7 @@ import type {
   UserMessageOrigin,
 } from './domain/messages.js';
 import { UserMessageOriginSchema } from './domain/messages.js';
+import { UsageReports } from './domain/token-usage.js';
 import { ProviderError, RuntimeError, isAbortError, serializeError } from './domain/errors.js';
 import { assertAssistantMessage } from './domain/assistant-turn.js';
 import type { SessionSnapshot, Store } from './ports/store.js';
@@ -50,7 +51,7 @@ import { activeRequest, closingReminder, forFinalReport, type ActiveRequest } fr
 import { buildModelMessages, summaryMessage } from './context/projection.js';
 import { summarizeBounded } from './context/summary-budget.js';
 import { noteSummaryOutput, quoteTranscript, startsUnverifiedExchange } from './context/summary-evidence.js';
-import { InputCalibration, inputIdentity, promptReportsAgree, usablePromptCount } from './context/input-calibration.js';
+import { InputCalibration, inputIdentity, usablePromptCount } from './context/input-calibration.js';
 import { noteBudget, notePlan, noteRender, noteSegment, noteSources, type StepInput } from './context/provenance.js';
 import {
   estimateMessagesTokens,
@@ -1384,8 +1385,7 @@ export class AgentRuntime {
       if (attempt > 0 && this.hasPendingSteering(run)) return null;
       const startedAt = this.clock.now();
       let terminal: AssistantMessage | null = null;
-      let usage: import('./domain/messages.js').TokenUsage | null = null;
-      let inconsistent = false;
+      const reports = new UsageReports();
       let responseStarted = false;
       const iterator = observeModel(this.diagnostics, {
         sessionId: run.sessionId, runId: run.runId, step: telemetry.step, purpose: 'answer',
@@ -1431,15 +1431,11 @@ export class AgentRuntime {
             case 'tool_call_delta':
               break;
             case 'usage':
-              if (usage && !promptReportsAgree(usage, event.usage)) inconsistent = true;
-              usage = event.usage;
+              reports.add(event.usage);
               break;
             case 'turn':
               terminal = assertAssistantMessage(event.message);
-              if (event.usage !== null) {
-                if (usage && !promptReportsAgree(usage, event.usage)) inconsistent = true;
-                usage = event.usage;
-              }
+              if (event.usage !== null) reports.add(event.usage);
               break;
           }
         }
@@ -1477,6 +1473,7 @@ export class AgentRuntime {
       }
 
       const latencyMs = Math.max(0, this.clock.now() - startedAt);
+      const usage = reports.value;
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
         type: 'message.assistant',
@@ -1488,7 +1485,7 @@ export class AgentRuntime {
         message: terminal,
         usage,
       });
-      return { message: terminal, callId: modelCallId, actual: inconsistent ? null : usablePromptCount(usage) };
+      return { message: terminal, callId: modelCallId, actual: usablePromptCount(usage) };
     }
   }
 

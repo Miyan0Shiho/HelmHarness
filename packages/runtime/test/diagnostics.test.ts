@@ -183,6 +183,10 @@ describe('per-attempt trace contract', () => {
       finish: 'stop', state: 'settled', total: 123 },
     { label: 'two different reports', frames: [...normal, usageChunk(100, 24)], issue: null,
       finish: 'stop', state: 'conflicting', total: null },
+    { label: 'conflicting cache aliases', frames: [finishChunk('stop'), { choices: [], usage: {
+      prompt_tokens: 100, completion_tokens: 23, total_tokens: 123,
+      prompt_cache_hit_tokens: 80, prompt_tokens_details: { cached_tokens: 90 },
+    } }], issue: 'invalid_usage', finish: 'stop', state: 'conflicting', total: null },
     { label: 'late frame', frames: [...normal, contentChunk('late')], issue: 'after_finish',
       finish: 'stop', state: 'provisional', total: 123 },
     { label: 'unexpected alternative', frames: [{ choices: [

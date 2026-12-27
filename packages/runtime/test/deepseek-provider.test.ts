@@ -274,6 +274,13 @@ describe('DeepSeek Chat Completions adapter', () => {
     expect(sent!.headers['authorization']).toBe('Bearer fixture-key');
   });
 
+  it('keeps conflicting usage reports observable without assigning the last count to the turn', async () => {
+    fixture.enqueue({ chunks: [contentChunk('answer'), finishChunk('stop'), usageChunk(20, 7), usageChunk(20, 9)] });
+    const events = await collect(provider(), request());
+    expect(events.filter(e => e.type === 'usage').map(e => e.usage.totalTokens)).toEqual([27, 29]);
+    expect(events.at(-1)).toMatchObject({ type: 'turn', message: { content: 'answer' }, usage: null });
+  });
+
   it('accumulates tool arguments split across chunks and pairs them with finish_reason', async () => {
     fixture.enqueue({
       chunks: [

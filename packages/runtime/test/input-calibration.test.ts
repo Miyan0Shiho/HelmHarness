@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { inputIdentity, InputCalibration, promptReportsAgree, usablePromptCount } from '../src/context/input-calibration.js';
+import { inputIdentity, InputCalibration, usablePromptCount } from '../src/context/input-calibration.js';
+import { UsageReports } from '../src/domain/token-usage.js';
 import type { AssistantMessage } from '../src/domain/messages.js';
 
 const anchor: AssistantMessage = { role: 'assistant', content: 'done', finishReason: 'stop', reasoning: '', toolCalls: [] };
@@ -57,8 +58,13 @@ describe('prompt calibration using the preceding request', () => {
     expect(usablePromptCount(null)).toBeNull();
     const u = { promptTokens: 300, completionTokens: 20, totalTokens: 320 };
     expect(usablePromptCount(u)).toBe(300);
-    expect(promptReportsAgree(u, { ...u, cachedPromptTokens: 1 })).toBe(true);
-    expect(promptReportsAgree({ ...u, cachedPromptTokens: 1 }, { ...u, cachedPromptTokens: 2 })).toBe(false);
+    const reports = new UsageReports();
+    reports.add(u);
+    reports.add({ ...u, cachedPromptTokens: 1 });
+    expect(usablePromptCount(reports.value)).toBe(300);
+    reports.add({ ...u, cachedPromptTokens: 2 });
+    expect(reports.conflicting).toBe(true);
+    expect(usablePromptCount(reports.value)).toBeNull();
     for (const bad of [{ totalTokens: 301 }, { cachedPromptTokens: 301 }, { reasoningTokens: 21 },
       { cachedPromptTokens: 180, cacheMissPromptTokens: 140 }]) expect(usablePromptCount({ ...u, ...bad })).toBeNull();
   });

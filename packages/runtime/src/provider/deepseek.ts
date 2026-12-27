@@ -14,6 +14,7 @@ import type {
   ToolCall,
 } from '../domain/messages.js';
 import { base64DecodedBytes, renderToolContentText } from '../domain/tool-content.js';
+import { UsageReports } from '../domain/token-usage.js';
 import type { ProtocolIssue, TransportObserver } from '../diagnostics.js';
 import { classifyTransportFailure, type ErrorBrand } from '../ports/transport-failure.js';
 import { ProviderError, isAbortError } from '../domain/errors.js';
@@ -208,7 +209,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
       });
       let content = '';
       let reasoning = '';
-      let usage: TokenUsage | null = null;
+      const reports = new UsageReports();
       let finish: FinishReason | null = null;
       const toolCalls = new Map<number, ToolAccumulator>();
 
@@ -250,7 +251,14 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
           observer?.frame();
           const chunk = validating(observer, 'invalid_frame', () => parseChunk(raw));
           if (chunk.usage !== null && chunk.usage !== undefined) {
-            usage = toUsage(chunk.usage);
+            const hit = chunk.usage.prompt_cache_hit_tokens;
+            const detail = chunk.usage.prompt_tokens_details?.cached_tokens;
+            if (hit != null && detail != null && hit !== detail) {
+              observer?.issue('invalid_usage');
+              throw new ProviderError('provider_protocol', 'Provider returned contradictory cache hit counts');
+            }
+            const usage = toUsage(chunk.usage);
+            reports.add(usage);
             yield { type: 'usage', usage };
           }
           if (chunk.choices.length === 0) continue;
@@ -338,7 +346,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
       const validated = validating(observer,
         (calls.length > 0) !== (finish === 'tool_calls') ? 'finish_conflict' : 'invalid_terminal',
         () => assertAssistantMessage(message));
-      yield { type: 'turn', message: validated, usage };
+      yield { type: 'turn', message: validated, usage: reports.value };
     },
   };
 }

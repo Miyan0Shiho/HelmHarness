@@ -5,6 +5,7 @@ import { assistant, describeRequest, describeWire } from '../context/diagnostics
 import { assertAssistantMessage } from '../domain/assistant-turn.js';
 import { ProviderError } from '../domain/errors.js';
 import type { AssistantMessage, TokenUsage } from '../domain/messages.js';
+import { UsageReports } from '../domain/token-usage.js';
 import type { Provider, ProviderEvent, ProviderRequest } from '../ports/provider.js';
 import { checkedFailureKind } from '../ports/transport-failure.js';
 
@@ -18,18 +19,9 @@ export interface ModelObservation extends TraceScope {
 }
 
 /** Keep usage reports at the boundary. Repeated cumulative values are NOT deltas. */
-function usageFields(report: TokenUsage): TraceFields | null {
+function usageFields(report: TokenUsage | null): TraceFields | null {
+  if (!report) return null;
   const { promptTokens, completionTokens, totalTokens, cachedPromptTokens, cacheMissPromptTokens, reasoningTokens } = report;
-  const counts = [promptTokens, completionTokens, totalTokens];
-  for (const value of [cachedPromptTokens, cacheMissPromptTokens, reasoningTokens]) {
-    if (value !== undefined) counts.push(value);
-  }
-  if (counts.some((n) => !Number.isSafeInteger(n) || n < 0)
-    || totalTokens !== promptTokens + completionTokens
-    || (cachedPromptTokens ?? 0) > promptTokens || (cacheMissPromptTokens ?? 0) > promptTokens
-    || (cachedPromptTokens !== undefined && cacheMissPromptTokens !== undefined
-      && cachedPromptTokens + cacheMissPromptTokens !== promptTokens)
-    || (reasoningTokens ?? 0) > completionTokens) return null;
   return {
     promptTokens, completionTokens, totalTokens,
     cachedPromptTokens: cachedPromptTokens ?? null, cacheMissPromptTokens: cacheMissPromptTokens ?? null,
@@ -177,8 +169,7 @@ async function* stream(
   let terminal: AssistantMessage | null = null;
   let terminals = 0;
   let reportCount = 0;
-  let conflicting = false;
-  let usage: TraceFields | null = null;
+  const reports = new UsageReports();
   const transport: TransportObserver = {
     localAttempt(id) {
       if (id !== sessionId || (purpose !== 'answer' && purpose !== 'summary')) return;
@@ -233,7 +224,10 @@ async function* stream(
       firstFrameMs ??= lastFrameMs;
     },
     finish(reason) { finish = finishNames.includes(reason) ? reason : 'unknown'; },
-    issue(stage) { issue = stage; },
+    issue(stage) {
+      issue = stage;
+      if (stage === 'invalid_usage') reports.invalidate();
+    },
   };
   function streamState(e: EvidenceEncoder) {
     return {
@@ -258,19 +252,9 @@ async function* stream(
     }));
   }
   function noteUsage(report: TokenUsage, source: 'stream' | 'terminal') {
-    const observed = usageFields(report);
+    const observed = usageFields(reports.add(report));
     reportCount += 1;
-    if (!observed) conflicting = true;
-    else if (!usage) usage = observed;
-    else {
-      const merged = { ...usage };
-      for (const [key, n] of Object.entries(observed)) {
-        if (n === null) continue;
-        if (merged[key] !== null && merged[key] !== n) conflicting = true;
-        merged[key] = n;
-      }
-      if (!conflicting) usage = merged;
-    }
+    const conflicting = reports.conflicting;
     observe(port, dispatch, 'usage.observed', e => ({
       source, ordinal: reportCount, usage: observed, conflicting, elapsedMs: elapsed(),
       ...(source === 'stream' && reportCount === 1 ? { snapshot: streamState(e), observedFinish: finish } : {}),
@@ -333,6 +317,8 @@ async function* stream(
     issue ??= 'stream';
     throw error;
   } finally {
+    const conflicting = reports.conflicting;
+    const usage = usageFields(reports.value);
     if (signal.aborted) issue = 'cancelled';
     if (!exhausted && !issue) issue = 'stream';
     if (blocked && !terminal && frames === 0 && !usage) issue = 'guard_blocked';
