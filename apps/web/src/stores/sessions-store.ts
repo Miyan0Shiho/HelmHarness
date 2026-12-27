@@ -40,6 +40,7 @@ import type {
   HistoryMessage,
   PendingQuestionPrompt,
   PermissionMode,
+  PermissionRule,
   QuestionAnswerItem,
   SessionActivity,
   SessionArtifactRecord,
@@ -174,7 +175,7 @@ interface SessionsState {
   refreshCheckpoints: () => Promise<void>;
   refreshPendingQuestions: () => Promise<void>;
   refreshGoal: () => Promise<void>;
-  refreshPermissions: () => Promise<void>;
+  refreshPermissions: (reportFailure?: boolean) => Promise<void>;
   refreshBranches: () => Promise<void>;
   createNewSession: (input: { cwd?: string; title?: string }) => Promise<SessionRecord>;
   renameActiveOrTargetSession: (sessionId: string, title: string) => Promise<SessionRecord>;
@@ -183,8 +184,8 @@ interface SessionsState {
   sendSteer: (text: string, skills?: readonly string[]) => Promise<void>;
   stopActive: (sessionId: string | null, activity: SessionActivity) => Promise<void>;
   triggerCompaction: () => Promise<void>;
-  setPermissionMode: (mode: PermissionMode) => Promise<void>;
-  removePermissionRule: (ruleId: string) => Promise<void>;
+  setPermissionMode: (mode: PermissionMode, sessionId?: string) => Promise<void>;
+  removePermissionRule: (sessionId: string, rule: PermissionRule) => Promise<void>;
   decideApproval: (
     approvalId: string,
     decision: ApprovalResolutionAction,
@@ -276,7 +277,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
 
   // A targeted refresh (for example files.changed) can overtake the broad
   // refresh after a run. Order requests independently for each resource.
-  const refreshResource = async (key: Resource, affectsWorkbench = false) => {
+  const refreshResource = async (key: Resource, affectsWorkbench = false, reportFailure = false) => {
     const id = get().activeSessionId;
     if (!id) return;
     const latest = trackRequest(key);
@@ -291,8 +292,10 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         if (affectsWorkbench) update.workbenchRevision = prev.workbenchRevision + 1;
         return update;
       });
-    } catch {
-      // Keep the last successful value. Selection clears the previous session.
+    } catch (error) {
+      // Background updates keep the last successful value. An explicit
+      // permission review must not present a failed read as an empty policy.
+      if (reportFailure && latest()) throw error;
     }
   };
   const refreshResources = () => Promise.all(resourceNames.map(key => refreshResource(key)));
@@ -898,7 +901,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     refreshCheckpoints: () => refreshResource('sessionCheckpoints', true),
     refreshPendingQuestions: () => refreshResource('pendingQuestions'),
     refreshGoal: () => refreshResource('goal'),
-    refreshPermissions: () => refreshResource('sessionPermissions'),
+    refreshPermissions: (reportFailure = false) => refreshResource('sessionPermissions', false, reportFailure),
     refreshBranches: () => refreshResource('sessionBranches'),
 
     async createNewSession(input) {
@@ -999,16 +1002,24 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       });
     },
 
-    async setPermissionMode(mode) {
+    async setPermissionMode(mode, sessionId) {
       const id = get().activeSessionId;
-      if (!id) return;
+      if (!id || (sessionId !== undefined && id !== sessionId)) throw new Error('会话已切换，请重新选择权限模式。');
       await changeResource('sessionPermissions', id, () => updateSessionPermissions(id, { mode }));
     },
 
-    async removePermissionRule(ruleId) {
-      const id = get().activeSessionId;
-      if (!id) return;
-      await changeResource('sessionPermissions', id, () => updateSessionPermissions(id, { removeRuleId: ruleId }));
+    async removePermissionRule(sessionId, rule) {
+      const { activeSessionId, sessionPermissions: policy } = get();
+      if (activeSessionId !== sessionId || !policy || rule.effect !== 'allow') {
+        throw new Error('会话或授权范围已变化，请刷新后重试。');
+      }
+      const matches = [...policy.sessionRules, ...policy.persistentRules].filter(item => item.id === rule.id);
+      const current = matches[0];
+      if (matches.length !== 1 || current?.effect !== 'allow'
+        || current.tool !== rule.tool || current.scope !== rule.scope || current.pattern !== rule.pattern) {
+        throw new Error('会话或授权范围已变化，请刷新后重试。');
+      }
+      await changeResource('sessionPermissions', sessionId, () => updateSessionPermissions(sessionId, { removeRuleId: current.id }));
     },
 
     async decideApproval(approvalId, decision, options) {
