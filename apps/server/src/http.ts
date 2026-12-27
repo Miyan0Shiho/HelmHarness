@@ -421,29 +421,25 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   app.post('/api/sessions/:id/messages', async request => {
     const sessionId = SessionParams.parse(request.params).id;
     const body = Submit.parse(request.body);
-    if (body.skills && body.skills.length > 0) {
-      for (const skillName of body.skills) {
-        await service.activateSkill({ sessionId, name: skillName });
-      }
-      bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
-    }
-    return service.submit({
+    const result = await service.submit({
       sessionId,
       requestId: body.requestId,
       text: body.text,
       ...(body.attachments === undefined ? {} : { attachments: body.attachments }),
+      ...(body.skills === undefined ? {} : { skills: body.skills }),
     });
+    if (body.skills?.length && !result.duplicate) bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
+    return result;
   });
   app.post('/api/sessions/:id/steer', async request => {
     const sessionId = SessionParams.parse(request.params).id;
     const body = Steer.parse(request.body);
-    if (body.skills && body.skills.length > 0) {
-      for (const skillName of body.skills) {
-        await service.activateSkill({ sessionId, name: skillName });
-      }
-      bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
-    }
-    return service.steer({ sessionId, requestId: body.requestId, runId: body.runId, text: body.text });
+    const result = await service.steer({
+      sessionId, requestId: body.requestId, runId: body.runId, text: body.text,
+      ...(body.skills === undefined ? {} : { skills: body.skills }),
+    });
+    if (body.skills?.length && !result.duplicate) bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
+    return result;
   });
   app.get('/api/sessions/:id/workflow', async request => service.getWorkflow({ sessionId: SessionParams.parse(request.params).id }));
   app.post('/api/sessions/:id/fork', async request => {

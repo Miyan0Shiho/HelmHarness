@@ -559,6 +559,21 @@ export class SkillLibrary {
   }
 
   load(name: string, options: LoadSkillOptions = {}): ActivatedSkill {
+    const skill = this.#readActivation(name, options);
+    this.#activated.set(skill.source + ':' + skill.name, skill);
+    return skill;
+  }
+
+  /** Read and validate the whole selection before the host admits a request.
+   * Publishing performs no I/O, so no prefix survives a bad later selection. */
+  prepareActivation(names: readonly string[]): () => void {
+    const selected = [...new Set(names)].map(name => this.#readActivation(name, {}));
+    return () => {
+      for (const skill of selected) this.#activated.set(skill.source + ':' + skill.name, skill);
+    };
+  }
+
+  #readActivation(name: string, options: LoadSkillOptions): ActivatedSkill {
     this.#throwIfAborted(options.signal);
     const record = this.resolve(name, options.source);
     const limits: Limits = {
@@ -588,7 +603,6 @@ export class SkillLibrary {
       resources: resources.paths,
       resourcesTruncated: resources.truncated,
     };
-    this.#activated.set(record.source + ':' + record.name, activated);
     return activated;
   }
 

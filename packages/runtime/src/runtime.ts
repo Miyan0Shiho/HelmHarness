@@ -418,7 +418,9 @@ export class AgentRuntime {
     };
   }
 
-  async submit(input: SubmitInput): Promise<RunHandle> {
+  /** The optional host callback publishes prevalidated, in-memory state only
+   * for a new reservation, before this run can read its first instructions. */
+  async submit(input: SubmitInput, onAdmitted?: () => void): Promise<RunHandle> {
     this.assertOpen();
     requireNonEmpty(input.sessionId, 'sessionId');
     requireNonEmpty(input.requestId, 'requestId');
@@ -536,7 +538,7 @@ export class AgentRuntime {
       this.activeBySession.set(sessionId, run);
       this.requestIndex.set(key, run.runId);
 
-      void this.executeRun(run, userMessage, snapshot).catch((error: unknown) => {
+      void this.executeRun(run, userMessage, snapshot, onAdmitted).catch((error: unknown) => {
         if (run.terminal) return;
         void this.finish(run, 'failed', serializeError(error), null, 'internal_error');
       });
@@ -545,7 +547,7 @@ export class AgentRuntime {
     });
   }
 
-  async steer(input: SteerInput): Promise<{ readonly runId: string; readonly duplicate: boolean }> {
+  async steer(input: SteerInput, onAdmitted?: () => void): Promise<{ readonly runId: string; readonly duplicate: boolean }> {
     requireNonEmpty(input.sessionId, 'sessionId');
     requireNonEmpty(input.runId, 'runId');
     requireNonEmpty(input.requestId, 'requestId');
@@ -581,6 +583,7 @@ export class AgentRuntime {
           ...this.runEventBase(run), type: 'steering.queued', requestId: input.requestId, message,
         });
         run.steeringIds.set(input.requestId, input.text);
+        onAdmitted?.();
       } catch (error) {
         const index = run.steering.indexOf(item);
         if (index >= 0) run.steering.splice(index, 1);
@@ -841,8 +844,10 @@ export class AgentRuntime {
     run: ActiveRun,
     userMessage: UserMessage,
     snapshot: SessionSnapshot,
+    onAdmitted?: () => void,
   ): Promise<void> {
     try {
+      if (!run.stopRequested) onAdmitted?.();
       await this.transition(run, 'running', 'submitted');
       await this.appendRunEvent(run, {
         ...this.runEventBase(run),
