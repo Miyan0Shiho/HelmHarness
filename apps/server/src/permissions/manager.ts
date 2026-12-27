@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   PermissionModeSchema,
@@ -14,6 +14,7 @@ import {
 } from '@helmharness/contracts';
 import { observe, type DiagnosticPort, type JsonValue, type PermissionGateOutcome, type PermissionGatePort } from '@helmharness/runtime';
 import { z } from 'zod';
+import { writeAtomicFile } from '../atomic-file.ts';
 import { isSafeReadOnlyShellCommand, matchesRule } from './scope.ts';
 
 export { isSafeReadOnlyShellCommand, suggestRulePattern } from './scope.ts';
@@ -83,18 +84,7 @@ export class PermissionManager {
   #publish(next: StoredPermissions): void {
     if (next === this.#state) return;
     mkdirSync(dirname(this.#path), { recursive: true, mode: 0o700 });
-    const tmp = this.#path + '.tmp-' + randomUUID();
-    let written = false;
-    try {
-      writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: true });
-      written = true;
-      renameSync(tmp, this.#path);
-    } catch (error) {
-      if (written || (error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        try { unlinkSync(tmp); } catch { /* preserve original I/O error */ }
-      }
-      throw error;
-    }
+    writeAtomicFile(this.#path, JSON.stringify(next, null, 2) + '\n');
     this.#state = next;
   }
 

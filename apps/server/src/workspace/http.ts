@@ -1,9 +1,8 @@
 import { isUtf8 } from 'node:buffer';
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
-  closeSync, existsSync, fchmodSync, lstatSync, mkdirSync, openSync,
-  readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync,
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, statSync,
 } from 'node:fs';
 import { dirname, extname, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -12,6 +11,7 @@ import { z } from 'zod';
 import { ToolInputError } from '@helmharness/runtime';
 import { compileGrepPattern, grepWorkspace } from '../tools/file-search.ts';
 import { PathGuard } from '../tools/path-guard.ts';
+import { FileChangedDuringWriteError, writeAtomicFile } from '../atomic-file.ts';
 import { ServiceFailure } from '../service-contract.ts';
 
 const execFileAsync = promisify(execFile);
@@ -316,22 +316,17 @@ function saveWorkspaceFile(
     if (current && !current.isFile()) throw new ServiceFailure('WORKSPACE_INVALID_PATH', 'Target path is not a regular file.', 400);
     mkdirSync(dirname(target), { recursive: true });
   }
-  const tmp = join(dirname(target), '.helm-edit-' + randomUUID());
-  const fd = openSync(tmp, 'wx', 0o600);
   try {
-    try {
-      writeFileSync(fd, bytes);
-      if (current) fchmodSync(fd, current.mode & 0o777);
-    } finally {
-      closeSync(fd);
-    }
-    // Keep the check and rename synchronous and adjacent. Other writers in
-    // this process cannot interleave here. External editors do not share a lock.
-    if (expectedVersion !== undefined) verifyVersion(guard, path, target, expectedVersion);
-    renameSync(tmp, target);
+    writeAtomicFile(target, bytes, {
+      ...(current ? { preserveMode: current.mode } : {}),
+      validateCurrent() {
+        if (expectedVersion !== undefined) verifyVersion(guard, path, target, expectedVersion);
+        else if (resolveFile(guard, path) !== target) throw fileConflict();
+      },
+    });
   } catch (error) {
-    try { unlinkSync(tmp); } catch { /* Preserve the original error. */ }
-    if (expectedVersion !== undefined && (error as NodeJS.ErrnoException).code === 'ENOENT') throw fileConflict();
+    if (error instanceof FileChangedDuringWriteError
+      || (expectedVersion !== undefined && (error as NodeJS.ErrnoException).code === 'ENOENT')) throw fileConflict();
     throw error;
   }
   return { relPath: toPosixRel(guard.workspace, target), sizeBytes: bytes.length };

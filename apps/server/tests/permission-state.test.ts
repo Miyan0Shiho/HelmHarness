@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { PermissionManager } from '../src/permissions/index.ts';
+import { assertPrivateFile } from './file-permissions.ts';
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'hh-permission-state-'));
@@ -50,6 +51,7 @@ test('mode, persistent rule deletion and transient rule creation form one update
   assert.equal(result.sessionRules[0]?.tool, allow.tool);
   assert.equal(result.persistentRules.length, 0);
   assert.deepEqual(new PermissionManager(dir).getPolicy('abc'), { ...result, sessionRules: [] });
+  assertPrivateFile(file);
 });
 
 test('invalid updates fail before changing policy even via direct adapters', t => {

@@ -11,6 +11,7 @@ import { createHttpServer } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
+import { windowsDacl } from './file-permissions.ts';
 
 const version = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 
@@ -58,6 +59,7 @@ test('conditional save checks the exact preview bytes, preserves mode and report
     const first = '\uFEFF第一行\r\n第二行\r\n';
     writeFileSync(full, first, { mode: 0o700 });
     const mode = statSync(full).mode & 0o777;
+    const dacl = process.platform === 'win32' ? windowsDacl(full) : null;
     const preview = (await f.get(path)).json();
     assert.equal(preview.content, first);
     assert.equal(preview.version, version(readFileSync(full)));
@@ -76,6 +78,7 @@ test('conditional save checks the exact preview bytes, preserves mode and report
     assert.equal(saved.json().sizeBytes, Buffer.byteLength(first));
     assert.equal(readFileSync(full, 'utf8'), first);
     assert.equal(statSync(full).mode & 0o777, mode);
+    if (dacl !== null) assert.ok(windowsDacl(full) === dacl, 'conditional save preserves the original DACL');
     assert.deepEqual(f.changes, [f.first.sessionId]);
     assert.deepEqual(readdirSync(f.dir), [path]);
   } finally { await f.close(); }
