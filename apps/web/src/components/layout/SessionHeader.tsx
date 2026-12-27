@@ -129,11 +129,12 @@ function GoalPopover({
         <Popover.Content
           align="end"
           sideOffset={8}
-          className="z-50 w-[340px] max-w-[calc(100vw-24px)] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
+          collisionPadding={12}
+          className="z-50 w-[340px] max-w-[calc(100vw-24px)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto overscroll-contain [overflow-wrap:anywhere] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-[13px] font-semibold text-[var(--hh-text-primary)]">{goal.objective}</div>
+              <div className="max-h-[24dvh] overflow-y-auto whitespace-pre-wrap text-[13px] font-semibold text-[var(--hh-text-primary)]">{goal.objective}</div>
               <div className="text-[11px] text-[var(--hh-text-tertiary)] mt-0.5 tabular-nums">
                 进度 {goal.roundsUsed} / {goal.maxRounds} 轮 · {armed ? '自动续行中' : '未激活'}
               </div>
