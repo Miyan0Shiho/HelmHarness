@@ -1,6 +1,7 @@
-import { chmodSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { assertDatabaseFiles, protectDatabaseFiles } from '../storage/database.ts';
 import type { DocumentFormat, FileInputSource, SessionArtifactRecord, SessionFileRecord } from './types.ts';
 
 const DB_FILE = 'files.sqlite';
@@ -17,12 +18,27 @@ export class FilesStore {
   readonly #db: Database.Database;
 
   constructor(dataDir: string) {
-    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     const dbPath = join(dataDir, DB_FILE);
+    assertDatabaseFiles(dbPath);
     this.#db = new Database(dbPath);
-    try { chmodSync(dbPath, 0o600); } catch { /* ignore */ }
-    this.#db.pragma('journal_mode = WAL');
-    this.#db.pragma('synchronous = FULL');
+    try {
+      this.#db.pragma('journal_mode = WAL');
+      this.#db.pragma('synchronous = FULL');
+      const unknown = this.#db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' " +
+        "AND name NOT IN ('session_files', 'session_artifacts', 'session_file_directories') LIMIT 1",
+      ).get();
+      if (unknown) throw new Error('Unrecognized session file database.');
+      protectDatabaseFiles(dbPath);
+      this.#initialize();
+    } catch (error) {
+      this.#db.close();
+      throw error;
+    }
+  }
+
+  #initialize(): void {
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS session_files (
         file_id TEXT PRIMARY KEY,

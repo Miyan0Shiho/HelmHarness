@@ -135,8 +135,8 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     this.#store = new FilesStore(this.#dataDir);
     try {
       this.#paths = new StoredFilePaths(this.#dataDir, this.#protectedPaths, this.#store);
-      this.#paths.directory(['uploads'], true);
-      this.#paths.directory(['artifacts', 'files'], true);
+      this.#paths.directory(['uploads'], 'create');
+      this.#paths.directory(['artifacts', 'files'], 'create');
     } catch (error) {
       this.#store.close();
       throw error;
@@ -506,7 +506,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     const src = this.resolveReadableTarget({ sessionId: input.sessionId, cwd: input.cwd, path: input.texPath });
     const outRel = input.outputPdfPath ?? input.texPath.replace(/\.tex$/i, '.pdf');
     const out = this.resolveWritableTarget(input.cwd, outRel);
-    const compileDir = this.#paths.directory(['artifacts', 'files', 'latex-build-' + randomUUID()], true);
+    const compileDir = this.#paths.directory(['artifacts', 'files', 'latex-build-' + randomUUID()], 'private');
 
     let result: Record<string, unknown>;
     try {

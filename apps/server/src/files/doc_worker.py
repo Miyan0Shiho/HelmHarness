@@ -11,7 +11,9 @@ import csv
 import datetime
 import io
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +21,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+MAX_RESULT_BYTES = 8 * 1024 * 1024
 
 
 def disabled_deps() -> set:
@@ -69,15 +73,33 @@ def fail(code: str, message: str, detail: Optional[Dict[str, Any]] = None) -> No
 
 
 def succeed(data: Dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps({"ok": True, "data": data}, ensure_ascii=False))
+    # Match the parent process byte budget. Do not write a partial JSON
+    # response or include the beginning of a document in an overflow error.
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    out = bytearray()
+    try:
+        for chunk in encoder.iterencode({"ok": True, "data": data}):
+            encoded = chunk.encode("utf-8")
+            if len(out) + len(encoded) > MAX_RESULT_BYTES:
+                fail("FILE_TOO_LARGE", "Document result exceeds 8 MiB. Request a smaller range.")
+            out.extend(encoded)
+    except ValueError:
+        fail("FILE_CORRUPTED", "Document result contains invalid JSON values.")
+    sys.stdout.buffer.write(out)
     sys.exit(0)
+
+
+def office_command() -> Optional[str]:
+    if "soffice" in disabled_deps():
+        return None
+    return has_cmd("soffice") or has_cmd("libreoffice")
 
 
 def probe_dependencies() -> Dict[str, Any]:
     cmds = {
         "pdftoppm": has_cmd("pdftoppm"),
         "pdftotext": has_cmd("pdftotext"),
-        "soffice": has_cmd("soffice") or has_cmd("libreoffice"),
+        "soffice": office_command(),
         "tesseract": has_cmd("tesseract"),
         "pandoc": has_cmd("pandoc"),
         "pdflatex": has_cmd("pdflatex"),
@@ -129,7 +151,7 @@ def require_py(mod: str, label: str) -> None:
 
 
 def require_cmd(name: str, label: Optional[str] = None) -> str:
-    path = has_cmd(name)
+    path = office_command() if name == "soffice" else has_cmd(name)
     if not path:
         fail("MISSING_DEPENDENCY", f"Required system tool '{label or name}' is not installed.", {"dependency": label or name})
     return path
@@ -551,12 +573,56 @@ def _col_letters(idx: int) -> str:
     return letters
 
 
-def _col_index(cell_ref: str) -> int:
-    col = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
-    idx = 0
-    for ch in col:
-        idx = idx * 26 + (ord(ch) - 64)
-    return max(0, idx - 1)
+def _col_index(cell_ref: str, next_column: int) -> int:
+    # OOXML allows the cell address to be omitted. Never expand a sparse row
+    # until its explicit or inferred column falls within the worksheet grid.
+    idx = next_column
+    if cell_ref:
+        match = re.fullmatch(r"([A-Za-z]{1,3})([1-9][0-9]{0,6})", cell_ref)
+        if not match or int(match.group(2)) > 1048576:
+            fail("FILE_CORRUPTED", "Invalid worksheet cell address.")
+        number = 0
+        for ch in match.group(1).upper():
+            number = number * 26 + (ord(ch) - 64)
+        idx = number - 1
+    if idx < 0 or idx >= 16384:
+        fail("FILE_CORRUPTED", "Worksheet column exceeds XFD.")
+    return idx
+
+
+class NumericStats:
+    def __init__(self) -> None:
+        self.count = 0
+        self._sum = 0.0
+        self._correction = 0.0
+        self.minimum = float("inf")
+        self.maximum = float("-inf")
+
+    @property
+    def total(self) -> float:
+        return self._sum + self._correction
+
+    def add(self, value: float) -> None:
+        self.count += 1
+        # Neumaier summation preserves small values across large, opposing
+        # inputs without retaining a list of all values in the column.
+        updated = self._sum + value
+        if abs(self._sum) >= abs(value):
+            self._correction += (self._sum - updated) + value
+        else:
+            self._correction += (value - updated) + self._sum
+        self._sum = updated
+        self.minimum = min(self.minimum, value)
+        self.maximum = max(self.maximum, value)
+
+    def result(self) -> Dict[str, Any]:
+        return {
+            "count": self.count,
+            "sum": round(self.total, 4),
+            "avg": round(self.total / self.count, 4),
+            "min": self.minimum,
+            "max": self.maximum,
+        }
 
 
 MAX_ZIP_XML_BYTES = 50 * 1024 * 1024
@@ -606,6 +672,7 @@ def read_xlsx(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
         sheets_info: List[Dict[str, Any]] = []
         target_sheet = req.get("sheet")
         row_limit = min(500, max(1, int(req.get("limit", 100))))
+        output_cells = 0
 
         chart_files = [n for n in names if n.startswith("xl/charts/") and n.endswith(".xml")]
 
@@ -625,15 +692,23 @@ def read_xlsx(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
             s_root = _read_zip_xml_safe(zf, target, safe_parser)
             rows: List[List[Any]] = []
             formulas: List[Dict[str, Any]] = []
-            numeric_cols: Dict[int, List[float]] = {}
+            numeric_cols: Dict[int, NumericStats] = {}
+            row_count = 0
 
-            for row_el in s_root.findall(f".//{{{S_NS}}}sheetData/{{{S_NS}}}row"):
+            for row_el in s_root.iterfind(f".//{{{S_NS}}}sheetData/{{{S_NS}}}row"):
                 row_vals: List[Any] = []
+                next_column = 0
+                row_count += 1
                 for c_el in row_el.findall(f"{{{S_NS}}}c"):
                     ref = c_el.get("r", "")
-                    ci = _col_index(ref)
-                    while len(row_vals) <= ci:
-                        row_vals.append(None)
+                    ci = _col_index(ref, next_column)
+                    next_column = ci + 1
+                    if row_count <= row_limit and len(row_vals) <= ci:
+                        missing = ci + 1 - len(row_vals)
+                        output_cells += missing
+                        if output_cells > MAX_RESULT_BYTES // 2:
+                            fail("FILE_TOO_LARGE", "Worksheet result exceeds 8 MiB. Request fewer rows.")
+                        row_vals.extend([None] * missing)
                     c_type = c_el.get("t", "")
                     f_el = c_el.find(f"{{{S_NS}}}f")
                     v_el = c_el.find(f"{{{S_NS}}}v")
@@ -651,32 +726,33 @@ def read_xlsx(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
                     elif v_el is not None and v_el.text is not None:
                         try:
                             num = float(v_el.text)
+                            if not math.isfinite(num):
+                                raise ValueError("non-finite number")
                             val = int(num) if num.is_integer() else num
-                            numeric_cols.setdefault(ci, []).append(num)
+                            if ci not in numeric_cols:
+                                numeric_cols[ci] = NumericStats()
+                            numeric_cols[ci].add(num)
                         except ValueError:
                             val = v_el.text
                     if f_el is not None and f_el.text:
                         formulas.append({"cell": ref, "formula": "=" + f_el.text, "cachedValue": val})
-                    row_vals[ci] = val
-                rows.append(row_vals)
+                    if row_count <= row_limit:
+                        row_vals[ci] = val
+                if row_count <= row_limit:
+                    rows.append(row_vals)
 
             stats: Dict[str, Any] = {}
             headers = rows[0] if rows else []
             for ci, vals in numeric_cols.items():
                 label = str(headers[ci]) if ci < len(headers) and headers[ci] is not None else _col_letters(ci)
-                stats[label] = {
-                    "count": len(vals),
-                    "sum": round(sum(vals), 4),
-                    "avg": round(sum(vals) / len(vals), 4),
-                    "min": min(vals),
-                    "max": max(vals),
-                }
+                if math.isfinite(vals.total):
+                    stats[label] = vals.result()
 
             sheets_info.append({
                 "name": name,
-                "rowCount": len(rows),
-                "rows": rows[:row_limit],
-                "hasMore": len(rows) > row_limit,
+                "rowCount": row_count,
+                "rows": rows,
+                "hasMore": row_count > row_limit,
                 "formulas": formulas,
                 "numericStats": stats,
             })
@@ -729,6 +805,8 @@ def generate_xlsx(out_path: str, spec: Dict[str, Any]) -> Dict[str, Any]:
 
         row_xml_list: List[str] = []
         for r_idx, row in enumerate(rows, start=1):
+            if r_idx > 1048576 or len(row) > 16384:
+                fail("INVALID_INPUT", "The requested worksheet exceeds the XLSX grid.")
             cells_xml: List[str] = []
             for c_idx, val in enumerate(row):
                 ref = f"{_col_letters(c_idx)}{r_idx}"
@@ -980,39 +1058,42 @@ def read_csv(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
     delimiter = "\t" if Path(path).suffix.lower() == ".tsv" else ","
     offset = max(0, int(req.get("offset", 0)))
     limit = min(500, max(1, int(req.get("limit", 100))))
+    rows: List[List[str]] = []
+    numeric_cols: Dict[int, NumericStats] = {}
+    row_count = 0
     try:
-        with open(path, "r", encoding="utf-8", newline="") as f:
-            reader = list(csv.reader(f, delimiter=delimiter))
+        with open(path, "r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.reader(f, delimiter=delimiter)
+            headers = next(reader, [])
+            for row in reader:
+                if offset <= row_count < offset + limit:
+                    rows.append(row)
+                row_count += 1
+                for i, cell in enumerate(row):
+                    try:
+                        value = float(cell)
+                    except ValueError:
+                        continue
+                    if not math.isfinite(value):
+                        continue
+                    if i not in numeric_cols:
+                        numeric_cols[i] = NumericStats()
+                    numeric_cols[i].add(value)
     except Exception as exc:
         fail("FILE_CORRUPTED", f"Failed to read CSV: {exc}")
-    headers = reader[0] if reader else []
-    data_rows = reader[1:] if len(reader) > 1 else []
-    numeric_cols: Dict[int, List[float]] = {}
-    for row in data_rows:
-        for i, cell in enumerate(row):
-            try:
-                numeric_cols.setdefault(i, []).append(float(cell))
-            except ValueError:
-                pass
     stats = {}
     for i, vals in numeric_cols.items():
-        if len(vals) == len(data_rows) and len(vals) > 0:
+        if vals.count == row_count and math.isfinite(vals.total):
             name = headers[i] if i < len(headers) else f"col_{i}"
-            stats[name] = {
-                "count": len(vals),
-                "sum": round(sum(vals), 4),
-                "avg": round(sum(vals) / len(vals), 4),
-                "min": min(vals),
-                "max": max(vals),
-            }
+            stats[name] = vals.result()
     return {
         "format": "csv",
         "headers": headers,
-        "rowCount": len(data_rows),
+        "rowCount": row_count,
         "offset": offset,
         "limit": limit,
-        "hasMore": offset + limit < len(data_rows),
-        "rows": data_rows[offset:offset + limit],
+        "hasMore": offset + limit < row_count,
+        "rows": rows,
         "numericStats": stats,
     }
 
@@ -1046,19 +1127,27 @@ def read_json_file(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
 def read_text_chunked(path: str, fmt: str, req: Dict[str, Any]) -> Dict[str, Any]:
     offset = max(0, int(req.get("offset", 0)))
     limit = min(2000, max(1, int(req.get("limit", 300))))
+    chunk: List[str] = []
+    remaining = 50000
+    line_count = 0
     try:
         with open(path, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
+            for raw in f:
+                for line in raw.splitlines():
+                    if offset <= line_count < offset + limit and remaining > 0:
+                        part = (("\n" if chunk else "") + line[:remaining])[:remaining]
+                        chunk.append(part)
+                        remaining -= len(part)
+                    line_count += 1
     except Exception as exc:
         fail("FILE_CORRUPTED", f"Failed to decode UTF-8 text: {exc}")
-    chunk = lines[offset:offset + limit]
     return {
         "format": fmt,
-        "lineCount": len(lines),
+        "lineCount": line_count,
         "offset": offset,
         "limit": limit,
-        "hasMore": offset + limit < len(lines),
-        "text": "\n".join(chunk)[:50000],
+        "hasMore": offset + limit < line_count,
+        "text": "".join(chunk),
     }
 
 

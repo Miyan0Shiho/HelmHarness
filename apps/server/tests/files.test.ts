@@ -75,8 +75,7 @@ test('M3 acceptance: upload paper DOCX + review notes, generate tracked-changes 
         ],
       }],
     },
-  });
-  seedManager.close();
+  }).finally(() => seedManager.close());
   const paperBytes = readFileSync(join(workspace, 'seed-paper.docx'));
   rmSync(join(workspace, 'seed-paper.docx'));
 
@@ -218,8 +217,6 @@ test('M3 acceptance: upload paper DOCX + review notes, generate tracked-changes 
     const pdfArt = artifacts.find((a: { format: string }) => a.format === 'pdf');
     assert.ok(docxArt, 'DOCX artifact must exist');
     assert.ok(pdfArt, 'PDF artifact must exist');
-    assert.ok(docxArt.previewPages.length >= 1, 'DOCX Office render preview must produce at least 1 PNG page');
-    assert.ok(pdfArt.previewPages.length >= 1, 'PDF render preview must produce at least 1 PNG page');
 
     // Verify DOCX preserves table AND contains real w:del / w:ins tracked changes
     const verifyManager = new FileArtifactManager({ dataDir: join(root, 'verify-data') });
@@ -227,14 +224,15 @@ test('M3 acceptance: upload paper DOCX + review notes, generate tracked-changes 
       sessionId: 'v',
       cwd: workspace,
       path: 'deliverables/paper-revised.docx',
-    });
-    verifyManager.close();
+    }).finally(() => verifyManager.close());
     const revisions = readRevised['revisions'] as Array<{ type: string; text: string; author: string }>;
     assert.ok(revisions.some(r => r.type === 'delete' && r.text === 'an ad-hoc loop'));
     assert.ok(revisions.some(r => r.type === 'insert' && r.text === 'an explicit state-machine runtime'));
     const tables = readRevised['tables'] as string[][][];
     assert.equal(tables.length, 1);
     assert.equal(tables[0]?.[2]?.[0], 'CodeMode');
+    assert.ok(pdfArt.previewPages.length >= 1, 'PDF render preview must produce at least 1 PNG page with pdftoppm');
+    assert.ok(docxArt.previewPages.length >= 1, 'DOCX Office render preview must produce at least 1 PNG page with soffice and pdftoppm');
 
     // Restart service and verify uploaded files, artifacts, previews, and download survive!
     await app.close();
@@ -282,7 +280,7 @@ test('M3 acceptance: upload paper DOCX + review notes, generate tracked-changes 
   }
 });
 
-test('M3 acceptance: XLSX formulas+chart, PPTX generate+edit+render, PDF OCR+tables, Image+Markdown+CSV+JSON+LaTeX, plus missing-dep/forbidden-path/corrupt negatives', async () => {
+test('M3 acceptance: XLSX formulas+chart, PPTX generate+edit+render, PDF OCR+tables, Image+Markdown+CSV+JSON+LaTeX', async () => {
   const root = makeTempDir('helm-m3-formats-');
   const workspace = join(root, 'ws');
   const dataDir = join(root, 'data');
@@ -293,11 +291,13 @@ test('M3 acceptance: XLSX formulas+chart, PPTX generate+edit+render, PDF OCR+tab
   try {
     // 1. Probe dependencies
     const deps = await manager.probeDependencies();
-    assert.equal(deps.commands.pdftoppm, true);
-    assert.equal(deps.commands.soffice, true);
-    assert.equal(deps.commands.tesseract, true);
-    assert.equal(deps.commands.pandoc, true);
-    assert.equal(deps.commands.pdflatex, true);
+    const commands = ['pdftoppm', 'soffice', 'tesseract', 'pandoc', 'pdflatex'] as const;
+    const packages = ['pymupdf', 'reportlab', 'pptx', 'pillow', 'lxml'] as const;
+    const missing = [
+      ...commands.filter(name => deps.commands[name] !== true),
+      ...packages.filter(name => deps.pythonPackages[name] !== true),
+    ];
+    assert.deepEqual(missing, [], 'Missing M3 dependencies in the document worker: ' + missing.join(', '));
 
     // 2. XLSX with real formula + embedded chart + Office render preview
     const xlsxGen = await manager.generateDocument({
@@ -425,8 +425,27 @@ test('M3 acceptance: XLSX formulas+chart, PPTX generate+edit+render, PDF OCR+tab
     const texRes = await manager.compileLatex({ sessionId: 's1', cwd: workspace, texPath: 'paper.tex' });
     assert.equal(texRes.artifact.format, 'pdf');
     assert.ok(texRes.artifact.previewPages.length >= 1);
+  } finally {
+    manager.close();
+  }
+});
 
-    // 8. Negative tests: missing dependency, escaping path, corrupted files
+test('M3 document gates report missing converters, forbidden paths and corrupt inputs independently of Office', async () => {
+  const root = makeTempDir('helm-m3-inputs-');
+  const workspace = join(root, 'ws');
+  mkdirSync(workspace);
+  const manager = new FileArtifactManager({ dataDir: join(root, 'data') });
+  try {
+    writeFileSync(join(workspace, 'paper.tex'), '\\documentclass{article}');
+    writeFileSync(join(workspace, 'readme.md'), '# Report\n');
+    await assert.rejects(
+      manager.generateDocument({
+        sessionId: 's1', cwd: workspace, format: 'markdown_convert', sourcePath: 'readme.md', outputPath: 'readme.html',
+        workerOptions: { disableDeps: ['pandoc'] },
+      }),
+      (error: unknown) => error instanceof FileProcessingError && error.code === 'MISSING_DEPENDENCY'
+        && error.detail?.dependency === 'pandoc',
+    );
     await assert.rejects(
       () => manager.compileLatex({
         sessionId: 's1',
@@ -463,6 +482,39 @@ test('M3 acceptance: XLSX formulas+chart, PPTX generate+edit+render, PDF OCR+tab
       }),
       (err: unknown) => err instanceof FileProcessingError && err.code === 'FILE_CORRUPTED',
     );
+    assert.deepEqual(manager.listArtifacts('s1'), []);
+    assert.deepEqual(manager.listFiles('s1'), []);
+  } finally {
+    manager.close();
+  }
+});
+
+test('PPTX generation and editing round-trip without invoking the preview renderer', async () => {
+  const root = makeTempDir('helm-m3-pptx-');
+  const cwd = join(root, 'ws');
+  mkdirSync(cwd);
+  const manager = new FileArtifactManager({ dataDir: join(root, 'data'), workerOptions: { disableDeps: ['soffice'] } });
+  try {
+    const input = { sessionId: 's1', cwd, format: 'pptx', renderPreview: false } as const;
+    const dependencies = await manager.probeDependencies();
+    const generation = manager.generateDocument({
+      ...input, outputPath: 'deck.pptx',
+      spec: { slides: [{ title: 'Overview', bullets: ['First point'] }] },
+    });
+    if (!dependencies.pythonPackages.pptx) {
+      await assert.rejects(generation, { code: 'MISSING_DEPENDENCY', detail: { dependency: 'python-pptx' } });
+      return;
+    }
+    const initial = await generation;
+    const edited = await manager.editDocument({
+      ...input, sourcePath: 'deck.pptx', outputPath: 'edited.pptx',
+      spec: { appendSlides: [{ title: 'Conclusion', bullets: ['Final point'] }] },
+    });
+    assert.notEqual(edited.artifact.sha256, initial.artifact.sha256);
+    const read = (path: string) => manager.readDocument({ sessionId: 's1', cwd, path });
+    assert.equal((await read('deck.pptx')).slideCount, 1);
+    assert.equal((await read('edited.pptx')).slideCount, 2);
+    assert.deepEqual(edited.artifact.previewPages, []);
   } finally {
     manager.close();
   }

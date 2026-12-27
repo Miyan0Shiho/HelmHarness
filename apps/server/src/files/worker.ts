@@ -65,6 +65,9 @@ export async function runDocWorker<T = Record<string, unknown>>(
   if (options.signal?.aborted) {
     throw new FileProcessingError('CANCELLED', 'Document operation was cancelled before start.', 499);
   }
+  // Serialize before launching so an invalid request never leaves a child
+  // waiting on stdin until the timeout.
+  const payload = JSON.stringify(request);
 
   return new Promise<T>((resolve, reject) => {
     const env: NodeJS.ProcessEnv = executionEnvironment(process.env, false);
@@ -98,7 +101,6 @@ export async function runDocWorker<T = Record<string, unknown>>(
     };
 
     const stdout: Buffer[] = [];
-    let stderr = '';
     let stdoutBytes = 0;
     let settled = false;
 
@@ -122,15 +124,19 @@ export async function runDocWorker<T = Record<string, unknown>>(
     }, timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
-      if (stdoutBytes >= MAX_STDOUT_BYTES) return;
-      const slice = chunk.subarray(0, MAX_STDOUT_BYTES - stdoutBytes);
-      stdoutBytes += slice.byteLength;
-      stdout.push(slice);
+      if (settled) return;
+      if (chunk.byteLength > MAX_STDOUT_BYTES - stdoutBytes) {
+        killGroup();
+        done(() => reject(new FileProcessingError('FILE_TOO_LARGE',
+          'Document result exceeds 8 MiB. Request a smaller range.', 413)));
+        return;
+      }
+      stdoutBytes += chunk.byteLength;
+      stdout.push(chunk);
     });
 
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (stderr.length < 16_384) stderr += chunk.toString('utf8');
-    });
+    // Native errors can include private paths or document contents.
+    child.stderr.resume();
 
     child.on('error', err => {
       done(() => reject(new FileProcessingError('MISSING_DEPENDENCY', `Failed to launch Python 3 document worker: ${err.message}`, 500)));
@@ -139,10 +145,10 @@ export async function runDocWorker<T = Record<string, unknown>>(
     child.on('close', code => {
       done(() => {
         const trimmed = Buffer.concat(stdout).toString('utf8').trim();
-        if (trimmed === '') {
+        if (code !== 0 || trimmed === '') {
           reject(new FileProcessingError(
             'WORKER_FAILED',
-            `Document worker exited (${String(code)}) with empty output: ${stderr.slice(0, 400)}`,
+            `Document worker exited (${String(code)}) without a successful response.`,
             500,
           ));
           return;
@@ -150,13 +156,17 @@ export async function runDocWorker<T = Record<string, unknown>>(
         let parsed: { ok?: boolean; data?: T; code?: string; message?: string; detail?: Record<string, unknown> };
         try {
           parsed = JSON.parse(trimmed) as typeof parsed;
+          if (!parsed || typeof parsed !== 'object' || typeof parsed.ok !== 'boolean') throw new Error();
         } catch {
-          reject(new FileProcessingError('WORKER_FAILED', `Document worker returned malformed JSON: ${trimmed.slice(0, 200)}`, 500));
+          reject(new FileProcessingError('WORKER_FAILED', 'Document worker returned malformed JSON.', 500));
           return;
         }
         if (parsed.ok !== true) {
           const errCode = parsed.code ?? 'WORKER_FAILED';
           const status = errCode === 'FILE_NOT_FOUND' ? 404
+            : errCode === 'INVALID_INPUT' ? 400
+            : errCode === 'FILE_TOO_LARGE' ? 413
+            : errCode === 'PATH_FORBIDDEN' ? 403
             : errCode === 'MISSING_DEPENDENCY' ? 501
             : errCode === 'FILE_CORRUPTED' || errCode === 'UNSUPPORTED_FORMAT' || errCode === 'EDIT_TARGET_NOT_FOUND' ? 422
             : 500;
@@ -169,6 +179,6 @@ export async function runDocWorker<T = Record<string, unknown>>(
 
     // A failed launch or cancellation can close the read end during a write.
     child.stdin.on('error', () => { /* process error/close determines the result */ });
-    child.stdin.end(JSON.stringify(request));
+    child.stdin.end(payload);
   });
 }

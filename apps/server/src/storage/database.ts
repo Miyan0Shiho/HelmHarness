@@ -141,6 +141,17 @@ export function assertDatabaseFiles(filePath: string): void {
   }
 }
 
+/** Call after the first schema read has opened the WAL and shared memory,
+ * before migrations or the first user-controlled write. */
+export function protectDatabaseFiles(filePath: string): void {
+  assertDatabaseFiles(filePath);
+  if (process.platform === 'win32') {
+    windowsPrivateDatabase(resolve(filePath));
+  } else {
+    for (const suffix of ['', '-wal', '-shm']) chmodSync(filePath + suffix, 0o600);
+  }
+}
+
 function migrate(db: DatabaseHandle, filePath: string): void {
   const version = readSchemaVersion(db);
   if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) {
@@ -150,14 +161,7 @@ function migrate(db: DatabaseHandle, filePath: string): void {
   if (version === 0 ? tables.length > 0 : !['sessions', 'events', 'messages'].every(name => tables.includes(name))) {
     throw new RuntimeError('STORE_FAILURE', 'Existing database has an unknown schema; refusing to overwrite it.');
   }
-  // The first schema read opens SQLite's own WAL and shared memory. Protect
-  // all three files before migration, recovery or storing a single turn.
-  assertDatabaseFiles(filePath);
-  if (process.platform === 'win32') {
-    windowsPrivateDatabase(resolve(filePath));
-  } else {
-    for (const suffix of ['', '-wal', '-shm']) chmodSync(filePath + suffix, 0o600);
-  }
+  protectDatabaseFiles(filePath);
   if (version === SCHEMA_VERSION) return;
   if (version === 1) {
     db.transaction(() => {
