@@ -7,6 +7,61 @@ import { createRuntime, type ProviderEvent } from '@helmharness/runtime';
 import { openHarnessStore } from '../src/storage/index.ts';
 import { createLocalTools } from '../src/tools/index.ts';
 
+test('SQLite confirms a committed checkpoint after an acknowledgement loss without a second terminal event', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'helmharness-checkpoint-recovery-'));
+  const first = await openHarnessStore({ dataDir });
+  const { sessionId } = await first.store.createSession({ cwd: dataDir });
+  let calls = 0;
+  const runtime = createRuntime({
+    store: first.store,
+    config: { compaction: { minPrefixTokens: 1, targetRecentTokens: 1, minRecentMessages: 2 } },
+    tools: {
+      list: () => [],
+      prepare: async () => { throw new Error('unexpected tool preparation'); },
+      execute: async () => { throw new Error('unexpected tool execution'); },
+    },
+    provider: {
+      id: 'controlled-checkpoint-outage',
+      async *stream(): AsyncIterable<ProviderEvent> {
+        calls++;
+        yield { type: 'turn', usage: null, message: {
+          role: 'assistant', content: 'answer ' + calls, reasoning: '', finishReason: 'stop', toolCalls: [],
+        } };
+      },
+    },
+  });
+  const append = first.store.appendEvent.bind(first.store);
+  first.store.appendEvent = async event => {
+    const saved = await append(event);
+    if (event.type === 'compaction.completed') throw new Error('lost acknowledgement');
+    return saved;
+  };
+  try {
+    for (const [requestId, text] of [['first', 'old message '.repeat(100)], ['next', 'follow-up']] as const) {
+      assert.equal((await (await runtime.submit({ sessionId, requestId, text })).done).status, 'completed');
+    }
+    const outcome = await (await runtime.compact({ sessionId, requestId: 'cut' })).done;
+    assert.ok(outcome.status === 'compacted');
+    assert.equal(outcome.checkpoint.cutIndex, 2);
+    assert.equal(outcome.checkpoint.summary, 'answer 3');
+    assert.equal(calls, 3);
+    await runtime.close();
+    first.close();
+    const reopened = await openHarnessStore({ dataDir });
+    try {
+      const snapshot = await reopened.store.loadSession(sessionId);
+      assert.equal(snapshot.messages.length, 4);
+      assert.deepEqual(snapshot.checkpoint, outcome.checkpoint);
+      const journal = (await reopened.store.listEvents({ sessionId })).map(r => r.event.type);
+      assert.deepEqual(journal.filter(type => type.startsWith('compaction.')), ['compaction.started', 'compaction.completed']);
+    } finally { reopened.close(); }
+  } finally {
+    await runtime.close();
+    first.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 for (const failure of ['queue', 'proposal', 'application', 'application-ack'] as const) {
   test('SQLite preserves one correction without executing stale proposals across ' + failure + ' failure', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'helmharness-steer-recovery-'));

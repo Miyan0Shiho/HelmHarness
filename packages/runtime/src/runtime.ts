@@ -267,6 +267,7 @@ interface ActiveRun {
 }
 
 interface CompactionEventState {
+  terminalJournalUnknown?: boolean;
   readonly triggerRunId?: string;
   readonly triggerStep?: number | null;
   readonly compactionId: string;
@@ -1402,19 +1403,14 @@ export class AgentRuntime {
       estimatedTokensAfter,
     };
 
-    await this.emitCompactionEvent(state, {
-      ...this.compactionEventBase(state),
-      type: 'compaction.completed',
-      compactionId,
-      checkpoint: nextCheckpoint,
-    });
+    await this.commitCheckpoint(state, nextCheckpoint, checkpoint);
     await run.external.optional(() => this.hooks?.afterCompact?.({
       sessionId: run.sessionId,
       runId: run.runId,
       compactionId,
       trigger: 'auto_budget',
       status: 'completed',
-      checkpoint: nextCheckpoint,
+      checkpoint: { ...nextCheckpoint },
       signal: run.abort.signal,
     }), undefined);
     await run.external.optional(() => this.hooks?.onNotification?.({
@@ -2336,19 +2332,14 @@ export class AgentRuntime {
         estimatedTokensAfter,
       };
 
-      await this.emitCompactionEvent(state, {
-        ...this.compactionEventBase(state),
-        type: 'compaction.completed',
-        compactionId: state.compactionId,
-        checkpoint,
-      });
+      await this.commitCheckpoint(state, checkpoint, snapshot.checkpoint);
       await state.external.optional(() => this.hooks?.afterCompact?.({
         sessionId: state.sessionId,
         runId: null,
         compactionId: state.compactionId,
         trigger: 'manual',
         status: 'completed',
-        checkpoint,
+        checkpoint: { ...checkpoint },
         signal: state.abort.signal,
       }), undefined);
       await state.external.optional(() => this.hooks?.onNotification?.({
@@ -2364,22 +2355,12 @@ export class AgentRuntime {
         checkpoint,
       });
     } catch (error) {
-      if (state.abort.signal.aborted) {
+      if (state.abort.signal.aborted && !state.terminalJournalUnknown) {
         await this.finishCompactionCancelled(state);
         return;
       }
       const serialized = serializeError(error);
-      try {
-        await this.emitCompactionEvent(state, {
-          ...this.compactionEventBase(state),
-          type: 'compaction.failed',
-          compactionId: state.compactionId,
-          reason: serialized.message,
-          error: serialized,
-        });
-      } catch {
-        // Keep the outcome authoritative even when the store is unavailable.
-      }
+      if (!state.terminalJournalUnknown) await this.recordCompactionFailure(state, serialized);
       this.completeCompaction(state, {
         status: 'failed',
         compactionId: state.compactionId,
@@ -2613,9 +2594,58 @@ export class AgentRuntime {
     });
   }
 
+  private async commitCheckpoint(
+    state: CompactionEventState, checkpoint: CompactionCheckpoint, previous: CompactionCheckpoint | null,
+  ): Promise<void> {
+    try {
+      await this.emitCompactionEvent(state, {
+        ...this.compactionEventBase(state), type: 'compaction.completed', compactionId: state.compactionId,
+        checkpoint: Object.freeze({ ...checkpoint }),
+      });
+    } catch (error) {
+      // The checkpoint and event are committed together. Never append a
+      // contradictory failure/cancellation if that commit may have succeeded.
+      let result: 'persisted' | 'absent' | 'unknown' = 'unknown';
+      try {
+        const snapshot = await this.store.loadSession(state.sessionId);
+        if (snapshot.activeRun?.runId === state.triggerRunId) {
+          if (sameJsonData(snapshot.checkpoint, checkpoint)) result = 'persisted';
+          else if (sameJsonData(snapshot.checkpoint, previous)) result = 'absent';
+        }
+      } catch { /* Keep the original persistence error. */ }
+      observe(this.diagnostics, this.summaryScope(state), 'capture.gap',
+        () => ({ reason: 'checkpoint_acknowledgement', result }));
+      if (result === 'persisted') return;
+      if (result === 'unknown') state.terminalJournalUnknown = true;
+      else if (state.triggerRunId !== undefined) await this.recordCompactionFailure(state, serializeError(error));
+      throw error;
+    }
+  }
+
+  private async recordCompactionFailure(
+    state: CompactionEventState, error: import('./domain/errors.js').SerializedError,
+  ): Promise<void> {
+    try {
+      await this.emitCompactionEvent(state, {
+        ...this.compactionEventBase(state), type: 'compaction.failed', compactionId: state.compactionId,
+        reason: error.message, error,
+      });
+    } catch { /* Keep the original outcome if the journal remains unavailable. */ }
+  }
+
   private async emitCompactionEvent(state: CompactionEventState, event: RuntimeEvent): Promise<void> {
     if (state.terminal) return;
-    await this.appendAndPublish(event, { runId: state.triggerRunId ?? null, step: state.triggerStep ?? null });
+    try {
+      await this.appendAndPublish(event, { runId: state.triggerRunId ?? null, step: state.triggerStep ?? null });
+    } catch (error) {
+      if (event.type === 'compaction.skipped') {
+        // Unlike a checkpoint, a skip cannot be verified from loadSession().
+        state.terminalJournalUnknown = true;
+        observe(this.diagnostics, this.summaryScope(state), 'capture.gap',
+          () => ({ reason: 'compaction_skip_acknowledgement' }));
+      }
+      throw error;
+    }
   }
 
   private async appendAndPublish(
