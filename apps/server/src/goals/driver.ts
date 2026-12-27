@@ -6,6 +6,8 @@ import type { GoalStore } from './store.ts';
 export interface GoalRunOutcome {
   readonly status: RunStatus;
   readonly error: string | null;
+  /** Only a trusted host that can prove no dispatch or effects may opt in. */
+  readonly retryableBeforeDispatch?: true;
 }
 
 export interface GoalSubmitInput {
@@ -158,7 +160,7 @@ export interface GoalDriverOptions {
   readonly host: GoalHostPort;
   /** Consecutive SESSION_BUSY / COMPACTION_BUSY rejections before disarming. */
   readonly maxBusyRetries?: number;
-  /** Consecutive failed/cancelled/interrupted runs before disarming. */
+  /** Extra rounds for failures certified retryable before dispatch by the host. */
   readonly maxFailureRetries?: number;
   readonly busyBackoffMs?: number;
   readonly failureBackoffMs?: number;
@@ -322,6 +324,7 @@ export class GoalDriver {
     if (state.armed && state.pumping) return this.report(ref);
     state.armed = true;
     state.epoch += 1;
+    state.lastError = null;
     state.busyStreak = 0;
     state.failureStreak = 0;
     state.controller?.abort();
@@ -672,6 +675,23 @@ export class GoalDriver {
           return;
         }
         if (outcome.status !== 'completed') {
+          // A failed journal entry or an interrupted stream cannot tell us
+          // whether a request reached the provider or a tool took effect.
+          // Leave the accepted round charged and require an explicit resume.
+          if (outcome.status !== 'failed' || outcome.retryableBeforeDispatch !== true) {
+            const reason = 'Autonomous run failed. Check the run, possible side effects and usage before resuming.';
+            state.lastError = reason;
+            try {
+              // The store observer disarms this epoch as part of the update.
+              this.#store.update({
+                sessionId: ref.sessionId, goalId: ref.goalId, expectedRevision: after.revision,
+                action: { kind: 'blocked', reason },
+              });
+            } catch (error) {
+              this.#fail(state, reason + ' Could not save the blocker: ' + messageOf(error));
+            }
+            return;
+          }
           state.failureStreak += 1;
           if (state.failureStreak > this.#maxFailureRetries) {
             this.#fail(state, 'Continuation run ' + outcome.status + ' too many times' +
