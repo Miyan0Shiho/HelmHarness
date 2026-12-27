@@ -5,7 +5,7 @@ import { afterEach, test } from 'node:test';
 import { ToolInputError } from '@helmharness/runtime';
 import { createLocalTools } from '../src/tools/local-tools.ts';
 import {
-  assertDead, callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, waitUntil, waitUntilDead,
+  assertDead, callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, startBackgroundSleep, waitUntil, waitUntilDead,
 } from './tool-harness.ts';
 
 afterEach(() => cleanupTestWorkspaces());
@@ -156,7 +156,7 @@ test('task_stop terminates the whole process group', async () => {
   const registry = createLocalTools({ workspace, taskGraceMs: 300 });
   try {
     const started = await callTool(registry, 'task_start', {
-      command: 'sleep 30 & echo $!; wait',
+      command: startBackgroundSleep() + '; wait',
     });
     const taskId = taskIdFrom(started.content);
     const found = await waitUntil(async () => {
@@ -167,6 +167,7 @@ test('task_stop terminates the whole process group', async () => {
     const page = await callTool(registry, 'task_read', { taskId, offset: 0, limit: 4096 });
     const backgroundPid = Number((/\n\s*(\d+)\s*$/u.exec(page.content) ?? [])[1]);
     assert.ok(backgroundPid > 0, page.content);
+    assert.doesNotThrow(() => process.kill(backgroundPid, 0));
     const stopped = await callTool(registry, 'task_stop', { taskId });
     assert.match(stopped.content, /\[stopped\]/);
     assertDead(await waitUntilDead(backgroundPid), 'the background child should be dead');

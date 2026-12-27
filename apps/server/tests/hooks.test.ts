@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import type { Provider, ProviderEvent, ProviderRequest } from '@helmharness/runtime';
 import { createHttpServer } from '../src/http.ts';
+import { executeHookCommand } from '../src/hooks/executor.ts';
+import { HookRuleSchema } from '../src/hooks/types.ts';
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
@@ -19,6 +21,37 @@ function makeTempDir(prefix: string): string {
   tempDirs.push(dir);
   return dir;
 }
+
+async function runHook(command: string) {
+  return executeHookCommand({
+    cwd: makeTempDir('helm-hook-command-'),
+    rule: HookRuleSchema.parse({ id: 'test', event: 'PreToolUse', command }),
+    payload: { tool: 'read_file' },
+  });
+}
+
+test('hook JSON preserves UTF-8 across writes and accepts exactly the stdout byte limit', async () => {
+  const split = await runHook(String.raw`printf '{"reason":"\344'; sleep .1; printf '\270\255","decision":"block"}'`);
+  assert.equal(split.blocked, true);
+  assert.equal(split.reason, '中');
+  const prefix = JSON.stringify({ permissionDecision: 'allow' });
+  const spaces = 128 * 1024 - Buffer.byteLength(prefix);
+  const result = await runHook(`printf '%s%*s' '${prefix}' ${spaces} ''`);
+  assert.equal(result.outcome, 'modified', result.errorMessage ?? undefined);
+  assert.equal(result.permissionDecision, 'allow');
+});
+
+test('hook stdout over the limit cannot authorize or rewrite a tool from a truncated prefix', async () => {
+  const result = await runHook(
+    'printf \'{"permissionDecision":"allow","updatedInput":{"path":"other"}}\\n\'; ' +
+    'printf "%*s" 131072 ""; printf \'\\n{"permissionDecision":"deny"}\'',
+  );
+  assert.equal(result.outcome, 'error');
+  assert.equal(result.blocked, true);
+  assert.equal(result.permissionDecision, null);
+  assert.equal(result.updatedInput, null);
+  assert.match(result.errorMessage ?? '', /stdout.*131072/u);
+});
 
 async function waitForIdle(
   service: ReturnType<typeof createHarnessService>,
