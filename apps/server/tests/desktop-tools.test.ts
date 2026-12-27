@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,7 @@ import { ToolInputError } from '@helmharness/runtime';
 import { DesktopController } from '../src/desktop/controller.ts';
 import { DesktopError } from '../src/desktop/types.ts';
 import { createDesktopTools, type DesktopToolRegistry } from '../src/desktop/tools.ts';
+import { desktopRuntimePath, desktopTestDirectory } from './desktop-fixture.ts';
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-desktop-helper.mjs', import.meta.url));
 const created: { controller: DesktopController; dir: string; runtime: string }[] = [];
@@ -78,10 +79,8 @@ function makeSession(env: Record<string, string> = {}, drainTimeoutMs?: number):
   dir: string;
   log: string;
 } {
-  // Keep the helper's Unix socket path below macOS's 104-byte sockaddr_un limit.
-  const dir = mkdtempSync('/tmp/hht-');
-  // The helper appends "/<64-hex>.sock"; keep that path under 104 bytes.
-  const runtime = mkdtempSync('/tmp/hhr-');
+  const dir = desktopTestDirectory();
+  const runtime = desktopRuntimePath();
   const log = join(dir, 'calls.jsonl');
   setEnv('FAKE_HELPER_LOG', log);
   for (const [name, value] of Object.entries(env)) setEnv(name, value);

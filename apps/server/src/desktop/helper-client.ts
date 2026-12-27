@@ -14,6 +14,7 @@ import { userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { JsonObject, JsonValue } from '@helmharness/runtime';
+import { windowsPrivateLeaf } from '../private-path.ts';
 import { DesktopError } from './types.ts';
 
 const MAX_HANDSHAKE_BYTES = 16 * 1024;
@@ -99,7 +100,8 @@ export class DesktopHelperConnection {
   readonly #limits: DesktopHelperLimits;
   readonly #info: DesktopHelperInfo;
   readonly #pending = new Map<string, PendingRequest>();
-  #buffer = Buffer.alloc(0);
+  #frameParts: Buffer[] = [];
+  #frameBytes = 0;
   #nextId = 0;
   #tail: Promise<unknown> = Promise.resolve();
   #closed = false;
@@ -111,7 +113,6 @@ export class DesktopHelperConnection {
     this.#socket = socket;
     this.#limits = limits;
     this.#info = info;
-    socket.on('data', (chunk: Buffer) => this.#onData(chunk));
     socket.on('error', error => this.#failAll(new DesktopError('DESKTOP_HELPER_START_FAILED',
       'Desktop helper connection failed: ' + error.message)));
     socket.on('close', () => {
@@ -154,14 +155,26 @@ export class DesktopHelperConnection {
     const runtimeKey = createHash('sha256').update(readFileSync(executablePath)).digest('hex');
     const uid = userInfo().uid;
     const runtimeDirectory = options.runtimeDirectory ?? '/tmp/helmharness-desktop-' + String(uid);
-    ensureRuntimeDirectory(runtimeDirectory, uid);
-    const ready = await ensureSharedService({
+    // The default helper is macOS-only. A trusted host may explicitly supply
+    // a separate protocol peer on Windows (the test suite uses a fake helper).
+    // Unix 0700 and owner checks stay mandatory for all Unix socket launches.
+    if (process.platform === 'win32') {
+      if (options.executablePath === undefined || options.runtimeDirectory === undefined) {
+        throw new DesktopError('DESKTOP_HELPER_UNAVAILABLE', 'The native desktop helper requires macOS.');
+      }
+      try {
+        windowsPrivateLeaf(runtimeDirectory, 'directory', existsSync(runtimeDirectory) ? 'verify' : 'create');
+      } catch {
+        throw new DesktopError('DESKTOP_HELPER_START_FAILED', 'Desktop helper runtime directory is not private.');
+      }
+    } else {
+      ensureRuntimeDirectory(runtimeDirectory, uid);
+    }
+    const launch = {
       executablePath, executableArgs: options.executableArgs ?? [], runtimeKey, runtimeDirectory, connectTimeoutMs,
-    });
-    const socket = await connectWithRetry({
-      executablePath, executableArgs: options.executableArgs ?? [], runtimeKey, runtimeDirectory,
-      connectTimeoutMs, stderr: ready.stderr,
-    });
+    };
+    const ready = await ensureSharedService(launch);
+    const socket = await connectWithRetry({ ...launch, stderr: ready.stderr });
     const info = { executablePath, runtimeKey, runtimeDirectory, serverPid: ready.pid, serverInstanceId: ready.instanceId };
     const connection = new DesktopHelperConnection(socket, limits, info);
     connection.#launcherStderr = ready.stderr;
@@ -330,24 +343,25 @@ export class DesktopHelperConnection {
     if (ready.type !== 'ready' || ready.protocol !== 1 || ready.runtimeKey !== runtimeKey) {
       throw new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper handshake did not confirm this runtime identity.');
     }
+    this.#socket.on('data', (chunk: Buffer) => this.#onData(chunk));
   }
 
   #readHandshakeLine(timeoutMs: number): Promise<string> {
     return new Promise<string>((resolve, reject) => {
-      let buffer = '';
+      const parts: Buffer[] = [];
+      let bytes = 0;
       const timer = setTimeout(() => finish(new DesktopError('DESKTOP_TIMEOUT',
         'Desktop helper did not answer its handshake within ' + String(timeoutMs) + ' ms.')), timeoutMs);
       const onData = (chunk: Buffer) => {
-        buffer += chunk.toString('utf8');
-        if (buffer.length > MAX_HANDSHAKE_BYTES) {
+        const newline = chunk.indexOf(10);
+        const part = newline === -1 ? chunk : chunk.subarray(0, newline);
+        bytes += part.length;
+        if (bytes > MAX_HANDSHAKE_BYTES) {
           finish(new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper handshake exceeded its byte limit.'));
           return;
         }
-        const newline = buffer.indexOf('\n');
-        if (newline !== -1) {
-          const line = buffer.slice(0, newline);
-          finish(null, line);
-        }
+        parts.push(part);
+        if (newline !== -1) finish(null, Buffer.concat(parts, bytes).toString('utf8'));
       };
       const onClose = () => finish(new DesktopError('DESKTOP_HELPER_START_FAILED',
         'Desktop helper closed during its handshake.' + this.diagnosticsSuffix()));
@@ -444,12 +458,27 @@ export class DesktopHelperConnection {
   }
 
   #onData(chunk: Buffer): void {
-    this.#buffer = Buffer.concat([this.#buffer, chunk]);
-    for (;;) {
-      const newline = this.#buffer.indexOf(10);
-      if (newline === -1) break;
-      const line = this.#buffer.subarray(0, newline).toString('utf8');
-      this.#buffer = this.#buffer.subarray(newline + 1);
+    // Bound each complete line *before* decoding it. Checking the remainder
+    // after dispatch missed oversized frames whose LF arrived in this chunk.
+    // Concatenate once per frame, not once per fragment of a large screenshot.
+    let offset = 0;
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf(10, offset);
+      const part = chunk.subarray(offset, newline < 0 ? chunk.length : newline);
+      this.#frameBytes += part.length;
+      if (this.#frameBytes > this.#limits.maxResponseBytes) {
+        this.#frameParts = [];
+        this.#closed = true;
+        this.#failAll(new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper reply exceeded the configured byte limit.'));
+        this.#socket.destroy();
+        return;
+      }
+      this.#frameParts.push(part);
+      if (newline < 0) return;
+      const line = Buffer.concat(this.#frameParts, this.#frameBytes).toString('utf8');
+      this.#frameParts = [];
+      this.#frameBytes = 0;
+      offset = newline + 1;
       if (line === '') continue;
       let value: JsonValue;
       try {
@@ -480,10 +509,6 @@ export class DesktopHelperConnection {
         this.#settleNative(pending, new DesktopError('DESKTOP_PROTOCOL',
           'Desktop helper reply contained neither result nor error.', { method: pending.method }));
       }
-    }
-    if (this.#buffer.length > this.#limits.maxResponseBytes) {
-      this.#failAll(new DesktopError('DESKTOP_PROTOCOL', 'Desktop helper reply exceeded the configured byte limit.'));
-      this.#socket.destroy();
     }
   }
 
@@ -554,6 +579,12 @@ interface LaunchReady {
   readonly stderr: string;
 }
 
+function ipcAddress(options: { runtimeDirectory: string; runtimeKey: string }): string {
+  if (process.platform !== 'win32') return join(options.runtimeDirectory, options.runtimeKey + '.sock');
+  const id = createHash('sha256').update(options.runtimeDirectory).update('\0').update(options.runtimeKey).digest('hex');
+  return '\\\\.\\pipe\\helmharness-desktop-' + id;
+}
+
 function ensureSharedService(options: {
   readonly executablePath: string;
   readonly executableArgs: readonly string[];
@@ -565,7 +596,8 @@ function ensureSharedService(options: {
     const args = [...options.executableArgs, '--ensure-shared', '--runtime-key', options.runtimeKey,
       '--runtime-directory', options.runtimeDirectory,
       '--startup-timeout-ms', String(options.connectTimeoutMs)];
-    const child = spawn(options.executablePath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    if (process.platform === 'win32') args.push('--pipe', ipcAddress(options));
+    const child = spawn(options.executablePath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
@@ -582,7 +614,7 @@ function ensureSharedService(options: {
       reject(new DesktopError('DESKTOP_HELPER_START_FAILED',
         'Cannot start the desktop helper launcher: ' + error.message, { executablePath: options.executablePath }));
     });
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       const line = stdout.split('\n').map(value => value.trim()).filter(value => value !== '').at(-1);
       if (line === undefined) {
@@ -624,7 +656,7 @@ async function connectWithRetry(options: {
   readonly connectTimeoutMs: number;
   readonly stderr: string;
 }): Promise<Socket> {
-  const socketPath = join(options.runtimeDirectory, options.runtimeKey + '.sock');
+  const socketPath = ipcAddress(options);
   const deadline = Date.now() + options.connectTimeoutMs;
   let lastError: unknown = null;
   while (Date.now() < deadline) {

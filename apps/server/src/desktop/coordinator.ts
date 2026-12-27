@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JsonObject, ToolExecutionContext, ToolResult } from '@helmharness/runtime';
+import { windowsPrivateLeaf } from '../private-path.ts';
 import { DesktopController, type DesktopControllerOptions } from './controller.ts';
 import { DesktopToolRegistry, type DesktopToolGate } from './tools.ts';
 import {
@@ -208,7 +209,14 @@ export class DesktopManager {
     const existing = this.#sessions.get(record.sessionId);
     if (existing !== undefined) return existing;
     const artifactsDir = join(this.#options.artifactsRoot, artifactSegment(record.sessionId));
-    ensurePrivateDirectory(artifactsDir);
+    // No native desktop is available on Windows. Only an explicitly configured
+    // peer can produce screenshots there; protect its artifact directory up front.
+    if (process.platform === 'win32' && this.#options.helper?.executablePath !== undefined) {
+      windowsPrivateLeaf(artifactsDir, 'directory',
+        lstatSync(artifactsDir, { throwIfNoEntry: false }) ? 'verify' : 'create');
+    } else {
+      ensurePrivateDirectory(artifactsDir);
+    }
     const controller = new DesktopController({
       sessionId: record.sessionId,
       workspace: record.cwd ?? this.#options.defaultWorkspace,

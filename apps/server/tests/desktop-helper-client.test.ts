@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { DesktopError } from '../src/desktop/types.ts';
 import { DesktopHelperConnection, type DesktopHelperConnectOptions } from '../src/desktop/helper-client.ts';
+import { desktopRuntimePath } from './desktop-fixture.ts';
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-desktop-helper.mjs', import.meta.url));
 const directories: string[] = [];
@@ -18,8 +19,7 @@ function setEnv(name: string, value: string): void {
 }
 
 function tempDir(): string {
-  // Keep the Unix socket path below macOS's 104-byte sockaddr_un limit.
-  const path = mkdtempSync('/tmp/hhc-');
+  const path = desktopRuntimePath();
   directories.push(path);
   return path;
 }
@@ -44,6 +44,13 @@ afterEach(async () => {
   saved.clear();
 });
 
+test('an unprotected runtime directory is rejected before the helper starts', async () => {
+  const directory = tempDir();
+  if (process.platform === 'win32') mkdirSync(directory);
+  else chmodSync(directory, 0o755);
+  await assert.rejects(DesktopHelperConnection.connect(options(directory)), { code: 'DESKTOP_HELPER_START_FAILED' });
+});
+
 test('connects over the launch/socket protocol and exposes read-only capabilities', async () => {
   const directory = tempDir();
   const log = join(directory, 'calls.jsonl');
@@ -63,6 +70,19 @@ test('connects over the launch/socket protocol and exposes read-only capabilitie
   assert.equal(existsSync(log), true);
   const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { method: string });
   assert.deepEqual(calls.map(call => call.method), ['getCapabilities', 'listApps']);
+});
+
+test('response byte limits apply to a complete frame and fragmented UTF-8 before dispatching the next request', async () => {
+  const directory = tempDir();
+  const connection = await DesktopHelperConnection.connect({ ...options(directory), limits: { maxResponseBytes: 256 } });
+  connections.push(connection);
+  const exact = '🌏'.repeat(58) + 'x';
+  assert.equal(Buffer.byteLength(JSON.stringify({ id: 'd1', result: exact })), 256);
+  assert.equal(await connection.request('fixturePayload', { text: exact, split: true }), exact);
+  const rejected = assert.rejects(connection.request('fixturePayload', { text: exact + 'x' }), { code: 'DESKTOP_PROTOCOL' });
+  const queued = assert.rejects(connection.request('listApps', {}), { code: 'DESKTOP_CLOSED' });
+  await Promise.all([rejected, queued]);
+  assert.equal(connection.closed, true);
 });
 
 test('cancellation sends a cancel frame and reports a partial-or-unknown outcome', async () => {
