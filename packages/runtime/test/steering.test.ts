@@ -81,3 +81,53 @@ it.each(['write', 'run_code'])('skips stale approval when steering during prepar
     await runtime.close();
   }
 });
+
+// A committed tool.started is the intent to execute, not the external effect.
+// Stop or steering can arrive before the asynchronous journal call returns.
+it.each([
+  ['write', 'steer'], ['write', 'stop'], ['run_code', 'steer'], ['run_code', 'stop'], ['run_code', 'child-abort'],
+] as const)('rechecks %s after persisting intent when interrupted by %s', async (entry, action) => {
+  const store = new MemoryStore();
+  const provider = new ScriptedProvider();
+  const tools = new ScriptedTools();
+  const child = new AbortController();
+  const persisted = deferred<void>();
+  const resume = deferred<void>();
+  const append = store.appendEvent.bind(store);
+  store.appendEvent = async event => {
+    const stored = await append(event);
+    if ((event.type === 'tool.started' || event.type === 'tool.subcall.started') && event.toolName === 'write') {
+      persisted.resolve();
+      await resume.promise;
+    }
+    return stored;
+  };
+  tools.add('write', { requiresApproval: true, run: () => ({ content: 'written', isError: false }) });
+  tools.add('run_code', { run: (_, ctx) => ctx.invokeTool!('write', {}, { signal: child.signal }) });
+  provider.enqueueEvents(toolEvents([toolCall('old', entry, {})]));
+  provider.enqueueEvents(textEvents('no writes'));
+  const runtime = createRuntime({ store, provider, tools });
+  runtime.subscribe(({ event }) => {
+    if (event.type === 'approval.requested') void runtime.resolveApproval({ approvalId: event.approvalId, decision: 'approve' });
+  });
+  try {
+    const run = await runtime.submit({ sessionId: 's', requestId: 'start', text: 'write' });
+    await persisted.promise;
+    if (action === 'stop') void runtime.cancel(run.runId);
+    if (action === 'steer') await runtime.steer({ sessionId: 's', runId: run.runId, requestId: 'fix', text: 'Do not write' });
+    if (action === 'child-abort') child.abort();
+    resume.resolve();
+    expect((await run.done).status).toBe(action === 'stop' ? 'cancelled' : 'completed');
+    expect(store.eventsOfType('approval.resolved').map(e => e.decision)).toEqual(['approved']);
+    expect(tools.trace).not.toContain('execute:write');
+    const receipts = entry === 'write' ? store.eventsOfType('tool.finished') : store.eventsOfType('tool.subcall.finished');
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]?.message).toMatchObject({ isError: true, content: expect.stringMatching(/before (start|execution)/) });
+    if (action === 'steer') {
+      expect(provider.requests[1]?.messages.at(-1)).toMatchObject({ role: 'user', content: 'Do not write' });
+    }
+  } finally {
+    resume.resolve();
+    await runtime.close();
+  }
+});

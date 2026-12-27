@@ -86,6 +86,37 @@ const conversation: HistoryMessage[] = [
 ];
 
 describe('context compaction', () => {
+  it('ignores a non-adjacent usage conflict when calibrating the next prompt', async () => {
+    const { runtime, provider } = setup({ systemPrompt: 's', contextWindowTokens: 1000, reservedOutputTokens: 260,
+      contextSafetyMarginTokens: 40, calibrateInputTokens: true,
+      compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 1 } });
+    const usage = { promptTokens: 640, completionTokens: 5, totalTokens: 645 };
+    provider.enqueueEvents([
+      { type: 'usage', usage: { ...usage, cachedPromptTokens: 10 } },
+      { type: 'usage', usage },
+      { type: 'usage', usage: { ...usage, cachedPromptTokens: 20 } },
+      ...textEvents('done'),
+    ]);
+    provider.enqueueEvents(textEvents('end'));
+    for (const [requestId, text] of [['a', 'A'.repeat(1600)], ['b', 'B'.repeat(360)]] as const) {
+      const result = await (await runtime.submit({ sessionId: 'cal', requestId, text })).done;
+      expect(result.status).toBe('completed');
+    }
+    expect(provider.requests).toHaveLength(2);
+    expect(provider.requests.at(-1)?.messages.at(-1)?.content).toBe('B'.repeat(360));
+  });
+
+  it('rejects a summary with trailing provider output after the terminal turn', async () => {
+    const { runtime, provider, store } = setup();
+    store.seed('s', conversation);
+    provider.enqueueEvents([...textEvents('BLUE-WHALE'), { type: 'content', delta: 'late' }]);
+    const result = await (await runtime.compact({ sessionId: 's', requestId: 'c' })).done;
+    expect(result).toMatchObject({ status: 'failed', error: { code: 'provider_protocol' } });
+    expect(store.checkpointOf('s')).toBeNull();
+    expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
+    expect(provider.requests).toHaveLength(1);
+  });
+
   it.each([true, false])('applies measured pressure before sending the second request (calibration %s)', async enabled => {
     const { runtime, provider } = setup({ systemPrompt: 's', contextWindowTokens: 1000, reservedOutputTokens: 260,
       contextSafetyMarginTokens: 40, calibrateInputTokens: enabled,

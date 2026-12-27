@@ -55,13 +55,14 @@ export function providerMemoryModel(provider: Provider, model: string, diagnosti
       for await (const event of observeModel(diagnostics, scope, provider, {
         model, instructions: request.system, messages: [{ role: 'user', content: request.user }], tools: [],
       }, request.signal)) {
+        if (turns > 0) throw new MemoryError('MODEL_INCOMPLETE', 'Memory received output after a final message.');
         if (event.type !== 'turn') continue;
         turns += 1;
         if (event.message.finishReason === 'stop' && event.message.toolCalls.length === 0) text = event.message.content;
       }
       if (request.signal.aborted) throw new MemoryError('ABORTED', 'Memory model call was cancelled.');
       if (turns === 0) throw new MemoryError('MODEL_NO_TURN', 'The provider ended without a final message.');
-      if (text === null || turns !== 1) throw new MemoryError('MODEL_INCOMPLETE', 'Memory requires one complete tool-free answer.');
+      if (text === null) throw new MemoryError('MODEL_INCOMPLETE', 'Memory requires one complete tool-free answer.');
       return text;
     },
   };

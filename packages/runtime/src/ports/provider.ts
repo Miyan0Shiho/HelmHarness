@@ -47,8 +47,9 @@ export interface ProviderRequest {
 /**
  * Streaming events. The adapter owns SSE parsing and aggregation, and MUST
  * emit exactly one terminal `turn` event carrying the complete assistant
- * message and tool calls. Deltas are persisted by the Runtime before they are
- * published to subscribers.
+ * message and tool calls. Usage frames, including those following a wire
+ * finish_reason, must precede this terminal event. Deltas are persisted by
+ * the Runtime before they are published to subscribers.
  */
 export type ProviderEvent =
   | { readonly type: 'content'; readonly delta: string }
