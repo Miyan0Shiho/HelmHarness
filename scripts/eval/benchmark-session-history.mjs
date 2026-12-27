@@ -15,11 +15,14 @@ const { values } = parseArgs({ options: {
   runs: { type: 'string', default: '160' },
   pairs: { type: 'string', default: '8' },
   deltas: { type: 'string', default: '12' },
+  branches: { type: 'string', default: '0' },
 } });
 assert.ok(values.base, 'Pass --base=<trusted local checkout with built dependencies>');
 const runs = Number(values.runs);
 const pairs = Number(values.pairs);
 const deltas = Number(values.deltas);
+const branches = Number(values.branches);
+assert.ok(Number.isInteger(branches) && branches >= 0 && branches <= 2000);
 assert.ok(Number.isInteger(runs) && runs >= 2 && runs <= 1000);
 assert.ok(Number.isInteger(pairs) && pairs >= 2 && pairs <= 32 && pairs % 2 === 0);
 assert.ok(Number.isInteger(deltas) && deltas >= 0 && deltas <= 100);
@@ -94,7 +97,32 @@ async function measure({ SqliteStore }) {
       assert.equal(snapshot.activeRun, null);
       assert.deepEqual(snapshot.messages, expected);
     }
-    return { appendMs, shortMs, fullMs };
+    if (!branches) return { appendMs, shortMs, fullMs };
+    await store.createSession({ sessionId: 'unrelated', cwd: dir });
+    for (let i = 0; i < branches; i++) {
+      const sourceSessionId = i === 0 ? 'short' : 'branch-' + Math.floor((i - 1) / 3);
+      await store.forkSession({ sourceSessionId, sessionId: 'branch-' + i, messageCount: 0 });
+    }
+    const timings = [];
+    const leaf = 'branch-' + (branches - 1);
+    for (let i = 0; i < 5; i++) {
+      const begin = performance.now();
+      const family = await store.listSessionBranches(leaf);
+      timings.push(performance.now() - begin);
+      assert.equal(family.length, branches + 3);
+      const members = new Map(family.map(row => [row.sessionId, row]));
+      assert.equal(members.size, family.length);
+      assert.equal(members.get('source').messageCount, history.length);
+      assert.equal(members.get('full').messageCount, history.length);
+      assert.equal(members.get('short').messageCount, 4);
+      assert.deepEqual(family.filter(row => row.isCurrent).map(row => row.sessionId), [leaf]);
+      for (let j = 0; j < branches; j++) {
+        const branch = members.get('branch-' + j);
+        assert.equal(branch.parentSessionId, j === 0 ? 'short' : 'branch-' + Math.floor((j - 1) / 3));
+        assert.equal(branch.messageCount, 0);
+      }
+    }
+    return { appendMs, shortMs, fullMs, familyMs: median(timings) };
   } finally {
     store?.close();
     rmSync(dir, { recursive: true, force: true });
@@ -115,7 +143,7 @@ for (let i = 0; i < pairs; i++) {
   samples.push(sample);
 }
 const summary = {};
-for (const key of ['appendMs', 'shortMs', 'fullMs']) {
+for (const key of Object.keys(samples[0].base)) {
   summary[key] = {
     base: median(samples.map(s => s.base[key])),
     candidate: median(samples.map(s => s.candidate[key])),
@@ -126,6 +154,7 @@ for (const key of ['appendMs', 'shortMs', 'fullMs']) {
 console.log(JSON.stringify({
   node: process.version, platform: process.platform, arch: process.arch,
   base: base.info, candidate: candidate.info,
-  workload: { runs, deltas, events, messages: history.length, pairs, warmupPairs: 1 },
+  workload: { runs, deltas, events, messages: history.length, branches, pairs, warmupPairs: 1 },
+  benchmarkHash: createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),
   summary, samples,
 }, null, 2));

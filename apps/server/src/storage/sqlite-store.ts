@@ -454,82 +454,35 @@ export class SqliteStore implements Store {
   }>> {
     this.#assertOpen();
     const id = parseInput(IdSchema, 'listSessionBranches', sessionId);
-    return this.#readTransaction(() => {
-      const exists = this.#db.prepare<[string], { session_id: string }>(
-        'SELECT session_id FROM sessions WHERE session_id = ?',
-      ).get(id);
-      if (exists === undefined) throw new RuntimeError('INVALID_INPUT', 'Unknown session.');
-
-      // 1. Walk up lineage to find the root ancestor that still exists in `sessions`.
-      let rootId = id;
-      const seenAncestors = new Set<string>([rootId]);
-      while (true) {
-        const parentRow = this.#db.prepare<[string], { source_session_id: string }>(
-          'SELECT source_session_id FROM session_lineage WHERE session_id = ?',
-        ).get(rootId);
-        if (parentRow === undefined || seenAncestors.has(parentRow.source_session_id)) break;
-        const parentSession = this.#db.prepare<[string], { session_id: string }>(
-          'SELECT session_id FROM sessions WHERE session_id = ?',
-        ).get(parentRow.source_session_id);
-        if (parentSession === undefined) break;
-        rootId = parentRow.source_session_id;
-        seenAncestors.add(rootId);
-      }
-
-      // 2. BFS downward from rootId to collect all existing descendants.
-      const visited = new Set<string>([rootId]);
-      const queue: string[] = [rootId];
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        const children = this.#db.prepare<[string], { session_id: string }>(
-          'SELECT l.session_id FROM session_lineage l INNER JOIN sessions s ON s.session_id = l.session_id WHERE l.source_session_id = ? ORDER BY l.created_at ASC',
-        ).all(current);
-        for (const child of children) {
-          if (!visited.has(child.session_id)) {
-            visited.add(child.session_id);
-            queue.push(child.session_id);
-          }
-        }
-      }
-
-      // 3. Hydrate branch metadata for every node in the DAG family.
-      const result: Array<{
-        readonly sessionId: string;
-        readonly title: string | null;
-        readonly cwd: string;
-        readonly createdAt: number;
-        readonly updatedAt: number;
-        readonly parentSessionId: string | null;
-        readonly forkMessageCount: number | null;
-        readonly messageCount: number;
-        readonly isCurrent: boolean;
-      }> = [];
-      for (const nodeId of visited) {
-        const session = this.#db.prepare<[string], SessionRow>(
-          'SELECT session_id, cwd, title, created_at, updated_at, latest_checkpoint_id FROM sessions WHERE session_id = ?',
-        ).get(nodeId);
-        if (session === undefined) continue;
-        const lineage = this.#db.prepare<[string], { source_session_id: string; source_message_count: number }>(
-          'SELECT source_session_id, source_message_count FROM session_lineage WHERE session_id = ?',
-        ).get(nodeId);
-        const msgCount = this.#db.prepare<[string], { count: number }>(
-          'SELECT COUNT(*) AS count FROM messages WHERE session_id = ?',
-        ).get(nodeId)?.count ?? 0;
-        result.push({
-          sessionId: session.session_id,
-          title: session.title,
-          cwd: session.cwd,
-          createdAt: session.created_at,
-          updatedAt: session.updated_at,
-          parentSessionId: lineage?.source_session_id ?? null,
-          forkMessageCount: lineage?.source_message_count ?? null,
-          messageCount: msgCount,
-          isCurrent: session.session_id === id,
-        });
-      }
-      result.sort((a, b) => a.createdAt - b.createdAt);
-      return result;
-    });
+    // Traverse parent and child links in one SQLite snapshot. UNION (not
+    // UNION ALL) visits each ID once, including when an old lineage cycles.
+    // The indexes on both link directions bound the work to this family.
+    const rows = this.#db.prepare<[string], {
+      sessionId: string; title: string | null; cwd: string; createdAt: number; updatedAt: number;
+      parentSessionId: string | null; forkMessageCount: number | null; messageCount: number;
+    }>(`
+      WITH RECURSIVE family(id) AS (
+        SELECT session_id FROM sessions WHERE session_id = ?
+        UNION
+        SELECT l.source_session_id FROM session_lineage l
+        JOIN family f ON f.id = l.session_id
+        JOIN sessions p ON p.session_id = l.source_session_id
+        UNION
+        SELECT l.session_id FROM session_lineage l
+        JOIN family f ON f.id = l.source_session_id
+        JOIN sessions c ON c.session_id = l.session_id
+      )
+      SELECT s.session_id AS sessionId, s.title, s.cwd,
+             s.created_at AS createdAt, s.updated_at AS updatedAt,
+             l.source_session_id AS parentSessionId, l.source_message_count AS forkMessageCount,
+             (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS messageCount
+      FROM family f
+      JOIN sessions s ON s.session_id = f.id
+      LEFT JOIN session_lineage l ON l.session_id = s.session_id
+      ORDER BY s.created_at, s.rowid
+    `).all(id);
+    if (!rows.length) throw new RuntimeError('INVALID_INPUT', 'Unknown session.');
+    return rows.map(row => ({ ...row, isCurrent: row.sessionId === id }));
   }
 
   /** Copy a closed snapshot atomically. Historical events cannot restart effects or carry pending approvals. */

@@ -192,6 +192,7 @@ export function openDatabase(filePath: string): DatabaseHandle {
     migrate(db, filePath);
     // Composite index eliminates full-table delta scans on observability & startup recovery.
     db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_type ON events (session_id, type, seq);');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_lineage_children ON session_lineage (source_session_id, session_id);');
     db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_run ON events (session_id, run_id, seq);');
     db.exec("CREATE INDEX IF NOT EXISTS idx_events_steering ON events (session_id, seq) WHERE type = 'steering.queued';");
     // Additive host metadata, separate from the v2 runtime projections.
