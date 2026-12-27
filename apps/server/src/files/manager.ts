@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, unlinkSync } from 'node:fs';
+import { lstatSync, mkdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { writeAtomicFile } from '../atomic-file.ts';
@@ -63,8 +63,41 @@ export function inferMimeType(name: string, provided?: string): string {
 
 function sanitizeFileName(raw: string): string {
   const base = basename(raw.replaceAll('\\', '/')).replace(/[^\w.\-\u4e00-\u9fff ]+/gu, '_').trim();
-  const trimmed = base.slice(0, 180).replace(/[. ]+$/u, '');
-  return trimmed || 'file.bin';
+  // Keep the UUID prefix and suffix within a portable byte budget even for
+  // CJK names. Discarding a real extension would bypass its format checks.
+  const trimmed = base.replace(/[. ]+$/u, '');
+  const suffix = extname(trimmed);
+  const ext = Buffer.byteLength(suffix) <= 32 ? suffix : '';
+  let remaining = 180 - Buffer.byteLength(ext);
+  let stem = '';
+  for (const letter of trimmed.slice(0, trimmed.length - ext.length)) {
+    remaining -= Buffer.byteLength(letter);
+    if (remaining < 0) break;
+    stem += letter;
+  }
+  return (stem + ext).replace(/[. ]+$/u, '') || 'file.bin';
+}
+
+function decodeUpload(value: string): Buffer {
+  const raw = value.trim().replace(/^data:[^,]*;base64,/iu, '').replace(/[\t\r\n ]/gu, '')
+    .replaceAll('-', '+').replaceAll('_', '/');
+  const tooLarge = (): never => {
+    throw new FileProcessingError('FILE_TOO_LARGE', 'Uploaded file exceeds ' + String(MAX_UPLOAD_BYTES) + ' byte limit.', 413);
+  };
+  if (raw.length > Math.ceil(MAX_UPLOAD_BYTES / 3) * 4) tooLarge();
+  const data = Buffer.from(raw, 'base64');
+  if (data.length > MAX_UPLOAD_BYTES) tooLarge();
+  // Buffer.from silently ignores non-alphabet bytes and malformed padding.
+  const canonical = data.toString('base64');
+  if (raw !== canonical && raw !== canonical.replaceAll('=', '')) {
+    throw new FileProcessingError('FILE_CORRUPTED', 'Invalid base64 attachment encoding.', 422);
+  }
+  return data;
+}
+
+function sameFile(before: BigIntStats, after: BigIntStats): boolean {
+  return before.dev === after.dev && before.ino === after.ino && before.size === after.size &&
+    before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
 }
 
 /** Magic-byte sanity check so malformed binary uploads are caught immediately. */
@@ -123,6 +156,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   readonly #protectedPaths: readonly string[];
   readonly #workerOptions: WorkerCallOptions;
   readonly #deleted = new Set<string>();
+  readonly #shutdown = new AbortController();
   readonly #previews = new Map<string, Set<AbortController>>();
 
   constructor(options: {
@@ -150,7 +184,9 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   #mergeWorkerOptions(extra?: WorkerCallOptions, workspace?: string): WorkerCallOptions {
-    return { ...this.#workerOptions, ...extra, ...(workspace ? { workspace } : {}) };
+    const options = { ...this.#workerOptions, ...extra };
+    const signal = options.signal ? AbortSignal.any([options.signal, this.#shutdown.signal]) : this.#shutdown.signal;
+    return { ...options, signal, ...(workspace ? { workspace } : {}) };
   }
 
   async probeDependencies(options?: WorkerCallOptions): Promise<DependencyProbe> {
@@ -222,6 +258,9 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   #assertActive(sessionId: string): void {
+    if (this.#shutdown.signal.aborted) {
+      throw new FileProcessingError('FILES_CLOSED', 'File processing is closed.', 503);
+    }
     if (this.#deleted.has(sessionId)) {
       throw new FileProcessingError('SESSION_NOT_FOUND', 'This session no longer exists.', 404);
     }
@@ -237,6 +276,8 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }): Promise<SessionFileRecord[]> {
     const guard = this.#guard(input.cwd);
     const created: SessionFileRecord[] = [];
+    const uploads = new Map<string, Buffer>();
+    const references = new Map<string, BigIntStats>();
 
     for (const item of input.items) {
       this.#assertActive(input.sessionId);
@@ -249,11 +290,12 @@ export class FileArtifactManager implements FileArtifactManagementApi {
           throw new FileProcessingError('PATH_FORBIDDEN', err instanceof Error ? err.message : 'Workspace path is not allowed.', 403);
         }
         const relative = guard.relativePath(canonical);
+        const snapshot = contentFile(canonical, MAX_UPLOAD_BYTES);
         const opened = openContent(() => this.#paths.reference(input.cwd, canonical, relative), MAX_UPLOAD_BYTES);
         const data = await buffer(opened.stream);
         this.#assertActive(input.sessionId);
         if (data.length !== opened.size) throw new FileProcessingError('FILE_CHANGED', 'Reference changed while reading.', 409);
-        contentFile(this.#paths.reference(input.cwd, canonical, relative), MAX_UPLOAD_BYTES);
+        references.set(fileId, snapshot);
         const name = basename(canonical);
         const format = inferFormatFromName(name);
         validateMagicBytes(format, data);
@@ -270,23 +312,17 @@ export class FileArtifactManager implements FileArtifactManagementApi {
           sha256: createHash('sha256').update(data).digest('hex'),
           createdAt: Date.now(),
         };
-        this.#store.insertFile(record);
         created.push(record);
         continue;
       }
 
-      const rawBase64 = item.dataBase64.replace(/^data:[^;]+;base64,/u, '').trim();
-      const data = Buffer.from(rawBase64, 'base64');
-      if (data.byteLength > MAX_UPLOAD_BYTES) {
-        throw new FileProcessingError('FILE_TOO_LARGE', `Uploaded file exceeds ${String(MAX_UPLOAD_BYTES)} byte limit.`, 413);
-      }
+      const data = decodeUpload(item.dataBase64);
       const safeName = sanitizeFileName(item.name);
       const format = inferFormatFromName(safeName);
       validateMagicBytes(format, data);
 
-      const sessionDir = this.#paths.managed('upload', input.sessionId, input.sessionId, true);
-      const storedPath = join(sessionDir, `${fileId}-${safeName}`);
-      writeAtomicFile(storedPath, data, { validateCurrent: () => { this.#paths.managed('upload', input.sessionId, input.sessionId); } });
+      const storedPath = join(this.#dataDir, 'uploads', input.sessionId, `${fileId}-${safeName}`);
+      uploads.set(fileId, data);
 
       const record: SessionFileRecord = {
         fileId,
@@ -301,11 +337,49 @@ export class FileArtifactManager implements FileArtifactManagementApi {
         sha256: createHash('sha256').update(data).digest('hex'),
         createdAt: Date.now(),
       };
-      this.#store.insertFile(record);
       created.push(record);
     }
 
-    return created;
+    // All asynchronous reads and input validation finish before publication.
+    // No competing JS request can observe a partially inserted batch.
+    this.#assertActive(input.sessionId);
+    const published = new Map<SessionFileRecord, BigIntStats>();
+    try {
+      if (uploads.size) this.#paths.managed('upload', input.sessionId, input.sessionId, true);
+      for (const record of created) {
+        const data = uploads.get(record.fileId);
+        if (data === undefined) continue;
+        const validateCurrent = (): void => {
+          if (lstatSync(this.#paths.upload(record), { throwIfNoEntry: false })) {
+            throw new FileProcessingError('FILE_CHANGED', 'An attachment destination already exists.', 409);
+          }
+        };
+        validateCurrent();
+        writeAtomicFile(record.storedPath, data, { validateCurrent });
+        published.set(record, contentFile(record.storedPath));
+      }
+      for (const record of created) {
+        const prior = references.get(record.fileId) ?? published.get(record);
+        if (!prior || !sameFile(prior, contentFile(this.#paths.file(input.cwd, record), MAX_UPLOAD_BYTES))) {
+          throw new FileProcessingError('FILE_CHANGED', 'Attachment changed while validating the batch.', 409);
+        }
+      }
+      this.#store.insertFiles(created);
+      return created;
+    } catch (error) {
+      let incomplete = false;
+      for (const [record, prior] of published) {
+        try {
+          const path = this.#paths.upload(record);
+          if (sameFile(prior, contentFile(path))) unlinkSync(path);
+          else incomplete = true;
+        } catch { incomplete = true; }
+      }
+      if (incomplete) {
+        throw new FileProcessingError('UPLOAD_CLEANUP_FAILED', 'Could not safely remove all failed upload copies.', 500);
+      }
+      throw error;
+    }
   }
 
   /** Resolve a target that may be either an uploaded `fileId` or a workspace-relative `path`. */
@@ -621,7 +695,8 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   close(): void {
-    for (const pending of this.#previews.values()) for (const preview of pending) preview.abort();
+    if (this.#shutdown.signal.aborted) return;
+    this.#shutdown.abort();
     this.#store.close();
   }
 }
