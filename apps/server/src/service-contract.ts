@@ -231,8 +231,8 @@ export interface HarnessService {
     };
     readonly removeRuleId?: string;
   }): Promise<SessionPermissionPolicy>;
-  submit(input: SubmitInput & { readonly attachments?: readonly string[] }): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
-  steer(input: { readonly sessionId: string; readonly runId: string; readonly requestId: string; readonly text: string }): Promise<{ readonly runId: string; readonly duplicate: boolean }>;
+  submit(input: SubmitInput & { readonly attachments?: readonly string[]; readonly skills?: readonly string[] }): Promise<{ readonly run: RunRecord; readonly duplicate: boolean }>;
+  steer(input: { readonly sessionId: string; readonly runId: string; readonly requestId: string; readonly text: string; readonly skills?: readonly string[] }): Promise<{ readonly runId: string; readonly duplicate: boolean }>;
   forkSession(input: { readonly sessionId: string; readonly title?: string; readonly messageCount?: number; readonly worktree?: boolean }): Promise<SessionRecord>;
   listBranches(input: { readonly sessionId: string }): Promise<readonly SessionBranchNode[]>;
   rewindSession(input: RewindSessionInput): Promise<RewindSessionResult>;

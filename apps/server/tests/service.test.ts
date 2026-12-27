@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createRuntime, ReadIndex, type EvidenceSource, estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens, isJsonObject,
   type AssistantMessage, type Provider, type ProviderEvent, type ProviderRequest, type ToolCall } from '@helmharness/runtime';
 import { SettingsStore } from '../src/settings.ts';
+import { createHttpServer } from '../src/http.ts';
 import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
 import type { HarnessService, SessionView } from '../src/service-contract.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
@@ -75,6 +76,50 @@ function fileCall(id: string, name: string, path: string): ToolCall {
   const args = name === 'write_file' ? { path, content: 'saved' } : { path };
   return { id, name, argumentsJson: JSON.stringify(args) };
 }
+
+test('HTTP publishes a skill selection only for a new accepted prompt or correction', async () => {
+  const f = await fixture();
+  const app = createHttpServer({ service: f.service });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    for (const name of ['alpha', 'beta', 'other']) {
+      const dir = join(f.directory, '.agents', 'skills', name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'SKILL.md'), '---\nname: ' + name + '\ndescription: test skill\n---\nINSTRUCTION_' + name);
+    }
+    const { sessionId } = await f.service.createSession({});
+    const active = async () => (await f.service.getInstructions({ sessionId })).activatedSkills.map(s => s.name);
+    const post = (requestId: string, skills: string[], options: { runId?: string; attachments?: string[] } = {}) =>
+      app.inject({ method: 'POST', url: '/api/sessions/' + sessionId + (options.runId ? '/steer' : '/messages'),
+        payload: { requestId, text: 'hello', skills, ...options } });
+    assert.equal((await post('bad-file', ['alpha'], { attachments: ['missing'] })).statusCode, 409);
+    assert.deepEqual(await active(), []);
+    assert.equal((await post('bad-skill', ['alpha', 'missing'])).statusCode, 400);
+    assert.deepEqual(await active(), []);
+    f.provider.steps.push(async function* (request, signal) {
+      await gate;
+      yield* response('first')(request, signal);
+    }, response('second'));
+    const first = await post('original', ['alpha', 'alpha']);
+    assert.equal(first.statusCode, 200, first.body);
+    const { run } = first.json<{ run: { runId: string } }>();
+    await until(f.service, sessionId, () => f.provider.requests.length === 1, 5000);
+    assert.match(f.provider.requests[0]!.instructions, /INSTRUCTION_alpha/u);
+    assert.equal((await post('busy', ['other'])).statusCode, 409);
+    assert.equal((await post('original', ['other'])).json().duplicate, true);
+    assert.equal((await post('late', ['other'], { runId: 'old' })).statusCode, 409);
+    assert.deepEqual(await active(), ['alpha']);
+    assert.equal((await post('fix', ['beta'], { runId: run.runId })).statusCode, 200);
+    assert.equal((await post('fix', ['other'], { runId: run.runId })).json().duplicate, true);
+    assert.deepEqual(await active(), ['alpha', 'beta']);
+    release();
+    await until(f.service, sessionId, view => view.activity.kind === 'idle', 5000);
+    assert.match(f.provider.requests.at(-1)!.instructions, /INSTRUCTION_beta/u);
+    assert.equal((await post('original', ['other'])).json().duplicate, true);
+    assert.deepEqual(await active(), ['alpha', 'beta']);
+  } finally { release(); await app.close(); await f.close(); }
+});
 
 async function pendingWrite() {
   const f = await fixture();

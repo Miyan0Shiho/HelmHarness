@@ -51,6 +51,7 @@ import {
 
 interface RuntimeEntry {
   readonly runtime: AgentRuntime;
+  readonly skills: SkillLibrary;
   readonly revision: number;
   readonly unsubscribe: () => void;
   compaction: CompactionHandle | null;
@@ -488,6 +489,21 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     });
   }
 
+  function stageSkills(id: string, library: SkillLibrary, names?: readonly string[]): (() => void) | undefined {
+    if (!names?.length) return;
+    try {
+      const publish = library.prepareActivation(names);
+      return () => {
+        publish();
+        for (const name of new Set(names)) diagnostics?.record({ sessionId: id }, 'control.changed', e => ({
+          control: 'skill', action: 'activate', skill: e.ref(name),
+        }));
+      };
+    } catch (err) {
+      throw new ServiceFailure('SKILL_ACTIVATE_FAILED', err instanceof Error ? err.message : 'Unable to activate skill.', 400);
+    }
+  }
+
   async function runtimeFor(id: string): Promise<RuntimeEntry> {
     const record = await session(id);
     const existing = entries.get(id);
@@ -561,7 +577,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       toolsRestricted: !!grants || allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
     }));
     const entry: RuntimeEntry = {
-      runtime, revision, compaction: null,
+      runtime, skills: extensions.skills, revision, compaction: null,
       unsubscribe: runtime.subscribe(runtimeRecord => {
         const event = runtimeRecord.event;
         if (event.type === 'message.assistant' && event.message.content.trim() !== '') {
@@ -1033,12 +1049,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           attachments: selected.map(x => ({ id: e.ref(x.id), included: x.included, image: x.image })),
           blocks: blocks.length,
         }));
-        const { attachments: _ignoredAttachments, ...runtimeInput } = input;
+        const { attachments: _ignoredAttachments, skills, ...runtimeInput } = input;
         const handle = await entry.runtime.submit({
           ...runtimeInput,
           text: submitText,
           ...(blocks.length > 0 ? { contentBlocks: blocks } : {}),
-        });
+        }, stageSkills(input.sessionId, entry.skills, skills));
         const run = await store.getRun(handle.runId);
         if (run === null) throw new ServiceFailure('RUN_NOT_FOUND', 'Reserved run was not persisted.', 500);
         if (handle.duplicate) noteBoundary(input.sessionId, 'duplicate');
@@ -1050,7 +1066,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         await session(input.sessionId);
         const entry = entries.get(input.sessionId);
         if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'No active run belongs to this process.', 409);
-        return entry.runtime.steer(input);
+        const { skills, ...correction } = input;
+        return entry.runtime.steer(correction, stageSkills(input.sessionId, entry.skills, skills));
       }));
     },
     async getWorkflow({ sessionId }) {
@@ -1161,18 +1178,20 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         }
         return forkLocked(source, input, branch => inheritRewindMode(input.sessionId, branch.sessionId));
       }));
-      if (input.skills && input.skills.length > 0) {
-        for (const skillName of input.skills) {
-          await service.activateSkill({ sessionId: forked.sessionId, name: skillName });
-        }
-      }
       if (input.newPrompt !== undefined && input.newPrompt.trim() !== '') {
         const submitted = await service.submit({
           sessionId: forked.sessionId,
           requestId: input.requestId ?? randomUUID(),
           text: input.newPrompt,
+          ...(input.skills ? { skills: input.skills } : {}),
         });
         return { session: forked, run: submitted.run };
+      }
+      if (input.skills?.length) {
+        await admitted(() => locked(forked.sessionId, async () => {
+          const ext = await resourcesFor(await session(forked.sessionId));
+          stageSkills(forked.sessionId, ext.skills, input.skills)?.();
+        }));
       }
       return { session: forked };
     },
