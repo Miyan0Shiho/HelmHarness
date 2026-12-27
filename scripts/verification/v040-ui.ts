@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium, type Browser } from 'playwright';
 import type { Provider } from '@helmharness/runtime';
 import { createApplication } from '../../apps/server/src/application.ts';
 
@@ -219,17 +219,28 @@ async function main() {
     workspace,
     webRoot,
     demo: true,
+    environment: {},
+    instructions: {},
+    worktreeRoot: join(tempRoot, 'worktrees'),
     providerFactory: () => controlled.provider,
   });
 
-  const url = await app.listen(0);
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   const checks: Record<string, boolean> = {};
+  let externalAttempts = 0;
 
-  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  let browser: Browser | undefined;
   try {
+    const url = await app.listen(0);
+    const origin = new URL(url).origin;
+    browser = await chromium.launch({ channel: 'chrome', headless: true });
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await context.route('**/*', route => {
+      if (new URL(route.request().url()).origin === origin) return route.continue();
+      externalAttempts++;
+      return route.abort();
+    });
     const page = await context.newPage();
     page.on('console', msg => {
       if (msg.type() === 'error') consoleErrors.push(msg.text());
@@ -522,12 +533,15 @@ async function main() {
     assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join('\n')}`);
     assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join('\n')}`);
     checks.zeroConsoleErrors = true;
+    assert.equal(externalAttempts, 0, 'Unexpected external browser requests');
 
     const evidence = {
       status: 'passed',
       timestamp: new Date().toISOString(),
       checks,
       overflow390: overflow,
+      externalAttempts,
+      chrome: browser.version(),
       consoleErrors,
       pageErrors,
       outDir,
@@ -535,10 +549,11 @@ async function main() {
     writeFileSync(join(outDir, 'evidence.json'), JSON.stringify(evidence, null, 2), 'utf8');
     console.log('v0.4.0 UI verification PASSED:', JSON.stringify(evidence, null, 2));
   } finally {
-    await browser.close();
-    controlled.releaseSlowRun();
-    await app.close();
-    rmSync(tempRoot, { recursive: true, force: true });
+    try { await browser?.close(); } finally {
+      controlled.releaseSlowRun();
+      await app.close();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   }
 }
 
