@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import Fastify from 'fastify';
 import { DesktopManager } from '../src/desktop/coordinator.ts';
 import { registerDesktopRoutes } from '../src/desktop/http.ts';
+import { desktopRuntimePath, desktopTestDirectory } from './desktop-fixture.ts';
 import { isDesktopPermissionsResponse } from '@helmharness/contracts';
 
 test('only an explicit permission POST starts the helper and returns bounded capability metadata', async () => {
-  const dir = mkdtempSync('/tmp/hhp-');
-  const runtime = mkdtempSync('/tmp/hhr-');
+  const dir = desktopTestDirectory();
+  const runtime = desktopRuntimePath();
   const log = join(dir, 'native.jsonl');
   const previous = process.env.FAKE_HELPER_LOG;
   const previousAx = process.env.FAKE_ACCESSIBILITY;

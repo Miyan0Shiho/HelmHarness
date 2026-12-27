@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,6 +8,8 @@ import Fastify from 'fastify';
 import type { JsonObject, PreparedToolCall, ToolExecutionContext, ToolResult } from '@helmharness/runtime';
 import { DesktopManager, type DesktopSessionHandle } from '../src/desktop/coordinator.ts';
 import { registerDesktopRoutes } from '../src/desktop/http.ts';
+import { windowsPrivateLeaf } from '../src/private-path.ts';
+import { desktopRuntimePath, desktopTestDirectory } from './desktop-fixture.ts';
 import {
   isDesktopActionResponse,
   isDesktopManagerView,
@@ -25,9 +27,8 @@ function setEnv(name: string, value: string): void {
 
 function makeManager(env: Record<string, string> = {},
   options: { drainTimeoutMs?: number; leaseWaitMs?: number } = {}): Harness {
-  // Keep the helper's Unix socket path below macOS's 104-byte sockaddr_un limit.
-  const dir = mkdtempSync('/tmp/hhx-');
-  const runtime = mkdtempSync('/tmp/hhr-');
+  const dir = desktopTestDirectory();
+  const runtime = desktopRuntimePath();
   const log = join(dir, 'calls.jsonl');
   setEnv('FAKE_HELPER_LOG', log);
   for (const [name, value] of Object.entries(env)) setEnv(name, value);
@@ -119,10 +120,11 @@ test('session handles stay stable and list/prepare/state never start the helper'
   assert.equal(state.lease, null);
   assert.equal(harness.manager.sessionView('ses_a')?.status, 'idle');
   assert.equal(isDesktopManagerView(state), true);
-  assert.equal(first.artifactsDir.startsWith(join(harness.dir, 'artifacts') + '/'), true);
-  assert.equal(statSync(first.artifactsDir).mode & 0o777, 0o700);
+  assert.equal(dirname(first.artifactsDir), join(harness.dir, 'artifacts'));
+  if (process.platform === 'win32') windowsPrivateLeaf(first.artifactsDir, 'directory', 'verify');
+  else assert.equal(statSync(first.artifactsDir).mode & 0o777, 0o700);
   const escaped = session(harness, '../../escape');
-  assert.equal(escaped.artifactsDir.startsWith(join(harness.dir, 'artifacts') + '/'), true);
+  assert.equal(dirname(escaped.artifactsDir), join(harness.dir, 'artifacts'));
   assert.equal(escaped.artifactsDir.includes('..'), false);
 });
 

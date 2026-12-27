@@ -31,7 +31,8 @@ if (runtimeKey === undefined || runtimeDirectory === undefined) {
   process.stderr.write('fake-helper: --runtime-key and --runtime-directory are required\n');
   process.exit(2);
 }
-const socketPath = join(runtimeDirectory, runtimeKey + '.sock');
+const pipe = option('--pipe');
+const socketPath = pipe ?? join(runtimeDirectory, runtimeKey + '.sock');
 const readyPath = join(runtimeDirectory, runtimeKey + '.ready');
 
 function log(entry) {
@@ -52,7 +53,8 @@ if (mode === '--ensure-shared') {
     process.exit(0);
   }
   const child = spawn(process.execPath, [process.argv[1], '--serve', '--runtime-key', runtimeKey,
-    '--runtime-directory', runtimeDirectory], { detached: true, stdio: 'ignore' });
+    '--runtime-directory', runtimeDirectory, ...(pipe ? ['--pipe', pipe] : [])],
+    { detached: true, stdio: 'ignore', windowsHide: true });
   child.unref();
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
@@ -141,7 +143,7 @@ server.listen(socketPath, () => {
 
 function cleanup() {
   try { unlinkSync(readyPath); } catch {}
-  try { unlinkSync(socketPath); } catch {}
+  if (!pipe) try { unlinkSync(socketPath); } catch {}
   process.exit(0);
 }
 process.on('SIGTERM', cleanup);
@@ -167,6 +169,17 @@ function handle(socket, frame, timers, held, connectionId) {
     return;
   }
   switch (method) {
+    case 'fixturePayload': {
+      const bytes = Buffer.from(JSON.stringify({ id, result: params.text }) + '\n');
+      if (params.split) {
+        const offset = bytes.indexOf(0xf0) + 1;
+        socket.write(bytes.subarray(0, offset));
+        setTimeout(() => socket.write(bytes.subarray(offset)), 20);
+      } else {
+        socket.write(bytes);
+      }
+      return;
+    }
     case 'getCapabilities':
       reply(socket, id, { result: { permissions: { accessibility, screenRecording }, sessionLocked: false } });
       return;
@@ -297,7 +310,7 @@ function readReady() {
 }
 
 async function canConnect(path) {
-  if (!existsSync(path)) return false;
+  if (!pipe && !existsSync(path)) return false;
   return await new Promise(resolve => {
     import('node:net').then(({ Socket }) => {
       const socket = new Socket();
