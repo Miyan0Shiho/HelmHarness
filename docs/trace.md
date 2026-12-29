@@ -88,6 +88,8 @@
 
 `GET /api/sessions/:id/evidence` 查看状态。演示、无本地认证、宿主接管来源的服务不接受 Web 授权。`POST` 同一路径只收 `action`（`grant` 或 `revoke`）、`path`、`expectedVersion` 和 `expectedRevision`。授权时使用工作区完整文本预览的 `relPath` 与 `version`，撤回时使用列表所示路径与 `sha256`，两者都传本次列表的 `revision`。列表过期或预览文件版本不符会返回 409，须刷新后重新核对。鉴权和同源要求沿用本机 API。
 
+授权改变后，全局事件流发出 `evidence.changed`，只包含事件类型、`sessionId` 和 `at`。打开对应会话的窗口收到通知后会收起旧预览及核对结果，重查授权。收到 `settings.changed` 或全局事件流重连也会重查。断线期间可能看见旧界面，实际使用由服务端重新核验。此通知不监听外部编辑器，磁盘上的变化要在刷新或实际读取时检查。
+
 | 状态 | 含义 |
 | --- | --- |
 | `waiting` | 已授权，尚无可核实的完整回执。历史读取失败或扫描超限时也无法确认 |

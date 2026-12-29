@@ -221,12 +221,42 @@ try {
         assert.equal(post.path, path);
         assert.deepEqual(Object.keys(post).sort(), ['action', 'expectedRevision', 'expectedVersion', 'path']);
       }
+      // A second client changes consent while this tab keeps focus. No manual
+      // refresh or new session event may be needed to dismiss a stale result.
+      const otherClient = async (action: 'grant' | 'revoke') => {
+        const headers = { authorization: 'Bearer ' + authToken, 'content-type': 'application/json' };
+        const current = await fetch(endpoint, { headers, redirect: 'error' });
+        assert.equal(current.status, 200);
+        const expectedRevision = (await current.json()).revision;
+        const response = await fetch(endpoint, {
+          method: 'POST', headers, redirect: 'error',
+          body: JSON.stringify({ action, path, expectedRevision, expectedVersion: digest(original) }),
+        });
+        assert.equal(response.status, 200);
+        await response.json();
+      };
+      writeFileSync(target, original);
+      await otherClient('grant');
+      await item.getByText('待完整读取').waitFor();
+      await item.getByRole('button', { name: '核对交接' }).click();
+      await comparison.getByLabel('完整编号', { exact: false }).fill('J83');
+      await comparison.getByLabel('原件的版本列', { exact: false }).fill('3');
+      await comparison.getByLabel('交接内容', { exact: true }).click();
+      await page.getByRole('menuitemradio', { name: 'delivery.txt' }).click();
+      await compare.click();
+      await comparison.getByText(/版本标注相同/).waitFor();
+      await otherClient('revoke');
+      await comparison.waitFor({ state: 'detached' });
+      await panel.getByText('未授权', { exact: true }).waitFor();
+      assert.equal(await item.count(), 0);
+      assert.equal(calls, 3);
       assert.deepEqual(errors, []);
       assert.equal(external, 0);
       console.log(JSON.stringify({
-        status: 'passed', chrome: browser.version(), external, realModelCalls: 0, calls, mutations: posts.length,
+        status: 'passed', chrome: browser.version(), external, realModelCalls: 0, calls, mutations: posts.length, otherClientMutations: 2,
         checks: ['explicit-preview', 'version-drift', 'session-isolation', 'reload', 'receipt', 'stale',
-          'mismatched-list', 'busy-revocation', 'lost-acknowledgement', 'reply-conflict', 'file-version', 'stale-comparison'],
+          'mismatched-list', 'busy-revocation', 'lost-acknowledgement', 'reply-conflict', 'file-version', 'stale-comparison',
+          'other-client-revocation'],
       }));
     } finally {
       release.resolve();
