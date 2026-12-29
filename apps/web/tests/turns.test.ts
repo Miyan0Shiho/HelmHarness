@@ -125,9 +125,24 @@ test('nested writes, goal continuations and skewed stage clocks use journal orde
   assert.equal(activeTurns.length, 1);
   assert.equal(activeTurns[0]?.rewind?.checkpointId, 'cp-a');
   assert.equal(activeTurns[0]?.stats.automationRounds, 1);
+  assert.match(activeTurns[0]!.stats.summaryLabel, /自动续行请求 1 次/);
   assert.equal(activeTurns[0]?.durationMs, 210);
   assert.equal(activeTurns[0]?.completedAt, 300);
   assert.equal(activeTurns[0]?.finalReport?.messageIndex, 5);
+});
+
+test('a goal can begin with automation and a lost reply does not prove completion', () => {
+  const next: HistoryMessage = { role: 'user', origin: { kind: 'automation' }, content: 'continue' };
+  for (const initial of [[], [prompt('goal'), assistant()]]) {
+    // The first autonomous request has no reply. Only the second has one.
+    const messages = [...initial, next, next, assistant()];
+    const { activeTurns } = groupMessagesIntoTurns({
+      ...defaults, messages, messageRunIds: [...initial.map(() => 'manual'), 'lost', 'second', 'second'],
+    });
+    assert.equal(activeTurns.length, 1);
+    assert.equal(activeTurns[0]!.stats.automationRounds, 2);
+    assert.equal(activeTurns[0]!.stats.summaryLabel, '自动续行请求 2 次');
+  }
 });
 
 test('the parent may succeed while child denials, failures and missing outcomes remain visible after reload', () => {
