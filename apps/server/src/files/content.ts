@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync,
   writeSync, type BigIntStats,
@@ -37,6 +38,12 @@ export function contentFile(path: string, limit = Number.MAX_SAFE_INTEGER): BigI
   return file;
 }
 
+export function sameFile(before: BigIntStats | undefined, after: BigIntStats | undefined): boolean {
+  if (!before || !after) return before === after;
+  return before.dev === after.dev && before.ino === after.ino && before.size === after.size &&
+    before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs && before.mode === after.mode;
+}
+
 function openReadHandle(resolvePath: () => string, limit?: number) {
   const path = resolvePath();
   const before = contentFile(path, limit);
@@ -69,27 +76,46 @@ export function openContent(resolvePath: () => string, limit?: number): OpenCont
   }
 }
 
-/** Copy only bytes from the authorized descriptor. Never reopen an output
- * supplied by an external renderer and never allocate its full size. */
-export function copyContent(resolvePath: () => string, destination: number): void {
+/** A fingerprint is useful only if it still describes the authorized name
+ * after the descriptor has been consumed. A same-size rename is a change. */
+export async function contentVersion(resolvePath: () => string) {
+  const path = resolvePath();
+  const file = contentFile(path);
+  const opened = openContent(resolvePath);
+  const hash = createHash('sha256');
+  let bytes = 0;
+  for await (const chunk of opened.stream) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  if (bytes !== opened.size || resolvePath() !== path || !sameFile(file, contentFile(path))) {
+    throw new FileProcessingError('FILE_CHANGED', 'Document changed while reading.', 409);
+  }
+  return { file, bytes, sha256: hash.digest('hex') };
+}
+
+/** Copy only bytes from the authorized descriptor. A checkpoint may keep
+ * those exact bytes, independent of any later save to the destination. */
+export function copyContent(resolvePath: () => string, destination: number, staged: BigIntStats, receipt?: Buffer): void {
   const { file, fd, size } = openReadHandle(resolvePath);
   try {
-    const chunk = Buffer.allocUnsafe(64 * 1024);
+    if (!sameFile(staged, file) || (receipt && receipt.length !== size)) forbidden();
+    const data = receipt ?? Buffer.allocUnsafe(64 * 1024);
     let remaining = size;
     while (remaining > 0) {
-      const count = readSync(fd, chunk, 0, Math.min(chunk.length, remaining), null);
+      const offset = receipt ? size - remaining : 0;
+      const count = readSync(fd, data, offset, Math.min(64 * 1024, remaining), null);
       if (count === 0) forbidden();
       let start = 0;
       while (start < count) {
-        const written = writeSync(destination, chunk, start, count - start);
+        const written = writeSync(destination, data, offset + start, count - start);
         if (written === 0) throw new Error('Could not publish document output.');
         start += written;
       }
       remaining -= count;
     }
     const after = contentFile(resolvePath());
-    if (file.dev !== after.dev || file.ino !== after.ino || file.size !== after.size ||
-        file.mtimeNs !== after.mtimeNs || file.ctimeNs !== after.ctimeNs) forbidden();
+    if (!sameFile(file, after)) forbidden();
   } finally { closeSync(fd); }
 }
 

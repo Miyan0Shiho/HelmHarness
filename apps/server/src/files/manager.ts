@@ -4,10 +4,10 @@ import { basename, extname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { writeAtomicFile } from '../atomic-file.ts';
 import { PathGuard } from '../tools/path-guard.ts';
-import { deleteSessionFiles } from './cleanup.ts';
-import { StoredFilePaths, contentFile, openContent, type ArtifactContent, type OpenContent } from './content.ts';
+import { deleteSessionFiles, discardUnregisteredPreview } from './cleanup.ts';
+import { StoredFilePaths, contentFile, contentVersion, openContent, sameFile, type ArtifactContent, type OpenContent } from './content.ts';
 import { FilesStore } from './store.ts';
-import { buildDocument } from './output.ts';
+import { buildDocument, latexOutputPath, type DocumentApproval } from './output.ts';
 import { runDocWorker, type WorkerCallOptions } from './worker.ts';
 import {
   FileProcessingError,
@@ -93,11 +93,6 @@ function decodeUpload(value: string): Buffer {
     throw new FileProcessingError('FILE_CORRUPTED', 'Invalid base64 attachment encoding.', 422);
   }
   return data;
-}
-
-function sameFile(before: BigIntStats, after: BigIntStats): boolean {
-  return before.dev === after.dev && before.ino === after.ino && before.size === after.size &&
-    before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
 }
 
 /** Magic-byte sanity check so malformed binary uploads are caught immediately. */
@@ -467,6 +462,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   async generateDocument(input: {
+    readonly approval?: DocumentApproval;
     readonly sessionId: string;
     readonly cwd: string;
     readonly runId?: string | null;
@@ -493,7 +489,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     }
 
     const result = await buildDocument({
-      paths: this.#paths, cwd: input.cwd, target: out,
+      paths: this.#paths, cwd: input.cwd, target: out, approval: input.approval, source: sourceAbsolute,
       assertActive: () => this.#assertActive(input.sessionId),
       produce: outputPath => runDocWorker({
         op: 'generate', format: input.format, outputPath,
@@ -503,6 +499,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     });
 
     const artifact = await this.registerArtifact({
+      approval: input.approval,
       sessionId: input.sessionId,
       cwd: input.cwd,
       runId: input.runId ?? null,
@@ -518,6 +515,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   async editDocument(input: {
+    readonly approval?: DocumentApproval;
     readonly sessionId: string;
     readonly cwd: string;
     readonly runId?: string | null;
@@ -541,7 +539,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     const out = this.resolveWritableTarget(input.cwd, input.outputPath);
 
     const result = await buildDocument({
-      paths: this.#paths, cwd: input.cwd, target: out,
+      paths: this.#paths, cwd: input.cwd, target: out, approval: input.approval, source: src.absolutePath,
       assertActive: () => this.#assertActive(input.sessionId),
       produce: outputPath => runDocWorker({
         op: 'edit', format: input.format, sourcePath: src.absolutePath, outputPath, spec: input.spec,
@@ -549,6 +547,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     });
 
     const artifact = await this.registerArtifact({
+      approval: input.approval,
       sessionId: input.sessionId,
       cwd: input.cwd,
       runId: input.runId ?? null,
@@ -564,6 +563,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   async compileLatex(input: {
+    readonly approval?: DocumentApproval;
     readonly sessionId: string;
     readonly cwd: string;
     readonly runId?: string | null;
@@ -575,13 +575,12 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     readonly workerOptions?: WorkerCallOptions;
   }): Promise<{ readonly result: Record<string, unknown>; readonly artifact: SessionArtifactRecord }> {
     const src = this.resolveReadableTarget({ sessionId: input.sessionId, cwd: input.cwd, path: input.texPath });
-    const outRel = input.outputPdfPath ?? input.texPath.replace(/\.(?:tex|latex)$/i, '.pdf');
-    const out = this.resolveWritableTarget(input.cwd, outRel);
+    const out = this.resolveWritableTarget(input.cwd, latexOutputPath(input));
     if (out.absolutePath === src.absolutePath) {
       throw new FileProcessingError('INVALID_INPUT', 'The PDF output must differ from the source document.', 400);
     }
     const result = await buildDocument({
-      paths: this.#paths, cwd: input.cwd, target: out, texSource: src.absolutePath,
+      paths: this.#paths, cwd: input.cwd, target: out, texSource: src.absolutePath, approval: input.approval,
       assertActive: () => this.#assertActive(input.sessionId),
       produce: (_, outDir) => runDocWorker({
         op: 'compile_latex', texPath: src.absolutePath, outDir, engine: input.engine ?? 'pdflatex',
@@ -589,6 +588,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     });
 
     const artifact = await this.registerArtifact({
+      approval: input.approval,
       sessionId: input.sessionId,
       cwd: input.cwd,
       runId: input.runId ?? null,
@@ -612,6 +612,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   async registerArtifact(input: {
+    readonly approval?: DocumentApproval | undefined;
     readonly sessionId: string;
     readonly cwd: string;
     readonly runId?: string | null;
@@ -631,16 +632,15 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       throw new FileProcessingError('PATH_FORBIDDEN', err instanceof Error ? err.message : 'Artifact path is outside workspace.', 403);
     }
     const relative = guard.relativePath(canonical);
-    const opened = openContent(() => this.#paths.reference(input.cwd, canonical, relative));
-    const hash = createHash('sha256');
-    let bytes = 0;
-    for await (const chunk of opened.stream) {
-      hash.update(chunk);
-      bytes += chunk.length;
-    }
-    if (bytes !== opened.size) throw new FileProcessingError('FILE_CHANGED', 'Artifact changed while reading.', 409);
+    const resolveArtifact = () => this.#paths.reference(input.cwd, canonical, relative);
+    const { file, bytes, sha256 } = await contentVersion(resolveArtifact);
     this.#assertActive(input.sessionId);
-    contentFile(this.#paths.reference(input.cwd, canonical, relative));
+    if (input.approval) {
+      const written = input.approval.mutation.published.get(canonical);
+      if (!written || createHash('sha256').update(written).digest('hex') !== sha256) {
+        throw new FileProcessingError('FILE_CHANGED', 'The published document changed before registration.', 409);
+      }
+    }
     const fileName = basename(canonical);
     const format = inferFormatFromName(fileName);
     const artifactId = randomUUID();
@@ -683,13 +683,21 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       filePath: canonical,
       workspaceRelPath: guard.relativePath(canonical),
       sizeBytes: bytes,
-      sha256: hash.digest('hex'),
+      sha256,
       changeSummary: input.changeSummary?.trim() || `Published ${fileName}`,
       previewPages,
       previewPdfPath,
       createdAt: Date.now(),
     };
-    this.#assertActive(input.sessionId);
+    try {
+      this.#assertActive(input.sessionId);
+      if (!sameFile(file, contentFile(resolveArtifact()))) {
+        throw new FileProcessingError('FILE_CHANGED', 'The document changed while generating a preview.', 409);
+      }
+    } catch (error) {
+      try { discardUnregisteredPreview(this.#paths, input.cwd, record); } catch { /* Keep ambiguous files for review. */ }
+      throw error;
+    }
     this.#store.insertArtifact(record);
     return record;
   }

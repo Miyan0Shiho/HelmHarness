@@ -13,6 +13,7 @@ import {
   type ToolResult,
 } from '@helmharness/runtime';
 import type { FileArtifactManager } from './manager.ts';
+import { latexOutputPath, prepareDocumentOutput, type DocumentApproval } from './output.ts';
 import { publicArtifact, publicDocument } from './public.ts';
 import { FileProcessingError } from './types.ts';
 
@@ -230,6 +231,13 @@ export function createFileTools(options: {
   readonly cwd: string;
 }): ToolRegistry {
   const names = new Set(DEFINITIONS.map(d => d.name));
+  const approvals = new WeakMap<PreparedToolCall, DocumentApproval>();
+  function takeApproval(prepared: PreparedToolCall): DocumentApproval {
+    const approval = approvals.get(prepared);
+    if (!approval) throw new FileProcessingError('INVALID_INPUT', 'Prepare a new document request before executing.', 400);
+    approvals.delete(prepared);
+    return approval;
+  }
 
   return {
     list() {
@@ -238,20 +246,49 @@ export function createFileTools(options: {
 
     async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
       if (!names.has(call.name)) throw new ToolInputError(`Unknown file tool "${call.name}".`, ['name']);
+      const prepared = { call, input };
+      let outputPath: string | undefined;
+      let sourcePath: string | undefined;
+      let fileId: string | undefined;
       try {
         switch (call.name) {
           case 'list_session_files': ListFilesSchema.parse(input); break;
           case 'doc_inspect': InspectSchema.parse(input); break;
           case 'doc_read': ReadSchema.parse(input); break;
-          case 'doc_generate': GenerateSchema.parse(input); break;
-          case 'doc_edit': EditSchema.parse(input); break;
-          case 'latex_compile': CompileLatexSchema.parse(input); break;
+          case 'doc_generate':
+          case 'doc_edit': {
+            const args = call.name === 'doc_generate' ? GenerateSchema.parse(input) : EditSchema.parse(input);
+            outputPath = args.outputPath;
+            sourcePath = args.sourcePath;
+            fileId = args.sourceFileId;
+            break;
+          }
+          case 'latex_compile': {
+            const args = CompileLatexSchema.parse(input);
+            outputPath = latexOutputPath(args);
+            sourcePath = args.texPath;
+            break;
+          }
           case 'artifact_publish': PublishArtifactSchema.parse(input); break;
         }
       } catch (err) {
         throw new ToolInputError(err instanceof Error ? err.message : 'Invalid file tool arguments.', ['input']);
       }
-      return { call, input };
+      if (outputPath !== undefined) {
+        const destination = outputPath;
+        const resolveSource = sourcePath || fileId ? () => options.manager.resolveReadableTarget({
+          sessionId: options.sessionId, cwd: options.cwd,
+          ...(fileId ? { fileId } : {}), ...(sourcePath ? { path: sourcePath } : {}),
+        }).absolutePath : undefined;
+        try {
+          approvals.set(prepared, await prepareDocumentOutput(prepared,
+            () => options.manager.resolveWritableTarget(options.cwd, destination).absolutePath, resolveSource));
+        } catch (error) {
+          if (error instanceof ToolInputError) throw error;
+          throw new ToolInputError('Document input or output is unavailable or changed. Review the paths.', ['input']);
+        }
+      }
+      return prepared;
     },
 
     async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<ToolResult> {
@@ -315,6 +352,7 @@ export function createFileTools(options: {
           case 'doc_generate': {
             const args = GenerateSchema.parse(prepared.input);
             const data = await options.manager.generateDocument({
+              approval: takeApproval(prepared),
               sessionId: options.sessionId,
               cwd: options.cwd,
               runId: context.runId,
@@ -334,6 +372,7 @@ export function createFileTools(options: {
           case 'doc_edit': {
             const args = EditSchema.parse(prepared.input);
             const data = await options.manager.editDocument({
+              approval: takeApproval(prepared),
               sessionId: options.sessionId,
               cwd: options.cwd,
               runId: context.runId,
@@ -353,6 +392,7 @@ export function createFileTools(options: {
           case 'latex_compile': {
             const args = CompileLatexSchema.parse(prepared.input);
             const data = await options.manager.compileLatex({
+              approval: takeApproval(prepared),
               sessionId: options.sessionId,
               cwd: options.cwd,
               runId: context.runId,
