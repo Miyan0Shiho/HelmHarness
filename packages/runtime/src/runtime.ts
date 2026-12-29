@@ -246,6 +246,8 @@ interface ActiveRun {
   readonly maxProviderRetries: number;
   unclosedToolGroup?: boolean;
   unresolvedSteering?: boolean;
+  /** Keep one mixed-source reminder per cut, even if the latest full read replaces its index entry. */
+  sourceComparisonCut?: number;
   readonly initialPrompt: Deferred<boolean>;
   currentStep?: number;
   currentCallId?: string | undefined;
@@ -1110,6 +1112,8 @@ export class AgentRuntime {
         ? recallEvidence({ sessionId: run.sessionId, history, start: requestStart, visible, inspection,
           room: room - progressCost, available: measured.availableInputTokens,
           warn: stage === 'after' || run.currentStep === 0,
+          suppressComparison: run.sourceComparisonCut === visible || !!read?.guide
+            || !!read?.decision.readbacks?.length || read?.decision.state === 'repeat',
           blocked: run.stopRequested || this.hasPendingSteering(run) || !!run.steeringIds.size
             || request.state !== 'retained' && request.state !== 'carried',
           evidence: this.contextEvidence === 'recover' ? this.readEvidence : undefined })
@@ -1131,7 +1135,10 @@ export class AgentRuntime {
       const extra = afterWrites + (priorReads?.tokens ?? 0);
       const notes: ModelMessage[] = [];
       if (read?.guide) notes.push({ role: 'system', content: read.guide });
-      if (recall?.guide) notes.push({ role: 'system', content: recall.guide });
+      if (recall?.guide) {
+        if (recall.state === 'lines') run.sourceComparisonCut = visible;
+        notes.push({ role: 'system', content: recall.guide });
+      }
       if (confirmed?.guide) notes.push({ role: 'system', content: confirmed.guide });
       if (priorReads?.guide) notes.push({ role: 'system', content: priorReads.guide });
       if (reminder?.message) notes.push(reminder.message);

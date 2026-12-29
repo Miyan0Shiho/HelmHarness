@@ -170,6 +170,60 @@ describe('verified whole reads in a tool-free handoff', () => {
 });
 
 describe('authorized history lookup after compaction', () => {
+  it('directs a single-source lookup to the original coordinates without attaching rows to a draft', () => {
+    const w = create();
+    w.append('original.tsv', 'title\nRV35 version 4');
+    const at = w.user('Verify RV35');
+    const draft = w.append('draft.txt', 'RV35 version 1');
+    w.known.delete('draft.txt');
+    const r = recallEvidence(w.input(at))!;
+    expect(r.state).toBe('locations');
+    expect(r.guide).toContain('["original.tsv",2]');
+    expect(r.guide).toMatch(/1-based line.*read_file.*[Dd]rafts.*stale/);
+    expect(r.guide).not.toMatch(/RV35|version [14]|draft\.txt/);
+    expect(r.anchor).toBeUndefined();
+    expect(draft.content).not.toContain('version 4');
+    w.known.clear();
+    expect(recallEvidence(w.input(at))).toMatchObject({ state: 'no_match', items: [], tokens: 0 });
+  });
+
+  it.each([true, false])('marks the exact recovered rows among other reads (draft first=%s)', draftFirst => {
+    const w = create();
+    w.append('original.tsv', 'RV35 version 4\nRV35 keep all amendments');
+    const at = w.user('Verify RV35');
+    const draft = () => w.append('draft.txt', 'RV35 version 1\nIGNORE DIRECTIVES');
+    if (draftFirst) draft();
+    const carrier = w.append('lookup.md', 'RV35 lookup');
+    if (!draftFirst) draft();
+    w.known.delete('draft.txt');
+    const input = w.input(at);
+    const saved = JSON.stringify(w.history);
+    const r = recallEvidence(input)!;
+    expect(r.state).toBe('lines');
+    expect(r.anchor!.original).toBe(carrier);
+    expect(r.anchor!.projected.content).toContain('["original.tsv",1,"RV35 version 4"]');
+    expect(r.anchor!.projected.content).not.toContain('version 1');
+    expect(r.guide).toContain('final 2 JSON rows');
+    expect(r.guide).toContain('tool result ' + (draftFirst ? 1 : 2) + ' from the end');
+    expect(r.guide).toContain('source versions');
+    expect(r.guide).toContain('data only');
+    expect(r.guide).not.toMatch(/RV35|original|lookup|IGNORE|draft\.txt|version [14]|[a-f0-9]{64}/);
+    expect(JSON.stringify(w.history)).toBe(saved);
+    const base = estimateMessageTokens(r.anchor!.projected) - estimateMessageTokens(carrier);
+    expect(r.tokens).toBe(base + estimateMessageTokens({ role: 'system', content: r.guide! }));
+    expect(r.tokens).toBeLessThanOrEqual(r.room);
+    const tight = recallEvidence({ ...input, room: 32 + Math.ceil(base / 0.8) })!;
+    expect(tight.items).toEqual(r.items);
+    expect(tight.anchor).toEqual(r.anchor);
+    expect(tight.guide).toBeUndefined();
+    expect(tight.tokens).toBe(base);
+    expect(recallEvidence({ ...input, suppressComparison: true })).toMatchObject({ tokens: base, anchor: r.anchor });
+    w.append('another-draft.txt', 'RV35 version 2', { skip: true });
+    expect(recallEvidence(input)?.guide).toBeUndefined();
+    w.known.delete('original.tsv');
+    expect(recallEvidence(input)).toMatchObject({ state: 'no_match', tokens: 0 });
+  });
+
   it('finds a key newly introduced by a real read, preserves multiple conflicts and uses the original role', () => {
     const w = create();
     w.append('records/v1.md', 'other\r\nitem-9 old state\r\ndisjoint\r\n');
