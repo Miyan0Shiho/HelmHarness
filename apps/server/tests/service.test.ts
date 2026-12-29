@@ -298,6 +298,28 @@ test('service file grants check effective paths even when an allow hook rewrites
   } finally { await f.close(); }
 });
 
+test('a write approval cannot replace a file saved or created while pending', async () => {
+  const f = await fixture();
+  try {
+    for (const existed of [false, true]) {
+      const { sessionId } = await f.service.createSession({});
+      const path = existed ? 'existing.txt' : 'new.txt';
+      const target = join(f.directory, path);
+      if (existed) writeFileSync(target, 'original');
+      f.provider.steps.push(response('', [fileCall('write', 'write_file', path)]), response('Stopped.'));
+      await f.service.submit({ sessionId, requestId: 'save-' + path, text: 'Save.' });
+      const pending = await until(f.service, sessionId, view => view.approvals.length === 1, 8000);
+      writeFileSync(target, 'saved by user');
+      await f.service.approve({ approvalId: pending.approvals[0]!.approvalId, decision: 'approve' });
+      const final = await until(f.service, sessionId, view => view.activity.kind === 'idle', 8000);
+      assert.equal(readFileSync(target, 'utf8'), 'saved by user');
+      assert.ok(final.messages.some(m => m.role === 'tool' && m.isError && /changed/i.test(m.content)));
+      assert.deepEqual(f.service.checkpoints.listCheckpoints(sessionId, f.directory), []);
+      assert.ok(!JSON.stringify(f.provider.requests).includes('saved by user'));
+    }
+  } finally { await f.close(); }
+});
+
 test('service file grants check an approval-time hard link before checkpoint capture', async t => {
   const capture = t.mock.method(CheckpointManager.prototype, 'captureBefore');
   const f = await fixture({ fileGrants: { read: [], write: ['out.txt'] } });

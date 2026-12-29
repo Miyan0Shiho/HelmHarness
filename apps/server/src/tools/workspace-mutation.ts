@@ -4,6 +4,7 @@ export interface FileTarget {
   readonly canonical: string;
   readonly digest: string | null;
   readonly mode: number | null;
+  readonly size?: number;
 }
 
 /** Local capability for one exact preparation. Neither the provider nor the
