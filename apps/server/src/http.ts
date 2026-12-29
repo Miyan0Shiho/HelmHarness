@@ -163,6 +163,8 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       bus.publish({ type: 'session.updated', sessionId: notification.session.sessionId, at });
     } else if (notification.kind === 'session-deleted') {
       bus.publish({ type: 'session.deleted', sessionId: notification.sessionId, at });
+    } else if (notification.kind === 'evidence-changed') {
+      bus.publish({ type: 'evidence.changed', sessionId: notification.sessionId, at });
     } else if (notification.kind === 'settings-changed') {
       bus.publish({ type: 'settings.changed', at });
     }

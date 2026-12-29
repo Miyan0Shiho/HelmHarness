@@ -103,6 +103,7 @@ async function fixture(t: TestContext, mode: 'local' | 'demo' | 'host' | 'unauth
   };
   return {
     workspace, calls, list, request, change, grant, run,
+    get bus() { return app.globalBus; },
     get service() { return app.service; },
     async reopen() { await app.close(); app = await open(); origin = await app.listen(0); },
   };
@@ -111,6 +112,29 @@ async function fixture(t: TestContext, mode: 'local' | 'demo' | 'host' | 'unauth
 function mutation(view: EvidenceView, action: EvidenceMutation['action'] = 'grant'): EvidenceMutation {
   return { action, path: source, expectedVersion: digest(original), expectedRevision: view.revision };
 }
+
+test('only committed evidence changes invalidate other tabs without broadcasting paths or versions', async t => {
+  const f = await fixture(t);
+  const events: object[] = [];
+  t.after(f.bus.subscribe(raw => {
+    const { at, ...event } = JSON.parse(raw);
+    if (event.type === 'evidence.changed' || event.type === 'settings.changed') events.push(event);
+  }));
+  const before = await f.list();
+  const granted = await f.change(mutation(before));
+  const expected = { type: 'evidence.changed', sessionId };
+  assert.deepEqual(events, [expected]);
+  await f.request('/evidence', mutation(before, 'revoke'), 409);
+  await f.list();
+  assert.deepEqual(events, [expected], 'a stale revocation and list reads must not trigger refresh loops');
+  await f.service.updateEvidence({ sessionId, change: mutation(granted, 'revoke') });
+  assert.deepEqual(events, [expected, expected]);
+  await f.grant(source);
+  f.service.updateSettings({ provider: { baseUrl: 'https://different.invalid/v1' } });
+  assert.equal((await f.list()).sources[0]?.status, 'stale');
+  assert.deepEqual(events, [expected, expected, expected, { type: 'settings.changed' }]);
+  assert.equal(f.calls.length, 0);
+});
 
 function absent(messages: string[]) {
   for (const message of messages) {
