@@ -336,6 +336,24 @@ test('a full eighth file cannot exhaust the index, and a smaller eighth file is 
   await f.request('/evidence', { ...mutation(small), path: lookup, expectedVersion: digest(query) }, 409);
 });
 
+test('changing the workspace root cannot rename a checkpoint output into a public source', async t => {
+  const f = await fixture(t);
+  const nested = join(f.workspace, 'out');
+  mkdirSync(nested);
+  const { sessionId: child } = await f.service.createSession({ cwd: nested });
+  for (const id of [sessionId, child]) await f.service.updatePermissions({ sessionId: id, mode: 'auto-edit' });
+  await f.run('Save.', [{ path: 'out/items.tsv', content: original }, null]);
+  await f.run('Save.', [{ path: 'reply.tsv', content: original }, null], child);
+  for (const [id, path] of [[child, 'items.tsv'], [sessionId, 'out/reply.tsv']] as const) {
+    const preview = await f.request<{ version: string }>('/workspace/file?path=' + path, undefined, 200, id);
+    assert.equal(preview.version, digest(original));
+    await f.request('/evidence', { ...mutation(await f.list(id)), path }, 403, id);
+  }
+  // The same basename under a different root must not match a different file.
+  writeFileSync(join(f.workspace, 'items.tsv'), original);
+  assert.equal((await f.grant('items.tsv')).sources.length, 1);
+});
+
 test('history failure cannot hide a revocable grant, certify a read or half-commit another grant', async t => {
   const f = await fixture(t);
   await f.grant(source);

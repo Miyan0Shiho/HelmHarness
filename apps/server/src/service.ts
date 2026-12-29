@@ -534,8 +534,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       reason: options.demo ? 'demo' : managed ? 'host' : !options.localEvidence ? 'unauthenticated' : null,
       protectedPaths: [...serviceProtectedPaths, ...(options.executionPolicy?.protectedPaths ?? [])],
       canRead: path => canReuseEvidence(id, path),
-      wasEdited: path => checkpoints.hasFileChanges(path, owner => owner === id || store.sessionUsesWorkspace(owner, record.cwd))
-        || files.hasWorkspaceArtifact(resolve(record.cwd, path)),
+      wasEdited: file => files.hasWorkspaceArtifact(file)
+        || checkpoints.hasFileChanges(file, (owner, root) => store.sessionUsesWorkspace(owner, root)),
     });
     localSources.set(id, state);
     return state;
