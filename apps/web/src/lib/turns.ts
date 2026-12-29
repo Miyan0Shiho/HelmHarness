@@ -8,7 +8,7 @@ import type {
 } from '../api/types.ts';
 import type { LiveSubcall, LiveToolEntry } from '../stores/sessions-store.ts';
 import { formatDuration } from './format.ts';
-import { batchReceipts, FILE_READ_TOOLS, FILE_WRITE_TOOLS } from './tool-receipts.ts';
+import { asRecord, batchReceipts, FILE_READ_TOOLS, FILE_WRITE_TOOLS } from './tool-receipts.ts';
 
 type Receipt = Extract<HistoryMessage, { role: 'tool' }>;
 type Assistant = Extract<HistoryMessage, { role: 'assistant' }>;
@@ -45,6 +45,7 @@ export interface ToolTimelineNode {
   readonly durationMs: number | null;
   readonly result?: Receipt;
   readonly subcalls: readonly DisplaySubcall[];
+  readonly reportedSubcalls?: { readonly calls: number; readonly failedCalls: number };
   readonly incompleteChildren?: boolean;
   readonly reason?: string;
   readonly recordedOnly?: boolean;
@@ -153,9 +154,22 @@ function computeStats(
       toolCallCount += 1;
       subcallCount += call.subcalls.length;
       incompleteChildren ||= Boolean(call.incompleteChildren);
+      let observedErrors = 0;
       for (const child of call.subcalls) {
-        if (child.status === 'error') subcallErrorCount += 1;
+        if (child.status === 'error') observedErrors += 1;
         else if (child.status !== 'done') unconfirmedCount += 1;
+      }
+      subcallErrorCount += observedErrors;
+      if (call.reportedSubcalls) {
+        const missing = call.reportedSubcalls.calls - call.subcalls.length;
+        const failed = call.reportedSubcalls.failedCalls - observedErrors;
+        // Only fill compatible gaps. A dispatch count cannot establish success
+        // or tell us which tool was invoked, even when failedCalls is zero.
+        if (missing > 0 && failed >= 0 && failed <= missing) {
+          subcallCount += missing;
+          subcallErrorCount += failed;
+          unconfirmedCount += missing - failed;
+        }
       }
       if (call.status !== 'done') {
         if (call.status === 'error') errorCount += 1;
@@ -327,6 +341,16 @@ function displayChildren(
   return children;
 }
 
+function subcallCounts(receipt: Receipt | undefined) {
+  const data = asRecord(receipt?.structuredContent);
+  if (!data || !('calls' in data || 'failedCalls' in data)) return;
+  const { calls, failedCalls } = data;
+  if (typeof calls !== 'number' || !Number.isSafeInteger(calls) || calls < 0
+      || typeof failedCalls !== 'number' || !Number.isSafeInteger(failedCalls)
+      || failedCalls < 0 || failedCalls > calls) return null;
+  return { calls, failedCalls };
+}
+
 function toolsForStep(
   { messages, liveTools }: ConversationInput,
   ids: readonly (string | null)[],
@@ -355,6 +379,13 @@ function toolsForStep(
     const completeTrace = observed?.execution === 'returned' && observed.finishedAt !== null
       && (!children || [...children.values()].every(child => child && child.execution !== 'inherited'));
     const completeLive = live && live.startedAt !== null && live.finishedAt !== null;
+    const subcalls = displayChildren(live?.subcalls ?? [], children);
+    const reported = call.name === 'run_code' ? subcallCounts(result) : undefined;
+    const incompleteChildren = reported === undefined
+      ? call.name === 'run_code' && result?.isError === false && !completeTrace && !completeLive
+      : reported === null || reported.calls !== subcalls.length
+        || (reported.calls > 0 && !completeTrace && !completeLive)
+        || reported.failedCalls !== subcalls.filter(child => child.status === 'error').length;
     const elapsed = live && live.startedAt !== null && live.finishedAt !== null
       ? Math.max(0, live.finishedAt - live.startedAt) : null;
     return {
@@ -368,8 +399,9 @@ function toolsForStep(
       startedAt: live?.startedAt,
       durationMs: (trace?.toolName === call.name ? trace.durationMs : null) ?? elapsed,
       result,
-      subcalls: displayChildren(live?.subcalls ?? [], children),
-      incompleteChildren: call.name === 'run_code' && result?.isError === false && !completeTrace && !completeLive,
+      subcalls,
+      reportedSubcalls: reported ?? undefined,
+      incompleteChildren,
     };
   });
 }
