@@ -1,5 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
+import { isPublicFileSegment } from '@helmharness/contracts';
 import { isJsonObject, ToolInputError, type JsonValue, type ToolDefinition } from '@helmharness/runtime';
 import type { PathGuard } from './path-guard.ts';
 
@@ -12,19 +13,10 @@ export interface FileGrants {
 const MAX_ENTRIES = 256;
 const MAX_PATH_BYTES = 200;
 const MAX_TOTAL_BYTES = 16_384;
-const device = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
-const sensitive = /(?:(?:api|access|auth)[._-]?key|private|password|passwd|secret|credential|token|cookie|authorization|bearer|kubeconfig|keystore|id[._-]?(?:rsa|dsa|ecdsa|ed25519))/i;
-const opaque = /(?:^|[._-])(?:sk-[\w-]{10,}|(?:gh[pousr]|github_pat)_[\w-]+)|[a-z0-9]{72,}/i;
-const reserved = /(?:^|[._-])(?:env|auth|ssh|netrc|key|pem|pfx|p12|jks|kdbx|ovpn)(?:[._-]|$)/i;
 
 function invalid(): never {
   // Even an invalid entry can be a credential. Never include input in errors.
   throw new TypeError('Invalid fileGrants. Check paths, duplicates and size limits.');
-}
-
-function simpleSegment(segment: string): boolean {
-  return /^[a-z0-9][a-z0-9._-]*$/i.test(segment) && !segment.endsWith('.')
-    && !device.test(segment) && !sensitive.test(segment) && !opaque.test(segment) && !reserved.test(segment);
 }
 
 function freezeSchema(value: JsonValue): void {
@@ -51,7 +43,7 @@ export class FileGrantPolicy {
     function snapshot(paths: readonly string[]): string[] {
       const copy: string[] = [];
       for (const path of paths) {
-        if (typeof path !== 'string' || path.length > MAX_PATH_BYTES || !path.split('/').every(simpleSegment)) invalid();
+        if (typeof path !== 'string' || path.length > MAX_PATH_BYTES || !path.split('/').every(isPublicFileSegment)) invalid();
         bytes += Buffer.byteLength(path);
         const key = path.toLowerCase();
         if (bytes > MAX_TOTAL_BYTES || copy.includes(path) || (names.has(key) && names.get(key) !== path)) invalid();

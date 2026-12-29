@@ -91,14 +91,25 @@ function closed(history: readonly HistoryMessage[], stamp: Stamp, duplicates: Se
 export class ReadIndex {
   readonly #sources = new Map<string, Stamp>();
   readonly #session: string;
+  readonly #paths: Pick<ReadonlySet<string>, 'has'> | undefined;
 
-  constructor(sessionId: string) {
+  /** Optional current allowlist for hosts that only index user-selected sources.
+   * Recording a stamp is never a substitute for the final authorization check. */
+  constructor(sessionId: string, paths?: Pick<ReadonlySet<string>, 'has'>) {
     this.#session = sessionId;
+    this.#paths = paths;
   }
+
+  static get maxContentChars(): number { return 512 * 1024; }
 
   /** Scope check for hosts sharing one service across several sessions. */
   belongsTo(sessionId: string): boolean {
     return !!sessionId && this.#session === sessionId;
+  }
+
+  /** A fresh grant requires a fresh tool receipt, even for unchanged bytes. */
+  forget(path: string): void {
+    this.#sources.delete(path);
   }
 
   record(sessionId: string, proposal: number, position: number, call: ToolCall, message: ToolMessage,
@@ -107,6 +118,7 @@ export class ReadIndex {
     // The adapter has already emitted the canonical display path. A
     // literal backslash may be part of a POSIX name, not a directory.
     const path = file.relativePath;
+    if (this.#paths && !this.#paths.has(path)) return;
     const previous = this.#sources.get(path);
     if (previous && previous.sha256 !== file.sha256) this.#sources.delete(path);
     if (!eligible || path.length > 128 || !filename.test(path) || !matchesPath(call, path)
@@ -159,7 +171,7 @@ export class ReadIndex {
         if (authorize({ sessionId, path, sha256 }) !== true) { scan.denied++; continue; }
       } catch { scan.errors++; continue; }
       size += r.content.length;
-      if (size > 512 * 1024) return { sources: [], scan: { limit: 'content' } };
+      if (size > ReadIndex.maxContentChars) return { sources: [], scan: { limit: 'content' } };
       sources.push({ path, position, proposal, bodyAt, body: r.content.slice(bodyAt) });
     }
     scan.eligible = sources.length;

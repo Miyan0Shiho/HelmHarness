@@ -214,6 +214,12 @@ export class CheckpointStore {
     return { found: true, sha256: row.sha256 };
   }
 
+  hasFileChanges(sessionId: string, path: string): boolean {
+    return !!this.#db.prepare(
+      'SELECT 1 FROM file_checkpoints WHERE session_id = ? AND rel_path = ? COLLATE NOCASE LIMIT 1',
+    ).get(sessionId, storedPath(path));
+  }
+
   listFileEntries(checkpointId: string): FileCheckpointEntry[] {
     const rows = this.#db.prepare(
       'SELECT * FROM file_checkpoints WHERE checkpoint_id = ? ORDER BY updated_at ASC',
