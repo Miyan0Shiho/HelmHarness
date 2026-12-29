@@ -37,6 +37,7 @@ import { EMPTY_DRAFT, useComposerDrafts } from '../../stores/composer-drafts.ts'
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
+import { inputUsagePercent } from '../../lib/context-budget.ts';
 import {
   fileToBase64,
   formatBytes,
@@ -726,9 +727,7 @@ export function Composer({
     }
   };
 
-  const utilizationPct = lastBudget && lastBudget.availableInputTokens > 0
-    ? Math.min(100, Math.round((lastBudget.inputTokens / lastBudget.availableInputTokens) * 100))
-    : null;
+  const utilizationPct = lastBudget && inputUsagePercent(lastBudget.inputTokens, lastBudget.availableInputTokens);
 
   const attachmentHint = uploadedAttachments.length === 0 ? null
     : isRunning ? '改航不支持附件。请等本轮结束后发送，或先从消息移除附件。'

@@ -54,7 +54,11 @@ const observationPath = 'GET /api/sessions/A/observability';
 const observationSignals: AbortSignal[] = [];
 const observed = (generatedAt: number, runs: object[] = []) => json({ sessionId: 'A', generatedAt, runs });
 const withBudget = (seq: number, totalInputTokens: number, inherited = false) => ({
-  runId: run.runId, inherited, tools: [], modelCalls: [{ seq, contextBreakdown: { totalInputTokens } }],
+  runId: run.runId, inherited, tools: [], modelCalls: [{ seq, contextBreakdown: {
+    totalInputTokens, historyTokens: totalInputTokens, instructionTokens: 0, baseSystemTokens: 0,
+    toolTokens: 0, memoryTokens: 0, memorySource: 'unknown', availableInputTokens: 800,
+    contextWindowTokens: 1000, reservedOutputTokens: 150, safetyMarginTokens: 50, utilizationRatio: totalInputTokens / 1000,
+  } }],
 });
 const promptPath = 'POST /api/sessions/A/messages';
 function postedRun() {

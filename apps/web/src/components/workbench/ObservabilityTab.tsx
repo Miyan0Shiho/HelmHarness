@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { callTokens, latestContext, summarizeUsage } from '../../lib/usage-summary.ts';
+import { contextParts, inputUsagePercent } from '../../lib/context-budget.ts';
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { clsx } from 'clsx';
 import type { ContextBreakdownTrace } from '../../api/types.ts';
@@ -9,42 +10,50 @@ import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { Badge } from '../ui/primitives.tsx';
 
 function ContextCapacitySection({ breakdown }: { readonly breakdown: ContextBreakdownTrace }) {
-  const total = Math.max(1, breakdown.availableInputTokens);
-  const seg = (n: number) => `${Math.min(100, (n / total) * 100).toFixed(1)}%`;
-  const pct = Math.min(100, Math.round(breakdown.utilizationRatio * 100));
-
-  const legend = [
-    { label: '系统与规则', tokens: breakdown.baseSystemTokens + breakdown.instructionTokens, color: 'bg-zinc-500' },
-    { label: '长期记忆', tokens: breakdown.memoryTokens, color: 'bg-violet-500/80' },
-    { label: '工具定义', tokens: breakdown.toolTokens, color: 'bg-amber-500/80' },
-    { label: 'Hook 追加', tokens: breakdown.hookTailTokens ?? 0, color: 'bg-teal-500/80' },
-    { label: '对话历史', tokens: breakdown.historyTokens, color: 'bg-[var(--hh-accent)]' },
-  ] as const;
+  const pct = inputUsagePercent(breakdown.totalInputTokens, breakdown.availableInputTokens);
+  const parts = contextParts(breakdown);
+  const legend = parts ? [
+    { label: parts.memory === null ? '指令合计' : '系统与规则', tokens: parts.instructions, color: 'bg-zinc-500' },
+    { label: '长期记忆', tokens: parts.memory, color: 'bg-violet-500/80' },
+    { label: '工具定义', tokens: parts.tools, color: 'bg-amber-500/80' },
+    { label: 'Hook 追加', tokens: parts.hook, color: 'bg-teal-500/80' },
+    { label: parts.hook === null ? '历史合计' : '对话历史', tokens: parts.history, color: 'bg-[var(--hh-accent)]' },
+  ] : [];
 
   return (
     <section className="px-4 py-4 border-b border-[var(--hh-border)] space-y-3">
       <div className="flex items-baseline justify-between gap-2">
         <span className="text-[12px] font-medium text-[var(--hh-text-secondary)]">上下文占用</span>
         <div className="flex items-baseline gap-1.5 tabular-nums">
-          <span className="text-[18px] font-semibold tracking-tight text-[var(--hh-text-primary)]">{pct}%</span>
+          <span className="text-[18px] font-semibold tracking-tight text-[var(--hh-text-primary)]">
+            {pct === null ? '未知' : `${pct}%`}
+          </span>
           <span className="text-[11px] text-[var(--hh-text-tertiary)]">
             {formatTokens(breakdown.totalInputTokens)} / {formatTokens(breakdown.availableInputTokens)}
           </span>
         </div>
       </div>
 
-      <div className="h-1.5 w-full rounded-full bg-[var(--hh-bg-muted)] overflow-hidden flex">
-        {legend.map(item => (
-          <div
-            key={item.label}
-            style={{ width: seg(item.tokens) }}
-            className={item.color}
-            title={`${item.label}：${formatTokens(item.tokens)}`}
-          />
-        ))}
-      </div>
+      {parts && pct !== null && (
+        <div className="h-1.5 w-full rounded-full bg-[var(--hh-bg-muted)] overflow-hidden flex">
+          {legend.map(item => item.tokens !== null && (
+            <div
+              key={item.label}
+              style={{ width: `${(item.tokens / breakdown.availableInputTokens) * 100}%` }}
+              className={item.color}
+              title={`${item.label}：${formatTokens(item.tokens)}`}
+            />
+          ))}
+        </div>
+      )}
 
-      {breakdown.memorySource !== 'step' && <p className="text-[11px] text-[var(--hh-text-secondary)]">缺少本步的记忆与 Hook 拆分，相关用量无法单列。</p>}
+      {!parts && <p className="text-[11px] text-[var(--hh-text-secondary)]">分项记录不完整或与输入总量不符。</p>}
+      {parts && (parts.memory === null || parts.hook === null) && (
+        <p className="text-[11px] text-[var(--hh-text-secondary)]">
+          {parts.memory === null && '长期记忆未单列，见指令合计。'}
+          {parts.hook === null && 'Hook 追加未单列，见历史合计。'}
+        </p>
+      )}
       <div className="grid grid-cols-2 gap-x-5 gap-y-1.5 pt-0.5 text-[12px] tabular-nums">
         {legend.map(item => (
           <div key={item.label} className="flex items-center justify-between gap-2">
@@ -52,7 +61,7 @@ function ContextCapacitySection({ breakdown }: { readonly breakdown: ContextBrea
               <span className={clsx('w-1.5 h-1.5 rounded-full shrink-0', item.color)} />
               <span className="truncate">{item.label}</span>
             </span>
-            <span className="text-[var(--hh-text-primary)] shrink-0">{breakdown.memorySource !== 'step' && (item.label === '长期记忆' || item.label === 'Hook 追加') ? '未知' : formatTokens(item.tokens)}</span>
+            <span className="text-[var(--hh-text-primary)] shrink-0">{item.tokens === null ? '未知' : formatTokens(item.tokens)}</span>
           </div>
         ))}
       </div>
