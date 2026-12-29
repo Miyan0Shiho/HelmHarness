@@ -1044,7 +1044,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const { lastSeq } = get();
       const revision = useUiStore.getState().draftRevisionBySession[id];
       const res = await submitPrompt(id, effectiveText, options, revision, () =>
-        current() && get().activity.kind === 'idle' && get().lastSeq === lastSeq);
+        current() && get().activity.kind === 'idle' && get().lastSeq === lastSeq
+        && useUiStore.getState().draftRevisionBySession[id] === revision);
       if (!res) {
         if (current() && get().lastSeq === lastSeq) set({ steerNotice: '已核对原请求，服务已接收这条消息。' });
         return;

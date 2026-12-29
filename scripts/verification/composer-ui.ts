@@ -354,12 +354,15 @@ try {
       await select(a);
       const beforeLoss = requests.length;
       const sameText = '再次处理这条任务';
-      await page.route(url + '/messages', async route => {
-        const accepted = await route.fetch();
-        if (!accepted.ok()) return route.fulfill({ response: accepted });
-        return route.abort();
-      }, { times: 1 });
-      await page.route(url + '/messages/*', route => route.abort(), { times: 1 });
+      const dropAcknowledgement = async () => {
+        await page.route(url + '/messages', async route => {
+          const accepted = await route.fetch();
+          if (!accepted.ok()) return route.fulfill({ response: accepted });
+          return route.abort();
+        }, { times: 1 });
+        await page.route(url + '/messages/*', route => route.abort(), { times: 1 });
+      };
+      await dropAcknowledgement();
       await composer.fill(sameText);
       await send.click();
       await page.locator('[data-composer] [role="alert"]').getByText(/尚未确认/).waitFor();
@@ -386,6 +389,30 @@ try {
       assert.notEqual(requests[beforeLoss + 1]!.body.requestId, firstRequest);
       assert.deepEqual(prompts.slice(5), [sameText, sameText]);
       checks.push('lost-prompt-receipt-reload', 'intentional-new-prompt');
+
+      // Only the text draft survives reload. Losing an attachment chip must
+      // not be interpreted as an intentional, second text-only submission.
+      await idle.waitFor();
+      await dropAcknowledgement();
+      await composer.fill('核对附件');
+      await input.setInputFiles(file('lost.txt'));
+      await attachment('lost.txt').waitFor();
+      await send.click();
+      await page.locator('[data-composer] [role="alert"]').getByText(/尚未确认/).waitFor();
+      await page.getByText('已接收消息 8', { exact: true }).waitFor();
+      const original = requests.at(-1)!.body;
+      assert.deepEqual(original.attachments, [getId('lost.txt')]);
+      await page.reload();
+      await select(a);
+      assert.equal(await attachment('lost.txt').count(), 0);
+      const lookup = page.waitForResponse(r => r.url() === url + '/messages/' + original.requestId);
+      await send.click();
+      assert.equal((await lookup).status(), 200);
+      await page.locator('[data-composer] [role="alert"]').getByText(/已接收.*附件.*未发送/).waitFor();
+      assert.equal(await composer.textContent(), '核对附件');
+      assert.equal(requests.length, beforeLoss + 3);
+      assert.equal(prompts.length, 8);
+      checks.push('lost-prompt-attachment-reload');
 
       assert.ok(requests.every(r => r.path === '/api/sessions/' + a.sessionId + '/messages'));
       assert.deepEqual(deletes, [url + '/files/' + staleId]);

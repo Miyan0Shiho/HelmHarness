@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { useComposerDrafts } from './composer-drafts.ts';
+import { forgetRequest, promptRequestKey } from './pending-request.ts';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export type MainView = 'chat' | 'extensions' | 'settings';
@@ -257,6 +258,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   setDraft(sessionId, text) {
     set(state => {
       if ((state.draftBySession[sessionId] ?? '') === text) return state;
+      // A deliberate retype remains a new prompt even after the tab reloads.
+      forgetRequest(promptRequestKey(sessionId));
       const next = { ...state.draftBySession };
       if (text === '') delete next[sessionId];
       else next[sessionId] = text;
