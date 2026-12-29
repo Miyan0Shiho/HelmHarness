@@ -141,21 +141,21 @@ async function open(dir, model) {
   try {
     const origin = await app.listen(0);
     assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-    async function api(path, body) {
+    async function api(path, body, status = 200) {
       const response = await fetch(origin + '/api/' + path, {
         headers: { authorization: 'Bearer ' + authToken, ...(body && { 'content-type': 'application/json' }) },
         ...(body && { method: 'POST', body: JSON.stringify(body) }),
         redirect: 'error', signal: AbortSignal.timeout(30_000),
       });
       const text = await response.text();
-      assert.equal(response.status, 200, path + ' ' + text);
+      assert.equal(response.status, status, path + ' ' + text);
       return JSON.parse(text);
     }
     return { api, close: () => app.close() };
   } catch (error) { await app.close(); throw error; }
 }
 
-async function grant(api, session, path) {
+async function grant(api, session, path, status = 200) {
   const state = await api(session + '/evidence');
   assert.equal(state.enabled, true);
   const preview = await api(session + '/workspace/file?path=' + path);
@@ -163,7 +163,12 @@ async function grant(api, session, path) {
   assert.equal(preview.version, sha(preview.content));
   const next = await api(session + '/evidence', {
     action: 'grant', path, expectedVersion: preview.version, expectedRevision: state.revision,
-  });
+  }, status);
+  if (status === 403) {
+    assert.equal(next.error.code, 'EVIDENCE_DENIED');
+    assert.deepEqual(await api(session + '/evidence'), state);
+    return;
+  }
   assert.deepEqual(next.sources.find(s => s.path === path), { path, sha256: preview.version, status: 'waiting' });
 }
 
@@ -283,9 +288,16 @@ async function exercise({ name, mode = 'none', expected = 'unknown', useDraft = 
       assert.equal(next.sources.find(s => s.path === original)?.status, 'stale');
     } else if (name === 'fork' || name === 'reopened') {
       if (name === 'fork') {
+        // A complete fork sees the same workspace and the same write.
+        // It cannot reclassify the generated roster as an original.
+        await grant(api, session, structured, 403);
         const child = await api(session + '/fork', {});
         assert.notEqual('sessions/' + child.sessionId, session);
         session = 'sessions/' + child.sessionId;
+        const inherited = await api(session);
+        assert.equal(inherited.session.cwd, compacted.session.cwd);
+        assert.ok(inherited.messages.some(m => m.role === 'tool' && m.toolCallId === 'table' && !m.isError));
+        await grant(api, session, structured, 403);
       } else {
         await host.close();
         host = await open(dir, model);
