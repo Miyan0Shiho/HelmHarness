@@ -1,4 +1,4 @@
-import type { TraceBundle, TracePage, TraceQuery, TraceOverview } from '@helmharness/contracts';
+import type { GoalControlInput, TraceBundle, TracePage, TraceQuery, TraceOverview } from '@helmharness/contracts';
 import { apiRequest } from './client.ts';
 import type {
   ApprovalResolutionAction,
@@ -191,10 +191,7 @@ export const createGoal = (sessionId: string, body: { objective: string; maxRoun
   apiRequest<GoalView>(`/api/sessions/${enc(sessionId)}/goal`, { method: 'POST', body });
 export const controlGoal = (
   sessionId: string,
-  body:
-    | { action: 'resume' | 'pause' | 'stop'; goalId: string }
-    | { action: 'cancel'; goalId: string; reason?: string }
-    | { action: 'budget'; goalId: string; expectedRevision: number; maxRounds: number },
+  body: GoalControlInput,
 ) => apiRequest<GoalView>(`/api/sessions/${enc(sessionId)}/goal/control`, { method: 'POST', body });
 
 // Workspace IDE APIs

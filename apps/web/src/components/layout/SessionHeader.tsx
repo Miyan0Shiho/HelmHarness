@@ -28,7 +28,7 @@ import {
   recoverDesktop,
   startReview,
 } from '../../api/endpoints.ts';
-import { describeError } from '../../api/client.ts';
+import { ApiError, describeError } from '../../api/client.ts';
 import type {
   DesktopSessionView,
   GoalView,
@@ -66,12 +66,18 @@ function GoalPopover({
     try {
       if (action === 'cancel') {
         await controlGoal(sessionId, { action: 'cancel', goalId: goal.goalId, reason: '用户手动取消目标' });
+      } else if (action === 'resume') {
+        await controlGoal(sessionId, { action, goalId: goal.goalId, expectedRevision: goal.revision });
       } else {
         await controlGoal(sessionId, { action, goalId: goal.goalId });
       }
       await onRefresh();
-    } catch (err) { setError(describeError(err)); }
-    finally { setBusy(false); }
+    } catch (err) {
+      if (action === 'resume' && err instanceof ApiError && err.code === 'GOAL_REVISION_CONFLICT') {
+        setError('目标已变化，本次未继续执行。请核对最新目标、进度和受阻原因后再决定。');
+        await onRefresh();
+      } else { setError(describeError(err)); }
+    } finally { setBusy(false); }
   };
 
   const updateBudget = async () => {
@@ -89,7 +95,7 @@ function GoalPopover({
   };
 
   return (
-    <Popover.Root onOpenChange={open => { if (open) { setBudgetInput(String(goal.maxRounds)); void onRefresh(); } }}>
+    <Popover.Root onOpenChange={open => { if (open) { setError(null); setBudgetInput(String(goal.maxRounds)); void onRefresh(); } }}>
       <Popover.Trigger asChild>
         <button
           type="button"

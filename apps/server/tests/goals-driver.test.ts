@@ -133,7 +133,7 @@ test('SQLite refusing the round debit prevents admission and permits exactly one
     assert.deepEqual(f.store.get(ref.sessionId, ref.goalId), f.goal);
 
     db.exec('DROP TRIGGER deny_debit');
-    await f.driver.resume(ref);
+    await f.driver.resume({ ...ref, expectedRevision: failed.revision });
     await waitFor(async () => (await f.driver.report(ref)).lastAction === 'budget-exhausted');
     assert.equal(f.host.handles.length, 1);
     assert.equal((await f.driver.report(ref)).roundsUsed, 1);
@@ -157,12 +157,12 @@ test('a lost host acknowledgement blocks the goal and explicit resume never reus
     assert.match(blocked.blockedReason ?? '', /check.*usage/iu);
     assert.equal(f.host.handles.length, 1);
     f.host.submit = submit;
-    await f.driver.resume(ref);
+    await f.driver.resume({ ...ref, expectedRevision: blocked.revision });
     await delay(30);
     assert.equal(f.host.handles.length, 1);
     const current = f.store.getOpen(ref.sessionId)!;
-    await f.driver.setBudget({ ...ref, expectedRevision: current.revision, maxRounds: 2 });
-    await f.driver.resume(ref);
+    const raised = await f.driver.setBudget({ ...ref, expectedRevision: current.revision, maxRounds: 2 });
+    await f.driver.resume({ ...ref, expectedRevision: raised.revision });
     await waitFor(async () => (await f.driver.report(ref)).lastAction === 'budget-exhausted');
     assert.equal(f.host.handles.length, 2);
     assert.match(f.host.handles[1]!.input.requestId, /:r2:/u);
@@ -203,7 +203,9 @@ test('process exit inside submit leaves a durable debit and requires explicit re
       assert.equal((await driver.report(ref)).armed, false);
       await assert.rejects(driver.arm(ref), { code: 'GOAL_TRANSITION_INVALID' });
       assert.equal(host.submissions.length, 0);
-      await driver.resume(ref);
+      await assert.rejects(driver.resume({ ...ref, expectedRevision: f.goal.revision }), { code: 'GOAL_REVISION_CONFLICT' });
+      assert.deepEqual(store.getOpen(ref.sessionId), restored);
+      await driver.resume({ ...ref, expectedRevision: restored.revision });
       await waitFor(async () => (await driver.report(ref)).lastAction === 'budget-exhausted');
       assert.equal(host.handles.length, 1);
       assert.match(host.handles[0]!.input.requestId, /:r2:/u);
@@ -248,7 +250,7 @@ test('a second resume cannot disarm the last pending round or hide its failure',
   try {
     await f.driver.arm(ref);
     await waitFor(async () => (await f.driver.report(ref)).pendingRunId !== null);
-    const running = await f.driver.resume(ref);
+    const running = await f.driver.resume({ ...ref, expectedRevision: (await f.driver.report(ref)).revision });
     assert.equal(running.armed, true);
     assert.equal(running.lastAction, 'running');
     assert.equal(f.host.handles.length, 1);
@@ -278,11 +280,11 @@ test('failed SQLite settlement retains the round until the blocker can be record
     assert.equal(failed.armed, false);
     assert.equal(f.host.handles.length, 1);
     db.exec('DROP TRIGGER deny_settlement');
-    const firstResume = await f.driver.resume(ref);
+    const firstResume = await f.driver.resume({ ...ref, expectedRevision: failed.revision });
     assert.equal(firstResume.status, 'blocked');
     assert.equal(firstResume.armed, false);
     assert.equal(f.host.handles.length, 1);
-    await f.driver.resume(ref);
+    await f.driver.resume({ ...ref, expectedRevision: firstResume.revision });
     await waitFor(async () => (await f.driver.report(ref)).lastAction === 'budget-exhausted');
     assert.equal(f.host.handles.length, 2);
     assert.match(f.host.handles[1]!.input.requestId, /:r2:/u);
@@ -315,7 +317,7 @@ test('paused or complete goals cannot be armed; resume re-arms a paused goal', a
       error instanceof GoalStoreError && error.code === 'GOAL_TRANSITION_INVALID');
     assert.equal(f.host.submissions.length, 0);
     f.host.autoComplete = null;
-    await f.driver.resume(ref);
+    await f.driver.resume({ ...ref, expectedRevision: paused.revision });
     await waitFor(() => f.host.submissions.length === 1);
     await f.driver.stop(ref);
     assert.equal(f.host.cancels.length, 1);
@@ -356,8 +358,8 @@ test('pause followed immediately by resume starts a fresh pump without duplicati
     const ref = { sessionId: 'session-a', goalId: f.goal.goalId };
     await f.driver.arm(ref);
     await waitFor(() => f.host.submissions.length === 1);
-    await f.driver.pause(ref);
-    await f.driver.resume(ref);
+    const paused = await f.driver.pause(ref);
+    await f.driver.resume({ ...ref, expectedRevision: paused.revision });
     await waitFor(() => f.host.submissions.length === 2);
     const first = f.host.handles[0];
     assert.ok(first);

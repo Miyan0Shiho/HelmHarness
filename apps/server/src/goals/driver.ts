@@ -346,33 +346,30 @@ export class GoalDriver {
     return this.report(ref);
   }
 
-  /** Resume a paused or blocked goal and arm it again. */
-  async resume(ref: GoalRef): Promise<GoalDriverReport> {
+  /** Resume only the goal revision the caller reviewed, including a disarmed active goal. */
+  async resume(ref: GoalRef & { readonly expectedRevision: number | null }): Promise<GoalDriverReport> {
     this.#ensureOpen();
-    const state = this.#stateFor(ref);
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const latest = this.#requireGoal(ref);
-      if (latest.status === 'complete') {
-        throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'A completed goal cannot be resumed.', {
-          goalId: latest.goalId, status: latest.status,
-        });
-      }
-      if (latest.status === 'active') break;
-      if (latest.status === 'blocked' && latest.roundsUsed >= latest.maxRounds) {
-        state.lastAction = 'budget-exhausted';
-        return this.report(ref);
-      }
-      try {
-        this.#store.update({
-          sessionId: ref.sessionId, goalId: ref.goalId, expectedRevision: latest.revision,
-          action: { kind: 'resume' },
-        });
-        break;
-      } catch (error) {
-        if (!(error instanceof GoalStoreError) || error.code !== 'GOAL_REVISION_CONFLICT' || attempt === 2) {
-          throw error;
-        }
-      }
+    const latest = this.#requireGoal(ref);
+    if (latest.status === 'complete' || latest.status === 'cancelled') {
+      throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'A terminal goal cannot be resumed.', {
+        goalId: latest.goalId, status: latest.status,
+      });
+    }
+    if (ref.expectedRevision !== latest.revision) {
+      throw new GoalStoreError('GOAL_REVISION_CONFLICT',
+        'The goal changed or expectedRevision is missing. Refresh the goal and review it before resuming.',
+        { goalId: latest.goalId, currentRevision: latest.revision });
+    }
+    if (latest.status === 'blocked' && latest.roundsUsed >= latest.maxRounds) {
+      this.#stateFor(ref).lastAction = 'budget-exhausted';
+      return this.report(ref);
+    }
+    if (latest.status !== 'active') {
+      // A retry with a fresher revision would approve a different objective or blocker.
+      this.#store.update({
+        sessionId: ref.sessionId, goalId: ref.goalId, expectedRevision: ref.expectedRevision,
+        action: { kind: 'resume' },
+      });
     }
     return this.arm(ref);
   }

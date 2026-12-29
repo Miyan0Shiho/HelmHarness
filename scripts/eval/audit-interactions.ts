@@ -130,13 +130,14 @@ async function exercise(mode: typeof modes[number]) {
               count, goal.evidence.length], ['blocked', 'blocked', 1, 2, 1, 0]);
             if (mode === 'retry') break;
             resumed = true;
-            await service.controlGoal({ ...ref, goalId: goal.goalId, action: 'resume' });
+            await service.controlGoal({ ...ref, goalId: goal.goalId, action: 'resume', expectedRevision: goal.revision });
           } else if (mode === 'budget' && !raised && driver && goal && driver.lastAction === 'budget-exhausted') {
             raised = true;
             const handle = { sessionId, goalId: goal.goalId };
             const updated = await service.controlGoal({ ...handle, action: 'budget', maxRounds: 2, expectedRevision: goal.revision });
             assert.equal(updated.driver?.armed, false);
-            await service.controlGoal({ ...handle, action: 'resume' });
+            assert.ok(updated.goal);
+            await service.controlGoal({ ...handle, action: 'resume', expectedRevision: updated.goal.revision });
           } else break;
         }
         await delay(4);

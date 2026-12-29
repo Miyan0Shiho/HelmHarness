@@ -64,6 +64,14 @@ reports `continuation.armed = false`; no autonomous round is implied.
 
 ## Lifecycle
 
+The Web client sends `action: "resume"`, `goalId` and the displayed goal's
+`expectedRevision` to `POST /api/sessions/:id/goal/control`. A missing or
+stale revision on an unfinished goal returns `409 GOAL_REVISION_CONFLICT`.
+Refresh with `GET /api/sessions/:id/goal` and review the objective, progress
+and any blocker before deciding again. Do not automatically retry with a
+new revision. Terminal goals still reject resume with `GOAL_TRANSITION_INVALID`.
+Pause, stop and cancel still take the goal ID alone.
+
 Before calling `submit`, the driver commits a round debit and its request ID
 together in `goals.sqlite`. The reservation increments the goal revision.
 A failed debit prevents submission. The prompt carries no writable revision.

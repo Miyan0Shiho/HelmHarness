@@ -85,7 +85,9 @@ export type GoalControlInput = {
   readonly sessionId: string;
   readonly goalId: string;
 } & (
-  | { readonly action: 'resume' | 'pause' | 'stop' }
+  // Legacy HTTP clients supply no revision. Null can only yield a conflict.
+  | { readonly action: 'resume'; readonly expectedRevision: number | null }
+  | { readonly action: 'pause' | 'stop' }
   | { readonly action: 'cancel'; readonly reason?: string }
   | { readonly action: 'budget'; readonly expectedRevision: number; readonly maxRounds: number }
 );

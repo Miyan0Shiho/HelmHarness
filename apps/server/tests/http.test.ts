@@ -129,12 +129,32 @@ test('goal REST validates scope, revisions and local origin without implicitly a
     assert.equal(changed.json().goal.maxRounds, 7);
     assert.equal(changed.json().driver.armed, false);
     assert.equal((await f.app.inject({ method: 'POST', url: path + '/control', payload })).statusCode, 409);
+    const legacy = { action: 'resume', goalId: goal.goalId };
+    for (const attempt of [legacy, { ...legacy, expectedRevision: goal.revision }]) {
+      const stale = await f.app.inject({ method: 'POST', url: path + '/control', payload: attempt });
+      assert.equal(stale.statusCode, 409);
+      assert.equal(stale.json().error.code, 'GOAL_REVISION_CONFLICT');
+      assert.match(stale.json().error.message, /refresh/i);
+      assert.deepEqual((await f.app.inject({ url: path })).json(), changed.json());
+    }
+    for (const expectedRevision of [0, -1, 1.5, '2', null]) {
+      const malformed = await f.app.inject({
+        method: 'POST', url: path + '/control', payload: { ...legacy, expectedRevision },
+      });
+      assert.equal(malformed.statusCode, 400);
+    }
     assert.equal((await f.app.inject({ method: 'POST', url: '/api/sessions/' + other.sessionId + '/goal/control',
       payload: { action: 'pause', goalId: goal.goalId } })).statusCode, 404);
     const paused = await f.app.inject({ method: 'POST', url: path + '/control', payload: { action: 'pause', goalId: goal.goalId } });
     assert.equal(paused.statusCode, 200);
     assert.equal(paused.json().goal.status, 'paused');
     assert.equal(paused.json().driver.armed, false);
+    const stale = await f.app.inject({
+      method: 'POST', url: path + '/control', payload: { ...legacy, expectedRevision: changed.json().goal.revision },
+    });
+    assert.equal(stale.statusCode, 409);
+    assert.equal(stale.json().error.code, 'GOAL_REVISION_CONFLICT');
+    assert.deepEqual((await f.app.inject({ url: path })).json(), paused.json());
   } finally { await f.close(); }
 });
 
@@ -154,6 +174,7 @@ test('goal REST rejects budget and resume requests for a cancelled goal without 
     assert.equal(cancelled.driver.armed, false);
     for (const payload of [
       { action: 'resume', goalId },
+      { action: 'resume', goalId, expectedRevision: cancelled.goal.revision },
       { action: 'budget', goalId, expectedRevision: cancelled.goal.revision, maxRounds: 7 },
     ]) {
       const denied = await f.app.inject({ method: 'POST', url, payload });
