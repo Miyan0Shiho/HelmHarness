@@ -1,0 +1,33 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { compareHandover, isHandoverKey } from '../src/lib/handover.ts';
+
+test('the signed version need not be the larger number or the last occurrence', () => {
+  const a = '概览\r\nRV35\t录音\t2026\t4\t23K\r\nRV350\t录音\t2026\t1\t22A';
+  const b = '交接RV35的录音采用第 1 版，来源第 2 行。';
+  assert.equal(compareHandover(a, b, 'RV35').status, 'unknown');
+  const diff = compareHandover(a, b, 'RV35', 4);
+  assert.equal(diff.status, 'different');
+  assert.deepEqual(diff.source, [{ number: 2, text: a.split('\r\n')[1], versions: ['4'] }]);
+  assert.deepEqual(diff.target[0]?.versions, ['1']);
+  assert.equal(compareHandover('RV35 v1', 'RV35 version 4.', 'RV35').status, 'different');
+  assert.equal(compareHandover('RV35 版本号：4.2', 'RV35 rev 4.2', 'RV35').status, 'same');
+});
+
+test('ambiguous or absent labels and inconsistent rows cannot produce agreement', () => {
+  assert.equal(compareHandover('V35 待核实', 'V35 无记录', 'V35').status, 'unknown');
+  assert.equal(compareHandover('V35 版本 7', 'V35 v6', 'V35').status, 'different');
+  for (const text of ['RV35 v1 / v2', 'RV35 v1\nRV35 v2', 'RV35 待核实', 'RV35 v1-rc1',
+    'RV35 v1.2.3.4.5', 'RV35 v1\nRV35 无版本', 'RV35 version 123456789', 'missing']) {
+    assert.equal(compareHandover('RV35 v1', text, 'RV35').status, 'unknown', text);
+  }
+});
+
+test('exact keys include punctuation and exclude prefixes and neighboring IDs', () => {
+  const text = 'RV350 RV35.1 X-RV35 project/RV35 RV35_2 1RV35 rv35 v2\n请核对RV35的版本：2';
+  const group = compareHandover('RV35第2版', text, 'RV35');
+  assert.equal(group.status, 'same');
+  assert.deepEqual(group.target.map(row => row.number), [2]);
+  assert.equal(compareHandover('p/RV35 v1', '看p/RV35第 2 版', 'p/RV35').status, 'different');
+  for (const bad of [' ', 'a\n', 'x.*', 'A'.repeat(65), 'X+', 'a//x']) assert.equal(isHandoverKey(bad), false);
+});
