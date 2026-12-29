@@ -219,6 +219,16 @@ export function openDatabase(filePath: string): DatabaseHandle {
     // Additive host metadata, separate from the v2 runtime projections.
     // A pending row is committed in the very transaction deleting a session.
     db.exec('CREATE TABLE IF NOT EXISTS pending_session_cleanup (session_id TEXT PRIMARY KEY) STRICT;');
+    // Replaying a rewind targets the source, but its run belongs to the new
+    // branch. Keep a tombstone until the source itself is deleted.
+    db.exec(`CREATE TABLE IF NOT EXISTS rewind_receipts (
+      source_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      branch_id TEXT UNIQUE REFERENCES sessions(session_id) ON DELETE SET NULL,
+      admitted INTEGER NOT NULL DEFAULT 0 CHECK (admitted IN (0, 1)),
+      PRIMARY KEY (source_session_id, request_id)
+    ) STRICT;`);
     return db;
   } catch (error) {
     try {

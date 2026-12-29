@@ -1,5 +1,5 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isNativeError } from 'node:util/types';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
@@ -42,7 +42,7 @@ import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
 import { attachmentGuide, sessionBase, restoreSessionSkills } from './session-instructions.ts';
-import type { SqliteStore, SessionRecord } from './storage/index.ts';
+import { canonicalJson, type SqliteStore, type SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
 import { probeModelConnection } from './model-connection.ts';
 import {
@@ -633,6 +633,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
    * are ready. No new execution is started in this window. */
   async function forkLocked<T>(
     source: SessionRecord, input: ForkInput, beforePublish: (fork: SessionRecord) => T,
+    rewind?: { readonly requestId: string; readonly requestHash: string },
   ): Promise<{ fork: SessionRecord; result: T }> {
     const sessionId = randomUUID();
     const profile = profiles.get(source.sessionId);
@@ -644,7 +645,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       fork = store.forkSessionSync({ sourceSessionId: source.sessionId, sessionId,
         cwd: worktree?.path ?? source.cwd,
         ...(input.title === undefined ? {} : { title: input.title }),
-        ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) });
+        ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) }, rewind);
       result = beforePublish(fork);
     } catch (error) {
       if (fork) {
@@ -673,6 +674,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   function inheritRewindMode(sourceId: string, forkId: string) {
     const mode = permissions.getPolicy(sourceId).mode;
     if (permissions.getPolicy(forkId).mode !== mode) permissions.setMode(forkId, mode);
+  }
+
+  function incompleteRewind(branchId: string) {
+    return new ServiceFailure('REWIND_INCOMPLETE',
+      '分支已创建，后续操作未确认。请先检查分支 ' + branchId + ' 的记录和实际改动，再决定是否重新发送。', 409);
   }
 
 /** Only idempotent, session-scoped local maintenance belongs here. Never
@@ -1168,32 +1174,56 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       await session(sessionId);
       return store.listSessionBranches(sessionId);
     },
-    async rewindSession(input) {
-      const { fork: forked } = await admitted(() => locked(input.sessionId, async () => {
-        const source = idleSource(input.sessionId, input.expectedLastSeq);
+    async rewindSession({ sessionId, requestId, ...body }) {
+      // Serialize through child admission, never through model completion. The
+      // nested session lock is always for a freshly allocated child.
+      return admitted(() => locked(sessionId, async () => {
+        const prompt = body.newPrompt?.trim() ? body.newPrompt : undefined;
+        const receipt = requestId === undefined ? undefined : {
+          requestId, requestHash: createHash('sha256').update(canonicalJson(body)).digest('hex'),
+        };
+        // A retry may arrive after the source has advanced. Reading the prior
+        // result needs no fresh cursor, but must never create another branch.
+        if (receipt) {
+          const previous = store.rewindReceipt(sessionId, receipt.requestId);
+          if (previous) {
+            if (previous.requestHash !== receipt.requestHash) {
+              throw new ServiceFailure('REWIND_REQUEST_CONFLICT', '分支请求编号已用于其他内容，请重新确认。', 409);
+            }
+            if (!previous.session) {
+              throw new ServiceFailure('REWIND_BRANCH_REMOVED', '先前创建的分支已移除，本次未重新执行。', 409);
+            }
+            if (!previous.admitted || (prompt !== undefined && !previous.run)) throw incompleteRewind(previous.session.sessionId);
+            return { session: previous.session, ...(prompt !== undefined && previous.run ? { run: previous.run } : {}) };
+          }
+        }
+        const source = idleSource(sessionId, body.expectedLastSeq);
         // Uploaded files belong to the source session. A branch receives
         // history only, so reject before creating an unusable new branch.
-        if (input.attachments?.length) {
+        if (body.attachments?.length) {
           throw new ServiceFailure('ATTACHMENT_UNAVAILABLE', '附件仅属于原会话，请先创建分支再重新上传。', 409);
         }
-        return forkLocked(source, input, branch => inheritRewindMode(input.sessionId, branch.sessionId));
-      }));
-      if (input.newPrompt !== undefined && input.newPrompt.trim() !== '') {
-        const submitted = await service.submit({
-          sessionId: forked.sessionId,
-          requestId: input.requestId ?? randomUUID(),
-          text: input.newPrompt,
-          ...(input.skills ? { skills: input.skills } : {}),
+        const { fork } = await forkLocked(source, { sessionId, ...body },
+          branch => inheritRewindMode(sessionId, branch.sessionId), receipt);
+        const submitted = prompt === undefined ? null : await service.submit({
+          sessionId: fork.sessionId, requestId: requestId ?? randomUUID(), text: prompt,
+          ...(body.skills ? { skills: body.skills } : {}),
         });
-        return { session: forked, run: submitted.run };
-      }
-      if (input.skills?.length) {
-        await admitted(() => locked(forked.sessionId, async () => {
-          const ext = await resourcesFor(await session(forked.sessionId));
-          stageSkills(forked.sessionId, ext.skills, input.skills)?.();
-        }));
-      }
-      return { session: forked };
+        // A listener may have submitted a separate prompt to the just-published branch.
+        // No prior run in a fresh fork can be this operation's own retry.
+        if (submitted?.duplicate) throw incompleteRewind(fork.sessionId);
+        if (!submitted && body.skills?.length) {
+          await locked(fork.sessionId, async () => {
+            const ext = await resourcesFor(await session(fork.sessionId));
+            stageSkills(fork.sessionId, ext.skills, body.skills)?.();
+          });
+        }
+        if (receipt) {
+          try { store.acknowledgeRewind(sessionId, receipt.requestId, fork.sessionId); }
+          catch { throw incompleteRewind(fork.sessionId); }
+        }
+        return { session: fork, ...(submitted ? { run: submitted.run } : {}) };
+      }));
     },
     async listWorktrees() {
       ensureOpen();

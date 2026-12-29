@@ -490,8 +490,41 @@ export class SqliteStore implements Store {
     return this.forkSessionSync(input);
   }
 
+  /** A rewind is a two-stage operation. An unfinished second stage is never
+   * retried implicitly, even if another prompt later reused the same id. */
+  rewindReceipt(sourceSessionId: string, requestId: string) {
+    const source = parseInput(IdSchema, 'rewind.sourceSessionId', sourceSessionId);
+    const request = parseInput(IdSchema, 'rewind.requestId', requestId);
+    return this.#readTransaction(() => {
+      const receipt = this.#db.prepare<[string, string], {
+        request_hash: string; branch_id: string | null; admitted: number;
+      }>(`SELECT request_hash, branch_id, admitted FROM rewind_receipts
+          WHERE source_session_id = ? AND request_id = ?`).get(source, request);
+      if (!receipt) return null;
+      const branch = receipt.branch_id !== null ? this.#sessionRow(receipt.branch_id) : undefined;
+      const run = branch && receipt.admitted === 1
+        ? this.#db.prepare<[string, string], RunRow>(
+          'SELECT * FROM runs WHERE session_id = ? AND request_id = ?',
+        ).get(branch.session_id, request)
+        : undefined;
+      return {
+        requestHash: receipt.request_hash, admitted: receipt.admitted === 1,
+        session: branch ? sessionRecord(branch) : null, run: run ? storedRun(run) : null,
+      };
+    });
+  }
+
+  /** This acknowledges admission only. The current run status stays in runs. */
+  acknowledgeRewind(sourceSessionId: string, requestId: string, branchId: string): void {
+    this.#assertOpen();
+    const result = this.#db.prepare(`UPDATE rewind_receipts SET admitted = 1
+      WHERE source_session_id = ? AND request_id = ? AND branch_id = ? AND admitted = 0`)
+      .run(sourceSessionId, requestId, branchId);
+    if (result.changes !== 1) throw new RuntimeError('STORE_FAILURE', 'Could not acknowledge the rewind.');
+  }
+
   /** Synchronous so a host can prepare related local effects before publishing the new session. */
-  forkSessionSync(input: ForkSessionInput): SessionRecord {
+  forkSessionSync(input: ForkSessionInput, rewind?: { readonly requestId: string; readonly requestHash: string }): SessionRecord {
     const parsed = parseInput(ForkSessionSchema, 'forkSession', input);
     return this.#transaction(() => {
       const source = this.#db.prepare<[string], SessionRow>('SELECT * FROM sessions WHERE session_id = ?').get(parsed.sourceSessionId);
@@ -515,6 +548,10 @@ export class SqliteStore implements Store {
         'SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?',
       ).get(parsed.sourceSessionId)?.seq ?? 0;
       this.#db.prepare('INSERT INTO session_lineage VALUES (?, ?, ?, ?, ?)').run(id, source.session_id, count, last, at);
+      if (rewind) {
+        this.#db.prepare(`INSERT INTO rewind_receipts (source_session_id, request_id, request_hash, branch_id)
+          VALUES (?, ?, ?, ?)`).run(source.session_id, rewind.requestId, rewind.requestHash, id);
+      }
 
       const resultAt = this.#db.prepare<[number, string, string], RunRow & { partial: number }>(
         `SELECT r.*, EXISTS(

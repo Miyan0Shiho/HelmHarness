@@ -75,7 +75,11 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 游标只表示已持久化的事件位置。仍在运行时，快照可包含 `partialAssistant`，只保留同一运行最后一条正式消息之后、快照游标以内的正文和推理片段。客户端按 `runId` 恢复显示，继续消费游标后的事件，收到正式消息后替换临时前缀。前缀不写回模型历史。见[套接字测试](../apps/server/tests/http.test.ts)与[浏览器断线复测](../scripts/verification/sse-ui.ts)。
 
-`POST /api/sessions/:id/rewind` 从指定消息边界建立新分支。客户端可附上显示历史时的 `expectedLastSeq`，过期返回 `409 CHECKPOINT_HISTORY_CHANGED`。重新加载并让用户核对范围，不要自动重发。文件回退还可附上 `expectedFiles`，见上文恢复点约定。
+`POST /api/sessions/:id/rewind` 从指定消息边界建立新分支。客户端可附上显示历史时的 `expectedLastSeq`，建立新分支时若游标已过期，返回 `409 CHECKPOINT_HISTORY_CHANGED`。请重新加载并核对范围。文件回退还可附上 `expectedFiles`，见上文恢复点约定。
+
+编辑重发、重新生成与单独分叉时，为每次意图生成新的 `requestId`。响应丢失后先检查分支列表，需要核对原请求时保持相同的源会话、编号和请求体。服务将请求体摘要和分支标识与分支一起写入主库。已确认接纳的请求即使重启或源会话新增消息，也只返回原分支及对应运行的当前状态。省略编号的旧客户端每次调用都会独立建分支。相同编号改动请求体会返回 `409 REWIND_REQUEST_CONFLICT`，分支已删除时返回 `409 REWIND_BRANCH_REMOVED`。源会话删除后清除相关回执。
+
+分支创建与后续提示或技能接纳分两步。接纳回执写入失败时，即使模型可能已经开始执行，再次提交同一请求也只返回 `409 REWIND_INCOMPLETE`。先按提示检查原分支、文件和用量。服务不会根据不完整的记录重新调用模型。见[分支重试回归](../apps/server/tests/rewind-idempotency.test.ts)。
 
 **附件可见范围**　上传成功时文件即登记在当前会话。服务可能在后续模型步骤的 `<session_files>` 中列出整个会话的文件名、类型、大小、编号和可用路径。清除输入框中的附件只取消随消息附带，不会删除会话文件，也不能撤回已经发出的信息。需要删除时从会话文件列表处理。上述列表本身不含文件正文。原会话的附件不能直接带入新分支，已移除或归属错误的附件会返回 `409 ATTACHMENT_UNAVAILABLE`。
 
