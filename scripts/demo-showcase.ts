@@ -10,6 +10,8 @@ import { createShowcaseDirectory } from './demo-showcase-directory.ts';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const webRoot = join(projectRoot, 'apps', 'web');
+const goalObjective = '列出引擎层预算计算需要补充的边界测试';
+const goalRequest = `请提议一个持续目标，${goalObjective}。等我批准后最多自主推进 1 轮。`;
 
 // Tiny valid 160x96 PNG banner (generated procedurally without external deps via raw zlib)
 import { deflateSync } from 'node:zlib';
@@ -416,6 +418,18 @@ function makeShowcaseProvider(): Provider {
 
       // Tool result follow-up
       if (last?.role === 'tool') {
+        if (last.toolCallId.startsWith('call_goal_')) {
+          const content = last.isError
+            ? '本次持续目标提案未成功执行。拒绝提案不会启动自主推进。'
+            : '创建工具已返回结果，请在持续目标面板核对实际状态和已用轮次。';
+          yield { type: 'content', delta: content };
+          yield {
+            type: 'turn',
+            message: { role: 'assistant', content, reasoning: '', toolCalls: [], finishReason: 'stop' },
+            usage: null,
+          };
+          return;
+        }
         const isImg = last.contentBlocks?.some(b => b.type === 'image');
         const isAskResult = (() => {
           try {
@@ -644,17 +658,18 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
-      if (text.includes('__SEED_GOAL__')) {
-        const reasoning = '用户要求持续推进重构目标，调用 create_goal 建立持久化目标以便在顶栏展示进度胶囊。';
+      if (last?.role === 'user' && !last.origin && text === goalRequest) {
+        const reasoning = '先提交目标和轮次上限供用户审批。';
         toolCalls.push({
           id: `call_goal_${randomUUID().slice(0, 6)}`,
           name: 'create_goal',
           argumentsJson: JSON.stringify({
-            objective: '完成引擎层边界测试补齐并验证 100% 预算安全余量',
-            maxRounds: 12,
+            objective: goalObjective,
+            userRequest: goalRequest,
+            maxRounds: 1,
           }),
         });
-        const content = '已为你建立持续目标，顶栏会出现「持续目标」进度胶囊，点击即可暂停、恢复、调整轮次上限或查看证据。';
+        const content = '持续目标尚未创建。请在审批卡中核对目标和上限。允许后最多自主推进 1 轮，拒绝则不创建。';
         yield { type: 'reasoning', delta: reasoning };
         yield { type: 'content', delta: content };
         yield {
@@ -855,15 +870,16 @@ async function seedShowcase(address: string, wsApp: string, wsPaper: string): Pr
     await delay(40);
   }
 
-  // 5. Session 3: Persistent Goal Session (paused so user can inspect/resume/adjust budget)
-  const s3 = (await post('/api/sessions', { cwd: wsApp, title: '③ 持续目标（Goal）进度与预算控制' })) as { sessionId: string };
-  await post(`/api/sessions/${s3.sessionId}/messages`, { requestId: randomUUID(), text: '建立持续推进目标 __SEED_GOAL__' });
-  await waitIdle(address, getHeaders, s3.sessionId);
-  const goalView = (await (await fetch(`${address}/api/sessions/${s3.sessionId}/goal`, { headers: getHeaders })).json()) as {
-    goal: { goalId: string } | null;
-  };
-  if (goalView.goal) {
-    await post(`/api/sessions/${s3.sessionId}/goal/control`, { action: 'pause', goalId: goalView.goal.goalId });
+  // 5. Leave the goal proposal for the user. Seeding must never arm autonomous work.
+  const s3 = (await post('/api/sessions', { cwd: wsApp, title: '③ 持续目标提案与轮次审批' })) as { sessionId: string };
+  await post(`/api/sessions/${s3.sessionId}/messages`, { requestId: randomUUID(), text: goalRequest });
+  for (let i = 0; ; i += 1) {
+    const view = await (await fetch(`${address}/api/sessions/${s3.sessionId}`, { headers: getHeaders })).json() as {
+      approvals: { toolName: string }[];
+    };
+    if (view.approvals.some(a => a.toolName === 'create_goal')) break;
+    if (i >= 120) throw new Error('Showcase goal proposal did not reach approval.');
+    await delay(40);
   }
 
   // 6. Session 4: Read-only Code Review Session
