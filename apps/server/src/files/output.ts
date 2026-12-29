@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, rmSync, type BigIntStats } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import type { PreparedToolCall } from '@helmharness/runtime';
-import { writeAtomicFile } from '../atomic-file.ts';
+import { FileChangedDuringWriteError, writeAtomicFile } from '../atomic-file.ts';
 import { bindMutation, preparedMutation, type WorkspaceMutation } from '../tools/workspace-mutation.ts';
 import { contentFile, contentVersion, copyContent, sameFile, type StoredFilePaths } from './content.ts';
 import { FileProcessingError } from './types.ts';
@@ -106,10 +106,15 @@ export async function buildDocument(options: DocumentOutput): Promise<Record<str
     mkdirSync(dirname(absolutePath), { recursive: true });
     validateCurrent();
     const receipt = approval ? Buffer.allocUnsafe(Number(staged.size)) : undefined;
-    writeAtomicFile(absolutePath, fd => copyContent(validateBuild, fd, staged, receipt), {
-      validateCurrent,
-      ...(prior ? { preserveMode: Number(prior.mode) } : {}),
-    });
+    try {
+      writeAtomicFile(absolutePath, fd => copyContent(validateBuild, fd, staged, receipt), {
+        validateCurrent,
+        ...(prior ? { preserveMode: Number(prior.mode) } : { createOnly: true }),
+      });
+    } catch (error) {
+      if (error instanceof FileChangedDuringWriteError || (!prior && (error as NodeJS.ErrnoException)?.code === 'EEXIST')) changed();
+      throw error;
+    }
     // Cleanup or registration may still fail. The completed write must
     // remain recoverable without claiming any subsequent user save.
     if (receipt && approval) approval.mutation.published.set(absolutePath, receipt);

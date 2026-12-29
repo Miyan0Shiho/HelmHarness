@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { JsonObject } from '@helmharness/runtime';
+import { CheckpointManager, wrapToolsWithCheckpoints } from '../src/checkpoints/index.ts';
 import { createFileTools, FileArtifactManager } from '../src/files/index.ts';
 import { StoredFilePaths } from '../src/files/content.ts';
 import { createCompositeTools } from '../src/tools/composite.ts';
 import { preparedMutation } from '../src/tools/workspace-mutation.ts';
+import { competeAtPublication } from './concurrent-create.ts';
 import { cleanupTestWorkspaces, context, createTestWorkspace } from './tool-harness.ts';
 
 function fixture(t: TestContext) {
@@ -22,6 +24,26 @@ function fixture(t: TestContext) {
 }
 
 const workbook = { format: 'xlsx', outputPath: 'table.xlsx', spec: { rows: [['n'], [7]] }, renderPreview: false };
+
+test('a user creation after the final stat is never replaced, published or recorded as a document edit', async t => {
+  const { cwd, tools, prepare, manager, sessionId, dataDir } = fixture(t);
+  const checkpoints = new CheckpointManager({ dataDir });
+  try {
+    const registry = wrapToolsWithCheckpoints(tools, checkpoints, { cwd, sessionId });
+    const outputPath = 'new.docx';
+    const target = join(cwd, outputPath);
+    const prepared = await prepare('doc_generate', { format: 'docx', outputPath, renderPreview: false });
+    const result = await competeAtPublication(t, target, () => registry.execute(prepared, context('call')));
+    assert.ok(readFileSync(target).equals(Buffer.from('concurrent save')), 'the user document must survive');
+    assert.equal(result.isError, true);
+    assert.match(result.content, /FILE_CHANGED/u);
+    assert.equal(preparedMutation(prepared)?.published.size, 0);
+    assert.deepEqual(manager.listArtifacts(sessionId), []);
+    assert.deepEqual(checkpoints.listCheckpoints(sessionId, cwd).flatMap(stage => stage.files), []);
+    assert.deepEqual(readdirSync(cwd), [outputPath]);
+    assert.deepEqual(readdirSync(join(dataDir, 'artifacts', 'files')), []);
+  } finally { checkpoints.close(); }
+});
 
 test('a document proposal cannot overwrite a user file created while waiting for approval', async t => {
   const { cwd, tools, prepare, manager, sessionId } = fixture(t);

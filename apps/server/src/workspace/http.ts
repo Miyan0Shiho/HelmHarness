@@ -318,15 +318,16 @@ function saveWorkspaceFile(
   }
   try {
     writeAtomicFile(target, bytes, {
-      ...(current ? { preserveMode: current.mode } : {}),
+      ...(current ? { preserveMode: current.mode } : { createOnly: true }),
       validateCurrent() {
         if (expectedVersion !== undefined) verifyVersion(guard, path, target, expectedVersion);
         else if (resolveFile(guard, path) !== target) throw fileConflict();
       },
     });
   } catch (error) {
-    if (error instanceof FileChangedDuringWriteError
-      || (expectedVersion !== undefined && (error as NodeJS.ErrnoException).code === 'ENOENT')) throw fileConflict();
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (error instanceof FileChangedDuringWriteError || (!current && code === 'EEXIST')
+      || (expectedVersion !== undefined && code === 'ENOENT')) throw fileConflict();
     throw error;
   }
   return { relPath: toPosixRel(guard.workspace, target), sizeBytes: bytes.length };
