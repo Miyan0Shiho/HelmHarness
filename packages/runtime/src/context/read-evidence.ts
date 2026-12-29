@@ -115,12 +115,25 @@ export function closingReadHistory(input: Pick<RecallInput,
 // paths, mixed case and Unicode words. Keep punctuation inside an identifier.
 // Deliberately no semantic expansion or model-generated query terms.
 const words = /(?:[\p{L}\p{M}\p{N}_]+(?:[.:/+-][\p{L}\p{M}\p{N}_]+)*)/gu;
-function terms(text: string, limit = 128): Map<string, number> {
-  const result = new Map<string, number>();
+// A Han sentence can touch a complete numbered key (请核对RV35的版本).
+// Keep the original word too. Never peel off a suffix or a namespace, and
+// apply the same boundaries to queries, amendment links and source rows.
+const hanKeys = /(?<=^|\p{Script=Han})[A-Za-z0-9_]+(?:[.:/+-][A-Za-z0-9_]+)*(?=$|\p{Script=Han})/gu;
+function* literalTerms(text: string, mixed: boolean): Generator<readonly [string, number]> {
   for (const m of text.matchAll(words)) {
     const token = m[0];
-    if (token.length < 3 || token.length > 64 || !/\p{L}/u.test(token)) continue;
-    if (!result.has(token)) result.set(token, m.index);
+    if (token.length >= 3 && token.length <= 64 && /\p{L}/u.test(token)) yield [token, m.index];
+    if (!mixed || !/\d/.test(token) || !/\p{Script=Han}/u.test(token)) continue;
+    for (const key of token.matchAll(hanKeys)) {
+      const id = key[0];
+      if (id.length >= 3 && id.length <= 64 && /[A-Za-z]/.test(id) && /\d/.test(id)) yield [id, m.index + key.index];
+    }
+  }
+}
+function terms(text: string, mixed: boolean, limit = 128): Map<string, number> {
+  const result = new Map<string, number>();
+  for (const [token, offset] of literalTerms(text, mixed)) {
+    if (!result.has(token)) result.set(token, offset);
     if (result.size > limit) break;
   }
   return result;
@@ -151,7 +164,7 @@ function queries(user: string, start: number, sources: readonly SourceText[], ph
   const byPriority = (a: Query, b: Query) =>
     Number(b.at === start) - Number(a.at === start) || b.priority - a.priority;
   const add = (text: string, at: number, direct: boolean, offset = 0) => {
-    const entries = terms(text);
+    const entries = terms(text, phrases);
     // A large document is evidence, not an implicit search for all its words.
     if (entries.size > (direct ? 96 : 32)) return false;
     const identifiers = [...entries.keys()].filter(term => score(term) === 4).length;
@@ -193,7 +206,7 @@ function queries(user: string, start: number, sources: readonly SourceText[], ph
 const maxPerTerm = 16;
 const maxLines = 24;
 const maxExtendedLines = 32;
-function matches(query: readonly Query[], sources: readonly SourceText[], visible: number, start: number) {
+function matches(query: readonly Query[], sources: readonly SourceText[], visible: number, start: number, mixed: boolean) {
   const byTerm = new Map(query.map(q => {
     const numbered = score(q.term) === 4;
     return [q.term, { q, numbered, keep: q.at === start || numbered, hits: [] as Hit[], links: new Set<string>() }];
@@ -208,9 +221,9 @@ function matches(query: readonly Query[], sources: readonly SourceText[], visibl
   for (const s of sources) {
     if (!selfOnly.size) break;
     if (s.position >= visible) continue;
-    for (const match of s.body.matchAll(words)) {
-      const origin = selfOnly.get(match[0]);
-      if (origin !== undefined && origin !== s.position) selfOnly.delete(match[0]);
+    for (const [term] of literalTerms(s.body, mixed)) {
+      const origin = selfOnly.get(term);
+      if (origin !== undefined && origin !== s.position) selfOnly.delete(term);
       if (!selfOnly.size) break;
     }
   }
@@ -231,7 +244,7 @@ function matches(query: readonly Query[], sources: readonly SourceText[], visibl
       const text = raw.endsWith('\r') ? raw.slice(0,-1) : raw;
       line++;
       let first: string | undefined, kept: string | undefined;
-      const candidates = terms(text, Number.MAX_SAFE_INTEGER);
+      const candidates = terms(text, mixed, Number.MAX_SAFE_INTEGER);
       if (phrases) for (const [term, at] of triples(text)) {
         if (byTerm.get(term)?.q.phrase && !candidates.has(term)) candidates.set(term, at);
       }
@@ -338,8 +351,9 @@ export function recallEvidence(input: RecallInput): Recall | undefined {
       history.slice(start + 1).some(m => m.role === 'user')) return;
   const inspection = evidence ? input.inspection ?? evidence.index.inspect(sessionId, history, evidence.authorize) : undefined;
   const sources = inspection?.sources ?? [];
+  const phrases = evidence?.phrases !== false;
   const { groups, ...selection } = sources.length
-    ? matches(queries(request.content, start, sources, evidence?.phrases !== false, visible), sources, visible, start)
+    ? matches(queries(request.content, start, sources, phrases, visible), sources, visible, start, phrases)
     : { groups: [] };
   const skipped: SkippedGroup[] = [];
   const details = () => ({ ...selection,
