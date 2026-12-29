@@ -228,6 +228,7 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   task_wait: '等待任务完成',
   task_stop: '停止后台任务',
   task_list: '查看后台任务',
+  task_status: '查看进程状态',
   task_resize: '调整终端尺寸',
   run_code: '执行代码编排',
   skill: '启用技能',
@@ -289,7 +290,7 @@ export function formatCny(cny: number | null | undefined): string {
 }
 
 export function friendlyToolName(name: string): string {
-  if (TOOL_LABELS[name]) return TOOL_LABELS[name];
+  if (Object.hasOwn(TOOL_LABELS, name)) return TOOL_LABELS[name]!;
   if (name.startsWith('mcp__')) {
     const parts = name.slice(5).split('__');
     if (parts.length >= 2) return `${parts[0]} · ${parts.slice(1).join('_')}`;
