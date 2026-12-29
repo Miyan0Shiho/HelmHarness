@@ -197,7 +197,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly toolName: string;
     readonly beforeTree: ShadowTree;
   }): boolean {
-    const unavailable = (issue: 'after_tree_unavailable' | 'diff_unavailable' | 'before_blob_unavailable' | 'unsafe_path' | 'already_present', path?: string) => {
+    const unavailable = (issue: 'after_tree_unavailable' | 'diff_unavailable' | 'before_blob_unavailable' | 'after_blob_unavailable' | 'unsafe_path' | 'already_present', path?: string) => {
       observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
         stage: 'checkpoint_error', source: 'shadow', issue, call: e.ref(input.toolCallId),
         tool: e.tool(input.toolName), shadow: e.ref(input.beforeTree.sha),
@@ -260,16 +260,14 @@ export class CheckpointManager implements CheckpointManagementApi {
       const beforeExists = beforeData !== null;
       const beforeSha256 = beforeData === null ? null : this.#store.saveBlob(beforeData);
 
-      let afterExists = false;
-      let afterData: Buffer | null = null;
-      let afterSha256: string | null = null;
-      let afterMode: number | null = null;
-      if (existsSync(canonical) && statSync(canonical).isFile()) {
-        afterExists = true;
-        afterMode = statSync(canonical).mode;
-        afterData = readFileSync(canonical);
-        afterSha256 = this.#store.saveBlob(afterData);
+      const afterExists = change.status !== 'D';
+      const after = afterExists ? this.#shadow.readAfterFile(input.sessionId, input.cwd, afterTree, change, canonical) : null;
+      if (afterExists && !after) {
+        complete = unavailable('after_blob_unavailable', relPath);
+        continue;
       }
+      const afterData = after?.data ?? null;
+      const afterSha256 = afterData === null ? null : this.#store.saveBlob(afterData);
       if (beforeExists === afterExists && beforeSha256 === afterSha256) continue;
 
       const existingEntry = this.#store.getFileEntry(stage.checkpointId, relPath);
@@ -287,7 +285,7 @@ export class CheckpointManager implements CheckpointManagementApi {
         relPath,
         beforeExists,
         beforeSha256,
-        beforeMode: beforeExists ? afterMode : null,
+        beforeMode: beforeExists ? after?.mode ?? null : null,
         afterExists,
         afterSha256,
         diffPreview: buildDiffPreview(relPath, effectiveBeforeData, afterData),

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import childProcess, { type SpawnOptions } from 'node:child_process';
+import childProcess, { execFileSync, type SpawnOptions } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -69,6 +69,67 @@ test('apply_patch preserves explicit CRLF and never treats a workspace file as t
   const result = await callTool(registry, 'apply_patch', { patch });
   assert.equal(result.isError, false, result.content);
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\r\nTWO\r\n');
+});
+
+test('apply_patch keeps explicit line endings and leaves repository attributes and index untouched', async () => {
+  const { workspace } = createTestWorkspace();
+  const attributes = '*.txt text eol=lf\n';
+  writeFileSync(join(workspace, '.gitattributes'), attributes);
+  const opts = { cwd: workspace, windowsHide: true, stdio: 'ignore' } as const;
+  execFileSync(hostGit, ['init', '--quiet'], opts);
+  execFileSync(hostGit, ['add', '--', '.gitattributes'], opts);
+  const index = readFileSync(join(workspace, '.git', 'index'));
+  const target = join(workspace, 'note.txt');
+  writeFileSync(target, '甲\r\n乙\r\n');
+  const registry = createLocalTools({ workspace });
+  const patch = lines('--- a/note.txt', '+++ b/note.txt', '@@ -1,2 +1,2 @@', ' 甲\r', '-乙\r', '+丙\r');
+  const result = await callTool(registry, 'apply_patch', { patch });
+  assert.equal(result.isError, false, result.content);
+  assert.deepEqual(readFileSync(target), Buffer.from('甲\r\n丙\r\n'));
+  assert.deepEqual(readFileSync(join(workspace, '.git', 'index')), index);
+  assert.equal(readFileSync(join(workspace, '.gitattributes'), 'utf8'), attributes);
+});
+
+test('an ambiguous metadata-only section cannot disappear from a partially applied Git patch', async () => {
+  const { workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'a.txt'), 'one\n');
+  const registry = createLocalTools({ workspace });
+  const patch = lines(
+    'diff --git a/a.txt b/a.txt', '--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-one', '+ONE',
+    'diff --git a/other.txt b/empty.txt', 'new file mode 100644', 'index 0000000..e69de29',
+  );
+  await assert.rejects(callTool(registry, 'apply_patch', { patch }), ToolInputError);
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+  assert.equal(existsSync(join(workspace, 'empty.txt')), false);
+  const deleting = lines('diff --git a/a.txt b/a.txt', 'deleted file mode 100644', 'index e69de29..0000000');
+  await assert.rejects(callTool(registry, 'apply_patch', { patch: deleting }), ToolInputError);
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+});
+
+test('apply_patch supports an unquoted empty Git path containing spaces', async () => {
+  const { workspace } = createTestWorkspace();
+  const registry = createLocalTools({ workspace });
+  const patch = lines('diff --git a/empty file.txt b/empty file.txt', 'new file mode 100644', 'index 0000000..e69de29');
+  const result = await callTool(registry, 'apply_patch', { patch });
+  assert.equal(result.isError, false, result.content);
+  assert.equal(readFileSync(join(workspace, 'empty file.txt')).length, 0);
+});
+
+test('unplanned staged files abort the entire patch before the first workspace write', async () => {
+  const { workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'a.txt'), 'one\n');
+  const gitPath = fixtureGit(workspace, lines(
+    'if (process.argv.includes("--check")) process.exit(0);',
+    'require("node:fs").writeFileSync("a.txt", "ONE");',
+    'require("node:fs").writeFileSync("other.txt", "unexpected");',
+  ));
+  const registry = createLocalTools({ workspace, gitPath });
+  const patch = lines('--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-one', '+ONE');
+  const result = await callTool(registry, 'apply_patch', { patch });
+  assert.equal(result.isError, true);
+  assert.match(result.content, /outside the approved patch plan/);
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+  assert.equal(existsSync(join(workspace, 'other.txt')), false);
 });
 
 test('apply_patch parses removed lines that start with -- inside a hunk', async () => {
