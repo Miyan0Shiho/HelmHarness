@@ -168,6 +168,8 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 普通对话、压缩和自主轮默认均不重发模型请求。DeepSeek 适配器禁止 HTTP 重定向，请直接填写服务的最终地址。断连、超时、网关故障或异常响应流可能发生在上游已经接收请求之后。此时 `run.status` 或 `compaction.failed` 的 `error.details.providerOutcome` 为 `unknown`，自动压缩还会保留 `summaryCode`。同一会话重复提交相同的对话 `requestId` 可查询原运行结果，新请求可能再次计费。接入自定义 Provider、显式开启 SDK 重试或替换 fetch 时需单独核查传输行为。构建运行时后，执行 `node --test apps/server/tests/dispatch-policy.test.ts` 可使用模拟传输和本机回环服务验证。
 
+空闲会话的 `GET /api/sessions/:id` 在最近一次运行或压缩结果未确认时返回可选 `providerWarning`。其中 `seq` 与历史游标来自同一事务，`runId` 和 `compactionId` 中只有对应的一个有值。取消或中断时另有 `reason` 字段，值为 `cancelled` 或 `interrupted`。该提示无法证明实际派发或扣费。新一轮运行或开始压缩会替换此前提示，压缩前因历史不足而跳过会保留原提示。会话分支的历史快照不会产生新的派发提示。
+
 `GET /api/sessions/:id/goal` 读取当前目标，无未完成目标时可返回最近的终态记录。读取不会启动执行。`POST /api/sessions/:id/goal/control` 接受 `goalId` 与 `resume`、`pause`、`stop` 或 `cancel` 动作。调整上限传入 `action: "budget"`、`expectedRevision` 和 `maxRounds`，旧版本返回 409。已取消与已完成的目标不能恢复或修改预算，服务返回 `409 GOAL_TRANSITION_INVALID`。目标展示与接口测试见[审查记录](work/strict-audit.md)。
 
 ### v0.2.0 MCP、浏览器与桌面
