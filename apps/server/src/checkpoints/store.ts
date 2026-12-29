@@ -59,6 +59,7 @@ export class CheckpointStore {
         UNIQUE(checkpoint_id, rel_path)
       );
       CREATE INDEX IF NOT EXISTS idx_file_cp_session_path ON file_checkpoints(session_id, rel_path, updated_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_file_cp_path_owner ON file_checkpoints(rel_path COLLATE NOCASE, session_id);
 
       CREATE TABLE IF NOT EXISTS non_recoverable_ops (
         op_id TEXT PRIMARY KEY,
@@ -212,6 +213,16 @@ export class CheckpointStore {
     ).get(sessionId, storedPath(relPath)) as { sha256: string | null } | undefined;
     if (row === undefined) return { found: false, sha256: null };
     return { found: true, sha256: row.sha256 };
+  }
+
+  hasFileChanges(path: string, inWorkspace: (id: string) => boolean): boolean {
+    // Resolve the workspace only for matching relative paths. A fork may share
+    // a directory with its parent without owning any checkpoint rows itself.
+    const owners = this.#db.prepare<[string], { session_id: string }>(
+      'SELECT DISTINCT session_id FROM file_checkpoints WHERE rel_path = ? COLLATE NOCASE',
+    ).iterate(storedPath(path));
+    for (const row of owners) if (inWorkspace(row.session_id)) return true;
+    return false;
   }
 
   listFileEntries(checkpointId: string): FileCheckpointEntry[] {

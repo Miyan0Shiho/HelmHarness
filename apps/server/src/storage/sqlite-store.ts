@@ -588,6 +588,17 @@ export class SqliteStore implements Store {
     return this.#db.prepare<[], { cwd: string }>('SELECT DISTINCT cwd FROM sessions').all().map(row => row.cwd);
   }
 
+  /** No transcript, title or branch data leaves the store for a custody check. */
+  sessionUsesWorkspace(sessionId: string, cwd: string): boolean {
+    this.#assertOpen();
+    const row = this.#db.prepare<[string], { cwd: string }>(
+      'SELECT cwd FROM sessions WHERE session_id = ?',
+    ).get(sessionId);
+    if (!row) return false;
+    return process.platform === 'win32' || process.platform === 'darwin'
+      ? row.cwd.toLowerCase() === cwd.toLowerCase() : row.cwd === cwd;
+  }
+
   async listSessions(options: ListSessionsOptions = {}): Promise<SessionRecord[]> {
     const parsed = parseInput(ListSessionsSchema, 'listSessions', options);
     this.#assertOpen();

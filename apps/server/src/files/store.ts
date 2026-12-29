@@ -74,6 +74,7 @@ export class FilesStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_session_artifacts_session ON session_artifacts(session_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_session_artifacts_path ON session_artifacts(file_path COLLATE NOCASE);
 
       CREATE TABLE IF NOT EXISTS session_file_directories (
         kind TEXT NOT NULL CHECK (kind IN ('upload', 'preview')),
@@ -148,6 +149,13 @@ export class FilesStore {
     this.#db.prepare(
       'UPDATE session_artifacts SET preview_pages_json = ?, preview_pdf_path = ? WHERE artifact_id = ?',
     ).run(JSON.stringify(previewPages), previewPdfPath, artifactId);
+  }
+
+  /** Check one public path without loading artifact contents or preview metadata. */
+  hasWorkspaceArtifact(absolutePath: string): boolean {
+    return !!this.#db.prepare(
+      'SELECT 1 FROM session_artifacts WHERE file_path = ? COLLATE NOCASE LIMIT 1',
+    ).get(absolutePath);
   }
 
   listArtifacts(sessionId: string): SessionArtifactRecord[] {
