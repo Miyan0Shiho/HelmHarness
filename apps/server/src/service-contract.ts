@@ -1,6 +1,8 @@
 import type { TraceBundle, TraceOverview, TracePage, TraceQuery } from '@helmharness/contracts';
 import type {
   ApprovalResolutionAction,
+  EvidenceMutation,
+  EvidenceView,
   PermissionMode,
   SessionPermissionPolicy,
 } from '@helmharness/contracts';
@@ -211,6 +213,8 @@ export interface HarnessService {
   listSessions(options?: { readonly limit?: number; readonly offset?: number; readonly query?: string }): Promise<readonly SessionRecord[]>;
   getSession(input: { readonly sessionId: string }): Promise<SessionView>;
   getSessionRecord(input: { readonly sessionId: string }): Promise<SessionRecord>;
+  getEvidence(input: { readonly sessionId: string }): Promise<EvidenceView>;
+  updateEvidence(input: { readonly sessionId: string; readonly change: EvidenceMutation }): Promise<EvidenceView>;
   getInstructions(input: { readonly sessionId?: string; readonly cwd?: string }): Promise<InstructionsView>;
   activateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;
   deactivateSkill(input: { readonly sessionId: string; readonly name: string }): Promise<InstructionsView>;

@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { isNativeError } from 'node:util/types';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
-  ApprovalResolutionBodySchema, DEEPSEEK_MODELS, UpdateSessionPermissionBodySchema,
-  findDeepSeekModelSpec, getApprovalRuleScope, type TraceBundle, type TraceQuery,
+  ApprovalResolutionBodySchema, DEEPSEEK_MODELS, EvidenceMutationSchema, UpdateSessionPermissionBodySchema,
+  findDeepSeekModelSpec, getApprovalRuleScope, type EvidenceMutation, type TraceBundle, type TraceQuery,
 } from '@helmharness/contracts';
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
@@ -42,6 +42,7 @@ import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
 import { attachmentGuide, sessionBase, restoreSessionSkills } from './session-instructions.ts';
+import { SessionEvidence } from './session-evidence.ts';
 import type { SqliteStore, SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
 import { probeModelConnection } from './model-connection.ts';
@@ -51,6 +52,7 @@ import {
 
 interface RuntimeEntry {
   readonly runtime: AgentRuntime;
+  readonly readIndex: ReadEvidence['index'] | undefined;
   readonly skills: SkillLibrary;
   readonly revision: number;
   readonly unsubscribe: () => void;
@@ -78,6 +80,8 @@ export interface CreateServiceOptions {
   readonly runtimeConfig?: RuntimeConfigOverrides;
   /** Host-only authority for immutable, non-private source versions. Not a file access grant. */
   readonly readEvidence?: ReadEvidence;
+  /** Enable explicit user consent only on an authenticated local application. */
+  readonly localEvidence?: boolean;
   /** Frozen offline studies only. Independent of tool definitions and instructions. */
   readonly legacyReadHeader?: boolean;
   /** Opt in to read_file/write_file only. Names are public, exact and never bypass other checks. */
@@ -165,6 +169,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const defaultWorkspace = workspacePath(options.defaultWorkspace);
   const permissions = new PermissionManager(options.dataDir);
   const entries = new Map<string, RuntimeEntry>();
+  const localSources = new Map<string, SessionEvidence>();
   // Session extensions outlive a provider/configuration replacement. In
   // particular a model settings update must not silently deactivate a skill.
   const resources = new Map<string, SessionResources>();
@@ -504,12 +509,64 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
   }
 
+  function canReuseEvidence(id: string, path: string): boolean {
+    if (!permitted('read_file') || (grants && !grants.allows('read_file', path))) return false;
+    // A sliced permission, approval prompt or active hook cannot authorize this reuse.
+    const policy = hooks.getConfig();
+    if (policy.enabled && (policy.userRules.some(rule => rule.enabled)
+      || Object.keys(policy.trustedProjects).length)) return false;
+    for (const input of [{ path }, { path, offset: 0, limit: 2000 }]) {
+      checkTool('read_file', input);
+      if (permissions.evaluate({ sessionId: id, toolName: 'read_file', input, definitionRequiresApproval: false })
+        .kind !== 'allow') return false;
+    }
+    return true;
+  }
+
+  function sourceGrants(record: SessionRecord): SessionEvidence {
+    const id = record.sessionId;
+    const existing = localSources.get(id);
+    if (existing) return existing;
+    const mode = options.runtimeConfig?.contextEvidence;
+    const managed = options.readEvidence || options.localRecording || options.legacyReadHeader
+      || grants || (mode !== undefined && mode !== 'recover');
+    const state = new SessionEvidence(id, record.cwd, {
+      reason: options.demo ? 'demo' : managed ? 'host' : !options.localEvidence ? 'unauthenticated' : null,
+      protectedPaths: [...serviceProtectedPaths, ...(options.executionPolicy?.protectedPaths ?? [])],
+      canRead: path => canReuseEvidence(id, path),
+      wasEdited: file => files.hasWorkspaceArtifact(file)
+        || checkpoints.hasFileChanges(file, (owner, root) => store.sessionUsesWorkspace(owner, root)),
+    });
+    localSources.set(id, state);
+    return state;
+  }
+
+  function sessionEvidence(id: string, change?: EvidenceMutation) {
+    return locked(id, async () => {
+      const state = sourceGrants(statusFor(id).session);
+      const granting = change?.action === 'grant';
+      // Validate history before changing any grant. Without history, still
+      // list and revoke existing permissions, but never attest to a receipt.
+      const snapshot = state.active || granting ? await store.loadSession(id).catch(error => {
+        if (granting) throw error;
+        return null;
+      }) : null;
+      if (change) state.mutate(change, statusFor(id).activeRun !== null || entries.get(id)?.compaction != null);
+      return state.view(snapshot?.messages ?? []);
+    });
+  }
+
   async function runtimeFor(id: string): Promise<RuntimeEntry> {
     const record = await session(id);
+    // A grant for another session must not switch this runtime into recovery mode.
+    const local = localSources.get(id);
+    const evidence: ReadEvidence | undefined = options.readEvidence?.index.belongsTo(id)
+      ? options.readEvidence : local?.active ? local : undefined;
     const existing = entries.get(id);
     if (existing !== undefined) {
       // Never change provider/key or execution ownership underneath an active operation.
-      if (existing.revision === revision || existing.compaction !== null || statusFor(id).activeRun !== null) return existing;
+      if ((existing.revision === revision && existing.readIndex === evidence?.index)
+        || existing.compaction !== null || statusFor(id).activeRun !== null) return existing;
       await existing.runtime.close();
       existing.unsubscribe();
       entries.delete(id);
@@ -531,25 +588,14 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ? options.localRecording.wrap(baseProvider) : baseProvider;
     const extensions = await resourcesFor(record);
     const isReview = profiles.get(id).kind === 'review';
-    // A grant for another session must not switch this runtime into recovery mode.
-    const evidence = options.readEvidence?.index.belongsTo(id) ? options.readEvidence : undefined;
     const runtime = createRuntime({
       ...(evidence ? { readEvidence: { index: evidence.index, ...(evidence.phrases === false ? { phrases: false } : {}),
         ...(evidence.handoffReads === false ? { handoffReads: false } : {}),
         ...(evidence.allowExtraUserGroup === true ? { allowExtraUserGroup: true } : {}),
         authorize(source) {
-          if (source.sessionId !== id || !permitted('read_file')
-            || (grants && !grants.allows('read_file', source.path))) return false;
-          // The authority applies to complete source files. A sliced permission,
-          // an approval prompt or an active hook cannot authorize this reuse.
-          const policy = hooks.getConfig();
-          if (policy.enabled && (policy.userRules.some(rule => rule.enabled)
-            || Object.keys(policy.trustedProjects).length)) return false;
-          for (const input of [{ path: source.path }, { path: source.path, offset: 0, limit: 2000 }]) {
-            checkTool('read_file', input);
-            if (permissions.evaluate({ sessionId: id, toolName: 'read_file', input, definitionRequiresApproval: false })
-              .kind !== 'allow') return false;
-          }
+          if (source.sessionId !== id) return false;
+          // Local grants check this policy inside their synchronous version check.
+          if (evidence !== local && !canReuseEvidence(id, source.path)) return false;
           return evidence.authorize(source) === true && extensions.acceptsEvidencePath(source.path);
         },
       } } : {}),
@@ -577,7 +623,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       toolsRestricted: !!grants || allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
     }));
     const entry: RuntimeEntry = {
-      runtime, skills: extensions.skills, revision, compaction: null,
+      runtime, skills: extensions.skills, revision, readIndex: evidence?.index, compaction: null,
       unsubscribe: runtime.subscribe(runtimeRecord => {
         const event = runtimeRecord.event;
         if (event.type === 'message.assistant' && event.message.content.trim() !== '') {
@@ -724,7 +770,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     settings: () => settings.view(),
     updateSettings(input) {
       ensureOpen();
+      const previous = localSources.size ? settings.view().provider.baseUrl : undefined;
       const next = settings.update(input);
+      if (next.provider.baseUrl !== previous) for (const state of localSources.values()) state.invalidate();
       revision += 1;
       notify({ kind: 'settings-changed', settings: next });
       return next;
@@ -786,6 +834,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         if (!await store.deleteSession(sessionId, { queueCleanup: true })) {
           throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
         }
+        localSources.delete(sessionId);
         void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
         try { finishSessionCleanup(sessionId); }
         finally { notify({ kind: 'session-deleted', sessionId }); }
@@ -926,6 +975,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ensureOpen();
       return session(sessionId);
     },
+    getEvidence: ({ sessionId }) => sessionEvidence(sessionId),
+    updateEvidence: ({ sessionId, change }) => sessionEvidence(sessionId, EvidenceMutationSchema.parse(change)),
     async getSession({ sessionId }): Promise<SessionView> {
       ensureOpen();
       const projection = store.sessionProjection(sessionId);
@@ -1390,7 +1441,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       files.close();
       checkpoints.close();
       questions.close();
-      entries.clear(); resources.clear(); listeners.clear();
+      entries.clear(); resources.clear(); listeners.clear(); localSources.clear();
       goals.close();
       if ([...closedRuntimes, ...closedResources, ...closedCapabilities].some(result => result.status === 'rejected')) {
         throw new ServiceFailure('RESOURCE_CLOSE_FAILED', 'One or more session resources could not be closed.', 500);

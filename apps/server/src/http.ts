@@ -5,6 +5,7 @@ import Fastify from 'fastify';
 import { z } from 'zod';
 import {
   ApprovalResolutionBodySchema,
+  EvidenceMutationSchema,
   UpdateSessionPermissionBodySchema,
   isDeepSeekVisionModel,
 } from '@helmharness/contracts';
@@ -343,6 +344,21 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     });
   });
   app.get('/api/sessions/:id', async request => service.getSession({ sessionId: SessionParams.parse(request.params).id }));
+  app.get('/api/sessions/:id/evidence', async request => {
+    const sessionId = SessionParams.parse(request.params).id;
+    const view = await service.getEvidence({ sessionId });
+    return !authToken?.trim() && view.enabled
+      ? { sessionId, enabled: false, reason: 'unauthenticated', revision: '', sources: [] } : view;
+  });
+  app.post('/api/sessions/:id/evidence', async request => {
+    if (!authToken?.trim()) {
+      throw new ServiceFailure('EVIDENCE_DISABLED', 'Source grants require local authentication.', 403);
+    }
+    return service.updateEvidence({
+      sessionId: SessionParams.parse(request.params).id,
+      change: EvidenceMutationSchema.parse(request.body),
+    });
+  });
   app.patch('/api/sessions/:id', async request => service.renameSession({
     sessionId: SessionParams.parse(request.params).id,
     title: RenameSession.parse(request.body).title,
