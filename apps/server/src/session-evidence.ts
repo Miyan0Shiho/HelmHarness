@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import {
   EVIDENCE_LIMITS, isEvidencePath, type EvidenceMutation, type EvidenceView,
@@ -16,6 +16,7 @@ interface Source {
   readonly identity: string;
   readonly receiptChars: number;
   stale: boolean;
+  invalidated?: true;
 }
 
 interface EvidencePolicy {
@@ -60,19 +61,25 @@ export class SessionEvidence implements ReadEvidence {
   }
 
   get active(): boolean { return this.#sources.size > 0; }
+  get revision(): string { return this.#revision; }
 
-  #snapshot(path: string, sha256: string): Source {
-    if (!isEvidencePath(path)) denied();
+  #resolve(path: string) {
+    if (!isEvidencePath(path) || !this.#policy.canRead(path)) denied();
+    const guard = new PathGuard(this.#cwd, this.#policy.protectedPaths);
+    if (guard.workspace !== this.#cwd) denied();
+    const files = new FileGrantPolicy({ read: [path], write: [] });
+    const file = files.resolve(guard, 'read_file', path);
+    if (this.#policy.wasEdited(file)) denied();
+    return { file, files, guard };
+  }
+
+  #snapshot(path: string, sha256: string, expectedIdentity?: string): Source {
     let current;
     let stamp;
     try {
-      if (!this.#policy.canRead(path)) denied();
-      const guard = new PathGuard(this.#cwd, this.#policy.protectedPaths);
-      if (guard.workspace !== this.#cwd) denied();
-      const files = new FileGrantPolicy({ read: [path], write: [] });
-      const file = files.resolve(guard, 'read_file', path);
-      if (this.#policy.wasEdited(file)) denied();
+      const { file, files, guard } = this.#resolve(path);
       stamp = identity(file);
+      if (expectedIdentity !== undefined && stamp !== expectedIdentity) denied();
       current = readFileSnapshot(file, EVIDENCE_LIMITS.bytes);
       if (files.resolve(guard, 'read_file', path) !== file || identity(file) !== stamp) denied();
     } catch { denied(); }
@@ -91,7 +98,8 @@ export class SessionEvidence implements ReadEvidence {
   #valid(source: Source): boolean {
     if (source.stale) return false;
     try {
-      if (this.#snapshot(source.path, source.sha256).identity === source.identity) return true;
+      this.#snapshot(source.path, source.sha256, source.identity);
+      return true;
     } catch { /* Fail closed without disclosing a path or a file error. */ }
     source.stale = true;
     this.index.forget(source.path);
@@ -103,10 +111,34 @@ export class SessionEvidence implements ReadEvidence {
     return sessionId === this.#id && !!source && sha256 === source.sha256 && this.#valid(source);
   };
 
+  /** The approval check is independent of the receipt index and transcript.
+   * Never reopen a stale original for content or probe a withdrawn grant. A
+   * second external edit can invalidate a warning via permitted metadata alone. */
+  approvalState() {
+    let changed = false;
+    const stale = [];
+    for (const [i, source] of [...this.#sources.values()].entries()) {
+      const prior = source.stale;
+      if (this.#valid(source)) continue;
+      if (!prior) changed = true;
+      let stamp = null;
+      if (!source.invalidated) {
+        try { stamp = identity(this.#resolve(source.path).file); }
+        catch { /* Unknown, including denied paths. No content fallback. */ }
+      }
+      stale.push([i, stamp]);
+    }
+    return {
+      valid: stale.length === 0, changed,
+      fingerprint: createHash('sha256').update(JSON.stringify(stale)).digest('hex'),
+    };
+  }
+
   /** A provider change invalidates even a yet-unconfirmed preview in another window. */
   invalidate(): void {
     for (const source of this.#sources.values()) {
       source.stale = true;
+      source.invalidated = true;
       this.index.forget(source.path);
     }
     this.#revision = randomUUID();

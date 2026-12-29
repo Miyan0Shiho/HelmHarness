@@ -51,6 +51,9 @@ export type ApprovalResolutionAction = z.infer<typeof ApprovalResolutionActionSc
 export const ApprovalResolutionBodySchema = z.object({
   decision: ApprovalResolutionActionSchema,
   reason: z.string().trim().min(1).max(1000).optional(),
+  /** Web requests check current original versions before permitting a pending write.
+   * A review identifier confirms one previously returned warning. */
+  evidenceReview: z.union([z.literal('check'), z.uuid()]).optional(),
   /** Optional rule pattern when decision is 'approve_session' or 'approve_rule'. */
   rulePattern: z.string().trim().min(1).max(512).optional(),
 }).strict();

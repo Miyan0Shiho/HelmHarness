@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -9,7 +9,9 @@ import { fileURLToPath } from 'node:url';
 import type { EvidenceMutation, EvidenceView } from '@helmharness/contracts';
 import { ReadIndex, type Provider, type ProviderRequest } from '@helmharness/runtime';
 import { createApplication } from '../src/application.ts';
+import { SessionEvidence } from '../src/session-evidence.ts';
 import { SqliteStore } from '../src/storage/index.ts';
+import { FileGrantPolicy } from '../src/tools/file-grants.ts';
 
 const webRoot = fileURLToPath(new URL('../../web', import.meta.url));
 const digest = (body: string) => createHash('sha256').update(body).digest('hex');
@@ -65,7 +67,7 @@ async function fixture(t: TestContext, mode: 'local' | 'demo' | 'host' | 'unauth
   let origin = await app.listen(0);
   await app.service.createSession({ sessionId });
   const request = async <T>(route: string, body?: object, expected = 200, id = sessionId, headers = {}) => {
-    const result = await fetch(origin + '/api/sessions/' + id + route, {
+    const result = await fetch(origin + (route.startsWith('/api/') ? route : '/api/sessions/' + id + route), {
       headers: { authorization: 'Bearer local-test', ...(body ? { 'content-type': 'application/json' } : {}), ...headers },
       ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
     });
@@ -101,8 +103,38 @@ async function fixture(t: TestContext, mode: 'local' | 'demo' | 'host' | 'unauth
       await delay(10);
     }
   };
+  const propose = async (path: string, id = sessionId, wait?: () => Promise<void>) => {
+    const before = calls.length;
+    steps.push({ path, content: 'proposed text', ...(wait ? { wait } : {}) }, null);
+    await request('/messages', { requestId: 'input-' + before, text: 'Write a file.' }, 200, id);
+    const until = async (phase: 'pending' | 'idle') => {
+      const deadline = Date.now() + 15000;
+      for (;;) {
+        const view = await app.service.getSession({ sessionId: id });
+        if (phase === 'pending' ? view.approvals.length : view.activity.kind === 'idle') return view;
+        assert.ok(Date.now() < deadline, 'expected ' + phase + ' proposal');
+        await delay(10);
+      }
+    };
+    const { approvalId } = (await until('pending')).approvals[0]!;
+    const vote = (input: object, expected = 200) => request<{
+      error: { code: string; message: string; detail: { reviewId: string } };
+    }>('/api/approvals/' + approvalId, input, expected);
+    const review = async (input: object) => {
+      const result = await vote(input, 409);
+      assert.doesNotMatch(JSON.stringify(result), /original\.tsv|J83 suspended|proposed text|sensitive/);
+      assert.equal(result.error.code, 'EVIDENCE_REVIEW_REQUIRED');
+      assert.deepEqual(Object.keys(result.error.detail), ['reviewId']);
+      assert.match(result.error.detail.reviewId, /^[0-9a-f-]{36}$/u);
+      assert.equal((await until('pending')).approvals[0]!.approvalId, approvalId);
+      assert.equal(calls.length, before + 1, 'a warning must not cause another provider turn');
+      assert.ok(!existsSync(join(workspace, path)));
+      return result.error.detail.reviewId;
+    };
+    return { approvalId, vote, review, done: () => until('idle') };
+  };
   return {
-    workspace, calls, list, request, change, grant, run,
+    workspace, calls, list, request, change, grant, run, propose,
     get bus() { return app.globalBus; },
     get service() { return app.service; },
     async reopen() { await app.close(); app = await open(); origin = await app.listen(0); },
@@ -112,6 +144,134 @@ async function fixture(t: TestContext, mode: 'local' | 'demo' | 'host' | 'unauth
 function mutation(view: EvidenceView, action: EvidenceMutation['action'] = 'grant'): EvidenceMutation {
   return { action, path: source, expectedVersion: digest(original), expectedRevision: view.revision };
 }
+
+test('approval evidence review holds the write and rule until the same choice and state are confirmed', async t => {
+  const f = await fixture(t);
+  await f.grant(source);
+  await f.run('Read.', [{ path: source }, null]);
+  const pending = await f.propose('out.txt');
+  const before = await f.service.getPermissions({ sessionId });
+  const updates: object[] = [];
+  t.after(f.bus.subscribe(raw => {
+    const { at, ...event } = JSON.parse(raw);
+    if (event.type === 'evidence.changed') updates.push(event);
+  }));
+  writeFileSync(join(f.workspace, source), 'replaced');
+  const decision = 'approve_session', rulePattern = 'out.txt';
+  const first = await pending.review({ decision: 'approve_rule', evidenceReview: 'check' });
+  const second = await pending.review({ decision, rulePattern, evidenceReview: first });
+  const third = await pending.review({ decision, rulePattern: '*.txt', evidenceReview: second });
+  writeFileSync(join(f.workspace, source), 'changed again');
+  const fourth = await pending.review({ decision, rulePattern: '*.txt', evidenceReview: third });
+  const last = await pending.review({ decision, rulePattern, evidenceReview: fourth });
+  assert.equal(new Set([first, second, third, fourth, last]).size, 5);
+  assert.deepEqual(updates, [{ type: 'evidence.changed', sessionId }]);
+  assert.deepEqual(await f.service.getPermissions({ sessionId }), before);
+  assert.equal((await f.list()).sources[0]!.status, 'stale');
+  await pending.vote({ decision, rulePattern, evidenceReview: last });
+  await pending.done();
+  assert.equal(readFileSync(join(f.workspace, 'out.txt'), 'utf8'), 'proposed text');
+  assert.equal((await f.service.getPermissions({ sessionId })).sessionRules[0]?.pattern, rulePattern);
+  assert.equal((await pending.vote({ decision, evidenceReview: last }, 409)).error.code, 'APPROVAL_NOT_FOUND');
+});
+
+test('approval evidence snapshots do not follow withdrawn grants into unrelated future runs', async t => {
+  const f = await fixture(t);
+  const granted = await f.grant(source);
+  const check = { decision: 'approve', evidenceReview: 'check' };
+  const waiting = await f.propose('waiting.txt');
+  await waiting.vote({ ...check, evidenceReview: 'invalid' }, 400);
+  await waiting.vote(check);
+  await waiting.done();
+  const pending = await f.propose('withdrawn.txt', sessionId, async () => {
+    await f.change(mutation(granted, 'revoke'));
+  });
+  const withdrawn = await pending.review(check);
+  await pending.vote({ decision: 'approve', evidenceReview: withdrawn });
+  await pending.done();
+  const next = await f.propose('fresh.txt');
+  assert.equal((await next.vote({ decision: 'approve', evidenceReview: withdrawn }, 409)).error.code,
+    'EVIDENCE_REVIEW_EXPIRED');
+  await next.vote(check);
+  await next.done();
+  assert.equal(readFileSync(join(f.workspace, 'fresh.txt'), 'utf8'), 'proposed text');
+});
+
+test('approval evidence warnings are unique to the proposal, session, and grant revision', async t => {
+  const f = await fixture(t);
+  const other = 'second';
+  await f.service.createSession({ sessionId: other });
+  await f.grant(source);
+  const grant = await f.grant(source, other);
+  const decision = 'approve';
+  const first = await f.propose('one.txt');
+  f.service.updateSettings({ provider: { baseUrl: 'https://other.invalid/v1' } });
+  const token = await first.review({ decision, evidenceReview: 'check' });
+  await first.vote({ decision: 'deny', evidenceReview: token });
+  await first.done();
+  assert.ok(!existsSync(join(f.workspace, 'one.txt')));
+  const second = await f.propose('two.txt');
+  const another = await second.review({ decision, evidenceReview: token });
+  await second.vote({ decision: 'deny' });
+  await second.done();
+  const third = await f.propose('two.txt', other);
+  const prior = await third.review({ decision, evidenceReview: another });
+  const changed = await f.list(other);
+  assert.notEqual(changed.revision, grant.revision);
+  await f.change(mutation(changed, 'revoke'), other);
+  const current = await third.review({ decision, evidenceReview: prior });
+  await f.service.approve({ approvalId: third.approvalId, decision, evidenceReview: current });
+  await third.done();
+  assert.equal(readFileSync(join(f.workspace, 'two.txt'), 'utf8'), 'proposed text');
+});
+
+test('approval evidence verifier failures remain reviewable without disclosing errors or blocking denials or legacy votes', async t => {
+  const f = await fixture(t);
+  await f.grant(source);
+  const method = t.mock.method(SessionEvidence.prototype, 'approvalState', () => { throw new Error('sensitive'); });
+  const decision = 'approve';
+  const pending = await f.propose('out.txt');
+  const review = await pending.review({ decision, evidenceReview: 'check' });
+  await pending.vote({ decision, evidenceReview: review });
+  await pending.done();
+  assert.equal(method.mock.callCount(), 2);
+  const denied = await f.propose('denied.txt');
+  await denied.vote({ decision: 'deny', evidenceReview: 'check' });
+  await denied.done();
+  const legacy = await f.propose('legacy.txt');
+  await legacy.vote({ decision });
+  await legacy.done();
+  assert.equal(method.mock.callCount(), 2);
+  assert.ok(!existsSync(join(f.workspace, 'denied.txt')));
+  assert.equal(readFileSync(join(f.workspace, 'legacy.txt'), 'utf8'), 'proposed text');
+});
+
+test('approval evidence confirms only the original proposal and never reopens a denied or withdrawn source', async t => {
+  const f = await fixture(t);
+  const grant = await f.grant(source);
+  const pending = await f.propose('out.txt');
+  await f.service.updatePermissions({ sessionId, addRule: {
+    scope: 'session', tool: 'read_file', effect: 'deny', pattern: source,
+  } });
+  const inspect = t.mock.method(FileGrantPolicy.prototype, 'resolve');
+  const decision = 'approve';
+  const token = await pending.review({ decision, evidenceReview: 'check' });
+  const originalList = SqliteStore.prototype.listPendingApprovals;
+  const altered = t.mock.method(SqliteStore.prototype, 'listPendingApprovals', async function(this: SqliteStore) {
+    return (await originalList.call(this)).map(item => ({ ...item, input: { path: 'other.txt', content: 'sensitive' } }));
+  });
+  try {
+    const rejected = await pending.vote({ decision, evidenceReview: token }, 409);
+    assert.equal(rejected.error.code, 'APPROVAL_CHANGED');
+    assert.doesNotMatch(JSON.stringify(rejected), /other\.txt|sensitive/);
+  } finally { altered.mock.restore(); }
+  await f.change(mutation(grant, 'revoke'));
+  const fresh = await pending.review({ decision, evidenceReview: token });
+  await pending.vote({ decision, evidenceReview: fresh });
+  await pending.done();
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.ok(!existsSync(join(f.workspace, 'other.txt')));
+});
 
 test('only committed evidence changes invalidate other tabs without broadcasting paths or versions', async t => {
   const f = await fixture(t);

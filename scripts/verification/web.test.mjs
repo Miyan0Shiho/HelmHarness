@@ -15,7 +15,7 @@ test('the browser gate runs controlled fixtures in order and reports every ordin
   assert.deepEqual(failed, ['session', 'trace']);
   assert.deepEqual(calls, browserChecks);
   assert.equal(new Set(calls).size, calls.length);
-  for (const required of ['v040', 'v050', 'sse', 'first-run', 'goal', 'provider-warning', 'evidence']) {
+  for (const required of ['v040', 'v050', 'sse', 'first-run', 'goal', 'provider-warning', 'evidence', 'approval-evidence']) {
     assert.ok(calls.includes(required), 'missing controlled browser check ' + required);
   }
   assert.throws(() => browserFile('verify-real-api'), /Unknown/);

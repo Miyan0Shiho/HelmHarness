@@ -64,3 +64,29 @@ test('compare delivered notes with code fields, but leave disputed or incomplete
   ]) assert.equal(compare(text).status, 'unknown', text);
   assert.equal(compare('GT17 v4\nGT17:v1-rc1').target.length, 2);
 });
+
+test('a TSV version belongs to one whole key cell on an undisputed row', () => {
+  const compare = (row: string) => compareHandover(row, 'GT17 第4版，核验码 Topaz92。', 'GT17', 4);
+  for (const row of [
+    'GT17\t已作废\t06:00\t4\tOld11',
+    'GT17\t待核实\t06:00\t4\tOld11',
+    'NX99\t前任GT17\t06:00\t4\tOld11',
+    'GT17\tGT17\t06:00\t4\tOld11',
+    'GT17\t备注GT17\t06:00\t4\tOld11',
+    'GT17\tHarbour\t07:40\t4\tTopaz92\twithdrawn',
+  ]) {
+    const result = compare(row);
+    assert.equal(result.status, 'unknown', row);
+    assert.deepEqual(result.source, [{ number: 1, text: row, versions: [] }]);
+  }
+  assert.equal(compare('GT17\tHarbour\t07:40\t4\tTopaz92').status, 'same');
+  assert.equal(compare('Harbour\t GT17 \t07:40\t1\tTopaz92').status, 'different');
+});
+
+test('handover line numbers follow LF positions, preserving embedded CR and removing CRLF endings', () => {
+  const result = compareHandover('标题\r附注\r\nGT17\tHarbour\t07:40\t4\tTopaz92\r\n',
+    '备注\rGT17 v1\r\n下一条', 'GT17', 4);
+  assert.equal(result.status, 'different');
+  assert.deepEqual(result.source, [{ number: 2, text: 'GT17\tHarbour\t07:40\t4\tTopaz92', versions: ['4'] }]);
+  assert.deepEqual(result.target, [{ number: 1, text: '备注\rGT17 v1', versions: ['1'] }]);
+});
