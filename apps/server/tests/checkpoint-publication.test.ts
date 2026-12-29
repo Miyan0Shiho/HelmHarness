@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { JsonObject, ToolRegistry } from '@helmharness/runtime';
@@ -19,7 +19,7 @@ function fixture(t: TestContext) {
 
 test('a receipt-capable registry keeps the exact publication across a concurrent save and rejects replay', async t => {
   const { cwd, wrap, stages, manager, sessionId } = fixture(t);
-  const path = join(cwd, 'out.pdf');
+  const path = join(realpathSync(cwd), 'out.pdf');
   let executions = 0;
   const tools = wrap({
     list: () => [],
@@ -55,12 +55,12 @@ test('unbound registries still capture partial move, deletion, edit and default 
   const path = (name: string) => join(cwd, name);
   for (const name of ['a', 'b', 'c', 'notes.latex']) writeFileSync(path(name), name);
   const failure = new Error('reported after publication');
-  const changed = [
+  const changed: Array<[string, JsonObject, () => void]> = [
     ['move_file', { from: 'a', to: 'new' }, () => renameSync(path('a'), path('new'))],
     ['delete_file', { path: 'b' }, () => unlinkSync(path('b'))],
     ['edit', { path: 'c' }, () => writeFileSync(path('c'), 'edited')],
     ['latex_compile', { texPath: 'notes.latex' }, () => writeFileSync(path('notes.pdf'), 'output')],
-  ] satisfies Array<[string, JsonObject, () => void]>;
+  ];
   for (const [name, input, publish] of changed) {
     let executions = 0;
     const tools = wrap({
