@@ -126,7 +126,7 @@ export const cancelSession = (
   target: { kind: 'run'; runId: string } | { kind: 'compaction'; compactionId: string },
 ) => apiRequest<{ ok: boolean }>(`/api/sessions/${enc(sessionId)}/cancel`, { method: 'POST', body: { target } });
 export const compactSession = (sessionId: string, requestId: string) =>
-  apiRequest<{ compactionId: string }>(`/api/sessions/${enc(sessionId)}/compact`, {
+  apiRequest<{ compactionId: string; duplicate?: true }>(`/api/sessions/${enc(sessionId)}/compact`, {
     method: 'POST',
     body: { requestId },
   });

@@ -131,6 +131,31 @@ test('snapshot and SSE run ids stay aligned with durable messages across refresh
   }
 });
 
+test('a replayed compaction acknowledgement refreshes the actual owner instead of reviving an old task', async () => {
+  overrides.set('GET /api/sessions/A', () => json(snapshot('A', 3)));
+  await state().selectSession('A');
+  overrides.set('POST /api/sessions/A/compact', () => json({ compactionId: 'previous', duplicate: true }));
+  const active = { kind: 'compaction', compactionId: 'current' };
+  overrides.set('GET /api/sessions/A', () => json({ ...snapshot('A', 3), activity: active }));
+  await state().triggerCompaction();
+  assert.deepEqual(state().activity, active);
+  assert.equal(state().activeCompactionId, 'current');
+  assert.equal(state().lastSeq, 3);
+  assert.equal(requests.filter(route => route === 'POST /api/sessions/A/compact').length, 1);
+});
+
+test('a replayed compaction cannot advance past unconsumed events or revive an idle operation', async () => {
+  await state().selectSession('A');
+  overrides.set('POST /api/sessions/A/compact', () => json({ compactionId: 'previous', duplicate: true }));
+  overrides.set('GET /api/sessions/A', () => json({ ...snapshot('A', 1), activity: { kind: 'compaction', compactionId: 'B' } }));
+  await state().triggerCompaction();
+  assert.equal(state().activity.kind, 'idle');
+  assert.equal(state().lastSeq, 0);
+  assert.equal(state().activeCompactionId, null);
+  sources.at(-1)!.record(1, { type: 'compaction.started', compactionId: 'B', trigger: 'manual', runId: null });
+  assert.deepEqual(state().activity, { kind: 'compaction', compactionId: 'B' });
+});
+
 test('an unmatched finish cannot claim an earlier run input, timing or nested tool', async () => {
   await state().selectSession('A');
   const stream = sources.at(-1)!;

@@ -1406,8 +1406,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async compact(input) {
       return admitted(() => locked(input.sessionId, async () => {
+        const prior = store.manualCompactionId(input.sessionId, input.requestId);
+        if (prior !== null) return { compactionId: prior, duplicate: true as const };
         const entry = await runtimeFor(input.sessionId);
         const handle = await entry.runtime.compact(input);
+        if (handle.duplicate) return { compactionId: handle.compactionId, duplicate: true as const };
         entry.compaction = handle;
         void handle.done.finally(() => {
           if (entry.compaction === handle) entry.compaction = null;

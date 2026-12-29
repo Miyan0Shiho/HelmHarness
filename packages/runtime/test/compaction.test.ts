@@ -86,6 +86,24 @@ const conversation: HistoryMessage[] = [
 ];
 
 describe('context compaction', () => {
+  it('fails closed before the hook or model if a manual reservation is not acknowledged', async () => {
+    const store = Object.assign(new MemoryStore(), {
+      async reserveCompaction() { throw new Error('no durable acknowledgement'); },
+    });
+    store.seed('s', conversation);
+    const provider = new ScriptedProvider();
+    let hooks = 0;
+    const runtime = createRuntime({
+      store, provider, tools: new ScriptedTools(), config: { compaction: SMALL_COMPACTION },
+      hooks: { async beforeCompact() { hooks++; return { decision: 'allow' }; } },
+    });
+    cleanups.push(() => runtime.close());
+    await expect(runtime.compact({ sessionId: 's', requestId: 'lost' })).rejects.toMatchObject({ code: 'STORE_FAILURE' });
+    expect(hooks).toBe(0);
+    expect(provider.requests).toHaveLength(0);
+    expect(store.events).toHaveLength(0);
+  });
+
   it.each(['before', 'after', 'cancel', 'conflict', 'unavailable', 'skip'] as const)(
     'does not contradict a terminal compaction journal entry after a lost acknowledgement (%s)', async mode => {
       const { store, runtime, provider } = setup();

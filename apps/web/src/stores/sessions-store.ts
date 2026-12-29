@@ -984,6 +984,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
             checkpoint: view.checkpoint,
             approvals: [...view.approvals],
             activity: view.activity,
+            // A manual hook may still be running before compaction.started.
+            // Keep any automatic compaction owned by the same active run.
+            activeCompactionId: view.activity.kind === 'compaction' ? view.activity.compactionId
+              : view.activity.kind === 'run' && prev.activity.kind === 'run'
+                && view.activity.run.runId === prev.activity.run.runId ? prev.activeCompactionId : null,
           };
         });
       }).catch(() => { /* Keep current view on transient refresh failure. */ });
@@ -1084,6 +1089,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const current = get();
       if (generation !== loadGeneration || current.activeSessionId !== id
         || current.lastSeq !== lastSeq || current.activity.kind !== 'idle') return;
+      // A replay acknowledges the original identity, not a new running job.
+      if (res.duplicate) return current.refreshActiveSession();
       expectedCompactionId = res.compactionId;
       set({
         activity: { kind: 'compaction', compactionId: res.compactionId },

@@ -4,8 +4,11 @@ import { z } from 'zod';
 import type {
   ApprovalRequest,
   CompactionCheckpoint,
+  CompactionOutcome,
   FinishReason,
   HistoryMessage,
+  ReserveCompactionInput,
+  ReserveCompactionResult,
   ReserveRunInput,
   ReserveRunResult,
   RunOutcome,
@@ -190,6 +193,7 @@ const ReserveRunSchema = z.object({
   requestId: IdSchema,
   at: z.number().int().nonnegative(),
 }).strict();
+const ReserveCompactionSchema = ReserveRunSchema.omit({ runId: true }).extend({ compactionId: IdSchema });
 const ListEventsSchema = z.object({
   runId: IdSchema.optional(),
   sessionId: IdSchema,
@@ -256,6 +260,23 @@ function storeFailure(error: unknown): RuntimeError {
   if (error instanceof RuntimeError) return error;
   if (error instanceof Error) return new RuntimeError('STORE_FAILURE', error.message);
   return new RuntimeError('STORE_FAILURE', String(error));
+}
+
+function compactionOutcome(sessionId: string, compactionId: string, eventId: string, row?: EventRow): CompactionOutcome {
+  const invalid = () => new RuntimeError('STORE_FAILURE', 'Invalid manual compaction receipt.');
+  if (!row || row.session_id !== sessionId || row.run_id !== null || row.event_id !== eventId) throw invalid();
+  const event = storedEvent(row.payload_json);
+  if (event.sessionId !== sessionId || event.runId !== null || event.id !== eventId || event.type !== row.type
+    || !('compactionId' in event) || event.compactionId !== compactionId) throw invalid();
+  switch (event.type) {
+    case 'compaction.completed':
+      if (event.checkpoint.sessionId !== sessionId) throw invalid();
+      return { status: 'compacted', compactionId, sessionId, checkpoint: event.checkpoint };
+    case 'compaction.skipped': return { status: 'skipped', compactionId, sessionId, reason: event.reason };
+    case 'compaction.failed': return { status: 'failed', compactionId, sessionId, error: event.error };
+    case 'compaction.cancelled': return { status: 'cancelled', compactionId, sessionId };
+    default: throw invalid();
+  }
 }
 
 /**
@@ -783,6 +804,44 @@ export class SqliteStore implements Store {
     }
   }
 
+  /** A replay can be acknowledged even while a different operation is active
+   * or when credentials for creating a new runtime are no longer available. */
+  manualCompactionId(sessionId: string, requestId: string): string | null {
+    this.#assertOpen();
+    return this.#db.prepare<[string, string], { compaction_id: string }>(
+      'SELECT compaction_id FROM manual_compaction_requests WHERE session_id = ? AND request_id = ?',
+    ).get(sessionId, requestId)?.compaction_id ?? null;
+  }
+
+  async reserveCompaction(input: ReserveCompactionInput): Promise<ReserveCompactionResult> {
+    const { sessionId, requestId, compactionId, at } = parseInput(ReserveCompactionSchema, 'reserveCompaction', input);
+    try {
+      return this.#transaction(() => {
+        const prior = this.#db.prepare<[string, string], { compaction_id: string; terminal_event_id: string | null }>(
+          'SELECT compaction_id, terminal_event_id FROM manual_compaction_requests WHERE session_id = ? AND request_id = ?',
+        ).get(sessionId, requestId);
+        if (prior) {
+          if (!prior.terminal_event_id) return { kind: 'busy', compactionId: prior.compaction_id };
+          const row = this.#db.prepare<[string], EventRow>('SELECT * FROM events WHERE event_id = ?').get(prior.terminal_event_id);
+          return { kind: 'existing', outcome: compactionOutcome(sessionId, prior.compaction_id, prior.terminal_event_id, row) };
+        }
+        if (this.#activeRun(sessionId)) {
+          throw new RuntimeError('COMPACTION_BUSY', 'Session became busy before compaction was reserved.');
+        }
+        const pending = this.#db.prepare<[string], { compaction_id: string }>(
+          'SELECT compaction_id FROM manual_compaction_requests WHERE session_id = ? AND terminal_event_id IS NULL',
+        ).get(sessionId);
+        if (pending) return { kind: 'busy', compactionId: pending.compaction_id };
+        this.#db.prepare(
+          'INSERT INTO manual_compaction_requests (session_id, request_id, compaction_id, created_at) VALUES (?, ?, ?, ?)',
+        ).run(sessionId, requestId, compactionId, at);
+        return { kind: 'created' };
+      });
+    } catch (error) {
+      throw storeFailure(error);
+    }
+  }
+
   async appendEvent(event: RuntimeEvent): Promise<StoredRuntimeEvent> {
     const parsed = parseRuntimeEvent(event);
     try {
@@ -816,6 +875,17 @@ export class SqliteStore implements Store {
       if (!run) throw new RuntimeError('INVALID_INPUT', 'Unknown run for runtime event.');
       if (run.session_id !== event.sessionId) {
         throw new RuntimeError('STORE_FAILURE', 'Runtime event session does not match the stored run.');
+      }
+    }
+    if ('compactionId' in event) {
+      // Legacy, automatic and fork snapshots have no manual reservation.
+      const manual = this.#journal.manualCompaction.get(event.compactionId);
+      if (manual) {
+        if (manual.session_id !== event.sessionId || event.runId !== null || manual.terminal_event_id !== null
+          || (event.type === 'compaction.started' && event.trigger !== 'manual')) {
+          throw new RuntimeError('STORE_FAILURE', 'Manual compaction is already settled or has a different owner.');
+        }
+        if (event.type !== 'compaction.started') this.#journal.settleCompaction.run(event.id, event.compactionId);
       }
     }
     switch (event.type) {
@@ -1108,6 +1178,20 @@ export class SqliteStore implements Store {
     const interruptedRuns: string[] = [];
     const closedToolCalls: string[] = [];
     const expiredApprovals: string[] = [];
+    // A crash can occur either side of provider dispatch. Preserve the key,
+    // report uncertainty once and never infer that a missing result is free.
+    const unfinishedCompactions = this.#db.prepare<[], { session_id: string; compaction_id: string; created_at: number }>(
+      `SELECT session_id, compaction_id, created_at FROM manual_compaction_requests
+       WHERE terminal_event_id IS NULL ORDER BY created_at, compaction_id`,
+    ).all();
+    for (const item of unfinishedCompactions) {
+      const message = '上次手动压缩未取得终态，未自动重发。请先核对用量，再决定是否重新压缩。';
+      committed.push(this.#appendValidated(parseRuntimeEvent({
+        type: 'compaction.failed', id: 'evt_' + randomUUID(), at: Math.max(this.#now(), item.created_at),
+        sessionId: item.session_id, runId: null, compactionId: item.compaction_id, reason: message,
+        error: { code: 'interrupted', message, status: null, details: { providerOutcome: 'unknown' } },
+      })).event.id);
+    }
     const unfinished = this.#db.prepare<[], RunRow>(
       "SELECT run_id, session_id, request_id, status, created_at, updated_at, error_json, finish_reason FROM runs WHERE status IN ('running', 'awaiting_approval') ORDER BY created_at ASC, run_id ASC",
     ).all();
