@@ -4,6 +4,8 @@
 
 工程采用 pnpm 4 包工作区（`@helmharness/contracts`、`@helmharness/runtime`、`@helmharness/server` 与 `helmharness-web`）。请按下文的[当前环境](#当前环境)准备 Node 和各项工具。
 
+**从旧版升级前**，请先[停服、核对路径并备份](#升级与请求恢复)。下方命令按需单独执行，普通服务和演示服务的默认端口相同。
+
 ```bash
 pnpm bootstrap       # 安装统一 workspace 锁定依赖并构建 contracts、runtime 与 web 前端
 pnpm build           # 构建 @helmharness/contracts、@helmharness/runtime 与 apps/web 生产包
@@ -16,8 +18,10 @@ pnpm verify:offline  # 核心流程与 20 道任务的无网络回放，使用�
 pnpm eval:run        # 运行 8 场景 + 4 对照受控评估套件（零付费调用）
 pnpm start           # 启动生产入口（默认 http://127.0.0.1:4317）
 pnpm demo            # 调用 --demo 启动本地受控模型，默认使用独立应用数据目录
-pnpm demo:showcase   # 启动 2 工作区 / 8 会话全功能交互演示环境（可通过 HELMHARNESS_PORT 指定端口）
+pnpm demo:showcase   # 2 工作区 / 8 个样例会话，默认端口 4319，可通过 HELMHARNESS_PORT 指定
 ```
+
+`pnpm demo:showcase` 在 `output/demo-v2-showcase-<随机后缀>` 新建样例和会话库，每次启动都会打印位置。之前的目录和启动失败留下的目录均保留。正式工作请另选可信目录，不要把样例目录作为唯一备份。
 
 v0.5.0 新增核心服务端接口：
 - **全局同步与存储**：`GET /api/stream`（全局多会话 SSE）、`GET /api/blobs/:blobId`（内容寻址富媒体二进制）、macOS Keychain 密钥加密存储。
@@ -61,6 +65,7 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 - **M4 Checkpoint 与恢复**：会话顶部“恢复点”通过 `GET /api/sessions/:id/checkpoints` 与 `POST /api/sessions/:id/checkpoints/:checkpointId/restore` 提供差异预览、单文件及阶段恢复；快照保存在 `<dataDir>/checkpoints.sqlite` 与 `checkpoints/blobs/`。检测到外部并发修改时返回 `409 CHECKPOINT_CONFLICT`，不静默覆盖用户工作。
   - 文件审批期间另存、补丁发布中断和工具结束时的并发写入，见[文件检查点与并发保存](../apps/server/src/checkpoints/README.md)。
   - `force` 只允许覆盖预检时已存在的内容冲突。快照缺失或损坏会在替换文件前返回 `CHECKPOINT_BLOB_MISSING` 或 `CHECKPOINT_BLOB_INVALID`。若报告 `CHECKPOINT_ROLLBACK_FAILED`，先核对所列文件和同目录的 `.helm-restore-*` 备份，避免盲目重试。用 `node --test apps/server/tests/checkpoint-restore.test.ts` 复验。
+  - 新建文档、保存新工作区文件、恢复缺失文件或为失败补偿预留独占创建能力时，目标卷需支持硬链接。无法独占发布时会拒绝操作，避免覆盖刚刚出现的同名文件。已有文件的最终核对与替换之间仍有并发窗口，恢复期间请暂停外部编辑。
   - 阶段恢复设置 `rewindConversation: true` 时必须提供 `messageCount`，表示新分支保留的消息数。边界越界或切断工具组时返回 400，不改文件。服务取得源会话锁后核实空闲状态，先创建分支，再恢复文件，全部完成后才通知界面。文件失败时清理暂建分支，若报告 `FORK_CLEANUP_FAILED`，请按返回的 ID 检查残留分支。该流程无法覆盖进程强退或整机断电。见[联动回退测试](../apps/server/tests/checkpoint-conversation.test.ts)。
   - 复制对话前缀时，消息顺序、所属会话、运行和日志正文必须一致。跨越分支位置的运行标为 `interrupted`，不会带入后续错误或结束原因。完整复制仍保留原运行结果。工具启动记录保留原始时间，清除旧审批 ID，复制过程不调用任何工具。见[分支边界测试](../apps/server/tests/fork-boundary.test.ts)。
   - 单文件与整阶段回退可以传入预览时的会话游标 `expectedLastSeq`。服务在会话锁内比对，游标变化返回 409 和 `CHECKPOINT_HISTORY_CHANGED`。客户端需重新展示并确认范围。`force` 只覆盖文件冲突，不能跳过历史校验。省略游标的旧客户端没有这项保护。
@@ -210,7 +215,18 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 ### 升级与请求恢复
 
-升级前关闭服务，备份整个数据目录和另行保管的工作区。首次打开 v1、v2 的 `goals.sqlite` 时会在事务中升至 v3，保留已有目标。已用轮次取原计数与历史中可证明的已接纳自动轮数的较大值。升级不会提高上限，缺乏可信记录的漏记无法补齐。若需退回旧程序，先停服，保留现状副本，再恢复升级前同一时点的完整备份。旧备份不含升级后的新消息、审批和目标进度。程序版本回滚不会撤销工具对工作区或外部系统的影响。
+1. 先核对旧服务的启动参数、环境和实际数据目录，停服后备份整个数据目录和工作区。保存备份时限制访问，目录中可能含会话、附件与密钥。不要单独复制主库或丢弃日志。
+2. 安装依赖并构建新版，保持原来的参数和环境，用 `pnpm start --print-data-dir` 或 `pnpm demo --print-data-dir` 查看将使用的绝对路径。只查路径不会创建服务或迁移数据库。它无法找回旧版用过的其他路径，也不会替你备份。
+3. 确认路径后启动。首次打开 v1、v2 的 `goals.sqlite` 时会在事务中升至 v3，保留已有目标。已用轮次取原计数与历史中可证明的已接纳自动轮数的较大值。漏记补齐后可能超出原上限，受影响的未结束目标会阻塞，先核对实际运行和用量。升级不会提高上限，缺乏可信记录的漏记无法补齐。
+4. 若需退回旧程序，先停服，保留现状副本，再恢复升级前同一时点的完整备份。旧备份不含升级后的新消息、审批和目标进度。程序版本回滚不会撤销工具对工作区或外部系统的影响。
+
+| 平台 | 普通服务默认目录 | 演示服务默认目录 |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/HelmHarness` | `~/Library/Application Support/HelmHarness-Demo` |
+| Windows | `%LOCALAPPDATA%\HelmHarness` | `%LOCALAPPDATA%\HelmHarness-Demo` |
+| Linux | `$XDG_DATA_HOME/helmharness` | `$XDG_DATA_HOME/helmharness-demo` |
+
+未设置 `XDG_DATA_HOME` 时使用 `~/.local/share`。两种模式均优先使用 `--data-dir`，相对路径从进程工作目录解析。其次为 `HELMHARNESS_DATA_DIR`，相对路径从项目根目录解析。普通服务加载项目根目录的 `.env`。演示模式跳过这个文件，仍会读取进程环境中的目录变量。为避免两种模式使用同一份数据，请在启动前检查覆盖项。
 
 Web 调整目标轮次上限时沿用开始填写时的目标版本。其他窗口已更新目标时，旧草稿不能直接保存。请核对最新轮次和文件变化，点「使用最新上限」后重新填写。提高上限不会自动恢复受阻目标，仍需明确选择「继续执行」。轮次与实际模型调用、账单金额分别核对。
 
@@ -262,7 +278,7 @@ macOS 默认使用钥匙串。新项写入并读回后才更新配置引用，�
 
 `.env.example` 列出配置变量；正常入口加载根 `.env`，key 只按已经绑定的 origin 使用，不读取 OPENAI_API_KEY 作猜测。首版 DeepSeek Chat Completions 显式采用配置的 effort 和输出预算，默认 low/8192。应用公开设置从不返回密钥。
 
-新实现使用数据目录中的 `settings-v1.json` 与 `harness-v2.sqlite`，不覆盖清理前的旧 settings.json/harness.sqlite。启动顺序是实例锁、业务库、恢复、监听；不要删除 instance-lock.sqlite 以绕过单实例保护。显式 demo 使用独立默认目录 `.helmharness-demo` 且不加载根 `.env`，受控模型结果不作为真实 API 验收。
+新实现使用数据目录中的 `settings-v1.json` 与 `harness-v2.sqlite`，不覆盖清理前的旧 settings.json/harness.sqlite。启动时先获取实例锁，再打开业务库、恢复并监听。不要删除 instance-lock.sqlite 以绕过单实例保护。演示服务的[默认目录及覆盖规则](#升级与请求恢复)需单独核对，受控模型结果不作为真实 API 验收。
 
 运行 `pnpm start` 启动生产入口，默认监听127.0.0.1:4317；在浏览器打开启动输出的URL。`pnpm demo` 是显式无网络示范，默认使用独立数据目录。端口用HELMHARNESS_PORT设置，Ctrl+C/SIGTERM完成取消和关闭。正常入口不会在API错误时回退成假回复。
 
