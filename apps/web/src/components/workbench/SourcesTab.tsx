@@ -1,3 +1,4 @@
+import { EvidencePanel } from './EvidencePanel.tsx';
 import { useMemo, useState } from 'react';
 import {
   Globe,
@@ -210,6 +211,8 @@ export function SourcesTab({
 
   return (
     <div className="h-full overflow-y-auto" data-sources-tab>
+      <EvidencePanel sessionId={sessionId} suggestions={workspaceSources
+        .filter(file => file.actions.has('ref') || file.actions.has('read')).map(file => file.relPath)} />
       {error && (
         <div role="alert" className="px-4 py-2 text-[12px] text-[var(--hh-err)] border-b border-[var(--hh-border)]">
           {error}
