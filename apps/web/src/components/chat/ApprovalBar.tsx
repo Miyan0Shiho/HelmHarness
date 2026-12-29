@@ -70,6 +70,7 @@ type ApprovalGrant = Exclude<ApprovalResolutionAction, 'deny'>;
 interface PendingReview {
   readonly decision: ApprovalGrant;
   readonly reviewId: string;
+  readonly repeated: boolean;
 }
 
 const confirmation: Record<ApprovalGrant, string> = {
@@ -78,12 +79,12 @@ const confirmation: Record<ApprovalGrant, string> = {
   approve_rule: '仍允许并保存跨会话规则',
 };
 
-function pendingReview(error: unknown, decision: ApprovalResolutionAction): PendingReview | null {
+function pendingReview(error: unknown, decision: ApprovalResolutionAction, repeated: boolean): PendingReview | null {
   if (decision === 'deny' || !(error instanceof ApiError) || error.status !== 409
     || error.code !== 'EVIDENCE_REVIEW_REQUIRED') return null;
   const reviewId = (error.detail as { reviewId?: unknown } | undefined)?.reviewId;
   return typeof reviewId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(reviewId)
-    ? { decision, reviewId } : null;
+    ? { decision, reviewId, repeated } : null;
 }
 
 interface ApprovalBarProps {
@@ -138,7 +139,7 @@ function ApprovalItem({ approvals, current, clampedIdx, select, onDecide, onOpen
       setShowDenyNote(false);
       setDenyNote('');
     } catch (err) {
-      const next = pendingReview(err, decision);
+      const next = pendingReview(err, decision, explicit !== undefined);
       setReview(next);
       if (!next) setError(describeError(err));
     } finally {
@@ -353,7 +354,9 @@ function ApprovalItem({ approvals, current, clampedIdx, select, onDecide, onOpen
               key={review.reviewId}
               open
               title="请重新核对原件"
-              description="原件有变动或无法核实。提案尚未执行。"
+              description={review.repeated
+                ? '复核期间原件或授权又有变化，或上次确认已失效。提案尚未执行。'
+                : '原件有变动或无法核实。提案尚未执行。'}
               onOpenChange={open => { if (!open && !submitting.current) setReview(null); }}
               footer={<div className="flex flex-wrap justify-end gap-2">
                 <Button variant="outline" disabled={busyId !== null} onClick={() => setReview(null)}>
