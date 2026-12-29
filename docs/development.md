@@ -7,7 +7,7 @@
 **从旧版升级前**，请先[停服、核对路径并备份](#升级与请求恢复)。下方命令按需单独执行，普通服务和演示服务的默认端口相同。
 
 ```bash
-pnpm bootstrap       # 安装统一 workspace 锁定依赖并构建 contracts、runtime 与 web 前端
+pnpm bootstrap       # 安装统一 workspace 依赖，实测 SQLite 读写，再构建 contracts、runtime 与 web 前端
 pnpm build           # 构建 @helmharness/contracts、@helmharness/runtime 与 apps/web 生产包
 pnpm check           # 应用与脚本测试、四包类型、架构、文档。单项失败仍继续独立检查
 pnpm test:scripts    # 评估与录制、离线回放、桌面验证器、架构和检查脚本的本地测试
@@ -152,6 +152,8 @@ Web 在同一标签页的 `sessionStorage` 中为每个源会话保留最近一�
 先 `pnpm build`，再用 `pnpm verify:v050` 和 `node scripts/verification/session-ui.ts` 在本机 Chrome 检查交互。受控测试使用临时工作区和随机端口。运行 `node --test apps/server/tests/workflows-*.test.ts apps/server/tests/worktree-session.test.ts` 检查分叉、受管工作树、只读审查和纠正指令。常规 `pnpm check` 不启动浏览器。
 
 ## 当前环境
+
+锁定的 `better-sqlite3` 13.2.0 随包提供 macOS、Windows 和 Linux（含 musl）的 x64 与 arm64 二进制文件。工作区关闭了该依赖隐式执行的 `node-gyp rebuild`，避免在检查已有二进制之前因缺少 Python 而中止安装。其他原生依赖的安装设置不变。在已安装依赖的检出中可单独运行 `node scripts/check-sqlite.mjs`，它通过服务端的模块路径创建内存库并实测读写，不打开用户数据库。若失败，请核对 Node、系统、处理器架构和安装日志。缺少匹配二进制的平台需要自行准备兼容的原生模块，默认安装不会从源码编译 SQLite。
 
 Node 版本范围为 `^22.22.2 || >=24.0.0`。推荐使用 `.node-version` 指定的版本。根清单指定 pnpm 11.7.0，接受 pnpm 11.x。依赖锁定的 TypeScript 语言服务器要求至少 22.22.2，Vitest 不接受 Node 23。版本范围由本地锁文件和 `.npmrc` 的严格引擎检查推导，不能据此声称每个最低版本都已经过真机验证。离线发布练习在 `scripts/eval/release-workflow.ts` 保留了 `e29cf95` 的旧清单条件，供重演当时的声明差异。
 

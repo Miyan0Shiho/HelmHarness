@@ -18,7 +18,7 @@
     "test:scripts": "node --test --test-concurrency=2 \"scripts/**/*.test.mjs\"",
     "build": "pnpm --filter @helmharness/contracts build && pnpm --filter @helmharness/runtime build && pnpm --filter helmharness-web build",
     "check": "node scripts/check-runtime.mjs && node scripts/check-all.mjs",
-    "bootstrap": "pnpm install && pnpm build",
+    "bootstrap": "pnpm install && node scripts/check-sqlite.mjs && pnpm build",
     "check:architecture": "node scripts/check-architecture.mjs && node --test scripts/check-architecture.test.mjs",
     "start": "node scripts/check-runtime.mjs && node apps/server/src/main.ts",
     "demo": "node scripts/check-runtime.mjs && node apps/server/src/main.ts --demo",

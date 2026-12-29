@@ -91,7 +91,7 @@ better-sqlite3 使用同步数据库接口，因此数据库操作需要保持�
 - Vitest 与 Playwright 的 CLI 版本命令正常；当时未执行应用测试套件或浏览器验收。
 - OpenAI SDK 导入与构造通过，未发送真实模型请求。
 
-预实验定位了本机 npm 10.9.2 的依赖解析器异常，并改用 pnpm 完成依赖准备。pnpm 11 需要通过 `allowBuilds` 显式允许 better-sqlite3 的原生构建。前端使用 Vite 的标准客户端类型声明。
+预实验定位了本机 npm 10.9.2 的依赖解析器异常，并改用 pnpm 完成依赖准备。当时通过 `allowBuilds` 允许 better-sqlite3 的原生构建。当前锁定版本随包交付二进制，已改为[安装后实测 SQLite 读写](development.md#当前环境)。前端使用 Vite 的标准客户端类型声明。
 
 ### 当前应用验证（2026-12-02 深夜）
 
