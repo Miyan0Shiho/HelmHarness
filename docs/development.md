@@ -98,7 +98,9 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 ### 会话快照与事件续接
 
-普通消息提交后，若本地 HTTP 响应丢失，Web 只自动读取一次 `GET /api/sessions/:id/messages/:requestId`。返回的 `sessionId` 和 `requestId` 必须匹配。非空的 `runId` 表示本地服务已接纳请求，运行结果、工具效果和模型用量仍需另查。`null` 只表示本次查询未找到运行，原请求可能仍在传输。
+普通消息提交后，若本地 HTTP 响应丢失，Web 只自动读取一次 `GET /api/sessions/:id/messages/:requestId`。返回的 `sessionId` 和 `requestId` 必须匹配。非空的 `runId` 表示本地服务已保存首条用户消息，运行结果、工具效果和模型用量仍需另查。`null` 只表示本次查询未找到运行，原请求可能仍在传输。
+
+服务保留运行编号后才写入消息。若中途断电或写入失败，提交与查询都可能返回 HTTP 409 `MESSAGE_INCOMPLETE`。Web 保留草稿和原编号，再次点击发送仅核对回执。先检查会话记录，确定仍要发送时再编辑正文并提交。见[草稿保留回归](../apps/web/tests/prompt-receipt.test.ts)。
 
 无法确认时，界面保留草稿。保持原文、技能和附件不变，手动重试会先查原编号。只有查到空记录且当前会话仍可发送时才以同一编号提交。若已切换到运行中的纠正模式，原稿只做核对。重新编辑原文后再输入同一句话、在当前页面修改技能或附件都会产生新请求。未确认编号与摘要的保留范围同下文分支操作。
 

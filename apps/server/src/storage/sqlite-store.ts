@@ -1104,12 +1104,22 @@ export class SqliteStore implements Store {
     });
   }
 
-  /** Read the durable admission identity without reserving a run or loading history. */
-  messageRunId(sessionId: string, requestId: string): string | null {
+  /** A run reservation survives a crash before the initial message. Check the
+   * first user event and its durable projection, never a later correction with
+   * the same request ID. No transcript or prompt bytes leave the database. */
+  messageReceipt(sessionId: string, requestId: string) {
     this.#assertOpen();
-    return this.#db.prepare<[string, string], { run_id: string }>(
-      'SELECT run_id FROM runs WHERE session_id = ? AND request_id = ?',
-    ).get(parseInput(IdSchema, 'message.sessionId', sessionId), parseInput(IdSchema, 'message.requestId', requestId))?.run_id ?? null;
+    const row = this.#db.prepare<[string, string], { run_id: string; recorded: number | null }>(`
+      SELECT r.run_id, m.event_id IS NOT NULL AND json_extract(e.payload_json, '$.requestId') = r.request_id AS recorded
+      FROM runs r LEFT JOIN events e ON e.event_id = (
+        SELECT u.event_id FROM events u INDEXED BY events_run_id
+        WHERE u.run_id = r.run_id AND u.session_id = r.session_id AND u.type = 'message.user'
+        ORDER BY u.seq LIMIT 1
+      )
+      LEFT JOIN messages m ON m.event_id = e.event_id AND m.session_id = r.session_id AND m.role = 'user'
+      WHERE r.session_id = ? AND r.request_id = ?
+    `).get(parseInput(IdSchema, 'message.sessionId', sessionId), parseInput(IdSchema, 'message.requestId', requestId));
+    return row ? { runId: row.run_id, recorded: row.recorded === 1 } : null;
   }
 
   async getRun(runId: string): Promise<RunRecord | null> {

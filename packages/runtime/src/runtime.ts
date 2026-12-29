@@ -173,6 +173,9 @@ export interface RunHandle {
   readonly duplicate: boolean;
   /** False when the duplicate belongs to another process and cannot be awaited locally. */
   readonly owned: boolean;
+  /** Local handles only. A reservation precedes the initial message append.
+   * False means its acknowledgement is missing, not proof of absence. */
+  readonly initialPrompt?: Promise<boolean>;
   readonly done: Promise<RunOutcome>;
 }
 
@@ -866,6 +869,7 @@ export class AgentRuntime {
       requestId: run.requestId,
       duplicate,
       owned: true,
+      initialPrompt: run.initialPrompt.promise,
       done: run.completion,
     };
   }

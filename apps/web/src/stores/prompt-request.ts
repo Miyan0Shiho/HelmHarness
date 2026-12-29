@@ -6,11 +6,22 @@ const sending = new Set<string>();
 const unknown = '尚未确认服务是否接收这条消息。请先核对会话记录。保留原稿重试会核对原编号，重新输入会发起新请求。';
 type Intent = Awaited<ReturnType<typeof identifyRequest>>;
 
+// Keep the original id even on the first 409. A reservation alone neither
+// confirms a saved prompt nor makes it safe to create another run.
+function preserveIncomplete(error: unknown) {
+  if (error instanceof ApiError && error.status === 409 && error.code === 'MESSAGE_INCOMPLETE') {
+    throw new Error('服务已保留请求编号，但未确认正文已保存。原稿已保留，请先核对会话记录。确需重新发送时请先编辑原稿。');
+  }
+}
+
 // Only a positive, correctly scoped receipt proves admission. A missing run
 // can also mean the original POST has not reached the handler yet.
 async function confirmed(id: string, intent: Intent) {
   const requestId = intent.unmatchedAfterReload ?? intent.requestId;
-  const receipt = await fetchMessageReceipt(id, requestId).catch(() => null);
+  const receipt = await fetchMessageReceipt(id, requestId).catch(error => {
+    preserveIncomplete(error);
+    return null;
+  });
   if (receipt?.sessionId !== id || receipt.requestId !== requestId) throw new Error(unknown);
   if (receipt.runId !== null && (typeof receipt.runId !== 'string' || !receipt.runId)) throw new Error(unknown);
   if (intent.unmatchedAfterReload) {
@@ -53,6 +64,7 @@ export async function submitPrompt(id: string, text: string, options: Parameters
       intent.clear();
       return result;
     } catch (error) {
+      preserveIncomplete(error);
       if (error instanceof ApiError && error.status < 500 && error.status !== 408) {
         if (!intent.retry) intent.clear();
         throw error;

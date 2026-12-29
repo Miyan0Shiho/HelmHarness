@@ -60,11 +60,88 @@ async function fixture(t: TestContext) {
     post: (payload: Record<string, unknown>) => active.app.inject({
       method: 'POST', url: '/api/sessions/' + sessionId + '/rewind', payload,
     }),
+    message: (requestId: string) => active.app.inject({
+      method: 'POST', url: '/api/sessions/' + sessionId + '/messages',
+      payload: { requestId, text: 'private original' },
+    }),
     receipt: (source: string, requestId: string) => active.app.inject({
       method: 'GET', url: '/api/sessions/' + source + '/messages/' + encodeURIComponent(requestId),
     }),
   };
 }
+
+test('message receipts distinguish a bare reservation from a saved prompt after restart', async t => {
+  const f = await fixture(t);
+  const sessionId = f.sessionId, requestId = 'lost', runId = 'abandoned';
+  await f.db.store.reserveRun({ sessionId, requestId, runId, at: Date.now() });
+  await f.restart();
+  const before = await f.service.events({ sessionId });
+  for (const result of [await f.receipt(sessionId, requestId), await f.message(requestId)]) {
+    assert.equal(result.statusCode, 409, result.body);
+    assert.equal(result.json().error.code, 'MESSAGE_INCOMPLETE');
+    assert.doesNotMatch(result.body, /private original/);
+  }
+  assert.deepEqual(await f.service.events({ sessionId }), before);
+  assert.deepEqual((await f.service.getSession({ sessionId })).messages, []);
+  assert.equal((await f.db.store.getRun(runId))?.status, 'interrupted');
+  assert.equal(f.calls, 0);
+});
+
+test('POST waits for the user message, then reconciles a lost acknowledgement after commit', async t => {
+  const f = await fixture(t);
+  let started!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const append = f.db.store.appendEvent.bind(f.db.store);
+  t.mock.method(f.db.store, 'appendEvent', async (event: Parameters<typeof append>[0]) => {
+    if (event.type !== 'message.user') return append(event);
+    started();
+    await gate;
+    await append(event);
+    throw new Error('lost acknowledgement');
+  });
+  let acknowledged = false;
+  const pending = f.message('held').then(response => { acknowledged = true; return response; });
+  try {
+    await Promise.race([entered, pending]);
+    await delay(0);
+    assert.equal(acknowledged, false);
+  } finally { release(); }
+  const result = await pending;
+  assert.equal(result.statusCode, 200, result.body);
+  const { runId } = result.json().run;
+  await idle(f.service, f.sessionId);
+  assert.equal((await f.receipt(f.sessionId, 'held')).json().runId, runId);
+  assert.equal((await f.message('held')).json().run.runId, runId);
+  assert.equal((await f.service.getSession({ sessionId: f.sessionId })).messages.length, 1);
+  assert.equal(f.calls, 0);
+});
+
+test('message receipts reject a failed initial journal write in ordinary and rewind submissions', async t => {
+  const f = await fixture(t);
+  const db = createDatabaseHandle(f.db.filePath);
+  const requestId = 'not-saved';
+  try {
+    db.exec(`CREATE TRIGGER fail_prompt BEFORE INSERT ON messages WHEN NEW.role = 'user'
+      BEGIN SELECT RAISE(ABORT, 'private failure'); END`);
+    const failed = await f.message(requestId);
+    assert.equal(failed.statusCode, 409, failed.body);
+    assert.equal(failed.json().error.code, 'MESSAGE_INCOMPLETE');
+    assert.doesNotMatch(failed.body, /private/);
+    await idle(f.service, f.sessionId);
+    const body = { requestId: 'branch', messageCount: 0, newPrompt: 'private branch prompt' };
+    assert.equal((await f.post(body)).statusCode, 409);
+    assert.equal(f.db.store.rewindReceipt(f.sessionId, body.requestId)?.admitted, false);
+    db.exec('DROP TRIGGER fail_prompt');
+    assert.equal((await f.receipt(f.sessionId, requestId)).statusCode, 409);
+    assert.equal((await f.message(requestId)).statusCode, 409);
+    assert.equal((await f.post(body)).json().error.code, 'REWIND_INCOMPLETE');
+    assert.equal(f.calls, 0);
+    assert.equal((await f.message('edited')).statusCode, 200);
+    await idle(f.service, f.sessionId);
+    assert.equal(f.calls, 1);
+  } finally { db.close(); }
+});
 
 test('message receipt lookup is read-only, scoped to the owning session and survives restart', async t => {
   const f = await fixture(t);

@@ -184,9 +184,11 @@ test('startup recovery shows interrupted work without fabricating an accepted re
   try {
     const view = await reopened.service.getSession({ sessionId });
     assert.deepEqual(view.providerWarning, { seq: view.lastSeq, runId, compactionId: null, reason: 'interrupted' });
-    const duplicate = await reopened.service.submit({ sessionId, requestId, text: 'load prior state' });
-    assert.equal(duplicate.duplicate, true);
-    assert.equal(duplicate.run.status, 'interrupted');
+    await assert.rejects(reopened.service.submit({ sessionId, requestId, text: 'load prior state' }),
+      { code: 'MESSAGE_INCOMPLETE', status: 409 });
+    assert.equal((await reopened.store.getRun(runId))?.status, 'interrupted');
+    assert.deepEqual(await reopened.store.reserveRun({ sessionId, requestId, runId: 'new', at: Date.now() }),
+      { kind: 'existing', run: await reopened.store.getRun(runId) });
     const compact = await reopened.service.getSession({ sessionId: summary.sessionId });
     assert.deepEqual(compact.providerWarning, {
       seq: compact.lastSeq, runId: null, compactionId: 'unfinished-summary', reason: 'interrupted',
