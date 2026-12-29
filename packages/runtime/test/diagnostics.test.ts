@@ -305,9 +305,56 @@ describe('per-attempt trace contract', () => {
     expect(cap.select('usage.observed')).toHaveLength(0);
     expect(cap.last()).toMatchObject({
       dispatches: 1, blocks: 0, status: null, headersMs: null, issue: 'network', errorCode: 'provider_network',
-      retriable: true, validTerminal: false, reports: 0, usageState: 'missing', usage: null,
+      retriable: false, validTerminal: false, reports: 0, usageState: 'missing', usage: null,
     });
     expect(JSON.stringify(cap.rows)).not.toMatch(/ECONNRESET|ENOTFOUND|PRIVATE-/);
+  });
+
+  it.each([
+    ['disconnect', 'provider_network'],
+    ['408', 'provider_unknown'],
+    ['502', 'provider_unavailable'],
+    ['no finish', 'provider_protocol'],
+    ['incomplete tool', 'provider_protocol'],
+  ])('never retries an ambiguous %s even with a host retry budget', async (mode, code) => {
+    const transport = vi.fn(async () => {
+      if (mode === 'disconnect') throw new TypeError('PRIVATE-ERROR');
+      if (mode === 'no finish') return response(contentChunk('partial'));
+      if (mode === 'incomplete tool') return response(
+        toolDeltaChunk(0, { id: 'a', name: 'PRIVATE-TOOL', arguments: '{' }), finishChunk('tool_calls'));
+      return new Response('PRIVATE-BODY', { status: Number(mode) });
+    });
+    const store = new MemoryStore();
+    const runtime = createRuntime({
+      provider: fake(transport), tools: new ScriptedTools(), store,
+      config: { model: 'fake', maxProviderRetries: 2 },
+    });
+    try {
+      const result = await (await runtime.submit({ sessionId: 's', requestId: 'r', text: 'one request' })).done;
+      expect(result).toMatchObject({
+        status: 'failed', error: { code, details: { providerOutcome: 'unknown' }, message: expect.stringMatching(/核对.*手动/) },
+      });
+      expect(JSON.stringify(result.error)).not.toContain('PRIVATE-');
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(store.eventsOfType('provider.retrying')).toHaveLength(0);
+      expect(store.eventsOfType('tool.started')).toHaveLength(0);
+    } finally { await runtime.close(); }
+  });
+
+  it('keeps explicit retry opt-in for an actual rate-limit rejection', async () => {
+    let attempts = 0;
+    const provider = fake(async () => ++attempts === 1
+      ? new Response('PRIVATE-BODY', { status: 429 }) : response(...normal));
+    const store = new MemoryStore();
+    const runtime = createRuntime({
+      provider, tools: new ScriptedTools(), store, config: { model: 'fake', maxProviderRetries: 1 },
+    });
+    try {
+      const result = await (await runtime.submit({ sessionId: 's', requestId: 'r', text: 'try once' })).done;
+      expect(result.status).toBe('completed');
+      expect(attempts).toBe(2);
+      expect(store.eventsOfType('provider.retrying')).toHaveLength(1);
+    } finally { await runtime.close(); }
   });
 
   it('observes explicit cancellation separately from a transport timeout and never settles either', async () => {
@@ -379,7 +426,8 @@ describe('per-attempt trace contract', () => {
       dispatch() {}, headers() {}, failed, frame() {}, finish() {}, issue() {},
     } });
     await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({
-      code: 'provider_network', retriable: true, message: 'Provider connection failed',
+      code: 'provider_network', retriable: false, message: expect.stringMatching(/^Provider connection failed.*核对/),
+      details: { providerOutcome: 'unknown' },
     });
     expect(failed).toHaveBeenCalledExactlyOnceWith(false, 'dns');
   });
