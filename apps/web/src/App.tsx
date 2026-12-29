@@ -5,6 +5,7 @@ import { useSessionsStore } from './stores/sessions-store.ts';
 import { useSystemStore } from './stores/system-store.ts';
 import { DEFAULT_WORKBENCH, useUiStore } from './stores/ui-store.ts';
 import { useWorkspaceDrafts } from './stores/workspace-drafts.ts';
+import { providerWarningText } from './lib/provider-warning.ts';
 import {
   RIGHTBAR_DEFAULT,
   THREE_COL_MIN_VIEWPORT,
@@ -88,6 +89,7 @@ export function App() {
   const compactionBanner = useSessionsStore(s => s.compactionBanner);
   const steerNotice = useSessionsStore(s => s.steerNotice);
   const lastRunError = useSessionsStore(s => s.lastRunError);
+  const providerWarning = useSessionsStore(s => s.providerWarning);
   const loadingSession = useSessionsStore(s => s.loadingSession);
   const streamStatus = useSessionsStore(s => s.streamStatus);
   const workbenchRevision = useSessionsStore(s => s.workbenchRevision);
@@ -441,6 +443,15 @@ export function App() {
                   </ErrorBoundary>
 
                   <div className="px-4 sm:px-6 shrink-0">
+                    {activeSession && providerWarning && (
+                      <div
+                        role={providerWarning.reason ? 'status' : 'alert'}
+                        data-provider-warning={providerWarning.reason ?? 'unknown'}
+                        className="mx-auto w-full max-w-[800px] rounded-[8px] border border-[var(--hh-warn-border)] bg-[var(--hh-bg-subtle)] px-3 py-2 text-[12px] leading-relaxed text-[var(--hh-warn)]"
+                      >
+                        {providerWarningText(providerWarning)}
+                      </div>
+                    )}
                     <QuestionBar prompts={activeSession ? pendingQuestions : []} onSubmit={answerQuestion} />
                     <ApprovalBar
                       approvals={activeSession ? approvals : []}

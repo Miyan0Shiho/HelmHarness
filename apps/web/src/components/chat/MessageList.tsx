@@ -49,6 +49,7 @@ import {
   pathBasename,
 } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
+import { reviewBeforeResend } from '../../lib/provider-warning.ts';
 import { beginRestore, STALE_RESTORE, type RestoreIntent } from '../../stores/checkpoint-restore.ts';
 import { CheckpointRestoreDialog } from '../CheckpointRestoreDialog.tsx';
 import {
@@ -524,6 +525,7 @@ function WorkProcessSection({
 
 function TurnView({
   turn,
+  reviewOutcome,
   isLatestTurn,
   isLiveTurn,
   isBusy,
@@ -537,6 +539,7 @@ function TurnView({
   onForkHere,
 }: {
   readonly turn: ConversationTurn;
+  readonly reviewOutcome?: boolean;
   readonly isLatestTurn: boolean;
   readonly isLiveTurn: boolean;
   readonly isBusy: boolean;
@@ -564,6 +567,7 @@ function TurnView({
   );
   const turnEndCount = turn.endIndex;
   const branch = useMemo(() => turn.userMessage ? branchPrompt(turn.userMessage) : null, [turn.userMessage]);
+  const needsReview = branch?.review || reviewOutcome;
   const edit = () => {
     if (!branch || dagBusy || isBusy) return;
     setEditDraft(branch.text);
@@ -588,6 +592,11 @@ function TurnView({
         <div className="group/msg flex flex-col items-end gap-1" data-message-role="user">
           {editing ? (
             <div className="w-full max-w-[85%] rounded-[12px] border border-[var(--hh-border-focus)] bg-[var(--hh-bg-surface)] p-2.5 space-y-2">
+              {reviewOutcome && (
+                <p data-resend-outcome-note className="text-[12px] text-[var(--hh-warn)]">
+                  重发可能重复执行操作或产生额外费用。请先核对本轮用量和操作记录。
+                </p>
+              )}
               {branch?.review && (
                 <p data-resend-attachment-note className="text-[12px] text-[var(--hh-text-secondary)]">
                   原会话的附件不会随消息发送。请核对下方文字。如需附件，请先在前一轮分叉，再到新会话上传。
@@ -720,18 +729,18 @@ function TurnView({
                   data-turn-regenerate
                   disabled={dagBusy}
                   onClick={() => {
-                    if (branch.review) {
+                    if (needsReview) {
                       edit();
                       return;
                     }
                     setDagBusy(true);
                     void onRegenerate(turn.startIndex, branch.text).finally(() => setDagBusy(false));
                   }}
-                  title={branch.review ? '原会话的附件不会随消息发送，请先核对文字' : '从此轮创建分支重新生成回答'}
+                  title={reviewOutcome ? '请先核对用量和已执行的操作' : branch.review ? '原会话的附件不会随消息发送，请先核对文字' : '从此轮创建分支重新生成回答'}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors cursor-pointer disabled:opacity-40"
                 >
                   <RefreshCw className="w-3 h-3" />
-                  <span>{branch.review ? '核对后重发' : '重新生成'}</span>
+                  <span>{needsReview ? '核对后重发' : '重新生成'}</span>
                 </button>
               )}
               {onForkHere && !isBusy && !editing && (
@@ -1101,6 +1110,7 @@ export function MessageList({
   const openView = useUiStore(s => s.openView);
   const liveTools = useSessionsStore(s => s.liveTools);
   const messageRunIds = useSessionsStore(s => s.messageRunIds);
+  const providerWarning = useSessionsStore(s => s.providerWarning);
   const rewindToTurn = useSessionsStore(s => s.rewindToTurn);
   const cursor = useSessionsStore(s => s.activity.kind === 'idle' ? s.lastSeq : null);
   const knownSkills = useMemo(() => new Set(sessionSkills), [sessionSkills]);
@@ -1330,6 +1340,7 @@ export function MessageList({
                 key={turn.id}
                 turn={turn}
                 isLatestTurn={isLast}
+                reviewOutcome={reviewBeforeResend(providerWarning, messageRunIds, turn.startIndex, turn.endIndex)}
                 isLiveTurn={isLive}
                 isBusy={isBusy}
                 hasPendingApproval={isLast && hasPendingApproval}
