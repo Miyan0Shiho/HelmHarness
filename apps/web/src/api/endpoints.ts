@@ -110,6 +110,10 @@ export const submitMessage = (
     body,
   });
 };
+export const fetchMessageReceipt = (sessionId: string, requestId: string) =>
+  apiRequest<{ sessionId: string; requestId: string; runId: string | null }>(
+    `/api/sessions/${enc(sessionId)}/messages/${enc(requestId)}`, { signal: AbortSignal.timeout(5000) },
+  );
 export const steerSession = (
   sessionId: string,
   runId: string,
