@@ -9,6 +9,7 @@ Pandoc, TeX Live) with explicit dependency checks and corrupt-file detection.
 """
 import csv
 import datetime
+import inspect
 import io
 import json
 import math
@@ -20,9 +21,10 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 MAX_RESULT_BYTES = 8 * 1024 * 1024
+REPLY: BinaryIO
 
 
 def disabled_deps() -> set:
@@ -68,7 +70,7 @@ def fail(code: str, message: str, detail: Optional[Dict[str, Any]] = None) -> No
     out: Dict[str, Any] = {"ok": False, "code": code, "message": message}
     if detail:
         out["detail"] = detail
-    sys.stdout.write(json.dumps(out, ensure_ascii=False))
+    REPLY.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
     sys.exit(0)
 
 
@@ -85,7 +87,7 @@ def succeed(data: Dict[str, Any]) -> None:
             out.extend(encoded)
     except ValueError:
         fail("FILE_CORRUPTED", "Document result contains invalid JSON values.")
-    sys.stdout.buffer.write(out)
+    REPLY.write(out)
     sys.exit(0)
 
 
@@ -169,6 +171,33 @@ def open_pdf_fitz(path: str):
     fail("MISSING_DEPENDENCY", "PyMuPDF (pymupdf/fitz) is required for PDF inspection/reading.", {"dependency": "pymupdf"})
 
 
+def _pdf_tables(page: Any) -> List[List[List[str]]]:
+    def detect(**options):
+        finder = page.find_tables(**options)
+        # PyMuPDF may log a failure and return None without raising.
+        if finder is None or not isinstance(finder.tables, (list, tuple)):
+            raise ValueError("Invalid table detection result")
+        return finder.tables
+
+    tables = detect()
+    if not tables:
+        # A layout model can miss small ruled grids. PyMuPDF 2.3 forwards
+        # Page.find_tables(**kwargs) to table.find_tables. Older versions
+        # without use_layout already perform the full line-based search.
+        module = inspect.getmodule(page.find_tables)
+        implementation = getattr(getattr(module, "table", None), "find_tables", page.find_tables)
+        try:
+            supports_layout = "use_layout" in inspect.signature(implementation).parameters
+        except (ValueError, TypeError):
+            supports_layout = False
+        if supports_layout:
+            tables = detect(use_layout=False)
+    return [
+        [[("" if cell is None else str(cell)).strip() for cell in row] for row in table.extract()]
+        for table in tables[:10]
+    ]
+
+
 def read_pdf(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
     try:
         doc = open_pdf_fitz(path)
@@ -187,14 +216,26 @@ def read_pdf(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
         text = page.get_text("text") or ""
         images = page.get_images(full=True)
         tables: List[List[List[str]]] = []
-        if extract_tables and hasattr(page, "find_tables"):
-            try:
-                finder = page.find_tables()
-                for tbl in finder.tables[:10]:
-                    rows = [[("" if c is None else str(c)).strip() for c in row] for row in tbl.extract()]
-                    tables.append(rows)
-            except Exception:
-                pass
+        table_error = None
+        if extract_tables:
+            if not callable(getattr(page, "find_tables", None)):
+                table_error = {
+                    "code": "MISSING_DEPENDENCY", "message": "PyMuPDF with table extraction support is required.",
+                    "detail": {"page": pno, "dependency": "pymupdf"},
+                }
+            else:
+                try:
+                    tables = _pdf_tables(page)
+                except Exception:
+                    table_error = {
+                        "code": "TABLE_EXTRACTION_FAILED",
+                        "message": "PDF table extraction failed. Check PyMuPDF or set extractTables=false to skip tables.",
+                        "detail": {"page": pno},
+                    }
+            # Default reads can still provide the page text. If tables were
+            # explicitly requested, do not deliver a partial result as success.
+            if table_error and req.get("extractTables"):
+                fail(**table_error)
         ocr_text = None
         if use_ocr or (len(text.strip()) == 0 and len(images) > 0 and req.get("autoOcr", False)):
             tess = require_cmd("tesseract")
@@ -220,6 +261,7 @@ def read_pdf(path: str, req: Dict[str, Any]) -> Dict[str, Any]:
             "ocrText": ocr_text[:20000] if ocr_text else None,
             "imageCount": len(images),
             "tables": tables,
+            **({"tableError": table_error} if table_error else {}),
         })
     doc.close()
     return {
@@ -1359,4 +1401,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Reserve the original pipe for one JSON response. Some PDF libraries
+    # write diagnostics directly to fd 1. The parent drains and discards stderr.
+    with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as REPLY:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        main()

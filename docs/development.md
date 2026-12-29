@@ -194,6 +194,8 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 - PDF 生成、读取、识别和图片处理涉及 ReportLab、PyMuPDF、Tesseract 和 Pillow。Markdown 转换需要 Pandoc，LaTeX 验收使用 `pdflatex`。
 - 有多个 Python 时，用 `HELMHARNESS_PYTHON` 指向工作区外可信解释器的绝对路径。Windows 使用隔离模式，不加载用户级 site-packages。优先把所需模块装到选定的独立解释器环境。
 
+`doc_read` 读取 PDF 时优先保留 PyMuPDF 默认识别的表格。默认结果为空且支持 `use_layout` 时，再按网格线查找。显式指定 `extractTables: true` 时，提取异常返回 `TABLE_EXTRACTION_FAILED` 和页码，缺少提取接口返回 `MISSING_DEPENDENCY`。省略该参数时仍返回可读文字，失败页附 `tableError`。设为 `false` 则跳过表格提取。
+
 `node --test apps/server/tests/document-roundtrip.test.ts` 单独核对 DOCX 修订、表格和 XLSX 图表、公式在重启后是否保留。Office 页面渲染、OCR 与转换仍由 `apps/server/tests/files.test.ts` 两项完整验收负责。
 
 ### 模型地址、密钥与并发设置
