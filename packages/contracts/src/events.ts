@@ -23,6 +23,7 @@ export type GlobalDomainEvent =
   | { readonly type: 'checkpoints.changed'; readonly sessionId: string; readonly at: number }
   | { readonly type: 'workspace.changed'; readonly sessionId: string; readonly paths?: readonly string[]; readonly at: number }
   | { readonly type: 'permissions.changed'; readonly sessionId: string; readonly at: number }
+  | { readonly type: 'evidence.changed'; readonly sessionId: string; readonly at: number }
   | { readonly type: 'skills.changed'; readonly sessionId: string; readonly at: number }
   | { readonly type: 'desktop.changed'; readonly sessionId: string | null; readonly at: number }
   | { readonly type: 'mcp.changed'; readonly sessionId: string | null; readonly at: number }

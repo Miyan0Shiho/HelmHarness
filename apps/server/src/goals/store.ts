@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { JsonValue } from '@helmharness/runtime';
-import { createDatabaseHandle, type DatabaseHandle } from '../storage/database.ts';
+import { assertDatabaseFiles, createDatabaseHandle, protectDatabaseFiles, type DatabaseHandle } from '../storage/database.ts';
 import {
   DEFAULT_GOAL_MAX_ROUNDS,
   GOAL_STATUSES,
@@ -21,7 +21,7 @@ import {
 } from './types.ts';
 
 export const GOALS_DATABASE_FILE = 'goals.sqlite';
-export const GOAL_SCHEMA_VERSION = 2;
+export const GOAL_SCHEMA_VERSION = 3;
 const MAX_PROGRESS_ENTRIES = 100;
 const MAX_BLOCKERS = 50;
 const MAX_EVIDENCE_ENTRIES = 100;
@@ -42,7 +42,8 @@ CREATE TABLE goals (
   blockers_json TEXT NOT NULL,
   evidence_json TEXT NOT NULL,
   completion_summary TEXT,
-  blocked_reason TEXT
+  blocked_reason TEXT,
+  pending_request_id TEXT CHECK (pending_request_id IS NULL OR (status = 'active' AND rounds_used > 0))
 ) STRICT;
 
 CREATE UNIQUE INDEX goals_one_open_per_session
@@ -58,6 +59,10 @@ export interface GoalStoreOptions {
   /** Test/advanced override. Defaults to <dataDir>/goals.sqlite. */
   readonly filePath?: string;
   readonly now?: () => number;
+  /** Read only during v1/v2 migration, while the service owns both stores. */
+  readonly legacyRunJournal?: {
+    automationRequestIds(sessionId: string, prefix: string, label: string): Iterable<string>;
+  };
 }
 
 interface GoalRow {
@@ -76,6 +81,7 @@ interface GoalRow {
   evidence_json: string;
   completion_summary: string | null;
   blocked_reason: string | null;
+  pending_request_id: string | null;
 }
 
 const Id = z.string().min(1).max(256);
@@ -124,6 +130,7 @@ const RoundInputSchema = z.object({
   sessionId: Id,
   goalId: Id,
   expectedRevision: z.number().int().positive(),
+  requestId: z.string().min(1).max(512).optional(),
   at: z.number().int().nonnegative().optional(),
 }).strict();
 
@@ -229,14 +236,86 @@ function tableCount(db: DatabaseHandle): number {
   return typeof count === 'number' ? count : 0;
 }
 
-function migrate(db: DatabaseHandle): void {
+function legacyRoundFloor(requests: Iterable<string>, prefix: string): number {
+  // An old driver chose n after n-1 debits. A missing event cannot erase
+  // that lower bound. A second run at n under another epoch is additional
+  // work even if the journal has a gap between n and the highest ordinal.
+  const seen = new Set<number>();
+  let highest = 0;
+  let repeated = 0;
+  for (const request of requests) {
+    if (!request.startsWith(prefix)) continue;
+    const parts = /^([1-9]\d*):e[1-9]\d*$/u.exec(request.slice(prefix.length));
+    if (!parts) continue;
+    const ordinal = Number(parts[1]);
+    if (ordinal > MAX_GOAL_ROUNDS) continue;
+    if (seen.has(ordinal)) repeated += 1;
+    seen.add(ordinal);
+    highest = Math.max(highest, ordinal);
+  }
+  return highest + repeated;
+}
+
+function reconcileLegacyRounds(db: DatabaseHandle, options: GoalStoreOptions): void {
+  const journal = options.legacyRunJournal;
+  if (!journal) return;
+  const batch = db.prepare<[string], Pick<GoalRow, 'goal_id' | 'session_id' | 'rounds_used'>>(
+    'SELECT goal_id, session_id, rounds_used FROM goals WHERE goal_id > ? ORDER BY goal_id LIMIT 128');
+  const read = db.prepare<[string], GoalRow>('SELECT * FROM goals WHERE goal_id = ?');
+  const repair = db.prepare(`
+    UPDATE goals SET rounds_used = ?, revision = revision + 1, updated_at = MAX(updated_at, ?),
+      status = ?, blocked_reason = ?, blockers_json = ? WHERE goal_id = ?
+  `);
+  let cursor = '';
+  for (;;) {
+    const rows = batch.all(cursor);
+    if (!rows.length) return;
+    for (const row of rows) {
+      cursor = row.goal_id;
+      const prefix = 'goal:' + row.goal_id + ':r';
+      const requests = journal.automationRequestIds(row.session_id, prefix, '继续目标');
+      const minimum = legacyRoundFloor(requests, prefix);
+      if (minimum <= row.rounds_used) continue;
+      const goal = read.get(row.goal_id)!;
+      const terminal = goal.status === 'complete' || goal.status === 'cancelled';
+      const notice = 'Recovered at least ' + String(minimum) + ' autonomous rounds from the previous version. ' +
+        'Check the runs, side effects and usage before resuming.';
+      const result = repair.run(minimum, (options.now ?? Date.now)(), terminal ? goal.status : 'blocked',
+        terminal ? goal.blocked_reason : goal.blocked_reason ?? notice,
+        terminal ? goal.blockers_json : JSON.stringify(limit([...parseBlockers(goal.blockers_json), notice], MAX_BLOCKERS)),
+        row.goal_id);
+      if (result.changes !== 1) {
+        throw new GoalStoreError('GOAL_STORE_FAILURE', 'The legacy round adjustment was not persisted.');
+      }
+    }
+  }
+}
+
+function migrate(db: DatabaseHandle, filePath: string, options: GoalStoreOptions): void {
   const version: unknown = db.pragma('user_version', { simple: true });
   if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
     throw new GoalStoreError('GOAL_STORE_FAILURE', 'Could not read the goal SQLite schema version.');
   }
+  const supported = version === 0
+    ? tableCount(db) === 0
+    : (version === 1 || version === 2 || version === GOAL_SCHEMA_VERSION)
+      && db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'goals'").get() !== undefined;
+  if (!supported) {
+    throw new GoalStoreError('GOAL_STORE_FAILURE', 'Existing goals database has an unknown schema; refusing to overwrite it.');
+  }
+  protectDatabaseFiles(filePath);
   if (version === GOAL_SCHEMA_VERSION) return;
+  if (version === 2) {
+    db.transaction(() => {
+      db.exec(`ALTER TABLE goals ADD COLUMN pending_request_id TEXT
+        CHECK (pending_request_id IS NULL OR (status = 'active' AND rounds_used > 0))`);
+      reconcileLegacyRounds(db, options);
+      db.pragma('user_version = ' + String(GOAL_SCHEMA_VERSION));
+    })();
+    return;
+  }
   if (version === 1) {
-    // Migrate v1 -> v2: allow 'cancelled' terminal status and exclude it from the single-open unique index.
+    // Rebuild v1 with the current terminal states and no pending reservation.
     db.transaction(() => {
       db.exec('ALTER TABLE goals RENAME TO goals_v1_backup;');
       db.exec('DROP INDEX IF EXISTS goals_one_open_per_session;');
@@ -255,12 +334,10 @@ function migrate(db: DatabaseHandle): void {
         FROM goals_v1_backup;
       `);
       db.exec('DROP TABLE goals_v1_backup;');
+      reconcileLegacyRounds(db, options);
       db.pragma('user_version = ' + String(GOAL_SCHEMA_VERSION));
     })();
     return;
-  }
-  if (version !== 0 || tableCount(db) > 0) {
-    throw new GoalStoreError('GOAL_STORE_FAILURE', 'Existing goals database has an unknown schema; refusing to overwrite it.');
   }
   db.transaction(() => {
     db.exec(SCHEMA_SQL);
@@ -292,6 +369,7 @@ export class GoalStore {
     const filePath = options.filePath ?? join(options.dataDir, GOALS_DATABASE_FILE);
     let db: DatabaseHandle;
     try {
+      assertDatabaseFiles(filePath);
       db = createDatabaseHandle(filePath);
     } catch (error) {
       throw new GoalStoreError('GOAL_STORE_FAILURE', 'Could not open the goals database: ' + messageOf(error));
@@ -301,8 +379,7 @@ export class GoalStore {
       db.pragma('journal_mode = WAL');
       db.pragma('synchronous = FULL');
       db.pragma('foreign_keys = ON');
-      migrate(db);
-      chmodSync(filePath, 0o600);
+      migrate(db, filePath, options);
     } catch (error) {
       try { db.close(); } catch { /* Preserve the open/migration error. */ }
       if (error instanceof GoalStoreError) throw error;
@@ -386,12 +463,7 @@ export class GoalStore {
     const at = parsed.at ?? this.#clock();
     const record = this.#db.transaction((): GoalRecord => {
       const row = this.#readRow(parsed.sessionId, parsed.goalId);
-      this.#assertRevision(row, parsed.expectedRevision);
-      if (row.status === 'complete' || row.status === 'cancelled') {
-        throw new GoalStoreError('GOAL_TRANSITION_INVALID', `A ${row.status} goal cannot be changed.`, {
-          goalId: row.goal_id, status: row.status,
-        });
-      }
+      this.#assertWritable(row, parsed.expectedRevision);
       const action: GoalUpdateAction = parsed.action;
       let status: GoalStatus = goalStatus(row.status);
       let objective = row.objective;
@@ -416,6 +488,10 @@ export class GoalStore {
           status = 'paused';
           break;
         case 'resume':
+          // The tool and direct driver share this transaction. A blocker is
+          // still actionable when no round is available: preserve it and its
+          // revision until a budget increase and a fresh resume.
+          if (status === 'blocked' && row.rounds_used >= row.max_rounds) return goalRecord(row);
           status = 'active';
           blockedReason = null;
           break;
@@ -447,7 +523,7 @@ export class GoalStore {
       });
       return goalRecord(this.#readRow(parsed.sessionId, parsed.goalId));
     })();
-    this.#emit(record);
+    if (record.revision !== parsed.expectedRevision) this.#emit(record);
     return record;
   }
 
@@ -458,10 +534,15 @@ export class GoalStore {
     const at = parsed.at ?? this.#clock();
     const record = this.#db.transaction((): GoalRecord => {
       const row = this.#readRow(parsed.sessionId, parsed.goalId);
-      this.#assertRevision(row, parsed.expectedRevision);
+      this.#assertWritable(row, parsed.expectedRevision);
       if (row.status !== 'active') {
         throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'Only an active goal can consume a continuation round.', {
           goalId: row.goal_id, status: row.status,
+        });
+      }
+      if (row.pending_request_id !== null) {
+        throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'The previous round has not been reconciled.', {
+          goalId: row.goal_id, roundsUsed: row.rounds_used,
         });
       }
       if (row.rounds_used >= row.max_rounds) {
@@ -474,12 +555,54 @@ export class GoalStore {
         progress: parseProgress(row.progress_json), blockers: parseBlockers(row.blockers_json),
         evidence: parseEvidence(row.evidence_json),
         completionSummary: row.completion_summary, blockedReason: row.blocked_reason, at,
-        roundsUsed: row.rounds_used + 1, maxRounds: row.max_rounds,
+        roundsUsed: row.rounds_used + 1, maxRounds: row.max_rounds, pendingRequestId: parsed.requestId ?? null,
       });
       return goalRecord(this.#readRow(parsed.sessionId, parsed.goalId));
     })();
     this.#emit(record);
     return record;
+  }
+
+  /**
+   * A busy rejection is proof of non-admission. A terminal outcome only
+   * clears the internal marker, preserving the visible revision read by tools.
+   * A delayed response must never release a newer round's reservation.
+   */
+  settleRound(sessionId: string, goalId: string, requestId: string, outcome: 'busy' | 'finished'): void {
+    this.#ensureOpen();
+    const where = "WHERE session_id = ? AND goal_id = ? AND status = 'active' AND pending_request_id = ?";
+    const result = outcome === 'busy'
+      ? this.#db.prepare(`UPDATE goals SET pending_request_id = NULL,
+          rounds_used = rounds_used - 1, revision = revision + 1, updated_at = ? ${where}`)
+        .run(this.#clock(), sessionId, goalId, requestId)
+      : this.#db.prepare(`UPDATE goals SET pending_request_id = NULL ${where}`).run(sessionId, goalId, requestId);
+    if (result.changes !== 1) {
+      throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'The reservation for this round is no longer current.', { goalId });
+    }
+    if (outcome === 'busy') this.#emit(goalRecord(this.#readRow(sessionId, goalId)));
+  }
+
+  /** Only the owner starting a driver may reconcile unfinished rounds from a previous process. */
+  recoverPendingRounds(): void {
+    this.#ensureOpen();
+    const rows = this.#db.prepare('SELECT session_id, goal_id FROM goals WHERE pending_request_id IS NOT NULL')
+      .all() as { session_id: string; goal_id: string }[];
+    for (const row of rows) this.blockPendingRound(row.session_id, row.goal_id);
+  }
+
+  /** Without proof of non-admission, keep the debit and require an explicit resume. */
+  blockPendingRound(sessionId: string, goalId: string): GoalRecord | null {
+    this.#ensureOpen();
+    const row = this.#readRow(sessionId, goalId);
+    if (row.pending_request_id === null) return null;
+    return this.update({
+      sessionId, goalId, expectedRevision: row.revision,
+      action: {
+        kind: 'blocked',
+        reason: 'Autonomous round ' + String(row.rounds_used) + ' has an unknown outcome (' + row.pending_request_id +
+          '). Check the run, possible side effects and usage before resuming.',
+      },
+    });
   }
 
   setBudget(input: SetGoalBudgetInput): GoalRecord {
@@ -488,12 +611,7 @@ export class GoalStore {
     const at = parsed.at ?? this.#clock();
     const record = this.#db.transaction((): GoalRecord => {
       const row = this.#readRow(parsed.sessionId, parsed.goalId);
-      this.#assertRevision(row, parsed.expectedRevision);
-      if (row.status === 'complete') {
-        throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'A completed goal has no continuation budget.', {
-          goalId: row.goal_id, status: row.status,
-        });
-      }
+      this.#assertWritable(row, parsed.expectedRevision);
       this.#write(row, {
         status: goalStatus(row.status), objective: row.objective,
         progress: parseProgress(row.progress_json), blockers: parseBlockers(row.blockers_json),
@@ -533,10 +651,15 @@ export class GoalStore {
     return row;
   }
 
-  #assertRevision(row: GoalRow, expectedRevision: number): void {
+  #assertWritable(row: GoalRow, expectedRevision: number): void {
     if (row.revision !== expectedRevision) {
       throw new GoalStoreError('GOAL_REVISION_CONFLICT', 'The goal changed since it was read; fetch it again.', {
         goalId: row.goal_id, expectedRevision, currentRevision: row.revision,
+      });
+    }
+    if (row.status === 'complete' || row.status === 'cancelled') {
+      throw new GoalStoreError('GOAL_TRANSITION_INVALID', `A ${row.status} goal cannot be changed.`, {
+        goalId: row.goal_id, status: row.status,
       });
     }
   }
@@ -551,13 +674,14 @@ export class GoalStore {
     readonly blockedReason: string | null;
     readonly roundsUsed: number;
     readonly maxRounds: number;
+    readonly pendingRequestId?: string | null;
     readonly at: number;
   }): void {
     const result = this.#db.prepare(`
       UPDATE goals SET
         objective = ?, status = ?, revision = ?, rounds_used = ?, max_rounds = ?,
         updated_at = ?, progress_json = ?, blockers_json = ?, evidence_json = ?,
-        completion_summary = ?, blocked_reason = ?
+        completion_summary = ?, blocked_reason = ?, pending_request_id = ?
       WHERE goal_id = ? AND session_id = ? AND revision = ?
     `).run(
       next.objective,
@@ -571,6 +695,7 @@ export class GoalStore {
       JSON.stringify(next.evidence),
       next.completionSummary,
       next.blockedReason,
+      next.status === 'active' ? next.pendingRequestId ?? row.pending_request_id : null,
       row.goal_id,
       row.session_id,
       row.revision,

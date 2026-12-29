@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { constants, closeSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { basename, dirname, join, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
+import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { z } from 'zod';
 import type {
   JsonObject,
@@ -13,11 +14,14 @@ import type {
   ToolResult,
 } from '@helmharness/runtime';
 import { isJsonObject, ToolInputError } from '@helmharness/runtime';
+import { writeAtomicFile } from '../atomic-file.ts';
 import type { FileGrantPolicy } from './file-grants.ts';
 import { PathGuard } from './path-guard.ts';
 import { assertGlobPattern, compileGrepPattern, globWorkspace, grepWorkspace } from './file-search.ts';
 import { FileChangedError, readFileSnapshot, writeFileAtomicChecked } from './file-snapshot.ts';
+import { bindMutation, preparedMutation, type WorkspaceMutation } from './workspace-mutation.ts';
 import { describePatchPlan, planPatch, runGitApply, type PatchPlan } from './patch-apply.ts';
+import { stagePatch, publishPatch } from './patch-stage.ts';
 import { ProcessTaskManager, type ProcessTaskView, type TaskOutputPage } from './process-tasks.ts';
 import { killExecutionGroup, launchExecution } from '../execution/launcher.ts';
 import { hostGit } from '../execution/host-process.ts';
@@ -373,7 +377,10 @@ const DEFINITIONS: readonly ToolDefinition[] = [
 type PreparedState =
   | { readonly tool: 'list'; readonly source: string; readonly canonical: string }
   | { readonly tool: 'read_file'; readonly source: string; readonly canonical: string; readonly offset: number; readonly limit: number }
-  | { readonly tool: 'write_file'; readonly source: string; readonly canonical: string; readonly content: string }
+  | {
+      readonly tool: 'write_file'; readonly source: string; readonly canonical: string; readonly content: string;
+      readonly digest: string | null; readonly mode: number | null; readonly size: number;
+    }
   | { readonly tool: 'shell'; readonly sourceCwd: string | null; readonly cwd: string; readonly command: string; readonly timeoutMs: number }
   | { readonly tool: 'glob'; readonly source: string; readonly canonical: string; readonly pattern: string; readonly limit: number }
   | {
@@ -383,7 +390,7 @@ type PreparedState =
     }
   | {
       readonly tool: 'edit'; readonly source: string; readonly canonical: string;
-      readonly oldText: string; readonly newText: string; readonly digest: string; readonly mode: number;
+      readonly oldText: string; readonly newText: string; readonly digest: string; readonly mode: number; readonly size: number;
     }
   | { readonly tool: 'apply_patch'; readonly patch: string; readonly plans: readonly PatchPlan[] }
   | {
@@ -540,9 +547,9 @@ export interface CreateLocalToolsOptions {
  * Workspace-bound tools for one Runtime session: list/read_file/write_file/
  * shell plus glob/grep/edit/apply_patch and a persistent process-task family.
  *
- * prepare() validates JSON, resolves paths and, for edit/patch, snapshots
+ * prepare() validates JSON, resolves paths and, for file writes, snapshots
  * content digests without side effects. execute() resolves again so a symlink
- * or renamed ancestor created after approval is rejected, and edit/patch fail
+ * or renamed ancestor created after approval is rejected, and writes fail
  * if content changed while approval was pending. Shell and tasks share an
  * immutable host execution policy and OS sandbox launcher. Background tasks belong
  * to this registry (one session) and are released by close().
@@ -561,7 +568,7 @@ export class LocalToolRegistry implements ToolRegistry {
   readonly #maxTimeoutMs: number;
   readonly #maxOutputBytes: number;
   readonly #tasks: ProcessTaskManager;
-  readonly #prepared = new Map<string, PreparedState>();
+  #prepared = new WeakMap<PreparedToolCall, PreparedState>();
 
   constructor(options: CreateLocalToolsOptions) {
     this.#grants = options.fileGrants;
@@ -666,12 +673,21 @@ export class LocalToolRegistry implements ToolRegistry {
    * calls this when the runtime/session is closed.
    */
   async close(): Promise<void> {
-    this.#prepared.clear();
+    this.#prepared = new WeakMap();
     await this.#tasks.close();
   }
 
   list(): readonly ToolDefinition[] {
     return this.#definitions;
+  }
+
+  // A provider may reuse a call id after a denial. Only the exact approved
+  // preparation can execute. Unused preparations are weakly held.
+  #remember(prepared: PreparedToolCall, state: PreparedState): PreparedToolCall {
+    this.#prepared.set(prepared, state);
+    if (state.tool === 'apply_patch') bindMutation(prepared, state.plans);
+    if (state.tool === 'write_file' || state.tool === 'edit') bindMutation(prepared, [state]);
+    return prepared;
   }
 
   async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
@@ -682,24 +698,28 @@ export class LocalToolRegistry implements ToolRegistry {
       case 'list': {
         const parsed = parseToolInput(ListInput, 'list', input);
         const canonical = this.#guard.resolve(parsed.path);
-        this.#prepared.set(call.id, { tool: 'list', source: parsed.path, canonical });
-        return { call, input: { path: parsed.path } };
+        return this.#remember({ call, input: { path: parsed.path } }, { tool: 'list', source: parsed.path, canonical });
       }
       case 'read_file': {
         const parsed = parseToolInput(ReadInput, 'read_file', input);
         const canonical = this.#resolvePath(call.name, parsed.path);
-        this.#prepared.set(call.id, {
+        return this.#remember({ call, input: { path: parsed.path, offset: parsed.offset, limit: parsed.limit } }, {
           tool: 'read_file', source: parsed.path, canonical, offset: parsed.offset, limit: parsed.limit,
         });
-        return { call, input: { path: parsed.path, offset: parsed.offset, limit: parsed.limit } };
       }
       case 'write_file': {
         const parsed = parseToolInput(WriteInput, 'write_file', input);
         const canonical = this.#resolvePath(call.name, parsed.path);
-        this.#prepared.set(call.id, {
+        let snapshot;
+        try {
+          snapshot = lstatSync(canonical, { throwIfNoEntry: false }) ? readFileSnapshot(canonical, MAX_READ_BYTES) : null;
+        } catch (error) {
+          throw new ToolInputError('Cannot inspect ' + parsed.path + ': ' + this.#fileError(error), ['path']);
+        }
+        return this.#remember({ call, input: { path: parsed.path, content: parsed.content }, backslashSeparates: sep === '\\' }, {
           tool: 'write_file', source: parsed.path, canonical, content: parsed.content,
+          digest: snapshot?.digest ?? null, mode: snapshot?.mode ?? null, size: snapshot?.size ?? 0,
         });
-        return { call, input: { path: parsed.path, content: parsed.content }, backslashSeparates: sep === '\\' };
       }
       case 'shell': {
         const parsed = parseToolInput(ShellInput, 'shell', input);
@@ -718,10 +738,9 @@ export class LocalToolRegistry implements ToolRegistry {
         const preparedInput: JsonObject = { command: parsed.command };
         if (parsed.cwd !== undefined) preparedInput.cwd = parsed.cwd;
         if (parsed.timeoutMs !== undefined) preparedInput.timeoutMs = parsed.timeoutMs;
-        this.#prepared.set(call.id, {
+        return this.#remember({ call, input: preparedInput }, {
           tool: 'shell', sourceCwd: parsed.cwd ?? null, cwd, command: parsed.command, timeoutMs,
         });
-        return { call, input: preparedInput };
       }
       case 'glob': {
         const parsed = parseToolInput(GlobInput, 'glob', input);
@@ -734,13 +753,12 @@ export class LocalToolRegistry implements ToolRegistry {
           throw new ToolInputError('Search root cannot be inspected: ' + errorMessage(error), ['path']);
         }
         if (!info.isDirectory()) throw new ToolInputError('Search root must be a directory.', ['path']);
-        this.#prepared.set(call.id, {
-          tool: 'glob', source: parsed.path, canonical, pattern: parsed.pattern, limit: parsed.limit,
-        });
-        return {
+        return this.#remember({
           call,
           input: { pattern: parsed.pattern, path: parsed.path, limit: parsed.limit },
-        };
+        }, {
+          tool: 'glob', source: parsed.path, canonical, pattern: parsed.pattern, limit: parsed.limit,
+        });
       }
       case 'grep': {
         const parsed = parseToolInput(GrepInput, 'grep', input);
@@ -756,17 +774,16 @@ export class LocalToolRegistry implements ToolRegistry {
         if (!info.isFile() && !info.isDirectory()) {
           throw new ToolInputError('Search path must be a file or directory.', ['path']);
         }
-        this.#prepared.set(call.id, {
-          tool: 'grep', source: parsed.path, canonical, baseIsFile: info.isFile(),
-          pattern: parsed.pattern, include: parsed.include ?? null, fixed: parsed.fixed,
-          ignoreCase: parsed.ignoreCase, maxMatches: parsed.maxMatches,
-        });
         const preparedInput: JsonObject = {
           pattern: parsed.pattern, path: parsed.path, fixed: parsed.fixed,
           ignoreCase: parsed.ignoreCase, maxMatches: parsed.maxMatches,
         };
         if (parsed.include !== undefined) preparedInput.include = parsed.include;
-        return { call, input: preparedInput };
+        return this.#remember({ call, input: preparedInput }, {
+          tool: 'grep', source: parsed.path, canonical, baseIsFile: info.isFile(),
+          pattern: parsed.pattern, include: parsed.include ?? null, fixed: parsed.fixed,
+          ignoreCase: parsed.ignoreCase, maxMatches: parsed.maxMatches,
+        });
       }
       case 'edit': {
         const parsed = parseToolInput(EditInput, 'edit', input);
@@ -780,6 +797,9 @@ export class LocalToolRegistry implements ToolRegistry {
         if (snapshot.content.includes(0)) {
           throw new ToolInputError('File appears to be binary (contains NUL bytes).', ['path']);
         }
+        if (!isUtf8(snapshot.content)) {
+          throw new ToolInputError('File is not valid UTF-8. A text edit could change unrelated bytes.', ['path']);
+        }
         const content = snapshot.content.toString('utf8');
         const occurrences = countOccurrences(content, parsed.oldText);
         if (occurrences === 0) {
@@ -791,19 +811,17 @@ export class LocalToolRegistry implements ToolRegistry {
             ['oldText'],
           );
         }
-        this.#prepared.set(call.id, {
+        return this.#remember({ call, input: { path: parsed.path, oldText: parsed.oldText, newText: parsed.newText } }, {
           tool: 'edit', source: parsed.path, canonical,
-          oldText: parsed.oldText, newText: parsed.newText, digest: snapshot.digest, mode: snapshot.mode,
+          oldText: parsed.oldText, newText: parsed.newText, digest: snapshot.digest, mode: snapshot.mode, size: snapshot.size,
         });
-        return { call, input: { path: parsed.path, oldText: parsed.oldText, newText: parsed.newText } };
       }
       case 'apply_patch': {
         const parsed = parseToolInput(ApplyPatchInput, 'apply_patch', input);
         // Approval must precede every side effect: only parse and snapshot here.
         // git apply --check and git apply both run in execute().
         const plans = planPatch(parsed.patch, this.#guard, MAX_READ_BYTES);
-        this.#prepared.set(call.id, { tool: 'apply_patch', patch: parsed.patch, plans });
-        return { call, input: { patch: parsed.patch } };
+        return this.#remember({ call, input: { patch: parsed.patch } }, { tool: 'apply_patch', patch: parsed.patch, plans });
       }
       case 'task_start': {
         const parsed = parseToolInput(TaskStartInput, 'task_start', input);
@@ -817,11 +835,6 @@ export class LocalToolRegistry implements ToolRegistry {
         }
         if (!info.isDirectory()) throw new ToolInputError('Working directory must be a directory.', ['cwd']);
         const timeoutMs = parsed.timeoutMs ?? null;
-        this.#prepared.set(call.id, {
-          tool: 'task_start', sourceCwd: parsed.cwd ?? null, cwd,
-          command: parsed.command, timeoutMs, name: parsed.name ?? null,
-          pty: parsed.pty, cols: parsed.cols ?? null, rows: parsed.rows ?? null,
-        });
         const preparedInput: JsonObject = { command: parsed.command };
         if (parsed.cwd !== undefined) preparedInput.cwd = parsed.cwd;
         if (parsed.timeoutMs !== undefined) preparedInput.timeoutMs = parsed.timeoutMs;
@@ -829,55 +842,53 @@ export class LocalToolRegistry implements ToolRegistry {
         if (parsed.pty) preparedInput.pty = true;
         if (parsed.cols !== undefined) preparedInput.cols = parsed.cols;
         if (parsed.rows !== undefined) preparedInput.rows = parsed.rows;
-        return { call, input: preparedInput };
+        return this.#remember({ call, input: preparedInput }, {
+          tool: 'task_start', sourceCwd: parsed.cwd ?? null, cwd,
+          command: parsed.command, timeoutMs, name: parsed.name ?? null,
+          pty: parsed.pty, cols: parsed.cols ?? null, rows: parsed.rows ?? null,
+        });
       }
       case 'task_read': {
         const parsed = parseToolInput(TaskReadInput, 'task_read', input);
         this.#requireTask(parsed.taskId);
-        this.#prepared.set(call.id, {
+        return this.#remember({ call, input: { taskId: parsed.taskId, offset: parsed.offset, limit: parsed.limit } }, {
           tool: 'task_read', taskId: parsed.taskId, offset: parsed.offset, limit: parsed.limit,
         });
-        return { call, input: { taskId: parsed.taskId, offset: parsed.offset, limit: parsed.limit } };
       }
       case 'task_input': {
         const parsed = parseToolInput(TaskInput, 'task_input', input);
         this.#requireTask(parsed.taskId);
-        this.#prepared.set(call.id, {
+        return this.#remember({ call, input: { taskId: parsed.taskId, text: parsed.text, eof: parsed.eof } }, {
           tool: 'task_input', taskId: parsed.taskId, text: parsed.text, eof: parsed.eof,
         });
-        return { call, input: { taskId: parsed.taskId, text: parsed.text, eof: parsed.eof } };
       }
       case 'task_wait': {
         const parsed = parseToolInput(TaskWaitInput, 'task_wait', input);
         this.#requireTask(parsed.taskId);
-        this.#prepared.set(call.id, {
-          tool: 'task_wait', taskId: parsed.taskId, timeoutMs: parsed.timeoutMs,
-          offset: parsed.offset, limit: parsed.limit,
-        });
-        return {
+        return this.#remember({
           call,
           input: {
             taskId: parsed.taskId, timeoutMs: parsed.timeoutMs,
             offset: parsed.offset, limit: parsed.limit,
           },
-        };
+        }, {
+          tool: 'task_wait', taskId: parsed.taskId, timeoutMs: parsed.timeoutMs,
+          offset: parsed.offset, limit: parsed.limit,
+        });
       }
       case 'task_stop': {
         const parsed = parseToolInput(TaskStopInput, 'task_stop', input);
         this.#requireTask(parsed.taskId);
-        this.#prepared.set(call.id, { tool: 'task_stop', taskId: parsed.taskId, signal: parsed.signal });
-        return { call, input: { taskId: parsed.taskId, signal: parsed.signal } };
+        return this.#remember({ call, input: { taskId: parsed.taskId, signal: parsed.signal } }, { tool: 'task_stop', taskId: parsed.taskId, signal: parsed.signal });
       }
       case 'task_list': {
         parseToolInput(TaskListInput, 'task_list', input);
-        this.#prepared.set(call.id, { tool: 'task_list' });
-        return { call, input: {} };
+        return this.#remember({ call, input: {} }, { tool: 'task_list' });
       }
       case 'task_resize': {
         const parsed = parseToolInput(TaskResizeInput, 'task_resize', input);
         this.#requireTask(parsed.taskId);
-        this.#prepared.set(call.id, { tool: 'task_resize', ...parsed });
-        return { call, input: { ...parsed } };
+        return this.#remember({ call, input: { ...parsed } }, { tool: 'task_resize', ...parsed });
       }
       default:
         throw new ToolInputError('Unknown tool: ' + call.name + '.', ['name']);
@@ -885,50 +896,51 @@ export class LocalToolRegistry implements ToolRegistry {
   }
 
   async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<ToolResult> {
-    const state = this.#prepared.get(context.toolCallId);
+    const state = this.#prepared.get(prepared);
     if (state === undefined) {
       throw new ToolInputError('Tool call was not prepared by this registry.', []);
     }
     if (prepared.call.id !== context.toolCallId || prepared.call.name !== state.tool) {
       throw new ToolInputError('Prepared tool call does not match its execution context.', []);
     }
-    try {
-      this.#assertPreparedInput(state, prepared.input);
-      switch (state.tool) {
-        case 'list':
-          return this.#list(this.#recheckSource(state));
-        case 'read_file':
-          return this.#read(this.#recheckSource(state), state.offset, state.limit, context.onFileRead);
-        case 'write_file':
-          return this.#write(this.#recheckSource(state), state.content);
-        case 'shell':
-          return await this.#shell(state, this.#recheckCwd(state), context.signal, context.onProgress);
-        case 'glob':
-          return this.#glob(state, this.#recheckSource(state));
-        case 'grep':
-          return this.#grep(state, this.#recheckSource(state));
-        case 'edit':
-          return this.#edit(state, this.#recheckSource(state));
-        case 'apply_patch':
-          return await this.#applyPatch(state, context.signal);
-        case 'task_start':
-          return await this.#taskStart(state, this.#recheckCwd(state), context.signal);
-        case 'task_read':
-          return this.#taskRead(state);
-        case 'task_input':
-          return await this.#taskInput(state, context.signal);
-        case 'task_wait':
-          return await this.#taskWait(state, context.signal);
-        case 'task_stop':
-          return await this.#taskStop(state);
-        case 'task_resize':
-          if (context.signal.aborted) return errorResult('Task resize was cancelled before it started.');
-          return this.#taskResize(state);
-        case 'task_list':
-          return this.#taskList();
-      }
-    } finally {
-      this.#prepared.delete(context.toolCallId);
+    this.#prepared.delete(prepared);
+    const mutation = preparedMutation(prepared);
+    this.#assertPreparedInput(state, prepared.input);
+    if (mutation && state.tool !== 'apply_patch' && context.signal.aborted) {
+      return errorResult('File operation cancelled before execution; no files were changed.');
+    }
+    switch (state.tool) {
+      case 'list':
+        return this.#list(this.#recheckSource(state));
+      case 'read_file':
+        return this.#read(this.#recheckSource(state), state.offset, state.limit, context.onFileRead);
+      case 'write_file':
+        return this.#write(state, this.#recheckSource(state), mutation!);
+      case 'shell':
+        return await this.#shell(state, this.#recheckCwd(state), context.signal, context.onProgress);
+      case 'glob':
+        return this.#glob(state, this.#recheckSource(state));
+      case 'grep':
+        return this.#grep(state, this.#recheckSource(state));
+      case 'edit':
+        return this.#edit(state, this.#recheckSource(state), mutation!);
+      case 'apply_patch':
+        return await this.#applyPatch(state, context.signal, mutation!);
+      case 'task_start':
+        return await this.#taskStart(state, this.#recheckCwd(state), context.signal);
+      case 'task_read':
+        return this.#taskRead(state);
+      case 'task_input':
+        return await this.#taskInput(state, context.signal);
+      case 'task_wait':
+        return await this.#taskWait(state, context.signal);
+      case 'task_stop':
+        return await this.#taskStop(state);
+      case 'task_resize':
+        if (context.signal.aborted) return errorResult('Task resize was cancelled before it started.');
+        return this.#taskResize(state);
+      case 'task_list':
+        return this.#taskList();
     }
   }
 
@@ -1120,7 +1132,7 @@ export class LocalToolRegistry implements ToolRegistry {
     };
   }
 
-  #edit(state: Extract<PreparedState, { tool: 'edit' }>, canonical: string): ToolResult {
+  #edit(state: Extract<PreparedState, { tool: 'edit' }>, canonical: string, mutation: WorkspaceMutation): ToolResult {
     let snapshot;
     try {
       snapshot = readFileSnapshot(canonical, MAX_READ_BYTES);
@@ -1148,7 +1160,9 @@ export class LocalToolRegistry implements ToolRegistry {
       return errorResult('Edited file would exceed the ' + MAX_WRITE_BYTES + '-byte limit; no change was written.');
     }
     try {
-      writeFileAtomicChecked(canonical, Buffer.from(next, 'utf8'), state.mode, state.digest);
+      const bytes = Buffer.from(next, 'utf8');
+      writeFileAtomicChecked(canonical, bytes, state.mode, state.digest, snapshot.size);
+      mutation.published.set(canonical, bytes);
     } catch (error) {
       if (error instanceof FileChangedError) {
         return errorResult(error.message + ' No change was written to ' + state.source + '.');
@@ -1164,92 +1178,44 @@ export class LocalToolRegistry implements ToolRegistry {
   async #applyPatch(
     state: Extract<PreparedState, { tool: 'apply_patch' }>,
     signal: AbortSignal,
+    mutation: WorkspaceMutation,
   ): Promise<ToolResult> {
     if (signal.aborted) return errorResult('Patch cancelled before execution; no files were changed.');
-    try {
-      this.#assertPatchCurrent(state.plans);
-    } catch (error) {
-      return errorResult(errorMessage(error) + ' No files were changed.');
-    }
     const environment: NodeJS.ProcessEnv = { ...this.#environment };
     stripProviderKeys(environment);
-    let check;
+    let stage;
     try {
-      check = await runGitApply({
-        patch: state.patch, workspace: this.#guard.workspace, environment,
-        gitPath: this.#gitPath, checkOnly: true, timeoutMs: 30_000, signal, tempDir: this.#tempDir,
-      });
+      stage = stagePatch(this.#guard, state.plans, this.#tempDir);
+      // Keep discovery out of any repository containing the service temp directory.
+      environment.GIT_CEILING_DIRECTORIES = stage.root;
+      const git = {
+        patch: state.patch, workspace: stage.workspace, environment,
+        gitPath: this.#gitPath, timeoutMs: 30_000, signal, tempDir: stage.root,
+      };
+      const checked = await runGitApply({ ...git, checkOnly: true });
+      if (checked.aborted || signal.aborted) {
+        return errorResult('Patch validation was cancelled before any write; no files were changed.');
+      }
+      if (!checked.ok) {
+        return errorResult('Patch does not apply; git apply --check made no changes.' +
+          (checked.output.length > 0 ? '\n' + checked.output : ''));
+      }
+      const applied = await runGitApply({ ...git, checkOnly: false });
+      if (applied.aborted || signal.aborted) {
+        return errorResult('Patch was cancelled after git apply started. No workspace files were published.');
+      }
+      if (!applied.ok) {
+        return errorResult('git apply reported failure on staged copies. No workspace files were published.' +
+          (applied.output.length > 0 ? '\n' + applied.output : ''));
+      }
+      publishPatch(this.#guard, stage, state.plans, mutation, MAX_READ_BYTES);
+      return { content: 'Applied patch: ' + describePatchPlan(state.plans) + '.', isError: false };
     } catch (error) {
-      return errorResult('git apply could not start; no files were changed. ' + errorMessage(error));
-    }
-    if (check.aborted) {
-      return errorResult(
-        'Patch validation was cancelled before any write; no files were changed.' +
-        (check.output.length > 0 ? '\n' + check.output : ''),
-      );
-    }
-    if (!check.ok) {
-      return errorResult(
-        'Patch does not apply; git apply --check made no changes.' +
-        (check.output.length > 0 ? '\n' + check.output : ''),
-      );
-    }
-    if (signal.aborted) return errorResult('Patch cancelled before apply; no files were changed.');
-    try {
-      this.#assertPatchCurrent(state.plans);
-    } catch (error) {
-      return errorResult(errorMessage(error) + ' No files were changed.');
-    }
-    let applied;
-    try {
-      applied = await runGitApply({
-        patch: state.patch, workspace: this.#guard.workspace, environment,
-        gitPath: this.#gitPath, checkOnly: false, timeoutMs: 30_000, signal, tempDir: this.#tempDir,
-      });
-    } catch (error) {
-      return errorResult('git apply could not start; no files were changed. ' + errorMessage(error));
-    }
-    if (applied.aborted) {
-      return errorResult(
-        'Patch was cancelled after git apply started. On-disk changes are unverified and may be partial.' +
-        (applied.output.length > 0 ? '\n' + applied.output : ''),
-      );
-    }
-    if (!applied.ok) {
-      return errorResult(
-        'git apply reported failure. On-disk changes are unverified and may be partial.' +
-        (applied.output.length > 0 ? '\n' + applied.output : ''),
-      );
-    }
-    return { content: 'Applied patch: ' + describePatchPlan(state.plans) + '.', isError: false };
-  }
-
-  #assertPatchCurrent(plans: readonly PatchPlan[]): void {
-    for (const plan of plans) {
-      const canonical = this.#guard.resolve(plan.rel);
-      if (canonical !== plan.canonical) {
-        throw new Error('Patch target path changed after preparation: ' + plan.rel + '.');
-      }
-      let exists = false;
-      try {
-        statSync(canonical);
-        exists = true;
-      } catch (error) {
-        if (errnoCode(error) !== 'ENOENT') throw error;
-      }
-      if (plan.operation === 'add' && exists) {
-        throw new Error('Patch target was created after preparation: ' + plan.rel + '.');
-      }
-      if (plan.digest === null) {
-        if (exists) throw new Error('Patch target was created after preparation: ' + plan.rel + '.');
-        continue;
-      }
-      if (!exists) throw new Error('Patch target disappeared after preparation: ' + plan.rel + '.');
-      const current = readFileSnapshot(canonical, MAX_READ_BYTES);
-      if (current.digest !== plan.digest) {
-        throw new Error('Patch target changed after preparation: ' + plan.rel + '.');
-      }
-    }
+      const published = state.plans.filter(plan => mutation.published.has(plan.canonical));
+      return errorResult(errorMessage(error) + (published.length === 0
+        ? ' No workspace files were published.'
+        : ' Partial patch. Already published: ' + describePatchPlan(published) + '. Check changes before retrying.'));
+    } finally { stage?.close(); }
   }
 
   async #taskStart(
@@ -1487,7 +1453,8 @@ export class LocalToolRegistry implements ToolRegistry {
     return { content: header + '\n' + body, isError: false };
   }
 
-  #write(canonical: string, content: string): ToolResult {
+  #write(state: Extract<PreparedState, { tool: 'write_file' }>, canonical: string, mutation: WorkspaceMutation): ToolResult {
+    const content = state.content;
     const directory = dirname(canonical);
     try {
       mkdirSync(directory, { recursive: true });
@@ -1503,44 +1470,18 @@ export class LocalToolRegistry implements ToolRegistry {
     if (canonicalDirectory !== directory) {
       return errorResult('Path changed between preparation and execution.');
     }
-    let targetMode = 0o600;
     try {
-      const existing = lstatSync(canonical);
-      if (this.#grants && (!existing.isFile() || existing.nlink !== 1)) {
-        return errorResult('File grants require a regular file with a single link.');
+      const bytes = Buffer.from(content, 'utf8');
+      if (this.#recheckSource(state) !== canonical) throw new FileChangedError();
+      if (state.digest === null || state.mode === null) {
+        writeAtomicFile(canonical, bytes, { createOnly: true, validateCurrent: () => { this.#recheckSource(state); } });
+      } else {
+        writeFileAtomicChecked(canonical, bytes, state.mode, state.digest, state.size);
       }
-      if (existing.isDirectory()) {
-        return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': target is a directory.');
-      }
-      targetMode = existing.mode & 0o777;
+      mutation.published.set(canonical, bytes);
     } catch (error) {
-      if (errnoCode(error) !== 'ENOENT') {
-        return errorResult('Cannot inspect ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
-      }
-    }
-    const temporary = join(directory, '.' + basename(canonical) + '.' + randomUUID().slice(0, 8) + '.tmp');
-    let descriptor: number | null = null;
-    try {
-      descriptor = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, targetMode);
-      writeSync(descriptor, content);
-      fsyncSync(descriptor);
-      closeSync(descriptor);
-      descriptor = null;
-      renameSync(temporary, canonical);
-    } catch (error) {
-      if (descriptor !== null) {
-        try {
-          closeSync(descriptor);
-        } catch {
-          // Preserve the write error.
-        }
-      }
-      try {
-        unlinkSync(temporary);
-      } catch {
-        // The temp file may never have been created.
-      }
-      return errorResult('Cannot write ' + this.#guard.relativePath(canonical) + ': ' + this.#fileError(error));
+      return errorResult('Cannot write ' + this.#guard.relativePath(canonical) +
+        ': file changed after preparation or could not be saved. Re-read it and request approval again. ' + this.#fileError(error));
     }
     return {
       content: 'Wrote ' + Buffer.byteLength(content) + ' bytes to ' + this.#guard.relativePath(canonical),

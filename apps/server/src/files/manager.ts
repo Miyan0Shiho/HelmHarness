@@ -1,8 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import { writeAtomicFile } from '../atomic-file.ts';
 import { PathGuard } from '../tools/path-guard.ts';
+import { deleteSessionFile, deleteSessionFiles, discardUnregisteredPreview } from './cleanup.ts';
+import {
+  StoredFilePaths, artifactUsesWorkspace, contentFile, contentVersion, openContent, openRegisteredContent, sameFile,
+  type ArtifactContent, type OpenContent,
+} from './content.ts';
 import { FilesStore } from './store.ts';
+import { artifactSignature, checkDocumentPaths, validateMagicBytes, type DocumentWrite } from './document-formats.ts';
+import { buildDocument, latexOutputPath, type DocumentApproval } from './output.ts';
 import { runDocWorker, type WorkerCallOptions } from './worker.ts';
 import {
   FileProcessingError,
@@ -46,42 +55,59 @@ export function inferMimeType(name: string, provided?: string): string {
     '.webp': 'image/webp',
     '.gif': 'image/gif',
     '.md': 'text/markdown',
+    '.markdown': 'text/markdown',
     '.csv': 'text/csv',
     '.tsv': 'text/tab-separated-values',
     '.json': 'application/json',
     '.tex': 'application/x-tex',
+    '.latex': 'application/x-tex',
     '.txt': 'text/plain',
     '.html': 'text/html',
+    '.htm': 'text/html',
+    '.html5': 'text/html',
   };
   return map[ext] ?? 'application/octet-stream';
 }
 
 function sanitizeFileName(raw: string): string {
   const base = basename(raw.replaceAll('\\', '/')).replace(/[^\w.\-\u4e00-\u9fff ]+/gu, '_').trim();
-  return base === '' || base === '.' || base === '..' ? 'file.bin' : base.slice(0, 180);
+  // Keep the UUID prefix and suffix within a portable byte budget even for
+  // CJK names. Discarding a real extension would bypass its format checks.
+  const trimmed = base.replace(/[. ]+$/u, '');
+  const suffix = extname(trimmed);
+  const ext = Buffer.byteLength(suffix) <= 32 ? suffix : '';
+  let remaining = 180 - Buffer.byteLength(ext);
+  let stem = '';
+  for (const letter of trimmed.slice(0, trimmed.length - ext.length)) {
+    remaining -= Buffer.byteLength(letter);
+    if (remaining < 0) break;
+    stem += letter;
+  }
+  return (stem + ext).replace(/[. ]+$/u, '') || 'file.bin';
 }
 
-/** Magic-byte sanity check so malformed binary uploads are caught immediately. */
-function validateMagicBytes(format: DocumentFormat, data: Buffer): void {
-  if (data.byteLength === 0) {
-    throw new FileProcessingError('FILE_CORRUPTED', 'Uploaded file is empty (0 bytes).', 422);
+function decodeUpload(value: string): Buffer {
+  const raw = value.trim().replace(/^data:[^,]*;base64,/iu, '').replace(/[\t\r\n ]/gu, '')
+    .replaceAll('-', '+').replaceAll('_', '/');
+  const tooLarge = (): never => {
+    throw new FileProcessingError('FILE_TOO_LARGE', 'Uploaded file exceeds ' + String(MAX_UPLOAD_BYTES) + ' byte limit.', 413);
+  };
+  if (raw.length > Math.ceil(MAX_UPLOAD_BYTES / 3) * 4) tooLarge();
+  const data = Buffer.from(raw, 'base64');
+  if (data.length > MAX_UPLOAD_BYTES) tooLarge();
+  // Buffer.from silently ignores non-alphabet bytes and malformed padding.
+  const canonical = data.toString('base64');
+  if (raw !== canonical && raw !== canonical.replaceAll('=', '')) {
+    throw new FileProcessingError('FILE_CORRUPTED', 'Invalid base64 attachment encoding.', 422);
   }
-  if (format === 'pdf' && !data.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
-    throw new FileProcessingError('FILE_CORRUPTED', 'File does not have a valid %PDF- header.', 422);
-  }
-  if ((format === 'docx' || format === 'xlsx' || format === 'pptx') && !(data[0] === 0x50 && data[1] === 0x4b)) {
-    throw new FileProcessingError('FILE_CORRUPTED', `File is not a valid ZIP/OOXML ${format.toUpperCase()} archive.`, 422);
-  }
-  if (format === 'json') {
-    try { JSON.parse(data.toString('utf8')); }
-    catch { throw new FileProcessingError('FILE_CORRUPTED', 'File contains invalid JSON.', 422); }
-  }
+  return data;
 }
 
 export interface FileArtifactManagementApi {
   probeDependencies(options?: WorkerCallOptions): Promise<DependencyProbe>;
   listFiles(sessionId: string): SessionFileRecord[];
   getFile(sessionId: string, fileId: string): SessionFileRecord | null;
+  openFileContent(cwd: string, record: SessionFileRecord): OpenContent;
   uploadFiles(input: {
     readonly sessionId: string;
     readonly cwd: string;
@@ -91,8 +117,11 @@ export interface FileArtifactManagementApi {
     )[];
   }): Promise<SessionFileRecord[]>;
   deleteFile(sessionId: string, fileId: string): boolean;
+  deleteSession(sessionId: string): void;
   listArtifacts(sessionId: string): SessionArtifactRecord[];
   getArtifact(sessionId: string, artifactId: string): SessionArtifactRecord | null;
+  openArtifactContent(cwd: string, record: SessionArtifactRecord, part: ArtifactContent): Promise<OpenContent>;
+  hasPdfPreview(cwd: string, record: SessionArtifactRecord): Promise<boolean>;
   registerArtifact(input: {
     readonly sessionId: string;
     readonly cwd: string;
@@ -108,11 +137,13 @@ export interface FileArtifactManagementApi {
 
 export class FileArtifactManager implements FileArtifactManagementApi {
   readonly #dataDir: string;
-  readonly #uploadsRoot: string;
-  readonly #artifactsRoot: string;
+  readonly #paths: StoredFilePaths;
   readonly #store: FilesStore;
   readonly #protectedPaths: readonly string[];
   readonly #workerOptions: WorkerCallOptions;
+  readonly #deleted = new Set<string>();
+  readonly #shutdown = new AbortController();
+  readonly #previews = new Map<string, Set<AbortController>>();
 
   constructor(options: {
     readonly dataDir: string;
@@ -120,12 +151,17 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     readonly workerOptions?: WorkerCallOptions;
   }) {
     this.#dataDir = resolve(options.dataDir);
-    this.#uploadsRoot = join(this.#dataDir, 'uploads');
-    this.#artifactsRoot = join(this.#dataDir, 'artifacts', 'files');
-    mkdirSync(this.#uploadsRoot, { recursive: true });
-    mkdirSync(this.#artifactsRoot, { recursive: true });
-    this.#store = new FilesStore(this.#dataDir);
+    mkdirSync(this.#dataDir, { recursive: true, mode: 0o700 });
     this.#protectedPaths = [this.#dataDir, ...(options.protectedPaths ?? [])];
+    this.#store = new FilesStore(this.#dataDir);
+    try {
+      this.#paths = new StoredFilePaths(this.#dataDir, this.#protectedPaths, this.#store);
+      this.#paths.directory(['uploads'], 'create');
+      this.#paths.directory(['artifacts', 'files'], 'create');
+    } catch (error) {
+      this.#store.close();
+      throw error;
+    }
     this.#workerOptions = options.workerOptions ?? {};
   }
 
@@ -134,7 +170,9 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   #mergeWorkerOptions(extra?: WorkerCallOptions, workspace?: string): WorkerCallOptions {
-    return { ...this.#workerOptions, ...extra, ...(workspace ? { workspace } : {}) };
+    const options = { ...this.#workerOptions, ...extra };
+    const signal = options.signal ? AbortSignal.any([options.signal, this.#shutdown.signal]) : this.#shutdown.signal;
+    return { ...options, signal, ...(workspace ? { workspace } : {}) };
   }
 
   async probeDependencies(options?: WorkerCallOptions): Promise<DependencyProbe> {
@@ -149,14 +187,63 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     return this.#store.getFile(sessionId, fileId);
   }
 
-  deleteFile(sessionId: string, fileId: string): boolean {
-    const existing = this.#store.getFile(sessionId, fileId);
-    if (existing === null) return false;
-    const deleted = this.#store.deleteFile(sessionId, fileId);
-    if (deleted && existing.source !== 'workspace_ref' && existsSync(existing.storedPath)) {
-      try { unlinkSync(existing.storedPath); } catch { /* ignore */ }
+  openFileContent(cwd: string, record: SessionFileRecord): OpenContent {
+    return openContent(() => this.#paths.file(cwd, record), MAX_UPLOAD_BYTES);
+  }
+
+  async readAttachment(cwd: string, record: SessionFileRecord, maxBytes: number): Promise<Buffer | null> {
+    let opened: OpenContent;
+    try {
+      opened = openContent(() => this.#paths.file(cwd, record), Math.min(MAX_UPLOAD_BYTES, maxBytes));
+    } catch (error) {
+      if (error instanceof FileProcessingError && error.code === 'FILE_TOO_LARGE') return null;
+      throw error;
     }
-    return deleted;
+    const { stream, size } = opened;
+    if (size === 0) return null;
+    const data = await buffer(stream);
+    if (data.length !== size) throw new FileProcessingError('FILE_CHANGED', 'Attachment changed while reading.', 409);
+    return data;
+  }
+
+  async openArtifactContent(cwd: string, record: SessionArtifactRecord, part: ArtifactContent): Promise<OpenContent> {
+    const resolvePath = () => {
+      this.#assertActive(record.sessionId);
+      return this.#paths.artifact(cwd, record, part);
+    };
+    return artifactUsesWorkspace(record, part) ? openRegisteredContent(resolvePath, record) : openContent(resolvePath);
+  }
+
+  async hasPdfPreview(cwd: string, record: SessionArtifactRecord): Promise<boolean> {
+    if (record.previewPdfPath === null) return false;
+    try {
+      const preview = await this.openArtifactContent(cwd, record, 'pdf');
+      preview.stream.destroy();
+      return true;
+    } catch (error) {
+      if (error instanceof FileProcessingError && ['FILE_NOT_FOUND', 'FILE_CHANGED', 'FILE_CORRUPTED'].includes(error.code)) return false;
+      throw error;
+    }
+  }
+
+  deleteFile(sessionId: string, fileId: string): boolean {
+    return deleteSessionFile(this.#store, this.#paths, sessionId, fileId, MAX_UPLOAD_BYTES);
+  }
+
+  deleteSession(sessionId: string): void {
+    // Do not let in-flight reads or preview workers reinsert a deleted session.
+    this.#deleted.add(sessionId);
+    for (const preview of this.#previews.get(sessionId) ?? []) preview.abort();
+    deleteSessionFiles(this.#store, this.#paths, sessionId);
+  }
+
+  #assertActive(sessionId: string): void {
+    if (this.#shutdown.signal.aborted) {
+      throw new FileProcessingError('FILES_CLOSED', 'File processing is closed.', 503);
+    }
+    if (this.#deleted.has(sessionId)) {
+      throw new FileProcessingError('SESSION_NOT_FOUND', 'This session no longer exists.', 404);
+    }
   }
 
   async uploadFiles(input: {
@@ -169,8 +256,11 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }): Promise<SessionFileRecord[]> {
     const guard = this.#guard(input.cwd);
     const created: SessionFileRecord[] = [];
+    const uploads = new Map<string, Buffer>();
+    const references = new Map<string, BigIntStats>();
 
     for (const item of input.items) {
+      this.#assertActive(input.sessionId);
       const fileId = randomUUID();
       if (item.kind === 'workspace_ref') {
         let canonical: string;
@@ -179,14 +269,13 @@ export class FileArtifactManager implements FileArtifactManagementApi {
         } catch (err) {
           throw new FileProcessingError('PATH_FORBIDDEN', err instanceof Error ? err.message : 'Workspace path is not allowed.', 403);
         }
-        if (!existsSync(canonical) || !statSync(canonical).isFile()) {
-          throw new FileProcessingError('FILE_NOT_FOUND', `Referenced workspace file does not exist: ${item.path}`, 404);
-        }
-        const stat = statSync(canonical);
-        if (stat.size > MAX_UPLOAD_BYTES) {
-          throw new FileProcessingError('FILE_TOO_LARGE', `File exceeds ${String(MAX_UPLOAD_BYTES)} byte limit.`, 413);
-        }
-        const data = readFileSync(canonical);
+        const relative = guard.relativePath(canonical);
+        const snapshot = contentFile(canonical, MAX_UPLOAD_BYTES);
+        const opened = openContent(() => this.#paths.reference(input.cwd, canonical, relative), MAX_UPLOAD_BYTES);
+        const data = await buffer(opened.stream);
+        this.#assertActive(input.sessionId);
+        if (data.length !== opened.size) throw new FileProcessingError('FILE_CHANGED', 'Reference changed while reading.', 409);
+        references.set(fileId, snapshot);
         const name = basename(canonical);
         const format = inferFormatFromName(name);
         validateMagicBytes(format, data);
@@ -203,24 +292,17 @@ export class FileArtifactManager implements FileArtifactManagementApi {
           sha256: createHash('sha256').update(data).digest('hex'),
           createdAt: Date.now(),
         };
-        this.#store.insertFile(record);
         created.push(record);
         continue;
       }
 
-      const rawBase64 = item.dataBase64.replace(/^data:[^;]+;base64,/u, '').trim();
-      const data = Buffer.from(rawBase64, 'base64');
-      if (data.byteLength > MAX_UPLOAD_BYTES) {
-        throw new FileProcessingError('FILE_TOO_LARGE', `Uploaded file exceeds ${String(MAX_UPLOAD_BYTES)} byte limit.`, 413);
-      }
+      const data = decodeUpload(item.dataBase64);
       const safeName = sanitizeFileName(item.name);
       const format = inferFormatFromName(safeName);
       validateMagicBytes(format, data);
 
-      const sessionDir = join(this.#uploadsRoot, input.sessionId);
-      mkdirSync(sessionDir, { recursive: true });
-      const storedPath = join(sessionDir, `${fileId}-${safeName}`);
-      writeFileSync(storedPath, data, { mode: 0o600 });
+      const storedPath = join(this.#dataDir, 'uploads', input.sessionId, `${fileId}-${safeName}`);
+      uploads.set(fileId, data);
 
       const record: SessionFileRecord = {
         fileId,
@@ -235,11 +317,49 @@ export class FileArtifactManager implements FileArtifactManagementApi {
         sha256: createHash('sha256').update(data).digest('hex'),
         createdAt: Date.now(),
       };
-      this.#store.insertFile(record);
       created.push(record);
     }
 
-    return created;
+    // All asynchronous reads and input validation finish before publication.
+    // No competing JS request can observe a partially inserted batch.
+    this.#assertActive(input.sessionId);
+    const published = new Map<SessionFileRecord, BigIntStats>();
+    try {
+      if (uploads.size) this.#paths.managed('upload', input.sessionId, input.sessionId, true);
+      for (const record of created) {
+        const data = uploads.get(record.fileId);
+        if (data === undefined) continue;
+        const validateCurrent = (): void => {
+          if (lstatSync(this.#paths.upload(record), { throwIfNoEntry: false })) {
+            throw new FileProcessingError('FILE_CHANGED', 'An attachment destination already exists.', 409);
+          }
+        };
+        validateCurrent();
+        writeAtomicFile(record.storedPath, data, { validateCurrent });
+        published.set(record, contentFile(record.storedPath));
+      }
+      for (const record of created) {
+        const prior = references.get(record.fileId) ?? published.get(record);
+        if (!prior || !sameFile(prior, contentFile(this.#paths.file(input.cwd, record), MAX_UPLOAD_BYTES))) {
+          throw new FileProcessingError('FILE_CHANGED', 'Attachment changed while validating the batch.', 409);
+        }
+      }
+      this.#store.insertFiles(created);
+      return created;
+    } catch (error) {
+      let incomplete = false;
+      for (const [record, prior] of published) {
+        try {
+          const path = this.#paths.upload(record);
+          if (sameFile(prior, contentFile(path))) unlinkSync(path);
+          else incomplete = true;
+        } catch { incomplete = true; }
+      }
+      if (incomplete) {
+        throw new FileProcessingError('UPLOAD_CLEANUP_FAILED', 'Could not safely remove all failed upload copies.', 500);
+      }
+      throw error;
+    }
   }
 
   /** Resolve a target that may be either an uploaded `fileId` or a workspace-relative `path`. */
@@ -254,19 +374,16 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       if (rec === null) {
         throw new FileProcessingError('FILE_NOT_FOUND', `Uploaded file "${input.fileId}" was not found in this session.`, 404);
       }
-      if (!existsSync(rec.storedPath)) {
-        throw new FileProcessingError('FILE_NOT_FOUND', `Stored file "${rec.originalName}" no longer exists on disk.`, 404);
-      }
-      return { absolutePath: rec.storedPath, format: rec.format, displayName: rec.originalName };
+      const absolutePath = this.#paths.file(input.cwd, rec);
+      contentFile(absolutePath, MAX_UPLOAD_BYTES);
+      return { absolutePath, format: rec.format, displayName: rec.originalName };
     }
     if (!input.path) {
       throw new FileProcessingError('INVALID_INPUT', 'Either fileId or path must be provided.', 400);
     }
     const guard = this.#guard(input.cwd);
     const canonical = guard.resolve(input.path);
-    if (!existsSync(canonical) || !statSync(canonical).isFile()) {
-      throw new FileProcessingError('FILE_NOT_FOUND', `Workspace file does not exist: ${input.path}`, 404);
-    }
+    contentFile(canonical);
     return {
       absolutePath: canonical,
       format: inferFormatFromName(canonical),
@@ -277,7 +394,19 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   resolveWritableTarget(cwd: string, relPath: string): { readonly absolutePath: string; readonly workspaceRelPath: string } {
     const guard = this.#guard(cwd);
     const canonical = guard.resolve(relPath);
+    if (lstatSync(canonical, { throwIfNoEntry: false })) contentFile(canonical);
     return { absolutePath: canonical, workspaceRelPath: guard.relativePath(canonical) };
+  }
+
+  resolveDocumentWrite(sessionId: string, cwd: string, input: DocumentWrite) {
+    const out = this.resolveWritableTarget(cwd, input.outputPath);
+    const src = input.sourceFileId || input.sourcePath ? this.resolveReadableTarget({
+      sessionId, cwd,
+      ...(input.sourceFileId ? { fileId: input.sourceFileId } : {}),
+      ...(input.sourcePath ? { path: input.sourcePath } : {}),
+    }) : undefined;
+    checkDocumentPaths(input, out.absolutePath, src?.absolutePath);
+    return { out, src };
   }
 
   async inspectDocument(input: {
@@ -329,6 +458,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   async generateDocument(input: {
+    readonly approval?: DocumentApproval;
     readonly sessionId: string;
     readonly cwd: string;
     readonly runId?: string | null;
@@ -343,29 +473,21 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     readonly renderPreview?: boolean;
     readonly workerOptions?: WorkerCallOptions;
   }): Promise<{ readonly result: Record<string, unknown>; readonly artifact: SessionArtifactRecord }> {
-    const out = this.resolveWritableTarget(input.cwd, input.outputPath);
-    let sourceAbsolute: string | undefined;
-    if (input.sourceFileId || input.sourcePath) {
-      sourceAbsolute = this.resolveReadableTarget({
-        sessionId: input.sessionId,
-        cwd: input.cwd,
-        ...(input.sourceFileId === undefined ? {} : { fileId: input.sourceFileId }),
-        ...(input.sourcePath === undefined ? {} : { path: input.sourcePath }),
-      }).absolutePath;
-    }
+    const { out, src } = this.resolveDocumentWrite(input.sessionId, input.cwd, input);
+    const sourceAbsolute = src?.absolutePath;
 
-    const result = await runDocWorker<Record<string, unknown>>(
-      {
-        op: 'generate',
-        format: input.format,
-        outputPath: out.absolutePath,
+    const result = await buildDocument({
+      paths: this.#paths, cwd: input.cwd, target: out, approval: input.approval, source: sourceAbsolute,
+      assertActive: () => this.#assertActive(input.sessionId),
+      produce: outputPath => runDocWorker({
+        op: 'generate', format: input.format, outputPath,
         ...(sourceAbsolute === undefined ? {} : { sourcePath: sourceAbsolute }),
         spec: input.spec ?? {},
-      },
-      this.#mergeWorkerOptions(input.workerOptions, input.cwd),
-    );
+      }, this.#mergeWorkerOptions(input.workerOptions, input.cwd)),
+    });
 
     const artifact = await this.registerArtifact({
+      approval: input.approval,
       sessionId: input.sessionId,
       cwd: input.cwd,
       runId: input.runId ?? null,
@@ -381,6 +503,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   async editDocument(input: {
+    readonly approval?: DocumentApproval;
     readonly sessionId: string;
     readonly cwd: string;
     readonly runId?: string | null;
@@ -395,26 +518,19 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     readonly renderPreview?: boolean;
     readonly workerOptions?: WorkerCallOptions;
   }): Promise<{ readonly result: Record<string, unknown>; readonly artifact: SessionArtifactRecord }> {
-    const src = this.resolveReadableTarget({
-      sessionId: input.sessionId,
-      cwd: input.cwd,
-      ...(input.sourceFileId === undefined ? {} : { fileId: input.sourceFileId }),
-      ...(input.sourcePath === undefined ? {} : { path: input.sourcePath }),
-    });
-    const out = this.resolveWritableTarget(input.cwd, input.outputPath);
+    const { out, src } = this.resolveDocumentWrite(input.sessionId, input.cwd, { ...input, edit: true });
+    if (!src) throw new FileProcessingError('INVALID_INPUT', 'An edit requires a source document.', 400);
 
-    const result = await runDocWorker<Record<string, unknown>>(
-      {
-        op: 'edit',
-        format: input.format,
-        sourcePath: src.absolutePath,
-        outputPath: out.absolutePath,
-        spec: input.spec,
-      },
-      this.#mergeWorkerOptions(input.workerOptions, input.cwd),
-    );
+    const result = await buildDocument({
+      paths: this.#paths, cwd: input.cwd, target: out, approval: input.approval, source: src.absolutePath,
+      assertActive: () => this.#assertActive(input.sessionId),
+      produce: outputPath => runDocWorker({
+        op: 'edit', format: input.format, sourcePath: src.absolutePath, outputPath, spec: input.spec,
+      }, this.#mergeWorkerOptions(input.workerOptions, input.cwd)),
+    });
 
     const artifact = await this.registerArtifact({
+      approval: input.approval,
       sessionId: input.sessionId,
       cwd: input.cwd,
       runId: input.runId ?? null,
@@ -430,6 +546,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   async compileLatex(input: {
+    readonly approval?: DocumentApproval;
     readonly sessionId: string;
     readonly cwd: string;
     readonly runId?: string | null;
@@ -440,26 +557,20 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     readonly title?: string;
     readonly workerOptions?: WorkerCallOptions;
   }): Promise<{ readonly result: Record<string, unknown>; readonly artifact: SessionArtifactRecord }> {
-    const src = this.resolveReadableTarget({ sessionId: input.sessionId, cwd: input.cwd, path: input.texPath });
-    const outRel = input.outputPdfPath ?? input.texPath.replace(/\.tex$/i, '.pdf');
-    const out = this.resolveWritableTarget(input.cwd, outRel);
-    const compileDir = join(this.#artifactsRoot, 'latex-build-' + randomUUID());
-    mkdirSync(compileDir, { recursive: true });
-
-    let result: Record<string, unknown>;
-    try {
-      result = await runDocWorker<Record<string, unknown>>(
-        { op: 'compile_latex', texPath: src.absolutePath, outDir: compileDir, engine: input.engine ?? 'pdflatex' },
-        this.#mergeWorkerOptions(input.workerOptions, input.cwd),
-      );
-      const producedPdf = String(result['pdfPath']);
-      mkdirSync(resolve(out.absolutePath, '..'), { recursive: true });
-      writeFileSync(out.absolutePath, readFileSync(producedPdf));
-    } finally {
-      rmSync(compileDir, { recursive: true, force: true });
-    }
+    const { out, src } = this.resolveDocumentWrite(input.sessionId, input.cwd, {
+      format: 'latex_compile', outputPath: latexOutputPath(input), sourcePath: input.texPath,
+    });
+    if (!src) throw new FileProcessingError('INVALID_INPUT', 'Compilation requires a LaTeX source.', 400);
+    const result = await buildDocument({
+      paths: this.#paths, cwd: input.cwd, target: out, texSource: src.absolutePath, approval: input.approval,
+      assertActive: () => this.#assertActive(input.sessionId),
+      produce: (_, outDir) => runDocWorker({
+        op: 'compile_latex', texPath: src.absolutePath, outDir, engine: input.engine ?? 'pdflatex',
+      }, this.#mergeWorkerOptions(input.workerOptions, input.cwd)),
+    });
 
     const artifact = await this.registerArtifact({
+      approval: input.approval,
       sessionId: input.sessionId,
       cwd: input.cwd,
       runId: input.runId ?? null,
@@ -474,6 +585,10 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     return { result, artifact };
   }
 
+  hasWorkspaceArtifact(absolutePath: string): boolean {
+    return this.#store.hasWorkspaceArtifact(absolutePath);
+  }
+
   listArtifacts(sessionId: string): SessionArtifactRecord[] {
     return this.#store.listArtifacts(sessionId);
   }
@@ -483,6 +598,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   async registerArtifact(input: {
+    readonly approval?: DocumentApproval | undefined;
     readonly sessionId: string;
     readonly cwd: string;
     readonly runId?: string | null;
@@ -493,6 +609,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     readonly renderPreview?: boolean;
     readonly workerOptions?: WorkerCallOptions;
   }): Promise<SessionArtifactRecord> {
+    this.#assertActive(input.sessionId);
     const guard = this.#guard(input.cwd);
     let canonical: string;
     try {
@@ -500,29 +617,45 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     } catch (err) {
       throw new FileProcessingError('PATH_FORBIDDEN', err instanceof Error ? err.message : 'Artifact path is outside workspace.', 403);
     }
-    if (!existsSync(canonical) || !statSync(canonical).isFile()) {
-      throw new FileProcessingError('FILE_NOT_FOUND', `Artifact file does not exist: ${input.path}`, 404);
+    const relative = guard.relativePath(canonical);
+    const resolveArtifact = () => this.#paths.reference(input.cwd, canonical, relative);
+    const signature = artifactSignature(canonical);
+    const { file, bytes, sha256 } = await contentVersion(resolveArtifact, signature);
+    this.#assertActive(input.sessionId);
+    if (input.approval) {
+      const written = input.approval.mutation.published.get(canonical);
+      if (!written || createHash('sha256').update(written).digest('hex') !== sha256) {
+        throw new FileProcessingError('FILE_CHANGED', 'The published document changed before registration.', 409);
+      }
     }
-
-    const data = readFileSync(canonical);
+    signature?.check();
     const fileName = basename(canonical);
     const format = inferFormatFromName(fileName);
     const artifactId = randomUUID();
-    const previewDir = join(this.#artifactsRoot, artifactId);
     let previewPages: string[] = [];
     let previewPdfPath: string | null = format === 'pdf' ? canonical : null;
 
     if ((input.renderPreview ?? true) && (format === 'pdf' || format === 'docx' || format === 'xlsx' || format === 'pptx' || format === 'image')) {
+      const previewDir = this.#paths.managed('preview', artifactId, input.sessionId, true);
+      const pending = this.#previews.get(input.sessionId) ?? new Set<AbortController>();
+      const preview = new AbortController();
+      pending.add(preview);
+      this.#previews.set(input.sessionId, pending);
       try {
+        const options = this.#mergeWorkerOptions(input.workerOptions, input.cwd);
+        const signal = options.signal ? AbortSignal.any([options.signal, preview.signal]) : preview.signal;
         const rendered = await runDocWorker<{ previewPages?: string[]; pdfPath?: string | null }>(
           { op: 'render_preview', path: canonical, outDir: previewDir, maxPages: 5 },
-          this.#mergeWorkerOptions(input.workerOptions, input.cwd),
+          { ...options, signal },
         );
         previewPages = rendered.previewPages ?? [];
         previewPdfPath = rendered.pdfPath ?? previewPdfPath;
       } catch {
         // Preview rendering failure does not discard the generated file itself;
         // missing preview is recorded honestly as empty previewPages.
+      } finally {
+        pending.delete(preview);
+        if (pending.size === 0) this.#previews.delete(input.sessionId);
       }
     }
 
@@ -537,18 +670,29 @@ export class FileArtifactManager implements FileArtifactManagementApi {
       mimeType: inferMimeType(fileName),
       filePath: canonical,
       workspaceRelPath: guard.relativePath(canonical),
-      sizeBytes: data.byteLength,
-      sha256: createHash('sha256').update(data).digest('hex'),
+      sizeBytes: bytes,
+      sha256,
       changeSummary: input.changeSummary?.trim() || `Published ${fileName}`,
       previewPages,
       previewPdfPath,
       createdAt: Date.now(),
     };
+    try {
+      this.#assertActive(input.sessionId);
+      if (!sameFile(file, contentFile(resolveArtifact()))) {
+        throw new FileProcessingError('FILE_CHANGED', 'The document changed while generating a preview.', 409);
+      }
+    } catch (error) {
+      try { discardUnregisteredPreview(this.#paths, input.cwd, record); } catch { /* Keep ambiguous files for review. */ }
+      throw error;
+    }
     this.#store.insertArtifact(record);
     return record;
   }
 
   close(): void {
+    if (this.#shutdown.signal.aborted) return;
+    this.#shutdown.abort();
     this.#store.close();
   }
 }

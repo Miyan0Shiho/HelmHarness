@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { clsx } from 'clsx';
 import { useSessionsStore } from './stores/sessions-store.ts';
 import { useSystemStore } from './stores/system-store.ts';
 import { DEFAULT_WORKBENCH, useUiStore } from './stores/ui-store.ts';
+import { useWorkspaceDrafts } from './stores/workspace-drafts.ts';
+import { providerWarningText } from './lib/provider-warning.ts';
 import {
   RIGHTBAR_DEFAULT,
   THREE_COL_MIN_VIEWPORT,
@@ -15,10 +17,23 @@ import { MessageList } from './components/chat/MessageList.tsx';
 import { ApprovalBar } from './components/chat/ApprovalBar.tsx';
 import { QuestionBar } from './components/chat/QuestionBar.tsx';
 import { Composer } from './components/composer/Composer.tsx';
-import { RightWorkbench } from './components/workbench/RightWorkbench.tsx';
-import { ControlCenter } from './components/control/ControlCenter.tsx';
 import { Toaster } from './components/ui/Toaster.tsx';
 import { ErrorBoundary } from './components/ui/ErrorBoundary.tsx';
+
+const RightWorkbench = lazy(() => import('./components/workbench/RightWorkbench.tsx')
+  .then(module => ({ default: module.RightWorkbench })));
+const ControlCenter = lazy(() => import('./components/control/ControlCenter.tsx')
+  .then(module => ({ default: module.ControlCenter })));
+
+function DeferredPanel({ label, children }: { readonly label: string; readonly children: ReactNode }) {
+  return (
+    <ErrorBoundary label={label}>
+      <Suspense fallback={<div role="status" className="p-4 text-[12px] text-[var(--hh-text-tertiary)]">正在加载{label}…</div>}>
+        {children}
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
 
 const TRACK_TRANSITION_MS = 230;
 
@@ -57,6 +72,8 @@ export function App() {
   const loadSessions = useSessionsStore(s => s.loadSessions);
   const activeSessionId = useSessionsStore(s => s.activeSessionId);
   const activeSession = useSessionsStore(s => s.activeSession);
+  const sessionError = useSessionsStore(s => s.sessionError);
+  const selectSession = useSessionsStore(s => s.selectSession);
   const messages = useSessionsStore(s => s.messages);
   const checkpoint = useSessionsStore(s => s.checkpoint);
   const approvals = useSessionsStore(s => s.approvals);
@@ -65,7 +82,6 @@ export function App() {
   const activity = useSessionsStore(s => s.activity);
   const workflow = useSessionsStore(s => s.workflow);
   const goal = useSessionsStore(s => s.goal);
-  const sessionFiles = useSessionsStore(s => s.sessionFiles);
   const sessionArtifacts = useSessionsStore(s => s.sessionArtifacts);
   const sessionCheckpoints = useSessionsStore(s => s.sessionCheckpoints);
   const sessionObservability = useSessionsStore(s => s.sessionObservability);
@@ -73,6 +89,7 @@ export function App() {
   const compactionBanner = useSessionsStore(s => s.compactionBanner);
   const steerNotice = useSessionsStore(s => s.steerNotice);
   const lastRunError = useSessionsStore(s => s.lastRunError);
+  const providerWarning = useSessionsStore(s => s.providerWarning);
   const loadingSession = useSessionsStore(s => s.loadingSession);
   const streamStatus = useSessionsStore(s => s.streamStatus);
   const workbenchRevision = useSessionsStore(s => s.workbenchRevision);
@@ -86,7 +103,6 @@ export function App() {
   const decideApproval = useSessionsStore(s => s.decideApproval);
   const answerQuestion = useSessionsStore(s => s.answerQuestion);
   const refreshSessionFiles = useSessionsStore(s => s.refreshSessionFiles);
-  const refreshCheckpoints = useSessionsStore(s => s.refreshCheckpoints);
   const clearCompactionBanner = useSessionsStore(s => s.clearCompactionBanner);
   const clearSteerNotice = useSessionsStore(s => s.clearSteerNotice);
 
@@ -99,7 +115,17 @@ export function App() {
   const setMobileRightOpen = useUiStore(s => s.setMobileRightOpen);
   const rightWidth = useUiStore(s => s.rightWidth);
   const workbench = useUiStore(s => (activeSessionId ? (s.workbenchBySession[activeSessionId] ?? DEFAULT_WORKBENCH) : DEFAULT_WORKBENCH));
-  const workspacePreviewPath = useUiStore(s => s.workspacePreviewPath);
+  const workspacePreviewPath = useUiStore(s => activeSessionId ? s.workspacePreviewBySession[activeSessionId]?.path : undefined);
+  const hasUnsavedFiles = useWorkspaceDrafts(s => {
+    for (const draft of s.drafts.values()) if (draft.text !== draft.initialText) return true;
+    return false;
+  });
+  useEffect(() => {
+    if (!hasUnsavedFiles) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasUnsavedFiles]);
   const setWorkbenchOpen = useUiStore(s => s.setWorkbenchOpen);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
   const openView = useUiStore(s => s.openView);
@@ -113,7 +139,12 @@ export function App() {
   const [rightDragging, setRightDragging] = useState(false);
   const draftRef = useRef<((text: string) => void) | null>(null);
 
-  const rightWanted = Boolean(activeSessionId && workbench.open);
+  useEffect(() => {
+    setForkOpen(false);
+    setReviewOpen(false);
+  }, [activeSessionId]);
+
+  const rightWanted = Boolean(activeSession && workbench.open);
   const layout = solveShellLayout({
     viewport: frameWidth,
     leftOpen,
@@ -161,23 +192,23 @@ export function App() {
   }, [frameWidth, toggleKey]);
 
   // Keep docked panels mounted during their brief slide-out animation, then unmount cleanly.
-  const [rightRendered, setRightRendered] = useState(layout.rightDockedOpen);
+  const [rightRenderedFor, setRightRenderedFor] = useState(layout.rightDockedOpen ? activeSessionId : null);
   const lastRightWidthRef = useRef(layout.rightTrackWidth || RIGHTBAR_DEFAULT);
   if (layout.rightDockedOpen && layout.rightTrackWidth > 0) {
     lastRightWidthRef.current = layout.rightTrackWidth;
   }
   useEffect(() => {
     if (layout.rightMode !== 'dock') {
-      setRightRendered(false);
+      setRightRenderedFor(null);
       return;
     }
     if (layout.rightDockedOpen) {
-      setRightRendered(true);
+      setRightRenderedFor(activeSessionId);
       return;
     }
-    const timer = window.setTimeout(() => setRightRendered(false), TRACK_TRANSITION_MS);
+    const timer = window.setTimeout(() => setRightRenderedFor(null), TRACK_TRANSITION_MS);
     return () => window.clearTimeout(timer);
-  }, [layout.rightMode, layout.rightDockedOpen]);
+  }, [layout.rightMode, layout.rightDockedOpen, activeSessionId]);
 
   const [leftRendered, setLeftRendered] = useState(layout.leftDockedOpen);
   useEffect(() => {
@@ -264,8 +295,12 @@ export function App() {
   // Global keyboard shortcuts (Cmd/Ctrl+B, Cmd/Ctrl+Shift+B, Cmd/Ctrl+,, Cmd/Ctrl+K, Cmd/Ctrl+N)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
+      if (!(e.metaKey || e.ctrlKey) || e.defaultPrevented || e.isComposing || e.repeat) return;
       const key = e.key.toLowerCase();
+      if (document.querySelector('[role="dialog"][data-state="open"]')) {
+        if (['b', ',', 'k', 'n'].includes(key)) e.preventDefault();
+        return;
+      }
       if (key === 'b' && !e.shiftKey) {
         if (mainView !== 'chat') return;
         e.preventDefault();
@@ -296,8 +331,10 @@ export function App() {
     prevViewportRef.current === frameWidth && prevToggleKeyRef.current !== toggleKey;
   const easeTrack = !rightDragging && (animatingTracks || isDiscreteToggle);
   const showLeft = layout.leftMode === 'dock' && (layout.leftDockedOpen || leftRendered);
-  const showRight =
-    layout.rightMode === 'dock' && Boolean(activeSessionId) && (layout.rightDockedOpen || rightRendered);
+  // An outgoing panel may animate only in its own session. Mounting a hidden
+  // replacement here would start workspace or browser requests for the next one.
+  const showRight = layout.rightMode === 'dock' && Boolean(activeSession)
+    && (layout.rightDockedOpen || rightRenderedFor === activeSessionId);
   const innerRightWidth = layout.rightDockedOpen
     ? layout.rightTrackWidth
     : lastRightWidthRef.current;
@@ -309,9 +346,9 @@ export function App() {
         className="h-full w-full flex overflow-hidden bg-[var(--hh-bg-canvas)] text-[var(--hh-text-primary)]"
       >
         {mainView !== 'chat' ? (
-          <ErrorBoundary label="控制中心">
+          <DeferredPanel label="控制中心">
             <ControlCenter />
-          </ErrorBoundary>
+          </DeferredPanel>
         ) : (
           <>
             {/* Left Sidebar: Docked Sibling Column (>=532px, full & non-fullscreen) OR Mobile Drawer (<532px) */}
@@ -350,7 +387,7 @@ export function App() {
             <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
               <div className="flex-1 min-h-0 flex overflow-hidden">
                 {/* Primary Chat Column — @container adapts header/composer to its own column width */}
-                <div className="@container flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+                <div key={activeSessionId} className="@container flex-1 min-w-0 h-full flex flex-col overflow-hidden">
                   <SessionHeader
                     session={activeSession}
                     activity={activity}
@@ -368,7 +405,18 @@ export function App() {
                   />
 
                   <ErrorBoundary label="对话视图">
-                    <MessageList
+                    {sessionError && !activeSession ? (
+                      <div role="alert" data-session-load-error className="flex-1 min-h-0 overflow-auto p-6 text-center text-[13px]">
+                        <p className="text-[var(--hh-err)]">会话加载失败，{sessionError}</p>
+                        <button
+                          type="button"
+                          className="mt-3 text-[var(--hh-link)] hover:underline cursor-pointer"
+                          onClick={() => { void (activeSessionId ? selectSession(activeSessionId) : loadSessions(true)); }}
+                        >
+                          重新加载
+                        </button>
+                      </div>
+                    ) : <MessageList
                       sessionId={activeSessionId}
                       workspacePath={activeSession?.cwd}
                       loadingSession={loadingSession}
@@ -391,28 +439,35 @@ export function App() {
                         if (!layout.leftDockedOpen) handleToggleLeft();
                         setTimeout(() => window.dispatchEvent(new CustomEvent('hh:new-session')), 60);
                       }}
-                      onRewindCompleted={() => { void refreshCheckpoints(); }}
-                    />
+                    />}
                   </ErrorBoundary>
 
                   <div className="px-4 sm:px-6 shrink-0">
-                    <QuestionBar prompts={pendingQuestions} onSubmit={answerQuestion} />
+                    {activeSession && providerWarning && (
+                      <div
+                        role={providerWarning.reason ? 'status' : 'alert'}
+                        data-provider-warning={providerWarning.reason ?? 'unknown'}
+                        className="mx-auto w-full max-w-[800px] rounded-[8px] border border-[var(--hh-warn-border)] bg-[var(--hh-bg-subtle)] px-3 py-2 text-[12px] leading-relaxed text-[var(--hh-warn)]"
+                      >
+                        {providerWarningText(providerWarning)}
+                      </div>
+                    )}
+                    <QuestionBar prompts={activeSession ? pendingQuestions : []} onSubmit={answerQuestion} />
                     <ApprovalBar
-                      approvals={approvals}
+                      approvals={activeSession ? approvals : []}
                       onDecide={decideApproval}
                       onOpenFile={activeSessionId ? relPath => openWorkspaceFile(activeSessionId, relPath) : undefined}
                     />
                   </div>
 
                   <Composer
-                    sessionId={activeSessionId}
+                    sessionId={activeSession?.sessionId ?? null}
                     activity={activity}
                     workflow={workflow}
-                    sessionFiles={sessionFiles}
                     lastBudget={lastBudget}
                     onSend={sendPrompt}
                     onSteer={sendSteer}
-                    onStop={stopActive}
+                    onStop={() => stopActive(activeSessionId, activity)}
                     onCompact={triggerCompaction}
                     onForkQuick={() => setForkOpen(true)}
                     onReviewQuick={() => setReviewOpen(true)}
@@ -426,6 +481,7 @@ export function App() {
                   <div
                     style={{ width: `${layout.rightTrackWidth}px` }}
                     aria-hidden={!layout.rightDockedOpen}
+                    ref={node => { node?.toggleAttribute('inert', !layout.rightDockedOpen); }}
                     className={clsx(
                       'shrink-0 h-full overflow-hidden',
                       easeTrack && 'hh-track-transition',
@@ -436,7 +492,7 @@ export function App() {
                         style={{ width: `${innerRightWidth}px` }}
                         className="h-full"
                       >
-                        <ErrorBoundary label="右侧工作台">
+                        <DeferredPanel key={activeSessionId} label="右侧工作台">
                           <RightWorkbench
                             sessionId={activeSessionId}
                             revision={workbenchRevision}
@@ -445,12 +501,12 @@ export function App() {
                             maxWidth={layout.rightMaxWidth}
                             onDraggingChange={setRightDragging}
                           />
-                        </ErrorBoundary>
+                        </DeferredPanel>
                       </div>
                     )}
                   </div>
                 ) : (
-                  activeSessionId && workbench.open && mobileRightOpen && (
+                  activeSession && activeSessionId && workbench.open && mobileRightOpen && (
                     <div className="fixed inset-0 z-40 flex justify-end">
                       <button
                         type="button"
@@ -462,15 +518,17 @@ export function App() {
                         className="flex-1 bg-black/35 cursor-pointer"
                       />
                       <div className="w-[360px] max-w-[92vw] h-full bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-lg)]">
-                        <RightWorkbench
-                          sessionId={activeSessionId}
-                          revision={workbenchRevision}
-                          onFilesMutated={refreshSessionFiles}
-                          onCloseMobile={() => {
-                            setMobileRightOpen(false);
-                            setWorkbenchOpen(activeSessionId, false);
-                          }}
-                        />
+                        <DeferredPanel key={activeSessionId} label="右侧工作台">
+                          <RightWorkbench
+                            sessionId={activeSessionId}
+                            revision={workbenchRevision}
+                            onFilesMutated={refreshSessionFiles}
+                            onCloseMobile={() => {
+                              setMobileRightOpen(false);
+                              setWorkbenchOpen(activeSessionId, false);
+                            }}
+                          />
+                        </DeferredPanel>
                       </div>
                     </div>
                   )

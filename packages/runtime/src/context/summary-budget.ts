@@ -2,9 +2,11 @@ import type { CompactionConfig } from './compaction.js';
 import { renderSummaryUnit, type RenderRanges } from './compaction.js';
 import { RuntimeError } from '../domain/errors.js';
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
-import { estimateMessagesTokens, estimateTokens } from '../internal/estimate.js';
+import { estimateMessagesTokens, estimateTokens, measureTokenPrefix, takeTokenSuffix } from '../internal/estimate.js';
 
 const DEFAULT_MAX_SUMMARY_CHUNKS = 64;
+const SEPARATOR = '\n\n';
+const separatorCost = measureTokenPrefix(SEPARATOR, Infinity).cost;
 const pendingFooter = '\n\n[End of recorded data. Summarize only what was recorded. Leave unanswered requests pending. Do not continue the conversation or generate tool calls or results.]';
 const recordFooter = '\n\n[End of recorded data. Return a brief factual handoff in your own words. '
   + 'Keep exact IDs and source locations, confirmed effects, denials and unresolved questions. '
@@ -77,7 +79,7 @@ function fitReceipts(options: BoundedSummaryOptions, instructionTokens: number) 
   let remaining = options.maxInputTokens - instructionTokens - estimateTokens(headerFor(rolling, 1, false)) - 8;
   for (const [index, message] of options.prefix.entries()) {
     // The separate estimates round up. The normal loop below also checks the complete request.
-    remaining -= estimateTokens(renderSummaryUnit(message, largest).text) + (index ? estimateTokens('\n\n') : 0);
+    remaining -= estimateTokens(renderSummaryUnit(message, largest).text) + (index ? Math.ceil(separatorCost) : 0);
     if (remaining < 0) return base;
   }
   return largest;
@@ -166,29 +168,32 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     }
 
     let body = '';
-    let bodyTokens = 0;
+    let bodyCost = 0;
     const spans: SegmentSpan[] = [];
     function consumed(text: string, continues: boolean, boundary?: SegmentSpan['boundary']): void {
       const index = unitIndex - 1;
       const start = (units[index]?.length ?? 0) - pending.length;
       spans.push({ index, start, end: start + text.length,
-        target: header.length + body.length + (body ? 2 : 0), continues, ...(boundary ? { boundary } : {}) });
+        target: header.length + body.length + (body ? SEPARATOR.length : 0), continues, ...(boundary ? { boundary } : {}) });
     }
-    while (bodyTokens < maxBodyTokens) {
+    while (Math.ceil(bodyCost) < maxBodyTokens) {
       if (pending === '') {
         if (unitIndex >= units.length) break;
         pending = units[unitIndex] ?? '';
         unitIndex += 1;
         if (pending === '') continue;
       }
-      const remaining = maxBodyTokens - bodyTokens;
+      const remaining = maxBodyTokens - Math.ceil(bodyCost);
       if (remaining <= 0) break;
-      const separatorTokens = body === '' ? 0 : estimateTokens('\n\n');
-      const unitTokens = estimateTokens(pending);
-      if (unitTokens + separatorTokens <= remaining) {
+      // Admission rounds each new piece separately. Accumulation rounds the
+      // whole body once, matching the original split and provenance offsets.
+      const separator = body === '' ? '' : SEPARATOR;
+      const separatorTokens = separator ? Math.ceil(separatorCost) : 0;
+      const unit = measureTokenPrefix(pending, remaining - separatorTokens);
+      if (unit.end === pending.length) {
         consumed(pending, false);
-        body += (body === '' ? '' : '\n\n') + pending;
-        bodyTokens = estimateTokens(body);
+        body += separator + pending;
+        bodyCost += unit.cost + (separator ? separatorCost : 0);
         pending = '';
         continue;
       }
@@ -199,8 +204,7 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
       const split = splitForSegment(pending, splitBudget, pending === units[unitIndex - 1], body !== '', legacy);
       if (split.head === '') break;
       consumed(split.head, true, split.boundary);
-      body += (body === '' ? '' : '\n\n') + split.head + CONTINUATION_MARKER;
-      bodyTokens = estimateTokens(body);
+      body += separator + split.head + CONTINUATION_MARKER;
       pending = split.tail;
       break;
     }
@@ -308,7 +312,7 @@ function boundText(text: string, maxTokens: number): BoundedText {
   const headBudget = Math.max(1, Math.floor(budget * 0.6));
   const tailBudget = Math.max(0, budget - headBudget);
   const head = takePrefixByTokens(text, headBudget).head;
-  const tail = tailBudget === 0 ? '' : takeSuffixByTokens(text, tailBudget);
+  const tail = tailBudget === 0 ? '' : takeTokenSuffix(text, tailBudget);
   if (head.length + tail.length >= text.length) {
     return selected(takePrefixByTokens(text, maxTokens).head, '', '');
   }
@@ -318,27 +322,6 @@ function boundText(text: string, maxTokens: number): BoundedText {
 }
 
 function takePrefixByTokens(text: string, maxTokens: number): { head: string; tail: string } {
-  const chars = [...text];
-  let low = 0;
-  let high = chars.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    const candidate = chars.slice(0, mid).join('');
-    if (estimateTokens(candidate) <= maxTokens) low = mid;
-    else high = mid - 1;
-  }
-  return { head: chars.slice(0, low).join(''), tail: chars.slice(low).join('') };
-}
-
-function takeSuffixByTokens(text: string, maxTokens: number): string {
-  const chars = [...text];
-  let low = 0;
-  let high = chars.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    const candidate = chars.slice(chars.length - mid).join('');
-    if (estimateTokens(candidate) <= maxTokens) low = mid;
-    else high = mid - 1;
-  }
-  return chars.slice(chars.length - low).join('');
+  const { end } = measureTokenPrefix(text, maxTokens);
+  return { head: text.slice(0, end), tail: text.slice(end) };
 }

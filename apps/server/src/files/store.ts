@@ -1,20 +1,44 @@
-import { chmodSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { assertDatabaseFiles, protectDatabaseFiles } from '../storage/database.ts';
 import type { DocumentFormat, FileInputSource, SessionArtifactRecord, SessionFileRecord } from './types.ts';
 
 const DB_FILE = 'files.sqlite';
+
+export interface ManagedDirectory {
+  readonly kind: 'upload' | 'preview';
+  readonly entryId: string;
+  readonly sessionId: string;
+  readonly dev: string;
+  readonly ino: string;
+}
 
 export class FilesStore {
   readonly #db: Database.Database;
 
   constructor(dataDir: string) {
-    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     const dbPath = join(dataDir, DB_FILE);
+    assertDatabaseFiles(dbPath);
     this.#db = new Database(dbPath);
-    try { chmodSync(dbPath, 0o600); } catch { /* ignore */ }
-    this.#db.pragma('journal_mode = WAL');
-    this.#db.pragma('synchronous = FULL');
+    try {
+      this.#db.pragma('journal_mode = WAL');
+      this.#db.pragma('synchronous = FULL');
+      const unknown = this.#db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' " +
+        "AND name NOT IN ('session_files', 'session_artifacts', 'session_file_directories') LIMIT 1",
+      ).get();
+      if (unknown) throw new Error('Unrecognized session file database.');
+      protectDatabaseFiles(dbPath);
+      this.#initialize();
+    } catch (error) {
+      this.#db.close();
+      throw error;
+    }
+  }
+
+  #initialize(): void {
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS session_files (
         file_id TEXT PRIMARY KEY,
@@ -50,6 +74,18 @@ export class FilesStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_session_artifacts_session ON session_artifacts(session_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_session_artifacts_path ON session_artifacts(file_path COLLATE NOCASE);
+
+      CREATE TABLE IF NOT EXISTS session_file_directories (
+        kind TEXT NOT NULL CHECK (kind IN ('upload', 'preview')),
+        entry_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        dev TEXT NOT NULL,
+        ino TEXT NOT NULL,
+        PRIMARY KEY (kind, entry_id),
+        UNIQUE (dev, ino)
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_file_directories ON session_file_directories(session_id);
     `);
   }
 
@@ -63,6 +99,12 @@ export class FilesStore {
         @mimeType, @format, @sizeBytes, @sha256, @createdAt
       )
     `).run(record);
+  }
+
+  insertFiles(records: readonly SessionFileRecord[]): void {
+    this.#db.transaction(() => {
+      for (const record of records) this.insertFile(record);
+    }).immediate();
   }
 
   listFiles(sessionId: string): SessionFileRecord[] {
@@ -79,11 +121,19 @@ export class FilesStore {
     return row === undefined ? null : mapFileRow(row);
   }
 
-  deleteFile(sessionId: string, fileId: string): boolean {
-    const res = this.#db.prepare(
-      'DELETE FROM session_files WHERE session_id = ? AND file_id = ?',
-    ).run(sessionId, fileId);
-    return res.changes > 0;
+  deleteFile(sessionId: string, fileId: string, beforeCommit?: (file: SessionFileRecord) => void): boolean {
+    return this.#db.transaction(() => {
+      const file = this.getFile(sessionId, fileId);
+      if (!file) return false;
+      const res = this.#db.prepare(
+        'DELETE FROM session_files WHERE session_id = ? AND file_id = ?',
+      ).run(sessionId, fileId);
+      if (res.changes !== 1) throw new Error('Attachment metadata was not deleted.');
+      // Acquire the writer lock and check the DELETE before touching any bytes.
+      // A filesystem error here rolls the metadata back as well.
+      beforeCommit?.(file);
+      return true;
+    }).immediate();
   }
 
   insertArtifact(record: SessionArtifactRecord): void {
@@ -109,6 +159,13 @@ export class FilesStore {
     ).run(JSON.stringify(previewPages), previewPdfPath, artifactId);
   }
 
+  /** Check one public path without loading artifact contents or preview metadata. */
+  hasWorkspaceArtifact(absolutePath: string): boolean {
+    return !!this.#db.prepare(
+      'SELECT 1 FROM session_artifacts WHERE file_path = ? COLLATE NOCASE LIMIT 1',
+    ).get(absolutePath);
+  }
+
   listArtifacts(sessionId: string): SessionArtifactRecord[] {
     const rows = this.#db.prepare(
       'SELECT * FROM session_artifacts WHERE session_id = ? ORDER BY created_at DESC',
@@ -121,6 +178,35 @@ export class FilesStore {
       'SELECT * FROM session_artifacts WHERE session_id = ? AND artifact_id = ?',
     ).get(sessionId, artifactId) as Record<string, unknown> | undefined;
     return row === undefined ? null : mapArtifactRow(row);
+  }
+
+  getDirectory(kind: ManagedDirectory['kind'], entryId: string): ManagedDirectory | null {
+    const row = this.#db.prepare(
+      'SELECT kind, entry_id AS entryId, session_id AS sessionId, dev, ino FROM session_file_directories WHERE kind = ? AND entry_id = ?',
+    ).get(kind, entryId) as ManagedDirectory | undefined;
+    return row ?? null;
+  }
+
+  rememberDirectory(entry: ManagedDirectory): void {
+    this.#db.prepare(
+      'INSERT INTO session_file_directories(kind, entry_id, session_id, dev, ino) VALUES (@kind, @entryId, @sessionId, @dev, @ino)',
+    ).run(entry);
+  }
+
+  deleteSession(sessionId: string, cleanup: (
+    files: SessionFileRecord[], artifacts: SessionArtifactRecord[], directories: ManagedDirectory[],
+  ) => void): void {
+    // Serialize concurrent writers. Keep all records if filesystem cleanup
+    // fails so an interrupted or partially completed deletion can be retried.
+    this.#db.transaction(() => {
+      const owned = this.#db.prepare(
+        'SELECT kind, entry_id AS entryId, session_id AS sessionId, dev, ino FROM session_file_directories WHERE session_id = ?',
+      ).all(sessionId) as ManagedDirectory[];
+      cleanup(this.listFiles(sessionId), this.listArtifacts(sessionId), owned);
+      this.#db.prepare('DELETE FROM session_file_directories WHERE session_id = ?').run(sessionId);
+      this.#db.prepare('DELETE FROM session_files WHERE session_id = ?').run(sessionId);
+      this.#db.prepare('DELETE FROM session_artifacts WHERE session_id = ?').run(sessionId);
+    }).immediate();
   }
 
   close(): void {

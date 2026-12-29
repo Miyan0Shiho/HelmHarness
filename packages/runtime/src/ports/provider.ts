@@ -1,4 +1,5 @@
 import type { AssistantMessage, ModelMessage, TokenUsage } from '../domain/messages.js';
+import { RuntimeError } from '../domain/errors.js';
 import type { ToolDefinition } from './tools.js';
 
 /** Conservative per-image context charge documented for DeepSeek vision. */
@@ -15,7 +16,7 @@ export interface ProviderCapabilities {
   readonly imageInput?: boolean;
   /** Exact model ids that accept image content; ignored when imageInput is true. */
   readonly imageInputModels?: readonly string[];
-  /** Conservative token charge per image for the context budget. */
+  /** Non-negative integer token charge per image for the context budget. */
   readonly imageTokensPerImage?: number;
 }
 
@@ -33,7 +34,11 @@ export function providerImageTokensPerImage(
   model: string,
 ): number {
   if (!providerAcceptsImages(capabilities, model)) return 0;
-  return capabilities?.imageTokensPerImage ?? DEFAULT_IMAGE_INPUT_TOKENS;
+  const charge = capabilities?.imageTokensPerImage ?? DEFAULT_IMAGE_INPUT_TOKENS;
+  if (!Number.isSafeInteger(charge) || charge < 0) {
+    throw new RuntimeError('INVALID_INPUT', 'imageTokensPerImage must be a non-negative safe integer');
+  }
+  return charge;
 }
 
 export interface ProviderRequest {
@@ -47,8 +52,9 @@ export interface ProviderRequest {
 /**
  * Streaming events. The adapter owns SSE parsing and aggregation, and MUST
  * emit exactly one terminal `turn` event carrying the complete assistant
- * message and tool calls. Deltas are persisted by the Runtime before they are
- * published to subscribers.
+ * message and tool calls. Usage frames, including those following a wire
+ * finish_reason, must precede this terminal event. Deltas are persisted by
+ * the Runtime before they are published to subscribers.
  */
 export type ProviderEvent =
   | { readonly type: 'content'; readonly delta: string }

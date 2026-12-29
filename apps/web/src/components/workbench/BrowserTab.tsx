@@ -19,7 +19,11 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { clsx } from 'clsx';
 import { browserStreamUrl, fetchBrowser, sendBrowserAction } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
-import type { BrowserFrame, BrowserView } from '../../api/types.ts';
+import { decodeBrowserFrameData, isBrowserView, isFrameForView, type BrowserFrame, type BrowserView } from '@helmharness/contracts';
+import {
+  acceptsBrowserView, acknowledgedGesture, mayDispatch, sameBrowserPage, sameBrowserTarget,
+  type Continuation, type Gesture,
+} from '../../lib/browser-input.ts';
 import { isImeComposing } from '../../lib/format.ts';
 import { Button, HelmMark, ModalDialog } from '../ui/primitives.tsx';
 
@@ -62,99 +66,202 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
   const modalImgRef = useRef<HTMLImageElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const modalImeInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const blobUrlRef = useRef<string | null>(null);
+  const frameRef = useRef<{ target: BrowserView; url: string; capturedAt: number } | null>(null);
+  const paintedRef = useRef<BrowserView | null>(null);
+  const waitForPaint = useRef<(() => void) | null>(null);
   const viewRef = useRef<BrowserView | null>(null);
+  const generation = useRef(0);
   const actionQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const chain = useRef<Continuation | null>(null);
   const isComposingRef = useRef(false);
+  const compositionTarget = useRef<BrowserView | null>(null);
   const lastResizedRef = useRef<{ width: number; height: number } | null>(null);
-  const wheelBufferRef = useRef<{ x: number; y: number; dx: number; dy: number; timer: number | null }>({
-    x: 0, y: 0, dx: 0, dy: 0, timer: null,
-  });
+  const wheelBufferRef = useRef<{
+    target: BrowserView; x: number; y: number; dx: number; dy: number; timer: number;
+  } | null>(null);
+
+  const clearFrame = useCallback(() => {
+    if (frameRef.current) URL.revokeObjectURL(frameRef.current.url);
+    frameRef.current = null;
+    setFrameUrl(null);
+  }, []);
+
+  const observe = useCallback((next: BrowserView) => {
+    const prev = viewRef.current;
+    if (!isBrowserView(next) || !acceptsBrowserView(sessionId, prev, next)) return;
+    if (!prev) setError(null);
+    if (!sameBrowserTarget(prev, next)) {
+      clearFrame();
+      if (!prev || !sameBrowserPage(prev, next)) {
+        imeInputRef.current?.blur();
+        modalImeInputRef.current?.blur();
+        chain.current = null;
+        paintedRef.current = null;
+      }
+    }
+    viewRef.current = next;
+    setView(next);
+    const editing = prev && sameBrowserPage(prev, next) && document.activeElement?.hasAttribute('data-browser-url');
+    setUrlInput(old => editing ? old : next.url || '');
+  }, [sessionId, clearFrame]);
 
   useEffect(() => {
-    viewRef.current = view;
-  }, [view]);
-
-  useEffect(() => {
+    viewRef.current = null;
     setView(null);
     setError(null);
     setUrlInput('');
     setModalOpen(false);
     lastResizedRef.current = null;
-    if (blobUrlRef.current) {
-      URL.revokeObjectURL(blobUrlRef.current);
-      blobUrlRef.current = null;
-      setFrameUrl(null);
-    }
-
     const abort = new AbortController();
+    const disconnect = () => {
+      generation.current++;
+      // A replacement service restarts revision numbering at zero. Retire the
+      // whole input queue and page identity before accepting a fresh baseline.
+      viewRef.current = null;
+      setView(null);
+      setUrlInput('');
+      setModalOpen(false);
+      lastResizedRef.current = null;
+      actionQueueRef.current = Promise.resolve();
+      isComposingRef.current = false;
+      compositionTarget.current = null;
+      for (const sink of [imeInputRef.current, modalImeInputRef.current]) {
+        if (!sink) continue;
+        sink.value = '';
+        sink.blur();
+      }
+      if (wheelBufferRef.current) window.clearTimeout(wheelBufferRef.current.timer);
+      wheelBufferRef.current = null;
+      chain.current = null;
+      paintedRef.current = null;
+      waitForPaint.current?.();
+      clearFrame();
+      setBusy(false);
+    };
+    const initialGeneration = generation.current;
+    // REST can report a specific connection error, but its snapshot may
+    // already belong to a previous service when the first stream opens.
+    // Only the stream's own initial state can establish a usable target.
     void fetchBrowser(sessionId, abort.signal)
-      .then(v => {
-        if (!abort.signal.aborted) {
-          setView(v);
-          setUrlInput(v.url || '');
-        }
-      })
       .catch(err => {
-        if (!abort.signal.aborted) setError(describeError(err));
+        if (generation.current === initialGeneration && !viewRef.current) setError(describeError(err));
       });
 
-    const es = new EventSource(browserStreamUrl(sessionId));
-    es.addEventListener('state', evt => {
-      try {
-        const next = JSON.parse((evt as MessageEvent<string>).data) as BrowserView;
-        if (next.sessionId !== sessionId) return;
-        setView(next);
-        setUrlInput(prev => (document.activeElement?.getAttribute('data-browser-url') ? prev : next.url || ''));
-      } catch { /* ignore */ }
-    });
-    es.addEventListener('frame', evt => {
+    const onFrame = (evt: Event) => {
       try {
         const frame = JSON.parse((evt as MessageEvent<string>).data) as BrowserFrame;
-        const cur = viewRef.current;
-        if (cur && cur.pageId && frame.pageId !== cur.pageId) return;
-        const bin = atob(frame.data);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-        const blob = new Blob([bytes], { type: frame.mimeType });
-        const nextUrl = URL.createObjectURL(blob);
-        if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
-        blobUrlRef.current = nextUrl;
-        setFrameUrl(nextUrl);
-      } catch { /* ignore */ }
-    });
+        const target = viewRef.current;
+        if (!target || !isFrameForView(frame, target)
+          || (frameRef.current && frame.capturedAt <= frameRef.current.capturedAt)) return;
+        const bytes = decodeBrowserFrameData(frame);
+        if (!bytes) return;
+        const url = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: frame.mimeType }));
+        if (frameRef.current) URL.revokeObjectURL(frameRef.current.url);
+        frameRef.current = { target, url, capturedAt: frame.capturedAt };
+        setFrameUrl(url);
+      } catch { /* ignore malformed events */ }
+    };
+
+    // Each EventSource owns its callbacks. A retired stream can deliver a
+    // late frame with the same page and revision as the next connection.
+    let stream: EventSource;
+    let retry: number | undefined;
+    let delay = 1000;
+    const connect = () => {
+      if (abort.signal.aborted) return;
+      const epoch = generation.current;
+      const es = new EventSource(browserStreamUrl(sessionId));
+      stream = es;
+      es.addEventListener('error', () => {
+        if (epoch !== generation.current) return;
+        es.close();
+        disconnect();
+        retry = window.setTimeout(connect, delay);
+        delay = Math.min(10_000, delay * 2);
+      });
+      es.addEventListener('state', evt => {
+        if (epoch !== generation.current) return;
+        try {
+          observe(JSON.parse((evt as MessageEvent<string>).data) as BrowserView);
+          if (viewRef.current) delay = 1000;
+        } catch { /* ignore malformed events */ }
+      });
+      es.addEventListener('frame', evt => {
+        if (epoch === generation.current) onFrame(evt);
+      });
+    };
+    connect();
 
     return () => {
       abort.abort();
-      es.close();
-      if (blobUrlRef.current) {
-        URL.revokeObjectURL(blobUrlRef.current);
-        blobUrlRef.current = null;
-      }
+      window.clearTimeout(retry);
+      stream.close();
+      disconnect();
     };
-  }, [sessionId]);
+  }, [sessionId, observe, clearFrame]);
 
-  const measureStage = useCallback((): { width: number; height: number } => {
+  const measureStage = useCallback(() => {
     const el = modalOpen ? modalStageRef.current : stageRef.current;
-    if (!el) return { width: 960, height: 720 };
+    if (!el) return null;
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
     const width = Math.max(320, Math.min(1920, Math.round(rect.width)));
     const height = Math.max(240, Math.min(1200, Math.round(rect.height)));
     return { width, height };
   }, [modalOpen]);
 
-  // Serialize browser actions in a FIFO queue so rapid typing/clicks always read the latest revision.
+  // Capture the identity in the event handler, never when a queued operation
+  // gets its turn. The server independently rechecks these fields on dispatch.
   const sendAction = useCallback((
     kind: string,
     extra: Record<string, unknown> = {},
-    opts: { needsRevision?: boolean; needsPage?: boolean; silent?: boolean } = {},
+    opts: {
+      needsRevision?: boolean; needsPage?: boolean; silent?: boolean;
+      gesture?: Gesture; target?: BrowserView | null;
+    } = {},
   ): Promise<void> => {
+    const input = kind === 'type' || kind === 'key' || kind === 'click' || kind === 'scroll';
+    const captured = opts.target === undefined ? (input ? paintedRef.current : viewRef.current) : opts.target;
+    const epoch = generation.current;
+    const stale = () => {
+      if (kind !== 'resize') setError('浏览器画面已变化，操作未发送。请核对页面后重试。');
+    };
+    if (input && (!captured || !captured.pageId || captured.control !== 'human')) {
+      stale();
+      return Promise.resolve();
+    }
     const task = async () => {
+      if (epoch !== generation.current) return;
       const cur = viewRef.current;
+      const continuation = kind === 'key' ? 'typing' : opts.gesture;
+      if (!mayDispatch(captured, cur, continuation, chain.current)) return stale();
+      const visible = () => {
+        const img = modalImgRef.current ?? imgRef.current;
+        return !!img && img.complete && img.getClientRects().length > 0
+          && img.currentSrc === frameRef.current?.url && sameBrowserTarget(cur, paintedRef.current)
+          && sameBrowserTarget(cur, frameRef.current.target);
+      };
+      if (input && !visible() && continuation) {
+        // The state event often beats both the HTTP acknowledgement and the
+        // image decode. Never assume a matching acknowledgement is a frame.
+        await new Promise<void>(resolve => {
+          const finish = () => {
+            window.clearTimeout(timer);
+            waitForPaint.current = null;
+            resolve();
+          };
+          const timer = window.setTimeout(finish, 1500);
+          waitForPaint.current = finish;
+        });
+      }
+      if (epoch !== generation.current) return;
+      if (!sameBrowserTarget(cur, viewRef.current) || (input && !visible())) return stale();
       if (!opts.silent) {
         setBusy(true);
         setError(null);
       }
+      const previous = chain.current;
+      chain.current = null;
       try {
         const body: Record<string, unknown> = {
           requestId: crypto.randomUUID(),
@@ -164,23 +271,24 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
           ...extra,
         };
         const res = await sendBrowserAction(sessionId, body);
-        if (res.view) {
-          viewRef.current = res.view;
-          setView(res.view);
-        }
-        if (!res.accepted && res.error && !opts.silent) {
+        if (epoch !== generation.current) return;
+        if (res.requestId !== body.requestId || (res.view && res.view.sessionId !== sessionId)) return stale();
+        if (res.view) observe(res.view);
+        if (res.accepted && sameBrowserTarget(res.view, viewRef.current)) {
+          chain.current = acknowledgedGesture(previous, opts.gesture, cur, res.view);
+        } else if (!res.accepted && (input || !opts.silent)) {
           setError(res.error.message);
         }
       } catch (err) {
-        if (!opts.silent) setError(describeError(err));
+        if (epoch === generation.current && (input || !opts.silent)) setError(describeError(err));
       } finally {
-        if (!opts.silent) setBusy(false);
+        if (epoch === generation.current && !opts.silent) setBusy(false);
       }
     };
     const next = actionQueueRef.current.then(task, task);
     actionQueueRef.current = next;
     return next;
-  }, [sessionId]);
+  }, [sessionId, observe]);
 
   const syncViewport = useCallback((width: number, height: number) => {
     const cur = viewRef.current;
@@ -211,7 +319,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         timer = window.setTimeout(() => {
           timer = null;
           const size = measureStage();
-          syncViewport(size.width, size.height);
+          if (size) syncViewport(size.width, size.height);
         }, 220);
       };
       schedule();
@@ -226,18 +334,24 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     };
   }, [view?.status, viewportMode, modalOpen, measureStage, syncViewport]);
 
+  const sendControl = (
+    kind: string, extra: Record<string, unknown> = {}, options: { needsRevision?: boolean; needsPage?: boolean } = {},
+  ) => sendAction(kind, extra, { ...options, target: view });
+
   const handleStart = () => {
     const initialViewport = viewportMode === 'auto'
       ? measureStage()
       : { width: VIEWPORT_PRESETS[viewportMode].width, height: VIEWPORT_PRESETS[viewportMode].height };
+    if (!initialViewport) return;
     lastResizedRef.current = initialViewport;
-    void sendAction('start', { viewport: initialViewport });
+    void sendControl('start', { viewport: initialViewport });
   };
 
   // Exact coordinate mapping accounting for `object-contain` letterboxing
   const mapPointerCoords = useCallback((clientX: number, clientY: number, img: HTMLImageElement | null) => {
     const cur = viewRef.current;
-    if (!cur || !img) return null;
+    if (!cur || !img || !img.complete || img.currentSrc !== frameRef.current?.url
+      || !sameBrowserTarget(cur, paintedRef.current)) return null;
     const rect = img.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const natW = img.naturalWidth || cur.viewport.width;
@@ -272,25 +386,36 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
       const pt = mapPointerCoords(e.clientX, e.clientY, img);
       if (!pt) return;
       e.preventDefault();
-      const buf = wheelBufferRef.current;
+      const target = paintedRef.current;
+      if (!target || !sameBrowserTarget(cur, target)) return;
+      let buf = wheelBufferRef.current;
+      if (!buf || !sameBrowserTarget(target, buf.target)) {
+        if (buf) window.clearTimeout(buf.timer);
+        const timer = window.setTimeout(() => {
+          const pending = wheelBufferRef.current;
+          if (!pending || timer !== pending.timer) return;
+          wheelBufferRef.current = null;
+          const { x, y, dx, dy } = pending;
+          void sendAction(
+            'scroll',
+            { x, y, deltaX: Math.round(dx), deltaY: Math.round(dy) },
+            { needsRevision: true, needsPage: true, silent: true, gesture: 'scroll', target },
+          );
+        }, 65);
+        buf = { target, timer, x: 0, y: 0, dx: 0, dy: 0 };
+        wheelBufferRef.current = buf;
+      }
       buf.x = pt.x;
       buf.y = pt.y;
       buf.dx += e.deltaX;
       buf.dy += e.deltaY;
-      if (buf.timer === null) {
-        buf.timer = window.setTimeout(() => {
-          const { x, y, dx, dy } = wheelBufferRef.current;
-          wheelBufferRef.current = { x: 0, y: 0, dx: 0, dy: 0, timer: null };
-          void sendAction(
-            'scroll',
-            { x, y, deltaX: Math.round(dx), deltaY: Math.round(dy) },
-            { needsRevision: true, needsPage: true, silent: true },
-          );
-        }, 65);
-      }
     };
     stageEl.addEventListener('wheel', onWheel, { passive: false });
-    return () => stageEl.removeEventListener('wheel', onWheel);
+    return () => {
+      stageEl.removeEventListener('wheel', onWheel);
+      if (wheelBufferRef.current) window.clearTimeout(wheelBufferRef.current.timer);
+      wheelBufferRef.current = null;
+    };
   }, [modalOpen, view?.status, view?.control, mapPointerCoords, sendAction]);
 
   const collectModifiers = (e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => {
@@ -348,7 +473,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     if (!text) return;
     const cur = viewRef.current;
     if (!cur || cur.status !== 'ready' || cur.control !== 'human') return;
-    void sendAction('type', { text }, { needsRevision: true, needsPage: true, silent: true });
+    void sendAction('type', { text }, { needsRevision: true, needsPage: true, silent: true, gesture: 'typing' });
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -362,20 +487,21 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
 
   const handleCompositionStart = () => {
     isComposingRef.current = true;
+    compositionTarget.current = paintedRef.current;
   };
 
   const handleCompositionEnd = (e: React.CompositionEvent<HTMLTextAreaElement>) => {
     isComposingRef.current = false;
     const text = e.currentTarget.value || e.data;
     e.currentTarget.value = '';
-    const cur = viewRef.current;
-    if (!cur || cur.status !== 'ready' || cur.control !== 'human') return;
-    if (text) {
-      void sendAction('type', { text }, { needsRevision: true, needsPage: true, silent: true });
+    const target = compositionTarget.current;
+    compositionTarget.current = null;
+    if (text && target) {
+      void sendAction('type', { text }, { needsRevision: true, needsPage: true, silent: true, target, gesture: 'typing' });
     }
   };
 
-  const status = view?.status ?? 'stopped';
+  const status = view?.status ?? 'connecting';
   const isHuman = view?.control === 'human';
   const tabs = view?.tabs ?? [];
 
@@ -403,7 +529,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
               <button
                 type="button"
                 disabled={!isHuman || tab.active}
-                onClick={() => { void sendAction('select-tab', { tabId: tab.id }, { needsRevision: true }); }}
+                onClick={() => { void sendControl('select-tab', { tabId: tab.id }, { needsRevision: true }); }}
                 title={tab.url || tab.title}
                 className="truncate flex-1 text-left cursor-pointer disabled:cursor-default"
               >
@@ -413,7 +539,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
                 <button
                   type="button"
                   aria-label="关闭标签页"
-                  onClick={() => { void sendAction('close-tab', { tabId: tab.id }, { needsRevision: true }); }}
+                  onClick={() => { void sendControl('close-tab', { tabId: tab.id }, { needsRevision: true }); }}
                   className="p-0.5 rounded hover:bg-[var(--hh-bg-muted)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer shrink-0"
                 >
                   <X className="w-2.5 h-2.5" />
@@ -424,7 +550,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
           {isHuman && (
             <button
               type="button"
-              onClick={() => { void sendAction('new-tab', {}, { needsRevision: true }); }}
+              onClick={() => { void sendControl('new-tab', {}, { needsRevision: true }); }}
               title="新建标签页"
               aria-label="新建标签页"
               className="p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
@@ -443,7 +569,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
               <button
                 type="button"
                 disabled={!isHuman || busy}
-                onClick={() => { void sendAction('back', {}, { needsRevision: true, needsPage: true }); }}
+                onClick={() => { void sendControl('back', {}, { needsRevision: true, needsPage: true }); }}
                 className="p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-35 cursor-pointer"
                 title="后退"
               >
@@ -452,7 +578,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
               <button
                 type="button"
                 disabled={!isHuman || busy}
-                onClick={() => { void sendAction('forward', {}, { needsRevision: true, needsPage: true }); }}
+                onClick={() => { void sendControl('forward', {}, { needsRevision: true, needsPage: true }); }}
                 className="p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-35 cursor-pointer"
                 title="前进"
               >
@@ -461,7 +587,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
               <button
                 type="button"
                 disabled={!isHuman || busy}
-                onClick={() => { void sendAction('reload', {}, { needsRevision: true, needsPage: true }); }}
+                onClick={() => { void sendControl('reload', {}, { needsRevision: true, needsPage: true }); }}
                 className="p-1.5 rounded-[6px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-35 cursor-pointer"
                 title="刷新"
               >
@@ -481,7 +607,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
                 if (e.key === 'Enter' && isHuman && urlInput.trim()) {
                   const target = normalizeUrlInput(urlInput);
                   setUrlInput(target);
-                  void sendAction('navigate', { url: target }, { needsRevision: true, needsPage: true });
+                  void sendControl('navigate', { url: target }, { needsRevision: true, needsPage: true });
                 }
               }}
               placeholder={isHuman ? '输入网址并按 Enter…' : '当前由 Agent 控制'}
@@ -531,11 +657,11 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
 
             {/* Takeover / Release Toggle */}
             {isHuman ? (
-              <Button size="xs" variant="secondary" disabled={busy} onClick={() => { void sendAction('release', {}, { needsRevision: true }); }}>
+              <Button size="xs" variant="secondary" disabled={busy} onClick={() => { void sendControl('release', {}, { needsRevision: true }); }}>
                 <Bot className="w-3 h-3" /> 归还
               </Button>
             ) : (
-              <Button size="xs" variant="primary" disabled={busy} onClick={() => { void sendAction('takeover', {}, { needsRevision: true }); }}>
+              <Button size="xs" variant="primary" disabled={busy} onClick={() => { void sendControl('takeover', {}, { needsRevision: true }); }}>
                 <Hand className="w-3 h-3" /> 接管
               </Button>
             )}
@@ -554,7 +680,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
             <button
               type="button"
               disabled={busy}
-              onClick={() => { void sendAction('close'); }}
+              onClick={() => { void sendControl('close'); }}
               title="关闭浏览器"
               className="p-1.5 rounded-[6px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-err)] hover:bg-[var(--hh-err-bg)] cursor-pointer shrink-0"
             >
@@ -564,9 +690,9 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         ) : (
           <div className="w-full flex items-center justify-between gap-2">
             <span className="text-[12px] text-[var(--hh-text-secondary)]">
-              {status === 'starting' ? '正在启动浏览器…' : status === 'failed' ? '浏览器异常停止' : '内置共享浏览器'}
+              {status === 'connecting' ? '正在连接共享浏览器…' : status === 'starting' ? '正在启动浏览器…' : status === 'failed' ? '浏览器异常停止' : '内置共享浏览器'}
             </span>
-            <Button size="xs" variant="primary" disabled={busy || status === 'starting'} onClick={handleStart}>
+            <Button size="xs" variant="primary" disabled={busy || !view || status === 'starting'} onClick={handleStart}>
               <Play className="w-3 h-3" /> 启动浏览器
             </Button>
           </div>
@@ -590,22 +716,33 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         inModal && 'h-[72vh] rounded-[8px] border border-[var(--hh-border)]',
       )}
     >
-      {/* Hidden textarea sink for full CJK IME + keyboard + paste support */}
-      <textarea
-        ref={imeRefObj}
-        aria-label="浏览器键盘输入桥接"
-        tabIndex={status === 'ready' && isHuman ? 0 : -1}
-        onKeyDown={handleImeKeyDown}
-        onInput={handleImeInput}
-        onPaste={handlePaste}
-        onCompositionStart={handleCompositionStart}
-        onCompositionEnd={handleCompositionEnd}
-        className="sr-only fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none"
-      />
+      {/* Retire the IME element on disconnect so a delayed native input
+          event cannot target the next connection's keyboard bridge. */}
+      {view && (
+        <textarea
+          ref={imeRefObj}
+          aria-label="浏览器键盘输入桥接"
+          tabIndex={status === 'ready' && isHuman ? 0 : -1}
+          onKeyDown={handleImeKeyDown}
+          onInput={handleImeInput}
+          onPaste={handlePaste}
+          onCompositionStart={handleCompositionStart}
+          onCompositionEnd={handleCompositionEnd}
+          className="sr-only fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none"
+        />
+      )}
       {status === 'ready' && frameUrl ? (
         <img
+          key={view?.revision}
           ref={imageRefObj}
           src={frameUrl}
+          onLoad={e => {
+            const frame = frameRef.current;
+            if (!frame || frame.url !== e.currentTarget.currentSrc || inModal !== modalOpen
+              || !sameBrowserTarget(frame.target, viewRef.current)) return;
+            paintedRef.current = frame.target;
+            waitForPaint.current?.();
+          }}
           alt={view?.title || '浏览器画面'}
           onClick={e => handleCanvasClick(e, inModal)}
           onContextMenu={e => {
@@ -623,13 +760,13 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         />
       ) : (
         <div className="text-center space-y-2.5 max-w-[260px] px-4">
-          {status === 'starting' || status === 'ready' ? (
+          {status === 'connecting' || status === 'starting' || status === 'ready' ? (
             <HelmMark size={24} calibrating className="text-[var(--hh-accent)] mx-auto" />
           ) : (
             <Globe className="w-7 h-7 text-[var(--hh-text-tertiary)] mx-auto opacity-55" />
           )}
           <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">
-            {status === 'starting'
+            {status === 'connecting' ? '等待服务确认浏览器状态…' : status === 'starting'
               ? '正在启动浏览器…'
               : status === 'ready'
                 ? '等待页面渲染…'

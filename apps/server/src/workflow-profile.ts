@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { ReviewTargetSchema } from './workflows/index.ts';
@@ -25,7 +25,12 @@ export class WorkflowProfiles {
   create(id: string, profile: WorkflowProfile): void {
     const path = this.path(id);
     const temporary = path + '.' + randomUUID() + '.tmp';
-    writeFileSync(temporary, JSON.stringify(Profile.parse(profile)), { mode: 0o600, flag: 'wx' });
-    renameSync(temporary, path);
+    try {
+      writeFileSync(temporary, JSON.stringify(Profile.parse(profile)), { mode: 0o600, flag: 'wx' });
+      renameSync(temporary, path);
+    } finally { rmSync(temporary, { force: true }); }
+  }
+  delete(id: string): void {
+    rmSync(this.path(id), { force: true });
   }
 }

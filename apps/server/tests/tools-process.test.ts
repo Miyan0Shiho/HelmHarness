@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { ToolInputError } from '@helmharness/runtime';
 import { createLocalTools } from '../src/tools/local-tools.ts';
+import { assertPrivateFile } from './file-permissions.ts';
 import {
-  assertDead, callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, waitUntil, waitUntilDead,
+  assertDead, callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, startBackgroundSleep, waitUntil, waitUntilDead,
 } from './tool-harness.ts';
 
 afterEach(() => cleanupTestWorkspaces());
@@ -156,7 +157,7 @@ test('task_stop terminates the whole process group', async () => {
   const registry = createLocalTools({ workspace, taskGraceMs: 300 });
   try {
     const started = await callTool(registry, 'task_start', {
-      command: 'sleep 30 & echo $!; wait',
+      command: startBackgroundSleep() + '; wait',
     });
     const taskId = taskIdFrom(started.content);
     const found = await waitUntil(async () => {
@@ -167,6 +168,7 @@ test('task_stop terminates the whole process group', async () => {
     const page = await callTool(registry, 'task_read', { taskId, offset: 0, limit: 4096 });
     const backgroundPid = Number((/\n\s*(\d+)\s*$/u.exec(page.content) ?? [])[1]);
     assert.ok(backgroundPid > 0, page.content);
+    assert.doesNotThrow(() => process.kill(backgroundPid, 0));
     const stopped = await callTool(registry, 'task_stop', { taskId });
     assert.match(stopped.content, /\[stopped\]/);
     assertDead(await waitUntilDead(backgroundPid), 'the background child should be dead');
@@ -316,7 +318,7 @@ test('task logs spool to an explicit directory, keep the beginning, and are sess
     const logDir = sessions.find(name => existsSync(join(logRoot, name, taskId + '.log')));
     assert.ok(logDir, 'expected the task log file under one session directory');
     const logFile = join(logRoot, logDir, taskId + '.log');
-    assert.equal(statSync(logFile).mode & 0o777, 0o600);
+    assertPrivateFile(logFile, true);
     assert.match(readFileSync(logFile, 'utf8'), /\|line-0/);
     assert.doesNotMatch(readFileSync(logFile, 'utf8'), /fixture-secret/);
 
@@ -328,6 +330,33 @@ test('task logs spool to an explicit directory, keep the beginning, and are sess
     await other.close();
     await registry.close();
   }
+});
+
+test('registry refuses to append to or delete a replacement task log directory', async () => {
+  const { root, workspace } = createTestWorkspace();
+  const logRoot = join(root, 'task-logs');
+  const registry = createLocalTools({ workspace, taskLogDir: logRoot });
+  try {
+    const started = await callTool(registry, 'task_start', { command: 'echo ready' });
+    const taskId = taskIdFrom(started.content);
+    await callTool(registry, 'task_wait', { taskId, timeoutMs: 5000 });
+    const name = readdirSync(logRoot)[0];
+    assert.ok(name);
+    const path = join(logRoot, name);
+    // Windows permits moving an open log file with delete sharing, but
+    // denies renaming its containing directory while it still lives there.
+    renameSync(join(path, taskId + '.log'), join(logRoot, 'archived.log'));
+    renameSync(path, join(logRoot, 'original'));
+    mkdirSync(path);
+    const marker = join(path, 'external');
+    writeFileSync(marker, 'unrelated');
+    const other = await callTool(registry, 'task_start', { command: 'echo refused' });
+    assert.equal(other.isError, true);
+    assert.match(other.content, /log directory changed/u);
+    await registry.close();
+    assert.deepEqual(readdirSync(path), ['external']);
+    assert.equal(readFileSync(marker, 'utf8'), 'unrelated');
+  } finally { await registry.close(); }
 });
 
 test('unknown task ids are rejected before execution', async () => {

@@ -3,6 +3,8 @@ packages:
   - apps/web
   - packages/*
 allowBuilds:
-  better-sqlite3: true
+  # 13.2.0 ships the supported bindings. An implicit node-gyp invocation can
+  # fail looking for Python before checking for a prebuilt binary.
+  better-sqlite3: false
   esbuild: true
   node-pty: true

@@ -28,7 +28,7 @@ import {
   recoverDesktop,
   startReview,
 } from '../../api/endpoints.ts';
-import { describeError } from '../../api/client.ts';
+import { ApiError, describeError } from '../../api/client.ts';
 import type {
   DesktopSessionView,
   GoalView,
@@ -37,9 +37,11 @@ import type {
   SessionRecord,
   WorkflowView,
 } from '../../api/types.ts';
-import { useSessionsStore } from '../../stores/sessions-store.ts';
+import { useSessionsStore, watchSelection } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
+import { commandRestriction } from '../../lib/command-sandbox.ts';
 import { formatElapsed, isImeComposing, pathBasename } from '../../lib/format.ts';
+import { describeGoal } from '../../lib/goal-presentation.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { Badge, Button, HelmMark, Input, ModalDialog, SelectField } from '../ui/primitives.tsx';
 
@@ -54,60 +56,61 @@ function GoalPopover({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [budgetInput, setBudgetInput] = useState(String(goalView.goal?.maxRounds ?? 20));
+  // Keep the version from the first edit, even if another tab updates the
+  // header while the user is typing. Only a fresh edit can use that version.
+  const [draft, setDraft] = useState<{ revision: number; value: string } | null>(null);
   const goal = goalView.goal;
   if (!goal) return null;
 
-  const armed = goalView.driver?.armed === true;
-  const exhausted = goal.maxRounds > 0 && goal.roundsUsed >= goal.maxRounds;
-  const tone = goal.status === 'complete'
-    ? 'ok'
-    : goal.status === 'blocked' || exhausted
-      ? 'warn'
-      : armed
-        ? 'accent'
-        : 'neutral';
-  const label = goal.status === 'complete'
-    ? '目标已完成'
-    : goal.status === 'paused'
-      ? '目标已暂停'
-      : goal.status === 'blocked'
-        ? '目标受阻'
-        : exhausted
-          ? '轮次已满'
-          : armed
-            ? '持续目标'
-            : '待恢复';
+  const { label, tone, terminal, primaryAction } = describeGoal(goal, goalView.driver?.armed === true);
+  const expired = draft !== null && draft.revision !== goal.revision;
+  const noRounds = !terminal && primaryAction === null && goal.roundsUsed >= goal.maxRounds;
+
+  const failed = async (err: unknown, operation: 'resume' | 'budget' | 'stop' | 'pause' | 'cancel') => {
+    if (err instanceof ApiError && err.code === 'GOAL_REVISION_CONFLICT') {
+      setError(operation === 'budget'
+        ? '目标已变化，未修改轮次上限。请核对最新状态后重新填写。'
+        : '目标已变化，本次未继续执行。请核对最新目标、进度和受阻原因后再决定。');
+      await onRefresh();
+    } else if (err instanceof ApiError && err.code === 'GOAL_STORE_FAILURE') {
+      setError('无法确认目标状态已保存。请先核对运行记录和最新状态，再决定是否重试。');
+      await onRefresh();
+    } else { setError(describeError(err)); }
+  };
 
   const act = async (action: 'resume' | 'pause' | 'stop' | 'cancel') => {
     setBusy(true); setError(null);
     try {
       if (action === 'cancel') {
         await controlGoal(sessionId, { action: 'cancel', goalId: goal.goalId, reason: '用户手动取消目标' });
+      } else if (action === 'resume') {
+        await controlGoal(sessionId, { action, goalId: goal.goalId, expectedRevision: goal.revision });
       } else {
         await controlGoal(sessionId, { action, goalId: goal.goalId });
       }
       await onRefresh();
-    } catch (err) { setError(describeError(err)); }
+    } catch (err) { await failed(err, action); }
     finally { setBusy(false); }
   };
 
   const updateBudget = async () => {
-    const num = Number(budgetInput);
+    if (!draft || expired || busy) return;
+    const num = Number(draft.value);
     if (!Number.isInteger(num) || num < 1 || num > 1000) {
       setError('轮次上限需为 1–1000 的整数。');
       return;
     }
     setBusy(true); setError(null);
     try {
-      await controlGoal(sessionId, { action: 'budget', goalId: goal.goalId, expectedRevision: goal.revision, maxRounds: num });
+      await controlGoal(sessionId, { action: 'budget', goalId: goal.goalId, expectedRevision: draft.revision, maxRounds: num });
+      setDraft(null);
       await onRefresh();
-    } catch (err) { setError(describeError(err)); }
+    } catch (err) { await failed(err, 'budget'); }
     finally { setBusy(false); }
   };
 
   return (
-    <Popover.Root onOpenChange={open => { if (open) { setBudgetInput(String(goal.maxRounds)); void onRefresh(); } }}>
+    <Popover.Root onOpenChange={open => { if (open) { setError(null); setDraft(null); void onRefresh(); } }}>
       <Popover.Trigger asChild>
         <button
           type="button"
@@ -129,13 +132,15 @@ function GoalPopover({
         <Popover.Content
           align="end"
           sideOffset={8}
-          className="z-50 w-[340px] max-w-[calc(100vw-24px)] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
+          collisionPadding={12}
+          className="z-50 w-[340px] max-w-[calc(100vw-24px)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto overscroll-contain [overflow-wrap:anywhere] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] shadow-[var(--hh-shadow-lg)] p-4 space-y-3"
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-[13px] font-semibold text-[var(--hh-text-primary)]">{goal.objective}</div>
+              <div className="max-h-[24dvh] overflow-y-auto whitespace-pre-wrap text-[13px] font-semibold text-[var(--hh-text-primary)]">{goal.objective}</div>
               <div className="text-[11px] text-[var(--hh-text-tertiary)] mt-0.5 tabular-nums">
-                进度 {goal.roundsUsed} / {goal.maxRounds} 轮 · {armed ? '自动续行中' : '未激活'}
+                进度 {goal.roundsUsed} / {goal.maxRounds} 轮
+                {!terminal && (primaryAction === 'pause' ? ' · 自动续行中' : ' · 未激活')}
               </div>
             </div>
             <Badge tone={tone}>{label}</Badge>
@@ -149,13 +154,13 @@ function GoalPopover({
 
           {goal.blockedReason && (
             <div className="text-[12px] text-[var(--hh-warn)] border-l-2 border-[var(--hh-warn)] pl-2.5 py-0.5">
-              受阻原因：{goal.blockedReason}
+              {goal.status === 'cancelled' ? '取消原因' : '受阻原因'}：{goal.blockedReason}
             </div>
           )}
 
           {goal.evidence.length > 0 && (
             <div className="space-y-1 max-h-32 overflow-y-auto pt-2 border-t border-[var(--hh-border)]">
-              <div className="text-[11px] font-medium text-[var(--hh-text-tertiary)]">完成证据</div>
+              <div className="text-[11px] font-medium text-[var(--hh-text-tertiary)]">报告的完成依据，未经独立验证</div>
               {goal.evidence.slice(-3).map((ev, i) => (
                 <div key={i} className="text-[12px] text-[var(--hh-text-secondary)]">{ev.summary}</div>
               ))}
@@ -164,15 +169,23 @@ function GoalPopover({
 
           {error && <div role="alert" className="text-[12px] text-[var(--hh-err)]">{error}</div>}
 
-          {goal.status !== 'complete' && (
+          {!terminal && (
             <div className="space-y-2.5 pt-2.5 border-t border-[var(--hh-border)]">
+              {(goal.status === 'blocked' || noRounds) && (
+                <p className="m-0 text-[12px] leading-relaxed text-[var(--hh-text-secondary)]">
+                  {goal.status === 'blocked' && '恢复前请核对上次运行的文件变化和服务商用量。'}
+                  {noRounds && (goal.roundsUsed >= 1000
+                    ? '已达到单个目标的轮次上限，无法继续自动执行。'
+                    : '可用轮次已用完。如需继续，请先提高上限，再点击「继续执行」。')}
+                </p>
+              )}
               <div className="flex items-center gap-1.5 flex-wrap">
-                {(!armed || goal.status === 'paused' || goal.status === 'blocked') && !exhausted && (
+                {primaryAction === 'resume' && (
                   <Button size="xs" variant="primary" disabled={busy} onClick={() => { void act('resume'); }}>
                     <Play className="w-3 h-3" /> 继续执行
                   </Button>
                 )}
-                {armed && goal.status === 'active' && (
+                {primaryAction === 'pause' && (
                   <Button size="xs" variant="secondary" disabled={busy} onClick={() => { void act('pause'); }}>
                     <Pause className="w-3 h-3" /> 暂停
                   </Button>
@@ -187,16 +200,29 @@ function GoalPopover({
               <div className="flex items-center gap-1.5">
                 <Input
                   type="number"
+                  aria-label="目标轮次上限"
                   min={1}
                   max={1000}
-                  value={budgetInput}
-                  onChange={e => setBudgetInput(e.target.value)}
+                  disabled={busy || expired}
+                  value={draft?.value ?? String(goal.maxRounds)}
+                  onChange={e => {
+                    const value = e.target.value;
+                    setDraft(prev => ({ revision: prev?.revision ?? goal.revision, value }));
+                  }}
                   className="h-7 text-[12px] w-20 tabular-nums"
                 />
-                <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void updateBudget(); }}>
+                <Button size="xs" variant="ghost" disabled={busy || expired || !draft} onClick={() => { void updateBudget(); }}>
                   调整轮次上限
                 </Button>
               </div>
+              {expired && (
+                <div role="status" className="space-y-1 text-[12px] leading-relaxed text-[var(--hh-warn)]">
+                  <p className="m-0">目标已变化，当前上限为 {goal.maxRounds} 轮。请核对后重新填写。</p>
+                  <Button size="xs" variant="outline" disabled={busy} onClick={() => { setDraft(null); setError(null); }}>
+                    使用最新上限
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </Popover.Content>
@@ -468,10 +494,12 @@ export function SessionHeader({
     if (!session) return;
     setWfBusy(true); setWfError(null);
     try {
+      const current = watchSelection(session.sessionId);
       const next = await forkSession(session.sessionId, { worktree: isolateWorktree });
       await loadSessions(false);
-      await selectSession(next.sessionId);
+      if (!current()) return;
       setForkOpen(false);
+      await selectSession(next.sessionId);
     } catch (err) { setWfError(describeError(err)); }
     finally { setWfBusy(false); }
   };
@@ -486,10 +514,12 @@ export function SessionHeader({
           : reviewKind === 'commit'
             ? { kind: 'commit', commit: reviewRef.trim() }
             : { kind: 'base', base: reviewRef.trim() };
+      const current = watchSelection(session.sessionId);
       const res = await startReview(session.sessionId, target);
       await loadSessions(false);
-      await selectSession(res.session.sessionId);
+      if (!current()) return;
       setReviewOpen(false);
+      await selectSession(res.session.sessionId);
     } catch (err) { setWfError(describeError(err)); }
     finally { setWfBusy(false); }
   };
@@ -498,9 +528,9 @@ export function SessionHeader({
   const activeBranchIdx = sessionBranches.findIndex(b => b.isCurrent);
   const branchCount = sessionBranches.length;
 
-  const sandboxSummary = workflow?.execution
+  const sandboxSummary = commandRestriction(info?.sandboxAvailable) ?? (workflow?.execution
     ? `${workflow.execution.mode === 'workspace-write' ? '工作区可写' : workflow.execution.mode === 'read-only' ? '只读沙箱' : '完全访问'} · ${workflow.execution.network === 'off' ? '离线' : '联网'}`
-    : null;
+    : null);
 
   return (
     <header
@@ -638,7 +668,7 @@ export function SessionHeader({
       {/* Quiet Right Controls — Desktop folded into Workflow menu unless actively engaged */}
       {session && (
         <div className="flex items-center gap-1 shrink-0">
-          {goal?.goal && <GoalPopover sessionId={session.sessionId} goalView={goal} onRefresh={refreshGoal} />}
+          {goal?.goal && <GoalPopover key={goal.goal.goalId} sessionId={session.sessionId} goalView={goal} onRefresh={refreshGoal} />}
 
           {desktopNeedsAttention && (
             <button
@@ -713,7 +743,7 @@ export function SessionHeader({
                   <>
                     <DropdownMenu.Separator className="h-px bg-[var(--hh-border)] my-1" />
                     <div className="px-2.5 py-1.5 text-[11px] text-[var(--hh-text-tertiary)]">
-                      执行环境：{sandboxSummary}
+                      命令执行 · {sandboxSummary}
                     </div>
                   </>
                 )}

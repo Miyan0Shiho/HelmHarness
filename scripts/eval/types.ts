@@ -54,12 +54,14 @@ export interface EvalComparisonResult {
     readonly modelCalls: number;
     readonly extraAuxiliaryCalls: number;
   };
-  readonly verdict: 'improved' | 'mixed_tradeoff' | 'degraded_or_overhead';
+  readonly verdict: 'improved' | 'mixed_tradeoff' | 'degraded_or_overhead' | 'inconclusive';
   readonly takeaway: string;
 }
 
 export interface EvalReport {
   readonly schemaVersion: 1;
+  /** Missing on archived fixtures that predate the stricter receipt checks. */
+  readonly suiteRevision: 2;
   readonly generatedAt: string;
   readonly gitCommit: string;
   readonly version: string;
@@ -79,6 +81,7 @@ export interface EvalReport {
     readonly failed: number;
     readonly pendingModule: number;
     readonly comparisons: number;
+    readonly allComparisonsVerified: boolean;
   };
   readonly scenarios: readonly EvalScenarioResult[];
   readonly comparisons: readonly EvalComparisonResult[];

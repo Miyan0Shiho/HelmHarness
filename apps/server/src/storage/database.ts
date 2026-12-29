@@ -1,8 +1,9 @@
-import { chmodSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import type BetterSqlite3 from 'better-sqlite3';
 import { RuntimeError } from '@helmharness/runtime';
+import { windowsPrivateDatabase } from '../private-path.ts';
 
 const require = createRequire(import.meta.url);
 /** better-sqlite3 is CommonJS. createRequire keeps the ESM/verbatim-module build honest. */
@@ -130,8 +131,58 @@ function tableNames(db: DatabaseHandle): string[] {
   return names;
 }
 
-function migrate(db: DatabaseHandle): void {
+/** Reject aliases before SQLite can follow them or change their permissions. */
+export function assertDatabaseFiles(filePath: string): void {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const file = lstatSync(filePath + suffix, { bigint: true, throwIfNoEntry: false });
+    if (file && (!file.isFile() || file.nlink !== 1n)) {
+      throw new RuntimeError('STORE_FAILURE', 'Database files must be regular files with a single link.');
+    }
+  }
+}
+
+/** Call after the first schema read has opened the WAL and shared memory,
+ * before migrations or the first user-controlled write. */
+export function protectDatabaseFiles(filePath: string): void {
+  assertDatabaseFiles(filePath);
+  if (process.platform === 'win32') {
+    windowsPrivateDatabase(resolve(filePath));
+  } else {
+    for (const suffix of ['', '-wal', '-shm']) chmodSync(filePath + suffix, 0o600);
+  }
+}
+
+/** Auxiliary stores with additive, unversioned schemas. Keep versioned
+ * migrations under their respective store's control. */
+export function openAuxiliaryDatabase(filePath: string, tables: readonly string[], schema: string): DatabaseHandle {
+  assertDatabaseFiles(filePath);
+  const db = createDatabaseHandle(filePath);
+  try {
+    if (readSchemaVersion(db) !== 0 || tableNames(db).some(name => !tables.includes(name))) {
+      throw new RuntimeError('STORE_FAILURE', 'Unrecognized auxiliary database.');
+    }
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = FULL');
+    readSchemaVersion(db); // Read again after switching to WAL to open both auxiliary files.
+    protectDatabaseFiles(filePath);
+    db.transaction(() => db.exec(schema))();
+    return db;
+  } catch (error) {
+    try { db.close(); } catch { /* Preserve the initialization error. */ }
+    throw error;
+  }
+}
+
+function migrate(db: DatabaseHandle, filePath: string): void {
   const version = readSchemaVersion(db);
+  if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) {
+    throw new RuntimeError('STORE_FAILURE', 'Unsupported SQLite schema version ' + String(version) + '.');
+  }
+  const tables = tableNames(db);
+  if (version === 0 ? tables.length > 0 : !['sessions', 'events', 'messages'].every(name => tables.includes(name))) {
+    throw new RuntimeError('STORE_FAILURE', 'Existing database has an unknown schema; refusing to overwrite it.');
+  }
+  protectDatabaseFiles(filePath);
   if (version === SCHEMA_VERSION) return;
   if (version === 1) {
     db.transaction(() => {
@@ -139,12 +190,6 @@ function migrate(db: DatabaseHandle): void {
       db.pragma('user_version = ' + String(SCHEMA_VERSION));
     })();
     return;
-  }
-  if (version !== 0) {
-    throw new RuntimeError('STORE_FAILURE', 'Unsupported SQLite schema version ' + String(version) + '.');
-  }
-  if (tableNames(db).length > 0) {
-    throw new RuntimeError('STORE_FAILURE', 'Existing database has an unknown schema; refusing to overwrite it.');
   }
   db.transaction(() => {
     db.exec(SCHEMA_SQL);
@@ -154,23 +199,48 @@ function migrate(db: DatabaseHandle): void {
 }
 
 /**
- * Open the harness database in place. WAL keeps readers live, FULL synchronous
- * makes appendEvent durable before it resolves, and foreign keys keep
- * projections from pointing at deleted runs.
+ * WAL permits concurrent readers. NORMAL preserves transaction boundaries
+ * on process failure, but a power loss can still lose recent commits.
  */
 export function openDatabase(filePath: string): DatabaseHandle {
+  assertDatabaseFiles(filePath);
   const db = createDatabaseHandle(filePath);
   try {
     db.pragma('busy_timeout = 5000');
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
     db.pragma('foreign_keys = ON');
-    migrate(db);
+    migrate(db, filePath);
     // Composite index eliminates full-table delta scans on observability & startup recovery.
     db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_type ON events (session_id, type, seq);');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_lineage_children ON session_lineage (source_session_id, session_id);');
     db.exec('CREATE INDEX IF NOT EXISTS idx_events_session_run ON events (session_id, run_id, seq);');
-    // Conversation and tool output data is private to the local user.
-    chmodSync(filePath, 0o600);
+    db.exec("CREATE INDEX IF NOT EXISTS idx_events_steering ON events (session_id, seq) WHERE type = 'steering.queued';");
+    // Additive host metadata, separate from the v2 runtime projections.
+    // A pending row is committed in the very transaction deleting a session.
+    db.exec('CREATE TABLE IF NOT EXISTS pending_session_cleanup (session_id TEXT PRIMARY KEY) STRICT;');
+    // Manual requests have no run. Bind each key before dispatch and link a
+    // terminal journal event in the same transaction as its projection.
+    db.exec(`CREATE TABLE IF NOT EXISTS manual_compaction_requests (
+      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
+      compaction_id TEXT NOT NULL UNIQUE,
+      created_at INTEGER NOT NULL,
+      terminal_event_id TEXT REFERENCES events(event_id),
+      PRIMARY KEY (session_id, request_id)
+    ) STRICT;`);
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS pending_manual_compaction
+      ON manual_compaction_requests(session_id) WHERE terminal_event_id IS NULL;`);
+    // Replaying a rewind targets the source, but its run belongs to the new
+    // branch. Keep a tombstone until the source itself is deleted.
+    db.exec(`CREATE TABLE IF NOT EXISTS rewind_receipts (
+      source_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      branch_id TEXT UNIQUE REFERENCES sessions(session_id) ON DELETE SET NULL,
+      admitted INTEGER NOT NULL DEFAULT 0 CHECK (admitted IN (0, 1)),
+      PRIMARY KEY (source_session_id, request_id)
+    ) STRICT;`);
     return db;
   } catch (error) {
     try {

@@ -104,6 +104,22 @@ async function collect(
 }
 
 describe('DeepSeek Chat Completions adapter', () => {
+  it.each([false, true])('sends only explicit Chat Completions headers to injected fetch (traced: %s)', async traced => {
+    const sent: Headers[] = [];
+    const instance = providerWith({ fetch: async (input, init) => {
+      sent.push(new Headers(init?.headers));
+      return fetch(input, init);
+    } });
+    fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
+    const observer = { dispatch() {}, headers() {}, failed() {}, frame() {}, finish() {}, issue() {} };
+    const stream = instance.stream(request(), { signal: AbortSignal.timeout(5_000), ...(traced ? { observer } : {}) });
+    for await (const _event of stream) { /* drain the SSE response */ }
+    expect(sent).toHaveLength(1);
+    expect([...sent[0]!.keys()].sort()).toEqual(['accept', 'authorization', 'content-type']);
+    expect(sent[0]!.get('authorization') === 'Bearer fixture-key').toBe(true);
+    expect(sent[0]!.get('content-type')).toBe('application/json');
+  });
+
   it('sends full automation content without projecting its display metadata into the model wire', async () => {
     fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
     await collect(provider(), request({ messages: [{ role: 'user', content: 'CANARY_RETAIN_FULL_PROMPT',
@@ -274,6 +290,13 @@ describe('DeepSeek Chat Completions adapter', () => {
     expect(sent!.headers['authorization']).toBe('Bearer fixture-key');
   });
 
+  it('keeps conflicting usage reports observable without assigning the last count to the turn', async () => {
+    fixture.enqueue({ chunks: [contentChunk('answer'), finishChunk('stop'), usageChunk(20, 7), usageChunk(20, 9)] });
+    const events = await collect(provider(), request());
+    expect(events.filter(e => e.type === 'usage').map(e => e.usage.totalTokens)).toEqual([27, 29]);
+    expect(events.at(-1)).toMatchObject({ type: 'turn', message: { content: 'answer' }, usage: null });
+  });
+
   it('accumulates tool arguments split across chunks and pairs them with finish_reason', async () => {
     fixture.enqueue({
       chunks: [
@@ -293,6 +316,20 @@ describe('DeepSeek Chat Completions adapter', () => {
         ],
       },
     });
+  });
+
+  it('never splices a tool name from one alternative with arguments from another', async () => {
+    const continuation = toolDeltaChunk(0, { arguments: '{"path":"other.txt"}' });
+    const choices = continuation['choices'] as Array<{ index: number }>;
+    choices[0]!.index = 1;
+    fixture.enqueue({
+      chunks: [
+        toolDeltaChunk(0, { id: 'call_9', name: 'write_file', arguments: '' }),
+        continuation,
+        finishChunk('tool_calls'),
+      ],
+    });
+    await expect(collect(provider(), request())).rejects.toMatchObject({ code: 'provider_protocol' });
   });
 
   it('replays reasoning_content for every previous assistant turn when tools are present', async () => {

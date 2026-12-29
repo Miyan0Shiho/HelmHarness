@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { createSecretVault, type SecretVault } from './security/keychain.ts';
+import { writeAtomicFile } from './atomic-file.ts';
 
 export const CONTEXT_SAFETY_MARGIN_TOKENS = 512;
 const KEYCHAIN_ACCOUNT = 'deepseek-api-key';
@@ -45,6 +46,7 @@ const SavedSettings = z.object({
 type SavedSettings = z.infer<typeof SavedSettings>;
 
 const UpdateSettings = z.object({
+  expectedRevision: z.string().uuid().optional(),
   provider: z.object({
     baseUrl: BaseUrl.optional(),
     model: z.string().trim().min(1).optional(),
@@ -55,6 +57,16 @@ const UpdateSettings = z.object({
   }).strict().optional(),
   apiKey: z.string().trim().min(1).nullable().optional(),
 }).strict();
+
+export class SettingsChangedError extends Error {
+  readonly code = 'SETTINGS_CHANGED';
+  constructor() { super('模型设置已变化，请重新载入并确认服务地址和密钥。'); }
+}
+
+export class KeychainWriteError extends Error {
+  readonly code = 'KEYCHAIN_WRITE_FAILED';
+  constructor() { super('无法在 macOS Keychain 保存并确认新密钥。当前配置未更改。'); }
+}
 
 export class ModelNotConfiguredError extends Error {
   readonly code = 'MODEL_NOT_CONFIGURED';
@@ -68,6 +80,8 @@ export class SettingsStore {
   readonly #environmentKey: string | undefined;
   readonly #vault: SecretVault;
   #state: SavedSettings;
+  #revision = randomUUID();
+  readonly #retired = new Set<string>();
 
   constructor({ dataDir, environment = process.env, vault }: {
     dataDir: string;
@@ -125,10 +139,14 @@ export class SettingsStore {
       ? 'none'
       : rawKind === 'keychain' ? 'saved' : rawKind;
     return {
+      revision: this.#revision,
       provider: { ...this.#state.provider },
       hasApiKey: hasKey,
       credentialSource,
-      secretStorage: rawKind === 'keychain' ? 'macos-keychain' as const : this.#vault.backend,
+      secretStorage: rawKind === 'keychain' ? 'macos-keychain' as const
+        : rawKind === 'saved' ? 'file-fallback' as const : this.#vault.backend,
+      credentialBackend: this.#vault.backend,
+      ...(this.#retired.size ? { credentialCleanupPending: true } : {}),
     };
   }
 
@@ -138,8 +156,27 @@ export class SettingsStore {
     return { provider: { ...this.#state.provider }, apiKey };
   }
 
+  /** Resolve the credential against the destination of this probe. An
+   * unsaved endpoint can only use a key explicitly supplied for it. */
+  probeTarget(input?: { readonly baseUrl?: string; readonly apiKey?: string }) {
+    const current = this.#state.provider.baseUrl;
+    const parsed = BaseUrl.safeParse(input?.baseUrl?.trim() ?? current);
+    if (!parsed.success) return { error: '请填写不含凭据、查询参数和片段的 HTTP 或 HTTPS 服务地址。' } as const;
+    const url = new URL(parsed.data);
+    const explicit = input?.apiKey?.trim();
+    if (!explicit && url.origin !== new URL(current).origin) {
+      return { error: '服务地址已更换，请为新地址单独填写密钥后再测试。' } as const;
+    }
+    const apiKey = explicit || this.#key();
+    if (!apiKey) return { error: '请先填写或保存 DeepSeek API 密钥后再测试连接。' } as const;
+    const path = url.pathname.replace(/\/+$/, '');
+    url.pathname = path + (path.endsWith('/v1') ? '/models' : '/v1/models');
+    return { url, apiKey } as const;
+  }
+
   update(input: unknown) {
     const patch = UpdateSettings.parse(input);
+    if (patch.expectedRevision !== undefined && patch.expectedRevision !== this.#revision) throw new SettingsChangedError();
     const mergedProvider: Record<string, unknown> = {
       ...this.#state.provider,
       ...patch.provider,
@@ -149,34 +186,47 @@ export class SettingsStore {
     }
     const provider = ProviderSettings.parse(mergedProvider);
     const origin = new URL(provider.baseUrl).origin;
-    let credential = this.#state.credential;
-
-    if (patch.apiKey === null) {
-      if (credential.kind === 'keychain') this.#vault.delete(credential.account);
+    const previous = this.#state.credential;
+    let credential = previous;
+    let staged: string | undefined;
+    if (patch.apiKey === null || (patch.apiKey === undefined && origin !== new URL(this.#state.provider.baseUrl).origin)) {
       credential = { kind: 'none' };
     } else if (patch.apiKey !== undefined) {
-      if (this.#vault.backend === 'macos-keychain' && this.#vault.set(KEYCHAIN_ACCOUNT, patch.apiKey)) {
-        credential = { kind: 'keychain', origin, account: KEYCHAIN_ACCOUNT };
+      if (this.#vault.backend === 'macos-keychain') {
+        // Never overwrite the account referenced by the currently published
+        // settings. A failed rename must still leave the old provider usable.
+        const account = KEYCHAIN_ACCOUNT + '-' + randomUUID();
+        if (!this.#vault.set(account, patch.apiKey)) throw new KeychainWriteError();
+        staged = account;
+        credential = { kind: 'keychain', origin, account };
       } else {
         credential = { kind: 'saved', origin, apiKey: patch.apiKey };
       }
-    } else if (origin !== new URL(this.#state.provider.baseUrl).origin) {
-      if (credential.kind === 'keychain') this.#vault.delete(credential.account);
-      credential = { kind: 'none' };
     }
 
-    const next = SavedSettings.parse({ version: 1, provider, credential });
-    const directory = dirname(this.#path);
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const temporary = join(directory, `.settings-${randomUUID()}`);
     try {
-      writeFileSync(temporary, JSON.stringify(next) + '\n', { flag: 'wx', mode: 0o600 });
-      renameSync(temporary, this.#path);
+      if (staged && this.#vault.get(staged) !== patch.apiKey) throw new KeychainWriteError();
+      const next = SavedSettings.parse({ version: 1, provider, credential });
+      const revision = randomUUID();
+      mkdirSync(dirname(this.#path), { recursive: true, mode: 0o700 });
+      writeAtomicFile(this.#path, JSON.stringify(next) + '\n');
+      this.#state = next;
+      this.#revision = revision;
     } catch (error) {
-      try { unlinkSync(temporary); } catch { /* The atomic rename may already have consumed it. */ }
+      if (staged) this.#retired.add(staged);
+      this.#cleanup();
       throw error;
     }
-    this.#state = next;
+    if (previous.kind === 'keychain' && credential !== previous) this.#retired.add(previous.account);
+    this.#cleanup();
     return this.view();
+  }
+
+  #cleanup(): void {
+    for (const account of this.#retired) {
+      try {
+        if (this.#vault.delete(account)) this.#retired.delete(account);
+      } catch { /* Report incomplete retirement separately from a committed save. */ }
+    }
   }
 }

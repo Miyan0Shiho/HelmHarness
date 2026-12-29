@@ -16,8 +16,9 @@ const lock = yaml.parse(raw) as {
   packages: Record<string, { engines?: { node?: string } }>;
   snapshots: Record<string, { dependencies?: Record<string, string> }>;
 };
-const floor = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).engines.node;
-assert.equal(floor, '>=22.18.0');
+// Preserve the e29cf95 release exercise verbatim even after the live workspace
+// corrected its Node range. This input deliberately contains a mismatch.
+const floor = '>=22.18.0';
 const number = (v: string) => v.split('(')[0]!;
 const sources = ['apps/web', 'packages/runtime', 'apps/server'];
 let index = 0;

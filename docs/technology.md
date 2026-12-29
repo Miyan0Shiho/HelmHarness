@@ -2,7 +2,7 @@
 
 ## v0.5.0 正式采用（2026-12-15 统一工作区与架构升级）
 
-当前工程采用统一 pnpm 11.7 四包工作区（`packages/contracts`、`packages/runtime`、`apps/server`、`apps/web`），兼容 Node 22.18+（已验证 Node 24/26 LTS），使用 TypeScript 6.0.3、Fastify 5、Zod 4、better-sqlite3 13 与 OpenAI Node SDK 7.68（聚焦 DeepSeek 原生协议）；内核使用 Vitest，服务端使用 Node test，浏览器验收使用本机 Chrome + Playwright 1.65.1。
+当前工程采用统一 pnpm 11.7 四包工作区（`packages/contracts`、`packages/runtime`、`apps/server`、`apps/web`），Node 声明范围为 `^22.22.2 || >=24.0.0`，使用 TypeScript 6.0.3、Fastify 5、Zod 4、better-sqlite3 13 与 OpenAI Node SDK 7.68（聚焦 DeepSeek 原生协议）；内核使用 Vitest，服务端使用 Node test，浏览器验收使用本机 Chrome + Playwright 1.65.1。
 
 - **共享契约层（`@helmharness/contracts`）**：单一真相源承载四档权限、审批动作、模型定价与协议 Schema，消除前后端手工类型漂移。
 - **安全与时空基础设施**：macOS Keychain 凭据存储、内容寻址 `BlobStore`、Shadow-Git 裸仓工作区快照、QuickJS WASM 沙箱（56 MiB / 事件驱动唤醒 / 安全 OOM 释放）。
@@ -91,7 +91,7 @@ better-sqlite3 使用同步数据库接口，因此数据库操作需要保持�
 - Vitest 与 Playwright 的 CLI 版本命令正常；当时未执行应用测试套件或浏览器验收。
 - OpenAI SDK 导入与构造通过，未发送真实模型请求。
 
-预实验定位了本机 npm 10.9.2 的依赖解析器异常，并改用 pnpm 完成依赖准备。pnpm 11 需要通过 `allowBuilds` 显式允许 better-sqlite3 的原生构建。前端使用 Vite 的标准客户端类型声明。
+预实验定位了本机 npm 10.9.2 的依赖解析器异常，并改用 pnpm 完成依赖准备。当时通过 `allowBuilds` 允许 better-sqlite3 的原生构建。当前锁定版本随包交付二进制，已改为[安装后实测 SQLite 读写](development.md#当前环境)。前端使用 Vite 的标准客户端类型声明。
 
 ### 当前应用验证（2026-12-02 深夜）
 

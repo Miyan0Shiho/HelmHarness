@@ -9,6 +9,82 @@ import { cleanupTestWorkspaces, context, createTestWorkspace } from './tool-harn
 
 afterEach(cleanupTestWorkspaces);
 
+test('shadow checkpoints use the captured tree even if a user saves while it is being processed', async t => {
+  const { workspace: cwd, protectedDir: dataDir } = createTestWorkspace();
+  const sessionId = 'ses_1';
+  const file = (rel: string) => join(cwd, rel);
+  writeFileSync(file('edited'), 'before');
+  writeFileSync(file('deleted'), 'before');
+  const captured = ShadowGitStore.prototype.captureTree;
+  const paths = ['created', 'deleted', 'edited'];
+  let count = 0;
+  t.mock.method(ShadowGitStore.prototype, 'captureTree', function (this: ShadowGitStore, id: string, root: string) {
+    const tree = captured.call(this, id, root);
+    if (++count === 2) {
+      for (const name of paths) writeFileSync(file(name), 'user save of ' + name);
+    }
+    return tree;
+  });
+  const manager = new CheckpointManager({ dataDir });
+  try {
+    const tools = wrapToolsWithCheckpoints({
+      list: () => [],
+      async prepare(call, input) { return { call, input }; },
+      async execute() {
+        writeFileSync(file('edited'), 'tool edit');
+        writeFileSync(file('created'), 'tool creation');
+        unlinkSync(file('deleted'));
+        return { isError: false, content: 'OK' };
+      },
+    }, manager, { sessionId, cwd });
+    const prepared = await tools.prepare({ id: 'c', name: 'shell', argumentsJson: '{}' }, {});
+    await tools.execute(prepared, context('c'));
+    const stage = manager.listCheckpoints(sessionId, cwd)[0]!;
+    assert.deepEqual(stage.files.map(entry => entry.relPath).sort(), paths);
+    assert.ok(stage.files.every(entry => entry.externallyModified));
+    assert.ok(stage.files.every(entry => !entry.diffPreview.includes('user save')));
+    assert.equal(stage.files.find(entry => entry.relPath === 'deleted')?.afterExists, false);
+    assert.match(stage.files.find(entry => entry.relPath === 'edited')!.diffPreview, /\+tool edit/);
+    assert.throws(() => manager.restore({ sessionId, cwd, checkpointId: stage.checkpointId, scope: 'stage',
+      expectedFiles: stage.files }), { code: 'CHECKPOINT_CONFLICT' });
+    for (const name of paths) assert.equal(readFileSync(file(name), 'utf8'), 'user save of ' + name);
+  } finally { manager.close(); }
+});
+
+test('an unavailable changed shadow object does not make a concurrent save restorable', async t => {
+  const { workspace: cwd, protectedDir: dataDir } = createTestWorkspace();
+  const sessionId = 'ses_1';
+  const path = join(cwd, 'new.txt');
+  const original = ShadowGitStore.prototype.diffTrees;
+  t.mock.method(ShadowGitStore.prototype, 'diffTrees', function (
+    this: ShadowGitStore, id: string, root: string, before: string, after: string,
+  ) {
+    const changes = original.call(this, id, root, before, after);
+    writeFileSync(path, 'user save');
+    return changes;
+  });
+  t.mock.method(ShadowGitStore.prototype, 'readBlobAtTree', () => null);
+  const manager = new CheckpointManager({ dataDir });
+  try {
+    const tools = wrapToolsWithCheckpoints({
+      list: () => [],
+      async prepare(call, input) { return { call, input }; },
+      async execute() {
+        writeFileSync(path, 'tool output');
+        return { isError: false, content: 'OK' };
+      },
+    }, manager, { sessionId, cwd });
+    const prepared = await tools.prepare({ id: 'c', name: 'shell', argumentsJson: '{}' }, {});
+    await tools.execute(prepared, context('c'));
+    const stage = manager.listCheckpoints(sessionId, cwd)[0]!;
+    assert.deepEqual(stage.files, []);
+    assert.match(stage.nonRecoverableOps[0]!.summary, /快照不完整/);
+    assert.throws(() => manager.restore({ sessionId, cwd, checkpointId: stage.checkpointId, scope: 'stage' }),
+      { code: 'CHECKPOINT_EMPTY' });
+    assert.equal(readFileSync(path, 'utf8'), 'user save');
+  } finally { manager.close(); }
+});
+
 for (const failure of ['before_tree', 'after_tree', 'diff', 'before_blob', 'before_blob_on_throw'] as const) {
   test('shadow capture reports missing ' + failure + ' without fabricating additions or replaying the tool', async t => {
     const { workspace: cwd, protectedDir: dataDir } = createTestWorkspace();

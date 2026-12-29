@@ -9,6 +9,9 @@ import { createHttpServer } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
+import { CheckpointManager, wrapToolsWithCheckpoints } from '../src/checkpoints/index.ts';
+import { sandboxAvailable } from '../src/execution/index.ts';
+import { createLocalTools } from '../src/tools/local-tools.ts';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -31,6 +34,7 @@ async function waitForIdle(
   while (Date.now() < deadline) {
     const view = await service.getSession({ sessionId });
     for (const req of view.approvals) {
+      if (!sandboxAvailable()) assert.notEqual(req.toolName, 'shell', 'never ask to execute an unavailable command');
       if (!approved.has(req.approvalId)) {
         approved.add(req.approvalId);
         await service.approve({ approvalId: req.approvalId, decision: 'approve' });
@@ -42,7 +46,39 @@ async function waitForIdle(
   throw new Error('Timed out waiting for idle session ' + sessionId);
 }
 
-test('M4 acceptance: preserves pre-existing uncommitted edits across 2 edit rounds, restores single file & stage, records non-recoverable shell op, and refuses overwrite on external concurrent edit', async () => {
+test('an admitted real shell change is restored with a non-recoverable operation warning', async () => {
+  const root = makeTempDir('helm-m4-shell-');
+  const cwd = join(root, 'workspace');
+  mkdirSync(cwd);
+  const path = join(cwd, 'file.txt');
+  writeFileSync(path, 'before');
+  const manager = new CheckpointManager({ dataDir: join(root, 'data') });
+  const local = createLocalTools({ workspace: cwd });
+  const sessionId = 'shell-session';
+  try {
+    const tools = wrapToolsWithCheckpoints(local, manager, { sessionId, cwd });
+    const input = { command: 'printf changed > file.txt; echo side-effect' };
+    const prepared = await tools.prepare({ id: 'shell-call', name: 'shell', argumentsJson: JSON.stringify(input) }, input);
+    const result = await tools.execute(prepared, {
+      sessionId, runId: 'shell-run', toolCallId: prepared.call.id, signal: new AbortController().signal,
+    });
+    assert.equal(result.isError, false, result.content);
+    assert.match(result.content, /side-effect/u);
+    assert.equal(readFileSync(path, 'utf8'), 'changed');
+    const stages = manager.listCheckpoints(sessionId, cwd);
+    assert.equal(stages.length, 1);
+    const stage = stages[0]!;
+    assert.equal(stage.files.length, 1);
+    assert.equal(stage.nonRecoverableOps.length, 1);
+    assert.equal(stage.nonRecoverableOps[0]?.toolName, 'shell');
+    const restored = manager.restore({ sessionId, cwd, checkpointId: stage.checkpointId, scope: 'stage' });
+    assert.equal(restored.nonRecoverableWarning.length, 1);
+    assert.equal(restored.nonRecoverableWarning[0]?.toolName, 'shell');
+    assert.equal(readFileSync(path, 'utf8'), 'before');
+  } finally { await local.close(); manager.close(); }
+});
+
+test('M4 acceptance: restores uncommitted edits across 2 rounds, records only admitted shell operations, and refuses overwrite on external concurrent edit', async () => {
   const root = makeTempDir('helm-m4-cp-');
   const workspace = join(root, 'ws');
   const dataDir = join(root, 'data');
@@ -147,6 +183,17 @@ test('M4 acceptance: preserves pre-existing uncommitted edits across 2 edit roun
     round = 1; stepInRound = 0;
     await service.submit({ sessionId: s.sessionId, requestId: 'cp-r1', text: 'Round 1 edits' });
     await waitForIdle(service, s.sessionId);
+    const first = await service.getSession({ sessionId: s.sessionId });
+    const shell = first.messages.find(message => message.role === 'tool' && message.toolCallId === 'r1-sh');
+    assert.ok(shell?.role === 'tool');
+    const admitted = sandboxAvailable();
+    if (admitted) {
+      assert.equal(shell.isError, false);
+      assert.match(shell.content, /side-effect/u);
+    } else {
+      assert.equal(shell.isError, true);
+      assert.match(shell.content, /rejected before execution: unknown tool "shell"/u);
+    }
 
     // Round 2
     round = 2; stepInRound = 0;
@@ -170,8 +217,8 @@ test('M4 acceptance: preserves pre-existing uncommitted edits across 2 edit roun
     const stage1 = stages[0];
     const stage2 = stages[1];
     assert.equal(stage1.files.length, 2);
-    assert.equal(stage1.nonRecoverableOps.length, 1);
-    assert.equal(stage1.nonRecoverableOps[0].toolName, 'shell');
+    assert.equal(stage1.nonRecoverableOps.length, admitted ? 1 : 0);
+    if (admitted) assert.equal(stage1.nonRecoverableOps[0].toolName, 'shell');
     assert.equal(stage2.files.length, 3);
     assert.ok(stage1.files[0].diffPreview.includes('-user-uncommitted-a'));
     assert.ok(stage1.files[0].diffPreview.includes('+agent-round1-a'));
@@ -207,7 +254,8 @@ test('M4 acceptance: preserves pre-existing uncommitted edits across 2 edit roun
     });
     assert.equal(stage1Res.statusCode, 200);
     const stage1Result = stage1Res.json();
-    assert.equal(stage1Result.nonRecoverableWarning.length, 1);
+    assert.equal(stage1Result.nonRecoverableWarning.length, admitted ? 1 : 0);
+    if (admitted) assert.equal(stage1Result.nonRecoverableWarning[0].toolName, 'shell');
     assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'user-uncommitted-a\n');
     assert.equal(readFileSync(join(workspace, 'b.txt'), 'utf8'), 'user-uncommitted-b\n');
 

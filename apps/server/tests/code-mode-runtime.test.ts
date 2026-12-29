@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRuntime, type Provider, type ProviderRequest, type ProviderEvent } from '@helmharness/runtime';
 import { createCodeModeTools } from '../src/code-mode/index.ts';
+import { PermissionManager } from '../src/permissions/index.ts';
 import { createCompositeTools, createLocalTools } from '../src/tools/index.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
 
@@ -34,6 +35,55 @@ async function fixture(code: string, timeoutMs?: number) {
     async close() { await runtime.close(); await local.close(); handle.close(); rmSync(directory, { recursive: true, force: true }); },
   };
 }
+
+test('Plan rejects writes even if a trusted hook grants permission or requests user approval', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'helmharness-plan-hook-'));
+  const dataDir = join(directory, '.data');
+  const handle = await openHarnessStore({ dataDir });
+  const { sessionId } = await handle.store.createSession({ cwd: directory });
+  const permissions = new PermissionManager(dataDir);
+  permissions.setMode(sessionId, 'plan');
+  const local = createLocalTools({ workspace: directory });
+  let proposed = false;
+  const runtime = createRuntime({
+    store: handle.store, tools: local, permissions: permissions.createRuntimeGate(sessionId),
+    hooks: {
+      async beforeToolUse({ toolCallId }) {
+        return { decision: 'allow', permissionDecision: toolCallId === 'allow' ? 'allow' : 'ask' };
+      },
+    },
+    provider: {
+      id: 'controlled-plan-hook',
+      async *stream(): AsyncIterable<ProviderEvent> {
+        const toolCalls = proposed ? [] : ['allow', 'ask'].map(id => ({
+          id, name: 'write_file', argumentsJson: JSON.stringify({ path: id + '.txt', content: 'never' }),
+        }));
+        proposed = true;
+        yield { type: 'turn', usage: null, message: {
+          role: 'assistant', content: toolCalls.length ? '' : 'complete', reasoning: '',
+          finishReason: toolCalls.length ? 'tool_calls' : 'stop', toolCalls,
+        } };
+      },
+    },
+  });
+  runtime.subscribe(({ event }) => {
+    if (event.type === 'approval.requested') void runtime.resolveApproval({ approvalId: event.approvalId, decision: 'deny' });
+  });
+  try {
+    const run = await runtime.submit({ sessionId, requestId: 'plan', text: 'try writes' });
+    assert.equal((await run.done).status, 'completed');
+    const events = await handle.store.listEvents({ sessionId });
+    assert.equal(events.filter(({ event }) => event.type === 'tool.finished' && event.message.isError &&
+      event.message.content.includes('denied by permission policy')).length, 2);
+    assert.equal(events.some(({ event }) => event.type === 'approval.requested' || event.type === 'tool.started'), false);
+    for (const path of ['allow.txt', 'ask.txt']) assert.equal(existsSync(join(directory, path)), false);
+  } finally {
+    await runtime.close();
+    await local.close();
+    handle.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test('real SQLite/runtime/local file pipeline audits child calls and omits raw bodies from model history', async () => {
   const f = await fixture(`const items = await Promise.all(['a.txt','b.txt'].map(path => tools.read_file({path})));

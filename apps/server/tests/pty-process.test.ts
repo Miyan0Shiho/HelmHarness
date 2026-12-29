@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import type { Socket } from 'node:net';
 import { ToolInputError } from '@helmharness/runtime';
 import { afterEach, test } from 'node:test';
 import { createLocalTools } from '../src/tools/local-tools.ts';
-import { sandboxAvailable } from '../src/execution/index.ts';
-import { assertDead, callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, waitUntil, waitUntilDead } from './tool-harness.ts';
+import {
+  executionEnvironment, killExecutionGroup, launchExecution, sandboxAvailable, snapshotExecutionPolicy, type ExecutionPolicy,
+} from '../src/execution/index.ts';
+import { assertDead, callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, startBackgroundSleep, waitUntil, waitUntilDead } from './tool-harness.ts';
 
 afterEach(cleanupTestWorkspaces);
 const taskId = (content: string): string => {
@@ -17,12 +20,14 @@ const pidFrom = (content: string): number => {
   return pid;
 };
 
-test('PTY provides real isatty, terminal dimensions, resize and interactive input under workspace policy', { skip: !sandboxAvailable() }, async () => {
+async function checkInteractiveTerminal(executionPolicy?: ExecutionPolicy) {
   const { workspace } = createTestWorkspace();
-  const tools = createLocalTools({ workspace, executionPolicy: { mode: 'workspace-write', network: 'off' } });
+  const tools = createLocalTools({ workspace, ...(executionPolicy ? { executionPolicy } : {}) });
   try {
     const started = await callTool(tools, 'task_start', {
-      command: 'test -t 0 && test -t 1 && test -t 2 || exit 9; printf "TTY-READY\\n"; stty size; read line; stty size; printf "received:%s\\n" "$line"',
+      // A resize interrupts the first MSYS read with status 128 (SIGWINCH).
+      command: 'test -t 0 && test -t 1 && test -t 2 || exit 9; printf "TTY-READY\\n"; stty size; ' +
+        'read line || { [ "$?" -eq 128 ] && read line; } || exit 8; stty size; printf "received:%s\\n" "$line"',
       pty: true, cols: 91, rows: 33,
     });
     assert.equal(started.isError, false, started.content);
@@ -32,7 +37,9 @@ test('PTY provides real isatty, terminal dimensions, resize and interactive inpu
     const resized = await callTool(tools, 'task_resize', { taskId: id, cols: 118, rows: 41 });
     assert.equal(resized.isError, false, resized.content);
     assert.match(resized.content, /terminal: PTY 118x41/u);
-    const input = await callTool(tools, 'task_input', { taskId: id, text: 'hello-terminal\n' });
+    const input = await callTool(tools, 'task_input', {
+      taskId: id, text: process.platform === 'win32' ? 'hello-terminal\r' : 'hello-terminal\n',
+    });
     assert.equal(input.isError, false, input.content);
     const waited = await callTool(tools, 'task_wait', { taskId: id, timeoutMs: 3000 });
     assert.match(waited.content, /\[completed\]/u);
@@ -43,6 +50,14 @@ test('PTY provides real isatty, terminal dimensions, resize and interactive inpu
     assert.equal(late.isError, true);
     assert.match(late.content, /already ended/u);
   } finally { await tools.close(); }
+}
+
+test('PTY provides real isatty, terminal dimensions, resize and interactive input under workspace policy', { skip: !sandboxAvailable() }, async () => {
+  await checkInteractiveTerminal({ mode: 'workspace-write', network: 'off' });
+});
+
+test('unrestricted PTY runs a real terminal with resize and input', async () => {
+  await checkInteractiveTerminal();
 });
 
 test('PTY eof sends terminal EOT without falsely reporting a closed pipe', async () => {
@@ -51,7 +66,8 @@ test('PTY eof sends terminal EOT without falsely reporting a closed pipe', async
   try {
     const started = await callTool(tools, 'task_start', { command: 'printf "ready\\n"; cat; printf "eof-received\\n"', pty: true });
     const id = taskId(started.content);
-    assert.equal(await waitUntil(async () => (await callTool(tools, 'task_read', { taskId: id })).content.includes('ready')), true);
+    assert.equal(await waitUntil(async () =>
+      (await callTool(tools, 'task_read', { taskId: id })).content.split('--- output ---')[1]?.includes('ready') === true), true);
     const input = await callTool(tools, 'task_input', { taskId: id, text: '', eof: true });
     assert.equal(input.isError, false, input.content);
     assert.match(input.content, /sent EOT/u);
@@ -65,7 +81,7 @@ test('PTY stop cleans shell and its background process group even when TERM is i
   const { workspace } = createTestWorkspace();
   const tools = createLocalTools({ workspace, taskGraceMs: 100 });
   try {
-    const started = await callTool(tools, 'task_start', { command: 'trap "" HUP TERM; sleep 30 & echo child:$!; wait', pty: true });
+    const started = await callTool(tools, 'task_start', { command: 'trap "" HUP TERM; ' + startBackgroundSleep('child:') + '; wait', pty: true });
     const id = taskId(started.content);
     const parent = pidFrom(started.content);
     let child = 0;
@@ -74,6 +90,7 @@ test('PTY stop cleans shell and its background process group even when TERM is i
       child = Number(/child:(\d+)/u.exec(output.content)?.[1]);
       return child > 0;
     }), true);
+    assert.doesNotThrow(() => process.kill(child, 0));
     const stopped = await callTool(tools, 'task_stop', { taskId: id });
     assert.equal(stopped.isError, false, stopped.content);
     assert.match(stopped.content, /\[stopped\]/u);
@@ -86,7 +103,7 @@ test('PTY cleanup includes interactive job-control groups', async () => {
   const { workspace } = createTestWorkspace();
   const tools = createLocalTools({ workspace, taskGraceMs: 100 });
   try {
-    const script = 'trap "" HUP TERM; /bin/sh -c \'trap "" HUP TERM; sleep 30\' & echo job:$!; wait';
+    const script = 'trap "" HUP TERM; ' + startBackgroundSleep('job:', '/bin/sh -c \'trap "" HUP TERM; sleep 30\'') + '; wait';
     const command = '/bin/bash --noprofile --norc -i -c ' + "'" + script.replaceAll("'", "'\\''") + "'";
     const started = await callTool(tools, 'task_start', { command, pty: true });
     const id = taskId(started.content);
@@ -95,6 +112,7 @@ test('PTY cleanup includes interactive job-control groups', async () => {
       child = Number(/job:(\d+)/u.exec((await callTool(tools, 'task_read', { taskId: id })).content)?.[1]);
       return child > 0;
     }), true);
+    assert.doesNotThrow(() => process.kill(child, 0));
     await callTool(tools, 'task_stop', { taskId: id });
     assertDead(await waitUntilDead(child), 'job-control child in a separate process group should be dead');
   } finally { await tools.close(); }
@@ -120,12 +138,45 @@ test('PTY timeout and registry close release owned processes; cancellation befor
   } finally { await tools.close(); }
 });
 
+if (process.platform === 'win32') {
+  test('a terminated ConPTY releases its public exit event even if the output relay stays half-open', async () => {
+    const { workspace } = createTestWorkspace();
+    const handle = launchExecution({
+      command: 'echo terminal-ready; sleep 30', cwd: workspace, shellPath: '/bin/sh',
+      environment: executionEnvironment(process.env), policy: snapshotExecutionPolicy(workspace), pty: true,
+    });
+    assert.equal(handle.kind, 'pty');
+    const { terminal } = handle;
+    // Exercise the real native process and node-pty relay. Suppress automatic
+    // half-close on EOF to make the delayed-close ordering deterministic.
+    const agent = (terminal as typeof terminal & { _agent: { outSocket: Socket; exitCode?: number } })._agent;
+    let text = '';
+    let exited = false;
+    terminal.onData(chunk => { text += chunk; });
+    terminal.onExit(() => { exited = true; });
+    try {
+      agent.outSocket.allowHalfOpen = true;
+      assert.ok(await waitUntil(() => text.includes('terminal-ready')));
+      assert.equal(agent.exitCode, undefined);
+      assert.equal(exited, false);
+      killExecutionGroup(handle, 'SIGTERM');
+      assert.ok(await waitUntil(() => exited, 150, 20), 'the native exit did not reach node-pty');
+      assert.equal(typeof agent.exitCode, 'number');
+      assert.ok(agent.outSocket.destroyed);
+      assertDead(await waitUntilDead(handle.pid), 'the actual Windows supervisor must have exited');
+    } finally {
+      killExecutionGroup(handle, 'SIGKILL');
+      agent.outSocket.destroy();
+    }
+  });
+}
+
 test('normal PTY exit cleans its remaining background children', async () => {
   const { workspace } = createTestWorkspace();
   const tools = createLocalTools({ workspace });
   try {
     const started = await callTool(tools, 'task_start', {
-      command: 'trap "" HUP; sleep 30 >/dev/null 2>&1 & echo orphan:$!', pty: true,
+      command: 'trap "" HUP; ' + startBackgroundSleep('orphan:', 'sleep 30 >/dev/null 2>&1'), pty: true,
     });
     const id = taskId(started.content);
     const waited = await callTool(tools, 'task_wait', { taskId: id, timeoutMs: 3000 });

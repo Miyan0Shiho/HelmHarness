@@ -230,6 +230,7 @@ async function exercise(packet: PublicSample, name: string, denyUpdate: boolean,
     const retries = view.runs.flatMap(r => r.tools).filter(t => t.isRetry).length;
     const state = view.runs.at(-1)!.status;
     const control = { status: state, complete, denyUpdate, fit, wire: usageControl, budgetInput, approvals, stages, duplicate, retries,
+      synthetic: !archive || name === 'discarded',
       expectedWrites: approvals.filter(a => a.decision === 'approve').length };
     const bundle = await host.service.exportTrace({ sessionId });
     saveTrace('handover-' + name, bundle, control);
@@ -247,6 +248,8 @@ try {
   const examples = [
     await exercise(short, 'approved', false),
     await exercise(short, 'denied', true),
+    // Preserve the former synthetic packet verbatim as a negative control.
+    await exercise(localSample('unverified-exchange'), 'discarded', true),
     ...(archive ? [await exercise(load('complete'), 'complete', false)] : []),
   ];
   if (process.argv.includes('--compare-receipts')) {

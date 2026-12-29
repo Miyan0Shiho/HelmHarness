@@ -1,18 +1,29 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import type { Provider, ToolCall } from '@helmharness/runtime';
 import { createApplication } from '../apps/server/src/application.ts';
+import { createShowcaseDirectory } from './demo-showcase-directory.ts';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const webRoot = join(projectRoot, 'apps', 'web');
-const showcaseRoot = join(projectRoot, 'output', 'demo-v2-showcase');
-const dataDir = join(showcaseRoot, 'data');
-const wsApp = join(showcaseRoot, 'showcase-app');
-const wsPaper = join(showcaseRoot, 'paper-revision');
+const goalObjective = '列出引擎层预算计算需要补充的边界测试';
+const goalRequest = `请提议一个持续目标，${goalObjective}。等我批准后最多自主推进 1 轮。`;
+
+// read_file returns a ToolResult with a one-line header before the selected text.
+const inspectEngine = String.raw`
+  async function read(path) {
+    const { content } = await tools.read_file({ path });
+    return content.slice(content.indexOf('\n') + 1);
+  }
+  const budget = await read('src/engine/budget.ts');
+  const router = await read('src/engine/router.ts');
+  const lines = text => text.split('\n').length - Number(text.endsWith('\n'));
+  return { budgetLines: lines(budget), routerLines: lines(router), hasGuard: budget.includes('Math.max(512') };
+`;
 
 // Tiny valid 160x96 PNG banner (generated procedurally without external deps via raw zlib)
 import { deflateSync } from 'node:zlib';
@@ -69,8 +80,7 @@ function makeSamplePng(width = 320, height = 180): Buffer {
   return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
 }
 
-function setupWorkspaces(): void {
-  rmSync(showcaseRoot, { recursive: true, force: true });
+function setupWorkspaces(wsApp: string, wsPaper: string): void {
   mkdirSync(join(wsApp, 'src', 'engine'), { recursive: true });
   mkdirSync(join(wsApp, 'docs'), { recursive: true });
   mkdirSync(join(wsApp, 'assets'), { recursive: true });
@@ -120,7 +130,7 @@ export function utilizationRatio(inputTokens: number, cfg: BudgetConfig): number
   writeFileSync(join(wsApp, 'src', 'engine', 'router.ts'), `export type RouteMode = 'standard' | 'review' | 'compaction';
 
 export function resolveToolWhitelist(mode: RouteMode): readonly string[] {
-  if (mode === 'review') return ['read_file', 'list_dir', 'grep_search', 'lsp_definition', 'lsp_references'];
+  if (mode === 'review') return ['read_file', 'list', 'grep', 'lsp_definition', 'lsp_references'];
   if (mode === 'compaction') return [];
   return ['*'];
 }
@@ -250,11 +260,12 @@ function makeShowcaseProvider(): Provider {
     id: 'helmharness-rich-showcase',
     async *stream(request, { signal }) {
       signal.throwIfAborted();
-      const last = request.messages.at(-1);
+      // Context hints can be appended after the current user or tool message.
+      const last = request.messages.findLast(m => m.role !== 'system');
 
       // Compaction summary prompt
       if (/compact|summary|摘要/i.test(request.instructions) && request.tools.length === 0) {
-        const summary = `### 会话上下文摘要（自动压缩）\n\n- **当前工作区**：\`showcase-app\`（核心模块 \`src/engine/budget.ts\`、\`src/engine/router.ts\`）\n- **已完成操作**：浏览目录结构、读取预算计算代码、验证了上下文预算公式并更新示例配置。\n- **约束保留**：仅在显式授权下修改工作区文件，保留未提交更改的 Checkpoint 快照。`;
+        const summary = '### 演示会话摘要\n\n本会话展示读取、代码编排、图片和审批操作。请从各步骤的工具返回和恢复点核对实际结果。';
         yield { type: 'content', delta: summary };
         yield {
           type: 'turn',
@@ -264,13 +275,21 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
-      // Long-horizon multi-round continuous work demo (6 sequential model rounds -> 14+ tool calls -> 1 Final Report)
-      const hasLongWorkPrompt = request.messages.some(
-        m => m.role === 'user' && typeof m.content === 'string' && (m.content.includes('__SEED_LONG_WORK__') || /长周期|长任务/i.test(m.content)),
-      );
-      if (hasLongWorkPrompt) {
-        const lastUserIdx = [...request.messages].map((m, i) => (m.role === 'user' ? i : -1)).filter(i => i >= 0).at(-1) ?? 0;
-        const sinceUser = request.messages.slice(lastUserIdx + 1);
+      const userIndex = request.messages.findLastIndex(m => m.role === 'user');
+      const userText = request.messages[userIndex]?.content ?? '';
+      const sinceUser = request.messages.slice(userIndex + 1);
+      if (sinceUser.some(m => m.role === 'tool' && m.isError && !m.toolCallId.startsWith('call_goal_'))) {
+        const content = '本轮有工具未能执行成功，演示已停止。请在工具记录中核对错误或拒绝原因。';
+        yield { type: 'content', delta: content };
+        yield {
+          type: 'turn',
+          message: { role: 'assistant', content, reasoning: '', toolCalls: [], finishReason: 'stop' },
+          usage: null,
+        };
+        return;
+      }
+
+      if (/__SEED_LONG_WORK__|长周期|长任务/.test(userText)) {
         const toolTurnsDone = sinceUser.filter(m => m.role === 'assistant' && m.toolCalls.length > 0).length;
 
         if (toolTurnsDone === 0) {
@@ -285,7 +304,7 @@ function makeShowcaseProvider(): Provider {
               content,
               reasoning,
               toolCalls: [
-                { id: `lw_dir_${randomUUID().slice(0, 6)}`, name: 'list_dir', argumentsJson: JSON.stringify({ path: '.' }) },
+                { id: `lw_dir_${randomUUID().slice(0, 6)}`, name: 'list', argumentsJson: JSON.stringify({ path: '.' }) },
                 { id: `lw_agents_${randomUUID().slice(0, 6)}`, name: 'read_file', argumentsJson: JSON.stringify({ path: 'AGENTS.md' }) },
                 { id: `lw_readme_${randomUUID().slice(0, 6)}`, name: 'read_file', argumentsJson: JSON.stringify({ path: 'README.md' }) },
               ],
@@ -318,7 +337,7 @@ function makeShowcaseProvider(): Provider {
           return;
         }
         if (toolTurnsDone === 2) {
-          const reasoning = '第 3 阶段：使用 grep_search 全局检索关键符号与导出接口，核对是否存在未收敛边界。';
+          const reasoning = '第 3 阶段：使用 grep 全局检索关键符号与导出接口，核对是否存在未收敛边界。';
           const content = '检索引擎层关键导出符号与调用点。';
           yield { type: 'reasoning', delta: reasoning };
           yield { type: 'content', delta: content };
@@ -329,9 +348,9 @@ function makeShowcaseProvider(): Provider {
               content,
               reasoning,
               toolCalls: [
-                { id: `lw_grep1_${randomUUID().slice(0, 6)}`, name: 'grep_search', argumentsJson: JSON.stringify({ pattern: 'utilizationRatio' }) },
-                { id: `lw_grep2_${randomUUID().slice(0, 6)}`, name: 'grep_search', argumentsJson: JSON.stringify({ pattern: 'resolveToolWhitelist' }) },
-                { id: `lw_dir2_${randomUUID().slice(0, 6)}`, name: 'list_dir', argumentsJson: JSON.stringify({ path: '.agents/skills' }) },
+                { id: `lw_grep1_${randomUUID().slice(0, 6)}`, name: 'grep', argumentsJson: JSON.stringify({ pattern: 'utilizationRatio' }) },
+                { id: `lw_grep2_${randomUUID().slice(0, 6)}`, name: 'grep', argumentsJson: JSON.stringify({ pattern: 'resolveToolWhitelist' }) },
+                { id: `lw_dir2_${randomUUID().slice(0, 6)}`, name: 'list', argumentsJson: JSON.stringify({ path: '.agents/skills' }) },
               ],
               finishReason: 'tool_calls',
             },
@@ -355,7 +374,7 @@ function makeShowcaseProvider(): Provider {
                   id: `lw_code_${randomUUID().slice(0, 6)}`,
                   name: 'run_code',
                   argumentsJson: JSON.stringify({
-                    code: `const b = await tools.read_file({ path: 'src/engine/budget.ts' });\nconst r = await tools.read_file({ path: 'src/engine/router.ts' });\nreturn { budgetLines: b.split('\\n').length, routerLines: r.split('\\n').length, hasGuard: b.includes('Math.max(512') };`,
+                    code: inspectEngine,
                   }),
                 },
                 { id: `lw_skill_${randomUUID().slice(0, 6)}`, name: 'read_file', argumentsJson: JSON.stringify({ path: '.agents/skills/code-audit/SKILL.md' }) },
@@ -383,7 +402,7 @@ function makeShowcaseProvider(): Provider {
                   name: 'write_file',
                   argumentsJson: JSON.stringify({
                     path: 'docs/continuous-audit-report.md',
-                    content: '# 工作区持续巡检报告\n\n- 模块覆盖：`src/engine/budget.ts`、`src/engine/router.ts`、`docs/architecture-notes.md`\n- 风险项：`utilizationRatio` 夹紧逻辑建议上移到展示层。\n- 结论：可安全发布。\n',
+                    content: '# 样例工作区巡检报告\n\n- 本例读取了预算与路由模块，并检索关键导出。\n- 建议复查 utilizationRatio 的夹紧逻辑对超限告警的影响。\n- 尚未验证发布条件。\n',
                   }),
                 },
               ],
@@ -394,20 +413,10 @@ function makeShowcaseProvider(): Provider {
           return;
         }
 
-        // Final Executive Report (toolCalls: [])
-        const finalReasoning = '5 轮连续巡检与报告落盘已全部完成，收口输出面向用户的最终汇报。';
-        const finalReport = `### 工作区全量巡检 · 最终汇报
-
-已完成对 \`showcase-app\` 核心模块、规范文档与技能配置的连续巡检，并将完整记录落盘至 \`docs/continuous-audit-report.md\`。
-
-#### 核心结论
-1. **预算安全余量（\`src/engine/budget.ts:8\`）**：\`availableInputTokens\` 已强制下限 \`512\`，但 \`utilizationRatio\` 在计算层做了 \`Math.min(1, ...)\` 夹紧，建议保留原始比值供超限告警使用，仅在进度条层夹紧。
-2. **模式白名单（\`src/engine/router.ts:3\`）**：\`review\` 只读白名单与 \`compaction\` 空工具集边界清晰，无写权限泄漏。
-3. **项目规范与技能（\`AGENTS.md\` / \`.agents/skills/code-audit/SKILL.md\`）**：已配置 3 项项目技能与 2 条 Hook 规则，协议设计参考 https://modelcontextprotocol.io/specification/2025-03-26/basic/transports 。
-
-#### 产物与回退
-- 已生成报告：\`docs/continuous-audit-report.md\`（若不需要该修改，直接点击下方 **回退** 即可一键撤销本轮写入）
-- 若需复查中间 12 步工具调用与思考轨迹，点击上方摘要行随时展开。`;
+        const finalReasoning = '核对本轮工具返回和报告写入记录。';
+        const finalReport = sinceUser.some(m => m.role === 'tool' && m.toolCallId.startsWith('lw_write_') && !m.isError)
+          ? '报告已写入 `docs/continuous-audit-report.md`。可展开工具记录检查各步结果，在恢复点中核对文件变更。'
+          : '未确认报告写入。请检查工具记录和工作区文件。';
         yield { type: 'reasoning', delta: finalReasoning };
         yield { type: 'content', delta: finalReport };
         yield {
@@ -420,6 +429,18 @@ function makeShowcaseProvider(): Provider {
 
       // Tool result follow-up
       if (last?.role === 'tool') {
+        if (last.toolCallId.startsWith('call_goal_')) {
+          const content = last.isError
+            ? '本次持续目标提案未成功执行。拒绝提案不会启动自主推进。'
+            : '创建工具已返回结果，请在持续目标面板核对实际状态和已用轮次。';
+          yield { type: 'content', delta: content };
+          yield {
+            type: 'turn',
+            message: { role: 'assistant', content, reasoning: '', toolCalls: [], finishReason: 'stop' },
+            usage: null,
+          };
+          return;
+        }
         const isImg = last.contentBlocks?.some(b => b.type === 'image');
         const isAskResult = (() => {
           try {
@@ -447,14 +468,10 @@ function makeShowcaseProvider(): Provider {
           };
           return;
         }
-        const reasoning = last.isError
-          ? '工具返回了错误结果，如实向用户报告错误细节与可行排查方案，不掩盖失败。'
-          : '已收到真实工具执行结果，将其整理成清晰的 Markdown 结论返回。';
-        const content = last.isError
-          ? `工具执行未通过，后端返回如下信息：\n\n\`\`\`text\n${last.content}\n\`\`\`\n\n你可以检查路径权限或调整参数后重试。`
-          : isImg
-            ? `已读取图片并展示在上方工具时间线中（点击缩略图可打开灯箱放大查看）。\n\n- 来源：\`assets/benchmark-chart.png\`\n- 图表展示了 4 组基准对照柱状趋势。`
-            : `工具执行已完成。关键观察如下：\n\n| 检查项 | 状态 | 说明 |\n| :--- | :--- | :--- |\n| 工具返回 | ✅ 成功 | 已持久化至 SQLite 历史与右侧观测面板 |\n| 文件恢复点 | ✅ 已追踪 | 如涉及写入，可在右侧「恢复点」查看 Diff 与安全回滚 |\n\n你可以继续输入需求，或输入 \`审批\` / \`代码编排\` / \`读图\` / \`慢任务\` 体验更多场景。`;
+        const reasoning = '根据本轮工具记录说明执行结果。';
+        const content = isImg
+          ? '已读取 `assets/benchmark-chart.png`。可在工具记录中查看图片。'
+          : '本轮工具已返回结果。请展开工具记录核对内容，涉及文件写入时可在恢复点中核对变更。';
 
         yield { type: 'reasoning', delta: reasoning };
         for (const chunk of content.match(/[\s\S]{1,24}/g) ?? []) {
@@ -491,13 +508,13 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
-      if (text.includes('__SEED_CODEMODE__') || /代码编排|\bCODE\b/i.test(text)) {
+      if (text.includes('__SEED_CODEMODE__') || /^(代码编排|CODE)$/i.test(text.trim())) {
         const reasoning = '使用 run_code（QuickJS 沙箱）在一次工具调用中编排多个子工具读取并统计代码行数，大幅减少往返上下文开销。';
         toolCalls.push({
           id: `call_code_${randomUUID().slice(0, 6)}`,
           name: 'run_code',
           argumentsJson: JSON.stringify({
-            code: `const b = await tools.read_file({ path: 'src/engine/budget.ts' });\nconst r = await tools.read_file({ path: 'src/engine/router.ts' });\nreturn { budgetLines: b.split('\\n').length, routerLines: r.split('\\n').length };`,
+            code: inspectEngine,
           }),
         });
         const content = '正在通过 `run_code` 编排子工具批量分析 `src/engine/` 下的源文件（下方工具时间线可展开二级子调用分支）。';
@@ -511,7 +528,7 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
-      if (text.includes('__SEED_ASK_USER__') || /询问|提问|\bASK\b/i.test(text)) {
+      if (text.includes('__SEED_ASK_USER__') || /^(询问|提问|ASK)$/i.test(text.trim())) {
         const reasoning = '该需求涉及 3 个关键设计决策，一次性通过 ask_user 同时向用户提出，避免反复多轮追问。';
         toolCalls.push({
           id: `call_ask_${randomUUID().slice(0, 6)}`,
@@ -564,7 +581,7 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
-      if (text.includes('__SEED_APPROVAL__') || /审批|^WRITE /i.test(text)) {
+      if (text.includes('__SEED_APPROVAL__') || /^(审批$|WRITE )/i.test(text.trim())) {
         const reasoning = '写入工作区文件属于有副作用操作，发起 write_file 工具调用并交由底部停靠审批条等待用户显式确认。';
         toolCalls.push({
           id: `call_write_${randomUUID().slice(0, 6)}`,
@@ -585,7 +602,7 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
-      if (text.includes('__SEED_IMAGE__') || /读图|\bIMAGE\b/i.test(text)) {
+      if (text.includes('__SEED_IMAGE__') || /^(读图|IMAGE)$/i.test(text.trim())) {
         const reasoning = '调用 read_image 读取工作区内的基准图表 PNG，验证富媒体图片块渲染与灯箱查看。';
         toolCalls.push({
           id: `call_img_${randomUUID().slice(0, 6)}`,
@@ -603,7 +620,7 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
-      if (/报错|\bERROR\b/i.test(text)) {
+      if (/^(报错|ERROR)$/i.test(text.trim())) {
         const reasoning = '刻意读取一个不存在的文件路径以演示工具错误态（红色节点与结构化错误信息）。';
         toolCalls.push({
           id: `call_err_${randomUUID().slice(0, 6)}`,
@@ -621,7 +638,7 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
-      if (/慢任务|\bSLOW\b/i.test(text)) {
+      if (/^(慢任务|SLOW)$/i.test(text.trim())) {
         const reasoning = '模拟耗时较长的多阶段分析任务，期间输入框自动切入 Steer 引导模式，右侧出现红色停止按钮。';
         yield { type: 'reasoning', delta: reasoning };
         const steps = [
@@ -648,17 +665,18 @@ function makeShowcaseProvider(): Provider {
         return;
       }
 
-      if (text.includes('__SEED_GOAL__')) {
-        const reasoning = '用户要求持续推进重构目标，调用 create_goal 建立持久化目标以便在顶栏展示进度胶囊。';
+      if (last?.role === 'user' && !last.origin && text === goalRequest) {
+        const reasoning = '先提交目标和轮次上限供用户审批。';
         toolCalls.push({
           id: `call_goal_${randomUUID().slice(0, 6)}`,
           name: 'create_goal',
           argumentsJson: JSON.stringify({
-            objective: '完成引擎层边界测试补齐并验证 100% 预算安全余量',
-            maxRounds: 12,
+            objective: goalObjective,
+            userRequest: goalRequest,
+            maxRounds: 1,
           }),
         });
-        const content = '已为你建立持续目标，顶栏会出现「持续目标」进度胶囊，点击即可暂停、恢复、调整轮次上限或查看证据。';
+        const content = '持续目标尚未创建。请在审批卡中核对目标和上限。允许后最多自主推进 1 轮，拒绝则不创建。';
         yield { type: 'reasoning', delta: reasoning };
         yield { type: 'content', delta: content };
         yield {
@@ -741,7 +759,7 @@ async function waitIdle(address: string, headers: Record<string, string>, sessio
   }
 }
 
-async function seedShowcase(address: string): Promise<void> {
+async function seedShowcase(address: string, wsApp: string, wsPaper: string): Promise<void> {
   const host = new URL(address).host;
   const headers = { host, 'content-type': 'application/json' };
   const getHeaders = { host };
@@ -859,15 +877,16 @@ async function seedShowcase(address: string): Promise<void> {
     await delay(40);
   }
 
-  // 5. Session 3: Persistent Goal Session (paused so user can inspect/resume/adjust budget)
-  const s3 = (await post('/api/sessions', { cwd: wsApp, title: '③ 持续目标（Goal）进度与预算控制' })) as { sessionId: string };
-  await post(`/api/sessions/${s3.sessionId}/messages`, { requestId: randomUUID(), text: '建立持续推进目标 __SEED_GOAL__' });
-  await waitIdle(address, getHeaders, s3.sessionId);
-  const goalView = (await (await fetch(`${address}/api/sessions/${s3.sessionId}/goal`, { headers: getHeaders })).json()) as {
-    goal: { goalId: string } | null;
-  };
-  if (goalView.goal) {
-    await post(`/api/sessions/${s3.sessionId}/goal/control`, { action: 'pause', goalId: goalView.goal.goalId });
+  // 5. Leave the goal proposal for the user. Seeding must never arm autonomous work.
+  const s3 = (await post('/api/sessions', { cwd: wsApp, title: '③ 持续目标提案与轮次审批' })) as { sessionId: string };
+  await post(`/api/sessions/${s3.sessionId}/messages`, { requestId: randomUUID(), text: goalRequest });
+  for (let i = 0; ; i += 1) {
+    const view = await (await fetch(`${address}/api/sessions/${s3.sessionId}`, { headers: getHeaders })).json() as {
+      approvals: { toolName: string }[];
+    };
+    if (view.approvals.some(a => a.toolName === 'create_goal')) break;
+    if (i >= 120) throw new Error('Showcase goal proposal did not reach approval.');
+    await delay(40);
   }
 
   // 6. Session 4: Read-only Code Review Session
@@ -944,17 +963,21 @@ async function seedShowcase(address: string): Promise<void> {
 }
 
 async function main() {
-  setupWorkspaces();
+  const showcaseRoot = createShowcaseDirectory(join(projectRoot, 'output'));
+  console.log(`本次演示的工作区和会话数据保存在 ${showcaseRoot}`);
+  const wsApp = join(showcaseRoot, 'showcase-app');
+  const wsPaper = join(showcaseRoot, 'paper-revision');
+  setupWorkspaces(wsApp, wsPaper);
   const port = Number(process.env.HELMHARNESS_PORT ?? 4319);
   const app = await createApplication({
-    dataDir,
+    dataDir: join(showcaseRoot, 'data'),
     workspace: wsApp,
     webRoot,
     demo: true,
     providerFactory: () => makeShowcaseProvider(),
   });
   const url = await app.listen(port);
-  await seedShowcase(url);
+  await seedShowcase(url, wsApp, wsPaper);
   console.log(`HelmHarness v0.5.0 Interactive Showcase ready at: ${url}`);
   console.log('Seeded 8 sessions across 2 workspaces, MCP servers, Skills/AGENTS, Hooks, Shadow-Git Checkpoints, Artifacts & Memory.');
   const stop = async () => {

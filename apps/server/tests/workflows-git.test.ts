@@ -40,6 +40,84 @@ test('managed worktree starts from resolved commit and preserves dirty source; r
   assert.equal(git(cwd, 'rev-parse', created.branch), base);
 });
 
+test('normal removal keeps ignored files and a switched checkout, including after manager restart', async () => {
+  const cwd = repository();
+  writeFileSync(join(cwd, '.gitignore'), '.cache/\n');
+  git(cwd, 'add', '.'); git(cwd, 'commit', '-m', 'local data');
+  const manager = new ManagedWorktrees({ root: join(directory(), 'managed') });
+  const wt = await manager.create({ cwd });
+  const file = join(wt.path, '.cache', 'private.txt');
+  mkdirSync(join(wt.path, '.cache'));
+  writeFileSync(file, 'user-owned');
+  const restarted = new ManagedWorktrees({ root: manager.root });
+  assert.equal((await restarted.status(wt.id)).dirty, true);
+  await assert.rejects(restarted.remove(wt.id), { code: 'WORKTREE_DIRTY' });
+  assert.equal(readFileSync(file, 'utf8'), 'user-owned');
+  rmSync(join(wt.path, '.cache'), { recursive: true });
+  git(wt.path, 'switch', '-q', '-c', 'my-project');
+  await assert.rejects(restarted.remove(wt.id), { code: 'WORKTREE_CHANGED' });
+  assert.equal(git(wt.path, 'branch', '--show-current'), 'my-project');
+  git(wt.path, 'switch', '-q', wt.branch);
+  git(wt.path, 'update-index', '--assume-unchanged', '--', 'file.txt');
+  writeFileSync(join(wt.path, 'file.txt'), 'local edit hidden from status\n');
+  assert.equal(git(wt.path, 'status', '--porcelain'), '');
+  await assert.rejects(restarted.remove(wt.id), { code: 'WORKTREE_DIRTY' });
+  assert.equal(readFileSync(join(wt.path, 'file.txt'), 'utf8'), 'local edit hidden from status\n');
+  git(wt.path, 'update-index', '--no-assume-unchanged', '--', 'file.txt');
+  writeFileSync(join(wt.path, 'file.txt'), 'one\n');
+  await restarted.remove(wt.id);
+  assert.equal(existsSync(wt.path), false);
+});
+
+test('missing managed checkout cleanup leaves unrelated stale worktree registrations intact', async () => {
+  const cwd = repository();
+  const manager = new ManagedWorktrees({ root: join(directory(), 'managed') });
+  const wt = await manager.create({ cwd });
+  const other = join(directory(), 'user-checkout');
+  git(cwd, 'worktree', 'add', '-q', '-b', 'stale-user', '--', other, 'HEAD');
+  git(cwd, 'config', 'gc.worktreePruneExpire', 'now');
+  rmSync(other, { recursive: true });
+  rmSync(wt.path, { recursive: true });
+  await manager.remove(wt.id);
+  assert.deepEqual(await manager.list(), []);
+  const registered = git(cwd, 'worktree', 'list', '--porcelain');
+  assert.match(registered, /branch refs\/heads\/stale-user/u);
+  assert.ok(!registered.includes('branch refs/heads/' + wt.branch));
+});
+
+test('mismatched managed manifest is rejected before git inspection or cleanup', async () => {
+  const cwd = repository();
+  const manager = new ManagedWorktrees({ root: join(directory(), 'managed') });
+  const wt = await manager.create({ cwd });
+  const manifest = join(manager.root, 'worktrees.json');
+  writeFileSync(manifest, JSON.stringify([{ ...wt, path: cwd }]));
+  await assert.rejects(manager.status(wt.id), { code: 'WORKTREE_METADATA_INVALID' });
+  await assert.rejects(manager.diff(wt.id), { code: 'WORKTREE_METADATA_INVALID' });
+  await assert.rejects(manager.remove(wt.id, { force: true }), { code: 'WORKTREE_METADATA_INVALID' });
+  assert.equal(readFileSync(join(cwd, 'file.txt'), 'utf8'), 'one\n');
+  writeFileSync(manifest, JSON.stringify([{ ...wt, branch: 'main' }]));
+  await assert.rejects(manager.list(), { code: 'WORKTREE_METADATA_INVALID' });
+  assert.equal(existsSync(wt.path), true);
+});
+
+test('a second isolated fork follows its parent commit and survives its checkout removal', async () => {
+  const cwd = repository();
+  const manager = new ManagedWorktrees({ root: join(directory(), 'managed') });
+  const parent = await manager.create({ cwd });
+  writeFileSync(join(parent.path, 'file.txt'), 'parent revision\n');
+  git(parent.path, 'add', '.'); git(parent.path, 'commit', '-m', 'change');
+  const child = await manager.create({ cwd: parent.path });
+  assert.equal(child.baseCommit, git(parent.path, 'rev-parse', 'HEAD'));
+  assert.equal(child.repositoryRoot, parent.repositoryRoot);
+  const statuses = await manager.statuses();
+  assert.deepEqual(statuses.map(entry => entry.record.id), [parent.id, child.id]);
+  assert.equal(statuses[0]?.ahead, 1);
+  await manager.remove(parent.id);
+  assert.equal(readFileSync(join(child.path, 'file.txt'), 'utf8'), 'parent revision\n');
+  await manager.remove(child.id);
+  assert.deepEqual(await manager.list(), []);
+});
+
 test('worktree rejects non-Git, invalid refs and path-shaped names without creating checkout', async () => {
   const manager = new ManagedWorktrees({ root: join(directory(), 'worktrees') });
   await assert.rejects(manager.create({ cwd: directory() }), /not a Git/u);
@@ -63,7 +141,14 @@ test('worktree checkout suppresses repository hooks and custom smudge process', 
   const created = await manager.create({ cwd });
   assert.equal(existsSync(marker), false);
   assert.equal(readFileSync(join(created.path, 'file.txt'), 'utf8'), 'one\n');
+  git(cwd, 'config', 'filter.probe.clean', 'touch "' + marker + '"; cat');
+  writeFileSync(join(created.path, 'file.txt'), 'updated\n');
+  assert.equal((await manager.status(created.id)).dirty, true);
+  assert.match((await manager.diff(created.id)).diff, /\+updated/u);
+  assert.equal(existsSync(marker), false);
+  writeFileSync(join(created.path, 'file.txt'), 'one\n');
   await manager.remove(created.id);
+  assert.equal(existsSync(marker), false);
 });
 
 test('review supports uncommitted, commit including root, and merge-base targets without modifying repository', async () => {

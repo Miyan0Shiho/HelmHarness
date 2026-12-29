@@ -86,6 +86,141 @@ const conversation: HistoryMessage[] = [
 ];
 
 describe('context compaction', () => {
+  it('fails closed before the hook or model if a manual reservation is not acknowledged', async () => {
+    const store = Object.assign(new MemoryStore(), {
+      async reserveCompaction() { throw new Error('no durable acknowledgement'); },
+    });
+    store.seed('s', conversation);
+    const provider = new ScriptedProvider();
+    let hooks = 0;
+    const runtime = createRuntime({
+      store, provider, tools: new ScriptedTools(), config: { compaction: SMALL_COMPACTION },
+      hooks: { async beforeCompact() { hooks++; return { decision: 'allow' }; } },
+    });
+    cleanups.push(() => runtime.close());
+    await expect(runtime.compact({ sessionId: 's', requestId: 'lost' })).rejects.toMatchObject({ code: 'STORE_FAILURE' });
+    expect(hooks).toBe(0);
+    expect(provider.requests).toHaveLength(0);
+    expect(store.events).toHaveLength(0);
+  });
+
+  it.each(['before', 'after', 'cancel', 'conflict', 'unavailable', 'skip'] as const)(
+    'does not contradict a terminal compaction journal entry after a lost acknowledgement (%s)', async mode => {
+      const { store, runtime, provider } = setup();
+      if (mode !== 'skip') store.seed('s', conversation);
+      provider.enqueueEvents(textEvents('BLUE-WHALE'));
+      const append = store.appendEvent.bind(store);
+      store.appendEvent = async event => {
+        if (event.type === 'compaction.skipped' && mode === 'skip') {
+          await append(event);
+          throw new Error('skip acknowledgement lost');
+        }
+        if (event.type !== 'compaction.completed') return append(event);
+        if (mode === 'before') throw new Error('checkpoint was not committed');
+        await append(mode === 'conflict' ? { ...event, checkpoint: { ...event.checkpoint, summary: 'other' } } : event);
+        if (mode === 'cancel') void runtime.cancelCompaction(event.compactionId);
+        if (mode === 'unavailable') store.loadSession = async () => { throw new Error('readback unavailable'); };
+        throw new Error('checkpoint acknowledgement lost');
+      };
+      const result = await (await runtime.compact({ sessionId: 's', requestId: 'c' })).done;
+      if (mode === 'after' || mode === 'cancel') {
+        expect(result).toMatchObject({ status: 'compacted', checkpoint: { summary: 'BLUE-WHALE' } });
+        expect(result.status === 'compacted' && result.checkpoint).toEqual(store.checkpointOf('s'));
+      } else {
+        expect(result).toMatchObject({ status: 'failed', error: { code: 'STORE_FAILURE' } });
+      }
+      expect(store.eventsOfType('compaction.cancelled')).toHaveLength(0);
+      expect(store.eventsOfType('compaction.failed')).toHaveLength(mode === 'before' ? 1 : 0);
+      expect(store.eventsOfType('compaction.skipped')).toHaveLength(mode === 'skip' ? 1 : 0);
+      expect(store.eventsOfType('compaction.completed')).toHaveLength(mode === 'skip' || mode === 'before' ? 0 : 1);
+      expect(provider.requests).toHaveLength(mode === 'skip' ? 0 : 1);
+    });
+
+  it.each(['before', 'after', 'hook', 'subscriber'] as const)(
+    'uses the durable summary for the next answer without ever resending the cut (%s)', async mode => {
+      const store = new MemoryStore();
+      store.seed('s', [{ role: 'user', content: 'old message '.repeat(240) },
+        { role: 'assistant', content: 'old answer', reasoning: '', toolCalls: [], finishReason: 'stop' }]);
+      const provider = new ScriptedProvider();
+      provider.onRequest = request => provider.enqueueEvents(textEvents(request.instructions === 'summarize' ? 'verified' : 'done'));
+      const append = store.appendEvent.bind(store);
+      store.appendEvent = async event => {
+        if (event.type === 'compaction.completed' && (mode === 'before' || mode === 'after')) {
+          if (mode === 'after') await append(event);
+          throw new Error('checkpoint unavailable');
+        }
+        return append(event);
+      };
+      let gaps = 0;
+      let post = 0;
+      const runtime = createRuntime({
+        store, provider, tools: new ScriptedTools(),
+        config: { systemPrompt: 'answer', contextWindowTokens: 512, reservedOutputTokens: 64, contextSafetyMarginTokens: 16,
+          compaction: { ...SMALL_COMPACTION, summaryInstructions: 'summarize' } },
+        diagnostics: { record(_, kind) { if (kind === 'capture.gap') gaps++; } },
+        hooks: { async afterCompact({ checkpoint }) {
+          post++;
+          if (mode === 'hook' && checkpoint) Object.assign(checkpoint, { summary: 'untrusted', cutIndex: 0 });
+        } },
+      });
+      cleanups.push(() => runtime.close());
+      runtime.subscribe(({ event }) => {
+        if (mode === 'subscriber' && event.type === 'compaction.completed') {
+          Object.assign(event.checkpoint, { summary: 'untrusted', cutIndex: 0 });
+        }
+      });
+      const result = await (await runtime.submit({ sessionId: 's', requestId: 'r', text: 'continue' })).done;
+      const answers = provider.requests.filter(r => r.instructions === 'answer');
+      expect(store.eventsOfType('compaction.started')).toHaveLength(1);
+      if (mode === 'before') {
+        expect(result).toMatchObject({ status: 'failed', error: { code: 'STORE_FAILURE' } });
+        expect(answers).toEqual([]);
+        expect(post).toBe(0);
+        expect(store.checkpointOf('s')).toBeNull();
+        expect(store.eventsOfType('compaction.failed')).toHaveLength(1);
+      } else {
+        expect(result.status).toBe('completed');
+        expect(answers).toHaveLength(1);
+        expect(answers[0]?.messages[0]?.content).toContain('verified');
+        expect(JSON.stringify(answers)).not.toContain('old message');
+        expect(post).toBe(1);
+        expect(store.checkpointOf('s')?.summary).toBe('verified');
+        expect(store.eventsOfType('compaction.completed')).toHaveLength(1);
+      }
+      expect(gaps).toBe(mode === 'before' || mode === 'after' ? 1 : 0);
+    });
+
+  it('ignores a non-adjacent usage conflict when calibrating the next prompt', async () => {
+    const { runtime, provider } = setup({ systemPrompt: 's', contextWindowTokens: 1000, reservedOutputTokens: 260,
+      contextSafetyMarginTokens: 40, calibrateInputTokens: true,
+      compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 1 } });
+    const usage = { promptTokens: 640, completionTokens: 5, totalTokens: 645 };
+    provider.enqueueEvents([
+      { type: 'usage', usage: { ...usage, cachedPromptTokens: 10 } },
+      { type: 'usage', usage },
+      { type: 'usage', usage: { ...usage, cachedPromptTokens: 20 } },
+      ...textEvents('done'),
+    ]);
+    provider.enqueueEvents(textEvents('end'));
+    for (const [requestId, text] of [['a', 'A'.repeat(1600)], ['b', 'B'.repeat(360)]] as const) {
+      const result = await (await runtime.submit({ sessionId: 'cal', requestId, text })).done;
+      expect(result.status).toBe('completed');
+    }
+    expect(provider.requests).toHaveLength(2);
+    expect(provider.requests.at(-1)?.messages.at(-1)?.content).toBe('B'.repeat(360));
+  });
+
+  it('rejects a summary with trailing provider output after the terminal turn', async () => {
+    const { runtime, provider, store } = setup();
+    store.seed('s', conversation);
+    provider.enqueueEvents([...textEvents('BLUE-WHALE'), { type: 'content', delta: 'late' }]);
+    const result = await (await runtime.compact({ sessionId: 's', requestId: 'c' })).done;
+    expect(result).toMatchObject({ status: 'failed', error: { code: 'provider_protocol' } });
+    expect(store.checkpointOf('s')).toBeNull();
+    expect(store.eventsOfType('compaction.completed')).toHaveLength(0);
+    expect(provider.requests).toHaveLength(1);
+  });
+
   it.each([true, false])('applies measured pressure before sending the second request (calibration %s)', async enabled => {
     const { runtime, provider } = setup({ systemPrompt: 's', contextWindowTokens: 1000, reservedOutputTokens: 260,
       contextSafetyMarginTokens: 40, calibrateInputTokens: enabled,

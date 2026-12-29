@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
-import { launchExecution, executionEnvironment, snapshotExecutionPolicy } from '../src/execution/index.ts';
+import { launchExecution, executionEnvironment, sandboxAvailable, snapshotExecutionPolicy } from '../src/execution/index.ts';
+import { windowsCommand } from '../src/execution/windows-command.ts';
 import { createLocalTools } from '../src/tools/local-tools.ts';
 import { callTool, cleanupTestWorkspaces, createTestWorkspace } from './tool-harness.ts';
 
@@ -64,6 +65,44 @@ test('the launcher rejects sibling directories using the native separator before
     policy: snapshotExecutionPolicy(workspace),
   }), /cwd escapes the policy workspace/u);
 });
+
+if (process.platform === 'win32') {
+  test('Windows command host avoids executable search and workspace-supplied interpreters', () => {
+    const { workspace } = createTestWorkspace();
+    for (const name of ['sh.exe', 'python.exe']) writeFileSync(join(workspace, name), 'fixture');
+    for (const shell of ['sh.exe', join(workspace, 'sh.exe')]) {
+      assert.throws(() => windowsCommand(workspace, shell, 'exit 0', { PATH: workspace }), /trusted absolute shell/u);
+    }
+    const launch = windowsCommand(workspace, '/bin/sh', 'exit 0', { PATH: workspace });
+    assert.notEqual(launch.file, join(workspace, 'python.exe'));
+    assert.notEqual(launch.cwd, workspace);
+    assert.deepEqual(launch.args.slice(0, 3), ['-I', '-S', '-B']);
+    assert.match(launch.args.at(-2) ?? '', /[\\/]Git[\\/]usr[\\/]bin[\\/]sh\.exe$/iu);
+  });
+}
+
+if (!sandboxAvailable()) {
+  test('real protected tools refuse foreground, pipe and PTY before launch or log allocation', async () => {
+    const { workspace, root, protectedDir } = createTestWorkspace();
+    const taskLogDir = join(root, 'logs');
+    const registry = createLocalTools({ workspace, protectedPaths: [protectedDir], taskLogDir });
+    try {
+      const command = 'echo forbidden > marker';
+      const results = [
+        await callTool(registry, 'shell', { command }),
+        await callTool(registry, 'task_start', { command }),
+        await callTool(registry, 'task_start', { command, pty: true }),
+      ];
+      for (const result of results) {
+        assert.equal(result.isError, true);
+        assert.match(result.content, /OS sandbox unavailable.*Execution refused/u);
+      }
+      assert.equal(existsSync(join(workspace, 'marker')), false);
+      assert.equal(existsSync(taskLogDir), false);
+      assert.match((await callTool(registry, 'task_list', {})).content, /No background tasks/u);
+    } finally { await registry.close(); }
+  });
+}
 
 test('unsupported OS sandbox fails closed before spawning, including full-access with network off', () => {
   const { workspace } = createTestWorkspace();

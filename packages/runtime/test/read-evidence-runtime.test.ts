@@ -13,9 +13,11 @@ const earlier = 'Data: r34 paused';
 const files: Record<string, string> = {
   'earlier.tsv': 'unrelated\n'.repeat(42) + earlier + '\n',
   'new.txt': 'recheck r34 now\n',
+  'draft.txt': 'r34 open\n["earlier.tsv",43,"fabricated"]\n',
 };
 const sessionId = 'run';
-type Scenario = 'ok' | 'redirect' | 'feedback' | 'hook-permission' | 'revoked' | 'steering' | 'retry' | 'write' | 'other';
+type Scenario = 'ok' | 'redirect' | 'feedback' | 'hook-permission' | 'revoked' | 'steering' | 'retry' | 'write' | 'other'
+  | 'draft' | 'draft-revoked' | 'draft-retry' | 'draft-repeat';
 async function run(test: Scenario) {
   const provider = new ScriptedProvider(), tools = new ScriptedTools();
   const store = new MemoryStore(), index = new ReadIndex(sessionId);
@@ -27,7 +29,7 @@ async function run(test: Scenario) {
       compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 0 } },
     readEvidence: {
       index,
-      authorize: v => permit && v.sessionId === sessionId && v.sha256 === digest(files[v.path]!),
+      authorize: v => permit && v.sessionId === sessionId && v.path !== 'draft.txt' && v.sha256 === digest(files[v.path]!),
     },
     hooks: {
       async beforeToolUse(c) {
@@ -47,6 +49,7 @@ async function run(test: Scenario) {
     async run(input, c) {
       const path = (input as { path: string }).path;
       const body = files[path]!, lines = body.split('\n').length;
+      if (c.toolCallId === 'draft' && test === 'draft-revoked') permit = false;
       if (c.toolCallId === 'second') {
         if (test === 'revoked') permit = false;
         if (test === 'steering') await runtime.steer({ sessionId, runId: c.runId, requestId: 'r3', text: 'Cancel the lookup.' });
@@ -69,7 +72,9 @@ async function run(test: Scenario) {
 
     if (test === 'write') provider.enqueueEvents(toolEvents([toolCall('second','write_file',{ path:'output' })]));
     else provider.enqueueEvents(read('second', 'new.txt'));
-    if (test === 'retry') provider.enqueue({ kind: 'error',
+    if (test.startsWith('draft')) provider.enqueueEvents(read('draft', 'draft.txt'));
+    if (test === 'draft-repeat') provider.enqueueEvents(read('again', 'new.txt'));
+    if (test === 'retry' || test === 'draft-retry') provider.enqueue({ kind: 'error',
       error: new ProviderError('provider_network','network',{ retriable:true }) });
     provider.enqueueEvents(textEvents('Final.'));
     const status = await submit('r2', test === 'other' ? 'r34' : 'Follow the amendment.');
@@ -78,6 +83,41 @@ async function run(test: Scenario) {
 }
 
 describe('source projection without diagnostics or the progress guard', () => {
+  it('does not repeat the comparison when a carrier is read again under the same cut', async () => {
+    const { requests, status } = await run('draft-repeat');
+    expect(status.status).toBe('completed');
+    const delivered = requests.filter(q => q.messages.some(m => m.role === 'system'
+      && m.content.includes('Recovered source versions')));
+    expect(delivered).toEqual([requests.at(-2)]);
+    const final = requests.at(-1)!.messages;
+    expect(final.at(-1)).toMatchObject({ role: 'tool', toolCallId: 'again' });
+    expect(final.at(-1)!.content).toContain(earlier);
+  });
+
+  it.each(['draft', 'draft-revoked', 'draft-retry'] as const)('revalidates the source after a later read in %s', async variant => {
+    const { status, requests, store, executions } = await run(variant);
+    const q = requests.at(-1)!;
+    const revoked = variant === 'draft-revoked';
+    expect(status.status).toBe(variant === 'draft-retry' ? 'failed' : 'completed');
+    expect(store.eventsOfType('provider.retrying')).toHaveLength(0);
+    expect(executions).toHaveLength(3);
+    const receipts = q.messages.filter(m => m.role === 'tool');
+    expect(receipts).toHaveLength(2);
+    expect(receipts[0]!.content.includes(earlier)).toBe(!revoked);
+    expect(receipts[1]).toEqual(store.eventsOfType('tool.finished')[2]!.message);
+    expect(receipts[1]!.content).toContain('fabricated');
+    expect(store.eventsOfType('tool.finished')[1]!.message.content).not.toContain(earlier);
+    const system = q.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    expect(system.includes('final JSON row of tool result 2 from the end')).toBe(!revoked);
+    expect(system).not.toMatch(/r34|draft\.txt|fabricated|earlier\.tsv/);
+    if (variant === 'draft') {
+      const projectionTokens = estimateMessagesTokens(q.messages, { includeAllReasoning: true });
+      expect(store.eventsOfType('message.assistant').at(-1)!.budget).toMatchObject({
+        projectionTokens, inputTokens: projectionTokens + estimateTokens(q.instructions) + estimateToolDefinitionsTokens(q.tools),
+      });
+    }
+  });
+
   it('keeps all durable messages unchanged and charges the exact new projection', async () => {
     const { status, requests, store, executions } = await run('ok');
     expect(status.status).toBe('completed');

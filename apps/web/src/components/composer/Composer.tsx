@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   Square,
@@ -20,7 +20,6 @@ import {
 import { clsx } from 'clsx';
 import * as Popover from '@radix-ui/react-popover';
 import {
-  deleteSessionFile,
   fetchSessionInstructions,
   searchWorkspaceFiles,
   sessionFileContentUrl,
@@ -32,12 +31,16 @@ import type {
   PermissionMode,
   ReasoningEffort,
   SessionActivity,
-  SessionFileRecord,
   WorkflowView,
 } from '../../api/types.ts';
-import { useSessionsStore } from '../../stores/sessions-store.ts';
+import { EMPTY_DRAFT, useComposerDrafts } from '../../stores/composer-drafts.ts';
+import { useSessionsStore, watchSelection } from '../../stores/sessions-store.ts';
+import {
+  acknowledgeAction, checkPendingCorrection, UnconfirmedAction, useCompactionPending, useUnresolvedAction,
+} from '../../stores/action-request.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
+import { inputUsagePercent } from '../../lib/context-budget.ts';
 import {
   fileToBase64,
   formatBytes,
@@ -55,6 +58,8 @@ import {
   type SlashTriggerState,
 } from '../../lib/fuzzy-skills.ts';
 import { Button, HelmMark } from '../ui/primitives.tsx';
+import { PermissionRulesDialog } from './PermissionRulesDialog.tsx';
+import { commandRestriction } from '../../lib/command-sandbox.ts';
 import { FileTypeIcon } from '../ui/InlineRefChip.tsx';
 import {
   getActiveCaretText,
@@ -89,10 +94,10 @@ const EFFORT_ITEMS: readonly { readonly id: ReasoningEffort; readonly label: str
 ];
 
 const PERMISSION_MODES: readonly { readonly id: PermissionMode; readonly label: string; readonly shortLabel: string; readonly desc: string }[] = [
-  { id: 'plan', label: '只读规划', shortLabel: '规划', desc: '仅允许读取与检索，禁止修改文件或运行危险命令' },
-  { id: 'ask', label: '逐项确认', shortLabel: '确认', desc: '只读操作自动放行，修改和命令需您审批' },
-  { id: 'auto-edit', label: '自动编辑', shortLabel: '自动改', desc: '文件读写自动放行，Shell 与外部操作仍需确认' },
-  { id: 'sandbox-auto', label: '沙箱全自动', shortLabel: '全自动', desc: '沙箱内自动放行常规操作，高危命令仍强制拦截' },
+  { id: 'plan', label: '只读规划', shortLabel: '规划', desc: '允许只读操作，禁止修改文件' },
+  { id: 'ask', label: '逐项确认', shortLabel: '确认', desc: '修改文件等操作默认需审批，已授权规则仍生效' },
+  { id: 'auto-edit', label: '自动编辑', shortLabel: '自动改', desc: '自动允许工作区编辑和部分只读操作' },
+  { id: 'sandbox-auto', label: '沙箱全自动', shortLabel: '全自动', desc: '自动允许常规命令、工作区编辑和浏览器操作，部分高风险命令仍需确认' },
 ];
 
 const SOURCE_FILTERS: readonly { readonly id: SkillSourceFilter; readonly label: string }[] = [
@@ -131,10 +136,29 @@ function HighlightedSkillName({
   );
 }
 
+function ActionNotice({ id, action, requestId }: { id: string; action: 'steer' | 'compact'; requestId: string }) {
+  const current = watchSelection(id);
+  return (
+    <div data-unconfirmed-action={action} role="alert" className="px-3.5 pb-1.5 text-[12px] text-[var(--hh-warn)]">
+      {action === 'steer'
+        ? '上次纠正缺少提交回执。仅能在原任务中重试原稿。请核对任务记录后再另发消息。'
+        : '上次压缩缺少提交回执。重试会沿用原编号，若服务尚未接收，本次将提交压缩。'}
+      <button
+        type="button"
+        aria-label={action === 'steer' ? '已核对纠正，允许另发' : '已核对压缩，允许另发'}
+        className="underline cursor-pointer"
+        onClick={() => { if (current()) acknowledgeAction(id, action, requestId); }}
+        title="解除原编号保护，不会立即发送。下次提交将使用新编号，可能产生额外费用。"
+      >
+        已核对，允许另发
+      </button>
+    </div>
+  );
+}
+
 export function Composer({
   sessionId,
   activity,
-  sessionFiles,
   lastBudget,
   onSend,
   onSteer,
@@ -148,7 +172,6 @@ export function Composer({
   readonly sessionId: string | null;
   readonly activity: SessionActivity;
   readonly workflow?: WorkflowView | null;
-  readonly sessionFiles: readonly SessionFileRecord[];
   readonly lastBudget: ContextBudgetSnapshot | null;
   readonly onSend: (text: string, options?: { skills?: readonly string[]; attachments?: readonly string[] }) => Promise<void>;
   readonly onSteer: (text: string, skills?: readonly string[]) => Promise<void>;
@@ -165,9 +188,17 @@ export function Composer({
   const openView = useUiStore(s => s.openView);
   const openWorkbenchTab = useUiStore(s => s.openWorkbenchTab);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
-  const pendingInsert = useUiStore(s => s.pendingComposerInsert);
+  const pendingInsert = useUiStore(s => sessionId ? s.pendingInsertBySession[sessionId] : undefined);
   const queueComposerInsert = useUiStore(s => s.queueComposerInsert);
-  const draftBySession = useUiStore(s => s.draftBySession);
+  const storedText = useUiStore(s => sessionId ? s.draftBySession[sessionId] ?? '' : '');
+  const draft = useComposerDrafts(s => sessionId ? s.bySession[sessionId] ?? EMPTY_DRAFT : EMPTY_DRAFT);
+  const { files: uploadedAttachments, failures, sendError } = draft;
+  const pendingCorrection = useUnresolvedAction(sessionId, 'steer');
+  const pendingCompact = useUnresolvedAction(sessionId, 'compact');
+  const submittingCompact = useCompactionPending(sessionId);
+  const [blockedCorrection, setBlockedCorrection] = useState<string | null>(null);
+  const busy = draft.submitting !== null;
+  const uploading = draft.uploading > 0;
   const setStoredDraft = useUiStore(s => s.setDraft);
   const sessionPermissions = useSessionsStore(s => s.sessionPermissions);
   const setPermissionMode = useSessionsStore(s => s.setPermissionMode);
@@ -176,13 +207,11 @@ export function Composer({
   const [text, setText] = useState('');
   const [inlineSkills, setInlineSkills] = useState<string[]>([]);
   const [isEditorEmpty, setIsEditorEmpty] = useState(true);
-  const [pendingAttachments, setPendingAttachments] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
   const [skills, setSkills] = useState<SkillCandidate[]>([]);
   const [skillFilter, setSkillFilter] = useState<SkillSourceFilter>('all');
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -191,6 +220,7 @@ export function Composer({
   const [paletteIndex, setPaletteIndex] = useState(0);
 
   const editorRef = useRef<HTMLDivElement | null>(null);
+  const draftRevision = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeOptionRef = useRef<HTMLButtonElement | null>(null);
   const isComposingRef = useRef(false);
@@ -223,6 +253,7 @@ export function Composer({
     const el = editorRef.current;
     if (!el) return;
     const serialized = serializeEditor(el);
+    draftRevision.current++;
     setText(serialized.text);
     setInlineSkills([...serialized.skills]);
     setIsEditorEmpty(serialized.isEmpty);
@@ -266,8 +297,9 @@ export function Composer({
   }, [sessionId]);
 
   useEffect(() => {
+    setError(null);
+    setBlockedCorrection(null);
     setInlineSkills([]);
-    setPendingAttachments([]);
     setSlashTrigger(null);
     setMentionQuery(null);
     setSkillFilter('all');
@@ -281,7 +313,7 @@ export function Composer({
       if (el) el.innerHTML = '';
       return;
     }
-    const draft = draftBySession[sessionId] ?? '';
+    const draft = storedText;
     if (el) {
       hydrateEditorFromText(el, draft, syncFromEditorDom);
       const serialized = serializeEditor(el);
@@ -297,6 +329,25 @@ export function Composer({
     return () => abort.abort();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, refreshSkills]);
+
+  const resetEditor = useCallback(() => {
+    if (editorRef.current) editorRef.current.innerHTML = '';
+    setText('');
+    setInlineSkills([]);
+    setIsEditorEmpty(true);
+    slashNodeRef.current = null;
+    mentionNodeRef.current = null;
+    setSlashTrigger(null);
+    setMentionQuery(null);
+  }, []);
+
+  // Switching away and back remounts the editor. An acknowledgement can
+  // still clear the original, unedited draft from this new instance.
+  useLayoutEffect(() => {
+    const el = editorRef.current;
+    if (!sessionId || !el || storedText || !text || isComposingRef.current) return;
+    if (!useUiStore.getState().draftBySession[sessionId] && serializeEditor(el).text === text) resetEditor();
+  }, [sessionId, storedText, text, resetEditor]);
 
   useEffect(() => {
     if (draftRef) {
@@ -316,7 +367,7 @@ export function Composer({
   }, [draftRef, syncFromEditorDom]);
 
   useEffect(() => {
-    if (!pendingInsert) return;
+    if (!pendingInsert || !sessionId || useUiStore.getState().pendingInsertBySession[sessionId] !== pendingInsert) return;
     const el = editorRef.current;
     if (el) {
       el.focus();
@@ -330,8 +381,8 @@ export function Composer({
       }
       syncFromEditorDom();
     }
-    queueComposerInsert(null);
-  }, [pendingInsert, queueComposerInsert, syncFromEditorDom]);
+    queueComposerInsert(sessionId, null);
+  }, [sessionId, pendingInsert, queueComposerInsert, syncFromEditorDom]);
 
   // Keep active keyboard-selected palette item scrolled into view (crucial for 100+ skills)
   useEffect(() => {
@@ -450,32 +501,18 @@ export function Composer({
   }, [slashTrigger, paletteData.flat.length, paletteIndex]);
 
   const uploadFiles = async (fileList: FileList | File[], source: 'upload' | 'paste') => {
-    if (!sessionId) return;
-    const files = Array.from(fileList);
-    if (files.length === 0) return;
-    setUploading(true);
+    if (!sessionId || useSessionsStore.getState().activeSessionId !== sessionId) return;
     setError(null);
-    try {
-      const addedIds: string[] = [];
-      for (const file of files) {
-        const dataBase64 = await fileToBase64(file);
-        const res = await uploadSessionFile(sessionId, {
-          kind: source,
-          name: file.name || `pasted-${Date.now()}.png`,
-          ...(file.type ? { mimeType: file.type } : {}),
-          dataBase64,
-        });
-        for (const f of res.files) addedIds.push(f.fileId);
-      }
-      if (addedIds.length > 0) {
-        setPendingAttachments(prev => Array.from(new Set([...prev, ...addedIds])));
-      }
-      await onFilesChanged();
-    } catch (err) {
-      setError(describeError(err));
-    } finally {
-      setUploading(false);
-    }
+    const changed = await useComposerDrafts.getState().upload(sessionId, Array.from(fileList), async file => {
+      const result = await uploadSessionFile(sessionId, {
+        kind: source,
+        name: file.name || `pasted-${Date.now()}.png`,
+        ...(file.type ? { mimeType: file.type } : {}),
+        dataBase64: await fileToBase64(file),
+      });
+      return result.files[0]!;
+    });
+    if (changed && useSessionsStore.getState().activeSessionId === sessionId) await onFilesChanged();
   };
 
   const replaceSlashTrigger = (
@@ -488,6 +525,16 @@ export function Composer({
     syncFromEditorDom();
     el.focus();
     return res;
+  };
+
+  const selectionCurrent = watchSelection(sessionId);
+  const handleCompact = async () => {
+    if (!sessionId || isActive || submittingCompact || !selectionCurrent()) return;
+    setError(null);
+    try { await onCompact(); }
+    catch (error) {
+      if (selectionCurrent() && !(error instanceof UnconfirmedAction)) setError(describeError(error));
+    }
   };
 
   const handleSelectSlash = (item: PaletteEntry) => {
@@ -505,27 +552,12 @@ export function Composer({
         }
         return;
       }
+      replaceSlashTrigger(item.id === 'goal' ? '/goal ' : '');
       slashNodeRef.current = null;
       setSlashTrigger(null);
-      if (item.id === 'compact') {
-        replaceSlashTrigger('');
-        void onCompact().catch(err => setError(describeError(err)));
-        return;
-      }
-      if (item.id === 'fork') {
-        replaceSlashTrigger('');
-        onForkQuick();
-        return;
-      }
-      if (item.id === 'review') {
-        replaceSlashTrigger('');
-        onReviewQuick();
-        return;
-      }
-      if (item.id === 'goal') {
-        replaceSlashTrigger('/goal ');
-        return;
-      }
+      if (item.id === 'compact') void handleCompact();
+      if (item.id === 'fork') onForkQuick();
+      if (item.id === 'review') onReviewQuick();
       return;
     }
 
@@ -554,7 +586,7 @@ export function Composer({
     if (sessionId) {
       try {
         await uploadSessionFile(sessionId, { kind: 'workspace_ref', path: relPath });
-        await onFilesChanged();
+        if (useSessionsStore.getState().activeSessionId === sessionId) await onFilesChanged();
       } catch {
         // Inline file mention still works even if workspace_ref already exists.
       }
@@ -562,72 +594,58 @@ export function Composer({
   };
 
   const handleSubmit = async () => {
-    if (!sessionId || busy || isCompacting) return;
+    const current = useSessionsStore.getState();
+    if (!sessionId || busy || uploading || isCompacting || !selectionCurrent()
+      || current.activity.kind !== activity.kind
+      || (activity.kind === 'run' && current.activity.kind === 'run' && activity.run.runId !== current.activity.run.runId)) return;
     const el = editorRef.current;
-    const serialized = el ? serializeEditor(el) : { text, skills: inlineSkills, files: [], isEmpty: text.trim() === '' };
+    const serialized = el ? serializeEditor(el) : { text, skills: inlineSkills };
     const trimmed = serialized.text.trim();
-    const effectiveAttachments = pendingAttachments.filter(id =>
-      sessionFiles.some(f => f.fileId === id && f.source !== 'workspace_ref'),
-    );
-    if (!trimmed && serialized.skills.length === 0 && effectiveAttachments.length === 0) return;
-
-    // Handle explicit `/goal <objective>` command directly
-    const goalMatch = /^\/goal\s+([\s\S]+)$/i.exec(trimmed);
-    if (goalMatch && !isRunning) {
-      const objective = goalMatch[1]!.trim();
-      if (objective) {
-        setBusy(true);
-        setError(null);
-        try {
-          await createSessionGoal(objective, 8);
-          if (el) el.innerHTML = '';
-          setText('');
-          setInlineSkills([]);
-          setIsEditorEmpty(true);
-          setStoredDraft(sessionId, '');
-        } catch (err) {
-          setError(describeError(err));
-        } finally {
-          setBusy(false);
-        }
-        return;
-      }
-    }
+    const attachments = uploadedAttachments.map(file => file.fileId);
+    const goal = !isRunning ? /^\/goal\s+([\s\S]+)$/i.exec(trimmed)?.[1]?.trim() : undefined;
+    if ((!trimmed && !attachments.length) || (attachments.length && (isRunning || goal))) return;
 
     const typedSkills = Array.from(trimmed.matchAll(/(?<![a-zA-Z0-9_/:])\/skill:([a-zA-Z0-9_-]+)/g))
       .map(m => m[1]!)
       .filter(name => skills.some(s => s.name === name));
     const allSkills = Array.from(new Set([...serialized.skills, ...typedSkills]));
-    const outgoingText = trimmed;
-    if (!outgoingText && effectiveAttachments.length === 0) return;
+    const complete = useComposerDrafts.getState().beginSubmission(sessionId, uploadedAttachments);
+    if (!complete) return;
 
-    setBusy(true);
+    // A delayed acknowledgement belongs to the submitted draft, even if
+    // the editor has been unmounted or the user has retyped identical text.
+    const submittedRevision = draftRevision.current;
+    const storedRevision = useUiStore.getState().draftRevisionBySession[sessionId];
     setError(null);
+    setBlockedCorrection(null);
     try {
-      if (isRunning) {
-        await onSteer(outgoingText || '请查看刚附加的文件。', allSkills.length > 0 ? allSkills : undefined);
+      if (goal) {
+        checkPendingCorrection(sessionId);
+        await createSessionGoal(goal, 8);
+      } else if (isRunning) {
+        await onSteer(trimmed, allSkills.length > 0 ? allSkills : undefined);
       } else {
-        await onSend(outgoingText, {
+        await onSend(trimmed, {
           ...(allSkills.length > 0 ? { skills: allSkills } : {}),
-          ...(effectiveAttachments.length > 0 ? { attachments: effectiveAttachments } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
         });
       }
-      if (el) el.innerHTML = '';
-      setText('');
-      setInlineSkills([]);
-      setIsEditorEmpty(true);
-      setStoredDraft(sessionId, '');
-      setPendingAttachments([]);
-      slashNodeRef.current = null;
-      mentionNodeRef.current = null;
-      setSlashTrigger(null);
-      setMentionQuery(null);
-      if (allSkills.length > 0) refreshSkills(sessionId);
     } catch (err) {
-      setError(describeError(err));
-    } finally {
-      setBusy(false);
+      if (selectionCurrent() && err instanceof UnconfirmedAction && !err.cause) setBlockedCorrection(pendingCorrection);
+      // Non-null retains the draft and attachments. ActionNotice owns the
+      // durable message until the original intent is resolved or released.
+      complete(err instanceof UnconfirmedAction ? '' : describeError(err));
+      return;
     }
+    complete(null);
+    const ui = useUiStore.getState();
+    if (draftRevision.current === submittedRevision && !isComposingRef.current
+      && ui.draftRevisionBySession[sessionId] === storedRevision
+      && (ui.draftBySession[sessionId] ?? '') === serialized.text) {
+      if (editorRef.current === el) resetEditor();
+      setStoredDraft(sessionId, '');
+    }
+    if (!goal && allSkills.length > 0 && editorRef.current === el) refreshSkills(sessionId);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -753,20 +771,20 @@ export function Composer({
     }
   };
 
-  const utilizationPct = lastBudget && lastBudget.availableInputTokens > 0
-    ? Math.min(100, Math.round((lastBudget.inputTokens / lastBudget.availableInputTokens) * 100))
+  const utilizationPct = lastBudget && inputUsagePercent(lastBudget.inputTokens, lastBudget.availableInputTokens);
+
+  const attachmentHint = uploadedAttachments.length === 0 ? null
+    : isRunning ? '改航不支持附件。请等本轮结束后发送，或先从消息移除附件。'
+    : /^\/goal\s+\S/i.test(text.trim()) ? '创建目标不支持附件。请先从消息移除附件，或改为普通消息。'
     : null;
-
-  const uploadedAttachments = useMemo(
-    () => sessionFiles.filter(f => f.source !== 'workspace_ref' && pendingAttachments.includes(f.fileId)),
-    [sessionFiles, pendingAttachments],
-  );
-
   const canSubmit = Boolean(
-    sessionId && !busy && !isCompacting && (!isEditorEmpty || uploadedAttachments.length > 0),
+    sessionId && !busy && !uploading && !isCompacting && !attachmentHint && !failures.length
+      && (isRunning || !pendingCorrection)
+      && (!isEditorEmpty || uploadedAttachments.length > 0),
   );
   const currentPermMode: PermissionMode = sessionPermissions?.mode ?? 'ask';
   const currentPermMeta = PERMISSION_MODES.find(m => m.id === currentPermMode) ?? PERMISSION_MODES[1]!;
+  const restriction = commandRestriction(info?.sandboxAvailable);
   const showSlashPopover = slashTrigger !== null && (paletteData.flat.length > 0 || slashTrigger.mode === 'skill_only');
 
   return (
@@ -1033,7 +1051,7 @@ export function Composer({
                     />
                   ) : (
                     <FileTypeIcon
-                      path={file.workspaceRelPath ?? file.originalName}
+                      path={file.originalName}
                       className="w-3 h-3 shrink-0 opacity-90"
                     />
                   )}
@@ -1043,19 +1061,17 @@ export function Composer({
                       if (sessionId) openWorkbenchTab(sessionId, 'sources');
                     }}
                     className="font-mono text-[12px] font-medium truncate hover:underline cursor-pointer"
-                    title={`${file.originalName} · ${formatBytes(file.sizeBytes)} · 随本条消息发送`}
+                    title={`${file.originalName} · ${formatBytes(file.sizeBytes)} · 随普通消息发送`}
                   >
                     {file.originalName}
                   </button>
                   <button
                     type="button"
-                    aria-label={`移除 ${file.originalName}`}
-                    onClick={() => {
-                      if (!sessionId) return;
-                      setPendingAttachments(prev => prev.filter(id => id !== file.fileId));
-                      void deleteSessionFile(sessionId, file.fileId).then(() => onFilesChanged()).catch(() => {});
-                    }}
-                    className="p-0.5 rounded hover:bg-[var(--hh-link-bg-hover)] opacity-65 hover:opacity-100 cursor-pointer shrink-0 transition-opacity"
+                    aria-label={`从消息移除 ${file.originalName}`}
+                    title="从消息移除，文件仍保留在会话来源中"
+                    disabled={busy}
+                    onClick={() => { if (sessionId) useComposerDrafts.getState().detach(sessionId, file.fileId); }}
+                    className="p-0.5 rounded hover:bg-[var(--hh-link-bg-hover)] opacity-65 hover:opacity-100 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0 transition-opacity"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -1112,9 +1128,36 @@ export function Composer({
             />
           </div>
 
-          {error && (
+          {attachmentHint && (
+            <div data-composer-attachment-hint role="status" className="px-3.5 pb-1.5 text-[12px] text-[var(--hh-text-secondary)]">
+              {attachmentHint}
+            </div>
+          )}
+          {failures.length > 0 && (
+            <div role="alert" data-composer-upload-error className="px-3.5 pb-1.5 text-[12px] text-[var(--hh-err)]">
+              <div className="max-h-20 overflow-y-auto break-words">
+                {failures.map((message, index) => <p key={index}>{message}</p>)}
+              </div>
+              <button
+                type="button"
+                disabled={uploading}
+                className="underline cursor-pointer disabled:opacity-50"
+                onClick={() => { if (sessionId) useComposerDrafts.getState().dismissFailures(sessionId); }}
+              >
+                已知晓，保留已上传的附件
+              </button>
+            </div>
+          )}
+          {pendingCorrection && pendingCorrection === blockedCorrection && (
+            <div role="alert" className="px-3.5 text-[12px] text-[var(--hh-err)]">
+              本次没有发送。原任务或草稿已变化。
+            </div>
+          )}
+          {sessionId && pendingCorrection && <ActionNotice id={sessionId} action="steer" requestId={pendingCorrection} />}
+          {sessionId && pendingCompact && <ActionNotice id={sessionId} action="compact" requestId={pendingCompact} />}
+          {(error || sendError) && (
             <div role="alert" className="px-3.5 pb-1.5 text-[12px] text-[var(--hh-err)]">
-              {error}
+              {error || sendError}
             </div>
           )}
 
@@ -1221,7 +1264,7 @@ export function Composer({
                 </Popover.Root>
               )}
 
-              {/* 4-Tier Permission Mode Switcher */}
+              {/* Permission Mode Switcher */}
               {sessionId && (
                 <Popover.Root open={permPopoverOpen} onOpenChange={setPermPopoverOpen}>
                   <Popover.Trigger asChild>
@@ -1250,45 +1293,61 @@ export function Composer({
                       className="z-50 w-[264px] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] p-2 shadow-[var(--hh-shadow-md)] space-y-1"
                     >
                       <div className="px-2 py-1 text-[11px] font-medium text-[var(--hh-text-tertiary)]">
-                        会话权限模式（4 档）
+                        会话权限模式
                       </div>
                       {PERMISSION_MODES.map(m => {
                         const active = currentPermMode === m.id;
+                        const unavailable = m.id === 'sandbox-auto' ? restriction : null;
                         return (
                           <button
                             key={m.id}
                             type="button"
                             data-permission-option={m.id}
+                            disabled={unavailable !== null}
                             onClick={() => {
                               setPermPopoverOpen(false);
-                              void setPermissionMode(m.id).catch(err => setError(describeError(err)));
+                              void setPermissionMode(m.id, sessionId).catch(err => setError(describeError(err)));
                             }}
                             className={clsx(
-                              'w-full text-left px-2 py-1.5 rounded-[6px] cursor-pointer transition-colors flex items-start justify-between gap-2',
+                              'w-full text-left px-2 py-1.5 rounded-[6px] cursor-pointer disabled:cursor-not-allowed transition-colors flex items-start justify-between gap-2',
+                              unavailable && 'bg-[var(--hh-bg-subtle)]',
                               active
                                 ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)]'
                                 : 'text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] hover:text-[var(--hh-text-primary)]',
                             )}
                           >
                             <div className="min-w-0">
-                              <div className="text-[12px] font-medium">{m.label}</div>
-                              <div className="text-[11px] text-[var(--hh-text-tertiary)] leading-snug">{m.desc}</div>
+                              <div className="text-[12px] font-medium">{m.label}{unavailable && ' · 不可用'}</div>
+                              <div className="text-[11px] text-[var(--hh-text-tertiary)] leading-snug">{unavailable ?? m.desc}</div>
                             </div>
                             {active && <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--hh-accent)]" />}
                           </button>
                         );
                       })}
+                      <div className="pt-1 border-t border-[var(--hh-border)]">
+                        <button
+                          type="button" data-permission-rules-open
+                          onClick={() => { setPermPopoverOpen(false); setRulesOpen(true); }}
+                          className="w-full text-left px-2 py-1.5 rounded-[6px] cursor-pointer text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]"
+                        >
+                          查看规则与撤销授权
+                        </button>
+                      </div>
                     </Popover.Content>
                   </Popover.Portal>
                 </Popover.Root>
+              )}
+              {sessionId && rulesOpen && (
+                <PermissionRulesDialog sessionId={sessionId} onClose={() => setRulesOpen(false)} />
               )}
 
               {/* Context Compact Action */}
               <button
                 type="button"
-                disabled={!sessionId || isActive}
-                onClick={() => { void onCompact().catch(err => setError(describeError(err))); }}
+                disabled={!sessionId || isActive || submittingCompact}
+                onClick={() => { void handleCompact(); }}
                 data-composer-compact
+                aria-label={pendingCompact ? '沿用原编号重试压缩' : '压缩上下文'}
                 title={
                   lastBudget
                     ? `上下文已用 ${formatTokens(lastBudget.inputTokens)} / ${formatTokens(lastBudget.availableInputTokens)} · 点击压缩`
@@ -1297,7 +1356,7 @@ export function Composer({
                 className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-40 cursor-pointer shrink-0 transition-colors"
               >
                 <Layers className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden @[380px]:inline">{isCompacting ? '压缩中…' : '压缩'}</span>
+                <span className="hidden @[380px]:inline">{isCompacting || submittingCompact ? '压缩中…' : pendingCompact ? '重试压缩' : '压缩'}</span>
                 {utilizationPct !== null && (
                   <span className="tabular-nums text-[11px] text-[var(--hh-text-tertiary)]">
                     {utilizationPct}%

@@ -1,4 +1,7 @@
 import { create } from 'zustand';
+import { useComposerDrafts } from './composer-drafts.ts';
+import { forgetRequest, promptRequestKey } from './pending-request.ts';
+import { forgetActions } from './action-request.ts';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export type MainView = 'chat' | 'extensions' | 'settings';
@@ -60,18 +63,17 @@ interface UiState {
   mobileRightOpen: boolean;
   rightWidth: number;
   workbenchBySession: Record<string, SessionWorkbenchPrefs>;
-  /** Pending preview path in right workbench workspace tab */
-  workspacePreviewPath: string | null;
-  /** Optional 1-based line number to highlight/scroll in workspace preview */
-  workspacePreviewLine: number | null;
+  /** Transient workspace selection, including optional 1-based line. */
+  workspacePreviewBySession: Record<string, { path: string; line: number | null }>;
   /** Optional compaction summary modal/drawer content */
   compactionSummaryOpen: boolean;
   /** Recent workspace paths for quick session creation */
   recentCwds: string[];
   /** Pending mention/file reference queued from right workbench to composer */
-  pendingComposerInsert: string | null;
+  pendingInsertBySession: Record<string, string>;
   /** Per-session persisted composer drafts */
   draftBySession: Record<string, string>;
+  draftRevisionBySession: Record<string, number>;
   /** Global command palette open state */
   commandPaletteOpen: boolean;
   /** Global new-session modal open state */
@@ -89,10 +91,11 @@ interface UiState {
   setWorkbenchOpen: (sessionId: string | null, open: boolean) => void;
   openWorkbenchTab: (sessionId: string | null, tab: WorkbenchTab) => void;
   openWorkspaceFile: (sessionId: string | null, relPath: string, line?: number | null) => void;
-  clearWorkspacePreview: () => void;
+  clearWorkspacePreview: (sessionId: string) => void;
+  forgetSession: (sessionId: string) => void;
   setCompactionSummaryOpen: (open: boolean) => void;
   rememberCwd: (cwd: string) => void;
-  queueComposerInsert: (snippet: string | null) => void;
+  queueComposerInsert: (sessionId: string | null, snippet: string | null) => void;
   setDraft: (sessionId: string, text: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setNewSessionModalOpen: (open: boolean) => void;
@@ -112,12 +115,12 @@ export const useUiStore = create<UiState>((set, get) => ({
   mobileRightOpen: false,
   rightWidth: Math.min(720, Math.max(280, readStorage<number>(RIGHT_WIDTH_KEY, 380))),
   workbenchBySession: readStorage<Record<string, SessionWorkbenchPrefs>>(WORKBENCH_MAP_KEY, {}),
-  workspacePreviewPath: null,
-  workspacePreviewLine: null,
+  workspacePreviewBySession: {},
   compactionSummaryOpen: false,
   recentCwds: readStorage<string[]>(RECENT_CWDS_KEY, []),
-  pendingComposerInsert: null,
+  pendingInsertBySession: {},
   draftBySession: readStorage<Record<string, string>>(DRAFTS_KEY, {}),
+  draftRevisionBySession: {},
   commandPaletteOpen: false,
   newSessionModalOpen: false,
 
@@ -199,16 +202,35 @@ export const useUiStore = create<UiState>((set, get) => ({
       try { localStorage.setItem(WORKBENCH_MAP_KEY, JSON.stringify(next)); } catch { /* ignore */ }
       return {
         workbenchBySession: next,
-        workspacePreviewPath: relPath,
-        workspacePreviewLine: line ?? null,
+        workspacePreviewBySession: { ...state.workspacePreviewBySession, [sessionId]: { path: relPath, line } },
         mobileRightOpen: true,
         mainView: 'chat',
       };
     });
   },
 
-  clearWorkspacePreview() {
-    set({ workspacePreviewPath: null, workspacePreviewLine: null });
+  clearWorkspacePreview(sessionId) {
+    set(state => {
+      const next = { ...state.workspacePreviewBySession };
+      delete next[sessionId];
+      return { workspacePreviewBySession: next };
+    });
+  },
+
+  forgetSession(sessionId) {
+    forgetActions(sessionId);
+    useComposerDrafts.getState().forgetSession(sessionId);
+    get().clearWorkspacePreview(sessionId);
+    get().queueComposerInsert(sessionId, null);
+    get().setDraft(sessionId, '');
+    set(state => {
+      const next = { ...state.workbenchBySession };
+      const revisions = { ...state.draftRevisionBySession };
+      delete next[sessionId];
+      delete revisions[sessionId];
+      try { localStorage.setItem(WORKBENCH_MAP_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return { workbenchBySession: next, draftRevisionBySession: revisions };
+    });
   },
 
   setCompactionSummaryOpen(open) {
@@ -225,18 +247,32 @@ export const useUiStore = create<UiState>((set, get) => ({
     });
   },
 
-  queueComposerInsert(snippet) {
-    set({ pendingComposerInsert: snippet });
+  queueComposerInsert(sessionId, snippet) {
+    if (!sessionId) return;
+    set(state => {
+      const next = { ...state.pendingInsertBySession };
+      if (snippet === null) delete next[sessionId];
+      else next[sessionId] = snippet;
+      return { pendingInsertBySession: next };
+    });
   },
 
   setDraft(sessionId, text) {
     set(state => {
       if ((state.draftBySession[sessionId] ?? '') === text) return state;
+      // A deliberate retype remains a new prompt even after the tab reloads.
+      forgetRequest(promptRequestKey(sessionId));
       const next = { ...state.draftBySession };
       if (text === '') delete next[sessionId];
       else next[sessionId] = text;
       try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
-      return { draftBySession: next };
+      return {
+        draftBySession: next,
+        draftRevisionBySession: {
+          ...state.draftRevisionBySession,
+          [sessionId]: (state.draftRevisionBySession[sessionId] ?? 0) + 1,
+        },
+      };
     });
   },
 

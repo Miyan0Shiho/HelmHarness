@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   Folder,
   FolderOpen,
@@ -7,452 +7,233 @@ import {
   Image as ImageIcon,
   Search,
   RefreshCw,
-  ArrowLeft,
   AtSign,
   Eye,
   EyeOff,
-  Copy,
-  Check,
   ChevronRight,
   ChevronDown,
   GitBranch,
-  Pencil,
-  Save,
-  X,
 } from 'lucide-react';
 import {
-  fetchWorkspaceFile,
   fetchWorkspaceGit,
   fetchWorkspaceTree,
   grepWorkspaceFiles,
-  saveWorkspaceFile,
   searchWorkspaceFiles,
 } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
-import type { WorkspaceFilePreview, WorkspaceGitView, WorkspaceGrepResult, WorkspaceTreeEntry } from '../../api/types.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
-import { toast } from '../../stores/toast-store.ts';
 import { formatBytes } from '../../lib/format.ts';
-import { Badge, Button } from '../ui/primitives.tsx';
+import { Badge } from '../ui/primitives.tsx';
 import { DiffView } from '../ui/DiffView.tsx';
-import { CodeBlock, MarkdownView } from '../chat/MarkdownView.tsx';
+import { WorkspacePreview } from './WorkspacePreview.tsx';
 
-export function WorkspaceTab({
-  sessionId,
-  revision,
-}: {
+type Loader<T> = (signal: AbortSignal) => Promise<T>;
+
+// Scope a response to its exact query, refresh and visible pane. Refreshing
+// a list may retain its rows, but never reuse a diff or result for a new path.
+function useWorkspaceQuery<T>(load: Loader<T>, enabled: boolean, stamp: string, delay = 0) {
+  const request = useMemo(() => ({ load, enabled, stamp, delay }), [load, enabled, stamp, delay]);
+  const [answer, setAnswer] = useState<{
+    request: typeof request;
+    data: T | null;
+    error: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!request.enabled) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const run = () => {
+      void request.load(signal)
+        .then(data => { if (!signal.aborted) setAnswer({ request, data, error: null }); })
+        .catch(err => { if (!signal.aborted) setAnswer({ request, data: null, error: describeError(err) }); });
+    };
+    const timer = request.delay ? setTimeout(run, request.delay) : undefined;
+    if (timer === undefined) run();
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [request]);
+
+  const current = answer?.request === request ? answer : null;
+  return {
+    data: current?.data ?? null,
+    error: current?.error ?? null,
+    loading: enabled && !current,
+    cached: answer?.data ?? null,
+    sameQuery: answer?.request.load === load,
+  };
+}
+
+function QueryError({ error }: { readonly error: string | null }) {
+  return error ? <div role="alert" className="px-3 py-2 break-words text-[12px] text-[var(--hh-err)]">{error}</div> : null;
+}
+
+interface DirectoryProps {
+  readonly sessionId: string;
+  readonly dirPath: string;
+  readonly depth: number;
+  readonly showHidden: boolean;
+  readonly expanded: ReadonlySet<string>;
+  readonly toggleDir: (path: string) => void;
+  readonly active: boolean;
+  readonly stamp: string;
+}
+
+function DirectoryRows(props: DirectoryProps): ReactNode {
+  const { sessionId, dirPath, depth, showHidden, expanded, toggleDir, active, stamp } = props;
+  const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
+  const queueComposerInsert = useUiStore(s => s.queueComposerInsert);
+  const loadDir = useCallback((signal: AbortSignal) =>
+    fetchWorkspaceTree(sessionId, dirPath, showHidden, signal), [sessionId, dirPath, showHidden]);
+  const tree = useWorkspaceQuery(loadDir, active, stamp);
+  if (tree.error) return <QueryError error={tree.error} />;
+  const listing = tree.sameQuery ? tree.cached : null;
+  const entries = listing?.entries;
+  if (!entries) {
+    return (
+      <div style={{ paddingLeft: `${12 + depth * 14}px` }} className="py-1.5 space-y-1.5 pr-4">
+        <div className="hh-skeleton h-3 w-2/3" />
+        <div className="hh-skeleton h-3 w-1/2" />
+      </div>
+    );
+  }
+  if (entries.length === 0 && depth === 0) {
+    return <div className="px-3 py-10 text-center text-[12px] text-[var(--hh-text-tertiary)]">当前工作区为空</div>;
+  }
+  const rows = entries.map(entry => {
+    const isDir = entry.kind === 'dir';
+    const isOpen = expanded.has(entry.relPath);
+    return (
+      <div key={entry.relPath}>
+        <div
+          className="group flex items-center rounded-[6px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] transition-colors"
+        >
+          <button
+            type="button"
+            data-workspace-entry={entry.relPath}
+            aria-expanded={isDir ? isOpen : undefined}
+            onClick={() => (isDir ? toggleDir(entry.relPath) : openWorkspaceFile(sessionId, entry.relPath))}
+            style={{ paddingLeft: `${8 + depth * 14}px` }}
+            className="flex-1 min-w-0 flex items-center gap-1.5 pr-1.5 py-1.5 text-left text-[12px] cursor-pointer"
+          >
+            {isDir ? (
+              <>
+                {isOpen ? (
+                  <ChevronDown className="w-3 h-3 text-[var(--hh-text-tertiary)] shrink-0" />
+                ) : (
+                  <ChevronRight className="w-3 h-3 text-[var(--hh-text-tertiary)] shrink-0" />
+                )}
+                {isOpen ? (
+                  <FolderOpen className="w-3.5 h-3.5 text-[var(--hh-text-secondary)] shrink-0" />
+                ) : (
+                  <Folder className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                )}
+              </>
+            ) : (
+              <>
+                <span className="w-3 shrink-0" />
+                {entry.name.match(/\.(png|jpe?g|webp|gif|svg)$/i) ? (
+                  <ImageIcon className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                ) : entry.name.endsWith('.md') ? (
+                  <FileText className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                ) : (
+                  <FileCode className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
+                )}
+              </>
+            )}
+            <span className="truncate flex-1 font-mono">{entry.name}</span>
+            {entry.sizeBytes !== undefined && (
+              <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0 group-hover:hidden">
+                {formatBytes(entry.sizeBytes)}
+              </span>
+            )}
+          </button>
+          {!isDir && (
+            <button
+              type="button"
+              onClick={() => queueComposerInsert(sessionId, `@${entry.relPath}`)}
+              title={`引用 @${entry.relPath} 到输入框`}
+              aria-label={`引用 ${entry.relPath}`}
+              className="hidden group-hover:inline-flex items-center justify-center p-1 mr-1 rounded-[4px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-muted)] cursor-pointer shrink-0"
+            >
+              <AtSign className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+        {isDir && isOpen && <DirectoryRows {...props} dirPath={entry.relPath} depth={depth + 1} />}
+      </div>
+    );
+  });
+  return (
+    <>
+      {rows}
+      {listing?.truncated && <p className="px-3 py-1 text-[12px]">目录条目过多，当前只显示了部分内容。</p>}
+    </>
+  );
+}
+
+export function WorkspaceTab({ sessionId, revision, active }: {
   readonly sessionId: string;
   readonly revision: number;
+  readonly active: boolean;
 }) {
-  const previewPath = useUiStore(s => s.workspacePreviewPath);
-  const previewLine = useUiStore(s => s.workspacePreviewLine);
+  const selection = useUiStore(s => s.workspacePreviewBySession[sessionId]);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
-  const clearWorkspacePreview = useUiStore(s => s.clearWorkspacePreview);
   const queueComposerInsert = useUiStore(s => s.queueComposerInsert);
 
   const [mode, setMode] = useState<'files' | 'grep' | 'git'>('files');
   const [showHidden, setShowHidden] = useState(false);
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [childrenByDir, setChildrenByDir] = useState<Record<string, readonly WorkspaceTreeEntry[]>>({});
-  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchMatches, setSearchMatches] = useState<{ relPath: string; name: string; kind: 'dir' | 'file' }[] | null>(null);
   const [grepQuery, setGrepQuery] = useState('');
-  const [grepResult, setGrepResult] = useState<WorkspaceGrepResult | null>(null);
-  const [grepLoading, setGrepLoading] = useState(false);
-  const [gitView, setGitView] = useState<WorkspaceGitView | null>(null);
   const [gitSelectedPath, setGitSelectedPath] = useState<string | null>(null);
-  const [gitLoading, setGitLoading] = useState(false);
-  const [selectedFile, setSelectedFile] = useState<string | null>(previewPath);
-  const [preview, setPreview] = useState<WorkspaceFilePreview | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [editContent, setEditContent] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [svgSourceMode, setSvgSourceMode] = useState(false);
-  const [copiedContent, setCopiedContent] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const stamp = revision + ':' + refresh;
+  const browsing = active && !selection;
+  const name = searchQuery.trim();
+  const pattern = grepQuery.trim();
+  const find = useCallback((signal: AbortSignal) =>
+    searchWorkspaceFiles(sessionId, name, 50, signal), [sessionId, name]);
+  const grep = useCallback((signal: AbortSignal) =>
+    grepWorkspaceFiles(sessionId, pattern, { limit: 100, signal }), [sessionId, pattern]);
+  const inspect = useCallback((signal: AbortSignal) =>
+    fetchWorkspaceGit(sessionId, gitSelectedPath ?? undefined, signal), [sessionId, gitSelectedPath]);
+  const search = useWorkspaceQuery(find, browsing && mode === 'files' && !!name, stamp, 150);
+  const searchMatches = search.data?.matches ?? null;
+  const { loading: grepLoading, data: grepResult, error: grepError } =
+    useWorkspaceQuery(grep, browsing && mode === 'grep' && !!pattern, stamp, 180);
+  const git = useWorkspaceQuery(inspect, browsing && mode === 'git', stamp);
+  const gitView = git.cached;
 
-  const loadDir = useCallback(async (dirPath: string, hidden: boolean) => {
-    setLoadingDirs(prev => ({ ...prev, [dirPath]: true }));
-    try {
-      const res = await fetchWorkspaceTree(sessionId, dirPath, hidden);
-      setChildrenByDir(prev => ({ ...prev, [dirPath]: res.entries }));
-      setError(null);
-    } catch (err) {
-      setError(describeError(err));
-    } finally {
-      setLoadingDirs(prev => ({ ...prev, [dirPath]: false }));
-    }
-  }, [sessionId]);
-
-  useEffect(() => {
-    setChildrenByDir({});
-    setExpanded({});
-    setSelectedFile(null);
-    setPreview(null);
-    setSearchQuery('');
-    setSearchMatches(null);
-    void loadDir('', showHidden);
-  }, [sessionId, showHidden, loadDir]);
-
-  const loadGit = useCallback(async (diffPath?: string, signal?: AbortSignal) => {
-    setGitLoading(true);
-    try {
-      const res = await fetchWorkspaceGit(sessionId, diffPath, signal);
-      if (!signal?.aborted) {
-        setGitView(res);
-        setError(null);
-      }
-    } catch (err) {
-      if (!signal?.aborted) setError(describeError(err));
-    } finally {
-      if (!signal?.aborted) setGitLoading(false);
-    }
-  }, [sessionId]);
-
-  useEffect(() => {
-    if (revision > 0) {
-      void loadDir('', showHidden);
-      for (const [dir, isOpen] of Object.entries(expanded)) {
-        if (isOpen) void loadDir(dir, showHidden);
-      }
-      if (mode === 'git') void loadGit(gitSelectedPath ?? undefined);
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revision, showHidden, loadDir]);
-
-  useEffect(() => {
-    if (mode !== 'git') return;
-    const abort = new AbortController();
-    void loadGit(gitSelectedPath ?? undefined, abort.signal);
-    return () => abort.abort();
-  }, [mode, gitSelectedPath, loadGit]);
-
-  useEffect(() => {
-    if (mode !== 'grep') return;
-    const q = grepQuery.trim();
-    if (!q) { setGrepResult(null); return; }
-    const abort = new AbortController();
-    setGrepLoading(true);
-    const timer = setTimeout(() => {
-      void grepWorkspaceFiles(sessionId, q, { limit: 100, signal: abort.signal })
-        .then(res => { if (!abort.signal.aborted) setGrepResult(res); })
-        .catch(() => {})
-        .finally(() => { if (!abort.signal.aborted) setGrepLoading(false); });
-    }, 180);
-    return () => { clearTimeout(timer); abort.abort(); };
-  }, [mode, grepQuery, sessionId]);
-
-  useEffect(() => {
-    if (previewPath) setSelectedFile(previewPath);
-  }, [previewPath]);
-
-  useEffect(() => {
-    if (!selectedFile) {
-      setPreview(null);
-      setEditing(false);
-      return;
-    }
-    const abort = new AbortController();
-    setPreviewLoading(true);
-    setEditing(false);
-    setSvgSourceMode(false);
-    setError(null);
-    void fetchWorkspaceFile(sessionId, selectedFile, abort.signal)
-      .then(data => {
-        if (!abort.signal.aborted) setPreview(data);
-      })
-      .catch(err => {
-        if (!abort.signal.aborted) setError(describeError(err));
-      })
-      .finally(() => {
-        if (!abort.signal.aborted) setPreviewLoading(false);
-      });
-    return () => abort.abort();
-  }, [sessionId, selectedFile, revision]);
-
-  const handleSaveEdit = async () => {
-    if (!selectedFile || saving) return;
-    setSaving(true);
-    try {
-      await saveWorkspaceFile(sessionId, selectedFile, editContent);
-      toast.success(`已保存 ${selectedFile}`);
-      setEditing(false);
-      const refreshed = await fetchWorkspaceFile(sessionId, selectedFile);
-      setPreview(refreshed);
-    } catch (err) {
-      toast.error(describeError(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      setSearchMatches(null);
-      return;
-    }
-    const abort = new AbortController();
-    const timer = setTimeout(() => {
-      void searchWorkspaceFiles(sessionId, trimmed, 50, abort.signal)
-        .then(res => {
-          if (!abort.signal.aborted) setSearchMatches([...res.matches]);
-        })
-        .catch(() => {});
-    }, 150);
-    return () => {
-      clearTimeout(timer);
-      abort.abort();
-    };
-  }, [sessionId, searchQuery]);
-
-  const toggleDir = (relPath: string) => {
-    const nextOpen = !expanded[relPath];
-    setExpanded(prev => ({ ...prev, [relPath]: nextOpen }));
-    if (nextOpen && !childrenByDir[relPath]) {
-      void loadDir(relPath, showHidden);
-    }
-  };
-
-  const copyPreviewText = async () => {
-    if (!preview?.content) return;
-    try {
-      await navigator.clipboard.writeText(preview.content);
-      setCopiedContent(true);
-      setTimeout(() => setCopiedContent(false), 1600);
-    } catch { /* ignore */ }
-  };
-
-  const renderTree = (dirPath: string, depth: number) => {
-    const entries = childrenByDir[dirPath];
-    if (!entries) return null;
-    if (entries.length === 0 && depth === 0) {
-      return <div className="px-3 py-10 text-center text-[12px] text-[var(--hh-text-tertiary)]">当前工作区为空</div>;
-    }
-    return entries.map(entry => {
-      const isDir = entry.kind === 'dir';
-      const isOpen = Boolean(expanded[entry.relPath]);
-      const isSelected = selectedFile === entry.relPath;
-      return (
-        <div key={entry.relPath}>
-          <div
-            className={`group flex items-center rounded-[6px] transition-colors ${
-              isSelected
-                ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)] font-medium'
-                : 'text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)]'
-            }`}
-          >
-            <button
-              type="button"
-              data-workspace-entry={entry.relPath}
-              onClick={() => (isDir ? toggleDir(entry.relPath) : openWorkspaceFile(sessionId, entry.relPath))}
-              style={{ paddingLeft: `${8 + depth * 14}px` }}
-              className="flex-1 min-w-0 flex items-center gap-1.5 pr-1.5 py-1.5 text-left text-[12px] cursor-pointer"
-            >
-              {isDir ? (
-                <>
-                  {isOpen ? (
-                    <ChevronDown className="w-3 h-3 text-[var(--hh-text-tertiary)] shrink-0" />
-                  ) : (
-                    <ChevronRight className="w-3 h-3 text-[var(--hh-text-tertiary)] shrink-0" />
-                  )}
-                  {isOpen ? (
-                    <FolderOpen className="w-3.5 h-3.5 text-[var(--hh-text-secondary)] shrink-0" />
-                  ) : (
-                    <Folder className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-                  )}
-                </>
-              ) : (
-                <>
-                  <span className="w-3 shrink-0" />
-                  {entry.name.match(/\.(png|jpe?g|webp|gif|svg)$/i) ? (
-                    <ImageIcon className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-                  ) : entry.name.endsWith('.md') ? (
-                    <FileText className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-                  ) : (
-                    <FileCode className="w-3.5 h-3.5 text-[var(--hh-text-tertiary)] shrink-0" />
-                  )}
-                </>
-              )}
-              <span className="truncate flex-1 font-mono">{entry.name}</span>
-              {entry.sizeBytes !== undefined && (
-                <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0 group-hover:hidden">
-                  {formatBytes(entry.sizeBytes)}
-                </span>
-              )}
-            </button>
-            {!isDir && (
-              <button
-                type="button"
-                onClick={() => queueComposerInsert(`@${entry.relPath}`)}
-                title={`引用 @${entry.relPath} 到输入框`}
-                aria-label={`引用 ${entry.relPath}`}
-                className="hidden group-hover:inline-flex items-center justify-center p-1 mr-1 rounded-[4px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-muted)] cursor-pointer shrink-0"
-              >
-                <AtSign className="w-3 h-3" />
-              </button>
-            )}
-          </div>
-          {isDir && isOpen && (
-            <div>
-              {loadingDirs[entry.relPath] ? (
-                <div style={{ paddingLeft: `${26 + depth * 14}px` }} className="py-1.5 space-y-1.5 pr-4">
-                  <div className="hh-skeleton h-3 w-2/3" />
-                  <div className="hh-skeleton h-3 w-1/2" />
-                </div>
-              ) : (
-                renderTree(entry.relPath, depth + 1)
-              )}
-            </div>
-          )}
-        </div>
-      );
+  const toggleDir = (path: string) => {
+    setExpanded(prev => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
     });
   };
 
-  if (selectedFile) {
+  const openDirectory = (path: string) => {
+    const parts = path.split('/');
+    if (parts.some(part => part.startsWith('.'))) setShowHidden(true);
+    setExpanded(prev => {
+      const next = new Set(prev);
+      for (let i = 1; i <= parts.length; i++) next.add(parts.slice(0, i).join('/'));
+      return next;
+    });
+    setSearchQuery('');
+  };
+
+  if (selection) {
     return (
-      <div className="h-full flex flex-col" data-workspace-preview>
-        {/* Single Consolidated Preview Header — zero duplicate metadata bars */}
-        <div className="px-3 py-2 border-b border-[var(--hh-border)] flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedFile(null);
-              clearWorkspacePreview();
-            }}
-            className="inline-flex items-center gap-1 text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] cursor-pointer shrink-0 transition-colors"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>目录</span>
-          </button>
-          <span className="text-[var(--hh-border-strong)] select-none">/</span>
-          <span className="font-mono text-[12px] text-[var(--hh-text-primary)] truncate flex-1" title={selectedFile}>
-            {selectedFile}
-          </span>
-          {preview && (
-            <span className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0 hidden sm:inline">
-              {formatBytes(preview.sizeBytes)}
-            </span>
-          )}
-          {preview?.truncated && <Badge tone="warn">截断</Badge>}
-          {preview?.kind === 'text' && preview.content !== undefined && !preview.truncated && !editing && (
-            <button
-              type="button"
-              onClick={() => {
-                setEditContent(preview.content ?? '');
-                setEditing(true);
-              }}
-              title="在线编辑并保存"
-              className="p-1.5 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0 transition-colors"
-            >
-              <Pencil className="w-3.5 h-3.5" />
-            </button>
-          )}
-          {editing && (
-            <>
-              <Button size="xs" variant="primary" disabled={saving} onClick={() => { void handleSaveEdit(); }}>
-                <Save className="w-3 h-3" /> {saving ? '保存中…' : '保存'}
-              </Button>
-              <button
-                type="button"
-                onClick={() => setEditing(false)}
-                title="取消编辑"
-                className="p-1.5 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
-          {preview?.kind === 'text' && preview.content !== undefined && !editing && (
-            <button
-              type="button"
-              onClick={() => { void copyPreviewText(); }}
-              title="复制文件内容"
-              className="p-1.5 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0 transition-colors"
-            >
-              {copiedContent ? <Check className="w-3.5 h-3.5 text-[var(--hh-ok)]" /> : <Copy className="w-3.5 h-3.5" />}
-            </button>
-          )}
-          <Button
-            size="xs"
-            variant="secondary"
-            onClick={() => queueComposerInsert(`@${selectedFile}`)}
-            title="引用到输入框"
-          >
-            <AtSign className="w-3 h-3" />
-            引用
-          </Button>
-        </div>
-
-        <div className="flex-1 overflow-auto">
-          {previewLoading && (
-            <div className="p-4 space-y-2.5">
-              <div className="hh-skeleton h-3.5 w-3/4" />
-              <div className="hh-skeleton h-3.5 w-full" />
-              <div className="hh-skeleton h-3.5 w-5/6" />
-              <div className="hh-skeleton h-3.5 w-2/3" />
-            </div>
-          )}
-          {error && <div role="alert" className="p-4 text-[12px] text-[var(--hh-err)]">{error}</div>}
-          {!previewLoading && preview && (
-            <>
-              {preview.kind === 'image' && preview.dataUrl && (
-                <div className="p-4 flex justify-center">
-                  <img src={preview.dataUrl} alt={preview.name} className="max-w-full max-h-[65vh] object-contain rounded-[6px] border border-[var(--hh-border)]" />
-                </div>
-              )}
-
-              {preview.kind === 'binary_unsupported' && (
-                <div className="p-6 text-center text-[12px] text-[var(--hh-text-tertiary)]">
-                  二进制文件暂不支持文本预览
-                </div>
-              )}
-
-              {preview.kind === 'text' && preview.content !== undefined && (
-                editing ? (
-                  <textarea
-                    value={editContent}
-                    onChange={e => setEditContent(e.target.value)}
-                    spellCheck={false}
-                    className="w-full h-full min-h-[300px] p-3.5 bg-[var(--hh-bg-canvas)] font-mono text-[12px] leading-[1.6] text-[var(--hh-text-primary)] focus:outline-none resize-none"
-                  />
-                ) : preview.mimeType === 'image/svg+xml' && preview.dataUrl && !svgSourceMode ? (
-                  <div className="p-4 space-y-3">
-                    <div className="flex justify-end">
-                      <Button size="xs" variant="ghost" onClick={() => setSvgSourceMode(true)}>查看 XML 源码</Button>
-                    </div>
-                    <div className="flex justify-center p-4 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)]">
-                      <img src={preview.dataUrl} alt={preview.name} className="max-w-full max-h-[55vh] object-contain" />
-                    </div>
-                  </div>
-                ) : preview.language === 'markdown' ? (
-                  <div className="p-4">
-                    <MarkdownView content={preview.content} />
-                  </div>
-                ) : (
-                  <div className="h-full">
-                    {preview.mimeType === 'image/svg+xml' && preview.dataUrl && (
-                      <div className="px-3 pt-2 flex justify-end">
-                        <Button size="xs" variant="ghost" onClick={() => setSvgSourceMode(false)}>预览矢量图</Button>
-                      </div>
-                    )}
-                    <CodeBlock
-                      bare
-                      showLineNumbers
-                      highlightLine={selectedFile === previewPath ? previewLine : null}
-                      code={preview.content}
-                      language={preview.language ?? 'text'}
-                    />
-                  </div>
-                )
-              )}
-            </>
-          )}
-        </div>
-      </div>
+      <WorkspacePreview
+        key={JSON.stringify([sessionId, selection.path])}
+        sessionId={sessionId}
+        path={selection.path}
+        line={selection.line}
+        revision={revision}
+        active={active}
+      />
     );
   }
 
@@ -497,6 +278,8 @@ export function WorkspaceTab({
             </div>
           </div>
           <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
+            <QueryError error={grepError} />
+            {grepResult?.truncated && <div className="px-3 py-1 text-[12px]">结果已截断，请缩小检索范围。</div>}
             {grepLoading && <div className="px-3 py-6 text-center text-[12px] text-[var(--hh-text-tertiary)]">检索中…</div>}
             {!grepLoading && grepResult && grepResult.matches.length === 0 && (
               <div className="px-3 py-8 text-center text-[12px] text-[var(--hh-text-tertiary)]">未找到匹配内容</div>
@@ -522,18 +305,22 @@ export function WorkspaceTab({
           <div className="px-3 py-2 border-b border-[var(--hh-border)] flex items-center justify-between gap-2 shrink-0 text-[12px]">
             <span className="inline-flex items-center gap-1.5 text-[var(--hh-text-secondary)] truncate">
               <GitBranch className="w-3.5 h-3.5 shrink-0" />
-              <span className="font-mono truncate">{gitView?.branch ?? (gitView?.isGitRepo ? 'HEAD' : '非 Git 仓库')}</span>
+              <span className="font-mono truncate">
+                {git.error ? 'Git 状态不可用' : !gitView ? '读取中…' : gitView.branch ?? (gitView.isGitRepo ? 'HEAD' : '非 Git 仓库')}
+              </span>
             </span>
             <button
               type="button"
-              onClick={() => { void loadGit(gitSelectedPath ?? undefined); }}
+              onClick={() => setRefresh(v => v + 1)}
+              title="刷新 Git 状态"
               className="p-1 rounded hover:bg-[var(--hh-bg-hover)] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
           </div>
           <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
-            {gitLoading && !gitView && <div className="py-8 text-center text-[12px] text-[var(--hh-text-tertiary)]">加载 Git 状态…</div>}
+            <QueryError error={git.error} />
+            {git.loading && <div role="status" className="py-2 text-center text-[12px] text-[var(--hh-text-tertiary)]">加载 Git 状态…</div>}
             {gitView && !gitView.isGitRepo && (
               <div className="py-8 text-center text-[12px] text-[var(--hh-text-tertiary)]">当前工作区不是 Git 仓库</div>
             )}
@@ -558,9 +345,10 @@ export function WorkspaceTab({
                 ))}
               </div>
             )}
-            {gitView?.diff && gitSelectedPath && (
+            {git.data?.diff && gitSelectedPath && (
               <div className="rounded-[6px] border border-[var(--hh-border)] overflow-hidden">
-                <DiffView diff={gitView.diff} maxHeight="max-h-[48vh]" />
+                <DiffView diff={git.data.diff} maxHeight="max-h-[48vh]" />
+                {git.data.diffTruncated && <p className="px-3 py-1 text-[12px]">差异内容已截断。</p>}
               </div>
             )}
           </div>
@@ -581,7 +369,11 @@ export function WorkspaceTab({
             </div>
             <button
               type="button"
-              onClick={() => setShowHidden(v => !v)}
+              onClick={() => {
+                setShowHidden(v => !v);
+                setSearchQuery('');
+                setExpanded(new Set());
+              }}
               title={showHidden ? '隐藏点文件' : '显示隐藏文件'}
               className="p-1.5 rounded-[6px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
             >
@@ -589,7 +381,7 @@ export function WorkspaceTab({
             </button>
             <button
               type="button"
-              onClick={() => { void loadDir('', showHidden); }}
+              onClick={() => setRefresh(v => v + 1)}
               title="刷新目录"
               className="p-1.5 rounded-[6px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
             >
@@ -597,7 +389,9 @@ export function WorkspaceTab({
             </button>
           </div>
 
-          {error && <div role="alert" className="px-3 py-2 text-[12px] text-[var(--hh-err)]">{error}</div>}
+          <QueryError error={search.error} />
+          {search.loading && <div role="status" className="px-3 py-2 text-[12px] text-[var(--hh-text-tertiary)]">筛选中…</div>}
+          {search.data?.truncated && <div className="px-3 py-1 text-[12px]">结果已截断，请缩小筛选范围。</div>}
 
           <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
             {searchMatches !== null ? (
@@ -611,7 +405,7 @@ export function WorkspaceTab({
                   >
                     <button
                       type="button"
-                      onClick={() => m.kind === 'file' && setSelectedFile(m.relPath)}
+                      onClick={() => m.kind === 'file' ? openWorkspaceFile(sessionId, m.relPath) : openDirectory(m.relPath)}
                       className="flex-1 min-w-0 flex items-center gap-2 px-2.5 py-1.5 text-left text-[12px] text-[var(--hh-text-primary)] cursor-pointer"
                     >
                       {m.kind === 'dir' ? (
@@ -624,7 +418,7 @@ export function WorkspaceTab({
                     {m.kind === 'file' && (
                       <button
                         type="button"
-                        onClick={() => queueComposerInsert(`@${m.relPath}`)}
+                        onClick={() => queueComposerInsert(sessionId, `@${m.relPath}`)}
                         title={`引用 @${m.relPath}`}
                         className="hidden group-hover:inline-flex p-1 mr-1 rounded-[4px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-muted)] cursor-pointer shrink-0"
                       >
@@ -634,8 +428,11 @@ export function WorkspaceTab({
                   </div>
                 ))
               )
-            ) : (
-              renderTree('', 0)
+            ) : !name && (
+              <DirectoryRows
+                sessionId={sessionId} dirPath="" depth={0} showHidden={showHidden}
+                active={active} stamp={stamp} expanded={expanded} toggleDir={toggleDir}
+              />
             )}
           </div>
         </>

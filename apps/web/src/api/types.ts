@@ -110,15 +110,27 @@ export interface WorkspaceGrepResult {
   readonly skippedBinaryFiles: number;
 }
 
+export interface SettingsUpdate {
+  readonly expectedRevision?: string;
+  readonly provider?: Partial<Omit<ProviderSettings, 'fastModel'>> & { readonly fastModel?: string | null };
+  readonly apiKey?: string | null;
+}
+
 export interface SettingsView {
+  readonly revision?: string;
   readonly provider: ProviderSettings;
   readonly hasApiKey: boolean;
   readonly credentialSource: 'none' | 'environment' | 'saved';
+  readonly secretStorage?: 'macos-keychain' | 'file-fallback';
+  readonly credentialBackend?: 'macos-keychain' | 'file-fallback';
+  readonly credentialCleanupPending?: boolean;
 }
 
 export interface ServiceInfo {
   readonly demo: boolean;
   readonly configured: boolean;
+  /** Omitted by older hosts. Never assume protected commands can run. */
+  readonly sandboxAvailable?: boolean;
   readonly model: string;
   readonly defaultWorkspace: string;
 }
@@ -202,6 +214,13 @@ export interface CompactionCheckpoint {
   readonly estimatedTokensAfter: number;
 }
 
+export interface ApprovalOptions {
+  readonly reason?: string;
+  readonly rulePattern?: string;
+  /** Kept only for the lifetime of an explicit, pending review dialog. */
+  readonly reviewId?: string;
+}
+
 export interface ApprovalRequest {
   readonly approvalId: string;
   readonly runId: string;
@@ -251,10 +270,22 @@ export type SessionActivity =
   | { readonly kind: 'run'; readonly run: RunRecord }
   | { readonly kind: 'compaction'; readonly compactionId: string };
 
+/** The latest unresolved outcome, without provider payloads or raw diagnostics. */
+export interface ProviderWarning {
+  readonly runId: string | null;
+  readonly compactionId: string | null;
+  readonly seq: number;
+  readonly reason?: 'cancelled' | 'interrupted';
+}
+
 export interface SessionView {
   readonly session: SessionRecord;
   readonly lastSeq: number;
   readonly messages: readonly HistoryMessage[];
+  readonly messageRunIds?: readonly (string | null)[];
+  /** Journal deltas from the active run after the last committed message, through lastSeq. */
+  readonly partialAssistant?: { readonly runId: string; readonly content: string; readonly reasoning: string };
+  readonly providerWarning?: ProviderWarning;
   readonly checkpoint: CompactionCheckpoint | null;
   readonly approvals: readonly ApprovalRequest[];
   readonly activity: SessionActivity;
@@ -336,7 +367,7 @@ export interface WorkflowView {
 }
 
 // Goals
-export type GoalStatus = 'active' | 'paused' | 'blocked' | 'complete';
+export type GoalStatus = 'active' | 'paused' | 'blocked' | 'complete' | 'cancelled';
 
 export interface GoalRecord {
   readonly goalId: string;
@@ -397,6 +428,7 @@ export interface WorkspaceFilePreview {
   readonly mimeType: string;
   readonly language?: string;
   readonly content?: string;
+  readonly version?: string;
   readonly dataUrl?: string;
   readonly truncated: boolean;
 }
@@ -465,6 +497,7 @@ export interface FileCheckpointView {
   readonly afterExists: boolean;
   readonly diffPreview: string;
   readonly externallyModified: boolean;
+  readonly currentSha256: string | null;
 }
 
 export interface NonRecoverableOp {
@@ -558,6 +591,7 @@ export interface ToolCallTrace {
   readonly toolCallId: string;
   readonly parentToolCallId: string | null;
   readonly toolName: string;
+  readonly execution?: 'returned' | 'execution_error' | 'denied' | 'cancelled' | 'not_started' | 'pending' | 'inherited' | 'unknown';
   readonly startedAt: number | null;
   readonly finishedAt: number | null;
   readonly durationMs: number | null;
@@ -630,37 +664,7 @@ export interface SessionObservabilityView {
   readonly hooks: readonly HookExecutionRecord[];
 }
 
-// Browser
-export interface BrowserTab {
-  readonly id: string;
-  readonly url: string;
-  readonly title: string;
-  readonly active: boolean;
-}
-
-export interface BrowserView {
-  readonly sessionId: string;
-  readonly status: 'stopped' | 'starting' | 'ready' | 'failed';
-  readonly control: 'agent' | 'human' | 'transitioning';
-  readonly revision: number;
-  readonly pageId: string | null;
-  readonly url: string;
-  readonly title: string;
-  readonly tabs: readonly BrowserTab[];
-  readonly viewport: { readonly width: number; readonly height: number };
-  readonly error: { readonly code: string; readonly message: string; readonly retryable?: boolean } | null;
-  readonly updatedAt: number;
-}
-
-export interface BrowserFrame {
-  readonly pageId: string;
-  readonly revision: number;
-  readonly width: number;
-  readonly height: number;
-  readonly mimeType: 'image/jpeg' | 'image/png';
-  readonly data: string;
-  readonly capturedAt: number;
-}
+export type { BrowserTab, BrowserView, BrowserFrame, BrowserActionResponse } from '@helmharness/contracts';
 
 // Desktop
 export type DesktopMode = 'agent' | 'human' | 'draining' | 'releasing';

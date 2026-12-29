@@ -1,10 +1,16 @@
-const MIN_MAJOR = 22;
-const MIN_MINOR = 18;
-const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);
+import { pathToFileURL } from 'node:url';
 
-if (major < MIN_MAJOR || (major === MIN_MAJOR && minor < MIN_MINOR)) {
-  process.stderr.write(
-    `HelmHarness requires Node >=${MIN_MAJOR}.${MIN_MINOR}.0 (LTS 22/24 or newer with native TypeScript support); current ${process.versions.node}.\n`,
-  );
+// Match the workspace engines before installing dependencies. The pinned
+// TypeScript language server sets the 22.x floor and Vitest excludes 23.x.
+export const supportedNodeRange = '^22.22.2 || >=24.0.0';
+
+export function supportsNode(version) {
+  if (!/^\d+\.\d+\.\d+$/.test(version)) return false;
+  const [major, minor, patch] = version.split('.').map(Number);
+  return major >= 24 || (major === 22 && (minor > 22 || (minor === 22 && patch >= 2)));
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url && !supportsNode(process.versions.node)) {
+  process.stderr.write(`HelmHarness requires Node ${supportedNodeRange}. Current Node ${process.versions.node}.\n`);
   process.exitCode = 1;
 }

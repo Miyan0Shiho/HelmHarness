@@ -27,7 +27,7 @@
 - **4 包严格有向无环图（DAG）与单一真相源**：引入 `packages/contracts`（`@helmharness/contracts`），将权限模式/规则、审批动作、DeepSeek 模型与定价、DAG 分支与协议 Schema 统一沉淀至共享零框架契约层；`scripts/check-architecture.mjs` 强制执行 `contracts → runtime → server → web` 静态边约束（218 源文件），`packages/runtime` 仍保持零 Web/SQLite/React/OS 进程依赖。
 - **DeepSeek 原生与安全底座**：移除伪多商预设，聚焦 DeepSeek 视觉多模态（`user`/`tool` 图片块）、思维链、`medium` 推理强度、`fastModel` 副模型与 KV 缓存成本统计；凭据优先经 macOS Keychain 加密持久化，富媒体二进制通过内容寻址 `BlobStore`（`/api/blobs/:blobId`）解耦 SQLite，`/api/stream` 提供全局多会话事件总线。
 - **四档权限与规则引擎（`apps/server/src/permissions/`）**：统一 `plan` / `ask` / `auto-edit` / `sandbox-auto` 四档会话策略、会话/持久化 Allow/Deny 规则、安全只读 Shell 分类器与破坏性命令守卫；与 Runtime `PermissionGatePort`、`PreToolUse` Hook `updatedInput`/`permissionDecision` 协同工作。
-- **Shadow-Git 全工作区快照与对话 DAG（`apps/server/src/checkpoints/shadow-git.ts` + `storage/sqlite-store.ts`）**：Shadow-Git 裸仓库（独立于用户 `.git`）透明捕获 `shell`/`task_*`/`mcp__*` 产生的工作区文件改动，支持多阶段逆序恢复、外部编辑 409 冲突阻断与显式 `force` 覆盖，以及原子级文件+对话同步回退；会话支持分支树查询、任意轮次编辑重发/重新生成/分叉与 `helm/` Worktree 管理。
+- **Shadow-Git 工作区快照与对话 DAG**。独立裸仓库捕获 `shell`、`task_*` 和 `mcp__*` 执行期间可观测的文件改动。支持多阶段恢复、外部编辑 409 阻断和显式 `force` 覆盖。[文件恢复](apps/server/src/checkpoints/restore.ts)先校验整批快照，再按文件替换，同步失败时逆序补偿。文件系统、检查点库和对话库之间没有跨库原子提交。会话支持分支树查询、编辑重发、重新生成、分叉和 `helm/` Worktree 管理。
 - **高性能前端与 IDE 工作台（`apps/web`）**：`shiki/core` + JS 引擎将生产构建体积由 12 MB / 366 文件压缩至 4.4 MB / 92 文件；`<StreamingTurnLeaf>` 叶节点订阅与 60fps rAF 节流隔离流式 Token 渲染；工作台支持文件/全文 Grep/Git Diff/内联原子保存、滚动尾缓冲终端任务 Tab、浏览器 FIFO 队列与隐藏 `<textarea>` CJK IME 输入桥接。
 
 ## v0.4.0 单协议自研前端架构（Phase 7 已完成切换）
@@ -52,7 +52,7 @@
 
 ## 执行与开发工作流
 
-- Runtime 管理运行、纠正指令与审批。Web 打开纠正表单时固定 runId，REST 和 DSH 都按该 ID 投递。工具准备可能跨越一次纠正，登记审批前须重新检查取消和纠正状态。QuickJS 通过同一个 Runtime 调用子工具，父子事件供审计和 UI 使用，模型只接收外层结果。
+- Runtime 管理运行、纠正指令与审批。Web 通过 `POST /api/sessions/:id/steer` 携带目标 runId。工具准备可能跨越一次纠正，登记审批和实际派发前均须重新检查取消和纠正状态。QuickJS 通过同一个 Runtime 调用子工具，父子事件供审计和 UI 使用，模型只接收外层结果。
 - [执行模块](apps/server/src/execution/README.md)为前台命令、后台管道与 PTY 提供相同的启动策略。OS 限制只覆盖这条启动路径。浏览器、桌面与 MCP 另有权限边界。
 - SQLite 保存分叉来源、安全历史和压缩点。Git worktree 独立于敏感数据目录。只读审查会话持久化审查身份，工具注册表在准备和执行时限制能力，分叉继承该身份。比较范围和机制见[工作流说明](docs/work/execution-workflows.md)。
 
@@ -60,11 +60,11 @@
 
 ## 当前状态与选择
 
-2026-12-03 已从清理后基线 f7730e5 恢复开发。当前设计是内核独立、传输适配与真实 DSH 前端复用；模块是否可运行以[工作状态](docs/work/current.md)和实际验收为准。清理前实现没有被Git追踪，只在仓库外恢复副本保留；f7730e5基线含53个文档/入口文件，不含旧应用源码。
+2026-12-03 从清理后基线 f7730e5 恢复开发。该基线含 53 个文档和入口文件，清理前未被 Git 追踪的实现只在仓库外恢复副本保留。早期复用 DSH 前端，v0.4.0 起由独立的 `apps/web` 经 REST 和 SSE 连接服务。模块是否可运行以[工作状态](docs/work/current.md)和实际验收为准。
 
 比较了两种内核结构：由 HTTP/DSH 路由分别维护运行、审批和工具状态，或由独立 Runtime 统一拥有运行状态、路由只适配命令与事件。采用后者，使取消、结果配对、恢复和压缩只有一个负责者，避免浏览器、路由与后台循环竞争状态。
 
-前端比较 B（保留 DSH 前端容器，适配 boot/RPC/流）与 A（保留 ChatView/InputBar 等功能组件，替换服务入口）。已通过B的启动、静态隔离和真实浏览器门禁，采用固定alpha.2发布包，boot graph组合固定发布client入口和本地品牌、设置、目标、桌面、浏览器与MCP扩展。v0.1.0加入原生ui-approval与ui-settings-general；模型配置作为原生设置分区扩展。A保留为证据驱动的替代路径。发布包身份不等同研究源码SHA。
+首版曾比较保留 DSH 容器并适配 boot/RPC/流，与只保留 ChatView/InputBar 等组件两种方案。当时选用固定 alpha.2 发布包的容器，通过启动、静态隔离和浏览器门禁。v0.1.0 接入原生 ui-approval 与 ui-settings-general。发布包身份不等同研究源码 SHA。该链路已随[独立前端切换](CHANGELOG.md#v040)移除。
 
 ## 模块与写入边界
 
@@ -76,11 +76,11 @@
 | `apps/web` | 统一 pnpm workspace 下的自研 v0.5.0 Web 前端（`src/`），纯 REST + SSE 消费 `apps/server` 与 `@helmharness/contracts` |
 | 根工程与共享文档 | 主整合者：命令、统一锁文件、架构门禁、评估与真浏览器端到端验收 |
 
-外部输入在边界解析成类型，内部使用具名领域对象；非法状态用可区分联合表达。类型来源和具体导出由 Runtime 的单一模块承载，不再另造一套前后端并行定义。DSH wire 只在服务端适配层，不成为内核依赖。
+外部输入在边界解析成类型，内部使用具名领域对象，非法状态用可区分联合表达。跨包的领域和传输契约集中在 `packages/contracts`。Runtime 的执行端口和内部生命周期由内核维护。
 
 ## 内核端口约定
 
-当前类型入口为 packages/runtime/src/index.ts，应用操作入口为 apps/server/src/service-contract.ts。REST与DSH通过同一个HarnessService，每个会话复用同一Runtime处理submit与compact；活动运行保留开始时配置，空闲后才替换实例。
+内核类型入口为 `packages/runtime/src/index.ts`，应用操作入口为 `apps/server/src/service-contract.ts`。REST 通过 HarnessService 为每个会话复用同一个 Runtime 处理 submit 与 compact。活动运行保留开始时配置，空闲后才替换实例。
 
 - Runtime 接受提交消息（sessionId、requestId、text）、取消（runId）、审批（approvalId、decision）与压缩/继续命令，返回运行身份并提供可等待的执行结果。
 - Provider 接受已经组装的模型历史、工具定义、AbortSignal，输出正文/思考增量及完整 assistant/tool_calls 终态。协议适配器负责流式聚合/终止证据，内核在副作用前校验工具名、唯一 id、完整 JSON/schema；不执行半截工具参数。
@@ -97,9 +97,9 @@
 
 版本的完整能力与验收见 [v0.2.0 开发](docs/work/v0.2.0.md)。执行适配器继续通过 Runtime 的 ToolRegistry 端口组合，第三方协议、浏览器和原生进程留在服务端。审批、开始事件、执行、结果持久化及取消不因新增工具另开通道。
 
-当前内核新增 `InstructionSource.load({sessionId, runId, signal})`。每个模型步骤在预算计算前读取一次宿主提供的有效项目规则和已激活技能；该快照同时用于本次预算与模型请求，与固定 systemPrompt 合并，不写进完整历史。前一步的 skill 激活可立即影响后一步；压缩仅改变历史投影，不会删除独立的有效指令。等待指令加载时收到取消，不能继续发模型请求。文件发现、作用域和 Skill 格式解析由服务适配器负责，内核不读文件或依赖特定 Skill 目录。
+内核通过 `InstructionSource.load({sessionId, runId, signal})` 在预算计算前读取宿主提供的有效项目规则和已激活技能。每次组装使用一份快照，与固定 systemPrompt 合并后同时用于预算与模型请求，不写进完整历史。前一步的 skill 激活可立即影响后一步。压缩仅改变历史投影，不会删除独立的有效指令。等待指令或压缩时收到取消就停止发起请求。主答派发前收到纠正时，保留已提交的压缩检查点，应用纠正并重新加载本步指令，不消耗额外主答步数。已发出的请求仍占用步数。文件发现、作用域和 Skill 格式解析由服务适配器负责，内核不读文件或依赖特定 Skill 目录。
 
-当前工具结果可持久化 `contentBlocks` 和 `structuredContent`，保留有界文本回退；完整SQLite历史与DSH投影保留丰富数据。DeepSeek按模型能力发送tool图片块，未知模型默认只发文本，预算计入每图1024 token，适配器另限单图与整个JSON请求字节。base64不进入文本回退或摘要。`read_image`已接实际会话，MCP/Web已改为canonical富结果；Provider图片wire经loopback请求验证，未调用真实付费模型。
+工具结果可在 SQLite 中持久化 `contentBlocks` 和 `structuredContent`，并保留有界文本回退。DeepSeek 按模型能力发送工具图片块，接受图片时默认每图计入 1,024 个估算 Token，未知模型只发文本。适配器另限单图与整个 JSON 请求字节。base64 不进入文本回退或摘要。`read_image` 已接实际会话，MCP 和 Web 使用统一富结果。Provider 图片请求经过本地回环验证，未调用真实付费模型。
 
 搜索/抓取沿用当前模型设置的服务地址和origin绑定凭据，仍需工具审批。会话资源可为替换后的Runtime创建新工具组合，保留本地进程、技能与LSP管理器；旧待审工具继续绑定旧服务地址，凭据origin改变后旧调用不可取得新地址的key。后台任务按会话落私有有界磁盘spool，保留已存开头、计数未保存字节，服务close结束进程并清理该会话日志；它不宣称跨崩溃恢复任务。
 
@@ -113,14 +113,14 @@
 
 ## 实际接线与额外约束
 
-DSH聊天与原生审批通过HTTP unary和 `/api/remote.mux` WebSocket；原生设置分区通过REST保存模型配置，会话header操作通过REST与SSE命名record事件读取同一服务投影。Fastify在JSON解析前把DSH RPC原始流交给transport；REST的settings精确路径不能吞掉DSH settings/describe。
+[Web 请求](apps/web/src/api/endpoints.ts)通过 REST 提交消息、纠正当前运行、审批、取消和发起压缩。[服务端路由](apps/server/src/http.ts)把请求交给 HarnessService。会话 SSE 使用命名 `record` 事件，跨标签通知另走 `/api/stream`。
 
-生产入口显式启用DSH waterfall，审批由原生composer卡片接管；工具名、完整输入和审批ID仍来自本项目服务。只有allowed-once/rejected的明确答案才能解决审批；next、视图离开或框架错误保留pending，重连可重发。REST审批端点保留给API调用，不再有重复UI入口。会话header操作跟随native sessionId，以身份和请求代次丢弃迟到响应，不自行维护run状态机。压缩的请求受理、运行中和完成分开显示，运行中保留停止入口。
+[审批条](apps/web/src/components/chat/ApprovalBar.tsx)以审批 ID 向 `POST /api/approvals/:id` 提交选择。[审批契约](packages/contracts/src/permissions.ts)区分仅本次、会话、持久规则与拒绝。工具执行仍须通过 Runtime 的当前策略、审批和取消检查。断开页面不等于批准。
 
-本地Host经共享Host/Origin准入后只发布已实现action的精确访问快照；owner=false不代表远程用户或OS权限降级，而是让上游UI隐藏未实现的工作区改名/删除、会话fork/pin等操作。工具审批仍由Runtime/Store独立控制。SessionView.lastSeq在历史投影之前读取，以该游标续接SSE允许少量重读而不遗漏并发追加；通知还须绑定本次compactionId，不能把历史重放当作新操作。原生会话已读标记属于当前Host内存投影，完成轮次从持久日志的wire投影派生，标记操作不改模型历史；重启恢复执行历史与保留已读提醒分别处理。
+SessionView.lastSeq 在历史投影之前读取，以该游标续接 SSE 允许少量重读而不遗漏并发追加。重放历史压缩记录与当前请求的压缩结果应按 compactionId 区分。
 
-Store seq从1起，DSH wire seq从0起；wire是可重建的视图。requestId、model、providerId写在持久消息事件上，重启不从当前设置或内存RPC映射补造历史身份。取消后从已持久delta构造interrupted部分消息，只用于UI，工具参数不从半流执行。
+Store seq 从 1 起。[会话事件流](apps/web/src/api/stream.ts)按收到的序号推进游标，断线后从该序号继续。requestId、model、providerId 写在持久消息事件上。工具执行要求完整的终结消息和通过校验的参数，流中的部分参数不会触发执行。
 
-运行前估算system、tools、全部需回传的reasoning和模型投影；输出预算另行预留512余量。摘要自身也受相同预算约束，长前缀分段滚动，全部成功且缩小后才写检查点，最多64段。中文/emoji不再统一按length/4估算；仍是近似，不是提供方tokenizer或账单。
+派发前估算系统指令、工具定义、需回传的推理及模型可见投影。Runtime 默认预留 8,192 个输出 Token 和 512 个安全余量，宿主可覆盖。摘要请求同样受输入预算约束，长前缀最多分 64 段滚动处理，全部成功且投影缩小后才写检查点。多语言估算只用于预算和比较，账单需要提供方用量及对应价格。
 
-实例锁先于恢复；恢复不重放外部动作。HTTP、WS升级共享loopback Host/Origin准入。根AST门禁与负例阻止Runtime依赖Web/SQLite和生产服务导入fixture；静态门禁不等于任意代码没有网络行为。
+实例锁先于恢复，恢复不重放外部动作。HTTP 和 SSE 经过本地 Host/Origin 准入。根 AST 门禁与负例阻止 Runtime 依赖 Web 或 SQLite，并限制生产服务导入 fixture。仅凭静态门禁不能推断代码没有网络行为。

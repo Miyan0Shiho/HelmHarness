@@ -1,9 +1,9 @@
-import { createReadStream, existsSync, statSync } from 'node:fs';
 import { extname } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ServiceFailure } from '../service-contract.ts';
 import type { FileArtifactManagementApi } from './manager.ts';
+import { publicArtifact, publicFile } from './public.ts';
 import { FileProcessingError } from './types.ts';
 
 const SessionParams = z.object({ id: z.string().min(1).max(256) });
@@ -84,7 +84,7 @@ export function registerFileRoutes(
     const { id } = SessionParams.parse(request.params);
     await requireCwd(id);
     return {
-      files: options.manager.listFiles(id),
+      files: options.manager.listFiles(id).map(publicFile),
       modelSupportsVision: options.supportsVision(),
     };
   });
@@ -106,27 +106,27 @@ export function registerFileRoutes(
           })),
     });
     options.onFilesChanged?.(id);
-    return { files: created };
+    return { files: created.map(publicFile) };
   });
 
   app.get('/api/sessions/:id/files/:fileId/content', async (request, reply) => {
     const { id, fileId } = FileParams.parse(request.params);
-    await requireCwd(id);
+    const cwd = await requireCwd(id);
     const record = options.manager.getFile(id, fileId);
-    if (record === null || !existsSync(record.storedPath)) {
+    if (record === null) {
       throw new FileProcessingError('FILE_NOT_FOUND', 'File not found.', 404);
     }
     const baseMime = record.mimeType.split(';')[0]?.trim().toLowerCase() ?? 'application/octet-stream';
     const allowInline = SAFE_INLINE_MIMES.has(baseMime);
     const servedMime = allowInline ? baseMime : 'application/octet-stream';
-    const stat = statSync(record.storedPath);
+    const { stream, size } = options.manager.openFileContent(cwd, record);
     reply.header('content-type', servedMime);
-    reply.header('content-length', String(stat.size));
+    reply.header('content-length', String(size));
     reply.header('content-disposition', contentDisposition(allowInline ? 'inline' : 'attachment', record.originalName));
     reply.header('content-security-policy', "default-src 'none'; sandbox");
     reply.header('x-content-type-options', 'nosniff');
     reply.header('x-frame-options', 'DENY');
-    return reply.send(createReadStream(record.storedPath));
+    return reply.send(stream);
   });
 
   app.delete('/api/sessions/:id/files/:fileId', async request => {
@@ -141,7 +141,7 @@ export function registerFileRoutes(
   app.get('/api/sessions/:id/artifacts', async request => {
     const { id } = SessionParams.parse(request.params);
     await requireCwd(id);
-    return { artifacts: options.manager.listArtifacts(id) };
+    return { artifacts: options.manager.listArtifacts(id).map(publicArtifact) };
   });
 
   app.post('/api/sessions/:id/artifacts', async request => {
@@ -157,66 +157,64 @@ export function registerFileRoutes(
       ...(body.renderPreview === undefined ? {} : { renderPreview: body.renderPreview }),
     });
     options.onArtifactsChanged?.(id);
-    return { artifact };
+    return { artifact: publicArtifact(artifact) };
   });
 
   app.get('/api/sessions/:id/artifacts/:artifactId/download', async (request, reply) => {
     const { id, artifactId } = ArtifactParams.parse(request.params);
-    await requireCwd(id);
+    const cwd = await requireCwd(id);
     const artifact = options.manager.getArtifact(id, artifactId);
-    if (artifact === null || !existsSync(artifact.filePath)) {
+    if (artifact === null) {
       throw new FileProcessingError('FILE_NOT_FOUND', 'Artifact file not found.', 404);
     }
-    const stat = statSync(artifact.filePath);
+    const { stream, size } = await options.manager.openArtifactContent(cwd, artifact, 'download');
     reply.header('content-type', artifact.mimeType);
-    reply.header('content-length', String(stat.size));
+    reply.header('content-length', String(size));
     reply.header('content-disposition', contentDisposition('attachment', artifact.fileName));
     reply.header('x-content-type-options', 'nosniff');
-    return reply.send(createReadStream(artifact.filePath));
+    return reply.send(stream);
   });
 
   app.get('/api/sessions/:id/artifacts/:artifactId/preview', async request => {
     const { id, artifactId } = ArtifactParams.parse(request.params);
-    await requireCwd(id);
+    const cwd = await requireCwd(id);
     const artifact = options.manager.getArtifact(id, artifactId);
     if (artifact === null) throw new FileProcessingError('FILE_NOT_FOUND', 'Artifact not found.', 404);
+    const hasPdf = await options.manager.hasPdfPreview(cwd, artifact);
+    const view = publicArtifact(artifact);
     return {
       artifactId: artifact.artifactId,
       format: artifact.format,
       mimeType: artifact.mimeType,
       pageCount: artifact.previewPages.length,
-      hasPdf: artifact.previewPdfPath !== null && existsSync(artifact.previewPdfPath),
-      pages: artifact.previewPages.map((_, index) =>
-        `/api/sessions/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/preview/${String(index + 1)}`,
-      ),
-      pdfUrl: artifact.previewPdfPath !== null && existsSync(artifact.previewPdfPath)
-        ? `/api/sessions/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/preview/pdf`
-        : null,
+      hasPdf,
+      pages: view.previewPages,
+      pdfUrl: hasPdf ? view.previewPdfPath : null,
     };
   });
 
   app.get('/api/sessions/:id/artifacts/:artifactId/preview/pdf', async (request, reply) => {
     const { id, artifactId } = ArtifactParams.parse(request.params);
-    await requireCwd(id);
+    const cwd = await requireCwd(id);
     const artifact = options.manager.getArtifact(id, artifactId);
-    if (artifact === null || artifact.previewPdfPath === null || !existsSync(artifact.previewPdfPath)) {
+    if (artifact === null || artifact.previewPdfPath === null) {
       throw new FileProcessingError('FILE_NOT_FOUND', 'PDF preview is not available for this artifact.', 404);
     }
-    const stat = statSync(artifact.previewPdfPath);
+    const { stream, size } = await options.manager.openArtifactContent(cwd, artifact, 'pdf');
     reply.header('content-type', 'application/pdf');
-    reply.header('content-length', String(stat.size));
+    reply.header('content-length', String(size));
     reply.header('content-disposition', contentDisposition('inline', `${artifact.fileName}.pdf`));
     reply.header('content-security-policy', "default-src 'none'; sandbox");
     reply.header('x-content-type-options', 'nosniff');
-    return reply.send(createReadStream(artifact.previewPdfPath));
+    return reply.send(stream);
   });
 
   app.get('/api/sessions/:id/artifacts/:artifactId/preview/:page', async (request, reply) => {
     const { id, artifactId, page } = PreviewPageParams.parse(request.params);
-    await requireCwd(id);
+    const cwd = await requireCwd(id);
     const artifact = options.manager.getArtifact(id, artifactId);
     const imgPath = artifact?.previewPages[page - 1];
-    if (imgPath === undefined || !existsSync(imgPath)) {
+    if (!artifact || imgPath === undefined) {
       throw new FileProcessingError('FILE_NOT_FOUND', 'Preview page not found.', 404);
     }
     const ext = extname(imgPath).toLowerCase();
@@ -224,10 +222,10 @@ export function registerFileRoutes(
       : ext === '.webp' ? 'image/webp'
       : ext === '.gif' ? 'image/gif'
       : 'image/png';
-    const stat = statSync(imgPath);
+    const { stream, size } = await options.manager.openArtifactContent(cwd, artifact, page);
     reply.header('content-type', mime);
-    reply.header('content-length', String(stat.size));
+    reply.header('content-length', String(size));
     reply.header('x-content-type-options', 'nosniff');
-    return reply.send(createReadStream(imgPath));
+    return reply.send(stream);
   });
 }

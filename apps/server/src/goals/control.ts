@@ -4,7 +4,7 @@ import type { GoalControlOutcome, GoalToolControl } from './tools.ts';
 /** The driver operations a production tool control needs. */
 export interface GoalContinuationController {
   arm(ref: GoalRef): Promise<GoalDriverReport>;
-  resume(ref: GoalRef): Promise<GoalDriverReport>;
+  resume(ref: GoalRef & { readonly expectedRevision: number }): Promise<GoalDriverReport>;
 }
 
 function continuation(report: GoalDriverReport): GoalControlOutcome {
@@ -29,7 +29,7 @@ export function createDriverGoalControl(driver: GoalContinuationController): Goa
       sessionId: goal.sessionId, goalId: goal.goalId,
     })),
     onResumed: async goal => continuation(await driver.resume({
-      sessionId: goal.sessionId, goalId: goal.goalId,
+      sessionId: goal.sessionId, goalId: goal.goalId, expectedRevision: goal.revision,
     })),
   };
 }

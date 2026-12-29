@@ -157,6 +157,17 @@ describe('tool observer time is included in post-processing', () => {
 });
 
 describe('per-attempt trace contract', () => {
+  it('keeps usage provisional when the adapter emits another delta after its terminal turn', async () => {
+    const cap = await run({ id: 'synthetic', async *stream() {
+      yield { type: 'turn', message: {
+        role: 'assistant', finishReason: 'stop', content: 'ok', reasoning: '', toolCalls: [],
+      }, usage: { promptTokens: 10, completionTokens: 3, totalTokens: 13 } };
+      yield { type: 'content', delta: 'late' };
+    } });
+    expect(cap.last()).toMatchObject({ issue: 'after_finish', validTerminal: false,
+      usageState: 'provisional', usage: { totalTokens: 13 }, output: null });
+  });
+
   it.each([
     { label: 'stop', frames: normal, issue: null, finish: 'stop', state: 'settled', total: 123 },
     { label: 'length', frames: [contentChunk('half'), finishChunk('length'), usageChunk(100, 23)],
@@ -172,8 +183,19 @@ describe('per-attempt trace contract', () => {
       finish: 'stop', state: 'settled', total: 123 },
     { label: 'two different reports', frames: [...normal, usageChunk(100, 24)], issue: null,
       finish: 'stop', state: 'conflicting', total: null },
+    { label: 'conflicting cache aliases', frames: [finishChunk('stop'), { choices: [], usage: {
+      prompt_tokens: 100, completion_tokens: 23, total_tokens: 123,
+      prompt_cache_hit_tokens: 80, prompt_tokens_details: { cached_tokens: 90 },
+    } }], issue: 'invalid_usage', finish: 'stop', state: 'conflicting', total: null },
     { label: 'late frame', frames: [...normal, contentChunk('late')], issue: 'after_finish',
       finish: 'stop', state: 'provisional', total: 123 },
+    { label: 'unexpected alternative', frames: [{ choices: [
+      { index: 1, delta: { content: 'alternative' }, finish_reason: 'stop' },
+    ] }], issue: 'invalid_frame', finish: null, state: 'missing', total: null },
+    { label: 'ambiguous choices', frames: [{ choices: [
+      { index: 0, delta: { content: 'first' }, finish_reason: 'stop' },
+      { index: 1, delta: { content: 'second' }, finish_reason: 'stop' },
+    ] }], issue: 'invalid_frame', finish: null, state: 'missing', total: null },
   ])('$label', async ({ frames, issue, finish, state, total }) => {
     const cap = await run(fake(async () => response(...frames)));
     expect(cap.failed).toBe(issue !== null);
@@ -283,9 +305,127 @@ describe('per-attempt trace contract', () => {
     expect(cap.select('usage.observed')).toHaveLength(0);
     expect(cap.last()).toMatchObject({
       dispatches: 1, blocks: 0, status: null, headersMs: null, issue: 'network', errorCode: 'provider_network',
-      retriable: true, validTerminal: false, reports: 0, usageState: 'missing', usage: null,
+      retriable: false, validTerminal: false, reports: 0, usageState: 'missing', usage: null,
     });
     expect(JSON.stringify(cap.rows)).not.toMatch(/ECONNRESET|ENOTFOUND|PRIVATE-/);
+  });
+
+  it.each([
+    ['disconnect', 'provider_network'],
+    ['408', 'provider_unknown'],
+    ['502', 'provider_unavailable'],
+    ['no finish', 'provider_protocol'],
+    ['incomplete tool', 'provider_protocol'],
+  ])('never retries an ambiguous %s even with a host retry budget', async (mode, code) => {
+    const transport = vi.fn(async () => {
+      if (mode === 'disconnect') throw new TypeError('PRIVATE-ERROR');
+      if (mode === 'no finish') return response(contentChunk('partial'));
+      if (mode === 'incomplete tool') return response(
+        toolDeltaChunk(0, { id: 'a', name: 'PRIVATE-TOOL', arguments: '{' }), finishChunk('tool_calls'));
+      return new Response('PRIVATE-BODY', { status: Number(mode) });
+    });
+    const store = new MemoryStore();
+    const runtime = createRuntime({
+      provider: fake(transport), tools: new ScriptedTools(), store,
+      config: { model: 'fake', maxProviderRetries: 2 },
+    });
+    try {
+      const result = await (await runtime.submit({ sessionId: 's', requestId: 'r', text: 'one request' })).done;
+      expect(result).toMatchObject({
+        status: 'failed', error: { code, details: { providerOutcome: 'unknown' }, message: expect.stringMatching(/核对.*手动/) },
+      });
+      expect(JSON.stringify(result.error)).not.toContain('PRIVATE-');
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(store.eventsOfType('provider.retrying')).toHaveLength(0);
+      expect(store.eventsOfType('tool.started')).toHaveLength(0);
+    } finally { await runtime.close(); }
+  });
+
+  it.each(['recorded', 'disconnect', 'lost-ack', 'preflight'])(
+    'preserves the automatic summary outcome across failure journal and replay (%s)', async mode => {
+      const local = mode === 'preflight';
+      const transport = vi.fn(async () => { throw new TypeError('PRIVATE-TRANSPORT'); });
+      const provider = fake(transport, local ? { maxRequestBytes: 1 } : {});
+      const cap = capture();
+      const store = new MemoryStore();
+      store.seed('s', [
+        { role: 'user', content: 'old '.repeat(740) },
+        { role: 'assistant', content: 'prior', reasoning: '', toolCalls: [], finishReason: 'stop' },
+      ]);
+      const append = store.appendEvent.bind(store);
+      let writes = 0;
+      store.appendEvent = async event => {
+        if (event.type !== 'compaction.failed') return append(event);
+        writes++;
+        if (mode === 'recorded') return append(event);
+        if (mode === 'lost-ack') await append(event);
+        throw new Error('PRIVATE-DATABASE');
+      };
+      const open = () => createRuntime({
+        store, provider, tools: new ScriptedTools(), diagnostics: cap.port,
+        config: {
+          model: 'fake', maxProviderRetries: 2, systemPrompt: 'answer',
+          contextWindowTokens: 512, reservedOutputTokens: 64, contextSafetyMarginTokens: 16,
+          compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 0, summaryInstructions: 'summarize' },
+        },
+      });
+      const input = { sessionId: 's', requestId: 'r', text: 'continue' };
+      const runtime = open();
+      const result = await runtime.submit(input).then(handle => handle.done).finally(() => runtime.close());
+      const [start] = store.eventsOfType('compaction.started');
+      expect(start?.trigger).toBe('auto_budget');
+      expect(result).toMatchObject({
+        status: 'failed',
+        error: {
+          code: mode === 'recorded' ? 'CONTEXT_BUDGET_EXCEEDED' : 'STORE_FAILURE',
+          details: {
+            compactionId: start!.compactionId, summaryCode: local ? 'provider_bad_request' : 'provider_network',
+          },
+        },
+      });
+      expect(result.error?.details?.['providerOutcome']).toBe(local ? undefined : 'unknown');
+      if (local) expect(result.error?.message).not.toMatch(/费用|手动重试/);
+      else expect(result.error?.message).toMatch(/核对.*手动/);
+      expect(JSON.stringify([store.events, cap.rows])).not.toContain('PRIVATE-');
+      const events = store.events.map(row => row.event.type);
+      expect(events.slice(events.indexOf('compaction.started'))).toEqual([
+        'compaction.started',
+        ...(mode === 'recorded' || mode === 'lost-ack' ? ['compaction.failed'] : []),
+        'run.status',
+      ]);
+      expect(store.events.at(-1)?.event).toMatchObject({ status: 'failed', error: result.error });
+      expect(store.eventsOfType('provider.retrying')).toHaveLength(0);
+      expect(store.eventsOfType('message.assistant')).toHaveLength(0);
+      expect(store.checkpointOf('s')).toBeNull();
+
+      const count = store.events.length;
+      const restarted = open();
+      try {
+        const replay = await restarted.submit(input);
+        expect(replay.duplicate).toBe(true);
+        expect(await replay.done).toMatchObject({ runId: result.runId, status: 'failed', error: result.error });
+        expect(store.events).toHaveLength(count);
+      } finally { await restarted.close(); }
+      expect(writes).toBe(1);
+      expect(cap.select('provider.attempted').map(row => row.scope.purpose)).toEqual(['summary']);
+      expect(transport).toHaveBeenCalledTimes(local ? 0 : 1);
+    },
+  );
+
+  it('keeps explicit retry opt-in for an actual rate-limit rejection', async () => {
+    let attempts = 0;
+    const provider = fake(async () => ++attempts === 1
+      ? new Response('PRIVATE-BODY', { status: 429 }) : response(...normal));
+    const store = new MemoryStore();
+    const runtime = createRuntime({
+      provider, tools: new ScriptedTools(), store, config: { model: 'fake', maxProviderRetries: 1 },
+    });
+    try {
+      const result = await (await runtime.submit({ sessionId: 's', requestId: 'r', text: 'try once' })).done;
+      expect(result.status).toBe('completed');
+      expect(attempts).toBe(2);
+      expect(store.eventsOfType('provider.retrying')).toHaveLength(1);
+    } finally { await runtime.close(); }
   });
 
   it('observes explicit cancellation separately from a transport timeout and never settles either', async () => {
@@ -357,7 +497,8 @@ describe('per-attempt trace contract', () => {
       dispatch() {}, headers() {}, failed, frame() {}, finish() {}, issue() {},
     } });
     await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({
-      code: 'provider_network', retriable: true, message: 'Provider connection failed',
+      code: 'provider_network', retriable: false, message: expect.stringMatching(/^Provider connection failed.*核对/),
+      details: { providerOutcome: 'unknown' },
     });
     expect(failed).toHaveBeenCalledExactlyOnceWith(false, 'dns');
   });

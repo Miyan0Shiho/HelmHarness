@@ -1,5 +1,6 @@
 import type { HistoryMessage } from '../domain/messages.js';
 import { estimateMessagesTokens } from '../internal/estimate.js';
+import type { SourceText } from './read-index.js';
 
 export interface RecentReads {
   readonly state: 'carried' | 'no_room' | 'ineligible';
@@ -18,7 +19,7 @@ export interface RecentReads {
  * This path reads no filesystem, checkpoint text or diagnostic store.
  */
 export function recentReads(history: readonly HistoryMessage[], requestStart: number, cut: number,
-  room: number): RecentReads {
+  room: number, currentSources?: () => readonly SourceText[]): RecentReads {
   const skip: RecentReads = { state: 'ineligible', start: cut, end: cut, tokens: 0, allowance: 0, room };
   if (cut !== history.length || !Number.isSafeInteger(requestStart) || requestStart < 0
     || history[requestStart]?.role !== 'user' || !Number.isSafeInteger(room)) return skip;
@@ -42,5 +43,12 @@ export function recentReads(history: readonly HistoryMessage[], requestStart: nu
   // guarantee the provider count. Never relax the existing input budget.
   const allowance = Math.max(128, Math.ceil(tokens / 5));
   const state = tokens + allowance <= room ? 'carried' : 'no_room';
+  if (state === 'carried' && currentSources) {
+    // A whole receipt is at least as sensitive as a recovered excerpt. Every
+    // member must still be authorized for the exact version and position.
+    const positions = new Set(currentSources()
+      .filter(source => source.proposal === start).map(source => source.position));
+    for (let n = start + 1; n < cut; n++) if (!positions.has(n)) return skip;
+  }
   return { state, start, end: cut, tokens, allowance, room };
 }

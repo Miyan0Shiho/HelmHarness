@@ -21,6 +21,7 @@ export function createSecretVault(options: {
   const env = options.environment ?? process.env;
   const platform = options.platform ?? process.platform;
   const disabled = env.HELMHARNESS_SECRET_STORE === 'file'
+    || process.env.NODE_TEST_CONTEXT !== undefined
     || env.NODE_ENV === 'test'
     || env.VITEST !== undefined
     || env.NODE_TEST_CONTEXT !== undefined

@@ -1,6 +1,7 @@
-import { chmodSync, mkdirSync, existsSync } from 'node:fs';
+import { mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { assertDatabaseFiles, protectDatabaseFiles } from '../storage/database.ts';
 
 export const stepExpression = "CASE WHEN json_valid(payload) THEN json_extract(payload,'$.step') END";
 export const attributionFilter = `run IS NOT NULL AND
@@ -69,9 +70,9 @@ export function openTraceDatabase(dataDir: string, disabled: boolean): TraceData
   const path = join(dataDir, 'diagnostics.sqlite');
   if (disabled && !existsSync(path)) return;
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  assertDatabaseFiles(path);
   const db = new Database(path, { timeout: 20 });
   try {
-    try { chmodSync(path, 0o600); } catch { /* Non-POSIX filesystem. */ }
     const version = db.pragma('user_version', { simple: true });
     if (version !== 0 && version !== 1) throw new Error('Unsupported diagnostic schema');
     // Many tiny transactions touch multiple index pages. Smaller pages reduce
@@ -86,6 +87,8 @@ export function openTraceDatabase(dataDir: string, disabled: boolean): TraceData
     // Keep the automatic checkpoint threshold close to 4 MiB on both layouts.
     db.pragma('wal_autocheckpoint=' + Math.max(1, Math.floor(4194304 / pageBytes)));
     db.pragma('journal_size_limit=4194304');
+    db.pragma('user_version', { simple: true });
+    protectDatabaseFiles(path);
     db.transaction(() => db.exec(SCHEMA))();
     return db;
   } catch (error) {
@@ -130,6 +133,7 @@ export function expire(db: TraceDatabase, now: number, retention: TraceRetention
 /** Reuse the hot statements. A statement, like the transaction using it,
  * belongs to exactly one connection. Do not cache any of its input data. */
 export function prepareWrites(db: TraceDatabase) {
+  let eviction: ReturnType<typeof prepareEviction> | undefined;
   return {
     touch: db.prepare(`INSERT INTO sessions(trace,owner,inherited,legacy,dropped)
       VALUES(?,?,?,?,?) ON CONFLICT(trace) DO UPDATE SET
@@ -145,6 +149,23 @@ export function prepareWrites(db: TraceDatabase) {
     // need no per-row mapping from SQLite's column names to JS properties.
     size: db.prepare<[string], [own: number, total: number]>(
       'SELECT sessions.bytes AS own, capacity.bytes AS total FROM sessions, capacity WHERE trace=? AND capacity.id=1').raw(),
+    eviction: () => eviction ??= prepareEviction(db),
+  };
+}
+
+// Use the writer's own connection and keep cold eviction work out of normal
+// startup. A large manifest can displace hundreds of older events at once.
+function prepareEviction(db: TraceDatabase) {
+  return {
+    global: db.prepare<[], [string, number]>('SELECT trace, seq FROM observations ORDER BY seq LIMIT 1').raw(),
+    own: db.prepare<[string], number>('SELECT seq FROM observations WHERE trace=? ORDER BY seq LIMIT 1').pluck(),
+    prefix: db.prepare<[string], [number, number]>(
+      'SELECT seq, bytes FROM observations WHERE trace=? ORDER BY seq LIMIT 64').raw(),
+    hasEvidence: db.prepare<[string], number>('SELECT 1 FROM evidence WHERE trace=? LIMIT 1').pluck(),
+    mark: db.prepare('UPDATE sessions SET capped=1 WHERE trace=? AND capped=0'),
+    details: db.prepare('DELETE FROM evidence WHERE trace=? AND last_seq<=?'),
+    single: db.prepare('DELETE FROM observations WHERE seq=?'),
+    range: db.prepare('DELETE FROM observations WHERE trace=? AND seq<=?'),
   };
 }
 
@@ -157,17 +178,33 @@ export function enforceCapacity(db: TraceDatabase, writer: ReturnType<typeof pre
     const [sessionBytes, totalBytes] = size;
     const own = sessionBytes > retention.perSession;
     if (!own && totalBytes <= retention.total) break;
-    const oldest = own ? { trace } : db.prepare<[], { trace: string }>(
-      'SELECT trace FROM observations ORDER BY seq LIMIT 1').get();
+    const evict = writer.eviction();
+    // Only combine deletions when the exact byte cost is in the ordered
+    // session index. Shared evidence can disappear on its last reference.
+    // Global eviction must preserve the order across interleaved sessions.
+    if (own && sessionBytes - retention.perSession >= 8192 && !evict.hasEvidence.get(trace)) {
+      const prefix = evict.prefix.all(trace);
+      let remaining = sessionBytes;
+      let through: number | undefined;
+      for (const [seq, bytes] of prefix) {
+        through = seq;
+        remaining -= bytes;
+        if (remaining <= retention.perSession) break;
+      }
+      if (through === undefined) break;
+      evict.mark.run(trace);
+      evict.range.run(trace, through);
+      continue;
+    }
+    const oldest = own ? [trace, evict.own.get(trace)] as const : evict.global.get();
     if (!oldest) break;
-    const row = db.prepare<[string], { seq: number }>(
-      'SELECT seq FROM observations WHERE trace=? ORDER BY seq LIMIT 1').get(oldest.trace);
-    if (!row) {
-      db.prepare('DELETE FROM evidence WHERE trace=?').run(oldest.trace);
+    const [target, seq] = oldest;
+    if (seq === undefined) {
+      db.prepare('DELETE FROM evidence WHERE trace=?').run(target);
       break;
     }
-    db.prepare('UPDATE sessions SET capped=1 WHERE trace=?').run(oldest.trace);
-    db.prepare('DELETE FROM evidence WHERE trace=? AND last_seq<=?').run(oldest.trace, row.seq);
-    db.prepare('DELETE FROM observations WHERE seq=?').run(row.seq);
+    evict.mark.run(target);
+    evict.details.run(target, seq);
+    evict.single.run(seq);
   }
 }

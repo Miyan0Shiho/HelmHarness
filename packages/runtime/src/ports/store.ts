@@ -1,4 +1,4 @@
-import type { CompactionCheckpoint } from '../domain/compaction.js';
+import type { CompactionCheckpoint, CompactionOutcome } from '../domain/compaction.js';
 import type { RuntimeEvent, StoredRuntimeEvent } from '../domain/events.js';
 import type { HistoryMessage } from '../domain/messages.js';
 import type { RunRecord } from '../domain/run.js';
@@ -39,6 +39,18 @@ export type ReserveRunResult =
   | { readonly kind: 'existing'; readonly run: RunRecord }
   | { readonly kind: 'busy'; readonly activeRun: RunRecord };
 
+export interface ReserveCompactionInput {
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly compactionId: string;
+  readonly at: number;
+}
+
+export type ReserveCompactionResult =
+  | { readonly kind: 'created' }
+  | { readonly kind: 'existing'; readonly outcome: CompactionOutcome }
+  | { readonly kind: 'busy'; readonly compactionId: string };
+
 /**
  * Persistence port implemented by the server (SQLite) and by test doubles.
  * `appendEvent` must be durable when it resolves; the Runtime publishes an
@@ -47,5 +59,8 @@ export type ReserveRunResult =
 export interface Store {
   loadSession(sessionId: string): Promise<SessionSnapshot>;
   reserveRun(input: ReserveRunInput): Promise<ReserveRunResult>;
+  /** Reserve before any manual compaction hook or model call. Adapters
+   * without this port only deduplicate within a single runtime instance. */
+  reserveCompaction?(input: ReserveCompactionInput): Promise<ReserveCompactionResult>;
   appendEvent(event: RuntimeEvent): Promise<StoredRuntimeEvent>;
 }

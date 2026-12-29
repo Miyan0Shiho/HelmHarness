@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { needsGoalConsent } from '@helmharness/contracts/goal-consent';
 import {
   Check,
-  CheckCheck,
   ChevronLeft,
   ChevronRight,
   Code2,
@@ -11,18 +11,18 @@ import {
   MessageSquare,
   Minimize2,
   ShieldAlert,
-  ShieldCheck,
   Terminal,
   X,
 } from 'lucide-react';
-import type { ApprovalRequest, ApprovalResolutionAction } from '../../api/types.ts';
-import { describeToolCall, formatElapsed, isImeComposing, prettyJson } from '../../lib/format.ts';
+import type { ApprovalOptions, ApprovalRequest, ApprovalResolutionAction } from '../../api/types.ts';
+import { canHandlePromptShortcut, describeToolCall, formatElapsed, isImeComposing, prettyJson } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
-import { describeError } from '../../api/client.ts';
-import { Button } from '../ui/primitives.tsx';
+import { ApiError, describeError } from '../../api/client.ts';
+import { Button, ModalDialog } from '../ui/primitives.tsx';
 import { DiffView } from '../ui/DiffView.tsx';
 import { FileRefChip, fileExtension } from '../ui/InlineRefChip.tsx';
 import { CodeBlock } from './MarkdownView.tsx';
+import { ApprovalRuleActions } from './ApprovalRuleActions.tsx';
 
 function inferLanguage(path: string | null): string {
   if (!path) return 'text';
@@ -66,65 +66,98 @@ function ApprovalToolIcon({ toolName }: { readonly toolName: string }) {
   return <ShieldAlert className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />;
 }
 
-export function ApprovalBar({
-  approvals,
-  onDecide,
-  onOpenFile,
-}: {
+type ApprovalGrant = Exclude<ApprovalResolutionAction, 'deny'>;
+interface PendingReview {
+  readonly decision: ApprovalGrant;
+  readonly reviewId: string;
+  readonly repeated: boolean;
+}
+
+const confirmation: Record<ApprovalGrant, string> = {
+  approve: '仍允许这一次',
+  approve_session: '仍允许并保存本会话规则',
+  approve_rule: '仍允许并保存跨会话规则',
+};
+
+function pendingReview(error: unknown, decision: ApprovalResolutionAction, repeated: boolean): PendingReview | null {
+  if (decision === 'deny' || !(error instanceof ApiError) || error.status !== 409
+    || error.code !== 'EVIDENCE_REVIEW_REQUIRED') return null;
+  const reviewId = (error.detail as { reviewId?: unknown } | undefined)?.reviewId;
+  return typeof reviewId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(reviewId)
+    ? { decision, reviewId, repeated } : null;
+}
+
+interface ApprovalBarProps {
   readonly approvals: readonly ApprovalRequest[];
   readonly onDecide: (
     approvalId: string,
     decision: ApprovalResolutionAction,
-    options?: { reason?: string; rulePattern?: string },
+    options?: ApprovalOptions,
   ) => Promise<void>;
   readonly onOpenFile?: (relPath: string) => void;
+}
+
+export function ApprovalBar(props: ApprovalBarProps) {
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const index = Math.max(0, props.approvals.findIndex(item => item.approvalId === selectedId));
+  const current = props.approvals[index];
+  // Replacing an approval unmounts its pending dialog, denial draft, keyboard
+  // focus and async errors before a new decision can be submitted.
+  return current ? (
+    <ApprovalItem
+      key={current.approvalId} {...props} current={current} clampedIdx={index}
+      select={next => setSelectedId(props.approvals[next]?.approvalId ?? null)}
+    />
+  ) : null;
+}
+
+function ApprovalItem({ approvals, current, clampedIdx, select, onDecide, onOpenFile }: ApprovalBarProps & {
+  readonly current: ApprovalRequest;
+  readonly clampedIdx: number;
+  readonly select: (index: number) => void;
 }) {
-  const [activeIdx, setActiveIdx] = useState(0);
   const [showRaw, setShowRaw] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [showDenyNote, setShowDenyNote] = useState(false);
   const [denyNote, setDenyNote] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [review, setReview] = useState<PendingReview | null>(null);
 
-  const clampedIdx = approvals.length > 0 ? Math.min(activeIdx, approvals.length - 1) : 0;
-  const current = approvals[clampedIdx] ?? null;
-  const waitingMs = useElapsedMs(current?.createdAt ?? null, current !== null);
+  const waitingMs = useElapsedMs(current.createdAt, true);
+  const submitting = useRef(false);
 
-  useEffect(() => {
-    setShowRaw(false);
-    setExpanded(false);
-    setShowDenyNote(false);
-    setDenyNote('');
-    setError(null);
-  }, [current?.approvalId]);
-
-  const act = useCallback(async (decision: ApprovalResolutionAction, reason?: string) => {
-    if (!current || busyId !== null) return;
+  const act = useCallback(async (decision: ApprovalResolutionAction, reason?: string, explicit?: PendingReview) => {
+    if (submitting.current || (review && explicit !== review) || (explicit && explicit.decision !== decision)) return;
+    submitting.current = true;
     setBusyId(current.approvalId);
     setError(null);
     try {
-      await onDecide(current.approvalId, decision, reason ? { reason } : undefined);
+      await onDecide(current.approvalId, decision,
+        explicit ? { reviewId: explicit.reviewId } : reason ? { reason } : undefined);
+      setReview(null);
       setShowDenyNote(false);
       setDenyNote('');
     } catch (err) {
-      setError(describeError(err));
+      const next = pendingReview(err, decision, explicit !== undefined);
+      setReview(next);
+      if (!next) setError(describeError(err));
     } finally {
+      submitting.current = false;
       setBusyId(null);
     }
-  }, [current, busyId, onDecide]);
+  }, [current, onDecide, review]);
 
-  // Keyboard shortcuts: Cmd/Ctrl+Enter approves cleanly when not inside a modal or text input
+  // Do not treat sending a message, an IME confirmation or an unrelated
+  // focused button as permission to execute the pending tool.
   useEffect(() => {
-    if (!current) return;
     const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector('[role="dialog"]')) return;
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !showDenyNote) {
-        const target = e.target as HTMLElement | null;
-        if (target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT') return;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === 'Enter' && !showDenyNote) {
+        if (!canHandlePromptShortcut(e, '[data-approval-approve]')) return;
         e.preventDefault();
         void act('approve');
-      } else if (e.key === 'Escape' && showDenyNote) {
+      } else if (e.key === 'Escape' && showDenyNote && !e.defaultPrevented && !isImeComposing(e)
+        && !document.querySelector('[role="dialog"]')) {
         e.preventDefault();
         setShowDenyNote(false);
       }
@@ -133,8 +166,9 @@ export function ApprovalBar({
     return () => window.removeEventListener('keydown', onKey);
   }, [current, showDenyNote, act]);
 
-  if (!current) return null;
   const info = describeToolCall(current.toolName, current.input);
+  const goalProposal = needsGoalConsent(current.toolName, current.input);
+  const goalInput = goalProposal ? current.input as Record<string, unknown> : null;
   const hasPreview = info.previewKind !== 'none' && Boolean(info.contentPreview);
   const previewLines = info.contentPreview ? info.contentPreview.split('\n').length : 0;
   const isLongPreview = previewLines > 8;
@@ -143,6 +177,11 @@ export function ApprovalBar({
     <div
       data-approval-bar
       data-approval-id={current.approvalId}
+      onKeyDownCapture={event => {
+        if ((event.key === 'Enter' || event.key === ' ') && event.repeat && event.target instanceof HTMLButtonElement) {
+          event.preventDefault();
+        }
+      }}
       className="mx-auto w-full max-w-[800px] mb-2.5 rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-surface)] shadow-[var(--hh-shadow-md)] overflow-hidden hh-animate-in"
     >
       <div className="flex">
@@ -173,8 +212,8 @@ export function ApprovalBar({
                 <div className="inline-flex items-center gap-0.5 rounded-[5px] border border-[var(--hh-border)] bg-[var(--hh-bg-subtle)] px-1 py-0.5 text-[11px] text-[var(--hh-text-secondary)] tabular-nums">
                   <button
                     type="button"
-                    disabled={clampedIdx <= 0}
-                    onClick={() => setActiveIdx(i => Math.max(0, i - 1))}
+                    disabled={clampedIdx <= 0 || busyId !== null}
+                    onClick={() => select(clampedIdx - 1)}
                     aria-label="上一项审批"
                     className="p-0.5 rounded hover:bg-[var(--hh-bg-hover)] disabled:opacity-35 cursor-pointer"
                   >
@@ -183,8 +222,8 @@ export function ApprovalBar({
                   <span className="px-1">{clampedIdx + 1}/{approvals.length}</span>
                   <button
                     type="button"
-                    disabled={clampedIdx >= approvals.length - 1}
-                    onClick={() => setActiveIdx(i => Math.min(approvals.length - 1, i + 1))}
+                    disabled={clampedIdx >= approvals.length - 1 || busyId !== null}
+                    onClick={() => select(clampedIdx + 1)}
                     aria-label="下一项审批"
                     className="p-0.5 rounded hover:bg-[var(--hh-bg-hover)] disabled:opacity-35 cursor-pointer"
                   >
@@ -217,6 +256,17 @@ export function ApprovalBar({
               )}
             </div>
           </div>
+
+          {goalInput && (
+            <div data-approval-goal className="text-[12px] text-[var(--hh-warn)] break-words">
+              {current.toolName === 'create_goal'
+                ? '批准后可自动续行最多 ' + String(goalInput.maxRounds ?? 20) + ' 轮，可能产生额外模型费用。'
+                : goalInput.action === 'resume'
+                  ? '批准后将恢复自动续行，可能产生额外模型费用。'
+                  : '批准后将按修改后的目标继续工作。'}
+              请核对下方参数。模型填写的请求说明不能代替你的授权。
+            </div>
+          )}
 
           {/* Syntax-Highlighted / Diff / Terminal Preview */}
           {!showRaw && hasPreview ? (
@@ -299,11 +349,53 @@ export function ApprovalBar({
             </div>
           )}
 
+          {review && (
+            <ModalDialog
+              key={review.reviewId}
+              open
+              title="请重新核对原件"
+              description={review.repeated
+                ? '复核期间原件或授权又有变化，或上次确认已失效。提案尚未执行。'
+                : '原件有变动或无法核实。提案尚未执行。'}
+              onOpenChange={open => { if (!open && !submitting.current) setReview(null); }}
+              footer={<div className="flex flex-wrap justify-end gap-2">
+                <Button variant="outline" disabled={busyId !== null} onClick={() => setReview(null)}>
+                  返回核对
+                </Button>
+                <Button
+                  data-approval-review-confirm
+                  variant="danger"
+                  disabled={busyId !== null}
+                  onKeyDown={event => {
+                    if ((event.key === 'Enter' || event.key === ' ')
+                      && (event.repeat || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing)) {
+                      event.preventDefault();
+                    }
+                  }}
+                  onClick={() => { void act(review.decision, undefined, review); }}
+                >
+                  {confirmation[review.decision]}
+                </Button>
+              </div>}
+            >
+              <p className="m-0 text-[13px] leading-relaxed break-words">
+                继续后将按原提案{info.filePath ? <>{info.verb} <code>{info.filePath}</code></> : <>执行 <code>{current.toolName}</code></>}。
+                若交付依赖这份原件，可返回后选择「拒绝并说明」，让 Agent 重新核对。
+              </p>
+              {review.decision !== 'approve' && (
+                <p className="mt-2 text-[13px] leading-relaxed text-[var(--hh-warn)]">
+                  {review.decision === 'approve_rule' ? '跨会话规则会应用于所有会话和工作区，重启后仍生效。' : '本会话规则在当前会话中生效。'}
+                  后续匹配的操作将自动获准。
+                </p>
+              )}
+            </ModalDialog>
+          )}
+
           {/* Footer: Waiting Timer + Crisp Decision Buttons */}
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <span
               data-approval-elapsed
-              className="text-[11px] text-[var(--hh-text-tertiary)] tabular-nums"
+              className="hidden sm:inline text-[11px] text-[var(--hh-text-tertiary)] tabular-nums shrink-0"
             >
               {waitingMs !== null && waitingMs >= 3000 ? `等待确认 · ${formatElapsed(waitingMs)}` : '等待确认'}
             </span>
@@ -330,28 +422,11 @@ export function ApprovalBar({
                 <X className="w-3.5 h-3.5" />
                 拒绝
               </Button>
-              <Button
-                size="xs"
-                variant="outline"
-                data-approval-approve-session
-                title="本会话内自动放行同类工具调用"
-                disabled={busyId !== null}
-                onClick={() => { void act('approve_session'); }}
-              >
-                <CheckCheck className="w-3.5 h-3.5" />
-                <span className="hidden md:inline">本会话允许</span>
-              </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                data-approval-approve-rule
-                title="保存为永久允许规则（跨会话生效）"
-                disabled={busyId !== null}
-                onClick={() => { void act('approve_rule'); }}
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span className="hidden lg:inline">记住规则</span>
-              </Button>
+              <ApprovalRuleActions
+                approval={current}
+                disabled={busyId !== null || showDenyNote}
+                onGrant={decision => { void act(decision); }}
+              />
               <Button
                 size="xs"
                 variant="primary"

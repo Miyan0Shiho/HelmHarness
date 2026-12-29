@@ -1,4 +1,3 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
 import { z } from 'zod';
 import {
   TOOL_CONTENT_LIMITS,
@@ -14,6 +13,9 @@ import {
   type ToolResult,
 } from '@helmharness/runtime';
 import type { FileArtifactManager } from './manager.ts';
+import type { DocumentWrite } from './document-formats.ts';
+import { latexOutputPath, prepareDocumentOutput, type DocumentApproval } from './output.ts';
+import { publicArtifact, publicDocument } from './public.ts';
 import { FileProcessingError } from './types.ts';
 
 const InspectSchema = z.object({
@@ -211,10 +213,11 @@ function okJson(data: unknown): ToolResult {
 
 function errResult(error: unknown): ToolResult {
   if (error instanceof FileProcessingError) {
+    const { logTail: _log, ...detail } = error.detail ?? {};
     return {
       content: `${error.code}: ${error.message}`,
       isError: true,
-      structuredContent: { code: error.code, message: error.message, ...(error.detail ? { detail: error.detail as JsonObject } : {}) },
+      structuredContent: { code: error.code, message: error.message, ...(error.detail ? { detail: detail as JsonObject } : {}) },
     };
   }
   return {
@@ -229,6 +232,13 @@ export function createFileTools(options: {
   readonly cwd: string;
 }): ToolRegistry {
   const names = new Set(DEFINITIONS.map(d => d.name));
+  const approvals = new WeakMap<PreparedToolCall, DocumentApproval>();
+  function takeApproval(prepared: PreparedToolCall): DocumentApproval {
+    const approval = approvals.get(prepared);
+    if (!approval) throw new FileProcessingError('INVALID_INPUT', 'Prepare a new document request before executing.', 400);
+    approvals.delete(prepared);
+    return approval;
+  }
 
   return {
     list() {
@@ -237,20 +247,44 @@ export function createFileTools(options: {
 
     async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
       if (!names.has(call.name)) throw new ToolInputError(`Unknown file tool "${call.name}".`, ['name']);
+      const prepared = { call, input };
+      let request: DocumentWrite | undefined;
       try {
         switch (call.name) {
           case 'list_session_files': ListFilesSchema.parse(input); break;
           case 'doc_inspect': InspectSchema.parse(input); break;
           case 'doc_read': ReadSchema.parse(input); break;
-          case 'doc_generate': GenerateSchema.parse(input); break;
-          case 'doc_edit': EditSchema.parse(input); break;
-          case 'latex_compile': CompileLatexSchema.parse(input); break;
+          case 'doc_generate':
+          case 'doc_edit': {
+            const args = call.name === 'doc_generate' ? GenerateSchema.parse(input) : EditSchema.parse(input);
+            request = { ...args, edit: call.name === 'doc_edit' };
+            break;
+          }
+          case 'latex_compile': {
+            const args = CompileLatexSchema.parse(input);
+            request = { format: 'latex_compile', outputPath: latexOutputPath(args), sourcePath: args.texPath };
+            break;
+          }
           case 'artifact_publish': PublishArtifactSchema.parse(input); break;
         }
       } catch (err) {
         throw new ToolInputError(err instanceof Error ? err.message : 'Invalid file tool arguments.', ['input']);
       }
-      return { call, input };
+      if (request) {
+        const document = request;
+        const resolve = () => options.manager.resolveDocumentWrite(options.sessionId, options.cwd, document);
+        const resolveSource = document.sourcePath || document.sourceFileId ? () => resolve().src!.absolutePath : undefined;
+        try {
+          approvals.set(prepared, await prepareDocumentOutput(prepared, () => resolve().out.absolutePath, resolveSource));
+        } catch (error) {
+          if (error instanceof ToolInputError) throw error;
+          if (error instanceof FileProcessingError && error.code === 'INVALID_INPUT') {
+            throw new ToolInputError(error.message, ['input']);
+          }
+          throw new ToolInputError('Document input or output is unavailable or changed. Review the paths.', ['input']);
+        }
+      }
+      return prepared;
     },
 
     async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<ToolResult> {
@@ -298,10 +332,10 @@ export function createFileTools(options: {
             // If the target is an uploaded/referenced image within limits, attach canonical image pixels for DeepSeek Vision.
             if (args.fileId !== undefined) {
               const rec = options.manager.getFile(options.sessionId, args.fileId);
-              if (rec !== null && rec.format === 'image' && isToolImageMediaType(rec.mimeType) && existsSync(rec.storedPath)) {
-                const stat = statSync(rec.storedPath);
-                if (stat.size > 0 && stat.size <= TOOL_CONTENT_LIMITS.maxImageBytes) {
-                  const base64 = readFileSync(rec.storedPath).toString('base64');
+              if (rec !== null && rec.format === 'image' && isToolImageMediaType(rec.mimeType)) {
+                const image = await options.manager.readAttachment(options.cwd, rec, TOOL_CONTENT_LIMITS.maxImageBytes);
+                if (image) {
+                  const base64 = image.toString('base64');
                   return {
                     ...okJson(data),
                     contentBlocks: [{ type: 'image', mimeType: rec.mimeType, data: base64, name: rec.originalName }],
@@ -314,6 +348,7 @@ export function createFileTools(options: {
           case 'doc_generate': {
             const args = GenerateSchema.parse(prepared.input);
             const data = await options.manager.generateDocument({
+              approval: takeApproval(prepared),
               sessionId: options.sessionId,
               cwd: options.cwd,
               runId: context.runId,
@@ -328,11 +363,12 @@ export function createFileTools(options: {
               ...(args.renderPreview === undefined ? {} : { renderPreview: args.renderPreview }),
               workerOptions: { signal: context.signal },
             });
-            return okJson(data);
+            return okJson(publicDocument(data));
           }
           case 'doc_edit': {
             const args = EditSchema.parse(prepared.input);
             const data = await options.manager.editDocument({
+              approval: takeApproval(prepared),
               sessionId: options.sessionId,
               cwd: options.cwd,
               runId: context.runId,
@@ -347,11 +383,12 @@ export function createFileTools(options: {
               ...(args.renderPreview === undefined ? {} : { renderPreview: args.renderPreview }),
               workerOptions: { signal: context.signal },
             });
-            return okJson(data);
+            return okJson(publicDocument(data));
           }
           case 'latex_compile': {
             const args = CompileLatexSchema.parse(prepared.input);
             const data = await options.manager.compileLatex({
+              approval: takeApproval(prepared),
               sessionId: options.sessionId,
               cwd: options.cwd,
               runId: context.runId,
@@ -362,7 +399,7 @@ export function createFileTools(options: {
               ...(args.title === undefined ? {} : { title: args.title }),
               workerOptions: { signal: context.signal },
             });
-            return okJson(data);
+            return okJson(publicDocument(data));
           }
           case 'artifact_publish': {
             const args = PublishArtifactSchema.parse(prepared.input);
@@ -377,7 +414,7 @@ export function createFileTools(options: {
               renderPreview: true,
               workerOptions: { signal: context.signal },
             });
-            return okJson({ artifact });
+            return okJson({ artifact: publicArtifact(artifact) });
           }
           default:
             return { content: `Unknown file tool: ${prepared.call.name}`, isError: true };

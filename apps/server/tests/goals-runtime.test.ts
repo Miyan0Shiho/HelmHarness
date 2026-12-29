@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  createDeepSeekProvider,
   createRuntime,
   type AssistantMessage,
   type Provider,
@@ -12,13 +13,18 @@ import {
   type ProviderRequest,
   type ToolCall,
 } from '@helmharness/runtime';
+import { createHttpServer } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
+import { createDatabaseHandle } from '../src/storage/database.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
 import { createCompositeTools, createLocalTools } from '../src/tools/index.ts';
 import {
+  GOALS_DATABASE_FILE,
   GoalDriver,
   GoalStore,
+  type GoalRecord,
+  buildContinuationPrompt,
   createDriverGoalControl,
   createGoalTools,
   createServiceGoalHost,
@@ -78,7 +84,7 @@ async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 
   throw new Error('Timed out waiting for condition.');
 }
 
-async function fixture() {
+async function fixture(providerOverride?: Provider) {
   const directory = mkdtempSync(join(tmpdir(), 'helmharness-goals-runtime-'));
   const dataDir = join(directory, '.data');
   const db = await openHarnessStore({ dataDir });
@@ -88,7 +94,7 @@ async function fixture() {
   const provider = new ScriptedProvider();
   const service = createHarnessService({
     store: db.store, settings, dataDir, defaultWorkspace: directory,
-    providerFactory: () => provider,
+    providerFactory: () => providerOverride ?? provider,
   });
   const goals = GoalStore.open({ dataDir });
   const host = createServiceGoalHost(service);
@@ -103,6 +109,271 @@ async function fixture() {
     },
   };
 }
+
+async function proposeResume(f: Awaited<ReturnType<typeof fixture>>, goal: GoalRecord) {
+  const { sessionId, goalId, revision } = goal;
+  const resultIndex = f.provider.requests.length + 1;
+  f.provider.steps.push(toolResponse('', [{
+    id: 'propose-resume', name: 'update_goal',
+    argumentsJson: JSON.stringify({ goalId, expectedRevision: revision, action: 'resume' }),
+  }]), response('Reviewed the result.'), response('Autonomous round.'));
+  await f.service.submit({ sessionId, requestId: 'ask-resume', text: 'Propose resuming this goal.' });
+  await waitFor(async () => (await f.service.getSession({ sessionId })).approvals.length === 1);
+  const [approval] = (await f.service.getSession({ sessionId })).approvals;
+  assert.ok(approval);
+  assert.equal(approval.toolName, 'update_goal');
+  return async () => {
+    await f.service.approve({ approvalId: approval.approvalId, decision: 'approve' });
+    await waitFor(async () => (await f.service.getSession({ sessionId })).activity.kind === 'idle');
+    const result = f.provider.requests[resultIndex]?.messages.findLast(message =>
+      message.role === 'tool' && message.toolCallId === 'propose-resume');
+    assert.ok(result?.role === 'tool');
+    return JSON.parse(result.content) as {
+      goal?: GoalRecord; continuation?: { armed: boolean; detail?: string }; error?: { code: string };
+    };
+  };
+}
+
+test('stopping an already paused goal invalidates an outstanding resume approval', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const { goal } = await f.service.createGoal({ sessionId, objective: 'Stay paused', maxRounds: 1 });
+    assert.ok(goal);
+    const ref = { sessionId, goalId: goal.goalId };
+    const { goal: paused } = await f.service.controlGoal({ ...ref, action: 'pause' });
+    assert.ok(paused);
+    const approve = await proposeResume(f, paused);
+    const stopped = await f.service.controlGoal({ ...ref, action: 'stop' });
+    const result = await approve();
+    assert.equal(result.error?.code, 'GOAL_REVISION_CONFLICT');
+    assert.equal(stopped.goal?.revision, paused.revision + 1);
+    assert.equal(stopped.goal?.status, 'paused');
+    assert.equal(stopped.driver?.lastAction, 'stopped');
+    assert.deepEqual(await f.service.getGoal({ sessionId }), stopped);
+    assert.equal(f.provider.requests.length, 2);
+  } finally { await f.close(); }
+});
+
+test('approved tool resume preserves an exhausted blocker exactly like direct control', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(async function* () { throw new Error('Lost the provider response.'); });
+    await f.service.createGoal({ sessionId, objective: 'Review the failed round', maxRounds: 1, arm: true });
+    await waitFor(async () => (await f.service.getGoal({ sessionId })).goal?.status === 'blocked');
+    const { goal } = await f.service.getGoal({ sessionId });
+    assert.ok(goal?.blockedReason);
+    assert.equal(goal.roundsUsed, goal.maxRounds);
+    const approve = await proposeResume(f, goal);
+    const result = await approve();
+    assert.deepEqual(result.goal, goal);
+    assert.equal(result.continuation?.armed, false);
+    assert.match(result.continuation?.detail ?? '', /budget-exhausted/u);
+    const afterTool = await f.service.getGoal({ sessionId });
+    assert.deepEqual(afterTool.goal, goal);
+    assert.equal(afterTool.driver?.lastAction, 'budget-exhausted');
+    const ref = { sessionId, goalId: goal.goalId };
+    const direct = await f.service.controlGoal({ ...ref, action: 'resume', expectedRevision: goal.revision });
+    assert.deepEqual(direct, afterTool);
+    assert.equal(f.provider.requests.length, 3);
+
+    const { goal: raised } = await f.service.controlGoal({
+      ...ref, action: 'budget', maxRounds: 2, expectedRevision: goal.revision,
+    });
+    assert.ok(raised);
+    assert.equal(raised.blockedReason, goal.blockedReason);
+    await f.service.controlGoal({ ...ref, action: 'resume', expectedRevision: raised.revision });
+    await waitFor(async () => (await f.service.getGoal({ sessionId })).driver?.lastAction === 'budget-exhausted');
+    assert.equal(f.provider.requests.length, 4);
+  } finally { await f.close(); }
+});
+
+test('goal REST reports refused SQLite writes and still cancels the pending autonomous run', async () => {
+  const f = await fixture();
+  const app = createHttpServer({ service: f.service });
+  const db = createDatabaseHandle(join(f.dataDir, GOALS_DATABASE_FILE));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(async function* (request, signal) {
+      signal.addEventListener('abort', release, { once: true });
+      yield* gatedResponse(gate)(request, signal);
+    });
+    await f.service.createGoal({ sessionId, objective: 'Stop despite a storage error', maxRounds: 2, arm: true });
+    await waitFor(() => f.provider.requests.length === 1);
+    const running = await f.service.getGoal({ sessionId });
+    assert.ok(running.goal && running.driver?.pendingRunId);
+    const { goalId } = running.goal;
+    const runId = running.driver.pendingRunId;
+    db.exec(`
+      CREATE TRIGGER refuse_stop BEFORE UPDATE OF status ON goals
+      WHEN NEW.status IN ('paused', 'cancelled')
+      BEGIN SELECT RAISE(ABORT, 'private-trigger-detail'); END;
+    `);
+    const url = '/api/sessions/' + sessionId + '/goal/control';
+    for (const action of ['pause', 'stop', 'cancel']) {
+      const denied = await app.inject({ method: 'POST', url, payload: { action, goalId } });
+      assert.equal(denied.statusCode, 500);
+      assert.equal(denied.json().error.code, 'GOAL_STORE_FAILURE');
+      assert.doesNotMatch(denied.body, /private-trigger-detail/u);
+      const failed = await f.service.getGoal({ sessionId });
+      assert.deepEqual(failed.goal, running.goal);
+      assert.equal(failed.driver?.armed, false);
+      assert.equal(failed.driver?.lastAction, 'failed');
+      assert.doesNotMatch(failed.driver?.lastError ?? '', /private-trigger-detail/u);
+    }
+    await waitFor(async () => (await f.db.store.getRun(runId))?.status === 'cancelled');
+    assert.equal(f.provider.requests.length, 1);
+    db.exec('DROP TRIGGER refuse_stop');
+    const retried = await app.inject({ method: 'POST', url, payload: { action: 'cancel', goalId } });
+    assert.equal(retried.statusCode, 200);
+    assert.equal(retried.json().goal.status, 'cancelled');
+    assert.equal(retried.json().driver.lastError, null);
+  } finally { release(); db.close(); await app.close(); await f.close(); }
+});
+
+test('stale controls on a terminal goal cannot cancel its streaming final answer', async () => {
+  const f = await fixture();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const { goal } = await f.service.createGoal({ sessionId, objective: 'Verify the result', maxRounds: 2 });
+    assert.ok(goal);
+    const ref = { sessionId, goalId: goal.goalId };
+    f.provider.steps.push(toolResponse('', [{
+      id: 'complete-goal', name: 'update_goal', argumentsJson: JSON.stringify({
+        goalId: goal.goalId, expectedRevision: goal.revision + 1, action: 'complete',
+        summary: 'Verified.', evidence: [{ kind: 'test', summary: 'Controlled check passed.' }],
+      }),
+    }]), async function* (request, signal) {
+      signal.addEventListener('abort', release, { once: true });
+      for await (const event of response('Final answer.')(request, signal)) {
+        if (event.type === 'turn') await gate;
+        yield event;
+      }
+    });
+    await f.service.controlGoal({ ...ref, action: 'resume', expectedRevision: goal.revision });
+    await waitFor(() => f.provider.requests.length === 2);
+    const streaming = await f.service.getGoal({ sessionId });
+    assert.equal(streaming.goal?.status, 'complete');
+    assert.equal(streaming.goal?.revision, 3);
+    assert.equal(streaming.driver?.lastAction, 'completed');
+    assert.ok(streaming.driver?.pendingRunId);
+    const runId = streaming.driver.pendingRunId;
+    for (const action of ['stop', 'pause', 'cancel'] as const) {
+      await assert.rejects(f.service.controlGoal({ ...ref, action }), { code: 'GOAL_TRANSITION_INVALID' });
+      assert.deepEqual(await f.service.getGoal({ sessionId }), streaming);
+      assert.equal((await f.db.store.getRun(runId))?.status, 'running');
+    }
+    release();
+    await waitFor(async () => (await f.service.getGoal({ sessionId })).driver?.pendingRunId === null);
+    assert.equal((await f.db.store.getRun(runId))?.status, 'completed');
+    assert.equal((await f.service.getGoal({ sessionId })).driver?.lastAction, 'completed');
+    assert.equal((await f.service.getSession({ sessionId })).messages.at(-1)?.content, 'Final answer.');
+    assert.equal(f.provider.requests.length, 2);
+  } finally { release(); await f.close(); }
+});
+
+for (const version of [1, 2]) {
+  test('legacy v' + String(version) + ' recovers only admitted goal runs and never dispatches over budget', async () => {
+    const f = await fixture();
+    let restarted: typeof f.service | undefined;
+    let reopened: typeof f.db | undefined;
+    try {
+      const { sessionId } = await f.service.createSession({});
+      const other = await f.service.createSession({});
+      const { goal } = await f.service.createGoal({ sessionId, objective: 'At most one round', maxRounds: 1 });
+      assert.ok(goal);
+      const prefix = 'goal:' + goal.goalId + ':r';
+      const text = buildContinuationPrompt(goal, 1);
+      // Reproduce a v1/v2 driver admission before its recordRound write.
+      // All callers copy the same prompt, including the ordinary user.
+      async function submit(owner: string, requestId: string, label?: string) {
+        f.provider.steps.push(response('Accepted.'));
+        const { run } = await f.service.submit({
+          sessionId: owner, requestId, text, ...(label ? { origin: { kind: 'automation' as const, label } } : {}),
+        });
+        await waitFor(async () => (await f.db.store.getRun(run.runId))?.status === 'completed');
+      }
+      await submit(sessionId, prefix + '1:e2', '继续目标');
+      if (version === 2) await submit(sessionId, prefix + '1:e4', '继续目标');
+      await submit(sessionId, prefix + '8:e2');
+      await submit(sessionId, prefix + '9:e2', 'Other automation');
+      await submit(other.sessionId, prefix + '10:e2', '继续目标');
+      await submit(sessionId, 'goal:branch-only:r1:e2', '继续目标');
+      const branch = await f.service.forkSession({ sessionId });
+      const branchGoal = f.goals.create({
+        sessionId: branch.sessionId, goalId: 'branch-only', objective: 'Forked task', sourceRequest: 'Forked task',
+      });
+      f.host.dispose();
+      f.goals.close();
+      await f.service.close();
+      f.db.close();
+      const legacy = createDatabaseHandle(join(f.dataDir, GOALS_DATABASE_FILE));
+      try {
+        legacy.exec('ALTER TABLE goals DROP COLUMN pending_request_id');
+        legacy.pragma('user_version = ' + String(version));
+      } finally { legacy.close(); }
+
+      const provider = new ScriptedProvider();
+      reopened = await openHarnessStore({ dataDir: f.dataDir });
+      restarted = createHarnessService({
+        store: reopened.store, settings: new SettingsStore({ dataDir: f.dataDir, environment: {} }),
+        dataDir: f.dataDir, defaultWorkspace: f.directory, providerFactory: () => provider,
+      });
+      assert.deepEqual((await restarted.getGoal({ sessionId: branch.sessionId })).goal, branchGoal);
+      const { goal: restored } = await restarted.getGoal({ sessionId });
+      assert.ok(restored?.blockedReason);
+      assert.equal(restored.status, 'blocked');
+      assert.equal(restored.roundsUsed, version === 1 ? 1 : 2);
+      assert.equal(restored.maxRounds, 1);
+      assert.equal(restored.revision, goal.revision + 1);
+      const ref = { sessionId, goalId: goal.goalId, action: 'resume' as const };
+      await assert.rejects(restarted.controlGoal({ ...ref, expectedRevision: goal.revision }),
+        { code: 'GOAL_REVISION_CONFLICT' });
+      const reviewed = await restarted.controlGoal({ ...ref, expectedRevision: restored.revision });
+      assert.deepEqual(reviewed.goal, restored);
+      assert.equal(reviewed.driver?.lastAction, 'budget-exhausted');
+      assert.equal(reviewed.driver?.armed, false);
+      assert.equal(provider.requests.length, 0);
+    } finally { await restarted?.close(); reopened?.close(); await f.close(); }
+  });
+}
+
+test('a foreign goal control after restart cannot block the owner from reading or resuming', async () => {
+  const f = await fixture();
+  let restarted: typeof f.service | undefined;
+  let reopened: typeof f.db | undefined;
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const other = await f.service.createSession({});
+    const { goal } = await f.service.createGoal({ sessionId, objective: 'Continue after restart', maxRounds: 1 });
+    assert.ok(goal);
+    f.host.dispose();
+    f.goals.close();
+    await f.service.close();
+    f.db.close();
+    reopened = await openHarnessStore({ dataDir: f.dataDir });
+    restarted = createHarnessService({
+      store: reopened.store, settings: new SettingsStore({ dataDir: f.dataDir, environment: {} }),
+      dataDir: f.dataDir, defaultWorkspace: f.directory, providerFactory: () => f.provider,
+    });
+    await assert.rejects(restarted.controlGoal({
+      sessionId: other.sessionId, goalId: goal.goalId, action: 'pause',
+    }), { code: 'GOAL_NOT_FOUND' });
+    const restored = await restarted.getGoal({ sessionId });
+    assert.deepEqual(restored.goal, goal);
+    assert.equal(restored.driver?.lastAction, 'idle');
+    assert.equal(f.provider.requests.length, 0);
+    f.provider.steps.push(response('Owner resumed.'));
+    await restarted.controlGoal({ sessionId, goalId: goal.goalId, action: 'resume', expectedRevision: goal.revision });
+    await waitFor(async () => (await restarted!.getGoal({ sessionId })).driver?.lastAction === 'budget-exhausted');
+    assert.equal(f.provider.requests.length, 1);
+  } finally { await restarted?.close(); reopened?.close(); await f.close(); }
+});
 
 test('real runtime bridge: driver performs multiple autonomous rounds and stops on evidenced completion', async () => {
   const f = await fixture();
@@ -124,7 +395,7 @@ test('real runtime bridge: driver performs multiple autonomous rounds and stops 
       idleWaitTimeoutMs: 20, maxIdleWaits: 100,
     });
     await driver.arm({ sessionId: session.sessionId, goalId: goal.goalId });
-    await waitFor(() => f.goals.get(session.sessionId, goal.goalId)?.roundsUsed === 2);
+    await waitFor(() => f.goals.get(session.sessionId, goal.goalId)?.roundsUsed === 2 && f.provider.requests.length >= 2);
     assert.equal(f.provider.requests.length, 2);
 
     const latest = f.goals.get(session.sessionId, goal.goalId);
@@ -140,11 +411,17 @@ test('real runtime bridge: driver performs multiple autonomous rounds and stops 
         }],
       },
     });
+    // Completing the goal disarms future rounds immediately. The already
+    // admitted turn still owns the session until its final journal commit.
+    const settling = await driver.report({ sessionId: session.sessionId, goalId: goal.goalId });
+    assert.equal(settling.armed, false);
+    assert.equal(settling.status, 'complete');
+    assert.ok(settling.pendingRunId);
     releaseSecond();
 
     await waitFor(async () => {
       const report = await driver!.report({ sessionId: session.sessionId, goalId: goal.goalId });
-      return report.status === 'complete' && !report.armed;
+      return report.status === 'complete' && !report.armed && report.pendingRunId === null;
     });
     const report = await driver.report({ sessionId: session.sessionId, goalId: goal.goalId });
     assert.equal(report.lastAction, 'completed');
@@ -156,6 +433,8 @@ test('real runtime bridge: driver performs multiple autonomous rounds and stops 
       assert.equal(typeof last?.content === 'string' && last.content.includes('persistent goal'), true);
     }
     const view = await f.service.getSession({ sessionId: session.sessionId });
+    assert.equal(view.activity.kind, 'idle');
+    assert.equal((await f.db.store.getRun(settling.pendingRunId))?.status, 'completed');
     assert.equal(view.messages.filter(message => message.role === 'user').length, 2);
     assert.equal(view.messages.filter(message => message.role === 'assistant').length, 2);
     const persisted = f.goals.get(session.sessionId, goal.goalId);
@@ -282,6 +561,60 @@ test('real runtime bridge: create_goal/get_goal tools execute through the ToolRe
     rmSync(directory, { recursive: true, force: true });
   }
 });
+for (const failure of ['lost headers', 'usage without finish', 'truncated answer'] as const) {
+  test('production goal blocks until explicit resume after ' + failure, async () => {
+    let dispatches = 0;
+    let allowResume = false;
+    const f = await fixture(createDeepSeekProvider({
+      apiKey: 'stub', baseURL: 'https://fixture.invalid/v1', maxRetries: 0,
+      async fetch() {
+        dispatches++;
+        if (!allowResume && failure === 'lost headers') throw new TypeError('Simulated loss before headers');
+        const chunks: unknown[] = [];
+        if (allowResume || failure === 'truncated answer') {
+          chunks.push({ choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] });
+          chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: allowResume ? 'stop' : 'length' }] });
+        }
+        chunks.push({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 23, total_tokens: 123 } });
+        return new Response([...chunks.map(chunk => 'data: ' + JSON.stringify(chunk)), 'data: [DONE]', ''].join('\n\n'),
+          { headers: { 'content-type': 'text/event-stream' } });
+      },
+    }));
+    try {
+      const { sessionId } = await f.service.createSession({});
+      const { goal } = await f.service.createGoal({ sessionId, objective: 'Verify dispatch limits', maxRounds: 2, arm: true });
+      assert.ok(goal);
+      await waitFor(async () => (await f.service.getGoal({ sessionId })).driver?.armed === false);
+      const paused = await f.service.getGoal({ sessionId });
+      assert.equal(paused.driver?.lastAction, 'blocked');
+      assert.equal(paused.goal?.roundsUsed, 1);
+      assert.equal(f.goals.get(sessionId, goal.goalId)?.status, 'blocked');
+      assert.equal(dispatches, 1);
+      const records = await f.service.events({ sessionId });
+      assert.equal(records.some(row => row.event.type === 'provider.retrying'), false);
+      const terminal = records.find(row => row.event.type === 'run.status' && row.event.status === 'failed')?.event;
+      assert.ok(terminal?.type === 'run.status');
+      assert.equal(terminal.error?.code, failure === 'lost headers' ? 'provider_network'
+        : failure === 'usage without finish' ? 'provider_protocol' : 'INCOMPLETE_RESPONSE');
+
+      assert.ok(paused.goal);
+      await assert.rejects(f.service.controlGoal({
+        sessionId, goalId: goal.goalId, action: 'resume', expectedRevision: goal.revision,
+      }), { code: 'GOAL_REVISION_CONFLICT' });
+      assert.deepEqual(await f.service.getGoal({ sessionId }), paused);
+      assert.equal(dispatches, 1);
+
+      allowResume = true;
+      await f.service.controlGoal({
+        sessionId, goalId: goal.goalId, action: 'resume', expectedRevision: paused.goal.revision,
+      });
+      await waitFor(async () => (await f.service.getGoal({ sessionId })).driver?.lastAction === 'budget-exhausted');
+      assert.equal(dispatches, 2);
+      assert.equal(f.goals.get(sessionId, goal.goalId)?.roundsUsed, 2);
+    } finally { await f.close(); }
+  });
+}
+
 test('duplicate host submits for the same run share one completion promise', async () => {
   const f = await fixture();
   try {

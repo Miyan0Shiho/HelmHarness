@@ -14,6 +14,7 @@ export {
   type ListEventsOptions,
   type ListSessionsOptions,
   type OpenHarnessStoreOptions,
+  type ProviderWarning,
   type RecoveryReport,
   type SessionRecord,
   type SqliteStoreOptions,

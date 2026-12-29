@@ -23,6 +23,23 @@ function errnoCode(error: unknown): string | null {
   return typeof code === 'string' ? code : null;
 }
 
+/** Reject network/device paths before the first filesystem lookup. Win32
+ * also accepts stream suffixes and trims trailing dots/spaces on ordinary
+ * paths. Neither can safely participate in lexical permission checks. */
+export function assertWindowsPath(input: string): void {
+  if (/^[\\/]{2}/u.test(input)) {
+    throw new ToolInputError('Network and device paths are not supported.', ['path']);
+  }
+  const tail = input.replace(/^[a-z]:(?=[\\/])/iu, '');
+  for (const part of tail.split(/[\\/]/u)) {
+    if (part === '' || part === '.' || part === '..') continue;
+    if (/[<>:"|?*]|[. ]$/u.test(part)
+        || /^(?:con|conin\$|conout\$|prn|aux|nul|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/iu.test(part)) {
+      throw new ToolInputError('Ambiguous or reserved Windows path component.', ['path']);
+    }
+  }
+}
+
 /**
  * Resolve the nearest existing ancestor with realpath, then append the
  * non-existent tail. This handles write targets whose parent directory does
@@ -50,7 +67,13 @@ function canonicalizeTarget(absolute: string): string {
     let real: string;
     try {
       real = realpathSync(current);
-    } catch {
+      // Win32 may report ENOENT for a child of an existing regular file,
+      // whereas POSIX normally reports ENOTDIR during the first lstat.
+      if (suffix.length > 0 && !statSync(real).isDirectory()) {
+        throw new ToolInputError('Path ancestor must be a directory.', ['path']);
+      }
+    } catch (error) {
+      if (error instanceof ToolInputError) throw error;
       throw new ToolInputError('Path contains a symbolic link that cannot be resolved.', ['path']);
     }
     return suffix.length === 0 ? real : join(real, ...suffix.reverse());
@@ -102,7 +125,12 @@ export class PathGuard {
     if (input.length === 0) throw new ToolInputError('path must not be empty.', ['path']);
     if (input.length > 4096) throw new ToolInputError('path is too long.', ['path']);
     if (input.includes('\0')) throw new ToolInputError('path must not contain NUL bytes.', ['path']);
+    if (process.platform === 'win32') assertWindowsPath(input);
     const candidate = resolve(this.workspace, input);
+    if (process.platform === 'win32') {
+      this.assertInside(candidate);
+      this.assertNotProtected(candidate);
+    }
     const canonical = canonicalizeTarget(candidate);
     this.assertInside(canonical);
     this.assertNotProtected(canonical);

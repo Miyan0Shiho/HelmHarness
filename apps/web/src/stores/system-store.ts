@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { fetchInfo, fetchSettings, updateSettings } from '../api/endpoints.ts';
-import { describeError } from '../api/client.ts';
-import type { ProviderSettings, ServiceInfo, SettingsView } from '../api/types.ts';
+import { ApiError, describeError } from '../api/client.ts';
+import type { ServiceInfo, SettingsUpdate, SettingsView } from '../api/types.ts';
 
 interface SystemState {
   info: ServiceInfo | null;
@@ -9,32 +9,43 @@ interface SystemState {
   loading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
-  saveSettings: (patch: { provider?: Partial<ProviderSettings>; apiKey?: string | null }) => Promise<SettingsView>;
+  saveSettings: (patch: SettingsUpdate) => Promise<SettingsView>;
 }
 
-export const useSystemStore = create<SystemState>(set => ({
+let generation = 0;
+export const useSystemStore = create<SystemState>((set, get) => ({
   info: null,
   settings: null,
   loading: true,
   error: null,
 
   async refresh() {
+    const request = ++generation;
     try {
       const [info, settings] = await Promise.all([fetchInfo(), fetchSettings()]);
-      set({ info, settings, loading: false, error: null });
+      if (generation === request) set({ info, settings, loading: false, error: null });
     } catch (err) {
-      set({ loading: false, error: describeError(err) });
+      if (generation === request) set({ loading: false, error: describeError(err) });
     }
   },
 
   async saveSettings(patch) {
-    const next = await updateSettings(patch);
+    const expectedRevision = patch.expectedRevision ?? get().settings?.revision;
+    let next: SettingsView;
+    try {
+      next = await updateSettings({ ...patch, ...(expectedRevision ? { expectedRevision } : {}) });
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'SETTINGS_CHANGED') await get().refresh();
+      throw error;
+    }
+    if (expectedRevision && get().settings?.revision !== expectedRevision && get().settings?.revision !== next.revision) {
+      await get().refresh();
+      return next;
+    }
+    const request = ++generation;
+    set({ settings: next, loading: false, error: null });
     const info = await fetchInfo().catch(() => null);
-    set(state => ({
-      settings: next,
-      info: info ?? state.info,
-      error: null,
-    }));
+    if (info && request === generation) set({ info });
     return next;
   },
 }));

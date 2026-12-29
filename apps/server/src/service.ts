@@ -1,8 +1,11 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { isNativeError } from 'node:util/types';
-import { dirname, join, resolve } from 'node:path';
-import { DEEPSEEK_MODELS, findDeepSeekModelSpec, type TraceBundle, type TraceQuery } from '@helmharness/contracts';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  ApprovalResolutionBodySchema, DEEPSEEK_MODELS, EvidenceMutationSchema, UpdateSessionPermissionBodySchema,
+  findDeepSeekModelSpec, getApprovalRuleScope, type EvidenceMutation, type TraceBundle, type TraceQuery,
+} from '@helmharness/contracts';
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
   linkJournal, type AgentRuntime, type CompactionHandle, type InstructionSource, type Provider,
@@ -16,7 +19,7 @@ import { createLspTools } from './lsp/index.ts';
 import { createCodeModeTools } from './code-mode/index.ts';
 import { ManagedWorktrees, collectReview, reviewInstructions, readonlyReviewTools } from './workflows/index.ts';
 import { WorkflowProfiles } from './workflow-profile.ts';
-import type { ExecutionPolicy } from './execution/index.ts';
+import { sandboxAvailable, type ExecutionPolicy } from './execution/index.ts';
 import { createWebTools } from './web/index.ts';
 import { McpConfigStore, McpManagement, McpManagementError } from './mcp-management/index.ts';
 import {
@@ -33,20 +36,26 @@ import { HookManager, type HooksConfig } from './hooks/index.ts';
 import { FileArtifactManager, createFileTools } from './files/index.ts';
 import { CheckpointManager, wrapToolsWithCheckpoints } from './checkpoints/index.ts';
 import { QuestionManager, createQuestionTools } from './questions/index.ts';
-import { PermissionManager, suggestRulePattern } from './permissions/index.ts';
+import { PermissionManager } from './permissions/index.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './browser/index.ts';
 import { DesktopManager, type DesktopManagerOptions } from './desktop/index.ts';
 import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, createServiceGoalHost } from './goals/index.ts';
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
 import { attachmentGuide, sessionBase, restoreSessionSkills } from './session-instructions.ts';
-import type { SqliteStore, SessionRecord } from './storage/index.ts';
+import { SessionEvidence } from './session-evidence.ts';
+import { EvidenceApprovals, checkEvidenceReview } from './evidence-approvals.ts';
+import { canonicalJson, type SqliteStore, type SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
+import { probeModelConnection } from './model-connection.ts';
 import {
   ServiceFailure, type HarnessService, type InstructionsView, type ServiceNotification, type SessionView,
 } from './service-contract.ts';
 
 interface RuntimeEntry {
   readonly runtime: AgentRuntime;
+  readonly readIndex: ReadEvidence['index'] | undefined;
+  readonly reviews: EvidenceApprovals | undefined;
+  readonly skills: SkillLibrary;
   readonly revision: number;
   readonly unsubscribe: () => void;
   compaction: CompactionHandle | null;
@@ -73,6 +82,8 @@ export interface CreateServiceOptions {
   readonly runtimeConfig?: RuntimeConfigOverrides;
   /** Host-only authority for immutable, non-private source versions. Not a file access grant. */
   readonly readEvidence?: ReadEvidence;
+  /** Enable explicit user consent only on an authenticated local application. */
+  readonly localEvidence?: boolean;
   /** Frozen offline studies only. Independent of tool definitions and instructions. */
   readonly legacyReadHeader?: boolean;
   /** Opt in to read_file/write_file only. Names are public, exact and never bypass other checks. */
@@ -149,7 +160,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const { store, settings } = options;
   const grants = options.fileGrants === undefined ? null : new FileGrantPolicy(options.fileGrants);
   const allowed = options.toolAllowlist === undefined ? null : new Set(options.toolAllowlist);
+  // Every service session protects at least the data directory. Even full-access
+  // therefore requires an OS sandbox. The launcher still rechecks at execution.
+  const commandSandbox = sandboxAvailable();
   const permitted = (name: string) => (!grants || grants.hasTool(name)) && (!allowed || allowed.has(name)) &&
+    (commandSandbox || (name !== 'shell' && !name.startsWith('task_'))) &&
     (!options.toolAvailable || options.toolAvailable(name) === true);
   const checkTool = (name: string, input: unknown) => {
     if (!permitted(name)) throw new Error('Tool unavailable in this session.');
@@ -158,7 +173,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
   };
   const defaultWorkspace = workspacePath(options.defaultWorkspace);
+  const permissions = new PermissionManager(options.dataDir, { sandboxAvailable: commandSandbox });
   const entries = new Map<string, RuntimeEntry>();
+  const localSources = new Map<string, SessionEvidence>();
   // Session extensions outlive a provider/configuration replacement. In
   // particular a model settings update must not silently deactivate a skill.
   const resources = new Map<string, SessionResources>();
@@ -183,7 +200,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
     linkJournal(diagnostics, recovered, {}, true);
   }
-  const goals = GoalStore.open({ dataDir: options.dataDir });
+  const goals = GoalStore.open({ dataDir: options.dataDir, legacyRunJournal: store });
   const profiles = new WorkflowProfiles(join(options.dataDir, 'workflow-profiles'));
   const worktrees = new ManagedWorktrees({ root: options.worktreeRoot ?? resolve(options.dataDir) + '-worktrees' });
   let goalDriver: GoalDriver;
@@ -214,11 +231,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     protectedPaths: serviceProtectedPaths,
   });
   const questions = new QuestionManager();
-  const permissions = new PermissionManager(options.dataDir);
   const mcp = new McpManagement({
     store: new McpConfigStore({ dataDir: options.dataDir }),
     sessionExists: async id => (await store.getSession(id)) !== null,
-    isSessionIdle: async id => (await store.loadSession(id)).activeRun === null && entries.get(id)?.compaction == null,
+    isSessionIdle: async id => statusFor(id).activeRun === null && entries.get(id)?.compaction == null,
   });
   const memory = new MemoryManager({
     dataDir: options.dataDir,
@@ -249,7 +265,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         return (await store.loadSession(id)).messages;
       },
       async isActive(id) {
-        return (await store.loadSession(id)).activeRun !== null || entries.get(id)?.compaction != null;
+        return statusFor(id).activeRun !== null || entries.get(id)?.compaction != null;
       },
     },
     getModel() {
@@ -303,6 +319,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     const record = await store.getSession(sessionId);
     if (record === null) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
     return record;
+  }
+  function statusFor(id: string) {
+    const snapshot = store.sessionStatus(id);
+    if (!snapshot) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+    return snapshot;
   }
   async function locked<T>(id: string, operation: () => Promise<T>): Promise<T> {
     ensureOpen();
@@ -392,7 +413,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             list() {
               if (!grants) mcp.publishReadyTurn(id);
               const tools = selected.list();
-              return allowed === null && !options.toolAvailable ? tools : tools.filter(tool => permitted(tool.name));
+              return commandSandbox && allowed === null && !options.toolAvailable ? tools : tools.filter(tool => permitted(tool.name));
             },
             async prepare(call, input) {
               checkTool(call.name, input);
@@ -479,13 +500,83 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     });
   }
 
+  function stageSkills(id: string, library: SkillLibrary, names?: readonly string[]): (() => void) | undefined {
+    if (!names?.length) return;
+    try {
+      const publish = library.prepareActivation(names);
+      return () => {
+        publish();
+        for (const name of new Set(names)) diagnostics?.record({ sessionId: id }, 'control.changed', e => ({
+          control: 'skill', action: 'activate', skill: e.ref(name),
+        }));
+      };
+    } catch (err) {
+      throw new ServiceFailure('SKILL_ACTIVATE_FAILED', err instanceof Error ? err.message : 'Unable to activate skill.', 400);
+    }
+  }
+
+  function canReuseEvidence(id: string, path: string): boolean {
+    if (!permitted('read_file') || (grants && !grants.allows('read_file', path))) return false;
+    // A sliced permission, approval prompt or active hook cannot authorize this reuse.
+    const policy = hooks.getConfig();
+    if (policy.enabled && (policy.userRules.some(rule => rule.enabled)
+      || Object.keys(policy.trustedProjects).length)) return false;
+    for (const input of [{ path }, { path, offset: 0, limit: 2000 }]) {
+      checkTool('read_file', input);
+      if (permissions.evaluate({ sessionId: id, toolName: 'read_file', input, definitionRequiresApproval: false })
+        .kind !== 'allow') return false;
+    }
+    return true;
+  }
+
+  function sourceGrants(record: SessionRecord): SessionEvidence {
+    const id = record.sessionId;
+    const existing = localSources.get(id);
+    if (existing) return existing;
+    const mode = options.runtimeConfig?.contextEvidence;
+    const managed = options.readEvidence || options.localRecording || options.legacyReadHeader
+      || grants || (mode !== undefined && mode !== 'recover');
+    const state = new SessionEvidence(id, record.cwd, {
+      reason: options.demo ? 'demo' : managed ? 'host' : !options.localEvidence ? 'unauthenticated' : null,
+      protectedPaths: [...serviceProtectedPaths, ...(options.executionPolicy?.protectedPaths ?? [])],
+      canRead: path => canReuseEvidence(id, path),
+      wasEdited: file => files.hasWorkspaceArtifact(file)
+        || checkpoints.hasFileChanges(file, (owner, root) => store.sessionUsesWorkspace(owner, root)),
+    });
+    localSources.set(id, state);
+    return state;
+  }
+
+  function sessionEvidence(id: string, change?: EvidenceMutation) {
+    return locked(id, async () => {
+      const state = sourceGrants(statusFor(id).session);
+      const granting = change?.action === 'grant';
+      // Validate history before changing any grant. Without history, still
+      // list and revoke existing permissions, but never attest to a receipt.
+      const snapshot = state.active || granting ? await store.loadSession(id).catch(error => {
+        if (granting) throw error;
+        return null;
+      }) : null;
+      if (change) {
+        state.mutate(change, statusFor(id).activeRun !== null || entries.get(id)?.compaction != null);
+        // Other tabs need invalidation even if the mutating client loses its response.
+        notify({ kind: 'evidence-changed', sessionId: id });
+      }
+      return state.view(snapshot?.messages ?? []);
+    });
+  }
+
   async function runtimeFor(id: string): Promise<RuntimeEntry> {
     const record = await session(id);
+    // A grant for another session must not switch this runtime into recovery mode.
+    const local = localSources.get(id);
+    const evidence: ReadEvidence | undefined = options.readEvidence?.index.belongsTo(id)
+      ? options.readEvidence : local?.active ? local : undefined;
     const existing = entries.get(id);
     if (existing !== undefined) {
-      const snapshot = await store.loadSession(id);
       // Never change provider/key or execution ownership underneath an active operation.
-      if (existing.revision === revision || snapshot.activeRun !== null || existing.compaction !== null) return existing;
+      if ((existing.revision === revision && existing.readIndex === evidence?.index)
+        || existing.compaction !== null || statusFor(id).activeRun !== null) return existing;
       await existing.runtime.close();
       existing.unsubscribe();
       entries.delete(id);
@@ -507,25 +598,14 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ? options.localRecording.wrap(baseProvider) : baseProvider;
     const extensions = await resourcesFor(record);
     const isReview = profiles.get(id).kind === 'review';
-    // A grant for another session must not switch this runtime into recovery mode.
-    const evidence = options.readEvidence?.index.belongsTo(id) ? options.readEvidence : undefined;
     const runtime = createRuntime({
       ...(evidence ? { readEvidence: { index: evidence.index, ...(evidence.phrases === false ? { phrases: false } : {}),
         ...(evidence.handoffReads === false ? { handoffReads: false } : {}),
         ...(evidence.allowExtraUserGroup === true ? { allowExtraUserGroup: true } : {}),
         authorize(source) {
-          if (source.sessionId !== id || !permitted('read_file')
-            || (grants && !grants.allows('read_file', source.path))) return false;
-          // The authority applies to complete source files. A sliced permission,
-          // an approval prompt or an active hook cannot authorize this reuse.
-          const policy = hooks.getConfig();
-          if (policy.enabled && (policy.userRules.some(rule => rule.enabled)
-            || Object.keys(policy.trustedProjects).length)) return false;
-          for (const input of [{ path: source.path }, { path: source.path, offset: 0, limit: 2000 }]) {
-            checkTool('read_file', input);
-            if (permissions.evaluate({ sessionId: id, toolName: 'read_file', input, definitionRequiresApproval: false })
-              .kind !== 'allow') return false;
-          }
+          if (source.sessionId !== id) return false;
+          // Local grants check this policy inside their synchronous version check.
+          if (evidence !== local && !canReuseEvidence(id, source.path)) return false;
           return evidence.authorize(source) === true && extensions.acceptsEvidencePath(source.path);
         },
       } } : {}),
@@ -534,7 +614,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ...(isReview ? {} : { hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }) }),
       permissions: permissions.createRuntimeGate(id, diagnostics),
       config: {
-        maxProviderRetries: options.demo ? 0 : 2,
+        // No event from the model does not prove a request was never sent.
+        // Keep retries opt-in for controlled hosts, including for ordinary chat.
+        maxProviderRetries: 0,
         ...(view.provider.fastModel ? { compactionModel: view.provider.fastModel } : {}),
         ...options.runtimeConfig,
         model: view.provider.model,
@@ -550,12 +632,15 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       effort: view.provider.reasoningEffort, window: view.provider.contextWindow,
       maxOutput: view.provider.maxOutputTokens, customProvider: !!options.providerFactory,
       mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on',
-      toolsRestricted: !!grants || allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
+      toolsRestricted: !commandSandbox || !!grants || allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
     }));
+    const reviews = local && evidence === local
+      ? new EvidenceApprovals(local, () => notify({ kind: 'evidence-changed', sessionId: id })) : undefined;
     const entry: RuntimeEntry = {
-      runtime, revision, compaction: null,
+      runtime, skills: extensions.skills, revision, readIndex: evidence?.index, reviews, compaction: null,
       unsubscribe: runtime.subscribe(runtimeRecord => {
         const event = runtimeRecord.event;
+        reviews?.observe(event);
         if (event.type === 'message.assistant' && event.message.content.trim() !== '') {
           memory.onAssistantMessage({
             sessionId: event.sessionId,
@@ -575,6 +660,122 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     return entry;
   }
 
+  function idleSource(sessionId: string, expectedLastSeq?: number) {
+    const { session: source, activeRun, lastSeq } = statusFor(sessionId);
+    if (activeRun !== null || entries.get(sessionId)?.compaction != null) {
+      throw new ServiceFailure('SESSION_BUSY', '请先停止当前运行或压缩，再执行回退或分叉。', 409);
+    }
+    if (expectedLastSeq !== undefined && expectedLastSeq !== lastSeq) {
+      throw new ServiceFailure('CHECKPOINT_HISTORY_CHANGED', '会话历史已变化，请刷新并重新确认回退范围。', 409);
+    }
+    return source;
+  }
+
+  const retiring = new Set<string>();
+  const contains = (root: string, cwd: string): boolean => {
+    const path = relative(root, cwd);
+    return !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep);
+  };
+  // A fork need not have its own checkout. Check even idle sessions and
+  // nested workspaces without paging. Registration is synchronous until
+  // SQLite inserts the session, so the fence covers the entire Git operation.
+  async function retireUnusedCheckout(cwd: string): Promise<void> {
+    const managed = (await worktrees.list()).find(wt => relative(wt.path, cwd) === '');
+    if (!managed || retiring.has(managed.path)) return;
+    const workspaces = [defaultWorkspace, resolve(options.dataDir), ...store.sessionWorkspaces()];
+    if (workspaces.some(path => contains(managed.path, path))) return;
+    retiring.add(managed.path);
+    try { await worktrees.remove(managed.id); }
+    finally { retiring.delete(managed.path); }
+  }
+
+  type ForkInput = Parameters<HarnessService['forkSession']>[0];
+  /** The caller holds the source lock. Publish only after all synchronous local effects
+   * are ready. No new execution is started in this window. */
+  async function forkLocked<T>(
+    source: SessionRecord, input: ForkInput, beforePublish: (fork: SessionRecord) => T,
+    rewind?: { readonly requestId: string; readonly requestHash: string },
+  ): Promise<{ fork: SessionRecord; result: T }> {
+    const sessionId = randomUUID();
+    const profile = profiles.get(source.sessionId);
+    const worktree = input.worktree ? await worktrees.create({ cwd: source.cwd }) : null;
+    let fork: SessionRecord | undefined;
+    let result: T;
+    try {
+      profiles.create(sessionId, profile);
+      fork = store.forkSessionSync({ sourceSessionId: source.sessionId, sessionId,
+        cwd: worktree?.path ?? source.cwd,
+        ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) }, rewind);
+      result = beforePublish(fork);
+    } catch (error) {
+      if (fork) {
+        // Retain the immutable workflow profile if removing the branch itself fails.
+        try { await store.deleteSession(sessionId); }
+        catch {
+          throw new ServiceFailure('FORK_CLEANUP_FAILED', '检查未完成的回退分支后再重试。分支 ID 为 ' + sessionId, 500);
+        }
+      }
+      if (worktree !== null) await retireUnusedCheckout(worktree.path).catch(() => {});
+      try { profiles.delete(sessionId); } catch { /* Preserve the original failure. */ }
+      try { permissions.deleteSession(sessionId); } catch { /* A discarded ID cannot grant a new session permissions. */ }
+      throw error;
+    }
+    if (diagnostics) {
+      const copyThrough = await store.lastEventSeq(fork.sessionId).catch(() => 0);
+      diagnostics.record({ sessionId: fork.sessionId, journalSeq: copyThrough }, 'session.forked', () => ({
+        parentTraceId: traces.traceId(source.sessionId), copyThrough,
+        messageCount: input.messageCount ?? null, inheritedUsage: 'excluded',
+      }));
+    }
+    notify({ kind: 'session-created', session: fork });
+    return { fork, result };
+  }
+
+  function inheritRewindMode(sourceId: string, forkId: string) {
+    const mode = permissions.getPolicy(sourceId).mode;
+    if (permissions.getPolicy(forkId).mode !== mode) permissions.setMode(forkId, mode);
+  }
+
+  function incompleteRewind(branchId: string) {
+    return new ServiceFailure('REWIND_INCOMPLETE',
+      '分支已创建，后续操作未确认。请先检查分支 ' + branchId + ' 的记录和实际改动，再决定是否重新发送。', 409);
+  }
+
+  function incompleteMessage() {
+    return new ServiceFailure('MESSAGE_INCOMPLETE',
+      '请求编号已保留，但未确认消息正文已保存。请先核对会话记录，确需重新发送时请先编辑原稿。', 409);
+  }
+
+/** Only idempotent, session-scoped local maintenance belongs here. Never
+   * rerun a hook, remove a checkout or dispatch a tool on startup. */
+  function finishSessionCleanup(id: string): void {
+    const pending: string[] = [];
+    const clear = (area: string, operation: () => void) => {
+      try { operation(); } catch { pending.push(area); }
+    };
+    clear('permissions', () => permissions.deleteSession(id));
+    clear('goals', () => { goals.deleteForSession(id); });
+    clear('checkpoints', () => checkpoints.deleteSession(id));
+    clear('files', () => files.deleteSession(id));
+    clear('profile', () => profiles.delete(id));
+    clear('trace', () => {
+      if (!traces.deleteSession(id)) throw new Error('Cannot confirm trace cleanup.');
+    });
+    if (pending.length === 0) clear('receipt', () => store.finishSessionCleanup(id));
+    if (pending.length) {
+      const code = pending.length === 1 && pending[0] === 'trace' ? 'TRACE_PURGE_FAILED'
+        : pending.length === 1 && pending[0] === 'profile' ? 'PROFILE_PURGE_FAILED' : 'SESSION_CLEANUP_INCOMPLETE';
+      throw new ServiceFailure(code,
+        '会话已删除。以下本地数据仍需清理，重试删除或重启服务可再次处理。' + pending.join(', '), 500);
+    }
+  }
+
+  for (const id of store.pendingSessionCleanups()) {
+    try { finishSessionCleanup(id); }
+    catch { process.emitWarning('A deleted session still needs local cleanup.', { code: 'SESSION_CLEANUP_INCOMPLETE' }); }
+  }
+
   const service: HarnessService = {
     browsers, desktops, memory, hooks, files, checkpoints, questions,
     protectedPaths: serviceProtectedPaths,
@@ -590,21 +791,26 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     info: () => ({
       demo: options.demo ?? false, configured: (options.demo ?? false) || settings.view().hasApiKey,
+      sandboxAvailable: commandSandbox,
       model: settings.view().provider.model, defaultWorkspace,
     }),
     settings: () => settings.view(),
     updateSettings(input) {
       ensureOpen();
+      const previous = localSources.size ? settings.view().provider.baseUrl : undefined;
       const next = settings.update(input);
+      if (next.provider.baseUrl !== previous) for (const state of localSources.values()) state.invalidate();
       revision += 1;
       notify({ kind: 'settings-changed', settings: next });
       return next;
     },
     async createSession(input) {
       ensureOpen();
-      const record = await store.createSession({
-        ...input, cwd: workspacePath(input.cwd ?? defaultWorkspace),
-      });
+      const cwd = workspacePath(input.cwd ?? defaultWorkspace);
+      if ([...retiring].some(root => contains(root, cwd))) {
+        throw new ServiceFailure('WORKTREE_REMOVING', 'This managed checkout is being removed.', 409);
+      }
+      const record = await store.createSession({ ...input, cwd });
       diagnostics?.record({ sessionId: record.sessionId }, 'session.opened', (e) => ({
         workspace: e.ref(record.cwd), origin: options.demo ? 'demo' : 'local',
       }));
@@ -621,9 +827,12 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async deleteSession({ sessionId }) {
       return admitted(() => locked(sessionId, async () => {
-        const record = await session(sessionId);
-        const snapshot = await store.loadSession(sessionId);
-        if (snapshot.activeRun !== null || entries.get(sessionId)?.compaction != null) {
+        if (store.pendingSessionCleanups().includes(sessionId)) {
+          finishSessionCleanup(sessionId);
+          return;
+        }
+        const { session: record, activeRun } = statusFor(sessionId);
+        if (activeRun !== null || entries.get(sessionId)?.compaction != null) {
           throw new ServiceFailure('SESSION_BUSY', 'Stop the active run or compaction before deleting this session.', 409);
         }
         const entry = entries.get(sessionId);
@@ -640,18 +849,6 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         await browsers.close(sessionId).catch(() => {});
         await desktops.closeSession(sessionId).catch(() => {});
         questions.cancelSession(sessionId);
-        permissions.deleteSession(sessionId);
-        goals.deleteForSession(sessionId);
-        checkpoints.deleteSession(sessionId);
-        for (const f of files.listFiles(sessionId)) {
-          files.deleteFile(sessionId, f.fileId);
-        }
-        const managedList = await worktrees.list().catch(() => []);
-        const ownedWorktree = managedList.find(wt => resolve(wt.path) === resolve(record.cwd));
-        if (ownedWorktree !== undefined) {
-          // Only auto-remove if clean; dirty worktrees are preserved so user edits are never lost.
-          await worktrees.remove(ownedWorktree.id, { force: false, deleteBranch: false }).catch(() => {});
-        }
         const mcpState = await mcp.sessionView(sessionId).catch(() => null);
         if (mcpState !== null) {
           for (const srv of mcpState.servers) {
@@ -661,69 +858,24 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           }
         }
         await mcp.closeSession(sessionId).catch(() => {});
+        if (!await store.deleteSession(sessionId, { queueCleanup: true })) {
+          throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+        }
+        localSources.delete(sessionId);
         void hooks.fireSessionEnd({ sessionId: record.sessionId, cwd: record.cwd }).catch(() => {});
-        await store.deleteSession(sessionId);
-        const purged = traces.deleteSession(sessionId);
-        notify({ kind: 'session-deleted', sessionId });
-        if (!purged) throw new ServiceFailure('TRACE_PURGE_FAILED',
-          'The session was deleted. Removal of its diagnostic data could not be confirmed.', 500);
+        try { finishSessionCleanup(sessionId); }
+        finally { notify({ kind: 'session-deleted', sessionId }); }
+        // Defer any uncertain, changed or shared checkout to explicit user management.
+        await retireUnusedCheckout(record.cwd).catch(() => {});
       }));
     },
     async listSessions(listOptions) { ensureOpen(); return store.listSessions(listOptions); },
     async testModelConnection(input) {
       ensureOpen();
-      const current = settings.view();
-      const rawBase = input?.baseUrl?.trim() || current.provider.baseUrl;
-      const apiKey = input?.apiKey?.trim() || (current.hasApiKey ? settings.credentials().apiKey : undefined);
-      if (!apiKey) {
-        return { ok: false, latencyMs: 0, models: [], error: '请先填写或保存 DeepSeek API 密钥后再测试连接。' };
+      if (options.demo) {
+        return { ok: false, latencyMs: 0, models: [], error: '演示模式不连接外部模型服务。' };
       }
-      let targetUrl: URL;
-      try {
-        const cleanBase = rawBase.replace(/\/+$/, '');
-        const modelsPath = cleanBase.endsWith('/v1') ? `${cleanBase}/models` : `${cleanBase}/v1/models`;
-        targetUrl = new URL(modelsPath);
-        if (!['http:', 'https:'].includes(targetUrl.protocol)) throw new Error('仅支持 HTTP/HTTPS 地址。');
-      } catch (err) {
-        return { ok: false, latencyMs: 0, models: [], error: err instanceof Error ? err.message : '服务地址格式无效。' };
-      }
-      const started = Date.now();
-      const abort = new AbortController();
-      const timer = setTimeout(() => abort.abort(), 8_000);
-      timer.unref?.();
-      try {
-        const res = await fetch(targetUrl, {
-          method: 'GET',
-          headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
-          signal: abort.signal,
-          redirect: 'error',
-        });
-        const latencyMs = Math.max(0, Date.now() - started);
-        if (!res.ok) {
-          return {
-            ok: false,
-            latencyMs,
-            models: [],
-            error: res.status === 401 ? 'API 密钥无效或已过期 (401)。' : `DeepSeek 接口返回 HTTP ${res.status}。`,
-          };
-        }
-        const json = await res.json().catch(() => ({})) as { data?: Array<{ id?: unknown }> };
-        const models = Array.isArray(json.data)
-          ? json.data.map(item => (typeof item?.id === 'string' ? item.id : null)).filter((id): id is string => id !== null)
-          : [];
-        return { ok: true, latencyMs, models };
-      } catch (err) {
-        const latencyMs = Math.max(0, Date.now() - started);
-        const isTimeout = err instanceof Error && err.name === 'AbortError';
-        return {
-          ok: false,
-          latencyMs,
-          models: [],
-          error: isTimeout ? '连接超时（8 秒），请检查网络或代理设置。' : '无法连接到指定的 DeepSeek 服务地址。',
-        };
-      } finally {
-        clearTimeout(timer);
-      }
+      return probeModelConnection(settings, input);
     },
     async listAvailableModels() {
       ensureOpen();
@@ -846,15 +998,22 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         return service.getInstructions({ sessionId });
       }));
     },
+    async getSessionRecord({ sessionId }) {
+      ensureOpen();
+      return session(sessionId);
+    },
+    getEvidence: ({ sessionId }) => sessionEvidence(sessionId),
+    updateEvidence: ({ sessionId, change }) => sessionEvidence(sessionId, EvidenceMutationSchema.parse(change)),
     async getSession({ sessionId }): Promise<SessionView> {
       ensureOpen();
-      const record = await session(sessionId);
-      const lastSeq = await store.lastEventSeq(sessionId);
-      const snapshot = await store.loadSession(sessionId);
-      const approvals = await store.listPendingApprovals(sessionId);
+      const projection = store.sessionProjection(sessionId);
+      if (!projection) throw new ServiceFailure('SESSION_NOT_FOUND', 'Session does not exist.', 404);
+      const { session: record, lastSeq, snapshot, messageRunIds, approvals } = projection;
       const compaction = entries.get(sessionId)?.compaction;
       return {
-        session: record, lastSeq, messages: snapshot.messages, checkpoint: snapshot.checkpoint, approvals,
+        session: record, lastSeq, messages: snapshot.messages, messageRunIds, checkpoint: snapshot.checkpoint, approvals,
+        ...(projection.partialAssistant ? { partialAssistant: projection.partialAssistant } : {}),
+        ...(compaction == null && projection.providerWarning ? { providerWarning: projection.providerWarning } : {}),
         activity: snapshot.activeRun !== null ? { kind: 'run', run: snapshot.activeRun }
           : compaction != null ? { kind: 'compaction', compactionId: compaction.compactionId }
           : { kind: 'idle' },
@@ -894,16 +1053,19 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ensureOpen(); await session(sessionId);
       return permissions.getPolicy(sessionId);
     },
-    async updatePermissions({ sessionId, mode, addRule, removeRuleId }) {
-      ensureOpen(); await session(sessionId);
-      if (mode !== undefined) permissions.setMode(sessionId, mode);
-      if (addRule !== undefined) permissions.addRule(sessionId, addRule);
-      if (removeRuleId !== undefined) permissions.removeRule(sessionId, removeRuleId);
-      diagnostics?.record({ sessionId }, 'control.changed', e => ({
-        control: 'permission', version: e.ref(JSON.stringify(permissions.getPolicy(sessionId))),
-        mode: mode ?? null, added: !!addRule, removed: !!removeRuleId,
-      }));
-      return permissions.getPolicy(sessionId);
+    async updatePermissions({ sessionId, ...changes }) {
+      return locked(sessionId, async () => {
+        await session(sessionId);
+        if (changes.mode === 'sandbox-auto' && !commandSandbox) {
+          throw new ServiceFailure('SANDBOX_UNAVAILABLE', '当前主机缺少 macOS 命令沙箱，无法启用「沙箱全自动」。', 409);
+        }
+        const policy = permissions.update(sessionId, changes);
+        diagnostics?.record({ sessionId }, 'control.changed', e => ({
+          control: 'permission', version: e.ref(JSON.stringify(policy)),
+          mode: changes.mode ?? null, added: !!changes.addRule, removed: !!changes.removeRuleId,
+        }));
+        return policy;
+      });
     },
     async submit(input) {
       return admitted(() => locked(input.sessionId, async () => {
@@ -912,7 +1074,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         const blocks: ToolContentBlock[] = [...(input.contentBlocks ?? [])];
         const attachedLines: string[] = [];
         const selected: { id: string; included: boolean; image: boolean }[] = [];
+        let readImages = false;
         if (input.attachments && input.attachments.length > 0) {
+          const { cwd } = await session(input.sessionId);
           let totalImageBytes = 0;
           for (const fileId of input.attachments) {
             const rec = files.getFile(input.sessionId, fileId);
@@ -928,26 +1092,35 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             if (
               rec.format === 'image'
               && isToolImageMediaType(rec.mimeType)
-              && existsSync(rec.storedPath)
               && blocks.length < TOOL_CONTENT_LIMITS.maxBlocks
             ) {
-              const stat = statSync(rec.storedPath);
-              if (
-                stat.size > 0
-                && stat.size <= TOOL_CONTENT_LIMITS.maxImageBytes
-                && totalImageBytes + stat.size <= TOOL_CONTENT_LIMITS.maxTotalImageBytes
-              ) {
-                totalImageBytes += stat.size;
+              const available = Math.min(TOOL_CONTENT_LIMITS.maxImageBytes, TOOL_CONTENT_LIMITS.maxTotalImageBytes - totalImageBytes);
+              readImages = true;
+              const image = await files.readAttachment(cwd, rec, available);
+              if (image) {
+                totalImageBytes += image.length;
                 selection.image = true;
                 blocks.push({
                   type: 'image',
                   mimeType: rec.mimeType,
-                  data: readFileSync(rec.storedPath).toString('base64'),
+                  data: image.toString('base64'),
                   name: rec.originalName,
                 });
               }
             }
           }
+        }
+        // DELETE /files can run while an image stream is being read. A
+        // message with an explicit selection must not become a partial one.
+        const unavailable = selected.some(item =>
+          !item.included || (readImages && !files.getFile(input.sessionId, item.id)));
+        if (unavailable) {
+          diagnostics?.record({ sessionId: input.sessionId }, 'control.changed', e => ({
+            control: 'submit', stage: 'rejected', reason: 'attachment_unavailable', request: e.ref(input.requestId),
+            attachments: selected.map(x => ({ id: e.ref(x.id), included: false, image: false })),
+            blocks: 0,
+          }));
+          throw new ServiceFailure('ATTACHMENT_UNAVAILABLE', '附件已移除或不属于此会话，请移除失效的附件或重新上传。', 409);
         }
         const submitText = attachedLines.length > 0
           ? `${input.text}\n\n[本轮附加文件]\n${attachedLines.join('\n')}`
@@ -958,24 +1131,42 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           attachments: selected.map(x => ({ id: e.ref(x.id), included: x.included, image: x.image })),
           blocks: blocks.length,
         }));
-        const { attachments: _ignoredAttachments, ...runtimeInput } = input;
+        const { attachments: _ignoredAttachments, skills, ...runtimeInput } = input;
         const handle = await entry.runtime.submit({
           ...runtimeInput,
           text: submitText,
           ...(blocks.length > 0 ? { contentBlocks: blocks } : {}),
-        });
+        }, stageSkills(input.sessionId, entry.skills, skills));
+        // Wait only for the initial journal append, never for the model. A
+        // failed acknowledgement can still mean the transaction committed.
+        const acknowledged = await handle.initialPrompt;
+        if (handle.duplicate || !acknowledged) {
+          const receipt = store.messageReceipt(input.sessionId, input.requestId);
+          if (!receipt?.recorded || receipt.runId !== handle.runId) throw incompleteMessage();
+        }
         const run = await store.getRun(handle.runId);
         if (run === null) throw new ServiceFailure('RUN_NOT_FOUND', 'Reserved run was not persisted.', 500);
         if (handle.duplicate) noteBoundary(input.sessionId, 'duplicate');
         return { run, duplicate: handle.duplicate };
       }));
     },
+    async messageRunId({ sessionId, requestId }) {
+      // Wait for any already-admitted POST to settle, without constructing
+      // a runtime, loading credentials or changing the session in any way.
+      return locked(sessionId, async () => {
+        await session(sessionId);
+        const receipt = store.messageReceipt(sessionId, requestId);
+        if (receipt && !receipt.recorded) throw incompleteMessage();
+        return receipt?.runId ?? null;
+      });
+    },
     async steer(input) {
       return admitted(() => locked(input.sessionId, async () => {
         await session(input.sessionId);
         const entry = entries.get(input.sessionId);
         if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'No active run belongs to this process.', 409);
-        return entry.runtime.steer(input);
+        const { skills, ...correction } = input;
+        return entry.runtime.steer(correction, stageSkills(input.sessionId, entry.skills, skills));
       }));
     },
     async getWorkflow({ sessionId }) {
@@ -1054,32 +1245,21 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async forkSession(input) {
       return admitted(() => locked(input.sessionId, async () => {
-        const source = await session(input.sessionId);
-        if ((await store.loadSession(input.sessionId)).activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
-          throw new ServiceFailure('SESSION_BUSY', 'Stop the source session before forking it.', 409);
-        }
-        const sessionId = randomUUID();
-        const profile = profiles.get(input.sessionId);
-        profiles.create(sessionId, profile);
-        const worktree = input.worktree ? await worktrees.create({ cwd: source.cwd }) : null;
-        try {
-          const fork = await store.forkSession({ sourceSessionId: source.sessionId, sessionId,
-            cwd: worktree?.path ?? source.cwd,
-            ...(input.title === undefined ? {} : { title: input.title }),
-            ...(input.messageCount === undefined ? {} : { messageCount: input.messageCount }) });
-          if (diagnostics) {
-            const copyThrough = await store.lastEventSeq(fork.sessionId).catch(() => 0);
-            diagnostics.record({ sessionId: fork.sessionId, journalSeq: copyThrough }, 'session.forked', () => ({
-              parentTraceId: traces.traceId(source.sessionId), copyThrough,
-              messageCount: input.messageCount ?? null, inheritedUsage: 'excluded',
-            }));
-          }
-          notify({ kind: 'session-created', session: fork });
-          return fork;
-        } catch (error) {
-          if (worktree !== null) await worktrees.remove(worktree.id).catch(() => {});
-          throw error;
-        }
+        const source = idleSource(input.sessionId);
+        return (await forkLocked(source, input, () => undefined)).fork;
+      }));
+    },
+    async restoreCheckpoint(input) {
+      return admitted(() => locked(input.sessionId, async () => {
+        const source = idleSource(input.sessionId, input.expectedLastSeq);
+        const restore = () => checkpoints.restore({ ...input, cwd: source.cwd });
+        if (input.scope === 'file' || input.rewindTo === undefined) return restore();
+        const { fork, result } = await forkLocked(source,
+          { sessionId: source.sessionId, messageCount: input.rewindTo }, branch => {
+            inheritRewindMode(source.sessionId, branch.sessionId);
+            return restore();
+          });
+        return { ...result, rewoundSession: { sessionId: fork.sessionId, title: fork.title } };
       }));
     },
     async listBranches({ sessionId }) {
@@ -1087,36 +1267,63 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       await session(sessionId);
       return store.listSessionBranches(sessionId);
     },
-    async rewindSession(input) {
-      const forked = await service.forkSession({
-        sessionId: input.sessionId,
-        messageCount: input.messageCount,
-        ...(input.title === undefined ? {} : { title: input.title }),
-      });
-      const sourcePerm = permissions.getPolicy(input.sessionId);
-      if (sourcePerm.mode !== 'ask') {
-        permissions.setMode(forked.sessionId, sourcePerm.mode);
-      }
-      if (input.skills && input.skills.length > 0) {
-        for (const skillName of input.skills) {
-          await service.activateSkill({ sessionId: forked.sessionId, name: skillName });
+    async rewindSession({ sessionId, requestId, ...body }) {
+      // Serialize through child admission, never through model completion. The
+      // nested session lock is always for a freshly allocated child.
+      return admitted(() => locked(sessionId, async () => {
+        const prompt = body.newPrompt?.trim() ? body.newPrompt : undefined;
+        const receipt = requestId === undefined ? undefined : {
+          requestId, requestHash: createHash('sha256').update(canonicalJson(body)).digest('hex'),
+        };
+        // A retry may arrive after the source has advanced. Reading the prior
+        // result needs no fresh cursor, but must never create another branch.
+        if (receipt) {
+          const previous = store.rewindReceipt(sessionId, receipt.requestId);
+          if (previous) {
+            if (previous.requestHash !== receipt.requestHash) {
+              throw new ServiceFailure('REWIND_REQUEST_CONFLICT', '分支请求编号已用于其他内容，请重新确认。', 409);
+            }
+            if (!previous.session) {
+              throw new ServiceFailure('REWIND_BRANCH_REMOVED', '先前创建的分支已移除，本次未重新执行。', 409);
+            }
+            if (!previous.admitted || (prompt !== undefined && (!previous.run ||
+              !store.messageReceipt(previous.session.sessionId, receipt.requestId)?.recorded))) {
+              throw incompleteRewind(previous.session.sessionId);
+            }
+            return { session: previous.session, ...(prompt !== undefined && previous.run ? { run: previous.run } : {}) };
+          }
         }
-      }
-      if (input.newPrompt !== undefined && input.newPrompt.trim() !== '') {
-        const submitted = await service.submit({
-          sessionId: forked.sessionId,
-          requestId: input.requestId ?? randomUUID(),
-          text: input.newPrompt,
-          ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+        const source = idleSource(sessionId, body.expectedLastSeq);
+        // Uploaded files belong to the source session. A branch receives
+        // history only, so reject before creating an unusable new branch.
+        if (body.attachments?.length) {
+          throw new ServiceFailure('ATTACHMENT_UNAVAILABLE', '附件仅属于原会话，请先创建分支再重新上传。', 409);
+        }
+        const { fork } = await forkLocked(source, { sessionId, ...body },
+          branch => inheritRewindMode(sessionId, branch.sessionId), receipt);
+        const submitted = prompt === undefined ? null : await service.submit({
+          sessionId: fork.sessionId, requestId: requestId ?? randomUUID(), text: prompt,
+          ...(body.skills ? { skills: body.skills } : {}),
         });
-        return { session: forked, run: submitted.run };
-      }
-      return { session: forked };
+        // A listener may have submitted a separate prompt to the just-published branch.
+        // No prior run in a fresh fork can be this operation's own retry.
+        if (submitted?.duplicate) throw incompleteRewind(fork.sessionId);
+        if (!submitted && body.skills?.length) {
+          await locked(fork.sessionId, async () => {
+            const ext = await resourcesFor(await session(fork.sessionId));
+            stageSkills(fork.sessionId, ext.skills, body.skills)?.();
+          });
+        }
+        if (receipt) {
+          try { store.acknowledgeRewind(sessionId, receipt.requestId, fork.sessionId); }
+          catch { throw incompleteRewind(fork.sessionId); }
+        }
+        return { session: fork, ...(submitted ? { run: submitted.run } : {}) };
+      }));
     },
     async listWorktrees() {
       ensureOpen();
-      const records = await worktrees.list();
-      return Promise.all(records.map(r => worktrees.status(r.id)));
+      return worktrees.statuses();
     },
     async getWorktreeDiff({ id }) {
       ensureOpen();
@@ -1172,8 +1379,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     async startReview(input) {
       const record = await locked(input.sessionId, async () => {
-        const source = await session(input.sessionId);
-        if ((await store.loadSession(input.sessionId)).activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
+        const { session: source, activeRun } = statusFor(input.sessionId);
+        if (activeRun !== null || entries.get(input.sessionId)?.compaction != null) {
           throw new ServiceFailure('SESSION_BUSY', 'Wait for the source session to finish before collecting a review snapshot.', 409);
         }
         const snapshot = await collectReview({ cwd: source.cwd, target: input.target,
@@ -1187,58 +1394,85 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       const result = await service.submit({ sessionId: record.review.sessionId, requestId: randomUUID(), text: record.text });
       return { session: record.review, run: result.run };
     },
-    async cancel({ sessionId, runId }) {
-      // Invalidate autonomous continuation before waiting for any terminal
-      // event. The driver's own scoped cancellation must not recurse here.
-      if (runId === undefined) {
-        ensureOpen(); await session(sessionId);
-        const goal = goals.getOpen(sessionId);
-        if (goal !== null) await goalDriver.stop({ sessionId, goalId: goal.goalId });
-      }
-      await locked(sessionId, async () => {
-        await session(sessionId);
+    async cancel({ sessionId, runId, target }) {
+      const { stopping } = await locked(sessionId, async () => {
+        // Take one snapshot, including for legacy requests with no target. A
+        // second lookup after stopping a goal could select someone else's run.
+        const { activeRun } = statusFor(sessionId);
         const entry = entries.get(sessionId);
-        if (runId === undefined && entry?.compaction != null) {
-          await entry.runtime.cancelCompaction(entry.compaction.compactionId);
-          return;
+        const compaction = entry?.compaction;
+        if ((target?.kind === 'run' && activeRun?.runId !== target.runId)
+          || (target?.kind === 'compaction' && compaction?.compactionId !== target.compactionId)) {
+          throw new ServiceFailure('SESSION_ACTIVITY_CHANGED', '目标已结束或更换，请核对当前任务后再停止。', 409);
         }
-        const snapshot = await store.loadSession(sessionId);
-        if (snapshot.activeRun === null) return;
-        if (runId !== undefined && snapshot.activeRun.runId !== runId) return;
-        if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'Run needs recovery after restart.', 409);
-        await entry.runtime.cancel(snapshot.activeRun.runId);
+        async function stopGoal() {
+          if (runId !== undefined) return; // Driver callback for its own run.
+          const goal = goals.getOpen(sessionId);
+          if (goal !== null) await goalDriver.stop({ sessionId, goalId: goal.goalId });
+        }
+        async function stopActivity() {
+          if (runId !== undefined && activeRun?.runId !== runId) return;
+          if (target?.kind !== 'compaction' && activeRun !== null) {
+            if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'Run needs recovery after restart.', 409);
+            await entry.runtime.cancel(activeRun.runId);
+          } else if (entry && compaction) {
+            await entry.runtime.cancelCompaction(compaction.compactionId);
+          }
+        }
+        // Disarm first and request cancellation even on a goal write failure.
+        // The driver may re-enter this lock, so only wait after releasing it.
+        return { stopping: Promise.allSettled([stopGoal(), stopActivity()]) };
       });
+      for (const result of await stopping) {
+        if (result.status === 'rejected') throw result.reason;
+      }
     },
-    async approve(input) {
+    async approve({ approvalId, ...raw }) {
       ensureOpen();
-      const approval = (await store.listPendingApprovals()).find(item => item.approvalId === input.approvalId);
+      const input = ApprovalResolutionBodySchema.parse(raw);
+      const approval = (await store.listPendingApprovals()).find(item => item.approvalId === approvalId);
       if (approval === undefined) throw new ServiceFailure('APPROVAL_NOT_FOUND', 'Approval is no longer pending.', 409);
       const entry = entries.get(approval.sessionId);
       if (entry === undefined) throw new ServiceFailure('APPROVAL_NOT_OWNED', 'Approval expired after restart.', 409);
-      if (input.decision === 'approve_session' || input.decision === 'approve_rule') {
-        const pattern = input.rulePattern ?? suggestRulePattern(approval.toolName, approval.input);
-        permissions.addRule(approval.sessionId, {
+      // Validate the complete rule before consuming the pending approval. Only
+      // the winning decision may publish it, after the runtime's policy recheck.
+      const scope = input.decision === 'approve_session' || input.decision === 'approve_rule'
+        ? getApprovalRuleScope(approval.toolName, approval.input) : null;
+      if (scope?.kind === 'unsupported') {
+        throw new ServiceFailure('APPROVAL_SCOPE_UNAVAILABLE', '此调用无法生成明确的允许规则，请选择允许一次或拒绝。', 400);
+      }
+      const rule = scope !== null
+        ? UpdateSessionPermissionBodySchema.shape.addRule.unwrap().parse({
           effect: 'allow',
           tool: approval.toolName,
-          ...(pattern ? { pattern } : {}),
+          pattern: input.rulePattern ?? ('pattern' in scope ? scope.pattern : undefined),
           scope: input.decision === 'approve_rule' ? 'persistent' : 'session',
-        });
-      }
+        })
+        : null;
+      checkEvidenceReview(entry.reviews, approval, input);
       diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
         control: 'approval', stage: 'submitted', action: input.decision,
-        approval: e.ref(input.approvalId), call: e.ref(approval.toolCallId),
-        ruleGranted: input.decision === 'approve_rule' || input.decision === 'approve_session',
+        approval: e.ref(approvalId), call: e.ref(approval.toolCallId), ruleRequested: rule !== null,
       }));
       await entry.runtime.resolveApproval({
-        approvalId: input.approvalId,
+        approvalId,
         decision: input.decision === 'deny' ? 'deny' : 'approve',
         ...(input.reason === undefined ? {} : { reason: input.reason }),
+      }, rule === null ? undefined : () => {
+        permissions.addRule(approval.sessionId, rule);
+        diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
+          control: 'approval', stage: 'granted', action: input.decision,
+          approval: e.ref(approvalId), call: e.ref(approval.toolCallId), ruleGranted: true,
+        }));
       });
     },
     async compact(input) {
       return admitted(() => locked(input.sessionId, async () => {
+        const prior = store.manualCompactionId(input.sessionId, input.requestId);
+        if (prior !== null) return { compactionId: prior, duplicate: true as const };
         const entry = await runtimeFor(input.sessionId);
         const handle = await entry.runtime.compact(input);
+        if (handle.duplicate) return { compactionId: handle.compactionId, duplicate: true as const };
         entry.compaction = handle;
         void handle.done.finally(() => {
           if (entry.compaction === handle) entry.compaction = null;
@@ -1275,7 +1509,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       files.close();
       checkpoints.close();
       questions.close();
-      entries.clear(); resources.clear(); listeners.clear();
+      entries.clear(); resources.clear(); listeners.clear(); localSources.clear();
       goals.close();
       if ([...closedRuntimes, ...closedResources, ...closedCapabilities].some(result => result.status === 'rejected')) {
         throw new ServiceFailure('RESOURCE_CLOSE_FAILED', 'One or more session resources could not be closed.', 500);

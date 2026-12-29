@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TraceBundle, TraceOverview, TracePage } from '@helmharness/contracts';
 import { createDeepSeekProvider, type Provider } from '@helmharness/runtime';
+import { FileArtifactManager } from '../src/files/manager.ts';
 import { QuestionManager } from '../src/questions/manager.ts';
 import { createHttpServer } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
@@ -156,6 +157,10 @@ test('session and run reads expose incomplete streams, no raw values, no duplica
     const legacy = await service.getObservability({ sessionId });
     assert.equal(legacy.diagnostics?.overall.attempts, 6);
     assert.equal(legacy.totals.modelCalls, 4);
+    assert.equal(legacy.totals.providerReportedCalls, 2);
+    assert.equal(legacy.totals.estimatedOnlyCalls, 2);
+    assert.equal(legacy.totals.providerTotalTokens, 246);
+    assert.equal(legacy.totals.providerCachedPromptTokens, 28);
     assert.equal(hits(), 6);
     assert.equal((await request('/api/diagnostics/background', false)).statusCode, 401);
     assert.equal((await request('/api/diagnostics/background')).statusCode, 200);
@@ -177,7 +182,7 @@ test('disable diagnostics without changing invocation or the existing task histo
 });
 
 test('revisions, prompt resolution, attachments and a fork stay distinct from locally executed requests', async () => {
-  await testService(async (service, _request, hits) => {
+  await testService(async (service, _request, hits, _mode, app) => {
     const { sessionId } = await service.createSession({ title: 'test' });
     const { goal } = await service.createGoal({ sessionId, objective: sensitive, maxRounds: 3, arm: false });
     assert.ok(goal);
@@ -200,7 +205,15 @@ test('revisions, prompt resolution, attachments and a fork stay distinct from lo
         await asked;
       }
     }
-    await service.submit({ sessionId, requestId: randomUUID(), text: sensitive, attachments: [randomUUID()] });
+    const requestId = randomUUID();
+    const rejected = await app.inject({ method: 'POST', headers, url: '/api/sessions/' + sessionId + '/messages',
+      payload: { requestId, text: sensitive, attachments: [randomUUID()] } });
+    assert.equal(rejected.statusCode, 409);
+    assert.equal(rejected.json().error.code, 'ATTACHMENT_UNAVAILABLE');
+    assert.ok(!rejected.body.includes(sensitive));
+    assert.equal(hits(), 0);
+    assert.equal((await service.getSession({ sessionId })).messages.length, 0);
+    await service.submit({ sessionId, requestId, text: sensitive });
     await idle(service, sessionId);
     const report = await service.exportTrace({ sessionId });
     assert.equal(report.overview.dropped, 0);
@@ -209,8 +222,9 @@ test('revisions, prompt resolution, attachments and a fork stay distinct from lo
     assert.equal(controls.find(v => v['control'] === 'permission')?.['mode'], 'plan');
     assert.deepEqual(controls.filter(v => v['control'] === 'question' && v['stage'] === 'resolved')
       .map(v => v['action']), ['dismiss', 'answer', 'cancelled']);
-    const submit = controls.find(v => v['control'] === 'submit');
-    assert.match(JSON.stringify(submit), /"included":false/);
+    const submissions = controls.filter(v => v['control'] === 'submit');
+    assert.deepEqual(submissions.map(v => v['stage']), ['rejected', 'received']);
+    assert.match(JSON.stringify(submissions[0]), /"included":false/);
     assert.ok(!JSON.stringify(report).includes(sensitive));
     const fork = await service.forkSession({ sessionId, title: 'copy' });
     const copy = await service.getObservability({ sessionId: fork.sessionId });
@@ -219,6 +233,69 @@ test('revisions, prompt resolution, attachments and a fork stay distinct from lo
     assert.equal(copy.runs[0]?.totals.modelCalls, 0);
     assert.equal(copy.totals.modelCalls, 0);
     assert.equal(copy.diagnostics?.overall.dispatches, 0);
+    assert.equal(hits(), 1);
+  });
+});
+
+test('a foreign or removed file cannot silently downgrade a message, steer or create an empty branch', async () => {
+  await testService(async (service, _request, hits, _mode, app) => {
+    const { sessionId, cwd } = await service.createSession({});
+    const other = await service.createSession({});
+    const upload = async (owner: string, name: string) => (await service.files.uploadFiles({
+      sessionId: owner, cwd, items: [{ kind: 'upload', name, dataBase64: Buffer.from('test').toString('base64') }],
+    }))[0]!.fileId;
+    const own = await upload(sessionId, 'local.txt');
+    const foreign = await upload(other.sessionId, 'foreign.txt');
+    const stale = await upload(sessionId, 'removed.txt');
+    assert.equal(service.files.deleteFile(sessionId, stale), true);
+    const post = (endpoint: string, payload: object) => app.inject({
+      method: 'POST', headers, url: '/api/sessions/' + sessionId + '/' + endpoint, payload,
+    });
+    for (const missing of [foreign, stale]) {
+      const response = await post('messages', { text: 'one or both', requestId: randomUUID(), attachments: [own, missing] });
+      assert.equal(response.statusCode, 409);
+      assert.equal(response.json().error.code, 'ATTACHMENT_UNAVAILABLE');
+      assert.ok(!response.body.includes(missing));
+    }
+    // An earlier non-image can disappear while a later image is streaming.
+    const previous = await upload(sessionId, 'before.txt');
+    const image = await upload(sessionId, 'sample.png');
+    const manager = service.files;
+    assert.ok(manager instanceof FileArtifactManager);
+    const original = manager.readAttachment;
+    let removed = false;
+    manager.readAttachment = async (...args) => {
+      const bytes = await original.call(manager, ...args);
+      removed = manager.deleteFile(sessionId, previous);
+      return bytes;
+    };
+    try {
+      const changed = await post('messages', { text: 'both', requestId: randomUUID(), attachments: [previous, image] });
+      assert.ok(removed);
+      assert.equal(changed.statusCode, 409);
+      assert.equal(changed.json().error.code, 'ATTACHMENT_UNAVAILABLE');
+    } finally { manager.readAttachment = original; }
+
+    const steer = await post('steer', { text: 'adjust', runId: 'stale', requestId: randomUUID(), attachments: [own] });
+    assert.equal(steer.statusCode, 400);
+    const branch = await post('rewind', { messageCount: 0, newPrompt: 'resend', attachments: [own] });
+    assert.equal(branch.statusCode, 409);
+    assert.equal(branch.json().error.code, 'ATTACHMENT_UNAVAILABLE');
+    assert.equal((await service.listSessions()).length, 2);
+    assert.equal((await service.getSession({ sessionId })).messages.length, 0);
+    assert.equal(hits(), 0);
+
+    const accepted = await post('messages', { text: 'attached', requestId: randomUUID(), attachments: [own] });
+    assert.equal(accepted.statusCode, 200);
+    await idle(service, sessionId);
+    const first = (await service.getSession({ sessionId })).messages[0];
+    assert.ok(first?.role === 'user' && first.content.includes(own));
+    assert.ok(!first.content.includes(foreign) && !first.content.includes(stale));
+    const staleBranch = await post('rewind', { messageCount: 0, newPrompt: 'late edit', expectedLastSeq: 0 });
+    assert.equal(staleBranch.statusCode, 409);
+    assert.equal(staleBranch.json().error.code, 'CHECKPOINT_HISTORY_CHANGED');
+    assert.equal((await post('rewind', { messageCount: 0, expectedLastSeq: -1 })).statusCode, 400);
+    assert.equal((await service.listSessions()).length, 2);
     assert.equal(hits(), 1);
   });
 });

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import childProcess, { execFileSync, type SpawnOptions } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { afterEach, test } from 'node:test';
+import { afterEach, mock, test } from 'node:test';
 import { ToolInputError } from '@helmharness/runtime';
 import { createLocalTools } from '../src/tools/local-tools.ts';
 import { hostGit } from '../src/execution/host-process.ts';
@@ -9,17 +11,25 @@ import {
   callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, waitUntil, waitUntilDead,
 } from './tool-harness.ts';
 
-afterEach(() => cleanupTestWorkspaces());
+afterEach(() => {
+  mock.restoreAll();
+  syncBuiltinESMExports();
+  cleanupTestWorkspaces();
+});
 
 function lines(...values: string[]): string {
   return values.join('\n') + '\n';
 }
 
-// The host-only gitPath override receives "apply" as its first argument.
-// Run a real Node child with that script name so its PID and cancellation
-// semantics are native on every platform, without a shebang or cmd shim.
+// Substitute just the absolute script name. The child still runs in the
+// real isolated stage with native PID, cancellation and descendant handling.
 function fixtureGit(workspace: string, script: string): string {
-  writeFileSync(join(workspace, 'apply'), script);
+  const path = join(workspace, 'apply.cjs');
+  writeFileSync(path, script);
+  const spawn = childProcess.spawn;
+  mock.method(childProcess, 'spawn', (command: string, args: string[], options: SpawnOptions) =>
+    spawn(command, command === process.execPath && args[0] === 'apply' ? [path, ...args.slice(1)] : args, options));
+  syncBuiltinESMExports();
   return process.execPath;
 }
 
@@ -59,6 +69,67 @@ test('apply_patch preserves explicit CRLF and never treats a workspace file as t
   const result = await callTool(registry, 'apply_patch', { patch });
   assert.equal(result.isError, false, result.content);
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\r\nTWO\r\n');
+});
+
+test('apply_patch keeps explicit line endings and leaves repository attributes and index untouched', async () => {
+  const { workspace } = createTestWorkspace();
+  const attributes = '*.txt text eol=lf\n';
+  writeFileSync(join(workspace, '.gitattributes'), attributes);
+  const opts = { cwd: workspace, windowsHide: true, stdio: 'ignore' } as const;
+  execFileSync(hostGit, ['init', '--quiet'], opts);
+  execFileSync(hostGit, ['add', '--', '.gitattributes'], opts);
+  const index = readFileSync(join(workspace, '.git', 'index'));
+  const target = join(workspace, 'note.txt');
+  writeFileSync(target, '甲\r\n乙\r\n');
+  const registry = createLocalTools({ workspace });
+  const patch = lines('--- a/note.txt', '+++ b/note.txt', '@@ -1,2 +1,2 @@', ' 甲\r', '-乙\r', '+丙\r');
+  const result = await callTool(registry, 'apply_patch', { patch });
+  assert.equal(result.isError, false, result.content);
+  assert.deepEqual(readFileSync(target), Buffer.from('甲\r\n丙\r\n'));
+  assert.deepEqual(readFileSync(join(workspace, '.git', 'index')), index);
+  assert.equal(readFileSync(join(workspace, '.gitattributes'), 'utf8'), attributes);
+});
+
+test('an ambiguous metadata-only section cannot disappear from a partially applied Git patch', async () => {
+  const { workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'a.txt'), 'one\n');
+  const registry = createLocalTools({ workspace });
+  const patch = lines(
+    'diff --git a/a.txt b/a.txt', '--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-one', '+ONE',
+    'diff --git a/other.txt b/empty.txt', 'new file mode 100644', 'index 0000000..e69de29',
+  );
+  await assert.rejects(callTool(registry, 'apply_patch', { patch }), ToolInputError);
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+  assert.equal(existsSync(join(workspace, 'empty.txt')), false);
+  const deleting = lines('diff --git a/a.txt b/a.txt', 'deleted file mode 100644', 'index e69de29..0000000');
+  await assert.rejects(callTool(registry, 'apply_patch', { patch: deleting }), ToolInputError);
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+});
+
+test('apply_patch supports an unquoted empty Git path containing spaces', async () => {
+  const { workspace } = createTestWorkspace();
+  const registry = createLocalTools({ workspace });
+  const patch = lines('diff --git a/empty file.txt b/empty file.txt', 'new file mode 100644', 'index 0000000..e69de29');
+  const result = await callTool(registry, 'apply_patch', { patch });
+  assert.equal(result.isError, false, result.content);
+  assert.equal(readFileSync(join(workspace, 'empty file.txt')).length, 0);
+});
+
+test('unplanned staged files abort the entire patch before the first workspace write', async () => {
+  const { workspace } = createTestWorkspace();
+  writeFileSync(join(workspace, 'a.txt'), 'one\n');
+  const gitPath = fixtureGit(workspace, lines(
+    'if (process.argv.includes("--check")) process.exit(0);',
+    'require("node:fs").writeFileSync("a.txt", "ONE");',
+    'require("node:fs").writeFileSync("other.txt", "unexpected");',
+  ));
+  const registry = createLocalTools({ workspace, gitPath });
+  const patch = lines('--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-one', '+ONE');
+  const result = await callTool(registry, 'apply_patch', { patch });
+  assert.equal(result.isError, true);
+  assert.match(result.content, /outside the approved patch plan/);
+  assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
+  assert.equal(existsSync(join(workspace, 'other.txt')), false);
 });
 
 test('apply_patch parses removed lines that start with -- inside a hunk', async () => {
@@ -174,12 +245,13 @@ test('apply_patch cancellation during git --check waits for the killed process a
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
 });
 
-test('apply_patch cancellation after git apply starts reports unverified disk state', async () => {
+test('apply_patch cancellation after git apply starts discards even a partial staged write', async () => {
   const { root, workspace } = createTestWorkspace();
   writeFileSync(join(workspace, 'a.txt'), 'one\n');
   const pidFile = join(root, 'git-pid');
   const script = fixtureGit(workspace, lines(
     'if (process.argv.includes("--check")) process.exit(0);',
+    'require("node:fs").writeFileSync("a.txt", "partial");',
     'require("node:fs").writeFileSync(process.env.FAKE_GIT_PID, String(process.pid));',
     'setTimeout(() => {}, 30000);',
   ));
@@ -197,7 +269,7 @@ test('apply_patch cancellation after git apply starts reports unverified disk st
   const result = await pending;
   assert.equal(result.isError, true);
   assert.match(result.content, /after git apply started/i);
-  assert.match(result.content, /unverified and may be partial/i);
+  assert.match(result.content, /no workspace files were published/i);
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.equal(await waitUntilDead(pid), true, 'cancelled apply process should be dead');
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
@@ -208,6 +280,7 @@ test('a failed git apply does not claim a rollback it cannot prove', async () =>
   writeFileSync(join(workspace, 'a.txt'), 'one\n');
   const script = fixtureGit(workspace, lines(
     'if (process.argv.includes("--check")) process.exit(0);',
+    'require("node:fs").writeFileSync("a.txt", "partial");',
     'console.error("simulated apply failure");',
     'process.exit(1);',
   ));
@@ -216,7 +289,7 @@ test('a failed git apply does not claim a rollback it cannot prove', async () =>
   const result = await callTool(registry, 'apply_patch', { patch });
   assert.equal(result.isError, true);
   assert.match(result.content, /git apply reported failure/i);
-  assert.match(result.content, /unverified and may be partial/i);
+  assert.match(result.content, /no workspace files were published/i);
   assert.doesNotMatch(result.content, /rolled back|no files were changed/i);
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
 });

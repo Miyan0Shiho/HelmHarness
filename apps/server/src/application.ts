@@ -61,6 +61,7 @@ export async function createApplication(options: ApplicationOptions) {
       dataDir,
       defaultWorkspace: resolve(options.workspace),
       ...(options.runtimeConfig ? { runtimeConfig: options.runtimeConfig } : {}),
+      localEvidence: !!options.authToken?.trim(),
       ...(options.readEvidence && !options.demo ? { readEvidence: options.readEvidence } : {}),
       ...(options.localRecording && !options.demo ? { localRecording: options.localRecording } : {}),
       demo: options.demo ?? false,

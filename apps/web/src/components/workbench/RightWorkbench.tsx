@@ -188,7 +188,7 @@ export function RightWorkbench({
       <div className="flex-1 min-h-0 overflow-hidden relative">
         {mountedTabs.workspace && (
           <div className={clsx('h-full w-full', workbench.tab !== 'workspace' && 'hidden')}>
-            <WorkspaceTab sessionId={sessionId} revision={revision} />
+            <WorkspaceTab key={sessionId} sessionId={sessionId} revision={revision} active={workbench.tab === 'workspace'} />
           </div>
         )}
         {mountedTabs.sources && (
@@ -208,12 +208,13 @@ export function RightWorkbench({
         )}
         {mountedTabs.checkpoints && (
           <div className={clsx('h-full w-full', workbench.tab !== 'checkpoints' && 'hidden')}>
-            <CheckpointsTab sessionId={sessionId} revision={revision} />
+            <CheckpointsTab sessionId={sessionId} active={workbench.tab === 'checkpoints'} />
           </div>
         )}
         {mountedTabs.observability && (
           <div className={clsx('h-full w-full', workbench.tab !== 'observability' && 'hidden')}>
-            <ObservabilityTab sessionId={sessionId} revision={revision} />
+            <ObservabilityTab sessionId={sessionId} revision={revision}
+              active={isObservability && workbench.open && renderedWidth !== 0} />
           </div>
         )}
       </div>

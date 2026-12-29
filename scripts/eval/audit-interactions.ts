@@ -11,7 +11,7 @@ import { fixture } from './run-case.ts';
 import { fixtureReview, saveTrace } from './trace-fixtures.ts';
 
 globalThis.fetch = async () => { throw new Error('Offline test'); };
-const modes = ['advice', 'refresh', 'stale', 'budget', 'pause', 'retry', 'blocked',
+const modes = ['advice', 'refresh', 'stale', 'budget', 'pause', 'retry', 'resume', 'blocked',
   'answered', 'partial', 'dismiss', 'cancel', 'invalid'] as const;
 const objective = 'Verify depot receipt DEPOT-485 before closing this assignment.';
 const sensitive = 'WITHHELD_FREE_TEXT_297';
@@ -26,7 +26,8 @@ async function exercise(mode: typeof modes[number]) {
   const { workspace, dataDir } = dir;
   const sessionId = randomUUID();
   const db = await openHarnessStore({ dataDir });
-  const goalDriven = ['advice', 'refresh', 'stale', 'budget', 'pause', 'retry', 'blocked'].includes(mode);
+  const failedFirst = mode === 'retry' || mode === 'resume';
+  const goalDriven = failedFirst || ['advice', 'refresh', 'stale', 'budget', 'pause', 'blocked'].includes(mode);
   const ask = !goalDriven || mode === 'pause';
   try {
     const inputs: { revision: number | null; tool: string | null; error: string | null; filled: number | null }[] = [];
@@ -48,7 +49,7 @@ async function exercise(mode: typeof modes[number]) {
         const revision = promptRevision ? Number(promptRevision[1]) : null;
         inputs.push({ revision, tool: tool ?? null, error: reply?.error?.code ?? null, filled });
         assert.ok(call <= 10);
-        if (mode === 'retry' && call === 1) throw new Error('Controlled failure of first round');
+        if (failedFirst && call === 1) throw new Error('Controlled failure of first round');
         let proposal: ToolCall | undefined;
         const use = (name: string, args: object) => ({ id: 'action-' + call, name, argumentsJson: JSON.stringify(args) });
         if (ask && !reply) proposal = use('ask_user', questions);
@@ -84,10 +85,10 @@ async function exercise(mode: typeof modes[number]) {
       await service.createSession({ cwd: workspace, sessionId });
       const ref = { sessionId };
       const created = goalDriven ? (await service.createGoal({ sessionId, objective,
-        maxRounds: mode === 'retry' ? 2 : 1, arm: true })).goal : null;
+        maxRounds: failedFirst ? 2 : 1, arm: true })).goal : null;
       if (!created) await service.submit({ sessionId, requestId: 'checks', text: task.prompt });
       const deadline = Date.now() + 15000;
-      let handled = false, raised = false, rejected = false;
+      let handled = false, raised = false, rejected = false, resumed = false;
       for (;;) {
         assert.ok(Date.now() < deadline, 'Timed out in ' + mode);
         const view = await service.getSession(ref);
@@ -121,12 +122,22 @@ async function exercise(mode: typeof modes[number]) {
         }
         const { driver, goal } = await service.getGoal(ref);
         if (view.activity.kind === 'idle' && count > 0 && (!driver || (!driver.armed && !driver.pendingRunId))) {
-          if (mode === 'budget' && !raised && driver && goal && driver.lastAction === 'budget-exhausted') {
+          if (failedFirst && !resumed) {
+            // An unclassified failure could already have incurred cost. Spare
+            // rounds are not permission to dispatch again, even after idle.
+            assert.ok(goal && driver);
+            assert.deepEqual([goal.status, driver.lastAction, driver.roundsUsed, driver.maxRounds,
+              count, goal.evidence.length], ['blocked', 'blocked', 1, 2, 1, 0]);
+            if (mode === 'retry') break;
+            resumed = true;
+            await service.controlGoal({ ...ref, goalId: goal.goalId, action: 'resume', expectedRevision: goal.revision });
+          } else if (mode === 'budget' && !raised && driver && goal && driver.lastAction === 'budget-exhausted') {
             raised = true;
             const handle = { sessionId, goalId: goal.goalId };
             const updated = await service.controlGoal({ ...handle, action: 'budget', maxRounds: 2, expectedRevision: goal.revision });
             assert.equal(updated.driver?.armed, false);
-            await service.controlGoal({ ...handle, action: 'resume' });
+            assert.ok(updated.goal);
+            await service.controlGoal({ ...handle, action: 'resume', expectedRevision: updated.goal.revision });
           } else break;
         }
         await delay(4);
@@ -137,7 +148,12 @@ async function exercise(mode: typeof modes[number]) {
       const control = { mode, inputs, calls: count, handled, raised, rejected, goal: goal?.status ?? null,
         revision: goal?.revision ?? null, used: driver?.roundsUsed ?? null, limit: driver?.maxRounds ?? null,
         stop: driver?.lastAction ?? null, written: goal?.evidence.length ?? 0 };
-      if (mode === 'advice' || mode === 'refresh' || mode === 'retry') {
+      if (failedFirst) {
+        assert.equal(resumed, mode === 'resume');
+        assert.equal(control.used, resumed ? 2 : 1);
+        if (!resumed) assert.deepEqual([control.calls, control.goal, control.stop], [1, 'blocked', 'blocked']);
+      }
+      if (mode === 'advice' || mode === 'refresh' || mode === 'resume') {
         assert.deepEqual([control.goal, control.stop, control.written], ['complete', 'completed', 1]);
         assert.equal(inputs.some(x => x.error !== null), false);
       }

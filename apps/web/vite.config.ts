@@ -29,7 +29,7 @@ export default defineConfig({
             '@radix-ui/react-switch',
             '@radix-ui/react-tooltip',
           ],
-          'markdown-vendor': ['react-markdown', 'remark-gfm', 'remark-math', 'rehype-katex', 'katex'],
+          'markdown-vendor': ['react-markdown', 'remark-gfm'],
         },
       },
     },

@@ -11,6 +11,7 @@ import { openHarnessStore } from '../src/storage/index.ts';
 import { BlobStore } from '../src/storage/blob-store.ts';
 import { GlobalEventBus } from '../src/event-stream.ts';
 import { GoalStore } from '../src/goals/index.ts';
+import { sandboxAvailable } from '../src/execution/index.ts';
 
 async function fixture(frontend?: FrontendTransport, overrides: Partial<CreateServiceOptions> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'helmharness-http-'));
@@ -26,7 +27,37 @@ async function fixture(frontend?: FrontendTransport, overrides: Partial<CreateSe
   } };
 }
 
-test('capability REST stays available without a model and reads never launch tools or fall through to DSH', async () => {
+test('REST reports the host command sandbox and rejects unsupported mode changes atomically', async () => {
+  const f = await fixture();
+  try {
+    const info = (await f.app.inject({ url: '/api/info' })).json();
+    assert.equal(info.demo, true);
+    assert.equal(info.configured, true);
+    assert.equal(f.service.settings().hasApiKey, false);
+    assert.equal(info.sandboxAvailable, sandboxAvailable());
+    const { sessionId } = await f.service.createSession({});
+    const url = '/api/sessions/' + sessionId + '/permissions';
+    const before = (await f.app.inject({ url })).json();
+    const response = await f.app.inject({ method: 'PUT', url, payload: {
+      mode: 'sandbox-auto', addRule: { tool: 'write_file', effect: 'allow', scope: 'persistent' },
+    } });
+    const after = (await f.app.inject({ url })).json();
+    if (sandboxAvailable()) {
+      assert.equal(response.statusCode, 200);
+      assert.equal(after.mode, 'sandbox-auto');
+      assert.equal(after.persistentRules.length, 1);
+    } else {
+      assert.equal(response.statusCode, 409);
+      assert.equal(response.json().error.code, 'SANDBOX_UNAVAILABLE');
+      assert.deepEqual(after, before);
+    }
+    const edit = await f.app.inject({ method: 'PUT', url, payload: { mode: 'auto-edit' } });
+    assert.equal(edit.statusCode, 200);
+    assert.equal(edit.json().mode, 'auto-edit');
+  } finally { await f.close(); }
+});
+
+test('capability REST stays available without a model and reads never launch tools or fall through to DSH', async t => {
   let forwarded = 0;
   let launches = 0;
   const frontend: FrontendTransport = {
@@ -42,6 +73,7 @@ test('capability REST stays available without a model and reads never launch too
   try {
     assert.equal(f.service.info().configured, false);
     const { sessionId } = await f.service.createSession({});
+    const projections = t.mock.method(f.service, 'getSession');
     for (const path of ['/api/desktop', '/api/mcp/servers', `/api/sessions/${sessionId}/desktop`,
       `/api/sessions/${sessionId}/browser`, `/api/sessions/${sessionId}/mcp`]) {
       const response = await f.app.inject({ url: path });
@@ -51,6 +83,7 @@ test('capability REST stays available without a model and reads never launch too
     assert.equal(f.service.desktops.sessionView(sessionId)?.connected, false);
     assert.equal(launches, 0);
     assert.equal(forwarded, 0);
+    assert.equal(projections.mock.callCount(), 0, 'capability checks must not load message history');
     for (const suffix of ['browser', 'desktop', 'mcp']) {
       assert.equal((await f.app.inject({ url: `/api/sessions/missing/${suffix}` })).statusCode, 404);
     }
@@ -127,12 +160,62 @@ test('goal REST validates scope, revisions and local origin without implicitly a
     assert.equal(changed.json().goal.maxRounds, 7);
     assert.equal(changed.json().driver.armed, false);
     assert.equal((await f.app.inject({ method: 'POST', url: path + '/control', payload })).statusCode, 409);
+    const legacy = { action: 'resume', goalId: goal.goalId };
+    for (const attempt of [legacy, { ...legacy, expectedRevision: goal.revision }]) {
+      const stale = await f.app.inject({ method: 'POST', url: path + '/control', payload: attempt });
+      assert.equal(stale.statusCode, 409);
+      assert.equal(stale.json().error.code, 'GOAL_REVISION_CONFLICT');
+      assert.match(stale.json().error.message, /refresh/i);
+      assert.deepEqual((await f.app.inject({ url: path })).json(), changed.json());
+    }
+    for (const expectedRevision of [0, -1, 1.5, '2', null]) {
+      const malformed = await f.app.inject({
+        method: 'POST', url: path + '/control', payload: { ...legacy, expectedRevision },
+      });
+      assert.equal(malformed.statusCode, 400);
+    }
     assert.equal((await f.app.inject({ method: 'POST', url: '/api/sessions/' + other.sessionId + '/goal/control',
       payload: { action: 'pause', goalId: goal.goalId } })).statusCode, 404);
     const paused = await f.app.inject({ method: 'POST', url: path + '/control', payload: { action: 'pause', goalId: goal.goalId } });
     assert.equal(paused.statusCode, 200);
     assert.equal(paused.json().goal.status, 'paused');
     assert.equal(paused.json().driver.armed, false);
+    const stale = await f.app.inject({
+      method: 'POST', url: path + '/control', payload: { ...legacy, expectedRevision: changed.json().goal.revision },
+    });
+    assert.equal(stale.statusCode, 409);
+    assert.equal(stale.json().error.code, 'GOAL_REVISION_CONFLICT');
+    assert.deepEqual((await f.app.inject({ url: path })).json(), paused.json());
+  } finally { await f.close(); }
+});
+
+test('goal REST rejects controls for a cancelled goal without changing its record or driver', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const path = '/api/sessions/' + sessionId + '/goal';
+    const { goal } = await f.service.createGoal({ sessionId, objective: 'Check cancellation', maxRounds: 4 });
+    assert.ok(goal);
+    const { goalId } = goal;
+    const url = path + '/control';
+    const response = await f.app.inject({ method: 'POST', url, payload: { action: 'cancel', goalId, reason: 'Abandoned' } });
+    assert.equal(response.statusCode, 200);
+    const cancelled = response.json();
+    assert.equal(cancelled.goal.status, 'cancelled');
+    assert.equal(cancelled.driver.armed, false);
+    for (const payload of [
+      { action: 'stop', goalId },
+      { action: 'pause', goalId },
+      { action: 'cancel', goalId },
+      { action: 'resume', goalId },
+      { action: 'resume', goalId, expectedRevision: cancelled.goal.revision },
+      { action: 'budget', goalId, expectedRevision: cancelled.goal.revision, maxRounds: 7 },
+    ]) {
+      const denied = await f.app.inject({ method: 'POST', url, payload });
+      assert.equal(denied.statusCode, 409);
+      assert.equal(denied.json().error.code, 'GOAL_TRANSITION_INVALID');
+      assert.deepEqual((await f.app.inject({ url: path })).json(), cancelled);
+    }
   } finally { await f.close(); }
 });
 
@@ -256,6 +339,14 @@ test('actual HTTP SSE carries persisted live deltas and terminal state; cursor r
     assert.deepEqual(ids, [...new Set(ids)].sort((a, b) => a - b));
     const projection = await f.service.getSession({ sessionId });
     assert.equal(projection.lastSeq, ids.at(-1));
+    const exposed = await f.app.inject({ url: `/api/sessions/${sessionId}` });
+    assert.equal(exposed.statusCode, 200);
+    const { messageRunIds, messages, lastSeq } = exposed.json<typeof projection>();
+    assert.equal(lastSeq, projection.lastSeq);
+    assert.ok(messages.length >= 2);
+    const runId = (await submit.json() as { run: { runId: string } }).run.runId;
+    assert.deepEqual(messageRunIds, messages.map(() => runId));
+    assert.ok(messages.every(message => !('runId' in message)));
     abort.abort(); await reader.cancel().catch(() => {});
     const cursor = ids[1]; assert.ok(cursor !== undefined);
     const reconnect = new AbortController();

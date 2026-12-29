@@ -1,9 +1,11 @@
-import type { TraceBundle, TracePage, TraceQuery, TraceOverview } from '@helmharness/contracts';
+import type { GoalControlInput, TraceBundle, TracePage, TraceQuery, TraceOverview } from '@helmharness/contracts';
 import { apiRequest } from './client.ts';
 import type {
+  ApprovalOptions,
   ApprovalResolutionAction,
   AvailableModelsView,
   BrowserView,
+  BrowserActionResponse,
   DesktopManagerView,
   DesktopSessionView,
   FileCapabilitiesView,
@@ -20,7 +22,7 @@ import type {
   PendingQuestionPrompt,
   PermissionMode,
   ProcessTaskView,
-  ProviderSettings,
+  SettingsUpdate,
   QuestionAnswerItem,
   ReviewTarget,
   RunRecord,
@@ -35,6 +37,7 @@ import type {
   SessionView,
   SettingsView,
   Stage1Output,
+  FileCheckpointView,
   StageCheckpointView,
   WorkflowView,
   WorkspaceFilePreview,
@@ -49,7 +52,7 @@ const enc = encodeURIComponent;
 // System & Settings (DeepSeek-focused)
 export const fetchInfo = (signal?: AbortSignal) => apiRequest<ServiceInfo>('/api/info', { signal });
 export const fetchSettings = (signal?: AbortSignal) => apiRequest<SettingsView>('/api/settings', { signal });
-export const updateSettings = (body: { provider?: Partial<ProviderSettings>; apiKey?: string | null }) =>
+export const updateSettings = (body: SettingsUpdate) =>
   apiRequest<SettingsView>('/api/settings', { method: 'PUT', body });
 export const testModelConnection = (body?: { baseUrl?: string; apiKey?: string }) =>
   apiRequest<ModelTestResult>('/api/settings/test', { method: 'POST', body: body ?? {} });
@@ -108,6 +111,10 @@ export const submitMessage = (
     body,
   });
 };
+export const fetchMessageReceipt = (sessionId: string, requestId: string) =>
+  apiRequest<{ sessionId: string; requestId: string; runId: string | null }>(
+    `/api/sessions/${enc(sessionId)}/messages/${enc(requestId)}`, { signal: AbortSignal.timeout(5000) },
+  );
 export const steerSession = (
   sessionId: string,
   runId: string,
@@ -119,19 +126,22 @@ export const steerSession = (
     method: 'POST',
     body: skills && skills.length > 0 ? { runId, requestId, text, skills: [...skills] } : { runId, requestId, text },
   });
-export const cancelSession = (sessionId: string) =>
-  apiRequest<{ ok: boolean }>(`/api/sessions/${enc(sessionId)}/cancel`, { method: 'POST', body: {} });
+export const cancelSession = (
+  sessionId: string,
+  target: { kind: 'run'; runId: string } | { kind: 'compaction'; compactionId: string },
+) => apiRequest<{ ok: boolean }>(`/api/sessions/${enc(sessionId)}/cancel`, { method: 'POST', body: { target } });
 export const compactSession = (sessionId: string, requestId: string) =>
-  apiRequest<{ compactionId: string }>(`/api/sessions/${enc(sessionId)}/compact`, {
+  apiRequest<{ compactionId: string; duplicate?: true }>(`/api/sessions/${enc(sessionId)}/compact`, {
     method: 'POST',
     body: { requestId },
   });
 export const resolveApproval = (
   approvalId: string,
   decision: ApprovalResolutionAction,
-  options?: { reason?: string; rulePattern?: string },
+  options?: ApprovalOptions,
 ) => {
   const body: Record<string, unknown> = { decision };
+  if (decision !== 'deny') body.evidenceReview = options?.reviewId ?? 'check';
   if (options?.reason && options.reason.trim()) body.reason = options.reason.trim();
   if (options?.rulePattern && options.rulePattern.trim()) body.rulePattern = options.rulePattern.trim();
   return apiRequest<{ ok: boolean }>(`/api/approvals/${enc(approvalId)}`, {
@@ -162,6 +172,7 @@ export const rewindSession = (
   sessionId: string,
   body: {
     messageCount: number;
+    expectedLastSeq?: number;
     newPrompt?: string;
     requestId?: string;
     attachments?: readonly string[];
@@ -186,10 +197,7 @@ export const createGoal = (sessionId: string, body: { objective: string; maxRoun
   apiRequest<GoalView>(`/api/sessions/${enc(sessionId)}/goal`, { method: 'POST', body });
 export const controlGoal = (
   sessionId: string,
-  body:
-    | { action: 'resume' | 'pause' | 'stop'; goalId: string }
-    | { action: 'cancel'; goalId: string; reason?: string }
-    | { action: 'budget'; goalId: string; expectedRevision: number; maxRounds: number },
+  body: GoalControlInput,
 ) => apiRequest<GoalView>(`/api/sessions/${enc(sessionId)}/goal/control`, { method: 'POST', body });
 
 // Workspace IDE APIs
@@ -202,10 +210,10 @@ export const fetchWorkspaceTree = (sessionId: string, path = '', showHidden = fa
 };
 export const fetchWorkspaceFile = (sessionId: string, path: string, signal?: AbortSignal) =>
   apiRequest<WorkspaceFilePreview>(`/api/sessions/${enc(sessionId)}/workspace/file?path=${enc(path)}`, { signal });
-export const saveWorkspaceFile = (sessionId: string, path: string, content: string) =>
+export const saveWorkspaceFile = (sessionId: string, path: string, content: string, expectedVersion: string) =>
   apiRequest<{ relPath: string; sizeBytes: number }>(`/api/sessions/${enc(sessionId)}/workspace/file`, {
     method: 'PUT',
-    body: { path, content },
+    body: { path, content, expectedVersion },
   });
 export const searchWorkspaceFiles = (sessionId: string, q: string, limit = 40, signal?: AbortSignal) =>
   apiRequest<WorkspaceSearchResult>(
@@ -310,9 +318,14 @@ export const fetchCheckpoints = (sessionId: string, signal?: AbortSignal) =>
 export const restoreCheckpoint = (
   sessionId: string,
   checkpointId: string,
-  body:
-    | { scope: 'stage'; force?: boolean; rewindConversation?: boolean; messageCount?: number }
-    | { scope: 'file'; path: string; force?: boolean },
+  body: {
+    expectedLastSeq: number;
+    expectedFiles: readonly Pick<FileCheckpointView, 'relPath' | 'currentSha256'>[];
+    force: boolean;
+  } & (
+    | { scope: 'stage'; rewindConversation?: boolean; messageCount?: number }
+    | { scope: 'file'; path: string }
+  ),
 ) =>
   apiRequest<{
     restored: string[];
@@ -346,7 +359,7 @@ export const fetchTraceBundle = (input: Pick<TraceQuery, 'sessionId' | 'runId' |
 export const fetchBrowser = (sessionId: string, signal?: AbortSignal) =>
   apiRequest<BrowserView>(`/api/sessions/${enc(sessionId)}/browser`, { signal });
 export const sendBrowserAction = (sessionId: string, action: Record<string, unknown>) =>
-  apiRequest<{ accepted: boolean; view: BrowserView; error?: { code: string; message: string } }>(
+  apiRequest<BrowserActionResponse>(
     `/api/sessions/${enc(sessionId)}/browser/actions`,
     { method: 'POST', body: action },
   );

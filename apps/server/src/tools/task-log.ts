@@ -1,4 +1,4 @@
-import { closeSync, constants, openSync, readSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, unlinkSync, writeSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 
 const { O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW } = constants;
@@ -40,11 +40,60 @@ function continuation(byte: number): boolean {
   return (byte & 0xc0) === 0x80;
 }
 
+/** An active reader must not consume half a UTF-8 character at the end of
+ * a pipe chunk. The next page can then return that character intact. */
+function completeEnd(buffer: Buffer): number {
+  let start = buffer.length - 1;
+  while (start >= 0 && buffer.length - start <= 3 && continuation(buffer[start]!)) start--;
+  if (start < 0) return buffer.length;
+  const lead = buffer[start]!;
+  const length = lead >= 0xf0 && lead <= 0xf4 ? 4
+    : lead >= 0xe0 && lead <= 0xef ? 3 : lead >= 0xc2 && lead <= 0xdf ? 2 : 1;
+  return start + length > buffer.length ? start : buffer.length;
+}
+
+/** Grow on demand and wrap at the cap. A one-byte-at-a-time producer must
+ * not retain 131072 separate Buffer objects or shift the entire list. */
+class RollingTail {
+  #bytes: Buffer = Buffer.alloc(0);
+  #end = 0;
+  #length = 0;
+
+  push(chunk: Buffer): void {
+    if (chunk.length >= TAIL_RING_MAX_BYTES) {
+      this.#bytes = Buffer.from(chunk.subarray(-TAIL_RING_MAX_BYTES));
+      this.#end = 0;
+      this.#length = TAIL_RING_MAX_BYTES;
+      return;
+    }
+    const needed = Math.min(TAIL_RING_MAX_BYTES, this.#length + chunk.length);
+    if (needed > this.#bytes.length) {
+      const size = Math.min(TAIL_RING_MAX_BYTES, Math.max(256, needed, this.#bytes.length * 2));
+      const next = Buffer.allocUnsafe(size);
+      this.#bytes.copy(next, 0, 0, this.#length);
+      this.#bytes = next;
+      this.#end = this.#length;
+    }
+    const copied = chunk.copy(this.#bytes, this.#end);
+    if (copied < chunk.length) chunk.copy(this.#bytes, 0, copied);
+    this.#end = (this.#end + chunk.length) % this.#bytes.length;
+    this.#length = needed;
+  }
+
+  read(limit: number): Buffer {
+    const size = Math.min(limit, this.#length);
+    if (!size) return Buffer.alloc(0);
+    const start = (this.#end + this.#bytes.length - size) % this.#bytes.length;
+    if (start + size <= this.#bytes.length) return this.#bytes.subarray(start, start + size);
+    return Buffer.concat([this.#bytes.subarray(start), this.#bytes.subarray(0, this.#end)]);
+  }
+}
+
 /**
  * Append-only, file-backed task log. New output is stored up to a per-task cap
  * and a shared session budget; after either cap the task keeps running but
- * later bytes are only counted, never stored. The beginning of the log stays
- * readable, unlike the previous in-memory ring.
+ * later bytes are counted and kept only in a bounded in-memory tail. The
+ * beginning of the log remains readable from disk.
  */
 export class TaskLog {
   readonly #path: string;
@@ -55,14 +104,22 @@ export class TaskLog {
   #total = 0;
   #discarded = 0;
   #error: string | null = null;
-  #tailChunks: Buffer[] = [];
-  #tailBytes = 0;
+  #identity: BigIntStats;
+  #sealed = false;
+  #tail: RollingTail | undefined = new RollingTail();
 
   constructor(directory: string, taskId: string, maxBytes: number, budget: TaskLogBudget) {
     this.#path = join(directory, taskId + '.log');
     this.#maxBytes = maxBytes;
     this.#budget = budget;
-    this.#descriptor = openSync(this.#path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
+    const fd = openSync(this.#path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
+    try {
+      this.#identity = fstatSync(fd, { bigint: true });
+      this.#descriptor = fd;
+    } catch (error) {
+      closeSync(fd);
+      throw error;
+    }
   }
 
   get path(): string {
@@ -85,29 +142,10 @@ export class TaskLog {
     return this.#error;
   }
 
-  #pushTail(chunk: Buffer): void {
-    const copy = chunk.length > TAIL_RING_MAX_BYTES
-      ? Buffer.from(chunk.subarray(chunk.length - TAIL_RING_MAX_BYTES))
-      : Buffer.from(chunk);
-    this.#tailChunks.push(copy);
-    this.#tailBytes += copy.length;
-    while (this.#tailBytes > TAIL_RING_MAX_BYTES && this.#tailChunks.length > 0) {
-      const overflow = this.#tailBytes - TAIL_RING_MAX_BYTES;
-      const head = this.#tailChunks[0]!;
-      if (head.length <= overflow) {
-        this.#tailChunks.shift();
-        this.#tailBytes -= head.length;
-      } else {
-        this.#tailChunks[0] = head.subarray(overflow);
-        this.#tailBytes -= overflow;
-      }
-    }
-  }
-
   append(chunk: Buffer): void {
     if (chunk.length === 0) return;
     this.#total += chunk.length;
-    this.#pushTail(chunk);
+    this.#tail?.push(chunk);
     if (this.#descriptor === null || this.#error !== null) {
       this.#discarded += chunk.length;
       return;
@@ -120,20 +158,58 @@ export class TaskLog {
       return;
     }
     const take = Math.min(room, chunk.length);
+    let written = 0;
     try {
-      let written = 0;
       while (written < take) {
         const count = writeSync(this.#descriptor, chunk, written, take - written);
         if (count <= 0) throw new Error('write returned no progress');
         written += count;
+        this.#stored += count;
+        this.#budget.used += count;
       }
-      this.#stored += written;
-      this.#budget.used += written;
+    } catch {
+      this.#error = 'Task log write failed.';
+      this.#release();
+    } finally {
       this.#discarded += chunk.length - written;
-    } catch (error) {
-      this.#error = 'Task log write failed: ' + (error instanceof Error ? error.message : String(error));
-      this.#discarded += chunk.length;
-      this.close();
+    }
+  }
+
+  #owns(file: BigIntStats): boolean {
+    return file.isFile() && file.nlink === 1n && file.ino === this.#identity.ino && file.dev === this.#identity.dev;
+  }
+
+  #unchanged(file: BigIntStats): boolean {
+    return this.#owns(file) && file.size === BigInt(this.#stored) &&
+      file.mtimeNs === this.#identity.mtimeNs && file.ctimeNs === this.#identity.ctimeNs;
+  }
+
+  #range(start: number, length: number): Buffer {
+    if (length <= 0 || this.#error !== null) return Buffer.alloc(0);
+    let temporary: number | undefined;
+    try {
+      let fd = this.#descriptor;
+      if (fd === null) {
+        if (!this.#sealed) return Buffer.alloc(0);
+        if (!this.#unchanged(lstatSync(this.#path, { bigint: true }))) throw new Error();
+        temporary = openSync(this.#path, constants.O_RDONLY | O_NOFOLLOW | constants.O_NONBLOCK);
+        fd = temporary;
+        if (!this.#unchanged(fstatSync(fd, { bigint: true }))) throw new Error();
+      }
+      const bytes = Buffer.allocUnsafe(length);
+      let filled = 0;
+      while (filled < bytes.length) {
+        const count = readSync(fd, bytes, filled, bytes.length - filled, start + filled);
+        if (count <= 0) throw new Error();
+        filled += count;
+      }
+      if (temporary !== undefined && !this.#unchanged(fstatSync(fd, { bigint: true }))) throw new Error();
+      return bytes;
+    } catch {
+      this.#error = 'Task log changed or could not be read.';
+      return Buffer.alloc(0);
+    } finally {
+      if (temporary !== undefined) closeSync(temporary);
     }
   }
 
@@ -142,7 +218,7 @@ export class TaskLog {
     const stored = this.#stored;
     const start = Math.min(requested, stored);
     const beyondStored = requested > stored;
-    if (this.#descriptor === null || start >= stored) {
+    if (start >= stored) {
       return {
         text: '',
         offset: start,
@@ -154,14 +230,9 @@ export class TaskLog {
         error: this.#error,
       };
     }
-    const available = stored - start;
-    const buffer = Buffer.alloc(Math.min(limit + 8, available));
-    let filled = 0;
-    while (filled < buffer.length) {
-      const count = readSync(this.#descriptor, buffer, filled, buffer.length - filled, start + filled);
-      if (count <= 0) break;
-      filled += count;
-    }
+    const buffer = this.#range(start, Math.min(limit + 8, stored - start));
+    const atEnd = start + buffer.length === stored;
+    const filled = atEnd && (!this.#sealed || this.#discarded > 0) ? completeEnd(buffer) : buffer.length;
     let from = 0;
     while (from < filled && continuation(buffer[from] ?? 0)) from += 1;
     let to = Math.min(filled, from + limit);
@@ -175,7 +246,7 @@ export class TaskLog {
     return {
       text: buffer.subarray(from, to).toString('utf8'),
       offset: start,
-      nextOffset: start + to,
+      nextOffset: start + (this.#discarded > 0 && to === filled ? buffer.length : to),
       totalBytes: this.#total,
       storedBytes: stored,
       discardedBytes: this.#discarded,
@@ -186,23 +257,14 @@ export class TaskLog {
 
   readTail(limit = TAIL_RING_MAX_BYTES): TaskLogTail {
     const cap = Math.max(1, Math.min(limit, TAIL_RING_MAX_BYTES));
-    if (this.#tailBytes === 0) {
-      return {
-        text: '',
-        tailStartOffset: this.#total,
-        totalBytes: this.#total,
-        storedBytes: this.#stored,
-        discardedBytes: this.#discarded,
-        error: this.#error,
-      };
-    }
-    const combined = this.#tailChunks.length === 1 ? this.#tailChunks[0]! : Buffer.concat(this.#tailChunks);
-    let from = Math.max(0, combined.length - cap);
-    while (from < combined.length && continuation(combined[from] ?? 0)) from += 1;
-    const slice = combined.subarray(from);
+    const size = Math.min(cap, this.#stored);
+    const bytes = this.#tail?.read(cap) ?? this.#range(this.#stored - size, size);
+    let from = 0;
+    while (from < bytes.length && continuation(bytes[from]!)) from++;
+    const slice = bytes.subarray(from, this.#sealed ? bytes.length : completeEnd(bytes));
     return {
       text: slice.toString('utf8'),
-      tailStartOffset: Math.max(0, this.#total - slice.length),
+      tailStartOffset: this.#total - bytes.length + from,
       totalBytes: this.#total,
       storedBytes: this.#stored,
       discardedBytes: this.#discarded,
@@ -210,7 +272,30 @@ export class TaskLog {
     };
   }
 
+  /** Finished tasks keep their history without holding one descriptor per
+   * task. A complete disk log can also release its in-memory tail. Reopen
+   * only the recorded file, rejecting a stale name or changed contents. */
+  seal(): void {
+    if (this.#descriptor === null) return;
+    this.#release();
+    try {
+      const actual = lstatSync(this.#path, { bigint: true });
+      if (!this.#owns(actual) || actual.size !== BigInt(this.#stored)) throw new Error();
+      this.#identity = actual;
+      this.#sealed = true;
+      if (this.#discarded === 0) this.#tail = undefined;
+    } catch {
+      this.#error = 'Task log changed or could not be sealed.';
+    }
+  }
+
   close(): void {
+    this.#release();
+    this.#sealed = false;
+    this.#tail = undefined;
+  }
+
+  #release(): void {
     if (this.#descriptor === null) return;
     try {
       closeSync(this.#descriptor);
@@ -221,11 +306,13 @@ export class TaskLog {
   }
 
   remove(): void {
-    this.close();
+    this.seal();
     try {
-      unlinkSync(this.#path);
+      if (this.#sealed && this.#unchanged(lstatSync(this.#path, { bigint: true }))) unlinkSync(this.#path);
     } catch {
       // The file may already be gone.
+    } finally {
+      this.close();
     }
   }
 }

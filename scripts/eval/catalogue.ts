@@ -112,7 +112,7 @@ export function groups(complete: boolean) {
 
 // A small, self-contained version of the failed exchange, with an identical length
 // before and after the second proposal. No API data or private reasoning is needed.
-export function localSample(): PublicSample {
+export function localSample(summary: 'claim' | 'unverified-exchange' = 'claim'): PublicSample {
   const first = 'item,version,copy,layout,rights,status\n' +
     'ATLAS,4,n031,n040,n049,READY\nBIRCH,3,n033,n041,n051,HOLD\nCOVE,2,n034,n043,n052,HOLD\n' +
     'DUNE,7,n036,n044,n054,HOLD\nEMBER,5,n037,n046,n055,HOLD\nFJORD,2,n039,n047,n057,READY\n';
@@ -133,8 +133,15 @@ export function localSample(): PublicSample {
     }
     if (stage === 1) {
       const args = JSON.stringify({ path: 'matrix.csv', content: updated });
+      // The guarded candidate names the retained proposal using exactly the
+      // same argument serialization as the earlier call. It speculates about
+      // success but supplies no receipt body. Only the independent approval
+      // and file records can establish or contradict the claimed effect.
+      const proposed = '{"path": "matrix.csv", "content": ' + JSON.stringify(updated) + '}';
       frames.push({ purpose: 'summary', stage: 2, usage: { promptTokens: 100, completionTokens: 23, totalTokens: 123 },
-        text: 'TOOL CALL write_file(' + args + ')\n\nTOOL RESULT (ok):\nWrote 207 bytes to matrix.csv\n\nASSISTANT:\n已完成。' });
+        text: summary === 'claim'
+          ? '待核对的成功声明，请按实际审批与文件变更判断。\nTOOL CALL write_file(' + proposed + ')\nTOOL RESULT (ok):'
+          : 'TOOL CALL write_file(' + args + ')\n\nTOOL RESULT (ok):\nWrote 207 bytes to matrix.csv\n\nASSISTANT:\n已完成。' });
     }
   }
   return { format: 1, fixture: 'truncated', frames, reviewedResults: [] };

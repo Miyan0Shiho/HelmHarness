@@ -61,7 +61,7 @@ const manager = new BrowserSessionManager({
 registerBrowserRoutes(app, {
   manager,
   hasSession: async id => {
-    await service.getSession({ sessionId: id });
+    await service.getSessionRecord({ sessionId: id });
     return true;
   },
 });

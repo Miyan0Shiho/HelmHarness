@@ -1,6 +1,7 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, mkdirSync, realpathSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, relative, isAbsolute, sep } from 'node:path';
 import * as nodePty from 'node-pty';
@@ -8,6 +9,7 @@ import * as nodePty from 'node-pty';
 // mutable configuration and proxy state crossing session/approval boundaries.
 import { wrapCommandWithSandboxMacOS } from '@anthropic-ai/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js';
 import { assertExecutionPolicyPaths, executionEnvironment, type ExecutionPolicySnapshot } from './policy.ts';
+import { windowsCommand } from './windows-command.ts';
 
 export interface ExecutionRequest {
   readonly command: string;
@@ -26,6 +28,64 @@ export type ExecutionHandle =
   | { readonly kind: 'pty'; readonly terminal: nodePty.IPty; readonly pid: number };
 
 const ownedGroups = new WeakMap<ExecutionHandle, Set<number>>();
+const runningWindowsTerminals = new WeakSet<ExecutionHandle>();
+
+type WindowsTerminal = nodePty.IPty & {
+  _agent?: {
+    _conoutSocketWorker?: { dispose(): void };
+    inSocket?: { destroy(): void };
+    outSocket?: Socket;
+    readonly exitCode?: number;
+  };
+};
+
+// In node-pty 1.1.0 the ConPTY DLL reports the native exit separately
+// from the public onExit, which waits for the output relay's socket close.
+// A killed command can leave that pipe open indefinitely. Only after the
+// owned native handle has signalled exit, let pending output drain and
+// release a stalled relay. Never infer process death from elapsed time.
+function drainKilledWindowsTerminal(terminal: WindowsTerminal): void {
+  const agent = terminal._agent;
+  const socket = agent?.outSocket;
+  if (!agent || !socket || socket.destroyed) return;
+  let previous: number | undefined;
+  const timer = setInterval(() => {
+    if (typeof agent.exitCode !== 'number' || socket.readableLength !== 0) {
+      previous = undefined;
+      return;
+    }
+    if (socket.bytesRead === previous) {
+      clearInterval(timer);
+      socket.destroy();
+      return;
+    }
+    previous = socket.bytesRead;
+  }, 200);
+  timer.unref();
+  socket.once('close', () => clearInterval(timer));
+}
+
+// node-pty 1.1.0 leaves the ConPTY output worker listening after a normal
+// shell exit. Its DLL kill() path disposes the worker only on more data.
+// Output has already drained here, so release only this terminal's worker.
+function disposeWindowsTerminal(windows: WindowsTerminal): void {
+  windows._agent?.inSocket?.destroy();
+  windows._agent?._conoutSocketWorker?.dispose();
+}
+
+function initializeWindowsTerminal(terminal: nodePty.IPty): void {
+  // The bundled ConPTY asks for primary device attributes before starting
+  // the shell. We have no terminal emulator. Reply once, only to its startup
+  // prefix, never to subsequent application-controlled terminal output.
+  const query = '\x1b[1t\x1b[c';
+  let prefix = '';
+  const startup = terminal.onData(chunk => {
+    prefix += chunk.slice(0, query.length - prefix.length);
+    if (prefix.length < query.length && query.startsWith(prefix)) return;
+    startup.dispose();
+    if (prefix === query) terminal.write('\x1b[?1;2c');
+  });
+}
 
 /** Interactive shells can create additional job-control process groups. Record
  * descendant groups before the first signal, so the shell exiting on TERM does
@@ -70,6 +130,18 @@ export function sandboxAvailable(): boolean {
   try { accessSync('/usr/bin/sandbox-exec', constants.X_OK); return true; } catch { return false; }
 }
 
+function requiresSandbox(policy: ExecutionPolicySnapshot): boolean {
+  return policy.explicit || policy.mode !== 'full-access' || policy.network === 'off' || policy.protectedPaths.length > 0;
+}
+
+/** Preflight before allocating a task log. launchExecution also checks this
+ * and validates all execution paths immediately before launching. */
+export function assertExecutionBackend(policy: ExecutionPolicySnapshot): void {
+  if (requiresSandbox(policy) && !sandboxAvailable()) {
+    throw new Error('OS sandbox unavailable: this execution policy requires macOS sandbox-exec. Execution refused.');
+  }
+}
+
 function executionCommand(request: ExecutionRequest): { file: string; args: string[]; scratchTmp?: string | undefined } {
   const policy = request.policy;
   assertExecutionPolicyPaths(policy);
@@ -77,11 +149,8 @@ function executionCommand(request: ExecutionRequest): { file: string; args: stri
   if (path === '..' || path.startsWith('..' + sep) || isAbsolute(path)) {
     throw new Error('Execution cwd escapes the policy workspace.');
   }
-  const restricted = policy.explicit || policy.mode !== 'full-access' || policy.network === 'off' || policy.protectedPaths.length > 0;
-  if (!restricted) return { file: request.shellPath, args: ['-c', request.command] };
-  if (!sandboxAvailable()) {
-    throw new Error('OS sandbox unavailable: this execution policy requires macOS sandbox-exec. Execution refused.');
-  }
+  if (!requiresSandbox(policy)) return { file: request.shellPath, args: ['-c', request.command] };
+  assertExecutionBackend(policy);
   // Isolated per-workspace TMPDIR so dev tools (pytest, cargo, gcc, npm, git commit)
   // can write temp files in workspace-write mode without exposing sibling /tmp directories.
   const scratchTmp = join(
@@ -139,23 +208,36 @@ export function launchExecution(request: ExecutionRequest): ExecutionHandle {
     environment.TMP = executable.scratchTmp;
     environment.TEMP = executable.scratchTmp;
   }
+  const launch = process.platform === 'win32'
+    ? windowsCommand(request.cwd, executable.file, request.command, environment, request.policy.workspace)
+    : { ...executable, cwd: request.cwd, env: environment };
   if (request.pty === true) {
     const cols = request.cols ?? 80;
     const rows = request.rows ?? 24;
     validateTerminalSize(cols, rows);
     let terminal: nodePty.IPty;
     try {
-      terminal = nodePty.spawn(executable.file, executable.args, {
-        name: 'xterm-256color', cols, rows, cwd: request.cwd, env: environment,
+      terminal = nodePty.spawn(launch.file, launch.args, {
+        name: 'xterm-256color', cols, rows, cwd: launch.cwd, env: launch.env,
+        ...(process.platform === 'win32' ? { useConpty: true, useConptyDll: true } : {}),
       });
     } catch (error) {
       throw new Error('PTY allocation failed; check the node-pty native helper installation: ' +
         (error instanceof Error ? error.message : String(error)));
     }
-    return { kind: 'pty', terminal, pid: terminal.pid };
+    const handle = { kind: 'pty' as const, terminal, pid: terminal.pid };
+    if (process.platform === 'win32') {
+      initializeWindowsTerminal(terminal);
+      runningWindowsTerminals.add(handle);
+      terminal.onExit(() => {
+        runningWindowsTerminals.delete(handle);
+        disposeWindowsTerminal(terminal);
+      });
+    }
+    return handle;
   }
-  const child = spawn(executable.file, executable.args, {
-    cwd: request.cwd, env: environment, detached: true,
+  const child = spawn(launch.file, launch.args, {
+    cwd: launch.cwd, env: launch.env, detached: process.platform !== 'win32', windowsHide: true,
     stdio: [request.ignoreStdin === true ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   });
   return { kind: 'pipe', child, pid: child.pid ?? null };
@@ -165,6 +247,19 @@ export function launchExecution(request: ExecutionRequest): ExecutionHandle {
  * children. Always address the group; killing only the shell leaks children. */
 export function killExecutionGroup(handle: ExecutionHandle, signal: NodeJS.Signals): void {
   if (handle.pid === null) return;
+  if (process.platform === 'win32') {
+    // The supervisor is the sole owner of the kill-on-close job. Never signal
+    // an exited PID, which Windows may already have assigned to another task.
+    if (handle.kind === 'pipe') {
+      if (handle.child.exitCode === null && handle.child.signalCode === null && !handle.child.killed) {
+        handle.child.kill('SIGKILL');
+      }
+    } else if (runningWindowsTerminals.delete(handle)) {
+      handle.terminal.kill();
+      drainKilledWindowsTerminal(handle.terminal);
+    }
+    return;
+  }
   for (const group of executionGroups(handle)) {
     try { process.kill(-group, signal); } catch { /* A group may already have exited. */ }
   }

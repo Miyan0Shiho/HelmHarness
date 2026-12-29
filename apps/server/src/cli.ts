@@ -1,52 +1,77 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs, parseEnv } from 'node:util';
 import { z } from 'zod';
-import { createApplication, type ApplicationOptions } from './application.ts';
+import type { ApplicationOptions } from './application.ts';
 import type { HarnessService } from './service-contract.ts';
-import { InstanceLockedError } from './storage/index.ts';
 
 const Port = z.coerce.number().int().min(0).max(65535);
 const InstructionPaths = z.array(z.string().min(1).max(4096).refine(isAbsolute)).max(32);
 const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
+const projectEnv = join(projectRoot, '.env');
 
-function defaultAppDataDir(demo: boolean): string {
+function resolveDataDir(args: ParsedArgs, demo: boolean, file: NodeJS.ProcessEnv = {}): string {
+  if (args.dataDir !== undefined) return resolve(args.dataDir);
+  const value = (key: string) => {
+    const name = process.platform === 'win32' ? Object.keys(file).find(k => k.toUpperCase() === key) : key;
+    return process.env[key] ?? (name === undefined ? undefined : file[name]);
+  };
+  const configured = value('HELMHARNESS_DATA_DIR');
+  if (configured !== undefined) return resolve(projectRoot, configured);
   const suffix = demo ? 'HelmHarness-Demo' : 'HelmHarness';
+  const home = value(process.platform === 'win32' ? 'USERPROFILE' : 'HOME') ?? homedir();
   if (process.platform === 'darwin') {
-    return join(homedir(), 'Library', 'Application Support', suffix);
+    return resolve(home, 'Library', 'Application Support', suffix);
   }
   if (process.platform === 'win32') {
-    return join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), suffix);
+    return resolve(value('LOCALAPPDATA') ?? join(home, 'AppData', 'Local'), suffix);
   }
-  const xdg = process.env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share');
-  return join(xdg, demo ? 'helmharness-demo' : 'helmharness');
+  const xdg = value('XDG_DATA_HOME') ?? join(home, '.local', 'share');
+  return resolve(xdg, demo ? 'helmharness-demo' : 'helmharness');
 }
 
 interface ParsedArgs {
   port?: string;
   workspace?: string;
   dataDir?: string;
+  printDataDir?: boolean;
   demo?: boolean;
   noAuth?: boolean;
   help?: boolean;
   version?: boolean;
 }
 
-function parseCliArgs(argv: readonly string[]): ParsedArgs {
-  const parsed: ParsedArgs = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--help' || arg === '-h') parsed.help = true;
-    else if (arg === '--version' || arg === '-v') parsed.version = true;
-    else if (arg === '--demo') parsed.demo = true;
-    else if (arg === '--no-auth') parsed.noAuth = true;
-    else if (arg === '--port' && argv[i + 1] !== undefined) { parsed.port = argv[++i]!; }
-    else if (arg === '--workspace' && argv[i + 1] !== undefined) { parsed.workspace = argv[++i]!; }
-    else if (arg === '--data-dir' && argv[i + 1] !== undefined) { parsed.dataDir = argv[++i]!; }
+export function parseCliArgs(argv: readonly string[]): ParsedArgs {
+  const { values, tokens } = parseArgs({
+    args: argv[0] === '--' ? argv.slice(1) : [...argv],
+    options: {
+      port: { type: 'string' }, workspace: { type: 'string' }, 'data-dir': { type: 'string' },
+      'print-data-dir': { type: 'boolean' },
+      demo: { type: 'boolean' }, 'no-auth': { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+    },
+    strict: true, allowPositionals: false, tokens: true,
+  });
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (token.kind !== 'option') continue;
+    if (seen.has(token.name) || token.value?.trim() === '') throw new Error('Duplicate or empty CLI option.');
+    seen.add(token.name);
   }
-  return parsed;
+  if (values.port !== undefined && !/^\d{1,5}$/u.test(values.port)) throw new Error('Invalid port.');
+  return {
+    ...(values.port === undefined ? {} : { port: Port.parse(values.port).toString() }),
+    ...(values.workspace === undefined ? {} : { workspace: values.workspace }),
+    ...(values['data-dir'] === undefined ? {} : { dataDir: values['data-dir'] }),
+    ...(values['print-data-dir'] && { printDataDir: true }),
+    ...(values.demo && { demo: true }),
+    ...(values['no-auth'] && { noAuth: true }),
+    ...(values.help && { help: true }),
+    ...(values.version && { version: true }),
+  };
 }
 
 /** Installed only by the explicit private recording command. No environment-only opt-in. */
@@ -59,7 +84,14 @@ export interface LocalRecorder {
 export async function runApplication(
   argv: readonly string[] = process.argv.slice(2), recorder?: LocalRecorder,
 ): Promise<void> {
-  const args = parseCliArgs(argv);
+  let args: ParsedArgs;
+  try { args = parseCliArgs(argv); }
+  catch {
+    // CLI values can contain private paths. Never echo malformed values.
+    console.error('Invalid, missing or duplicate option. Run with --help for supported arguments.');
+    process.exitCode = 1;
+    return;
+  }
   if (args.help) {
     console.log([
       'HelmHarness v0.5.0 — Local Single-Agent Harness',
@@ -68,6 +100,7 @@ export async function runApplication(
       '  --port <number>       HTTP port (default: 4317, env: HELMHARNESS_PORT)',
       '  --workspace <path>    Default workspace directory (env: HELMHARNESS_WORKSPACE)',
       '  --data-dir <path>     Data directory (env: HELMHARNESS_DATA_DIR)',
+      '  --print-data-dir      Print the absolute data directory and exit without opening it',
       '  --demo                Controlled local demo mode with zero external API calls',
       '  --no-auth             Disable per-instance local auth token (development only)',
       '  -h, --help            Show help',
@@ -81,8 +114,27 @@ export async function runApplication(
   }
 
   const demo = args.demo === true || process.env.HELMHARNESS_DEMO === '1';
+  if (args.printDataDir) {
+    // Use Node's .env parser without installing unrelated secrets into process.env.
+    let file: NodeJS.ProcessEnv = {};
+    if (!demo && args.dataDir === undefined && process.env.HELMHARNESS_DATA_DIR === undefined) {
+      try { file = parseEnv(readFileSync(projectEnv, 'utf8')); }
+      catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+          console.error('Could not load the project .env file.');
+          process.exitCode = 1;
+          return;
+        }
+      }
+    }
+    console.log(resolveDataDir(args, demo, file));
+    return;
+  }
+
+  const { createApplication } = await import('./application.ts');
+  const { InstanceLockedError } = await import('./storage/index.ts');
   if (!demo) {
-    try { process.loadEnvFile(join(projectRoot, '.env')); }
+    try { process.loadEnvFile(projectEnv); }
     catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
         console.error(`Could not load the project .env file: ${error instanceof Error ? error.message : String(error)}`);
@@ -105,11 +157,7 @@ export async function runApplication(
       ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_SKILL_DIRS));
     const userInstructionFiles = demo || process.env.HELMHARNESS_INSTRUCTION_FILES === undefined
       ? [] : InstructionPaths.parse(JSON.parse(process.env.HELMHARNESS_INSTRUCTION_FILES));
-    const resolvedDataDir = args.dataDir !== undefined
-      ? resolve(args.dataDir)
-      : process.env.HELMHARNESS_DATA_DIR !== undefined
-        ? resolve(projectRoot, process.env.HELMHARNESS_DATA_DIR)
-        : defaultAppDataDir(demo);
+    const resolvedDataDir = resolveDataDir(args, demo);
     const authDisabled = args.noAuth === true || process.env.HELMHARNESS_NO_AUTH === '1';
     const authToken = authDisabled
       ? undefined

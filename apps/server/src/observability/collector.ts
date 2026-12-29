@@ -1,35 +1,12 @@
-import { findDeepSeekModelSpec } from '@helmharness/contracts';
+import { DEEPSEEK_MODELS } from '@helmharness/contracts';
 import {
-  estimateTokens,
+  checkedTokenUsage,
+  estimateMessageTokens,
   isTerminalStatus,
   type ApprovalDecision,
   type StoredRuntimeEvent,
   type TokenUsage,
 } from '@helmharness/runtime';
-
-const USD_TO_CNY_RATE = 7.25;
-
-function computeCallCost(model: string | null, usage: TokenUsage | null): {
-  readonly estimatedCostUsd: number | null;
-  readonly estimatedCostCny: number | null;
-  readonly cacheSavingsUsd: number | null;
-} {
-  if (usage === null) return { estimatedCostUsd: null, estimatedCostCny: null, cacheSavingsUsd: null };
-  const spec = model ? findDeepSeekModelSpec(model) : undefined;
-  const pricing = spec?.pricingUsdPerMillion;
-  if (!pricing) return { estimatedCostUsd: null, estimatedCostCny: null, cacheSavingsUsd: null };
-  const cached = Math.max(0, Math.min(usage.promptTokens, usage.cachedPromptTokens ?? 0));
-  const miss = Math.max(0, usage.promptTokens - cached);
-  const usd =
-    (miss * pricing.inputMiss + cached * pricing.inputCacheHit + usage.completionTokens * pricing.output) / 1_000_000;
-  const savingsUsd = (cached * Math.max(0, pricing.inputMiss - pricing.inputCacheHit)) / 1_000_000;
-  const roundedUsd = Number(usd.toFixed(6));
-  return {
-    estimatedCostUsd: roundedUsd,
-    estimatedCostCny: Number((roundedUsd * USD_TO_CNY_RATE).toFixed(6)),
-    cacheSavingsUsd: Number(savingsUsd.toFixed(6)),
-  };
-}
 import type { MemoryAuditEntry, PipelineReport, SessionMemoryAudit } from '../memory/index.ts';
 import type {
   CompactionTrace,
@@ -43,6 +20,35 @@ import type {
   ToolCallTrace,
   UsageProvenance,
 } from './types.ts';
+
+const USD_TO_CNY_RATE = 7.25;
+
+// Catalog USD rates have cent precision per million tokens. Preserve that
+// precision through aggregation, plus two decimals for the fixed FX rate.
+function costFields(usd: number | null, savingsUsd: number | null) {
+  return {
+    estimatedCostUsd: usd === null ? null : Number(usd.toFixed(8)),
+    estimatedCostCny: usd === null ? null : Number((usd * USD_TO_CNY_RATE).toFixed(10)),
+    cacheSavingsUsd: savingsUsd === null ? null : Number(savingsUsd.toFixed(8)),
+  };
+}
+
+function computeCallCost(model: string | null, usage: TokenUsage | null) {
+  // The fuzzy model picker is useful for settings, but a substring in a
+  // custom deployment name is not evidence that a specific tariff applies.
+  const name = model?.trim().toLowerCase();
+  const id = name === 'deepseek-v4-flash' ? 'deepseek-flash' : name;
+  const pricing = DEEPSEEK_MODELS.find(spec => spec.id === id)?.pricingUsdPerMillion;
+  if (!usage || !pricing) return costFields(null, null);
+  const cached = usage.cachedPromptTokens
+    ?? (usage.cacheMissPromptTokens === undefined ? null : usage.promptTokens - usage.cacheMissPromptTokens);
+  const miss = usage.promptTokens - (cached ?? 0);
+  const usd = (miss * pricing.inputMiss + (cached ?? 0) * pricing.inputCacheHit
+    + usage.completionTokens * pricing.output) / 1_000_000;
+  const savings = cached === null ? null
+    : (cached * Math.max(0, pricing.inputMiss - pricing.inputCacheHit)) / 1_000_000;
+  return costFields(usd, savings);
+}
 
 const ADOPTION_BOUNDARY_NOTE =
   '检索命中（searchHits）、实际注入（injectionCount）与可观察引用（citationCount）分开统计；仅凭上下文注入不推断模型采纳。';
@@ -58,8 +64,8 @@ interface MutableRun {
   startedAt: number;
   finishedAt: number | null;
   modelCalls: ModelCallTrace[];
-  toolsById: Map<string, MutableTool>;
-  toolOrder: string[];
+  tools: MutableTool[];
+  openTools: Map<string, MutableTool>;
   approvals: Map<string, ApprovalDecision>;
   approvalByCall: Map<string, string>;
   compactions: Map<string, MutableCompaction>;
@@ -72,7 +78,7 @@ interface MutableTool {
   startedAt: number | null;
   finishedAt: number | null;
   approvalId: string | null;
-  approvalDecision: ApprovalDecision | null;
+  dispatched?: boolean | null;
   isError: boolean;
   outputChars: number;
   executionMs?: number | null;
@@ -192,22 +198,31 @@ function buildBreakdown(
   };
 }
 
+function executionOf(
+  item: MutableTool, decision: ApprovalDecision | null, inherited: boolean, interrupted: boolean,
+): ToolCallTrace['execution'] {
+  if (inherited) return 'inherited';
+  if (decision === 'denied' || decision === 'cancelled') return decision;
+  if (item.dispatched === false) return 'not_started';
+  if (interrupted && item.executionMs == null) return 'unknown';
+  if (item.startedAt === null) return item.dispatched ? 'unknown' : 'not_started';
+  if (item.finishedAt === null) return 'pending';
+  // A durable intent can still be interrupted before adapter dispatch. An
+  // error receipt alone cannot distinguish that from an executor failure.
+  if (item.executionMs == null && (item.dispatched || item.isError)) return 'unknown';
+  return item.isError ? 'execution_error' : 'returned';
+}
+
 function finalizeTools(run: MutableRun): ToolCallTrace[] {
   const inherited = run.stopReason === 'fork_history_snapshot';
   const result: ToolCallTrace[] = [];
-  for (const id of run.toolOrder) {
-    const item = run.toolsById.get(id);
-    if (item === undefined) continue;
+  for (const item of run.tools) {
     const approvalDecision = item.approvalId !== null
-      ? (run.approvals.get(item.approvalId) ?? item.approvalDecision)
+      ? (run.approvals.get(item.approvalId) ?? null)
       : null;
     const journalDurationMs = item.startedAt !== null && item.finishedAt !== null
       ? Math.max(0, item.finishedAt - item.startedAt) : null;
-    const execution: ToolCallTrace['execution'] = inherited ? 'inherited'
-      : approvalDecision === 'denied' ? 'denied' : approvalDecision === 'cancelled' ? 'cancelled'
-        : run.status === 'interrupted' && item.executionMs == null ? 'unknown'
-          : item.startedAt === null ? 'not_started' : item.finishedAt === null ? 'pending'
-            : item.isError ? 'execution_error' : 'returned';
+    const execution = executionOf(item, approvalDecision, inherited, run.status === 'interrupted');
     result.push({
       toolCallId: item.toolCallId,
       parentToolCallId: item.parentToolCallId,
@@ -216,7 +231,7 @@ function finalizeTools(run: MutableRun): ToolCallTrace[] {
       finishedAt: item.finishedAt,
       execution, executionMs: item.executionMs ?? null,
       returnToJournalMs: item.returnToJournalMs ?? null, journalDurationMs,
-      durationMs: item.executionMs ?? journalDurationMs,
+      durationMs: execution === 'not_started' || execution === 'unknown' ? null : item.executionMs ?? journalDurationMs,
       approvalId: item.approvalId,
       approvalDecision,
       isError: item.isError,
@@ -270,7 +285,7 @@ function computeTotals(
   let hasCachedMetric = false;
   let cachedDenominator = 0;
   let costUsdSum = 0;
-  let cacheSavingsUsdSum = 0;
+  let cacheSavingsUsdSum: number | null = null;
   let hasCostMetric = false;
   let estimatedInputTokens = 0;
   let estimatedOutputTokens = 0;
@@ -295,7 +310,7 @@ function computeTotals(
       if (call.estimatedCostUsd !== null) {
         hasCostMetric = true;
         costUsdSum += call.estimatedCostUsd;
-        cacheSavingsUsdSum += call.cacheSavingsUsd ?? 0;
+        if (call.cacheSavingsUsd !== null) cacheSavingsUsdSum = (cacheSavingsUsdSum ?? 0) + call.cacheSavingsUsd;
       }
     } else if (call.usageSource === 'estimated') {
       estimatedOnlyCalls += 1;
@@ -339,9 +354,7 @@ function computeTotals(
     cacheHitRate: hasCachedMetric && cachedDenominator > 0
       ? Number((cachedSum / cachedDenominator).toFixed(4))
       : null,
-    estimatedCostUsd: hasCostMetric ? Number(costUsdSum.toFixed(6)) : null,
-    estimatedCostCny: hasCostMetric ? Number((costUsdSum * USD_TO_CNY_RATE).toFixed(6)) : null,
-    cacheSavingsUsd: hasCostMetric ? Number(cacheSavingsUsdSum.toFixed(6)) : null,
+    ...costFields(hasCostMetric ? costUsdSum : null, cacheSavingsUsdSum),
     estimatedInputTokens,
     estimatedOutputTokens,
     totalLatencyMs,
@@ -388,8 +401,8 @@ export function buildSessionObservability(input: {
         startedAt: at,
         finishedAt: null,
         modelCalls: [],
-        toolsById: new Map(),
-        toolOrder: [],
+        tools: [],
+        openTools: new Map(),
         approvals: new Map(),
         approvalByCall: new Map(),
         compactions: new Map(),
@@ -424,23 +437,24 @@ export function buildSessionObservability(input: {
         break;
       case 'message.assistant':
         if (run !== null) {
-          const usageSource: UsageProvenance = ev.usage !== null
+          // Old journals may predate cross-field validation. Do not mutate
+          // them or turn inconsistent reports into costs or cache rates.
+          const usage = checkedTokenUsage(ev.usage);
+          const usageSource: UsageProvenance = usage !== null
             ? 'provider'
             : ev.budget !== undefined
               ? 'estimated'
               : 'missing';
           const measured = ev.step === undefined ? undefined : input.attribution?.steps.get(run.runId)?.get(ev.step);
           const breakdown = ev.budget === undefined ? null : buildBreakdown(ev.budget, measured);
-          const estimatedOutputTokens = estimateTokens(
-            ev.message.content + (ev.message.reasoning ? '\n' + ev.message.reasoning : ''),
-          );
-          const cachedPromptTokens = ev.usage?.cachedPromptTokens ?? null;
-          const cacheMissPromptTokens = ev.usage?.cacheMissPromptTokens ?? null;
-          const reasoningTokens = ev.usage?.reasoningTokens ?? null;
-          const cacheHitRate = ev.usage !== null && cachedPromptTokens !== null && ev.usage.promptTokens > 0
-            ? Number((cachedPromptTokens / ev.usage.promptTokens).toFixed(4))
+          const estimatedOutputTokens = estimateMessageTokens(ev.message, { includeAllReasoning: true });
+          const cachedPromptTokens = usage?.cachedPromptTokens ?? null;
+          const cacheMissPromptTokens = usage?.cacheMissPromptTokens ?? null;
+          const reasoningTokens = usage?.reasoningTokens ?? null;
+          const cacheHitRate = usage !== null && cachedPromptTokens !== null && usage.promptTokens > 0
+            ? Number((cachedPromptTokens / usage.promptTokens).toFixed(4))
             : null;
-          const cost = computeCallCost(ev.model ?? null, ev.usage);
+          const cost = computeCallCost(ev.model ?? null, usage);
           run.modelCalls.push({
             step: ev.step ?? run.modelCalls.length,
             seq: record.seq,
@@ -451,7 +465,7 @@ export function buildSessionObservability(input: {
             finishReason: ev.message.finishReason,
             toolCallCount: ev.message.toolCalls.length,
             usageSource,
-            providerUsage: ev.usage,
+            providerUsage: usage,
             estimatedInputTokens: ev.budget?.inputTokens ?? null,
             estimatedOutputTokens,
             cachedPromptTokens,
@@ -478,19 +492,21 @@ export function buildSessionObservability(input: {
       case 'tool.subcall.started':
         if (run !== null) {
           const parentToolCallId = ev.type === 'tool.subcall.started' ? ev.parentToolCallId : null;
-          if (!run.toolsById.has(ev.toolCallId)) {
-            run.toolOrder.push(ev.toolCallId);
-            run.toolsById.set(ev.toolCallId, {
+          const key = JSON.stringify([parentToolCallId, ev.toolName, ev.toolCallId]);
+          if (!run.openTools.has(key)) {
+            const tool = {
               toolCallId: ev.toolCallId,
               parentToolCallId,
               toolName: ev.toolName,
               startedAt: ev.at,
               finishedAt: null,
               approvalId: ev.approvalId,
-              approvalDecision: null,
               isError: false,
               outputChars: 0,
-            });
+            };
+            run.tools.push(tool);
+            run.openTools.set(key, tool);
+            run.approvalByCall.delete(ev.toolCallId);
           }
         }
         break;
@@ -498,7 +514,10 @@ export function buildSessionObservability(input: {
       case 'tool.subcall.finished':
         if (run !== null) {
           const parentToolCallId = ev.type === 'tool.subcall.finished' ? ev.parentToolCallId : null;
-          let tool = run.toolsById.get(ev.message.toolCallId);
+          // Rejected duplicate IDs still receive individual error receipts.
+          // Pair a receipt with an open intent only, never a prior result.
+          const key = JSON.stringify([parentToolCallId, ev.toolName, ev.message.toolCallId]);
+          let tool = run.openTools.get(key);
           if (tool === undefined) {
             tool = {
               toolCallId: ev.message.toolCallId,
@@ -507,19 +526,23 @@ export function buildSessionObservability(input: {
               startedAt: null,
               finishedAt: ev.at,
               approvalId: run.approvalByCall.get(ev.message.toolCallId) ?? null,
-              approvalDecision: null,
               isError: ev.message.isError,
               outputChars: ev.message.content.length,
             };
-            run.toolOrder.push(ev.message.toolCallId);
-            run.toolsById.set(ev.message.toolCallId, tool);
+            run.tools.push(tool);
+            run.approvalByCall.delete(ev.message.toolCallId);
           } else {
+            run.openTools.delete(key);
             tool.finishedAt = ev.at;
             tool.isError = ev.message.isError;
             tool.outputChars = ev.message.content.length;
           }
           const delivery = input.attribution?.delivery.get(record.seq);
-          if (delivery) Object.assign(tool, delivery);
+          if (delivery && delivery.runId === run.runId) {
+            tool.dispatched = delivery.started;
+            tool.executionMs = delivery.executionMs;
+            tool.returnToJournalMs = delivery.returnToJournalMs;
+          }
         }
         break;
       case 'compaction.started': {

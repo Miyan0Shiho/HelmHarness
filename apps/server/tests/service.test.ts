@@ -7,9 +7,10 @@ import { test } from 'node:test';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ReadIndex, type EvidenceSource, estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens, isJsonObject,
+import { createRuntime, ReadIndex, type EvidenceSource, estimateMessagesTokens, estimateTokens, estimateToolDefinitionsTokens, isJsonObject,
   type AssistantMessage, type Provider, type ProviderEvent, type ProviderRequest, type ToolCall } from '@helmharness/runtime';
 import { SettingsStore } from '../src/settings.ts';
+import { createHttpServer } from '../src/http.ts';
 import { createHarnessService, type CreateServiceOptions } from '../src/service.ts';
 import type { HarnessService, SessionView } from '../src/service-contract.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
@@ -17,6 +18,9 @@ import { createServiceGoalHost } from '../src/goals/service-host.ts';
 import { GoalStore } from '../src/goals/store.ts';
 import { HookManager } from '../src/hooks/index.ts';
 import { CheckpointManager } from '../src/checkpoints/index.ts';
+import { sandboxAvailable } from '../src/execution/index.ts';
+import { createLocalTools } from '../src/tools/local-tools.ts';
+import { waitUntilDead } from './tool-harness.ts';
 
 type Step = (request: ProviderRequest, signal: AbortSignal) => AsyncIterable<ProviderEvent>;
 class ScriptedProvider implements Provider {
@@ -72,6 +76,129 @@ function fileCall(id: string, name: string, path: string): ToolCall {
   const args = name === 'write_file' ? { path, content: 'saved' } : { path };
   return { id, name, argumentsJson: JSON.stringify(args) };
 }
+
+test('HTTP publishes a skill selection only for a new accepted prompt or correction', async () => {
+  const f = await fixture();
+  const app = createHttpServer({ service: f.service });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    for (const name of ['alpha', 'beta', 'other']) {
+      const dir = join(f.directory, '.agents', 'skills', name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'SKILL.md'), '---\nname: ' + name + '\ndescription: test skill\n---\nINSTRUCTION_' + name);
+    }
+    const { sessionId } = await f.service.createSession({});
+    const active = async () => (await f.service.getInstructions({ sessionId })).activatedSkills.map(s => s.name);
+    const post = (requestId: string, skills: string[], options: { runId?: string; attachments?: string[] } = {}) =>
+      app.inject({ method: 'POST', url: '/api/sessions/' + sessionId + (options.runId ? '/steer' : '/messages'),
+        payload: { requestId, text: 'hello', skills, ...options } });
+    assert.equal((await post('bad-file', ['alpha'], { attachments: ['missing'] })).statusCode, 409);
+    assert.deepEqual(await active(), []);
+    assert.equal((await post('bad-skill', ['alpha', 'missing'])).statusCode, 400);
+    assert.deepEqual(await active(), []);
+    f.provider.steps.push(async function* (request, signal) {
+      await gate;
+      yield* response('first')(request, signal);
+    }, response('second'));
+    const first = await post('original', ['alpha', 'alpha']);
+    assert.equal(first.statusCode, 200, first.body);
+    const { run } = first.json<{ run: { runId: string } }>();
+    await until(f.service, sessionId, () => f.provider.requests.length === 1, 5000);
+    assert.match(f.provider.requests[0]!.instructions, /INSTRUCTION_alpha/u);
+    assert.equal((await post('busy', ['other'])).statusCode, 409);
+    assert.equal((await post('original', ['other'])).json().duplicate, true);
+    assert.equal((await post('late', ['other'], { runId: 'old' })).statusCode, 409);
+    assert.deepEqual(await active(), ['alpha']);
+    assert.equal((await post('fix', ['beta'], { runId: run.runId })).statusCode, 200);
+    assert.equal((await post('fix', ['other'], { runId: run.runId })).json().duplicate, true);
+    assert.deepEqual(await active(), ['alpha', 'beta']);
+    release();
+    await until(f.service, sessionId, view => view.activity.kind === 'idle', 5000);
+    assert.match(f.provider.requests.at(-1)!.instructions, /INSTRUCTION_beta/u);
+    assert.equal((await post('original', ['other'])).json().duplicate, true);
+    assert.deepEqual(await active(), ['alpha', 'beta']);
+  } finally { release(); await app.close(); await f.close(); }
+});
+
+async function pendingWrite() {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [fileCall('pending', 'write_file', 'out.txt')]), response('Checked.'));
+    await f.service.submit({ sessionId, requestId: 'decide', text: 'Write the file.' });
+    const view = await until(f.service, sessionId, v => v.approvals.length === 1, 5000);
+    const approvalId = view.approvals[0]!.approvalId;
+    const done = () => until(f.service, sessionId, v => v.activity.kind === 'idle', 5000);
+    const policy = () => f.service.getPermissions({ sessionId });
+    return { ...f, approvalId, sessionId, done, policy, path: join(f.directory, 'out.txt') };
+  } catch (error) {
+    await f.close();
+    throw error;
+  }
+}
+
+for (const decision of ['approve_session', 'approve_rule'] as const) {
+  test('service losing ' + decision + ' cannot grant a rule after a racing denial', async t => {
+    const f = await pendingWrite();
+    t.after(() => f.close());
+    const { service, approvalId } = f;
+    const before = await f.policy();
+    const [denied, grant] = await Promise.allSettled([
+      service.approve({ approvalId, decision: 'deny' }),
+      service.approve({ approvalId, decision }),
+    ]);
+    assert.equal(denied.status, 'fulfilled');
+    assert.equal(grant.status, 'rejected');
+    await f.done();
+    assert.equal(existsSync(f.path), false);
+    assert.deepEqual(await f.policy(), before);
+    assert.equal(existsSync(join(f.dataDir, 'permissions-v1.json')), false);
+  });
+}
+
+test('service invalid rule requests leave approval available for a valid decision', async t => {
+  const f = await pendingWrite();
+  t.after(() => f.close());
+  const { service, approvalId, sessionId } = f;
+  const before = await f.policy();
+  await assert.rejects(service.approve({ approvalId, decision: 'approve_rule', rulePattern: 'p'.repeat(513) }));
+  assert.equal((await service.getSession({ sessionId })).approvals[0]?.approvalId, approvalId);
+  assert.deepEqual(await f.policy(), before);
+  await service.approve({ approvalId, decision: 'approve_session', rulePattern: 'out.txt' });
+  await f.done();
+  assert.equal(readFileSync(f.path, 'utf8'), 'saved');
+  assert.equal((await f.policy()).sessionRules[0]?.pattern, 'out.txt');
+});
+
+for (const revoke of ['plan', 'deny'] as const) {
+  test('service rechecks ' + revoke + ' before granting a rule for a pending approval', async t => {
+    const f = await pendingWrite();
+    t.after(() => f.close());
+    const { sessionId, approvalId, service } = f;
+    const current = await service.updatePermissions(revoke === 'plan'
+      ? { sessionId, mode: 'plan' }
+      : { sessionId, addRule: { effect: 'deny', scope: 'session', tool: 'write_file' } });
+    await assert.rejects(service.approve({ approvalId, decision: 'approve_rule' }));
+    const final = await f.done();
+    assert.ok(final.messages.some(m => m.role === 'tool' && m.toolCallId === 'pending' && m.isError));
+    assert.equal(existsSync(f.path), false);
+    assert.deepEqual(await f.policy(), current);
+  });
+}
+
+test('service rule publication failure closes the approval without executing the tool', async t => {
+  const f = await pendingWrite();
+  t.after(() => f.close());
+  const before = await f.policy();
+  mkdirSync(join(f.dataDir, 'permissions-v1.json'));
+  await assert.rejects(f.service.approve({ approvalId: f.approvalId, decision: 'approve_rule' }));
+  const final = await f.done();
+  assert.deepEqual(final.approvals, []);
+  assert.ok(final.messages.some(m => m.role === 'tool' && m.toolCallId === 'pending' && m.isError));
+  assert.equal(existsSync(f.path), false);
+  assert.deepEqual(await f.policy(), before);
+});
 
 test('service file grants publish only the snapshot, reject other routes and retain write approval', async () => {
   const read = [...Array.from({ length: 120 }, (_, i) => 'catalog/page-' + i + '.csv'), 'input.csv'];
@@ -157,9 +284,39 @@ test('service file grants check effective paths even when an allow hook rewrites
     await f.service.submit({ sessionId, requestId: 'grant-hook', text: 'Check output.' });
     const final = await until(f.service, sessionId, view => view.activity.kind === 'idle');
     assert.equal(rewrite.mock.callCount(), 1);
-    assert.ok(final.messages.some(m => m.role === 'tool' && m.isError && m.content.includes('outside the file grants')));
+    // The effective path now fails the published grant enum before the
+    // local adapter's independent file-grant check can run.
+    const receipt = final.messages.find(m => m.role === 'tool' && m.toolCallId === 'hook-write');
+    assert.ok(receipt?.role === 'tool' && receipt.isError);
+    assert.match(receipt.content, /PreToolUse hook.*schema of "write_file".*\/path must be equal to one of the allowed values/);
+    assert.doesNotMatch(receipt.content, /unlisted\.txt/);
+    const events = await f.db.store.listEvents({ sessionId });
+    assert.equal(events.some(({ event }) => event.type === 'approval.requested' || event.type === 'tool.started'), false);
+    assert.equal(f.service.checkpoints.listCheckpoints(sessionId, f.directory).length, 0);
     assert.equal(existsSync(join(f.directory, 'unlisted.txt')), false);
     assert.equal(existsSync(join(f.directory, 'out.txt')), false);
+  } finally { await f.close(); }
+});
+
+test('a write approval cannot replace a file saved or created while pending', async () => {
+  const f = await fixture();
+  try {
+    for (const existed of [false, true]) {
+      const { sessionId } = await f.service.createSession({});
+      const path = existed ? 'existing.txt' : 'new.txt';
+      const target = join(f.directory, path);
+      if (existed) writeFileSync(target, 'original');
+      f.provider.steps.push(response('', [fileCall('write', 'write_file', path)]), response('Stopped.'));
+      await f.service.submit({ sessionId, requestId: 'save-' + path, text: 'Save.' });
+      const pending = await until(f.service, sessionId, view => view.approvals.length === 1, 8000);
+      writeFileSync(target, 'saved by user');
+      await f.service.approve({ approvalId: pending.approvals[0]!.approvalId, decision: 'approve' });
+      const final = await until(f.service, sessionId, view => view.activity.kind === 'idle', 8000);
+      assert.equal(readFileSync(target, 'utf8'), 'saved by user');
+      assert.ok(final.messages.some(m => m.role === 'tool' && m.isError && /changed/i.test(m.content)));
+      assert.deepEqual(f.service.checkpoints.listCheckpoints(sessionId, f.directory), []);
+      assert.ok(!JSON.stringify(f.provider.requests).includes('saved by user'));
+    }
   } finally { await f.close(); }
 });
 
@@ -364,32 +521,115 @@ test('service executes approved file tool, pairs its result, deduplicates and re
   } finally { await f.close(); }
 });
 
-test('session tasks survive provider replacement and terminate when the service closes', async () => {
+test('admitted session tasks survive runtime and provider replacement until the session registry closes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'helmharness-runtime-tasks-'));
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace);
+  const db = await openHarnessStore({ dataDir: join(root, 'data') });
+  const tools = createLocalTools({ workspace });
+  const firstProvider = new ScriptedProvider();
+  const nextProvider = new ScriptedProvider();
+  const first = createRuntime({ store: db.store, provider: firstProvider, tools, config: { model: 'first' } });
+  let next: ReturnType<typeof createRuntime> | undefined;
+  try {
+    const { sessionId } = await db.store.createSession({ cwd: workspace });
+    firstProvider.steps.push(
+      response('', [{ id: 'start', name: 'task_start', argumentsJson: '{"command":"sleep 30"}' }]), response('Started.'),
+    );
+    let approvals = 0;
+    first.subscribe(({ event }) => {
+      if (event.type === 'approval.requested') {
+        approvals++;
+        void first.resolveApproval({ approvalId: event.approvalId, decision: 'approve' });
+      }
+    });
+    const started = await first.submit({ sessionId, requestId: 'start', text: 'Start the task.' });
+    assert.equal((await started.done).status, 'completed');
+    assert.equal(approvals, 1);
+    const tasks = tools.tasks.list();
+    assert.equal(tasks.length, 1);
+    const task = tasks[0]!;
+    const pid = task.pid;
+    assert.ok(pid !== null && pid > 0);
+    await first.close();
+    assert.doesNotThrow(() => process.kill(pid, 0));
+    next = createRuntime({ store: db.store, provider: nextProvider, tools, config: { model: 'next' } });
+    nextProvider.steps.push(response('', [{ id: 'list', name: 'task_list', argumentsJson: '{}' }]), response('Listed.'));
+    const listed = await next.submit({ sessionId, requestId: 'list', text: 'Inspect the task.' });
+    assert.equal((await listed.done).status, 'completed');
+    assert.equal(firstProvider.requests[0]?.model, 'first');
+    assert.equal(nextProvider.requests[0]?.model, 'next');
+    const result = nextProvider.requests[1]?.messages.find(message => message.role === 'tool' && message.toolCallId === 'list');
+    assert.ok(result?.role === 'tool' && !result.isError && result.content.includes(task.id));
+    assert.doesNotThrow(() => process.kill(pid, 0));
+    await next.close();
+    await tools.close();
+    assert.equal(await waitUntilDead(pid), true);
+  } finally {
+    await first.close(); await next?.close(); await tools.close(); db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('protected service tasks respect OS admission, survive provider replacement when admitted and terminate at close', async () => {
   const f = await fixture();
   try {
     const { sessionId } = await f.service.createSession({});
-    f.provider.steps.push(response('', [{ id: 'background-start', name: 'task_start', argumentsJson: '{"command":"sleep 30"}' }]), response('Task is running.'));
+    const admitted = sandboxAvailable();
+    const command = admitted ? 'sleep 30' : 'echo unexpected > denied-marker';
+    f.provider.steps.push(response('', [{ id: 'background-start', name: 'task_start', argumentsJson: JSON.stringify({ command }) }]), response('Checked.'));
     await f.service.submit({ sessionId, requestId: 'start-background', text: 'Start the background task.' });
-    const pending = await until(f.service, sessionId, view => view.approvals.length === 1);
-    const approval = pending.approvals[0]; assert.ok(approval);
-    await f.service.approve({ approvalId: approval.approvalId, decision: 'approve' });
+    const first = await until(f.service, sessionId, view => view.approvals.length > 0 || view.activity.kind === 'idle');
+    assert.equal(first.approvals.length, admitted ? 1 : 0);
+    if (admitted) {
+      const approval = first.approvals[0]; assert.ok(approval);
+      await f.service.approve({ approvalId: approval.approvalId, decision: 'approve' });
+    }
     const started = await until(f.service, sessionId, view => view.activity.kind === 'idle');
     const result = started.messages.find(message => message.role === 'tool' && message.toolCallId === 'background-start');
-    assert.ok(result?.role === 'tool' && !result.isError);
+    assert.ok(result?.role === 'tool');
     const pidMatch = /pid=(\d+)/.exec(result.content);
     const taskMatch = /task_(?:[a-f0-9-]+)/.exec(result.content);
-    assert.ok(pidMatch?.[1]); assert.ok(taskMatch?.[0]);
-    const pid = Number(pidMatch[1]);
-    assert.doesNotThrow(() => process.kill(pid, 0));
+    if (admitted) {
+      assert.equal(result.isError, false);
+      assert.ok(pidMatch?.[1]); assert.ok(taskMatch?.[0]);
+      assert.doesNotThrow(() => process.kill(Number(pidMatch[1]), 0));
+    } else {
+      assert.equal(result.isError, true);
+      assert.match(result.content, /rejected before execution: unknown tool "task_start"/u);
+      assert.equal(pidMatch, null);
+      assert.equal(taskMatch, null);
+      assert.equal(existsSync(join(f.directory, 'denied-marker')), false);
+      assert.deepEqual(await f.service.listSessionTasks({ sessionId }), []);
+    }
 
     f.service.updateSettings({ provider: { model: 'changed-task-provider' } });
-    f.provider.steps.push(response('', [{ id: 'background-list', name: 'task_list', argumentsJson: '{}' }]), response('The same task is still running.'));
+    f.provider.steps.push(response('', [{ id: 'background-list', name: 'task_list', argumentsJson: '{}' }]), response('Checked.'));
     await f.service.submit({ sessionId, requestId: 'inspect-background', text: 'Inspect the task after switching models.' });
     const listed = await until(f.service, sessionId, view => view.activity.kind === 'idle');
     const listResult = listed.messages.find(message => message.role === 'tool' && message.toolCallId === 'background-list');
-    assert.ok(listResult?.content.includes(taskMatch[0]));
+    assert.equal(f.provider.requests.at(-1)?.model, 'changed-task-provider');
+    assert.ok(listResult?.role === 'tool');
+    for (const request of f.provider.requests) {
+      const offered = new Set(request.tools.map(tool => tool.name));
+      assert.ok(offered.has('write_file') && offered.has('read_file'));
+      for (const name of ['shell', 'task_start', 'task_wait', 'task_read', 'task_input', 'task_resize', 'task_list', 'task_stop']) {
+        assert.equal(offered.has(name), admitted, name);
+      }
+    }
+    if (admitted) {
+      assert.equal(listResult.isError, false);
+      assert.ok(taskMatch && listResult.content.includes(taskMatch[0]));
+    } else {
+      assert.equal(listResult.isError, true);
+      assert.match(listResult.content, /rejected before execution: unknown tool "task_list"/u);
+      assert.deepEqual(await f.service.listSessionTasks({ sessionId }), []);
+    }
     await f.service.close();
-    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    if (admitted) {
+      assert.ok(pidMatch?.[1]);
+      assert.throws(() => process.kill(Number(pidMatch[1]), 0), { code: 'ESRCH' });
+    }
   } finally { await f.close(); }
 });
 
@@ -601,7 +841,28 @@ test('a delayed goal cancellation cannot stop a newer user run even after a stal
   } finally { release(); host?.dispose(); await f.close(); }
 });
 
-test('service goal tools create, continue across rounds and stop after evidenced completion', async () => {
+test('a model claiming user permission cannot start unattended rounds after a denial', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(response('', [{ id: 'propose', name: 'create_goal', argumentsJson: JSON.stringify({
+      objective: 'Keep working', userRequest: 'Continue until finished', maxRounds: 2,
+    }) }]), response('OK'));
+    await f.service.submit({ sessionId, requestId: 'one-shot', text: 'Only answer OK and stop.' });
+    const pending = await until(f.service, sessionId, v => v.approvals.length === 1, 5000);
+    assert.equal(f.provider.requests.length, 1);
+    assert.equal((await f.service.getGoal({ sessionId })).goal, null);
+    const approvalId = pending.approvals[0]!.approvalId;
+    await assert.rejects(f.service.approve({ approvalId, decision: 'approve_session' }),
+      { code: 'APPROVAL_SCOPE_UNAVAILABLE' });
+    await f.service.approve({ approvalId, decision: 'deny' });
+    await until(f.service, sessionId, v => v.activity.kind === 'idle', 5000);
+    assert.equal((await f.service.getGoal({ sessionId })).goal, null);
+    assert.equal(f.provider.requests.length, 2);
+  } finally { await f.close(); }
+});
+
+test('service goal tools create with consent, continue across rounds and stop after reported completion', async () => {
   const f = await fixture();
   try {
     const { sessionId } = await f.service.createSession({});
@@ -621,6 +882,9 @@ test('service goal tools create, continue across rounds and stop after evidenced
       }) }])(request, signal);
     }, response('Verified result delivered.'));
     await f.service.submit({ sessionId, requestId: 'start-goal', text: 'Keep working until the artifact is verified.' });
+    const pending = await until(f.service, sessionId, v => v.approvals.length === 1, 5000);
+    assert.equal(pending.approvals[0]!.toolName, 'create_goal');
+    await f.service.approve({ approvalId: pending.approvals[0]!.approvalId, decision: 'approve' });
     const finished = await until(f.service, sessionId, goalFinished, 10_000);
     function goalFinished(view: SessionView): boolean {
       return view.activity.kind === 'idle' && view.messages.some(message =>
@@ -651,7 +915,7 @@ test('stopping an active goal cancels its run and restart restores state without
       yield { type: 'content', delta: 'Continuing the goal.' };
       await delay(60_000, undefined, { signal });
     });
-    await f.service.controlGoal({ sessionId, goalId: goal.goalId, action: 'resume' });
+    await f.service.controlGoal({ sessionId, goalId: goal.goalId, action: 'resume', expectedRevision: goal.revision });
     await until(f.service, sessionId, async view => view.activity.kind === 'run'
       && f.provider.requests.length === 1 && (await f.service.getGoal({ sessionId })).goal?.roundsUsed === 1);
     await f.service.cancel({ sessionId });

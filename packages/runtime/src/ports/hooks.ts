@@ -9,9 +9,10 @@ export interface HookGateDecision {
   readonly decision: 'allow' | 'block';
   readonly reason?: string | null;
   readonly additionalContext?: string | null;
-  /** Optional rewritten tool input returned by PreToolUse hooks. */
+  /** Explicit PreToolUse rewrite. Runtime snapshots and revalidates this
+   * against the tool schema before policy, approval or adapter preparation. */
   readonly updatedInput?: JsonValue | undefined;
-  /** Optional permission override returned by PreToolUse hooks. */
+  /** Optional PreToolUse override for prompts. Policy denials always win. */
   readonly permissionDecision?: 'allow' | 'deny' | 'ask' | undefined;
 }
 

@@ -72,7 +72,7 @@ run('compare', [join(repo, 'scripts', 'eval', 'verify-trace.mjs'), captures, sea
 const verdict = JSON.parse(readFileSync(checks));
 const labels = [
   'release-standard', 'release-pressure', 'release-extended', 'readback-version',
-  ...['advice', 'refresh', 'stale', 'budget', 'pause', 'retry', 'blocked', 'answered', 'partial', 'dismiss', 'cancel', 'invalid']
+  ...['advice', 'refresh', 'stale', 'budget', 'pause', 'retry', 'resume', 'blocked', 'answered', 'partial', 'dismiss', 'cancel', 'invalid']
     .map(n => 'control-' + n),
   ...['filtered', 'mixed', 'failed', 'invalid', 'timeout'].map(n => 'nested-' + n),
   ...['present', 'withdraw', 'during', 'erase', 'invalid', 'length', 'change', 'retained']
@@ -89,7 +89,7 @@ const labels = [
   ...['first-2000-codes', 'first-2000-count', 'last-2000-codes', 'last-2000-count', 'last-4000-codes']
     .flatMap(n => ['long-' + n, 'fork-' + n]),
   ...[-1, 0, 1, 2].flatMap(n => ['mixed-' + n + '-approve', 'mixed-' + n + '-deny']),
-  'handover-approved', 'handover-denied', ...(packets ? ['handover-complete'] : []),
+  'handover-approved', 'handover-denied', 'handover-discarded', ...(packets ? ['handover-complete'] : []),
   ...(historical ? ['070', '074', '079', '251', '240', '246', '248', '250', '252', '253', '254', '015', '041',
     '041-no-finish', '041-broken-args'].map(code => 'historical-' + code) : []),
 ];

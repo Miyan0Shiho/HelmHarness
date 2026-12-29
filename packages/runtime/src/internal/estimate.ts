@@ -1,4 +1,5 @@
 import type { HistoryMessage, ModelMessage } from '../domain/messages.js';
+import { RuntimeError } from '../domain/errors.js';
 import { renderToolContentText } from '../domain/tool-content.js';
 import type { ToolDefinition } from '../ports/tools.js';
 
@@ -23,19 +24,45 @@ export interface EstimateOptions {
  * billing figure, or exact provider usage.
  */
 export function estimateTokens(text: string): number {
-  let ascii = 0;
-  let wide = 0;
+  let cost = 0;
+  for (const char of text) cost += codePointCost(char.codePointAt(0)!);
+  return Math.ceil(cost);
+}
+
+// Quarter-token increments are exact in binary. Round only after joining
+// text fragments, so adjacent ASCII spans share the same final token.
+function codePointCost(code: number): number {
+  return code <= 0x7f ? 0.25 : isEmojiOrSymbol(code) ? 2 : 1;
+}
+
+/** Longest scalar-aligned prefix within the budget, with its unrounded cost.
+ * A small segment must not scan or copy the entire remaining document. */
+export function measureTokenPrefix(text: string, maxTokens: number): { end: number; cost: number } {
+  const limit = Math.floor(maxTokens);
+  let end = 0;
+  let cost = 0;
   for (const char of text) {
-    const code = char.codePointAt(0) ?? 0;
-    if (code <= 0x7f) {
-      ascii += 1;
-    } else if (isEmojiOrSymbol(code)) {
-      wide += 2;
-    } else {
-      wide += 1;
-    }
+    const next = cost + codePointCost(char.codePointAt(0)!);
+    if (next > limit) break;
+    end += char.length;
+    cost = next;
   }
-  return Math.ceil(ascii / 4) + wide;
+  return { end, cost };
+}
+
+/** Walk scalar boundaries backwards without materializing an array of characters. */
+export function takeTokenSuffix(text: string, maxTokens: number): string {
+  const limit = Math.floor(maxTokens);
+  let start = text.length;
+  let cost = 0;
+  while (start > 0) {
+    let index = start - 1;
+    if (index > 0 && text.codePointAt(index - 1)! > 0xffff) index--;
+    cost += codePointCost(text.codePointAt(index)!);
+    if (cost > limit) break;
+    start = index;
+  }
+  return text.slice(start);
 }
 
 function isEmojiOrSymbol(code: number): boolean {
@@ -46,6 +73,14 @@ function isEmojiOrSymbol(code: number): boolean {
     || code === 0x200d
     || code === 0xfe0f
   );
+}
+
+/** Prefix subtraction and hard context checks both require exact integers. */
+export function checkedTokenEstimate(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RuntimeError('INVALID_INPUT', 'Context token estimate is outside the non-negative safe integer range');
+  }
+  return value;
 }
 
 export function estimateMessageTokens(
@@ -63,7 +98,7 @@ export function estimateMessageTokens(
         const blockText = renderToolContentText(message.contentBlocks);
         if (blockText !== '') size += estimateTokens(blockText);
         const images = message.contentBlocks.filter(block => block.type === 'image').length;
-        size += images * (options.imageTokensPerImage ?? 0);
+        size += images * checkedTokenEstimate(options.imageTokensPerImage ?? 0);
       }
       break;
     }
@@ -90,14 +125,14 @@ export function estimateMessageTokens(
         message.contentBlocks === undefined
           ? 0
           : message.contentBlocks.filter(block => block.type === 'image').length;
-      size += images * (options.imageTokensPerImage ?? 0);
+      size += images * checkedTokenEstimate(options.imageTokensPerImage ?? 0);
       if (message.structuredContent !== undefined) {
         size += estimateTokens(JSON.stringify(message.structuredContent) ?? '');
       }
       break;
     }
   }
-  return size;
+  return checkedTokenEstimate(size);
 }
 
 export function estimateMessagesTokens(
@@ -106,7 +141,7 @@ export function estimateMessagesTokens(
 ): number {
   let total = 0;
   for (const message of messages) total += estimateMessageTokens(message, options);
-  return total;
+  return checkedTokenEstimate(total);
 }
 
 export function estimateHistoryTokens(

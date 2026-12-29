@@ -1,8 +1,12 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { hostGit } from '../execution/host-process.ts';
 import { PathGuard } from '../tools/path-guard.ts';
+import { readFileSnapshot } from '../tools/file-snapshot.ts';
+
+const MAX_SHADOW_BLOB_BYTES = 25 * 1024 * 1024;
 
 const SHADOW_EXCLUDES = new Set([
   'node_modules', '.git', '.helmharness', 'dist', 'build', '.next', 'target', '.venv', '__pycache__', 'coverage',
@@ -81,6 +85,7 @@ function inventory(guard: PathGuard, ignored: ReadonlySet<string>) {
 export interface ShadowDiffEntry {
   readonly path: string;
   readonly status: 'A' | 'M' | 'D' | 'unsupported';
+  readonly afterObject: string | null;
 }
 
 /**
@@ -90,6 +95,7 @@ export interface ShadowDiffEntry {
  */
 export class ShadowGitStore {
   readonly #rootDir: string;
+  readonly #rootIdentity: { dev: bigint; ino: bigint };
   readonly #protectedPaths: readonly string[];
   readonly #pathspecs = new Map<string, string>();
   readonly #ignored = new Map<string, { key: string; names: Set<string> }>();
@@ -98,6 +104,9 @@ export class ShadowGitStore {
     this.#rootDir = join(dataDir, 'checkpoints', 'shadow');
     this.#protectedPaths = [resolve(dataDir), ...protectedPaths];
     mkdirSync(this.#rootDir, { recursive: true, mode: 0o700 });
+    const root = lstatSync(this.#rootDir, { bigint: true });
+    if (!root.isDirectory()) throw new Error('Shadow storage must use a real directory.');
+    this.#rootIdentity = { dev: root.dev, ino: root.ino };
   }
 
   #paths(sessionId: string) {
@@ -198,7 +207,7 @@ export class ShadowGitStore {
     if (beforeTree === afterTree) return [];
     try {
       const out = this.#run(sessionId, cwd, [
-        'diff-tree', '-r', '--no-renames', '--raw', '-z', beforeTree, afterTree,
+        'diff-tree', '-r', '--no-renames', '--raw', '--no-abbrev', '-z', beforeTree, afterTree,
       ]);
       const tokens = out.split('\0');
       if (tokens.pop() !== '' || tokens.length % 2 !== 0) return null;
@@ -208,13 +217,32 @@ export class ShadowGitStore {
         const path = tokens[i + 1]!;
         // Only ordinary file modes and the absent side of an add/delete
         // are restorable. In particular a removed symlink is not a text file.
-        const code = /^:(?:100644|100755|000000) (?:100644|100755|000000) [0-9a-f]+ [0-9a-f]+ ([AMD])$/u.exec(header)?.[1];
-        entries.push({ path, status: code === 'A' || code === 'M' || code === 'D' ? code : 'unsupported' });
+        const match = /^:(?:100644|100755|000000) (?:100644|100755|000000) [0-9a-f]+ ([0-9a-f]{40}|[0-9a-f]{64}) ([AMD])$/u.exec(header);
+        const code = match?.[2];
+        entries.push({
+          path, status: code === 'A' || code === 'M' || code === 'D' ? code : 'unsupported',
+          afterObject: code === 'A' || code === 'M' ? match?.[1] ?? null : null,
+        });
       }
       return entries;
     } catch {
       return null;
     }
+  }
+
+  /** A user may save again between write-tree and checkpoint persistence.
+   * The live file is only a fast path when it is the captured Git object. */
+  readAfterFile(sessionId: string, cwd: string, tree: ShadowTree, change: ShadowDiffEntry, canonical: string) {
+    const object = change.afterObject;
+    if (!object) return null;
+    const matches = (data: Buffer) => createHash(object.length === 64 ? 'sha256' : 'sha1')
+      .update('blob ' + data.length + '\0').update(data).digest('hex') === object;
+    try {
+      const snapshot = readFileSnapshot(canonical, MAX_SHADOW_BLOB_BYTES);
+      if (matches(snapshot.content)) return { data: snapshot.content, mode: snapshot.mode };
+    } catch { /* Fall back to the captured object if the file vanished or changed. */ }
+    const data = this.readBlobAtTree(sessionId, cwd, tree.sha, change.path);
+    return data && matches(data) ? { data, mode: null } : null;
   }
 
   /** Null means that no bytes could be verified, not that a path was absent. */
@@ -225,7 +253,7 @@ export class ShadowGitStore {
       return execFileSync(hostGit, ['cat-file', 'blob', `${treeSha}:${relPath}`], {
         windowsHide: true,
         cwd,
-        maxBuffer: 25 * 1024 * 1024,
+        maxBuffer: MAX_SHADOW_BLOB_BYTES,
         timeout: 10_000,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: {
@@ -244,10 +272,13 @@ export class ShadowGitStore {
 
   /** Clean up a deleted session's shadow Git directory and index file. */
   deleteSession(sessionId: string): void {
+    const root = lstatSync(this.#rootDir, { bigint: true });
+    if (!root.isDirectory() || root.dev !== this.#rootIdentity.dev || root.ino !== this.#rootIdentity.ino ||
+        !/^[a-zA-Z0-9._-]+$/u.test(sessionId)) throw new Error('Unable to identify owned shadow storage.');
     this.#pathspecs.delete(sessionId);
     this.#ignored.delete(sessionId);
     const { gitDir, indexFile } = this.#paths(sessionId);
-    try { rmSync(gitDir, { recursive: true, force: true }); } catch { /* ignore */ }
-    try { rmSync(indexFile, { force: true }); } catch { /* ignore */ }
+    rmSync(gitDir, { recursive: true, force: true });
+    rmSync(indexFile, { force: true });
   }
 }

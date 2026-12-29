@@ -22,9 +22,11 @@ export function createDemoProvider(): Provider {
         const shell = /^SHELL (.+)$/.exec(input);
         if (write?.[1] !== undefined) toolCalls.push({ id: randomUUID(), name: 'write_file', argumentsJson: JSON.stringify({ path: write[1], content: write[2] ?? '' }) });
         else if (read?.[1] !== undefined) toolCalls.push({ id: randomUUID(), name: 'read_file', argumentsJson: JSON.stringify({ path: read[1] }) });
-        else if (shell?.[1] !== undefined) toolCalls.push({ id: randomUUID(), name: 'shell', argumentsJson: JSON.stringify({ command: shell[1] }) });
+        else if (shell?.[1] !== undefined && request.tools.some(tool => tool.name === 'shell')) toolCalls.push({ id: randomUUID(), name: 'shell', argumentsJson: JSON.stringify({ command: shell[1] }) });
         else if (input === 'LIST') toolCalls.push({ id: randomUUID(), name: 'list', argumentsJson: '{}' });
-        content = toolCalls.length > 0 ? '' : `这是受控演示中的流式回复。你刚才说：${input}`;
+        content = toolCalls.length > 0 ? '' : shell
+          ? '当前会话没有可用的 Shell 工具，命令未执行。请检查主机的命令沙箱和会话权限。'
+          : `这是受控演示中的流式回复。你刚才说：${input}`;
         if (/SLOW/i.test(input)) {
           for (let index = 0; index < 60; index += 1) {
             signal.throwIfAborted();

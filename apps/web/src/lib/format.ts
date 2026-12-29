@@ -228,6 +228,7 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   task_wait: '等待任务完成',
   task_stop: '停止后台任务',
   task_list: '查看后台任务',
+  task_status: '查看进程状态',
   task_resize: '调整终端尺寸',
   run_code: '执行代码编排',
   skill: '启用技能',
@@ -263,6 +264,16 @@ export function isImeComposing(event: { nativeEvent?: KeyboardEvent; isComposing
   return Boolean(native.isComposing || (native as KeyboardEvent).keyCode === 229);
 }
 
+/** Global prompt shortcuts must yield to editing, focused controls and modal dialogs. */
+export function canHandlePromptShortcut(event: KeyboardEvent, scope: string): boolean {
+  if (event.defaultPrevented || event.repeat || isImeComposing(event)) return false;
+  const target = event.target;
+  if (!(target instanceof Element)) return false;
+  if (target !== document.body && !target.closest(scope)) return false;
+  if (target.closest('input, textarea, select, [contenteditable], [role="textbox"], [role="combobox"]')) return false;
+  return !document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]');
+}
+
 export function formatUsd(usd: number | null | undefined): string {
   if (usd == null || !Number.isFinite(usd)) return '—';
   if (usd === 0) return '$0.00';
@@ -279,7 +290,7 @@ export function formatCny(cny: number | null | undefined): string {
 }
 
 export function friendlyToolName(name: string): string {
-  if (TOOL_LABELS[name]) return TOOL_LABELS[name];
+  if (Object.hasOwn(TOOL_LABELS, name)) return TOOL_LABELS[name]!;
   if (name.startsWith('mcp__')) {
     const parts = name.slice(5).split('__');
     if (parts.length >= 2) return `${parts[0]} · ${parts.slice(1).join('_')}`;

@@ -1,77 +1,55 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RotateCcw, AlertTriangle, RefreshCw, ChevronDown, ChevronRight } from 'lucide-react';
-import { fetchCheckpoints, restoreCheckpoint } from '../../api/endpoints.ts';
-import { ApiError, describeError } from '../../api/client.ts';
-import type { StageCheckpointView } from '../../api/types.ts';
-import { useSessionsStore } from '../../stores/sessions-store.ts';
+import { describeError } from '../../api/client.ts';
+import { beginRestore, STALE_RESTORE, type RestoreIntent } from '../../stores/checkpoint-restore.ts';
+import { useSessionsStore, watchSelection } from '../../stores/sessions-store.ts';
 import { toast } from '../../stores/toast-store.ts';
 import { formatDateTime } from '../../lib/format.ts';
-import { Badge, Button, ModalDialog } from '../ui/primitives.tsx';
+import { Badge, Button } from '../ui/primitives.tsx';
 import { DiffView } from '../ui/DiffView.tsx';
-
-interface PendingRestore {
-  readonly checkpointId: string;
-  readonly scope: 'stage' | 'file';
-  readonly path?: string;
-  readonly filePaths: readonly string[];
-}
+import { CheckpointRestoreDialog } from '../CheckpointRestoreDialog.tsx';
 
 export function CheckpointsTab({
   sessionId,
-  revision,
+  active,
 }: {
   readonly sessionId: string;
-  readonly revision: number;
+  readonly active: boolean;
 }) {
-  const refreshStoreCheckpoints = useSessionsStore(s => s.refreshCheckpoints);
-  const [stages, setStages] = useState<StageCheckpointView[]>([]);
+  const refresh = useSessionsStore(s => s.refreshCheckpoints);
+  const stages = useSessionsStore(s => s.sessionCheckpoints);
+  const running = useSessionsStore(s => s.activity.kind !== 'idle');
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
-  const [confirmRestore, setConfirmRestore] = useState<PendingRestore | null>(null);
-  const [conflictTarget, setConflictTarget] = useState<PendingRestore | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<RestoreIntent | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [conflicts, setConflicts] = useState<readonly { readonly relPath: string; readonly reason: string }[] | null>(null);
+  const revision = useRef(0);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const load = useCallback(async () => {
+    const current = watchSelection(sessionId);
+    const request = ++revision.current;
+    if (!current()) return;
+    setLoading(true);
+    setError(null);
     try {
-      const res = await fetchCheckpoints(sessionId, signal);
-      setStages(res.checkpoints);
-      setError(null);
+      await refresh('view');
     } catch (err) {
-      if (signal?.aborted) return;
-      setError(describeError(err));
+      if (current() && request === revision.current) setError(describeError(err));
+    } finally {
+      if (current() && request === revision.current) setLoading(false);
     }
-  }, [sessionId]);
+  }, [sessionId, refresh]);
 
   useEffect(() => {
-    const abort = new AbortController();
-    setConflicts(null);
-    setConfirmRestore(null);
-    void load(abort.signal);
-    return () => abort.abort();
-  }, [sessionId, revision, load]);
+    if (active) void load();
+    return () => { revision.current++; };
+  }, [active, load]);
 
-  const executeRestore = async (target: PendingRestore, force = false) => {
-    setBusy(true); setError(null); setConflicts(null); setConflictTarget(null);
-    try {
-      const res = await restoreCheckpoint(
-        sessionId,
-        target.checkpointId,
-        target.scope === 'file' ? { scope: 'file', path: target.path!, force } : { scope: 'stage', force },
-      );
-      setConfirmRestore(null);
-      toast.success(`已恢复 ${res.restored.length} 个文件`);
-      await Promise.all([load(), refreshStoreCheckpoints()]);
-    } catch (err) {
-      setConfirmRestore(null);
-      if (err instanceof ApiError && err.status === 409 && err.conflicts?.length) {
-        setConflicts(err.conflicts);
-        setConflictTarget(target);
-      }
-      setError(describeError(err));
-    } finally {
-      setBusy(false);
-    }
+  const busy = running || loading || !!error;
+  const open = (target: RestoreIntent['target']) => {
+    const intent = beginRestore(sessionId, target);
+    if (intent) setPending(intent);
+    else toast.error(STALE_RESTORE);
   };
 
   return (
@@ -83,6 +61,7 @@ export function CheckpointsTab({
         <button
           type="button"
           onClick={() => { void load(); }}
+          disabled={loading}
           title="刷新"
           className="p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
         >
@@ -91,32 +70,12 @@ export function CheckpointsTab({
       </div>
 
       {error && (
-        <div role="alert" className="px-4 py-2.5 border-b border-[var(--hh-border)] bg-[var(--hh-err-bg)] text-[12px] text-[var(--hh-err)] space-y-1">
-          <div className="font-medium">{error}</div>
-          {conflicts && conflicts.length > 0 && (
-            <div className="space-y-2 pt-1">
-              <ul className="m-0 pl-4 space-y-0.5 font-mono text-[11px]">
-                {conflicts.map((c, i) => (
-                  <li key={i}>{c.relPath} — {c.reason}</li>
-                ))}
-              </ul>
-              {conflictTarget && (
-                <Button
-                  size="xs"
-                  variant="danger"
-                  disabled={busy}
-                  data-checkpoint-force-restore
-                  onClick={() => { void executeRestore(conflictTarget, true); }}
-                >
-                  {busy ? '恢复中…' : '强制覆盖恢复'}
-                </Button>
-              )}
-            </div>
-          )}
+        <div role="alert" className="px-4 py-2.5 bg-[var(--hh-err-bg)] text-[12px] text-[var(--hh-err)]">
+          恢复点刷新失败，请重试。{error}
         </div>
       )}
-
-      {stages.length === 0 ? (
+      {loading && <div role="status" className="px-4 py-2 text-[12px] text-[var(--hh-text-tertiary)]">正在更新恢复点…</div>}
+      {stages.length === 0 ? !loading && !error && (
         <div className="px-4 py-12 text-center text-[12px] text-[var(--hh-text-tertiary)]">
           文件修改前会自动生成快照，可随时恢复
         </div>
@@ -138,15 +97,10 @@ export function CheckpointsTab({
                     size="xs"
                     variant="ghost"
                     disabled={busy}
-                    onClick={() =>
-                      setConfirmRestore({
-                        checkpointId: stage.checkpointId,
-                        scope: 'stage',
-                        filePaths: stage.files.map(f => f.relPath),
-                      })
-                    }
+                    title="恢复该轮及之后各轮的文件"
+                    onClick={() => open({ checkpointId: stage.checkpointId, runId: stage.runId, scope: 'stage' })}
                   >
-                    <RotateCcw className="w-3 h-3" /> 恢复整轮
+                    <RotateCcw className="w-3 h-3" /> 恢复整轮及之后
                   </Button>
                 )}
               </div>
@@ -171,14 +125,9 @@ export function CheckpointsTab({
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() =>
-                                setConfirmRestore({
-                                  checkpointId: stage.checkpointId,
-                                  scope: 'file',
-                                  path: file.relPath,
-                                  filePaths: [file.relPath],
-                                })
-                              }
+                              onClick={() => open({
+                                checkpointId: stage.checkpointId, runId: stage.runId, scope: 'file', path: file.relPath,
+                              })}
                               className="text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] disabled:opacity-40 cursor-pointer"
                             >
                               恢复
@@ -214,34 +163,9 @@ export function CheckpointsTab({
         </div>
       )}
 
-      {/* Restore Confirmation Dialog */}
-      <ModalDialog
-        open={confirmRestore !== null}
-        onOpenChange={open => { if (!open) setConfirmRestore(null); }}
-        title={confirmRestore?.scope === 'stage' ? '恢复整轮文件快照？' : '恢复该文件快照？'}
-        description="将工作区中的以下文件还原为本次修改前的状态。"
-        maxWidth="max-w-md"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setConfirmRestore(null)}>取消</Button>
-            <Button
-              variant="primary"
-              disabled={busy}
-              onClick={() => { if (confirmRestore) void executeRestore(confirmRestore); }}
-            >
-              {busy ? '恢复中…' : '确认恢复'}
-            </Button>
-          </>
-        }
-      >
-        {confirmRestore && (
-          <ul className="m-0 pl-4 space-y-1 text-[12px] font-mono text-[var(--hh-text-primary)]">
-            {confirmRestore.filePaths.map(p => (
-              <li key={p}>{p}</li>
-            ))}
-          </ul>
-        )}
-      </ModalDialog>
+      {pending && pending.sessionId === sessionId && (
+        <CheckpointRestoreDialog intent={pending} close={() => setPending(null)} />
+      )}
     </div>
   );
 }

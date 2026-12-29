@@ -1,6 +1,9 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { z } from 'zod';
 import type { JsonObject } from '@helmharness/runtime';
+import { executionEnvironment } from '../execution/policy.ts';
+import { windowsCommand } from '../execution/windows-command.ts';
 import type { HookOutcome, HookRule } from './types.ts';
 
 const MAX_OUTPUT_BYTES = 128 * 1024;
@@ -26,7 +29,7 @@ export interface HookCommandResult {
   readonly stdoutPreview: string;
   readonly stderrPreview: string;
   readonly errorMessage: string | null;
-  readonly errorClass?: 'spawn_missing' | 'spawn_denied' | 'process_error' | 'nonzero_exit' | 'no_exit_code' | 'timeout';
+  readonly errorClass?: 'spawn_missing' | 'spawn_denied' | 'process_error' | 'nonzero_exit' | 'no_exit_code' | 'timeout' | 'output_limit';
   readonly durationMs: number;
 }
 
@@ -79,18 +82,13 @@ export function matchesTool(matcher: string | undefined, toolName: string | null
   return false;
 }
 
-function scrubbedEnvironment(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/API_KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL/i.test(key) && key !== 'PATH') {
-      delete env[key];
-    }
-  }
-  return env;
-}
-
-function killProcessGroup(pid: number | undefined): void {
+function killProcessGroup(child: ChildProcess): void {
+  const pid = child.pid;
   if (pid === undefined || pid <= 0) return;
+  if (process.platform === 'win32') {
+    if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill('SIGKILL');
+    return;
+  }
   try {
     process.kill(-pid, 'SIGKILL');
   } catch {
@@ -121,14 +119,31 @@ export async function executeHookCommand(input: {
     };
   }
 
+  const env = executionEnvironment(process.env, true);
+  let launch;
+  try {
+    launch = process.platform === 'win32'
+      ? windowsCommand(input.cwd, '/bin/sh', input.rule.command, env)
+      : { file: '/bin/sh', args: ['-c', input.rule.command], cwd: input.cwd, env };
+  } catch (error) {
+    return {
+      outcome: 'error', blocked: false, permissionDecision: null, updatedInput: null, reason: null,
+      additionalContext: null, feedback: null, stdoutPreview: '', stderrPreview: '', errorClass: 'spawn_missing',
+      errorMessage: error instanceof Error ? error.message : 'Cannot prepare the hook command.',
+      durationMs: Math.max(0, Date.now() - startedAt),
+    };
+  }
   return new Promise<HookCommandResult>(resolve => {
-    const child = spawn('/bin/sh', ['-c', input.rule.command], {
-      cwd: input.cwd,
-      env: scrubbedEnvironment(),
-      detached: true,
+    const child = spawn(launch.file, launch.args, {
+      cwd: launch.cwd,
+      env: launch.env,
+      detached: process.platform !== 'win32',
+      windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     let stdoutBuf = '';
     let stderrBuf = '';
     let stdoutBytes = 0;
@@ -147,7 +162,7 @@ export async function executeHookCommand(input: {
 
     const onAbort = (): void => {
       cancelled = true;
-      killProcessGroup(child.pid);
+      killProcessGroup(child);
       finish({
         outcome: 'cancelled',
         blocked: false,
@@ -166,7 +181,7 @@ export async function executeHookCommand(input: {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killProcessGroup(child.pid);
+      killProcessGroup(child);
       finish({
         outcome: 'timeout',
         blocked: false,
@@ -183,17 +198,28 @@ export async function executeHookCommand(input: {
     }, input.rule.timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
-      if (stdoutBytes >= MAX_OUTPUT_BYTES) return;
+      if (settled) return;
       const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - stdoutBytes);
       stdoutBytes += slice.byteLength;
-      stdoutBuf += slice.toString('utf8');
+      stdoutBuf += stdoutDecoder.write(slice);
+      if (chunk.byteLength > slice.byteLength) {
+        // Parsing a prefix can turn an earlier allow into the winning
+        // decision even when the omitted final line explicitly denied it.
+        const reason = 'Hook stdout exceeded ' + String(MAX_OUTPUT_BYTES) + ' bytes. Decision discarded.';
+        killProcessGroup(child);
+        finish({
+          outcome: 'error', blocked: true, permissionDecision: null, updatedInput: null, reason,
+          additionalContext: null, feedback: null, errorClass: 'output_limit', errorMessage: reason,
+          stdoutPreview: stdoutBuf.slice(0, PREVIEW_CHARS), stderrPreview: stderrBuf.slice(0, PREVIEW_CHARS),
+        });
+      }
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
       if (stderrBytes >= MAX_OUTPUT_BYTES) return;
       const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - stderrBytes);
       stderrBytes += slice.byteLength;
-      stderrBuf += slice.toString('utf8');
+      stderrBuf += stderrDecoder.write(slice);
     });
 
     child.on('error', error => {
@@ -215,8 +241,8 @@ export async function executeHookCommand(input: {
 
     child.on('close', code => {
       if (settled || timedOut || cancelled) return;
-      const trimmedOut = stdoutBuf.trim();
-      const trimmedErr = stderrBuf.trim();
+      const trimmedOut = (stdoutBuf + stdoutDecoder.end()).trim();
+      const trimmedErr = (stderrBuf + stderrDecoder.end()).trim();
 
       const parsedJson = parseHookJsonStdout(trimmedOut);
       const updatedInput = (parsedJson?.updatedInput ?? null) as JsonObject | null;

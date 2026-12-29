@@ -14,6 +14,7 @@ import type {
   ToolCall,
 } from '../domain/messages.js';
 import { base64DecodedBytes, renderToolContentText } from '../domain/tool-content.js';
+import { UsageReports } from '../domain/token-usage.js';
 import type { ProtocolIssue, TransportObserver } from '../diagnostics.js';
 import { classifyTransportFailure, type ErrorBrand } from '../ports/transport-failure.js';
 import { ProviderError, isAbortError } from '../domain/errors.js';
@@ -45,6 +46,7 @@ export interface DeepSeekProviderConfig {
   readonly apiKey: string;
   /** Chat Completions base URL, for example https://api.deepseek.com or http://127.0.0.1:PORT/v1. */
   readonly baseURL: string;
+  /** Explicit SDK-level resends for controlled transports. The default is zero. */
   readonly maxRetries?: number;
   /** Per-client transport for isolated hosts and wire-level tests. */
   readonly fetch?: typeof globalThis.fetch;
@@ -142,10 +144,12 @@ const ToolCallDeltaSchema = z
  */
 const ChunkSchema = z
   .object({
+    // We ask for a single completion. Additional alternatives cannot share a
+    // tool accumulator, even when they arrive one at a time on different frames.
     choices: z.array(
       z
         .object({
-          index: z.number().int().nonnegative(),
+          index: z.literal(0),
           delta: z
             .object({
               content: z.string().nullish(),
@@ -156,7 +160,7 @@ const ChunkSchema = z
           finish_reason: z.string().nullish(),
         })
         .loose(),
-    ),
+    ).max(1),
     usage: UsageSchema.nullish(),
   })
   .loose();
@@ -174,13 +178,35 @@ function validating<T>(observer: TransportObserver | undefined, issue: ProtocolI
   }
 }
 
+// The SDK merges arbitrary OPENAI_CUSTOM_HEADERS even when defaultHeaders is
+// supplied. Forward only our JSON Chat Completions headers on every dispatch,
+// including traced requests, without changing the process environment.
+function chatTransport(apiKey: string, send = globalThis.fetch): typeof globalThis.fetch {
+  return (input, init) => send(input, {
+    ...init,
+    headers: new Headers({
+      authorization: 'Bearer ' + apiKey,
+      accept: 'application/json',
+      'content-type': 'application/json',
+    }),
+  });
+}
+
 export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider {
   const parsedConfig = ConfigSchema.parse(config);
   const client = new OpenAI({
     apiKey: parsedConfig.apiKey,
     baseURL: parsedConfig.baseURL,
+    adminAPIKey: null,
+    organization: null,
+    project: null,
+    webhookSecret: null,
+    logLevel: 'off',
     maxRetries: parsedConfig.maxRetries ?? 0,
-    ...(parsedConfig.fetch ? { fetch: parsedConfig.fetch } : {}),
+    // 307/308 could otherwise replay a POST inside fetch, even with SDK
+    // retries disabled, without a second observable dispatch.
+    fetchOptions: { redirect: 'error' },
+    fetch: chatTransport(parsedConfig.apiKey, parsedConfig.fetch),
     timeout: parsedConfig.timeoutMs ?? 120_000,
   });
   // Snapshot the caller's settings at construction so a later global change
@@ -206,7 +232,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
       });
       let content = '';
       let reasoning = '';
-      let usage: TokenUsage | null = null;
+      const reports = new UsageReports();
       let finish: FinishReason | null = null;
       const toolCalls = new Map<number, ToolAccumulator>();
 
@@ -214,7 +240,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
       try {
         // A scoped fetch sees SDK resends as separate dispatches. Never inspect
         // auth headers, URLs, transport error text or response bodies here.
-        const transport = parsedConfig.fetch ?? globalThis.fetch;
+        const transport = chatTransport(parsedConfig.apiKey, parsedConfig.fetch);
         const scopedClient = !observer ? client : client.withOptions({
           fetch: async (input, init) => {
             const official = /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/iu.test(parsedConfig.baseURL);
@@ -248,7 +274,14 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
           observer?.frame();
           const chunk = validating(observer, 'invalid_frame', () => parseChunk(raw));
           if (chunk.usage !== null && chunk.usage !== undefined) {
-            usage = toUsage(chunk.usage);
+            const hit = chunk.usage.prompt_cache_hit_tokens;
+            const detail = chunk.usage.prompt_tokens_details?.cached_tokens;
+            if (hit != null && detail != null && hit !== detail) {
+              observer?.issue('invalid_usage');
+              throw new ProviderError('provider_protocol', 'Provider returned contradictory cache hit counts');
+            }
+            const usage = toUsage(chunk.usage);
+            reports.add(usage);
             yield { type: 'usage', usage };
           }
           if (chunk.choices.length === 0) continue;
@@ -310,33 +343,32 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
             observer?.finish(choice.finish_reason);
           }
         }
+        if (options.signal.aborted) {
+          throw new ProviderError('provider_aborted', 'Provider request was aborted');
+        }
+        if (finish === null) {
+          observer?.issue('no_finish');
+          throw new ProviderError(
+            'provider_protocol',
+            'Provider stream ended without a finish_reason',
+          );
+        }
+
+        const calls = finalizeToolCalls(toolCalls, observer);
+        const message: AssistantMessage = {
+          role: 'assistant',
+          content,
+          reasoning,
+          toolCalls: calls,
+          finishReason: finish,
+        };
+        const validated = validating(observer,
+          (calls.length > 0) !== (finish === 'tool_calls') ? 'finish_conflict' : 'invalid_terminal',
+          () => assertAssistantMessage(message));
+        yield { type: 'turn', message: validated, usage: reports.value };
       } catch (error) {
-        throw mapProviderError(error, options.signal);
+        throw mapProviderError(error, options.signal, true);
       }
-
-      if (options.signal.aborted) {
-        throw new ProviderError('provider_aborted', 'Provider request was aborted');
-      }
-      if (finish === null) {
-        observer?.issue('no_finish');
-        throw new ProviderError(
-          'provider_protocol',
-          'Provider stream ended without a finish_reason',
-        );
-      }
-
-      const calls = finalizeToolCalls(toolCalls, observer);
-      const message: AssistantMessage = {
-        role: 'assistant',
-        content,
-        reasoning,
-        toolCalls: calls,
-        finishReason: finish,
-      };
-      const validated = validating(observer,
-        (calls.length > 0) !== (finish === 'tool_calls') ? 'finish_conflict' : 'invalid_terminal',
-        () => assertAssistantMessage(message));
-      yield { type: 'turn', message: validated, usage };
     },
   };
 }
@@ -554,7 +586,7 @@ function parseChunk(raw: OpenAI.ChatCompletionChunk): z.infer<typeof ChunkSchema
   if (!parsed.success) {
     throw new ProviderError('provider_protocol', 'Provider returned a malformed stream chunk', {
       details: {
-        issues: parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`),
+        issues: parsed.error.issues.slice(0, 8).map(issue => `${issue.path.join('.')}: ${issue.code}`),
       },
     });
   }
@@ -579,7 +611,7 @@ function accumulateToolCall(
   if (part.type !== null && part.type !== undefined && part.type !== 'function') {
     throw new ProviderError(
       'provider_protocol',
-      `Unsupported tool call type "${part.type}"`,
+      'Provider sent an unsupported tool call type',
     );
   }
   const fn = part.function;
@@ -611,14 +643,14 @@ function finalizeToolCalls(acc: Map<number, ToolAccumulator>, observer?: Transpo
       observer?.issue('missing_tool_name');
       throw new ProviderError(
         'provider_protocol',
-        `Provider sent tool call "${current.id}" without a name`,
+        `Provider sent tool call index ${index} without a name`,
       );
     }
     if (current.argumentsText.trim() === '') {
       observer?.issue('missing_arguments');
       throw new ProviderError(
         'provider_protocol',
-        `Provider sent tool call "${current.name}" without arguments`,
+        `Provider sent tool call index ${index} without arguments`,
       );
     }
     try {
@@ -627,7 +659,7 @@ function finalizeToolCalls(acc: Map<number, ToolAccumulator>, observer?: Transpo
       observer?.issue('incomplete_arguments');
       throw new ProviderError(
         'provider_protocol',
-        `Provider sent incomplete JSON arguments for tool "${current.name}"`,
+        `Provider sent incomplete JSON arguments for tool call index ${index}`,
       );
     }
     calls.push({
@@ -672,32 +704,35 @@ function toUsage(usage: z.infer<typeof UsageSchema>): TokenUsage {
   };
 }
 
-function sanitizeUpstreamReason(raw: string | undefined): string {
-  if (!raw) return '';
-  const cleaned = raw
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '[redacted]')
-    .replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    .trim();
-  return cleaned.length > 180 ? cleaned.slice(0, 180) + '…' : cleaned;
+function mapProviderError(error: unknown, signal: AbortSignal, streamStarted = false): ProviderError {
+  const failure = classifyProviderError(error, signal);
+  if (failure.code === 'provider_aborted') return failure;
+  // A missing response, a gateway failure, or an invalid/incomplete stream
+  // cannot establish that the provider did no work. A higher host retry
+  // budget must not turn such a failure into a second paid request.
+  if (streamStarted || failure.code === 'provider_network' || failure.code === 'provider_unavailable'
+    || (failure.code === 'provider_unknown' && (failure.status === null || failure.status < 400 || failure.status === 408))) {
+    return new ProviderError(failure.code,
+      failure.message + ' 请求结果未确认，可能已产生费用。请先核对用量和已执行的操作，再决定是否手动重试。', {
+        status: failure.status,
+        details: { ...failure.details, providerOutcome: 'unknown' },
+      });
+  }
+  return failure;
 }
 
-function mapProviderError(error: unknown, signal: AbortSignal): ProviderError {
+function classifyProviderError(error: unknown, signal: AbortSignal): ProviderError {
   if (error instanceof ProviderError) return error;
   if (signal.aborted || error instanceof APIUserAbortError || isAbortError(error)) {
     return new ProviderError('provider_aborted', 'Provider request was aborted');
   }
   if (error instanceof APIConnectionTimeoutError) {
-    return new ProviderError('provider_network', 'Provider request timed out', {
-      retriable: true,
-    });
+    return new ProviderError('provider_network', 'Provider request timed out');
   }
   if (error instanceof APIConnectionError) {
     // Compatible services may echo request URLs, headers, or credentials in
     // their SDK error message. Never persist that raw text.
-    return new ProviderError('provider_network', 'Provider connection failed', {
-      retriable: true,
-    });
+    return new ProviderError('provider_network', 'Provider connection failed');
   }
   if (error instanceof APIError) {
     const status = typeof error.status === 'number' ? error.status : null;
@@ -720,17 +755,13 @@ function mapProviderError(error: unknown, signal: AbortSignal): ProviderError {
       });
     }
     if (status === 400 || status === 404 || status === 422) {
-      const detail = sanitizeUpstreamReason(error.message);
-      const suffix = detail !== '' && !detail.startsWith(String(status)) ? ` (${detail})` : '';
-      return new ProviderError('provider_bad_request', `Provider rejected the request:${status}${suffix}`, {
+      // Compatible endpoints can echo arbitrary request content, not only API keys.
+      return new ProviderError('provider_bad_request', `Provider rejected the request (${status})`, {
         status,
       });
     }
     if (status !== null && status >= 500) {
-      return new ProviderError('provider_unavailable', `Provider is unavailable (${status})`, {
-        status,
-        retriable: true,
-      });
+      return new ProviderError('provider_unavailable', `Provider is unavailable (${status})`, { status });
     }
     // Unknown statuses and provider-specific error bodies are untrusted; do
     // not copy their message into persisted or logged errors.

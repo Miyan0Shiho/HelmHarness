@@ -31,6 +31,15 @@ def visible_lines(content):
             yield number, re.sub(r"`[^`\n]*`", "", line)
 
 
+def within(root, target):
+    # The system CPython fallback on Windows may predate Path.is_relative_to.
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
 def check(root):
     errors = []
     for relative in REQUIRED:
@@ -45,7 +54,7 @@ def check(root):
     for file in sorted(files):
         if not file.is_file():
             continue
-        if not file.resolve().is_relative_to(root):
+        if not within(root, file.resolve()):
             errors.append(f"文档链接到仓库外：{file.relative_to(root)}")
             continue
         content = file.read_text(encoding="utf-8")
@@ -62,7 +71,7 @@ def check(root):
                 if parsed.scheme or parsed.netloc or not parsed.path:
                     continue
                 target = (file.parent / unquote(parsed.path)).resolve()
-                if not target.is_relative_to(root) or not target.exists():
+                if not within(root, target) or not target.exists():
                     errors.append(
                         f"{file.relative_to(root)}:{number} 链接无有效仓库内目标：{destination}"
                     )

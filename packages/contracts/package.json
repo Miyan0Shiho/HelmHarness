@@ -8,6 +8,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./evidence": {
+      "types": "./dist/evidence.d.ts",
+      "import": "./dist/evidence.js"
+    },
+    "./goal-consent": {
+      "types": "./dist/goal-consent.d.ts",
+      "import": "./dist/goal-consent.js"
     }
   },
   "main": "./dist/index.js",
@@ -26,6 +34,6 @@
     "typescript": "6.0.3"
   },
   "engines": {
-    "node": ">=22.18.0"
+    "node": "^22.22.2 || >=24.0.0"
   }
 }

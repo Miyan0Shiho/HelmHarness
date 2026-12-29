@@ -5,14 +5,16 @@ import Fastify from 'fastify';
 import { z } from 'zod';
 import {
   ApprovalResolutionBodySchema,
+  EvidenceMutationSchema,
   UpdateSessionPermissionBodySchema,
   isDeepSeekVisionModel,
 } from '@helmharness/contracts';
 import { RuntimeError, type StoredRuntimeEvent } from '@helmharness/runtime';
 import { EventStreams, GlobalEventBus, SlowEventConsumerError } from './event-stream.ts';
 import { createLocalRequestPolicy, verifyRequestAuthToken } from './request-policy.ts';
-import { ModelNotConfiguredError } from './settings.ts';
+import { KeychainWriteError, ModelNotConfiguredError, SettingsChangedError } from './settings.ts';
 import { ServiceFailure, type HarnessService } from './service-contract.ts';
+import { EvidenceReviewRequired } from './evidence-approvals.ts';
 import { GoalStoreError } from './goals/index.ts';
 import { registerMcpManagementRoutes } from './mcp-management/index.ts';
 import { registerMemoryRoutes } from './memory/index.ts';
@@ -60,11 +62,17 @@ const CreateGoalBody = z.object({
 }).strict();
 const EventCursor = z.coerce.number().int().nonnegative();
 const Cursor = z.object({ after: EventCursor.optional() });
-const Empty = z.object({}).strict();
-const Steer = Submit.extend({ runId: Id }).strict();
+const Cancel = z.object({
+  target: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('run'), runId: Id }).strict(),
+    z.object({ kind: z.literal('compaction'), compactionId: Id }).strict(),
+  ]).optional(),
+}).strict();
+const Steer = Submit.extend({ runId: Id, attachments: z.array(Id).max(0).optional() }).strict();
 const Fork = z.object({ title: z.string().max(200).optional(), messageCount: z.number().int().nonnegative().optional(), worktree: z.boolean().optional() }).strict();
 const RewindBody = z.object({
   messageCount: z.number().int().min(0),
+  expectedLastSeq: EventCursor.optional(),
   newPrompt: z.string().max(200_000).optional(),
   requestId: Id.optional(),
   attachments: z.array(Id).max(20).optional(),
@@ -90,7 +98,9 @@ const TaskStopBody = z.object({
   signal: z.enum(['SIGTERM', 'SIGINT', 'SIGKILL']).optional(),
 }).strict();
 const GoalControl = z.discriminatedUnion('action', [
-  z.object({ action: z.enum(['resume', 'pause', 'stop']), goalId: Id }).strict(),
+  z.object({ action: z.literal('resume'), goalId: Id,
+    expectedRevision: z.number().int().positive().optional().transform(revision => revision ?? null) }).strict(),
+  z.object({ action: z.enum(['pause', 'stop']), goalId: Id }).strict(),
   z.object({ action: z.literal('cancel'), goalId: Id, reason: z.string().trim().max(1000).optional() }).strict(),
   z.object({ action: z.literal('budget'), goalId: Id,
     expectedRevision: z.number().int().positive(), maxRounds: z.number().int().min(1).max(1000) }).strict(),
@@ -156,6 +166,8 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       bus.publish({ type: 'session.updated', sessionId: notification.session.sessionId, at });
     } else if (notification.kind === 'session-deleted') {
       bus.publish({ type: 'session.deleted', sessionId: notification.sessionId, at });
+    } else if (notification.kind === 'evidence-changed') {
+      bus.publish({ type: 'evidence.changed', sessionId: notification.sessionId, at });
     } else if (notification.kind === 'settings-changed') {
       bus.publish({ type: 'settings.changed', at });
     }
@@ -176,13 +188,18 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   const detach = frontend?.attach(app.server);
   const activeStreams = new Set<AbortController>();
 
+  // Existence and path checks do not require parsing a potentially long conversation.
+  const resolveSession = async (sessionId: string) => {
+    try { return await service.getSessionRecord({ sessionId }); }
+    catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
+  };
+  const resolveSessionCwd = async (id: string) => (await resolveSession(id))?.cwd ?? null;
+  const hasSession = async (id: string) => (await resolveSession(id)) !== null;
+
   registerMcpManagementRoutes(app, { manager: service.mcp });
   registerMemoryRoutes(app, {
     manager: service.memory,
-    resolveSessionCwd: async id => {
-      try { return (await service.getSession({ sessionId: id })).session.cwd; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
+    resolveSessionCwd,
   });
   registerObservabilityRoutes(app, {
     getSessionObservability: (sessionId, runId) => service.getObservability({ sessionId, ...(runId ? { runId } : {}) }),
@@ -198,28 +215,15 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   });
   registerFileRoutes(app, {
     manager: service.files,
-    resolveSessionCwd: async id => {
-      try { return (await service.getSession({ sessionId: id })).session.cwd; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
+    resolveSessionCwd,
     supportsVision: () => isDeepSeekVisionModel(service.settings().provider.model),
     onFilesChanged: sessionId => bus.publish({ type: 'files.changed', sessionId, at: Date.now() }),
     onArtifactsChanged: sessionId => bus.publish({ type: 'artifacts.changed', sessionId, at: Date.now() }),
   });
   registerCheckpointRoutes(app, {
     manager: service.checkpoints,
-    resolveSessionCwd: async id => {
-      try { return (await service.getSession({ sessionId: id })).session.cwd; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
-    isSessionBusy: async id => {
-      try { return (await service.getSession({ sessionId: id })).activity.kind !== 'idle'; }
-      catch { return false; }
-    },
-    onRewindConversation: async ({ sessionId, messageCount }) => {
-      const rewound = await service.rewindSession({ sessionId, messageCount });
-      return { sessionId: rewound.session.sessionId, title: rewound.session.title };
-    },
+    resolveSessionCwd,
+    restore: input => service.restoreCheckpoint(input),
     onRestored: sessionId => {
       bus.publish({ type: 'checkpoints.changed', sessionId, at: Date.now() });
       bus.publish({ type: 'workspace.changed', sessionId, at: Date.now() });
@@ -227,24 +231,18 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   });
   registerQuestionRoutes(app, {
     manager: service.questions,
-    hasSession: async id => { await service.getSession({ sessionId: id }); return true; },
+    hasSession,
   });
   registerBrowserRoutes(app, {
     manager: service.browsers,
     closeOnServerClose: false,
-    hasSession: async id => { await service.getSession({ sessionId: id }); return true; },
+    hasSession,
   });
   registerDesktopRoutes(app, service.desktops, {
-    resolveSession: async id => {
-      try { return (await service.getSession({ sessionId: id })).session; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
+    resolveSession,
   });
   registerWorkspaceRoutes(app, {
-    resolveSessionCwd: async id => {
-      try { return (await service.getSession({ sessionId: id })).session.cwd; }
-      catch (error) { if (error instanceof ServiceFailure && error.code === 'SESSION_NOT_FOUND') return null; throw error; }
-    },
+    resolveSessionCwd,
     protectedPaths: service.protectedPaths,
     onWorkspaceChanged: sessionId => bus.publish({ type: 'workspace.changed', sessionId, at: Date.now() }),
   });
@@ -300,8 +298,14 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       const message = first ? `${first.path === '(root)' ? '' : `${first.path}: `}${first.message}` : 'Request fields are invalid.';
       return reply.code(400).send({ error: { code: 'INVALID_INPUT', message, issues } });
     }
-    if (error instanceof ModelNotConfiguredError) return reply.code(409).send({ error: { code: error.code, message: error.message } });
-    if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
+    if (error instanceof ModelNotConfiguredError || error instanceof SettingsChangedError) {
+      return reply.code(409).send({ error: { code: error.code, message: error.message } });
+    }
+    if (error instanceof KeychainWriteError) return reply.code(503).send({ error: { code: error.code, message: error.message } });
+    if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: {
+      code: error.code, message: error.message,
+      ...(error instanceof EvidenceReviewRequired ? { detail: error.detail } : {}),
+    } });
     if (error instanceof FileProcessingError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.detail ? { detail: error.detail } : {}) } });
     if (error instanceof CheckpointError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.conflicts.length > 0 ? { conflicts: error.conflicts } : {}) } });
     if (error instanceof QuestionError) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
@@ -348,6 +352,21 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     });
   });
   app.get('/api/sessions/:id', async request => service.getSession({ sessionId: SessionParams.parse(request.params).id }));
+  app.get('/api/sessions/:id/evidence', async request => {
+    const sessionId = SessionParams.parse(request.params).id;
+    const view = await service.getEvidence({ sessionId });
+    return !authToken?.trim() && view.enabled
+      ? { sessionId, enabled: false, reason: 'unauthenticated', revision: '', sources: [] } : view;
+  });
+  app.post('/api/sessions/:id/evidence', async request => {
+    if (!authToken?.trim()) {
+      throw new ServiceFailure('EVIDENCE_DISABLED', 'Source grants require local authentication.', 403);
+    }
+    return service.updateEvidence({
+      sessionId: SessionParams.parse(request.params).id,
+      change: EvidenceMutationSchema.parse(request.body),
+    });
+  });
   app.patch('/api/sessions/:id', async request => service.renameSession({
     sessionId: SessionParams.parse(request.params).id,
     title: RenameSession.parse(request.body).title,
@@ -426,29 +445,30 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
   app.post('/api/sessions/:id/messages', async request => {
     const sessionId = SessionParams.parse(request.params).id;
     const body = Submit.parse(request.body);
-    if (body.skills && body.skills.length > 0) {
-      for (const skillName of body.skills) {
-        await service.activateSkill({ sessionId, name: skillName });
-      }
-      bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
-    }
-    return service.submit({
+    const result = await service.submit({
       sessionId,
       requestId: body.requestId,
       text: body.text,
       ...(body.attachments === undefined ? {} : { attachments: body.attachments }),
+      ...(body.skills === undefined ? {} : { skills: body.skills }),
     });
+    if (body.skills?.length && !result.duplicate) bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
+    return result;
+  });
+  app.get('/api/sessions/:id/messages/:requestId', async (request, reply) => {
+    const { id: sessionId, requestId } = z.object({ id: Id, requestId: Id }).parse(request.params);
+    reply.header('Cache-Control', 'no-store');
+    return { sessionId, requestId, runId: await service.messageRunId({ sessionId, requestId }) };
   });
   app.post('/api/sessions/:id/steer', async request => {
     const sessionId = SessionParams.parse(request.params).id;
     const body = Steer.parse(request.body);
-    if (body.skills && body.skills.length > 0) {
-      for (const skillName of body.skills) {
-        await service.activateSkill({ sessionId, name: skillName });
-      }
-      bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
-    }
-    return service.steer({ sessionId, requestId: body.requestId, runId: body.runId, text: body.text });
+    const result = await service.steer({
+      sessionId, requestId: body.requestId, runId: body.runId, text: body.text,
+      ...(body.skills === undefined ? {} : { skills: body.skills }),
+    });
+    if (body.skills?.length && !result.duplicate) bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
+    return result;
   });
   app.get('/api/sessions/:id/workflow', async request => service.getWorkflow({ sessionId: SessionParams.parse(request.params).id }));
   app.post('/api/sessions/:id/fork', async request => {
@@ -469,6 +489,7 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     return service.rewindSession({
       sessionId,
       messageCount: body.messageCount,
+      ...(body.expectedLastSeq === undefined ? {} : { expectedLastSeq: body.expectedLastSeq }),
       ...(body.newPrompt === undefined ? {} : { newPrompt: body.newPrompt }),
       ...(body.requestId === undefined ? {} : { requestId: body.requestId }),
       ...(body.attachments === undefined ? {} : { attachments: body.attachments }),
@@ -531,8 +552,10 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     target: z.object({ target: ReviewTargetSchema }).strict().parse(request.body).target,
   }));
   app.post('/api/sessions/:id/cancel', async request => {
-    Empty.parse(request.body ?? {});
-    await service.cancel({ sessionId: SessionParams.parse(request.params).id });
+    const { target } = Cancel.parse(request.body ?? {});
+    await service.cancel({
+      sessionId: SessionParams.parse(request.params).id, ...(target ? { target } : {}),
+    });
     return { ok: true };
   });
   app.post('/api/sessions/:id/compact', async request => service.compact({
@@ -546,6 +569,7 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       decision: body.decision,
       ...(body.reason === undefined ? {} : { reason: body.reason }),
       ...(body.rulePattern === undefined ? {} : { rulePattern: body.rulePattern }),
+      ...(body.evidenceReview === undefined ? {} : { evidenceReview: body.evidenceReview }),
     });
     return { ok: true };
   });
@@ -606,7 +630,7 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
 
   app.get('/api/sessions/:id/stream', async (request, reply) => {
     const sessionId = SessionParams.parse(request.params).id;
-    await service.getSession({ sessionId });
+    await service.getSessionRecord({ sessionId });
     const query = Cursor.parse(request.query);
     const after = Math.max(query.after ?? 0, EventCursor.parse(request.headers['last-event-id'] ?? 0));
     const abort = new AbortController(); activeStreams.add(abort);

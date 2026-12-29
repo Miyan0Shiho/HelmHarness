@@ -10,6 +10,7 @@ import type {
   JsonObject,
   JsonValue,
   RunStatus,
+  RuntimeEvent,
   SerializedError,
   TokenUsage,
   ToolCall,
@@ -375,6 +376,18 @@ function issueSummary(error: z.ZodError): string {
 
 export function invalidInput(what: string, error: z.ZodError): RuntimeError {
   return new RuntimeError('INVALID_INPUT', what + ' failed runtime validation: ' + issueSummary(error));
+}
+
+export function storedEvent(payloadJson: string): RuntimeEvent {
+  let value: unknown;
+  try {
+    value = JSON.parse(payloadJson);
+  } catch {
+    throw new RuntimeError('STORE_FAILURE', 'Stored event payload is not valid JSON.');
+  }
+  const parsed = RuntimeEventSchema.safeParse(value);
+  if (!parsed.success) throw new RuntimeError('STORE_FAILURE', 'Stored event payload failed runtime validation.');
+  return parsed.data;
 }
 
 export function parseRuntimeEvent(value: unknown): import('@helmharness/runtime').RuntimeEvent {
