@@ -118,10 +118,38 @@ try {
       const finished = await waitForAction('budget-exhausted');
       assert.equal(finished.goal?.roundsUsed, 2);
       assert.equal(calls, 2);
+
+      // A draft cap belongs to the revision the operator was editing. An SSE
+      // update in that window must never silently renew an older edit.
+      const cap = stale.page.getByRole('spinbutton');
+      const save = stale.page.getByRole('button', { name: '调整轮次上限' });
+      await stale.page.locator('[data-header-goal]').filter({ hasText: '2/2' }).waitFor();
+      await cap.fill('8');
+      await fresh.page.getByRole('spinbutton').fill('4');
+      const other = fresh.page.waitForResponse(controlUrl);
+      await fresh.page.getByRole('button', { name: '调整轮次上限' }).click();
+      assert.equal((await other).status(), 200);
+      await stale.page.locator('[data-header-goal]').filter({ hasText: '2/4' }).waitFor();
+      assert.equal(await cap.inputValue(), '8');
+      if (await save.isEnabled()) {
+        const outdated = stale.page.waitForResponse(controlUrl);
+        await save.click();
+        await outdated;
+      }
+      assert.equal((await app.service.getGoal({ sessionId })).goal?.maxRounds, 4, 'stale cap overwrote the reviewed limit');
+      assert.equal(await save.isEnabled(), false);
+      await stale.page.getByRole('button', { name: '使用最新上限' }).click();
+      assert.equal(await cap.inputValue(), '4');
+      await cap.fill('3');
+      const revised = stale.page.waitForResponse(controlUrl);
+      await save.click();
+      assert.equal((await revised).status(), 200);
+      assert.equal((await app.service.getGoal({ sessionId })).goal?.maxRounds, 3);
+      assert.equal(calls, 2, 'a cap change cannot by itself resume a goal');
       assert.equal(external, 0);
       assert.deepEqual(errors, []);
       console.log(JSON.stringify({ status: 'passed', chrome: browser.version(), windows: 2,
-        stale: denied.status(), reviewed: accepted.status(), calls, external, realModelCalls: 0 }));
+        stale: denied.status(), reviewed: accepted.status(), retainedCap: 4, revisedCap: 3, calls, external, realModelCalls: 0 }));
     } finally { await browser.close(); }
   } finally { await app.close(); }
 } finally {
