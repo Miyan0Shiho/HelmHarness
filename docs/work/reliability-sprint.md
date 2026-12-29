@@ -16,6 +16,12 @@
 
 对应的自动复查入口包括[中断时的检查点](../../apps/server/tests/checkpoint-interruption.test.ts)、[多文件批量记录](../../apps/server/tests/checkpoint-batch.test.ts)、[实际 HTTP 传输](../../apps/server/tests/application-transport.test.ts)、[跨版本升级](../../scripts/verification/upgrade.mjs)、[交接判分](../../scripts/eval/handover-grade.mjs)、[恢复冲突](../../apps/server/tests/checkpoint-restore.test.ts)、[双窗口上限](../../scripts/verification/goal-ui.ts)和[浏览器二次确认](../../scripts/verification/approval-evidence-ui.ts)。
 
+## 补充故障复验
+
+- 在保留运行编号后让 SQLite 拒绝第一条用户消息。重启后原编号仍被占用。首次提交和原编号查询提示正文未确认，网页保留原稿。另测成功写入但确认丢失，核查同会话同请求的首条用户事件和持久化的消息。见[派发回归](../../apps/server/tests/dispatch-policy.test.ts)与[网页草稿测试](../../apps/web/tests/prompt-receipt.test.ts)。
+- 在服务接纳压缩和纠正后丢弃 HTTP 应答。手动重试须使用相同编号，原运行结束后不得将纠正改作普通消息。浏览器复验还包括旧画面和输入迟到、服务重启后共享浏览器版本号归零。见[模型提示回归](../../scripts/verification/provider-warning-ui.ts)和[浏览器控制回归](../../scripts/verification/browser-ui.ts)。后者使用受控流和输入回执，已送达服务端的操作不会因断流而撤销。
+- 删除粘贴附件时分别让库拒写、提交失败以及同名文件被占用。核对原件和新文件，补偿受阻时不能覆盖外部保存。文件系统若无法建立保护链接，删除会失败。进程中断后可能需要[人工取回临时链接中的原件](../../apps/server/src/files/README.md)。见[单附件删除测试](../../apps/server/tests/files-delete-one.test.ts)。
+
 ## 压缩后的交接如何验收
 
 1. 先查用户核对过哪个版本，再查工具是否读完。用户单独打开预览、授权前读过文件、只读了一部分，均不能提供新的完整读取回执。
@@ -45,7 +51,10 @@ pnpm trace:audit
 node scripts/eval/run-endurance.mjs --sheets=26
 node scripts/eval/benchmark-trace.ts --pairs=12
 node scripts/eval/benchmark-trace-retention.mjs --base=f94de8600dd4b8ec1575ef0b834274656f2a8182 --pairs=12
+node scripts/eval/benchmark-session-history.mjs --base=../v --pairs=6 --runs=120 --deltas=12 --branches=512
 ```
+
+上面的 `../v` 表示已构建的旧主干 `e29cf95` 在本机的检出路径，按实际位置替换。默认诊断基准在同一应用版本交替开启与关闭采集。逐对计算相对变化后取中位数，同时核对两种先后顺序。容量压力基准仅替换数据库模块并缩小单会话容量，写入总时长已包含容量检查。历史查询测量的是 SQLite 接口，两边写入相同的合成消息，再增加空历史分支。三项均不能直接推算线上模型或 Web 的耗时。
 
 ### Windows 文档环境
 
