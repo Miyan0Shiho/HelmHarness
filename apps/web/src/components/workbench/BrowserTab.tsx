@@ -89,6 +89,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
   const observe = useCallback((next: BrowserView) => {
     const prev = viewRef.current;
     if (!isBrowserView(next) || !acceptsBrowserView(sessionId, prev, next)) return;
+    if (!prev) setError(null);
     if (!sameBrowserTarget(prev, next)) {
       clearFrame();
       if (!prev || !sameBrowserPage(prev, next)) {
@@ -114,6 +115,21 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     const abort = new AbortController();
     const disconnect = () => {
       generation.current++;
+      // A replacement service restarts revision numbering at zero. Retire the
+      // whole input queue and page identity before accepting a fresh baseline.
+      viewRef.current = null;
+      setView(null);
+      setUrlInput('');
+      setModalOpen(false);
+      lastResizedRef.current = null;
+      actionQueueRef.current = Promise.resolve();
+      isComposingRef.current = false;
+      compositionTarget.current = null;
+      for (const sink of [imeInputRef.current, modalImeInputRef.current]) {
+        if (!sink) continue;
+        sink.value = '';
+        sink.blur();
+      }
       if (wheelBufferRef.current) window.clearTimeout(wheelBufferRef.current.timer);
       wheelBufferRef.current = null;
       chain.current = null;
@@ -125,22 +141,13 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     const initialGeneration = generation.current;
     void fetchBrowser(sessionId, abort.signal)
       .then(v => {
-        if (generation.current === initialGeneration) observe(v);
+        if (generation.current === initialGeneration && !viewRef.current) observe(v);
       })
       .catch(err => {
-        if (!abort.signal.aborted && !viewRef.current) setError(describeError(err));
+        if (generation.current === initialGeneration && !viewRef.current) setError(describeError(err));
       });
 
-    const es = new EventSource(browserStreamUrl(sessionId));
-    es.addEventListener('error', disconnect);
-    es.addEventListener('state', evt => {
-      if (abort.signal.aborted) return;
-      try {
-        observe(JSON.parse((evt as MessageEvent<string>).data) as BrowserView);
-      } catch { /* ignore malformed events */ }
-    });
-    es.addEventListener('frame', evt => {
-      if (abort.signal.aborted) return;
+    const onFrame = (evt: Event) => {
       try {
         const frame = JSON.parse((evt as MessageEvent<string>).data) as BrowserFrame;
         const target = viewRef.current;
@@ -153,11 +160,42 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         frameRef.current = { target, url, capturedAt: frame.capturedAt };
         setFrameUrl(url);
       } catch { /* ignore malformed events */ }
-    });
+    };
+
+    // Each EventSource owns its callbacks. A retired stream can deliver a
+    // late frame with the same page and revision as the next connection.
+    let stream: EventSource;
+    let retry: number | undefined;
+    let delay = 1000;
+    const connect = () => {
+      if (abort.signal.aborted) return;
+      const epoch = generation.current;
+      const es = new EventSource(browserStreamUrl(sessionId));
+      stream = es;
+      es.addEventListener('error', () => {
+        if (epoch !== generation.current) return;
+        es.close();
+        disconnect();
+        retry = window.setTimeout(connect, delay);
+        delay = Math.min(10_000, delay * 2);
+      });
+      es.addEventListener('state', evt => {
+        if (epoch !== generation.current) return;
+        try {
+          observe(JSON.parse((evt as MessageEvent<string>).data) as BrowserView);
+          if (viewRef.current) delay = 1000;
+        } catch { /* ignore malformed events */ }
+      });
+      es.addEventListener('frame', evt => {
+        if (epoch === generation.current) onFrame(evt);
+      });
+    };
+    connect();
 
     return () => {
       abort.abort();
-      es.close();
+      window.clearTimeout(retry);
+      stream.close();
       disconnect();
     };
   }, [sessionId, observe, clearFrame]);
@@ -463,7 +501,7 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
     }
   };
 
-  const status = view?.status ?? 'stopped';
+  const status = view?.status ?? 'connecting';
   const isHuman = view?.control === 'human';
   const tabs = view?.tabs ?? [];
 
@@ -652,9 +690,9 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         ) : (
           <div className="w-full flex items-center justify-between gap-2">
             <span className="text-[12px] text-[var(--hh-text-secondary)]">
-              {status === 'starting' ? '正在启动浏览器…' : status === 'failed' ? '浏览器异常停止' : '内置共享浏览器'}
+              {status === 'connecting' ? '正在连接共享浏览器…' : status === 'starting' ? '正在启动浏览器…' : status === 'failed' ? '浏览器异常停止' : '内置共享浏览器'}
             </span>
-            <Button size="xs" variant="primary" disabled={busy || status === 'starting'} onClick={handleStart}>
+            <Button size="xs" variant="primary" disabled={busy || !view || status === 'starting'} onClick={handleStart}>
               <Play className="w-3 h-3" /> 启动浏览器
             </Button>
           </div>
@@ -678,18 +716,21 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         inModal && 'h-[72vh] rounded-[8px] border border-[var(--hh-border)]',
       )}
     >
-      {/* Hidden textarea sink for full CJK IME + keyboard + paste support */}
-      <textarea
-        ref={imeRefObj}
-        aria-label="浏览器键盘输入桥接"
-        tabIndex={status === 'ready' && isHuman ? 0 : -1}
-        onKeyDown={handleImeKeyDown}
-        onInput={handleImeInput}
-        onPaste={handlePaste}
-        onCompositionStart={handleCompositionStart}
-        onCompositionEnd={handleCompositionEnd}
-        className="sr-only fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none"
-      />
+      {/* Retire the IME element on disconnect so a delayed native input
+          event cannot target the next connection's keyboard bridge. */}
+      {view && (
+        <textarea
+          ref={imeRefObj}
+          aria-label="浏览器键盘输入桥接"
+          tabIndex={status === 'ready' && isHuman ? 0 : -1}
+          onKeyDown={handleImeKeyDown}
+          onInput={handleImeInput}
+          onPaste={handlePaste}
+          onCompositionStart={handleCompositionStart}
+          onCompositionEnd={handleCompositionEnd}
+          className="sr-only fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none"
+        />
+      )}
       {status === 'ready' && frameUrl ? (
         <img
           key={view?.revision}
@@ -719,13 +760,13 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
         />
       ) : (
         <div className="text-center space-y-2.5 max-w-[260px] px-4">
-          {status === 'starting' || status === 'ready' ? (
+          {status === 'connecting' || status === 'starting' || status === 'ready' ? (
             <HelmMark size={24} calibrating className="text-[var(--hh-accent)] mx-auto" />
           ) : (
             <Globe className="w-7 h-7 text-[var(--hh-text-tertiary)] mx-auto opacity-55" />
           )}
           <div className="text-[13px] font-medium text-[var(--hh-text-primary)]">
-            {status === 'starting'
+            {status === 'connecting' ? '等待服务确认浏览器状态…' : status === 'starting'
               ? '正在启动浏览器…'
               : status === 'ready'
                 ? '等待页面渲染…'
