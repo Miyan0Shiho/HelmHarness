@@ -81,6 +81,7 @@ await compaction.done;
 - **单次运行的重试限制**。宿主在 `submit` 中指定 `disableProviderRetries: true` 时，本次运行的主答不会由 Runtime 自动重试。限制在提交时固定，不依赖消息来源或请求名，不影响后续普通运行。适配器内部及 SDK 的重试需要宿主另行配置。
 - **Compaction**：完整历史保留在 Store，`compaction.completed` 事件携带检查点；模型可见历史 = 摘要 system message + `cutIndex` 之后的最近消息。摘要失败/为空/未缩小/取消都不替换检查点。
 - **自动上下文预算**：每次 provider 调用前估算投影 + system instructions + tool schemas，并扣除 `reservedOutputTokens` 与 `contextSafetyMarginTokens`。超预算时在同一 run 内自动压缩一次：只在闭合工具边界切分，更新持久 checkpoint 后用 summary + 近期尾部继续；取消 run 会同时中止摘要。无法缩小/摘要失败/压缩后仍超预算时以 `CONTEXT_BUDGET_EXCEEDED` 失败，不会盲发超限请求或无限重试。
+- **自动摘要失败记录**　若无法确认 `compaction.failed` 是否已写入，但仍能保存 `run.status`，终态以 `STORE_FAILURE` 保留压缩编号和摘要错误码。适配器报告请求结果未知时，终态同时保留 `error.details.providerOutcome = 'unknown'`，提醒用户核对用量。发送前被拦截的请求不会触发费用提醒。运行库不会重发摘要或重复写入失败事件。
 - **摘要请求预算**：manual 与 auto 共用 `summarizeBounded`；前缀滚动为多个摘要请求，每段都按 `instructions + messages` 校验预算。超大单条消息拆为带续段标记的片段，旧 summary 用 omission 标记限幅，最多 64 段；任何中间失败都不写 checkpoint。
 - **token 估算**：ASCII 约 4 字符/token，非 ASCII 每码点至少 1，emoji/符号 2；保守高估中文/emoji，不是精确 tokenizer、账单或 usage。
 

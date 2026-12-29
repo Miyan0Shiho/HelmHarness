@@ -1391,20 +1391,36 @@ export class AgentRuntime {
         throw new RuntimeError('INTERNAL', 'Run cancelled during automatic compaction');
       }
       const serialized = serializeError(error);
-      await this.emitCompactionEvent(state, {
-        ...this.compactionEventBase(state),
-        type: 'compaction.failed',
+      const outcomeUnknown = serialized.details?.['providerOutcome'] === 'unknown';
+      const summaryDetails = {
         compactionId,
-        reason: serialized.message,
-        error: serialized,
-      });
+        summaryCode: serialized.code,
+        ...(outcomeUnknown ? { providerOutcome: 'unknown' } : {}),
+      };
+      try {
+        await this.emitCompactionEvent(state, {
+          ...this.compactionEventBase(state),
+          type: 'compaction.failed',
+          compactionId,
+          reason: serialized.message,
+          error: serialized,
+        });
+      } catch (journalError) {
+        if (!(journalError instanceof RuntimeError && journalError.code === 'STORE_FAILURE')) throw journalError;
+        // The write may have committed. Preserve both failures on the run without
+        // replaying the event or forwarding the store's raw error message.
+        throw new RuntimeError(
+          'STORE_FAILURE',
+          '自动压缩失败，已保留原上下文。无法确认失败记录是否已保存。'
+            + (outcomeUnknown ? '摘要请求结果未确认，可能已产生费用。请先核对用量，再决定是否手动重试。' : ''),
+          summaryDetails,
+        );
+      }
       const summaryBudget =
         error instanceof RuntimeError && error.code === 'CONTEXT_BUDGET_EXCEEDED';
       throw this.budgetError(summaryBudget ? 'summary_budget' : 'summary_failed', budget, {
-        compactionId,
-        summaryCode: serialized.code,
+        ...summaryDetails,
         summaryMessage: serialized.message,
-        ...(serialized.details?.['providerOutcome'] === 'unknown' ? { providerOutcome: 'unknown' } : {}),
       });
     }
 
