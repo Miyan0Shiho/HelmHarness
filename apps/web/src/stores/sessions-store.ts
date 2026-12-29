@@ -28,12 +28,14 @@ import {
   steerSession,
   updateSessionPermissions,
 } from '../api/endpoints.ts';
-import { describeError } from '../api/client.ts';
+import { ApiError, describeError } from '../api/client.ts';
 import { openGlobalStream, openSessionStream, type SessionStreamHandle } from '../api/stream.ts';
+import { latestContext } from '../lib/usage-summary.ts';
 import type {
   ApprovalRequest,
   ApprovalResolutionAction,
   CompactionCheckpoint,
+  ContextBreakdownTrace,
   ContextBudgetSnapshot,
   GlobalDomainEvent,
   GoalView,
@@ -166,29 +168,23 @@ function maybeNotifyBackground(title: string, body: string): void {
   } catch { /* ignore */ }
 }
 
-function hydrateBudgetFromObservability(obs: SessionObservabilityView | null): ContextBudgetSnapshot | null {
-  if (!obs) return null;
-  for (let r = obs.runs.length - 1; r >= 0; r -= 1) {
-    const run = obs.runs[r]!;
-    for (let c = run.modelCalls.length - 1; c >= 0; c -= 1) {
-      const cb = run.modelCalls[c]?.contextBreakdown;
-      if (cb) {
-        return {
-          projectionTokens: cb.historyTokens,
-          instructionTokens: cb.instructionTokens + cb.memoryTokens,
-          baseSystemTokens: cb.baseSystemTokens,
-          additionalInstructionTokens: cb.memoryTokens,
-          toolTokens: cb.toolTokens,
-          inputTokens: cb.totalInputTokens,
-          availableInputTokens: cb.availableInputTokens,
-          contextWindowTokens: cb.contextWindowTokens,
-          reservedOutputTokens: cb.reservedOutputTokens,
-          safetyMarginTokens: cb.safetyMarginTokens,
-        };
-      }
-    }
-  }
-  return null;
+function hydrateBudget(cb: ContextBreakdownTrace): ContextBudgetSnapshot {
+  return {
+    projectionTokens: cb.historyTokens,
+    instructionTokens: cb.instructionTokens + cb.memoryTokens,
+    baseSystemTokens: cb.baseSystemTokens,
+    additionalInstructionTokens: cb.memoryTokens,
+    toolTokens: cb.toolTokens,
+    inputTokens: cb.totalInputTokens,
+    availableInputTokens: cb.availableInputTokens,
+    contextWindowTokens: cb.contextWindowTokens,
+    reservedOutputTokens: cb.reservedOutputTokens,
+    safetyMarginTokens: cb.safetyMarginTokens,
+  };
+}
+
+function sessionUnavailable(error: unknown): boolean {
+  return error instanceof ApiError && [401, 403, 404, 410].includes(error.status);
 }
 
 interface SessionsState {
@@ -212,6 +208,8 @@ interface SessionsState {
   sessionArtifacts: SessionArtifactRecord[];
   sessionCheckpoints: StageCheckpointView[];
   sessionObservability: SessionObservabilityView | null;
+  observabilityLoading: boolean;
+  observabilityError: string | null;
   lastSeq: number;
   streamStatus: 'idle' | 'connecting' | 'connected' | 'reconnecting';
   loadingSession: boolean;
@@ -235,6 +233,7 @@ interface SessionsState {
   loadSessions: (autoSelect?: boolean) => Promise<void>;
   selectSession: (sessionId: string | null) => Promise<void>;
   refreshActiveSession: () => Promise<void>;
+  refreshObservability: (sessionId: string, reason?: 'view' | 'revision' | 'manual') => Promise<void>;
   refreshSessionFiles: () => Promise<void>;
   refreshSessionArtifacts: () => Promise<void>;
   refreshCheckpoints: (reason?: 'view' | 'changed') => Promise<void>;
@@ -298,7 +297,6 @@ const resources = {
   sessionFiles: async (id: string, signal?: AbortSignal) => (await fetchSessionFiles(id, signal)).files,
   sessionArtifacts: async (id: string, signal?: AbortSignal) => (await fetchSessionArtifacts(id, signal)).artifacts,
   sessionCheckpoints: async (id: string, signal?: AbortSignal) => (await fetchCheckpoints(id, signal)).checkpoints,
-  sessionObservability: fetchObservability,
   pendingQuestions: async (id: string, signal?: AbortSignal) => (await fetchPendingQuestions(id, signal)).questions,
   sessionSkills: async (id: string, signal?: AbortSignal) => (await fetchSessionInstructions(id, signal)).skills.map(s => s.name),
 } satisfies { [K in keyof SessionsState]?: (id: string, signal?: AbortSignal) => Promise<SessionsState[K]> };
@@ -342,6 +340,58 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     return () => requests.get(key) === token;
   };
 
+  let budgetSeq = 0;
+  let observation: { revision: number; controller: AbortController; task: Promise<void> } | undefined;
+  const emptyObservability = {
+    sessionObservability: null, observabilityLoading: false, observabilityError: null, lastBudget: null,
+  };
+  const resetObservability = () => {
+    observation?.controller.abort();
+    observation = undefined;
+    budgetSeq = 0;
+  };
+  const revokeObservability = (error: unknown) => {
+    // Retain the attempted revision so a late effect cannot retry a denied
+    // read and clear the warning. A new view or explicit retry can recover.
+    observation?.controller.abort();
+    budgetSeq = 0;
+    set({ ...emptyObservability, observabilityError: describeError(error) });
+  };
+
+  // A terminal event refreshes the transcript and advances the workbench in
+  // the same turn. Its visible tab can join that read even after it settles.
+  // Opening the tab only joins an in-flight read. The stream may have missed
+  // diagnostic changes, so explicit refresh and reconnect always read anew.
+  const refreshObservability: SessionsState['refreshObservability'] = (id, reason) => {
+    const state = get();
+    if (id !== state.activeSessionId || !loadAbort || loadAbort.signal.aborted) return Promise.resolve();
+    const revision = state.workbenchRevision;
+    if (observation?.revision === revision && (reason === 'revision' || (reason === 'view' && state.observabilityLoading))) {
+      return observation.task;
+    }
+    observation?.controller.abort();
+    const controller = new AbortController();
+    const task = fetchObservability(id, controller.signal).then(view => {
+      // Cancellation may race with parsing the response, including A → B → A.
+      if (controller.signal.aborted) return;
+      if (view?.sessionId !== id || !Array.isArray(view.runs)) throw new Error('运行观测响应与当前会话不匹配');
+      const context = latestContext(view.runs);
+      const updateBudget = context && context.seq > budgetSeq;
+      if (updateBudget) budgetSeq = context.seq;
+      set({
+        sessionObservability: view, observabilityLoading: false, observabilityError: null,
+        ...(updateBudget ? { lastBudget: hydrateBudget(context.breakdown) } : {}),
+      });
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      if (sessionUnavailable(error)) revokeObservability(error);
+      else set({ observabilityLoading: false, observabilityError: describeError(error) });
+    });
+    observation = { revision, controller, task };
+    set({ observabilityLoading: true, observabilityError: null });
+    return task;
+  };
+
   // A targeted refresh (for example files.changed) can overtake the broad
   // refresh after a run. Order requests independently for each resource.
   const refreshResource = async (key: Resource, affectsWorkbench = false, reportFailure = false) => {
@@ -353,9 +403,6 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       if (!latest()) return;
       set(prev => {
         const update: Partial<SessionsState> = { [key]: value };
-        if (update.sessionObservability) {
-          update.lastBudget = prev.lastBudget ?? hydrateBudgetFromObservability(update.sessionObservability);
-        }
         if (affectsWorkbench) update.workbenchRevision = prev.workbenchRevision + 1;
         return update;
       });
@@ -365,7 +412,10 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       if (reportFailure && latest()) throw error;
     }
   };
-  const refreshResources = () => Promise.all(resourceNames.map(key => refreshResource(key)));
+  const refreshResources = (id: string) => Promise.all([
+    refreshObservability(id),
+    ...resourceNames.map(key => refreshResource(key)),
+  ]);
 
   const changeResource = async <K extends 'sessionPermissions' | 'goal'>(
     key: K, id: string, mutate: () => Promise<SessionsState[K]>,
@@ -456,7 +506,10 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           next.messageRunIds = [...prev.messageRunIds, event.runId ?? null];
           next.streamingContent = '';
           next.streamingReasoning = '';
-          if (event.budget) next.lastBudget = event.budget;
+          if (event.budget && record.seq >= budgetSeq) {
+            budgetSeq = record.seq;
+            next.lastBudget = event.budget;
+          }
           break;
         }
         case 'tool.started': {
@@ -809,7 +862,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     sessionFiles: [],
     sessionArtifacts: [],
     sessionCheckpoints: [],
-    sessionObservability: null,
+    ...emptyObservability,
     lastSeq: 0,
     streamStatus: 'idle',
     loadingSession: false,
@@ -817,7 +870,6 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     streamingContent: '',
     streamingReasoning: '',
     liveTools: {},
-    lastBudget: null,
     compactionBanner: null,
     steerNotice: null,
     lastRunError: null,
@@ -880,6 +932,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     async selectSession(sessionId) {
       loadAbort?.abort();
       loadAbort = null;
+      resetObservability();
       requests.clear();
       closeStream();
       expectedCompactionId = null;
@@ -903,7 +956,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         sessionFiles: [],
         sessionArtifacts: [],
         sessionCheckpoints: [],
-        sessionObservability: null,
+        ...emptyObservability,
         lastSeq: 0,
         streamStatus: 'idle',
         loadingSession: sessionId !== null,
@@ -915,7 +968,6 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         steerNotice: null,
         lastRunError: null,
         providerWarning: null,
-        lastBudget: null,
       });
       if (sessionId === null) return;
 
@@ -923,7 +975,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       loadAbort = abort;
       try {
         const primary = fetchSession(sessionId, abort.signal);
-        const extras = refreshResources();
+        const extras = refreshResources(sessionId);
         const view = await primary;
         if (gen !== loadGeneration || abort.signal.aborted) return;
 
@@ -961,8 +1013,9 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       } catch (err) {
         if (abort.signal.aborted || gen !== loadGeneration) return;
         abort.abort();
+        resetObservability();
         requests.clear();
-        set({ loadingSession: false, sessionError: describeError(err) });
+        set({ ...emptyObservability, loadingSession: false, sessionError: describeError(err) });
       }
     },
 
@@ -1003,10 +1056,17 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
                 && view.activity.run.runId === prev.activity.run.runId ? prev.activeCompactionId : null,
           };
         });
-      }).catch(() => { /* Keep current view on transient refresh failure. */ });
-      await Promise.all([primary, refreshResources()]);
+      }).catch(error => {
+        // A missing or forbidden session invalidates the parallel diagnostic
+        // read, even if its response arrived first. Keep transient failures local.
+        if (current() && revision === viewRevision && sessionUnavailable(error)) {
+          revokeObservability(error);
+        }
+      });
+      await Promise.all([primary, refreshResources(id)]);
     },
 
+    refreshObservability,
     refreshSessionFiles: () => refreshResource('sessionFiles', true),
     refreshSessionArtifacts: () => refreshResource('sessionArtifacts', true),
     refreshCheckpoints: (reason = 'changed') => refreshResource('sessionCheckpoints', reason === 'changed', reason === 'view'),
