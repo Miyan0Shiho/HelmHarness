@@ -350,6 +350,135 @@ test('a snapshot cannot swallow a terminal event or leave a stale partial reply'
   assert.equal(state().activity.kind, 'idle');
 });
 
+const uncertainError = {
+  code: 'provider_network', message: 'PRIVATE-TRANSPORT-ERROR', status: null, details: { providerOutcome: 'unknown' },
+};
+const uncertainRun = { runId: run.runId, compactionId: null, seq: 2 };
+
+test('an unknown model outcome survives reconnection, duplicated frames and reopening only its own session', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.onopen?.();
+  stream.record(1, { type: 'run.status', status: 'running' });
+  stream.onerror?.();
+  t.mock.timers.tick(1_000);
+  const resumed = sources.at(-1)!;
+  assert.ok(resumed.url.endsWith('/stream?after=1'));
+  const view = { ...snapshot('A', 2), providerWarning: uncertainRun };
+  overrides.set('GET /api/sessions/A', () => json(view));
+  resumed.onopen?.();
+  resumed.record(2, { type: 'run.status', status: 'failed', error: uncertainError });
+  resumed.record(2, { type: 'run.status', status: 'completed' });
+  assert.equal(state().lastRunError, null, 'never display untrusted provider text for an unknown outcome');
+  assert.deepEqual(state().providerWarning, uncertainRun);
+  await state().refreshActiveSession();
+  assert.deepEqual(state().providerWarning, uncertainRun);
+  await state().selectSession('B');
+  assert.equal(state().providerWarning, null);
+  await state().selectSession('A');
+  assert.deepEqual(state().providerWarning, uncertainRun);
+  assert.ok(!requests.some(key => key.startsWith('POST ')));
+});
+
+test('only accepting a fresh prompt clears a warning, never a failed submission or duplicate response', async () => {
+  const get = 'GET /api/sessions/A';
+  const post = 'POST /api/sessions/A/messages';
+  overrides.set(get, () => json({ ...snapshot('A', 2), providerWarning: uncertainRun }));
+  await state().selectSession('A');
+  overrides.set(post, () => { throw new Error('offline'); });
+  await assert.rejects(state().sendPrompt('not admitted'), /offline/);
+  assert.deepEqual(state().providerWarning, uncertainRun);
+  overrides.set(post, () => json({ duplicate: true, run: { ...run, status: 'failed', error: uncertainError } }));
+  await state().sendPrompt('same operation');
+  assert.deepEqual(state().providerWarning, uncertainRun);
+  const release = hold(post);
+  const pending = state().sendPrompt('fresh operation');
+  assert.deepEqual(state().providerWarning, uncertainRun);
+  release(json({ duplicate: false, run: { ...run, runId: 'run-b', requestId: 'req-b' } }));
+  await pending;
+  assert.equal(state().providerWarning, null);
+  assert.equal(state().activity.kind, 'run');
+  assert.equal(requests.filter(key => key === post).length, 3);
+});
+
+test('a delayed prompt acknowledgement and stale snapshot cannot clear a newer unknown outcome', async () => {
+  await state().selectSession('A');
+  const reply = hold('POST /api/sessions/A/messages');
+  const pending = state().sendPrompt('hello');
+  const late = hold('GET /api/sessions/A');
+  const refreshing = state().refreshActiveSession();
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'run.status', status: 'running' });
+  stream.record(2, { type: 'run.status', status: 'failed', error: uncertainError });
+  late(json(snapshot('A', 0)));
+  reply(json({ run, duplicate: false }));
+  await Promise.all([pending, refreshing]);
+  assert.deepEqual(state().providerWarning, uncertainRun);
+  assert.equal(state().activity.kind, 'idle');
+  stream.record(3, { type: 'run.status', status: 'running', runId: 'run-b' });
+  assert.equal(state().providerWarning, null);
+  stream.record(4, { type: 'run.status', status: 'failed', runId: 'run-b', error: { message: 'known rejection' } });
+  assert.equal(state().lastRunError, 'known rejection');
+  assert.equal(state().providerWarning, null);
+});
+
+test('manual summarization failures survive reload and a skipped attempt until a new operation starts', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  const scope = { runId: null, compactionId: 'c1' };
+  const problem = { ...scope, seq: 2 };
+  const acknowledge = hold('POST /api/sessions/A/compact');
+  const pending = state().triggerCompaction();
+  stream.record(1, { type: 'compaction.started', ...scope, durableMessages: 3, estimatedTokens: 200 });
+  stream.record(2, { type: 'compaction.failed', ...scope, error: uncertainError });
+  acknowledge(json({ compactionId: scope.compactionId }));
+  await pending;
+  assert.deepEqual(state().providerWarning, problem);
+  assert.doesNotMatch(JSON.stringify(state().compactionBanner), /PRIVATE-TRANSPORT-ERROR/);
+  state().clearCompactionBanner();
+  assert.deepEqual(state().providerWarning, problem);
+  overrides.set('GET /api/sessions/A', () => json({ ...snapshot('A', 2), providerWarning: problem }));
+  await state().selectSession('A');
+  assert.deepEqual(state().providerWarning, problem);
+  const current = sources.at(-1)!;
+  current.record(3, { type: 'compaction.skipped', runId: null, compactionId: 'c2', reason: 'short' });
+  assert.deepEqual(state().providerWarning, problem);
+  current.record(4, { type: 'compaction.started', runId: null, compactionId: 'c3', durableMessages: 4, estimatedTokens: 500 });
+  assert.equal(state().providerWarning, null);
+  current.record(5, { type: 'compaction.skipped', runId: null, compactionId: 'c3', reason: 'unchanged' });
+  assert.equal(state().providerWarning, null);
+});
+
+test('automatic compaction and its terminal error yield one owned warning without echoed transport details', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'run.status', status: 'running' });
+  stream.record(2, { type: 'compaction.started', compactionId: 'c1', durableMessages: 3, estimatedTokens: 200 });
+  stream.record(3, { type: 'compaction.failed', compactionId: 'c1', error: uncertainError });
+  stream.record(4, {
+    type: 'run.status', status: 'failed',
+    error: { ...uncertainError, code: 'CONTEXT_BUDGET_EXCEEDED', details: { ...uncertainError.details, summaryCode: 'provider_network' } },
+  });
+  assert.deepEqual(state().providerWarning, { ...uncertainRun, seq: 4 });
+  assert.equal(state().compactionBanner, null);
+  assert.equal(state().lastRunError, null);
+});
+
+for (const reason of ['cancelled', 'interrupted'] as const) {
+  test(reason + ' runs retain a distinct caution without claiming dispatch or confirmed charges', async () => {
+    await state().selectSession('A');
+    const stream = sources.at(-1)!;
+    stream.record(1, { type: 'run.status', status: 'running' });
+    stream.record(2, { type: 'run.status', status: reason, error: null });
+    const warning = { ...uncertainRun, reason };
+    assert.deepEqual(state().providerWarning, warning);
+    overrides.set('GET /api/sessions/A', () => json({ ...snapshot('A', 2), providerWarning: warning }));
+    await state().selectSession('A');
+    assert.deepEqual(state().providerWarning, warning);
+  });
+}
+
 test('a late questions list cannot restore an answered question', async () => {
   await state().selectSession('A');
   stopSync = state().startGlobalSync();

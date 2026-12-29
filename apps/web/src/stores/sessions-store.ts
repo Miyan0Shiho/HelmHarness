@@ -41,6 +41,7 @@ import type {
   PendingQuestionPrompt,
   PermissionMode,
   PermissionRule,
+  ProviderWarning,
   QuestionAnswerItem,
   SessionActivity,
   SessionArtifactRecord,
@@ -92,6 +93,16 @@ function snapshotRunIds({ messages, messageRunIds }: SessionView): readonly (str
     return messages.map(() => null);
   }
   return messageRunIds;
+}
+
+function snapshotWarning(view: SessionView, sessionId: string): ProviderWarning | null {
+  const warning = view.providerWarning;
+  if (!warning || view.session.sessionId !== sessionId || view.activity.kind !== 'idle'
+    || !Number.isSafeInteger(warning.seq) || warning.seq < 1 || warning.seq > view.lastSeq) return null;
+  const { runId, compactionId, seq, reason } = warning;
+  if (!(typeof runId === 'string' && runId.length && compactionId === null)
+    && !(typeof compactionId === 'string' && compactionId.length && runId === null)) return null;
+  return { runId, compactionId, seq, ...(reason === 'interrupted' || reason === 'cancelled' ? { reason } : {}) };
 }
 
 function runningTool(
@@ -182,6 +193,7 @@ interface SessionsState {
   compactionBanner: CompactionBanner | null;
   steerNotice: string | null;
   lastRunError: string | null;
+  providerWarning: ProviderWarning | null;
   workbenchRevision: number;
   attentionBadge: number;
 
@@ -398,6 +410,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           next.messageRunIds = [...prev.messageRunIds, event.runId ?? null];
           next.steerNotice = null;
           next.lastRunError = null;
+          next.providerWarning = null;
           next.liveTools = {};
           break;
         }
@@ -524,6 +537,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           break;
         }
         case 'run.status': {
+          next.providerWarning = null;
           if (event.status === 'running' || event.status === 'awaiting_approval') {
             next.activity = {
               kind: 'run',
@@ -548,14 +562,19 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
             requests.delete('pendingQuestions');
             next.pendingQuestions = [];
             next.workbenchRevision = prev.workbenchRevision + 1;
-            if (event.status === 'failed' && event.error) {
+            if (event.status === 'interrupted' || event.status === 'cancelled') {
+              next.providerWarning = { runId: event.runId, compactionId: null, seq: record.seq, reason: event.status };
+              next.lastRunError = null;
+            } else if (event.status === 'failed' && event.error?.details?.providerOutcome === 'unknown') {
+              next.providerWarning = { runId: event.runId, compactionId: null, seq: record.seq };
+              // Display a fixed caution, never the underlying provider's transport message.
+              next.lastRunError = null;
+            } else if (event.status === 'failed' && event.error) {
               // The transcript renders this warning beside the partial reply, including after reload.
               const last = prev.messages.at(-1);
               const shownInTurn = event.error.code === 'INCOMPLETE_RESPONSE' && last?.role === 'assistant'
                 && last.finishReason === event.finishReason;
               next.lastRunError = shownInTurn ? null : event.error.message;
-            } else if (event.status === 'cancelled') {
-              next.lastRunError = null;
             }
             if (typeof document !== 'undefined' && document.hidden && event.status === 'completed') {
               next.attentionBadge = prev.attentionBadge + 1;
@@ -566,6 +585,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         }
         case 'compaction.started': {
           expectedCompactionId = event.compactionId;
+          // A manual request may skip before starting, without calling the model.
+          next.providerWarning = null;
           next.activeCompactionId = event.compactionId;
           // Preserve active run state if this is an auto_budget compaction mid-run!
           if (prev.activity.kind !== 'run') {
@@ -610,11 +631,16 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           next.activeCompactionId = null;
           if (prev.activity.kind === 'compaction') next.activity = { kind: 'idle' };
           if (expectedCompactionId === null || expectedCompactionId === event.compactionId) {
-            next.compactionBanner = {
-              compactionId: event.compactionId,
-              tone: 'failed',
-              text: `压缩失败：${event.error.message || event.reason}`,
-            };
+            if (event.error.details?.providerOutcome === 'unknown') {
+              next.providerWarning = { runId: event.runId, compactionId: event.compactionId, seq: record.seq };
+              next.compactionBanner = null;
+            } else {
+              next.compactionBanner = {
+                compactionId: event.compactionId,
+                tone: 'failed',
+                text: `压缩失败：${event.error.message || event.reason}`,
+              };
+            }
             expectedCompactionId = null;
           }
           break;
@@ -623,6 +649,9 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           next.activeCompactionId = null;
           if (prev.activity.kind === 'compaction') next.activity = { kind: 'idle' };
           if (expectedCompactionId === null || expectedCompactionId === event.compactionId) {
+            next.providerWarning = {
+              runId: event.runId, compactionId: event.compactionId, seq: record.seq, reason: 'cancelled',
+            };
             next.compactionBanner = {
               compactionId: event.compactionId,
               tone: 'cancelled',
@@ -766,6 +795,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     compactionBanner: null,
     steerNotice: null,
     lastRunError: null,
+    providerWarning: null,
     workbenchRevision: 0,
     attentionBadge: 0,
 
@@ -856,6 +886,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         compactionBanner: null,
         steerNotice: null,
         lastRunError: null,
+        providerWarning: null,
         lastBudget: null,
       });
       if (sessionId === null) return;
@@ -874,6 +905,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           activeSession: view.session,
           messages: [...view.messages],
           messageRunIds: snapshotRunIds(view),
+          providerWarning: snapshotWarning(view, sessionId),
           streamingContent: partial?.content ?? '',
           streamingReasoning: partial?.reasoning ?? '',
           checkpoint: view.checkpoint,
@@ -919,10 +951,13 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           // terminal error banners. Never advance past unconsumed SSE records.
           const cursor = Math.max(prev.lastSeq, pendingDeltaSessionId === id ? pendingDeltaSeq : 0);
           if (view.lastSeq !== cursor || prev.activity !== before.activity || prev.approvals !== before.approvals) return prev;
+          const warning = snapshotWarning(view, id);
           return {
             activeSession: view.session,
             messages: [...view.messages],
             messageRunIds: snapshotRunIds(view),
+            // A response without this optional field cannot invalidate an observed SSE warning.
+            providerWarning: warning && warning.seq > (prev.providerWarning?.seq ?? 0) ? warning : prev.providerWarning,
             checkpoint: view.checkpoint,
             approvals: [...view.approvals],
             activity: view.activity,
@@ -977,7 +1012,6 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const hasAttachments = Boolean(options?.attachments && options.attachments.length > 0);
       if (!trimmed && !hasAttachments) return;
       const effectiveText = trimmed || '请查看并分析我附加的文件/图片。';
-      set({ lastRunError: null, steerNotice: null });
       const current = watchSelection(id);
       const { lastSeq } = get();
       const res = await submitMessage(id, crypto.randomUUID(), effectiveText, options);
@@ -985,6 +1019,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         || (res.run.status !== 'running' && res.run.status !== 'awaiting_approval')) return;
       set(state => ({
         activity: { kind: 'run', run: res.run },
+        ...(!res.duplicate && { lastRunError: null, steerNotice: null, providerWarning: null }),
         sessions: state.sessions.map(s => (s.sessionId === id ? { ...s, updatedAt: Date.now() } : s)),
       }));
     },
