@@ -179,12 +179,14 @@ try {
       await comparison.getByLabel('原件的版本列', { exact: false }).fill('3');
       await compare.click();
       await comparison.getByText(/出现了不同版本/).waitFor();
+      await comparison.getByText(/未检查交接文件/).waitFor();
       await comparison.getByText('第 2 行 · 版本 4').waitFor();
       await comparison.getByText('第 1 行 · 版本 1').waitFor();
       await comparison.getByLabel('交接内容', { exact: true }).click();
       await page.getByRole('menuitemradio', { name: 'delivery.txt' }).click();
       await compare.click();
       await comparison.getByText(/版本标注相同/).waitFor();
+      await comparison.getByText(/仅核对工作区文件/).waitFor();
       await comparison.getByText('J83 version 4', { exact: true }).waitFor();
       writeFileSync(target, '新版');
       await compare.click();

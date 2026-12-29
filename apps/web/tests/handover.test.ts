@@ -31,3 +31,18 @@ test('exact keys include punctuation and exclude prefixes and neighboring IDs', 
   assert.equal(compareHandover('p/RV35 v1', '看p/RV35第 2 版', 'p/RV35').status, 'different');
   for (const bad of [' ', 'a\n', 'x.*', 'A'.repeat(65), 'X+', 'a//x']) assert.equal(isHandoverKey(bad), false);
 });
+
+test('a version beside another ID, inside an ID or path, or in a range is inconclusive', () => {
+  for (const text of ['RV35 待确认，NX99 第4版', 'RV35 待确认，NX99 第1版', 'RV35 保存在 reports/v4',
+    'RV35 v4/5 之间待确认', 'RV35 v4–5', 'RV35 v4 ~ 5', 'RV35 v4 或 5', 'RV35 第 3 到 4 版']) {
+    assert.equal(compareHandover('RV35 第4版', text, 'RV35').status, 'unknown', text);
+  }
+  assert.equal(compareHandover('RV35-v4 待确认', 'RV35-v4 待确认', 'RV35-v4').status, 'unknown');
+  assert.equal(compareHandover('42\t3', '42 第42版', '42', 1).status, 'unknown');
+  assert.equal(compareHandover('未指明编号，第35版', '另一件事，第35版', '35').status, 'unknown');
+  assert.equal(compareHandover('RV35 第4版', 'RV35 第4版\nRV35:v1', 'RV35').status, 'unknown');
+  assert.equal(compareHandover('RV35 第4版', 'RV35 版本4β', 'RV35').status, 'unknown');
+  for (const text of ['ΩRV35 第4版', 'RV35é 第4版', 'RV35\u0301 第4版', 'RV35١ 第4版']) {
+    assert.equal(compareHandover('RV35 第4版', text, 'RV35').target.length, 0, text);
+  }
+});
