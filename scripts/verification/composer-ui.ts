@@ -76,7 +76,7 @@ try {
         return route.abort();
       });
       const url = origin + '/api/sessions/' + a.sessionId;
-      const requests: { path: string; body: { text?: string; attachments?: string[] } }[] = [];
+      const requests: { path: string; body: { requestId: string; text?: string; attachments?: string[] } }[] = [];
       const deletes: string[] = [];
       const httpErrors: number[] = [];
       page.on('response', response => {
@@ -348,6 +348,44 @@ try {
       assert.equal((await app.service.listSessions()).length, 3);
       assert.equal(getId('alpha.txt'), firstId);
       checks.push('explicit-text-only-branch', 'lost-branch-receipt-reload');
+
+      // Lose both the POST response and the first read-only reconciliation.
+      // Reloading and retrying the unedited draft may only read the receipt.
+      await select(a);
+      const beforeLoss = requests.length;
+      const sameText = '再次处理这条任务';
+      await page.route(url + '/messages', async route => {
+        const accepted = await route.fetch();
+        if (!accepted.ok()) return route.fulfill({ response: accepted });
+        return route.abort();
+      }, { times: 1 });
+      await page.route(url + '/messages/*', route => route.abort(), { times: 1 });
+      await composer.fill(sameText);
+      await send.click();
+      await page.locator('[data-composer] [role="alert"]').getByText(/尚未确认/).waitFor();
+      await page.getByText('已接收消息 6', { exact: true }).waitFor();
+      await idle.waitFor();
+      assert.equal(await composer.textContent(), sameText);
+      assert.equal(requests.length, beforeLoss + 1);
+      const firstRequest = requests[beforeLoss]!.body.requestId;
+      assert.ok(firstRequest);
+      await page.reload();
+      await select(a);
+      assert.equal(await composer.textContent(), sameText);
+      const recovered = page.waitForResponse(r => r.url() === url + '/messages/' + firstRequest);
+      await send.click();
+      assert.equal((await recovered).status(), 200);
+      await page.waitForFunction(() => !document.querySelector('[data-composer-input]')?.textContent);
+      assert.equal(requests.length, beforeLoss + 1);
+      assert.equal(prompts.length, 6);
+      // Re-entering the same text after confirmation is a new request.
+      await composer.fill(sameText);
+      await send.click();
+      await page.getByText('已接收消息 7', { exact: true }).waitFor();
+      assert.equal(requests.length, beforeLoss + 2);
+      assert.notEqual(requests[beforeLoss + 1]!.body.requestId, firstRequest);
+      assert.deepEqual(prompts.slice(5), [sameText, sameText]);
+      checks.push('lost-prompt-receipt-reload', 'intentional-new-prompt');
 
       assert.ok(requests.every(r => r.path === '/api/sessions/' + a.sessionId + '/messages'));
       assert.deepEqual(deletes, [url + '/files/' + staleId]);

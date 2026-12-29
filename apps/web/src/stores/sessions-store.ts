@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { useUiStore } from './ui-store.ts';
 import { clearWorkspaceEdits } from './workspace-drafts.ts';
 import { submitRewind } from './rewind-request.ts';
+import { checkBeforeSteering, hasPendingPrompt, submitPrompt } from './prompt-request.ts';
 import {
   cancelSession,
   compactSession,
@@ -25,7 +26,6 @@ import {
   resolveApproval,
   resolveQuestionPrompt,
   steerSession,
-  submitMessage,
   updateSessionPermissions,
 } from '../api/endpoints.ts';
 import { describeError } from '../api/client.ts';
@@ -977,14 +977,20 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const hasAttachments = Boolean(options?.attachments && options.attachments.length > 0);
       if (!trimmed && !hasAttachments) return;
       const effectiveText = trimmed || '请查看并分析我附加的文件/图片。';
-      set({ lastRunError: null, steerNotice: null });
       const current = watchSelection(id);
       const { lastSeq } = get();
-      const res = await submitMessage(id, crypto.randomUUID(), effectiveText, options);
+      const revision = useUiStore.getState().draftRevisionBySession[id];
+      const res = await submitPrompt(id, effectiveText, options, revision, () =>
+        current() && get().activity.kind === 'idle' && get().lastSeq === lastSeq);
+      if (!res) {
+        if (current() && get().lastSeq === lastSeq) set({ steerNotice: '已核对原请求，服务已接收这条消息。' });
+        return;
+      }
       if (!current() || get().lastSeq !== lastSeq || get().activity.kind !== 'idle'
         || (res.run.status !== 'running' && res.run.status !== 'awaiting_approval')) return;
       set(state => ({
         activity: { kind: 'run', run: res.run },
+        ...(!res.duplicate && { lastRunError: null, steerNotice: null }),
         sessions: state.sessions.map(s => (s.sessionId === id ? { ...s, updatedAt: Date.now() } : s)),
       }));
     },
@@ -998,6 +1004,14 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const trimmed = text.trim();
       if (!trimmed) return;
       const current = watchSelection(id);
+      if (hasPendingPrompt(id)) {
+        const revision = useUiStore.getState().draftRevisionBySession[id];
+        if (await checkBeforeSteering(id, trimmed, skills, revision)) {
+          if (current() && state.activity === get().activity) set({ steerNotice: '已核对上一条消息，未重复提交纠正。' });
+          return;
+        }
+        if (!current() || state.activity !== get().activity) throw new Error('运行已变化，请核对后再纠正。');
+      }
       await steerSession(id, state.activity.run.runId, crypto.randomUUID(), trimmed, skills);
       if (!current() || state.lastSeq !== get().lastSeq || state.activity !== get().activity) return;
       set({ steerNotice: '已接收纠正要求，当前步骤完成后立即应用。' });

@@ -431,6 +431,11 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
     if (body.skills?.length && !result.duplicate) bus.publish({ type: 'skills.changed', sessionId, at: Date.now() });
     return result;
   });
+  app.get('/api/sessions/:id/messages/:requestId', async (request, reply) => {
+    const { id: sessionId, requestId } = z.object({ id: Id, requestId: Id }).parse(request.params);
+    reply.header('Cache-Control', 'no-store');
+    return { sessionId, requestId, runId: await service.messageRunId({ sessionId, requestId }) };
+  });
   app.post('/api/sessions/:id/steer', async request => {
     const sessionId = SessionParams.parse(request.params).id;
     const body = Steer.parse(request.body);

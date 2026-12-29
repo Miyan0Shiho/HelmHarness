@@ -71,6 +71,10 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 ### 会话快照与事件续接
 
+普通消息提交后，若本地 HTTP 响应丢失，Web 只自动读取一次 `GET /api/sessions/:id/messages/:requestId`。返回的 `sessionId` 和 `requestId` 必须匹配。非空的 `runId` 表示本地服务已接纳请求，运行结果、工具效果和模型用量仍需另查。`null` 只表示本次查询未找到运行，原请求可能仍在传输。
+
+无法确认时，界面保留草稿。保持原文、技能和附件不变，手动重试会先查原编号。只有查到空记录且当前会话仍可发送时才以同一编号提交。若已切换到运行中的纠正模式，原稿只做核对。重新编辑原文后再输入同一句话、修改技能或附件都会产生新请求。未确认编号与摘要的保留范围同下文分支操作。服务回执见[接纳与分支回归](../apps/server/tests/rewind-idempotency.test.ts)，客户端行为见[会话同步测试](../apps/web/tests/session-sync.test.ts)。
+
 `GET /api/sessions/:id` 在同一次读取中返回 `messages`、与其逐项对齐的 `messageRunIds`、检查点、待审批列表、当前运行和 `lastSeq`。缺少可核对运行的历史行保留原位置，对应 ID 为 `null`。分叉后使用新分支自己的运行 ID。按运行选择恢复点时，不能只靠工具调用 ID 猜测。单独检查会话是否存在或取得工作目录时，服务只读取会话元数据。
 
 游标只表示已持久化的事件位置。仍在运行时，快照可包含 `partialAssistant`，只保留同一运行最后一条正式消息之后、快照游标以内的正文和推理片段。客户端按 `runId` 恢复显示，继续消费游标后的事件，收到正式消息后替换临时前缀。前缀不写回模型历史。见[套接字测试](../apps/server/tests/http.test.ts)与[浏览器断线复测](../scripts/verification/sse-ui.ts)。

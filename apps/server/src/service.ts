@@ -1067,6 +1067,14 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         return { run, duplicate: handle.duplicate };
       }));
     },
+    async messageRunId({ sessionId, requestId }) {
+      // Wait for any already-admitted POST to settle, without constructing
+      // a runtime, loading credentials or changing the session in any way.
+      return locked(sessionId, async () => {
+        await session(sessionId);
+        return store.messageRunId(sessionId, requestId);
+      });
+    },
     async steer(input) {
       return admitted(() => locked(input.sessionId, async () => {
         await session(input.sessionId);

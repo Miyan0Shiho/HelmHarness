@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 import type { RunRecord, SessionView } from '../src/api/types.ts';
 import { useSessionsStore } from '../src/stores/sessions-store.ts';
+import { useUiStore } from '../src/stores/ui-store.ts';
+import { forgetRequest } from '../src/stores/pending-request.ts';
 import { beginRestore, reviewRestore, submitRestore } from '../src/stores/checkpoint-restore.ts';
 
 const state = useSessionsStore.getState;
@@ -47,6 +49,14 @@ const json = (data: unknown) => Response.json(data);
 const overrides = new Map<string, () => Response | Promise<Response>>();
 const requests: string[] = [];
 const payloads = new Map<string, unknown>();
+const promptPath = 'POST /api/sessions/A/messages';
+function postedRun() {
+  const { requestId } = payloads.get(promptPath) as { requestId: string };
+  assert.match(requestId, /^[a-f0-9-]{36}$/);
+  return { ...run, requestId };
+}
+const receiptPath = () => 'GET /api/sessions/A/messages/' + postedRun().requestId;
+const receipt = (runId: string | null) => json({ sessionId: 'A', requestId: postedRun().requestId, runId });
 
 function hold(key: string, onRequest?: () => void) {
   const gate = Promise.withResolvers<Response>();
@@ -56,6 +66,14 @@ function hold(key: string, onRequest?: () => void) {
     return gate.promise;
   });
   return gate.resolve;
+}
+
+async function holdPrompt(text = 'hello') {
+  const sent = Promise.withResolvers<void>();
+  const reply = hold(promptPath, sent.resolve);
+  const pending = state().sendPrompt(text);
+  await Promise.race([sent.promise, pending]);
+  return { pending, reply };
 }
 
 beforeEach(t => {
@@ -93,6 +111,8 @@ afterEach(async () => {
   stopSync?.();
   stopSync = undefined;
   await state().selectSession(null);
+  forgetRequest('helmharness.v2.prompt.A');
+  useUiStore.getState().setDraft('A', '');
   requests.length = sources.length = 0;
   frames.clear();
   overrides.clear();
@@ -234,19 +254,83 @@ test('a slow combined rewind sends the exact prompt boundary and cannot navigate
 
 test('a prompt acknowledgement starts the run when it precedes the event stream', async () => {
   await state().selectSession('A');
-  overrides.set('POST /api/sessions/A/messages', () => json({ run, duplicate: false }));
+  overrides.set(promptPath, () => json({ run: postedRun(), duplicate: false }));
   await state().sendPrompt('hello');
-  assert.deepEqual(state().activity, { kind: 'run', run });
+  assert.deepEqual(state().activity, { kind: 'run', run: postedRun() });
 });
+
+test('a lost POST response is reconciled by a read without sending another prompt', async () => {
+  await state().selectSession('A');
+  overrides.set(promptPath, () => {
+    overrides.set(receiptPath(), () => receipt(run.runId));
+    throw new Error('offline');
+  });
+  await state().sendPrompt('accepted');
+  assert.match(state().steerNotice ?? '', /已核对/);
+  assert.deepEqual(requests.filter(p => p.includes('/messages')), [promptPath, receiptPath()]);
+  assert.equal(state().activity.kind, 'idle');
+});
+
+test('only an explicit retry can repeat a POST and it keeps the original id and exact options', async () => {
+  await state().selectSession('A');
+  const options = { attachments: ['file-a'], skills: ['alpha'] };
+  overrides.set(promptPath, () => {
+    overrides.set(receiptPath(), () => receipt(null));
+    throw new Error('lost before acceptance');
+  });
+  await assert.rejects(state().sendPrompt('same draft', options), /尚未确认/);
+  const original = payloads.get(promptPath);
+  assert.deepEqual(requests.filter(p => p.includes('/messages')), [promptPath, receiptPath()]);
+  overrides.set(promptPath, () => json({ run: postedRun(), duplicate: false }));
+  await state().sendPrompt('same draft', options);
+  assert.deepEqual(payloads.get(promptPath), original);
+  assert.deepEqual(requests.filter(p => p.includes('/messages')), [promptPath, receiptPath(), receiptPath(), promptPath]);
+});
+
+test('a pending prompt cannot silently turn into steering, even if the server returned the wrong receipt', async () => {
+  await state().selectSession('A');
+  overrides.set(promptPath, () => {
+    overrides.set(receiptPath(), () => json({ sessionId: 'B', requestId: postedRun().requestId, runId: 'foreign' }));
+    return json({ run: { ...postedRun(), sessionId: 'B' }, duplicate: false });
+  });
+  await assert.rejects(state().sendPrompt('same draft'), /尚未确认/);
+  sources.at(-1)!.record(1, { type: 'run.status', status: 'running' });
+  overrides.set(receiptPath(), () => receipt(null));
+  await assert.rejects(state().sendSteer('same draft'), /未作为纠正/);
+  overrides.set(receiptPath(), () => receipt(run.runId));
+  await state().sendSteer('same draft');
+  assert.match(state().steerNotice ?? '', /未重复提交/);
+  assert.equal(requests.filter(p => p.endsWith('/steer')).length, 0);
+  assert.equal(requests.filter(p => p === promptPath).length, 1);
+});
+
+for (const change of ['retype', 'skills', 'attachments'] as const) {
+  test('a new prompt intent has its own request id after changing ' + change, async () => {
+    await state().selectSession('A');
+    const ui = useUiStore.getState;
+    ui().setDraft('A', 'same text');
+    overrides.set(promptPath, () => { throw new Error('offline'); });
+    await assert.rejects(state().sendPrompt('same text'), /尚未确认/);
+    const first = postedRun().requestId;
+    if (change === 'retype') {
+      ui().setDraft('A', 'other text');
+      ui().setDraft('A', 'same text');
+    }
+    overrides.set(promptPath, () => json({ run: postedRun(), duplicate: false }));
+    await state().sendPrompt('same text', change === 'skills' ? { skills: ['alpha'] }
+      : change === 'attachments' ? { attachments: ['file-b'] } : {});
+    assert.notEqual(postedRun().requestId, first);
+    assert.equal(requests.filter(p => p === promptPath).length, 2);
+  });
+}
 
 test('a delayed prompt acknowledgement cannot revive a finished run', async () => {
   await state().selectSession('A');
-  const reply = hold('POST /api/sessions/A/messages');
-  const pending = state().sendPrompt('hello');
+  const { reply, pending } = await holdPrompt();
   const stream = sources.at(-1)!;
   stream.record(1, { type: 'run.status', status: 'running' });
   stream.record(2, { type: 'run.status', status: 'completed' });
-  reply(json({ run, duplicate: false }));
+  reply(json({ run: postedRun(), duplicate: false }));
   await pending;
   assert.equal(state().activity.kind, 'idle');
   assert.equal(state().lastSeq, 2);
@@ -254,12 +338,11 @@ test('a delayed prompt acknowledgement cannot revive a finished run', async () =
 
 test('a delayed prompt cannot demote a pending approval back to running', async () => {
   await state().selectSession('A');
-  const reply = hold('POST /api/sessions/A/messages');
-  const pending = state().sendPrompt('hello');
+  const { reply, pending } = await holdPrompt();
   const stream = sources.at(-1)!;
   stream.record(1, { type: 'run.status', status: 'running' });
   stream.record(2, { type: 'approval.requested', approvalId: 'approve', toolCallId: 'tool', toolName: 'write_file' });
-  reply(json({ run, duplicate: false }));
+  reply(json({ run: postedRun(), duplicate: false }));
   await pending;
   const activity = state().activity;
   assert.equal(activity.kind, 'run');
@@ -270,11 +353,10 @@ test('a delayed prompt cannot demote a pending approval back to running', async 
 for (const returnToA of [false, true]) {
   test('a delayed prompt cannot change the selection after A → B' + (returnToA ? ' → A' : ''), async () => {
     await state().selectSession('A');
-    const reply = hold('POST /api/sessions/A/messages');
-    const pending = state().sendPrompt('hello');
+    const { reply, pending } = await holdPrompt();
     await state().selectSession('B');
     if (returnToA) await state().selectSession('A');
-    reply(json({ run, duplicate: false }));
+    reply(json({ run: postedRun(), duplicate: false }));
     await pending;
     assert.equal(state().activeSessionId, returnToA ? 'A' : 'B');
     assert.equal(state().activity.kind, 'idle');

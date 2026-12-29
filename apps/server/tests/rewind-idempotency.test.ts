@@ -60,8 +60,37 @@ async function fixture(t: TestContext) {
     post: (payload: Record<string, unknown>) => active.app.inject({
       method: 'POST', url: '/api/sessions/' + sessionId + '/rewind', payload,
     }),
+    receipt: (source: string, requestId: string) => active.app.inject({
+      method: 'GET', url: '/api/sessions/' + source + '/messages/' + encodeURIComponent(requestId),
+    }),
   };
 }
+
+test('message receipt lookup is read-only, scoped to the owning session and survives restart', async t => {
+  const f = await fixture(t);
+  const requestId = 'same';
+  const source = f.sessionId;
+  const { session: child } = await f.service.rewindSession({ sessionId: source, requestId, messageCount: 0 });
+  const first = await f.service.submit({ sessionId: source, requestId, text: 'private fixture' });
+  await idle(f.service, source);
+  const before = await f.service.events({ sessionId: source });
+  await f.restart();
+  const found = await f.receipt(source, requestId);
+  assert.equal(found.statusCode, 200);
+  assert.equal(found.headers['cache-control'], 'no-store');
+  assert.deepEqual(found.json(), { sessionId: source, requestId, runId: first.run.runId });
+  const missing = await f.receipt(child.sessionId, requestId);
+  assert.deepEqual(missing.json(), { sessionId: child.sessionId, requestId, runId: null });
+  assert.equal((await f.receipt('missing', requestId)).statusCode, 404);
+  assert.deepEqual(await f.service.events({ sessionId: source }), before);
+  assert.equal(f.calls, 1);
+  const second = await f.service.submit({ sessionId: child.sessionId, requestId, text: 'other' });
+  await idle(f.service, child.sessionId);
+  assert.notEqual(first.run.runId, second.run.runId);
+  assert.equal((await f.receipt(child.sessionId, requestId)).json().runId, second.run.runId);
+  assert.equal((await f.receipt(source, requestId)).json().runId, first.run.runId);
+  assert.equal(f.calls, 2);
+});
 
 test('concurrent rewind retries share one branch and run, including after a lost response and restart', async t => {
   const f = await fixture(t);

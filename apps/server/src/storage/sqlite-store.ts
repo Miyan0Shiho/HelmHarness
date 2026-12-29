@@ -957,6 +957,14 @@ export class SqliteStore implements Store {
     });
   }
 
+  /** Read the durable admission identity without reserving a run or loading history. */
+  messageRunId(sessionId: string, requestId: string): string | null {
+    this.#assertOpen();
+    return this.#db.prepare<[string, string], { run_id: string }>(
+      'SELECT run_id FROM runs WHERE session_id = ? AND request_id = ?',
+    ).get(parseInput(IdSchema, 'message.sessionId', sessionId), parseInput(IdSchema, 'message.requestId', requestId))?.run_id ?? null;
+  }
+
   async getRun(runId: string): Promise<RunRecord | null> {
     const id = parseInput(IdSchema, 'getRun', runId);
     this.#assertOpen();
