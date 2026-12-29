@@ -119,13 +119,26 @@ try {
             await page.locator('[data-approval-deny]').click();
           } else {
             if (mode === 'session') assert.match(await confirm.innerText(), /本会话规则/);
+            if (mode === 'changed') {
+              // Another edit while the first warning is visible must invalidate
+              // its confirmation, leave the tool pending and explain the retry.
+              writeFileSync(join(workspace, path), 'J83 第 11 版\n');
+              await confirm.click();
+              await dialog.getByText(/上次确认已失效/).waitFor();
+              assert.equal(submissions.length, start + 2);
+              assert.match(submissions.at(-1)!.evidenceReview!, /^[a-f0-9-]{36}$/);
+              assert.equal(existsSync(target), false);
+              assert.equal((await app.service.getSession({ sessionId })).approvals.length, 1);
+              assert.equal(calls - callsBefore, 2);
+            }
             await confirm.click();
           }
         }
         await pending.waitFor({ state: 'detached' });
         await page.locator('[data-composer-mode="prompt"]').waitFor();
         assert.equal(calls - callsBefore, 3);
-        assert.equal(submissions.length, start + (conflict ? 2 : 1));
+        assert.equal(submissions.length, start + (mode === 'changed' ? 3 : conflict ? 2 : 1));
+        if (mode === 'changed') assert.notEqual(submissions.at(-1)?.evidenceReview, submissions.at(-2)?.evidenceReview);
         assert.equal(submissions[start]!.evidenceReview, 'check');
         if (mode === 'revoked') {
           assert.equal(submissions.at(-1)?.decision, 'deny');

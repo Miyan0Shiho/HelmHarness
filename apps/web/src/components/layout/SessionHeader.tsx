@@ -56,11 +56,27 @@ function GoalPopover({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [budgetInput, setBudgetInput] = useState(String(goalView.goal?.maxRounds ?? 20));
+  // Keep the version from the first edit, even if another tab updates the
+  // header while the user is typing. Only a fresh edit can use that version.
+  const [draft, setDraft] = useState<{ revision: number; value: string } | null>(null);
   const goal = goalView.goal;
   if (!goal) return null;
 
   const { label, tone, terminal, primaryAction } = describeGoal(goal, goalView.driver?.armed === true);
+  const expired = draft !== null && draft.revision !== goal.revision;
+  const noRounds = !terminal && primaryAction === null && goal.roundsUsed >= goal.maxRounds;
+
+  const failed = async (err: unknown, operation: 'resume' | 'budget' | 'stop' | 'pause' | 'cancel') => {
+    if (err instanceof ApiError && err.code === 'GOAL_REVISION_CONFLICT') {
+      setError(operation === 'budget'
+        ? '目标已变化，未修改轮次上限。请核对最新状态后重新填写。'
+        : '目标已变化，本次未继续执行。请核对最新目标、进度和受阻原因后再决定。');
+      await onRefresh();
+    } else if (err instanceof ApiError && err.code === 'GOAL_STORE_FAILURE') {
+      setError('无法确认目标状态已保存。请先核对运行记录和最新状态，再决定是否重试。');
+      await onRefresh();
+    } else { setError(describeError(err)); }
+  };
 
   const act = async (action: 'resume' | 'pause' | 'stop' | 'cancel') => {
     setBusy(true); setError(null);
@@ -73,30 +89,28 @@ function GoalPopover({
         await controlGoal(sessionId, { action, goalId: goal.goalId });
       }
       await onRefresh();
-    } catch (err) {
-      if (action === 'resume' && err instanceof ApiError && err.code === 'GOAL_REVISION_CONFLICT') {
-        setError('目标已变化，本次未继续执行。请核对最新目标、进度和受阻原因后再决定。');
-        await onRefresh();
-      } else { setError(describeError(err)); }
-    } finally { setBusy(false); }
+    } catch (err) { await failed(err, action); }
+    finally { setBusy(false); }
   };
 
   const updateBudget = async () => {
-    const num = Number(budgetInput);
+    if (!draft || expired || busy) return;
+    const num = Number(draft.value);
     if (!Number.isInteger(num) || num < 1 || num > 1000) {
       setError('轮次上限需为 1–1000 的整数。');
       return;
     }
     setBusy(true); setError(null);
     try {
-      await controlGoal(sessionId, { action: 'budget', goalId: goal.goalId, expectedRevision: goal.revision, maxRounds: num });
+      await controlGoal(sessionId, { action: 'budget', goalId: goal.goalId, expectedRevision: draft.revision, maxRounds: num });
+      setDraft(null);
       await onRefresh();
-    } catch (err) { setError(describeError(err)); }
+    } catch (err) { await failed(err, 'budget'); }
     finally { setBusy(false); }
   };
 
   return (
-    <Popover.Root onOpenChange={open => { if (open) { setError(null); setBudgetInput(String(goal.maxRounds)); void onRefresh(); } }}>
+    <Popover.Root onOpenChange={open => { if (open) { setError(null); setDraft(null); void onRefresh(); } }}>
       <Popover.Trigger asChild>
         <button
           type="button"
@@ -157,6 +171,14 @@ function GoalPopover({
 
           {!terminal && (
             <div className="space-y-2.5 pt-2.5 border-t border-[var(--hh-border)]">
+              {(goal.status === 'blocked' || noRounds) && (
+                <p className="m-0 text-[12px] leading-relaxed text-[var(--hh-text-secondary)]">
+                  {goal.status === 'blocked' && '恢复前请核对上次运行的文件变化和服务商用量。'}
+                  {noRounds && (goal.roundsUsed >= 1000
+                    ? '已达到单个目标的轮次上限，无法继续自动执行。'
+                    : '可用轮次已用完。如需继续，请先提高上限，再点击「继续执行」。')}
+                </p>
+              )}
               <div className="flex items-center gap-1.5 flex-wrap">
                 {primaryAction === 'resume' && (
                   <Button size="xs" variant="primary" disabled={busy} onClick={() => { void act('resume'); }}>
@@ -178,16 +200,29 @@ function GoalPopover({
               <div className="flex items-center gap-1.5">
                 <Input
                   type="number"
+                  aria-label="目标轮次上限"
                   min={1}
                   max={1000}
-                  value={budgetInput}
-                  onChange={e => setBudgetInput(e.target.value)}
+                  disabled={busy || expired}
+                  value={draft?.value ?? String(goal.maxRounds)}
+                  onChange={e => {
+                    const value = e.target.value;
+                    setDraft(prev => ({ revision: prev?.revision ?? goal.revision, value }));
+                  }}
                   className="h-7 text-[12px] w-20 tabular-nums"
                 />
-                <Button size="xs" variant="ghost" disabled={busy} onClick={() => { void updateBudget(); }}>
+                <Button size="xs" variant="ghost" disabled={busy || expired || !draft} onClick={() => { void updateBudget(); }}>
                   调整轮次上限
                 </Button>
               </div>
+              {expired && (
+                <div role="status" className="space-y-1 text-[12px] leading-relaxed text-[var(--hh-warn)]">
+                  <p className="m-0">目标已变化，当前上限为 {goal.maxRounds} 轮。请核对后重新填写。</p>
+                  <Button size="xs" variant="outline" disabled={busy} onClick={() => { setDraft(null); setError(null); }}>
+                    使用最新上限
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </Popover.Content>
