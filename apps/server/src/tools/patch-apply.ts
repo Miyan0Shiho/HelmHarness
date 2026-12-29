@@ -18,6 +18,7 @@ export interface PatchPlan {
   /** Digest of the pre-approval content, or null for a file the patch creates. */
   readonly digest: string | null;
   readonly mode: number | null;
+  readonly size: number;
 }
 
 interface HeaderSide {
@@ -45,6 +46,7 @@ function parseHeaderPath(header: string, expectedPrefix: 'a' | 'b'): HeaderSide 
   if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
     invalid('path segments must be plain names: ' + rel);
   }
+  if (segments.some(segment => segment.toLowerCase() === '.git')) invalid('Git metadata is not a patch target.');
   return { rel };
 }
 
@@ -84,7 +86,7 @@ function planOne(
   if (operation === 'delete' && !exists) invalid('cannot delete a missing file: ' + rel);
   if (operation === 'update' && !exists) invalid('cannot update a missing file: ' + rel);
   if (!exists) {
-    return { rel, operation, canonical, digest: null, mode: null };
+    return { rel, operation, canonical, digest: null, mode: null, size: 0 };
   }
   let snapshot: FileSnapshot;
   try {
@@ -93,7 +95,7 @@ function planOne(
     invalid('cannot read ' + rel + ': ' + (error instanceof Error ? error.message : String(error)));
   }
   if (snapshot.content.includes(0)) invalid('binary file: ' + rel);
-  return { rel, operation, canonical, digest: snapshot.digest, mode: snapshot.mode };
+  return { rel, operation, canonical, digest: snapshot.digest, mode: snapshot.mode, size: snapshot.size };
 }
 
 /** Parse the standard unified-diff file headers and snapshot every target. */
@@ -102,10 +104,22 @@ export function planPatch(
   guard: PathGuard,
   maxFileBytes: number,
 ): PatchPlan[] {
+  const keys = new Set<string>();
+  return patchTargets(patch).map(({ rel, operation }) => {
+    const plan = planOne(guard, rel, operation, maxFileBytes);
+    const key = process.platform === 'win32' || process.platform === 'darwin' ? plan.canonical.toLowerCase() : plan.canonical;
+    if (keys.has(key)) invalid('the patch repeats an existing file target: ' + rel);
+    keys.add(key);
+    return plan;
+  });
+}
+
+/** Keep hunk accounting shared with checkpoint fallback for non-local tools. */
+export function patchTargets(patch: string): Pick<PatchPlan, 'rel' | 'operation'>[] {
   if (patch.length === 0) invalid('empty patch.');
   if (patch.includes('\0')) invalid('NUL byte in patch text.');
   const lines = patch.split(/\r?\n/u);
-  const plans = new Map<string, PatchPlan>();
+  const plans = new Map<string, Pick<PatchPlan, 'rel' | 'operation'>>();
   let oldLeft = 0;
   let newLeft = 0;
   let inHunk = false;
@@ -138,6 +152,7 @@ export function planPatch(
       if (mode !== null && (mode[1] === '120000' || mode[1] === '160000')) {
         invalid('symlink and submodule modes are not supported.');
       }
+      if (/^(?:old|new) mode /u.test(line)) invalid('changing file permissions via patch is not supported.');
       continue;
     }
     if (line.startsWith('@@')) {
@@ -169,7 +184,7 @@ export function planPatch(
         rel = oldSide.rel;
       }
       if (plans.has(rel)) invalid('the patch touches the same path twice: ' + rel);
-      plans.set(rel, planOne(guard, rel, operation, maxFileBytes));
+      plans.set(rel, { rel, operation });
       continue;
     }
     if (line.startsWith('diff --git ') || line.startsWith('index ') || line === '') continue;
