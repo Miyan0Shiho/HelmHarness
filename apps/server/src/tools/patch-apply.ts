@@ -19,7 +19,10 @@ export interface PatchPlan {
   readonly digest: string | null;
   readonly mode: number | null;
   readonly size: number;
+  readonly emptyOnly?: true;
 }
+
+type PatchTarget = Pick<PatchPlan, 'rel' | 'operation' | 'emptyOnly'>;
 
 interface HeaderSide {
   readonly rel: string | null;
@@ -105,24 +108,48 @@ export function planPatch(
   maxFileBytes: number,
 ): PatchPlan[] {
   const keys = new Set<string>();
-  return patchTargets(patch).map(({ rel, operation }) => {
+  return patchTargets(patch).map(({ rel, operation, emptyOnly }) => {
     const plan = planOne(guard, rel, operation, maxFileBytes);
+    if (emptyOnly && plan.size !== 0) invalid('header-only deletion requires an empty file: ' + rel);
     const key = process.platform === 'win32' || process.platform === 'darwin' ? plan.canonical.toLowerCase() : plan.canonical;
     if (keys.has(key)) invalid('the patch repeats an existing file target: ' + rel);
     keys.add(key);
-    return plan;
+    return emptyOnly ? { ...plan, emptyOnly } : plan;
   });
 }
 
 /** Keep hunk accounting shared with checkpoint fallback for non-local tools. */
-export function patchTargets(patch: string): Pick<PatchPlan, 'rel' | 'operation'>[] {
+export function patchTargets(patch: string): PatchTarget[] {
   if (patch.length === 0) invalid('empty patch.');
   if (patch.includes('\0')) invalid('NUL byte in patch text.');
   const lines = patch.split(/\r?\n/u);
-  const plans = new Map<string, Pick<PatchPlan, 'rel' | 'operation'>>();
+  const plans = new Map<string, PatchTarget>();
   let oldLeft = 0;
   let newLeft = 0;
   let inHunk = false;
+  let gitHeader: string | null = null;
+  let emptyOperation: 'add' | 'delete' | null = null;
+
+  function add(target: PatchTarget): void {
+    if (plans.has(target.rel)) invalid('the patch touches the same path twice: ' + target.rel);
+    plans.set(target.rel, target);
+  }
+
+  // Git writes no ---/+++ pair for empty additions or deletions. An
+  // unaccounted section could otherwise be applied only to the staged copy.
+  function finishHeader(): void {
+    if (gitHeader === null) return;
+    // The two unquoted paths must be identical after their prefixes, so
+    // their separator is unambiguous even when the name contains spaces.
+    const paths = gitHeader.slice('diff --git '.length);
+    const middle = (paths.length - 1) / 2;
+    if (!emptyOperation || paths[middle] !== ' ' || paths.includes('\t') || paths !== paths.trimEnd()) {
+      invalid('missing file headers or ambiguous empty-file path.');
+    }
+    const { rel } = parseHeaderPath(paths.slice(0, middle), 'a');
+    if (rel === null || paths.slice(middle + 1) !== 'b/' + rel) invalid('unsupported empty-file rename.');
+    add({ rel, operation: emptyOperation, emptyOnly: true });
+  }
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? '';
@@ -143,6 +170,12 @@ export function patchTargets(patch: string): Pick<PatchPlan, 'rel' | 'operation'
       continue;
     }
 
+    if (line.startsWith('diff --git ')) {
+      finishHeader();
+      gitHeader = line;
+      emptyOperation = null;
+      continue;
+    }
     if (line.startsWith('GIT binary patch') || line.startsWith('Binary files ')) {
       invalid('binary patches are not supported.');
     }
@@ -153,9 +186,14 @@ export function patchTargets(patch: string): Pick<PatchPlan, 'rel' | 'operation'
         invalid('symlink and submodule modes are not supported.');
       }
       if (/^(?:old|new) mode /u.test(line)) invalid('changing file permissions via patch is not supported.');
+      if (gitHeader !== null) {
+        if (emptyOperation !== null) invalid('the patch declares multiple operations on one file.');
+        emptyOperation = line.startsWith('new file mode ') ? 'add' : 'delete';
+      }
       continue;
     }
     if (line.startsWith('@@')) {
+      if (gitHeader !== null) invalid('a nonempty Git section must have --- and +++ headers.');
       const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u.exec(line);
       if (match === null) invalid('malformed hunk header: ' + line);
       oldLeft = match[2] === undefined ? 1 : Number(match[2]);
@@ -164,6 +202,7 @@ export function patchTargets(patch: string): Pick<PatchPlan, 'rel' | 'operation'
       continue;
     }
     if (line.startsWith('--- ')) {
+      gitHeader = null;
       const next = lines[index + 1];
       if (next === undefined || !next.startsWith('+++ ')) invalid('a --- header must be followed by a +++ header.');
       const oldSide = parseHeaderPath(line.slice(4), 'a');
@@ -183,16 +222,16 @@ export function patchTargets(patch: string): Pick<PatchPlan, 'rel' | 'operation'
         operation = 'update';
         rel = oldSide.rel;
       }
-      if (plans.has(rel)) invalid('the patch touches the same path twice: ' + rel);
-      plans.set(rel, { rel, operation });
+      add({ rel, operation });
       continue;
     }
-    if (line.startsWith('diff --git ') || line.startsWith('index ') || line === '') continue;
+    if (line.startsWith('index ') || line === '') continue;
     if (line.startsWith('+++ ')) invalid('a +++ header was not preceded by a --- header.');
     invalid('unrecognised patch line: ' + line.slice(0, 80));
   }
 
   if (inHunk) invalid('the patch ends inside a hunk.');
+  finishHeader();
   if (plans.size === 0) invalid('the patch does not contain any file changes.');
   return [...plans.values()];
 }

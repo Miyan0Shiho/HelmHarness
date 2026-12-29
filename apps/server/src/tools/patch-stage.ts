@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync,
+  chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -78,12 +78,29 @@ export function stagePatch(guard: PathGuard, plans: readonly PatchPlan[], tempDi
   }
 }
 
+function verifyOutputs(workspace: string, plans: readonly PatchPlan[]): void {
+  const expected = new Set(plans.filter(plan => plan.operation !== 'delete').map(plan => join(workspace, plan.rel)));
+  const dirs = [workspace];
+  while (dirs.length) {
+    const dir = dirs.pop()!;
+    for (const item of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, item.name);
+      if (item.isDirectory()) dirs.push(path);
+      else if (!item.isFile() || !expected.delete(path)) {
+        throw new Error('Git produced files outside the approved patch plan.');
+      }
+    }
+  }
+  if (expected.size) throw new Error('Git did not produce all the files in the approved patch plan.');
+}
+
 /** Validate every output and original before publishing the first file.
  * Revalidate again per file, and keep receipts even on a later failure. */
 export function publishPatch(
   guard: PathGuard, stage: PatchStage, plans: readonly PatchPlan[],
   mutation: WorkspaceMutation, maxFileBytes: number,
 ): void {
+  verifyOutputs(stage.workspace, plans);
   const outputs = plans.map(plan => {
     const path = join(stage.workspace, plan.rel);
     if (plan.operation === 'delete') {
@@ -91,7 +108,7 @@ export function publishPatch(
       return { plan, output: null };
     }
     if (realpathSync(path) !== path) throw new Error('Patch output is an alias: ' + plan.rel + '.');
-    return { plan, output: readFileSnapshot(path, maxFileBytes) };
+    return { plan, output: readFileSnapshot(path, plan.emptyOnly ? 0 : maxFileBytes) };
   });
   for (const plan of plans) current(guard, plan);
   for (const { plan, output } of outputs) {

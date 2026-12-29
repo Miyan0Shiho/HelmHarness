@@ -49,7 +49,32 @@ test('a plain unified diff restores every update, deletion and addition across r
   assert.equal(existsSync(created), false);
 });
 
-test('failed git validation cannot claim a file saved by another writer while git runs', async t => {
+test('mixed Git patches include header-only empty file additions and deletions in restart recovery', async t => {
+  const { reopen, cwd, sessionId, tools, prepare, stages } = fixture(t);
+  const existing = join(cwd, 'a.txt'), created = join(cwd, 'empty.txt'), removed = join(cwd, 'old.txt');
+  writeFileSync(existing, 'one\n');
+  writeFileSync(removed, '');
+  const prepared = await prepare([
+    'diff --git a/a.txt b/a.txt', '--- a/a.txt', '+++ b/a.txt', '@@ -1 +1 @@', '-one', '+ONE',
+    'diff --git a/empty.txt b/empty.txt', 'new file mode 100644', 'index 0000000..e69de29',
+    'diff --git a/old.txt b/old.txt', 'deleted file mode 100644', 'index e69de29..0000000', '',
+  ].join('\n'));
+  const result = await tools.execute(prepared, context('p'));
+  assert.equal(result.isError, false, result.content);
+  assert.match(result.content, /added empty\.txt, deleted old\.txt/);
+  assert.equal(readFileSync(existing, 'utf8'), 'ONE\n');
+  assert.equal(readFileSync(created).length, 0);
+  assert.equal(existsSync(removed), false);
+  const manager = reopen();
+  const stage = stages()[0]!;
+  assert.deepEqual(stage.files.map(f => f.relPath).sort(), ['a.txt', 'empty.txt', 'old.txt']);
+  manager.restore({ sessionId, cwd, checkpointId: stage.checkpointId, scope: 'stage', expectedFiles: stage.files });
+  assert.equal(readFileSync(existing, 'utf8'), 'one\n');
+  assert.equal(existsSync(created), false);
+  assert.equal(readFileSync(removed).length, 0);
+});
+
+test('a concurrent user creation during Git validation is neither overwritten nor checkpointed', async t => {
   const { cwd, tools, prepare, stages } = fixture(t);
   const target = join(cwd, 'new.txt');
   const pending = tools.execute(await prepare('--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+agent\n'), context('p'));
