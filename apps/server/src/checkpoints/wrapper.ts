@@ -155,11 +155,20 @@ export function wrapToolsWithCheckpoints(
         throw error;
       }
       const workspaceRelPath = checkpoint(result.isError ? null : nonRecoverableSummary(tool, prepared.input));
+      if (workspaceRelPath === undefined || result.isError !== false) return result;
       // A later edit in the same stage replaces the checkpoint's call ID.
       // Preserve the original text and carry the confirmed spelling with this receipt.
-      if ((tool === 'write_file' || tool === 'edit') && result.isError === false && result.structuredContent === undefined
-          && workspaceRelPath !== undefined && isRecord(prepared.input) && prepared.input['path'] !== workspaceRelPath) {
+      const metadata = result.structuredContent;
+      if ((tool === 'write_file' || tool === 'edit') && metadata === undefined
+          && isRecord(prepared.input) && prepared.input['path'] !== workspaceRelPath) {
         return { ...result, structuredContent: { workspaceRelPath } };
+      }
+      // The artifact names the registered download. Keep its metadata and
+      // worker result intact, even when the checkpoint has a different key.
+      if ((tool === 'doc_generate' || tool === 'doc_edit' || tool === 'latex_compile')
+          && isRecord(metadata) && isRecord(metadata['artifact'])
+          && metadata['artifact']['workspaceRelPath'] !== workspaceRelPath) {
+        return { ...result, structuredContent: { ...metadata, workspaceRelPath } };
       }
       return result;
     },

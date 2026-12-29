@@ -136,6 +136,24 @@ test('a confirmed publication keeps the same source after a later call replaces 
     [['Report.pdf', '有变更记录'], ['report.pdf', '有变更记录']]);
 });
 
+test('document receipts prefer the committed name, keeping older artifact spellings and distinct files intact', () => {
+  for (const name of ['doc_generate', 'doc_edit', 'latex_compile']) {
+    const artifact = { workspaceRelPath: 'ledger.pdf' };
+    const write = (metadata: unknown) => receipt('raw', false, 'doc', metadata);
+    const published = write({ artifact, workspaceRelPath: 'Ledger.pdf' });
+    assert.equal(receiptFilePath(name, published), 'Ledger.pdf');
+    assert.equal(receiptFilePath(name, write({ artifact })), 'ledger.pdf');
+    assert.equal(receiptFilePath(name, write({ artifact, workspaceRelPath: '../unsafe' })), undefined);
+    assert.equal(receiptFilePath(name, { ...published, isError: true }), undefined);
+    const data = input([
+      ask(proposal(name, 'doc')), published, ask(proposal('write_file')), receipt('Wrote 1 bytes to LEDGER.pdf'),
+    ], { checkpoints: [stage('r', 'write_file', 'Ledger.pdf')] });
+    assert.deepEqual(files(extractSources(data)), [['Ledger.pdf', '有变更记录']]);
+    const distinct = { ...data, checkpoints: [stage('r', 'write_file', 'Ledger.pdf', 'ledger.pdf')] };
+    assert.deepEqual(files(extractSources(distinct)), [['Ledger.pdf', '有变更记录'], ['ledger.pdf', '有变更记录']]);
+  }
+});
+
 test('invalid, rejected and unrelated receipts never promote a published name to a successful file', () => {
   for (const workspaceRelPath of ['../outside', 'C:/private', '', null]) {
     const write = receipt('Wrote 5 bytes to proposed.txt', false, 'x', { workspaceRelPath });

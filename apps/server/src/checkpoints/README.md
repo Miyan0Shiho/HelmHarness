@@ -42,6 +42,6 @@ Git 在受保护的临时目录中处理补丁。只复制计划中的文件，�
 
 直接写文件的工具按磁盘上的实际拼写记录路径。再次编辑或删除后重建时，只有文件系统证实不同大小写的名称指向同一个目录项，才沿用会话已有的路径。授权检查和回执原文沿用工具确认的目标。旧记录中已经存在多个大小写冲突的条目时，系统保留原记录，恢复前需核对冲突。
 
-本地 `write_file` 和 `edit` 确认发布单个文件后，若准备参数中的路径与检查点管理器识别的路径不同，成功回执用 `structuredContent.workspaceRelPath` 补充后者。即使同一阶段的后续编辑覆盖检查点中的工具编号，早先的回执仍保留当时确认的路径。内容相同的写入可以有路径回执，仍然不会新增变更记录。
+本地 `write_file` 和 `edit` 确认发布单个文件后，若准备参数中的路径与检查点管理器识别的路径不同，成功回执用 `structuredContent.workspaceRelPath` 补充后者。`doc_generate`、`doc_edit` 和 `latex_compile` 的制品路径拼写不同时也用该字段，保留回执原文、制品登记和文档处理结果。只有文件检查点事务成功提交后才会补充路径。即使同一阶段的后续编辑覆盖检查点中的工具编号，早先的回执仍保留当时确认的路径。内容相同的写入可以有路径回执，仍然不会新增变更记录。
 
 在 Windows 上运行 `node --test --test-concurrency=1 apps/server/tests/checkpoint-permissions.test.ts apps/server/tests/checkpoint-names.test.ts`，检查回退前后的实际文件权限、重开后的恢复范围和外部保存冲突。

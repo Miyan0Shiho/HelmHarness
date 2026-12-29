@@ -9,9 +9,11 @@ export const FILE_READ_TOOLS = new Set([
   'lsp_diagnostics', 'lsp_document_symbols',
 ]);
 
+const DOCUMENT_WRITE_TOOLS = new Set(['doc_edit', 'doc_generate', 'latex_compile']);
+
 export const FILE_WRITE_TOOLS = new Set([
   'write_file', 'edit', 'edit_file', 'apply_patch', 'delete_file', 'move_file',
-  'doc_edit', 'doc_generate', 'latex_compile',
+  ...DOCUMENT_WRITE_TOOLS,
 ]);
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -32,9 +34,11 @@ export function workspacePath(value: unknown): string | undefined {
 export function receiptFilePath(name: string, result: Receipt | undefined): string | undefined {
   if (result?.isError !== false) return;
   const { content, structuredContent } = result;
-  if (name === 'write_file' || name === 'edit') {
+  const document = DOCUMENT_WRITE_TOOLS.has(name);
+  if (name === 'write_file' || name === 'edit' || document) {
     const metadata = asRecord(structuredContent);
     if (metadata && 'workspaceRelPath' in metadata) return workspacePath(metadata.workspaceRelPath);
+    if (document) return workspacePath(asRecord(metadata?.artifact)?.workspaceRelPath);
   }
   switch (name) {
     case 'read_file': {
@@ -54,10 +58,6 @@ export function receiptFilePath(name: string, result: Receipt | undefined): stri
       return workspacePath(/^Wrote \d+ bytes to ([^\r\n]{1,4096})$/.exec(content)?.[1]);
     case 'edit':
       return workspacePath(/^Edited ([^\r\n]{1,4096}) \(1 replacement, \d+ bytes\)\.$/.exec(content)?.[1]);
-    case 'doc_generate':
-    case 'doc_edit':
-    case 'latex_compile':
-      return workspacePath(asRecord(asRecord(structuredContent)?.artifact)?.workspaceRelPath);
   }
 }
 
