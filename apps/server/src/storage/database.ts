@@ -219,6 +219,18 @@ export function openDatabase(filePath: string): DatabaseHandle {
     // Additive host metadata, separate from the v2 runtime projections.
     // A pending row is committed in the very transaction deleting a session.
     db.exec('CREATE TABLE IF NOT EXISTS pending_session_cleanup (session_id TEXT PRIMARY KEY) STRICT;');
+    // Manual requests have no run. Bind each key before dispatch and link a
+    // terminal journal event in the same transaction as its projection.
+    db.exec(`CREATE TABLE IF NOT EXISTS manual_compaction_requests (
+      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
+      compaction_id TEXT NOT NULL UNIQUE,
+      created_at INTEGER NOT NULL,
+      terminal_event_id TEXT REFERENCES events(event_id),
+      PRIMARY KEY (session_id, request_id)
+    ) STRICT;`);
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS pending_manual_compaction
+      ON manual_compaction_requests(session_id) WHERE terminal_event_id IS NULL;`);
     return db;
   } catch (error) {
     try {

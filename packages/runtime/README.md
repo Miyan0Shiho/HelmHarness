@@ -56,6 +56,12 @@ await compaction.done;
 
 服务端适配层的职责：把 `StoredRuntimeEvent` 映射成 wire 事件、把审批/取消命令转给 Runtime、启动时由 Store 适配器恢复未完成运行。Runtime 不会自动重放外部动作。
 
+## 手动压缩请求
+
+正式服务在执行手动压缩的 Hook 和摘要模型前，先由 SQLite 通过 `reserveCompaction` 保存会话与请求编号。重投相同编号只返回原 `compactionId` 与 `duplicate: true`，客户端应刷新会话核对当前活动。重投不占用其他运行的停止按钮。成功、跳过、取消、失败均保留原终态。服务重启时，对已预留却缺少终态的请求补记中断，保留费用未知提示，用户核对后才能决定是否用新编号重新压缩。
+
+分支不会继承父会话的压缩请求编号，删除会话会清理相应记录。旧数据库中只含压缩事件、没有请求编号的操作无法倒推编号。自定义 Store 可不实现这一可选端口，此时去重只在同一个 Runtime 实例内生效。
+
 ## 端口约定
 
 - **Store**：`reserveRun` 必须原子地处理 `(sessionId, requestId)` 去重与单会话单活跃 run；`appendEvent` 返回即代表持久化完成，Runtime 之后才发布。适配器负责重启恢复：标记 `interrupted`、闭合不完整工具组、过期审批。

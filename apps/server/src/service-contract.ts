@@ -288,7 +288,10 @@ export interface HarnessService {
     readonly reason?: string;
     readonly rulePattern?: string;
   }): Promise<void>;
-  compact(input: { readonly sessionId: string; readonly requestId: string }): Promise<{ readonly compactionId: string }>;
+  compact(input: { readonly sessionId: string; readonly requestId: string }): Promise<{
+    readonly compactionId: string;
+    readonly duplicate?: true;
+  }>;
   subscribe(listener: (notification: ServiceNotification) => void): () => void;
   close(): Promise<void>;
 }
