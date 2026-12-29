@@ -327,8 +327,17 @@ for (const failure of ['lost headers', 'usage without finish', 'truncated answer
       assert.equal(terminal.error?.code, failure === 'lost headers' ? 'provider_network'
         : failure === 'usage without finish' ? 'provider_protocol' : 'INCOMPLETE_RESPONSE');
 
+      assert.ok(paused.goal);
+      await assert.rejects(f.service.controlGoal({
+        sessionId, goalId: goal.goalId, action: 'resume', expectedRevision: goal.revision,
+      }), { code: 'GOAL_REVISION_CONFLICT' });
+      assert.deepEqual(await f.service.getGoal({ sessionId }), paused);
+      assert.equal(dispatches, 1);
+
       allowResume = true;
-      await f.service.controlGoal({ sessionId, goalId: goal.goalId, action: 'resume' });
+      await f.service.controlGoal({
+        sessionId, goalId: goal.goalId, action: 'resume', expectedRevision: paused.goal.revision,
+      });
       await waitFor(async () => (await f.service.getGoal({ sessionId })).driver?.lastAction === 'budget-exhausted');
       assert.equal(dispatches, 2);
       assert.equal(f.goals.get(sessionId, goal.goalId)?.roundsUsed, 2);

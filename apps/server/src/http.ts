@@ -96,7 +96,9 @@ const TaskStopBody = z.object({
   signal: z.enum(['SIGTERM', 'SIGINT', 'SIGKILL']).optional(),
 }).strict();
 const GoalControl = z.discriminatedUnion('action', [
-  z.object({ action: z.enum(['resume', 'pause', 'stop']), goalId: Id }).strict(),
+  z.object({ action: z.literal('resume'), goalId: Id,
+    expectedRevision: z.number().int().positive().optional().transform(revision => revision ?? null) }).strict(),
+  z.object({ action: z.enum(['pause', 'stop']), goalId: Id }).strict(),
   z.object({ action: z.literal('cancel'), goalId: Id, reason: z.string().trim().max(1000).optional() }).strict(),
   z.object({ action: z.literal('budget'), goalId: Id,
     expectedRevision: z.number().int().positive(), maxRounds: z.number().int().min(1).max(1000) }).strict(),

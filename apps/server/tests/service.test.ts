@@ -881,7 +881,7 @@ test('stopping an active goal cancels its run and restart restores state without
       yield { type: 'content', delta: 'Continuing the goal.' };
       await delay(60_000, undefined, { signal });
     });
-    await f.service.controlGoal({ sessionId, goalId: goal.goalId, action: 'resume' });
+    await f.service.controlGoal({ sessionId, goalId: goal.goalId, action: 'resume', expectedRevision: goal.revision });
     await until(f.service, sessionId, async view => view.activity.kind === 'run'
       && f.provider.requests.length === 1 && (await f.service.getGoal({ sessionId })).goal?.roundsUsed === 1);
     await f.service.cancel({ sessionId });

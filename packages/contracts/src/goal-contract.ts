@@ -75,7 +75,9 @@ export interface GoalView {
 }
 
 export type GoalControlInput =
-  | { readonly goalId: string; readonly action: 'resume' | 'pause' | 'stop' }
+  | { readonly goalId: string; readonly action: 'resume'; readonly expectedRevision: number }
+  | { readonly goalId: string; readonly action: 'pause' | 'stop' }
+  | { readonly goalId: string; readonly action: 'cancel'; readonly reason?: string }
   | {
     readonly goalId: string
     readonly action: 'budget'

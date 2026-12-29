@@ -102,6 +102,8 @@ export interface RecordGoalRoundInput {
   readonly sessionId: string;
   readonly goalId: string;
   readonly expectedRevision: number;
+  /** Provided by the driver when the outcome must be reconciled after a restart. */
+  readonly requestId?: string;
   readonly at?: number;
 }
 
