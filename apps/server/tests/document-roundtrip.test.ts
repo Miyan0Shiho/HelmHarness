@@ -25,7 +25,7 @@ async function verifyDownload(files: FileArtifactManager, cwd: string, expected:
   const stored = files.getArtifact(expected.sessionId, expected.artifactId);
   assert.ok(stored);
   assert.deepEqual(stored, expected);
-  const download = files.openArtifactContent(cwd, stored, 'download');
+  const download = await files.openArtifactContent(cwd, stored, 'download');
   const bytes = await buffer(download.stream);
   assert.ok(bytes.length > 0);
   assert.equal(download.size, bytes.length);
@@ -119,8 +119,10 @@ test('PDF download and its actual rendered PNG survive restart independently of 
   const restarted = reopen();
   const bytes = await verifyDownload(restarted, base.cwd, artifact);
   assert.equal(bytes.subarray(0, 5).toString('ascii'), '%PDF-');
-  assert.deepEqual(await buffer(restarted.openArtifactContent(base.cwd, artifact, 'pdf').stream), bytes);
-  const page = await buffer(restarted.openArtifactContent(base.cwd, artifact, 1).stream);
+  const pdf = await restarted.openArtifactContent(base.cwd, artifact, 'pdf');
+  assert.deepEqual(await buffer(pdf.stream), bytes);
+  const first = await restarted.openArtifactContent(base.cwd, artifact, 1);
+  const page = await buffer(first.stream);
   assert.equal(page.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   assert.equal(page.subarray(12, 16).toString('ascii'), 'IHDR');
   assert.ok(page.readUInt32BE(16) > 100 && page.readUInt32BE(20) > 100);

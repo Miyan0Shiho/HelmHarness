@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import {
-  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync,
+  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, read, readSync, realpathSync,
   writeSync, type BigIntStats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
+import { promisify } from 'node:util';
 import { windowsPrivateLeaf } from '../private-path.ts';
 import { assertWindowsPath, PathGuard } from '../tools/path-guard.ts';
 import type { FilesStore, ManagedDirectory } from './store.ts';
@@ -12,6 +13,10 @@ import { FileProcessingError, type SessionArtifactRecord, type SessionFileRecord
 
 export type ArtifactContent = 'download' | 'pdf' | number;
 export interface OpenContent { readonly size: number; readonly stream: Readable }
+
+export function artifactUsesWorkspace(record: SessionArtifactRecord, part: ArtifactContent): boolean {
+  return part === 'download' || (part === 'pdf' && record.previewPdfPath === record.filePath);
+}
 
 function forbidden(): never {
   throw new FileProcessingError('PATH_FORBIDDEN', 'The file location is no longer permitted for this session.', 403);
@@ -69,6 +74,58 @@ export function openContent(resolvePath: () => string, limit?: number): OpenCont
   try {
     if (size === 0) return { size, stream: Readable.from([]) };
     const stream = createReadStream(path, { fd, autoClose: true, end: size - 1 });
+    streamOwnsFile = true;
+    return { size, stream };
+  } finally {
+    if (!streamOwnsFile) closeSync(fd);
+  }
+}
+
+const readAt = promisify(read);
+const VERIFY_BLOCK_BYTES = 1024 * 1024;
+
+function staleArtifact(): never {
+  throw new FileProcessingError('FILE_CHANGED', 'The file no longer matches this artifact. Review and publish its current version.', 409);
+}
+
+/** Verify before HTTP headers are sent. Larger downloads keep one digest
+ * per block instead of buffering the entire artifact. Verify each block on
+ * the same handle before yielding it, including after a slow client pauses. */
+export async function openRegisteredContent(resolvePath: () => string, record: SessionArtifactRecord): Promise<OpenContent> {
+  const { fd, file, path, size } = openReadHandle(resolvePath);
+  let streamOwnsFile = false;
+  async function block(offset: number): Promise<Buffer> {
+    const data = Buffer.allocUnsafe(Math.min(VERIFY_BLOCK_BYTES, size - offset));
+    let used = 0;
+    while (used < data.length) {
+      const { bytesRead } = await readAt(fd, data, used, data.length - used, offset + used);
+      if (bytesRead === 0) staleArtifact();
+      used += bytesRead;
+    }
+    return data;
+  }
+  try {
+    if (record.sizeBytes !== size) staleArtifact();
+    const digest = createHash('sha256');
+    const blocks: Buffer[] = [];
+    let single: Buffer | undefined;
+    for (let offset = 0; offset < size; offset += VERIFY_BLOCK_BYTES) {
+      const data = await block(offset);
+      digest.update(data);
+      if (size <= VERIFY_BLOCK_BYTES) single = data;
+      else blocks.push(createHash('sha256').update(data).digest());
+    }
+    if (resolvePath() !== path || !sameFile(file, contentFile(path)) || digest.digest('hex') !== record.sha256) staleArtifact();
+    if (size <= VERIFY_BLOCK_BYTES) return { size, stream: Readable.from(single ? [single] : []) };
+    async function* verifiedBlocks() {
+      for (const [index, expected] of blocks.entries()) {
+        const data = await block(index * VERIFY_BLOCK_BYTES);
+        if (!createHash('sha256').update(data).digest().equals(expected)) staleArtifact();
+        yield data;
+      }
+    }
+    const stream = Readable.from(verifiedBlocks(), { objectMode: false });
+    stream.once('close', () => closeSync(fd));
     streamOwnsFile = true;
     return { size, stream };
   } finally {
@@ -205,10 +262,10 @@ export class StoredFilePaths {
   }
 
   artifact(cwd: string, record: SessionArtifactRecord, part: ArtifactContent): string {
-    if (part === 'download' || (part === 'pdf' && record.previewPdfPath === record.filePath)) {
+    if (artifactUsesWorkspace(record, part)) {
       return this.reference(cwd, record.filePath, record.workspaceRelPath);
     }
-    const path = part === 'pdf' ? record.previewPdfPath : record.previewPages[part - 1];
+    const path = typeof part === 'number' ? record.previewPages[part - 1] : record.previewPdfPath;
     if (!path) missing();
     safeName(basename(path));
     if (dirname(path) !== this.managed('preview', record.artifactId, record.sessionId)) forbidden();
