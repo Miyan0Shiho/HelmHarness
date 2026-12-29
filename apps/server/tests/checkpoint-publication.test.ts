@@ -50,6 +50,33 @@ test('a receipt-capable registry keeps the exact publication across a concurrent
   assert.equal(readFileSync(path, 'utf8'), 'independent user save');
 });
 
+test('a failed or absent publication never acquires a workspace target in its receipt', async t => {
+  const { cwd, wrap, stages } = fixture(t);
+  for (const published of [false, true]) {
+    const name = published ? 'partial.txt' : 'absent.txt';
+    const path = join(realpathSync(cwd), name);
+    const tools = wrap({
+      list: () => [],
+      async prepare(call, input) {
+        const prepared = { call, input };
+        bindMutation(prepared, [{ canonical: path, digest: null, mode: null }]);
+        return prepared;
+      },
+      async execute(prepared) {
+        if (published) {
+          writeFileSync(path, 'partial');
+          preparedMutation(prepared)!.published.set(path, Buffer.from('partial'));
+        }
+        return { isError: published, content: 'no confirmed success' };
+      },
+    });
+    const input = { path: './' + name };
+    const prepared = await tools.prepare({ name: 'write_file', id: name, argumentsJson: JSON.stringify(input) }, input);
+    assert.deepEqual(await tools.execute(prepared, context(name)), { isError: published, content: 'no confirmed success' });
+  }
+  assert.deepEqual(stages()[0]!.files.map(f => f.relPath), ['partial.txt']);
+});
+
 test('unbound registries still capture partial move, deletion, edit and default .latex output after errors', async t => {
   const { cwd, wrap, manager, sessionId, stages } = fixture(t);
   const path = (name: string) => join(cwd, name);
