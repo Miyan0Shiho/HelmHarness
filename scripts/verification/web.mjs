@@ -8,7 +8,8 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 // Only controlled local fixtures are eligible. Never discover/launch scripts by glob.
 export const browserChecks = Object.freeze([
   'first-run', 'v040', 'v050', 'session', 'sse', 'composer', 'workspace', 'model-settings',
-  'web-loading', 'browser', 'tasks', 'compaction', 'memory-session', 'trace',
+  'web-loading', 'browser', 'tasks', 'compaction', 'goal', 'provider-warning',
+  'evidence', 'memory-session', 'trace',
 ]);
 
 export function browserFile(name) {

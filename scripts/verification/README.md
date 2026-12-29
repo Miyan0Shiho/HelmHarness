@@ -8,6 +8,14 @@
 
 需要单独复查时可在 `pnpm build` 后运行本节对应的脚本。核心交互用 `pnpm verify:v040`，停止检查同时核对接口回执与实际传到受控模型的中止信号。记忆页面用 `node apps/web/tests/memory-session-ui.mjs`，浏览器响应由本地静态文件和模拟接口提供。诊断导出用 `node scripts/verification/trace-ui.ts`。
 
+| 独立复查 | 重点观察 |
+| --- | --- |
+| `node scripts/verification/goal-ui.ts` | 自主执行的审批、暂停、轮数和过期操作 |
+| `node scripts/verification/provider-warning-ui.ts` | 服务收到请求后中断，重新打开时保留结果未确认的提醒 |
+| `node scripts/verification/evidence-ui.ts` | 原件预览、授权、撤回及核对交接时的回复、文件版本和过期提示 |
+
+这三组与无密钥试用均纳入 `pnpm verify:web`。原件预览和交接比对不得增加模型调用。
+
 `pnpm --filter helmharness-web test` 随 `pnpm test` 运行，检查延迟确认、事件丢失与重连、会话切换和辅助请求乱序。通过手动控制模型事件、网络回包、定时器和绘制顺序复现竞态。
 
 会话快照的 `messageRunIds` 与 `messages` 逐条对应，SSE 增量事件追加相同来源的运行 ID。工具结果只关联前一个助手调用批次，耗时与文件恢复点按运行归属。运行归属缺失或一轮运行被纠正指令、压缩边界拆分时，界面保留可确认的历史，不提供可能跨轮误用的行内回退。用 `node --test apps/web/tests/turns.test.ts` 验证重复调用 ID、自动续行、嵌套工具、压缩和按历史长度线性读取的索引。

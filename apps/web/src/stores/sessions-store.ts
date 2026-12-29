@@ -978,7 +978,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
             activeSession: view.session,
             messages: refreshedMessages(prev, view, ids),
             messageRunIds: ids,
-            ...(interrupted ? { activeCompactionId: null, compactionBanner: null } : {}),
+            ...(interrupted ? { compactionBanner: null } : {}),
             // A response without this optional field cannot invalidate an observed SSE warning.
             providerWarning: warning && warning.seq > (prev.providerWarning?.seq ?? 0) ? warning : prev.providerWarning,
             checkpoint: view.checkpoint,
