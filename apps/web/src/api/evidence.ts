@@ -28,6 +28,7 @@ export async function fetchEvidence(sessionId: string, signal: AbortSignal): Pro
   await changes.get(sessionId)?.catch(() => undefined);
   signal.throwIfAborted();
   const response = await apiRequest<EvidenceView>(pathFor(sessionId), { signal });
+  signal.throwIfAborted();
   return checkView(sessionId, response);
 }
 

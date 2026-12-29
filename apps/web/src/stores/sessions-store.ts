@@ -184,6 +184,7 @@ interface SessionsState {
   lastRunError: string | null;
   workbenchRevision: number;
   attentionBadge: number;
+  evidenceRevision: number;
 
   startGlobalSync: () => () => void;
   clearAttentionBadge: () => void;
@@ -668,6 +669,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     }
   };
 
+  const invalidateEvidence = () => set(prev => ({ evidenceRevision: prev.evidenceRevision + 1 }));
+
   const handleGlobalEvent = (ev: GlobalDomainEvent) => {
     const activeId = get().activeSessionId;
     switch (ev.type) {
@@ -721,6 +724,13 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       case 'permissions.changed':
         if (ev.sessionId === activeId) void get().refreshPermissions();
         break;
+      case 'evidence.changed':
+        if (ev.sessionId === activeId) invalidateEvidence();
+        break;
+      case 'settings.changed':
+        // A provider change invalidates all sessions' pending consent and comparisons.
+        if (activeId) invalidateEvidence();
+        break;
       case 'workspace.changed':
         if (ev.sessionId === activeId) {
           set(prev => ({ workbenchRevision: prev.workbenchRevision + 1 }));
@@ -768,6 +778,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     lastRunError: null,
     workbenchRevision: 0,
     attentionBadge: 0,
+    evidenceRevision: 0,
 
     startGlobalSync() {
       if (globalStream === null) {
@@ -775,6 +786,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           onEvent: handleGlobalEvent,
           onReconnected: () => {
             // The domain bus has no replay. Re-read changes made by other tabs.
+            invalidateEvidence();
             void get().loadSessions(false);
             void get().refreshActiveSession();
           },

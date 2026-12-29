@@ -470,6 +470,29 @@ test('switching sessions cancels scheduled reconnect and any pending paint', asy
   assert.equal(sources[1]?.url, '/api/sessions/B/stream?after=0');
 });
 
+test('evidence consent is invalidated by active-session and global settings events, without a workspace scan', async () => {
+  await state().selectSession('A');
+  stopSync = state().startGlobalSync();
+  const bus = sources.at(-1)!;
+  const initial = state().evidenceRevision;
+  const workspace = state().workbenchRevision;
+  requests.length = 0;
+  bus.domain({ type: 'evidence.changed', sessionId: 'B', at: 10 });
+  assert.equal(state().evidenceRevision, initial);
+  bus.domain({ type: 'evidence.changed', sessionId: 'A', at: 10 });
+  assert.equal(state().evidenceRevision, initial + 1);
+  bus.domain({ type: 'settings.changed', at: 10 });
+  assert.equal(state().evidenceRevision, initial + 2, 'same timestamp must not collapse a second invalidation');
+  assert.equal(state().workbenchRevision, workspace);
+  assert.deepEqual(requests, []);
+  await state().selectSession('B');
+  const selected = state().evidenceRevision;
+  bus.domain({ type: 'evidence.changed', sessionId: 'A', at: 11 });
+  assert.equal(state().evidenceRevision, selected);
+  bus.domain({ type: 'evidence.changed', sessionId: 'B', at: 12 });
+  assert.equal(state().evidenceRevision, selected + 1);
+});
+
 test('global reconnect recovers domain changes made while disconnected', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   await state().selectSession('A');
@@ -482,7 +505,9 @@ test('global reconnect recovers domain changes made while disconnected', async t
   assert.notEqual(resumed, bus);
   requests.length = 0;
   overrides.set('GET /api/sessions/A/questions', () => json({ questions: [{ questionId: 'lost' }] }));
+  const previousEvidence = state().evidenceRevision;
   resumed.onopen?.();
+  assert.equal(state().evidenceRevision, previousEvidence + 1);
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.ok(requests.includes('GET /api/sessions'));
   assert.equal(state().pendingQuestions[0]?.questionId, 'lost');
