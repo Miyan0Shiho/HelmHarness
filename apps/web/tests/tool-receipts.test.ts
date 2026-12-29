@@ -81,6 +81,20 @@ test('a successful read uses the adapter receipt, never the proposed path, even 
   }
 });
 
+test('empty reads and past-end offsets identify a target only when the adapter header is unambiguous', () => {
+  const read = ask(proposal('read_file'));
+  for (const content of [
+    'actual.txt — EOF (0 lines)\n', 'actual.txt: offset 100 is past the end (1 line).',
+    'actual.txt — lines 1-1 of 1\nbody',
+  ]) {
+    assert.deepEqual(files(extractSources(input([read, receipt(content)]))), [['actual.txt', '读取请求成功']]);
+    // POSIX allows a filename to contain what looks like a receipt header.
+    const ambiguous = extractSources(input([read, receipt('different.txt — lines 1-1 of 1\n' + content)]));
+    assert.deepEqual(ambiguous.workspaceSources, []);
+    assert.equal(ambiguous.unconfirmedTargets, 1);
+  }
+});
+
 test('only explicit tool receipts or checkpoint records can identify a write target', () => {
   const write = ask(proposal('write_file'));
   const data = input([write, receipt('Wrote 4 bytes to actual.txt')]);

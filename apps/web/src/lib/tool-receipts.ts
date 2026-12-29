@@ -21,7 +21,7 @@ export function asRecord(value: unknown): Record<string, unknown> | undefined {
 export function workspacePath(value: unknown): string | undefined {
   if (typeof value !== 'string' || value.length > 4096 || value.trim() !== value) return;
   const path = value.replace(/^\.\//, '');
-  if (/^(?:[/\\]|[a-z]:)|[\u0000-\u001f\u007f]/i.test(path)) return;
+  if (/^(?:[/\\]|[a-z]:)|[\u0000-\u001f\u007f\u2028\u2029]/i.test(path)) return;
   if (path.split(/[/\\]/).some(part => !part || part === '.' || part === '..')) return;
   return path;
 }
@@ -37,7 +37,9 @@ export function receiptFilePath(name: string, result: Receipt | undefined): stri
       const header = /^([^\r\n]{1,4096}) — (?:lines \d+-\d+ of \d+|EOF \(\d+ lines?\))\n/.exec(content);
       if (header) {
         // A POSIX filename may contain a newline. Decline ambiguous headers.
-        if (/ — (?:lines \d+-\d+ of \d+|EOF \(\d+ lines?\))\n/.test(content.slice(header[0].length, 4200))) return;
+        const rest = content.slice(header[0].length, 4200);
+        if (/ — (?:lines \d+-\d+ of \d+|EOF \(\d+ lines?\))\n/.test(rest)
+            || /: offset \d+ is past the end \(\d+ lines?\)\./.test(rest)) return;
         return workspacePath(header[1]);
       }
       return workspacePath(/^([^\r\n]{1,4096}): offset \d+ is past the end \(\d+ lines?\)\.$/.exec(content)?.[1]);

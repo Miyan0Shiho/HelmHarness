@@ -582,6 +582,7 @@ export interface ToolCallTrace {
   readonly toolCallId: string;
   readonly parentToolCallId: string | null;
   readonly toolName: string;
+  readonly execution?: 'returned' | 'execution_error' | 'denied' | 'cancelled' | 'not_started' | 'pending' | 'inherited' | 'unknown';
   readonly startedAt: number | null;
   readonly finishedAt: number | null;
   readonly durationMs: number | null;
