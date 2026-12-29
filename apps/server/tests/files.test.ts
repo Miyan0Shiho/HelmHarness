@@ -202,7 +202,10 @@ test('M3 acceptance: upload paper DOCX + review notes, generate tracked-changes 
     reviewFileId = uploaded[1].fileId;
 
     await service.submit({ sessionId: s.sessionId, requestId: 'rev-1', text: 'Apply reviewer comments with tracked changes and export PDF.' });
-    await waitForIdle(service, s.sessionId, true);
+    // Four real document operations and two approvals run in sequence. A
+    // fresh, isolated LibreOffice profile alone can take over 40s on Windows.
+    // Allow one full 90s worker deadline plus the usual 30s for the other steps.
+    await waitForIdle(service, s.sessionId, true, 120_000);
 
     // Check artifacts before restart
     const artRes = await app.inject({
