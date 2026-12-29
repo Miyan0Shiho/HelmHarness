@@ -47,7 +47,8 @@ requestId.
 
 ## Wiring
 
-1. Open `GoalStore({ dataDir })` after the application owns the data directory.
+1. Call `GoalStore.open({ dataDir, legacyRunJournal: store })` after the
+   application owns the data directory and has recovered its main store.
 2. Create `createServiceGoalHost(service)`.
 3. Create one `GoalDriver({ store, host })`.
 4. Build tools with `createDriverGoalControl(driver)` so the reported
@@ -141,11 +142,25 @@ If SQLite cannot persist the blocker either, the reservation remains. The
 driver reconciles it on startup or when next armed, before it permits further
 work. The user may need to raise an exhausted budget and then resume.
 
-Schema v3 adds a nullable pending request ID. Opening v1 or v2 upgrades it
-transactionally, preserving previous counts and records. Older databases
-cannot identify a previously unrecorded submission. Before upgrading, stop
-the service and back up the data directory. To run an older version, restore
-that consistent backup first.
+Schema v3 adds a nullable pending request ID. During an upgrade from v1 or
+v2, the service checks for runs the old driver admitted before its debit
+was saved. It matches the owning session, exact goal request format and
+the first `message.user` event for that run. The event must have the same
+request ID and trusted `继续目标` automation origin. A copied prompt, a
+user-supplied request ID or a forked message alone cannot trigger a debit.
+
+The old driver chose round n after n−1 debits. Distinct admissions at the
+same ordinal under different epochs each count. Migration raises the ledger
+only to the supported lower bound, never raises the configured budget, and
+can therefore show more rounds used than allowed. Corrected unfinished goals
+are blocked for review. Completed and cancelled goals keep their outcomes.
+The repair and schema version commit together. Later v3 opens skip this
+journal check. Missing origin data or a standalone store without a journal
+cannot establish past admissions. Unchanged counts do not prove that no
+requests were sent, and admissions do not establish provider charges.
+
+Before upgrading, stop the service and back up the data directory. To run
+an older version, restore that consistent backup first.
 
 ## Tests
 

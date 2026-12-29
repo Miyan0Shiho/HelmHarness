@@ -24,6 +24,7 @@ import {
   GoalDriver,
   GoalStore,
   type GoalRecord,
+  buildContinuationPrompt,
   createDriverGoalControl,
   createGoalTools,
   createServiceGoalHost,
@@ -275,6 +276,72 @@ test('stale controls on a terminal goal cannot cancel its streaming final answer
     assert.equal(f.provider.requests.length, 2);
   } finally { release(); await f.close(); }
 });
+
+for (const version of [1, 2]) {
+  test('legacy v' + String(version) + ' recovers only admitted goal runs and never dispatches over budget', async () => {
+    const f = await fixture();
+    let restarted: typeof f.service | undefined;
+    let reopened: typeof f.db | undefined;
+    try {
+      const { sessionId } = await f.service.createSession({});
+      const other = await f.service.createSession({});
+      const { goal } = await f.service.createGoal({ sessionId, objective: 'At most one round', maxRounds: 1 });
+      assert.ok(goal);
+      const prefix = 'goal:' + goal.goalId + ':r';
+      const text = buildContinuationPrompt(goal, 1);
+      // Reproduce a v1/v2 driver admission before its recordRound write.
+      // All callers copy the same prompt, including the ordinary user.
+      async function submit(owner: string, requestId: string, label?: string) {
+        f.provider.steps.push(response('Accepted.'));
+        const { run } = await f.service.submit({
+          sessionId: owner, requestId, text, ...(label ? { origin: { kind: 'automation' as const, label } } : {}),
+        });
+        await waitFor(async () => (await f.db.store.getRun(run.runId))?.status === 'completed');
+      }
+      await submit(sessionId, prefix + '1:e2', '继续目标');
+      if (version === 2) await submit(sessionId, prefix + '1:e4', '继续目标');
+      await submit(sessionId, prefix + '8:e2');
+      await submit(sessionId, prefix + '9:e2', 'Other automation');
+      await submit(other.sessionId, prefix + '10:e2', '继续目标');
+      await submit(sessionId, 'goal:branch-only:r1:e2', '继续目标');
+      const branch = await f.service.forkSession({ sessionId });
+      const branchGoal = f.goals.create({
+        sessionId: branch.sessionId, goalId: 'branch-only', objective: 'Forked task', sourceRequest: 'Forked task',
+      });
+      f.host.dispose();
+      f.goals.close();
+      await f.service.close();
+      f.db.close();
+      const legacy = createDatabaseHandle(join(f.dataDir, GOALS_DATABASE_FILE));
+      try {
+        legacy.exec('ALTER TABLE goals DROP COLUMN pending_request_id');
+        legacy.pragma('user_version = ' + String(version));
+      } finally { legacy.close(); }
+
+      const provider = new ScriptedProvider();
+      reopened = await openHarnessStore({ dataDir: f.dataDir });
+      restarted = createHarnessService({
+        store: reopened.store, settings: new SettingsStore({ dataDir: f.dataDir, environment: {} }),
+        dataDir: f.dataDir, defaultWorkspace: f.directory, providerFactory: () => provider,
+      });
+      assert.deepEqual((await restarted.getGoal({ sessionId: branch.sessionId })).goal, branchGoal);
+      const { goal: restored } = await restarted.getGoal({ sessionId });
+      assert.ok(restored?.blockedReason);
+      assert.equal(restored.status, 'blocked');
+      assert.equal(restored.roundsUsed, version === 1 ? 1 : 2);
+      assert.equal(restored.maxRounds, 1);
+      assert.equal(restored.revision, goal.revision + 1);
+      const ref = { sessionId, goalId: goal.goalId, action: 'resume' as const };
+      await assert.rejects(restarted.controlGoal({ ...ref, expectedRevision: goal.revision }),
+        { code: 'GOAL_REVISION_CONFLICT' });
+      const reviewed = await restarted.controlGoal({ ...ref, expectedRevision: restored.revision });
+      assert.deepEqual(reviewed.goal, restored);
+      assert.equal(reviewed.driver?.lastAction, 'budget-exhausted');
+      assert.equal(reviewed.driver?.armed, false);
+      assert.equal(provider.requests.length, 0);
+    } finally { await restarted?.close(); reopened?.close(); await f.close(); }
+  });
+}
 
 test('a foreign goal control after restart cannot block the owner from reading or resuming', async () => {
   const f = await fixture();

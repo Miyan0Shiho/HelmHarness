@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { ToolCall, ToolExecutionContext } from '@helmharness/runtime';
-import { GOALS_DATABASE_FILE, GOAL_SCHEMA_VERSION, GoalStore, GoalStoreError, createGoalTools } from '../src/goals/index.ts';
+import { GOALS_DATABASE_FILE, GOAL_SCHEMA_VERSION, MAX_GOAL_ROUNDS, GoalStore, GoalStoreError, createGoalTools } from '../src/goals/index.ts';
 import { createDatabaseHandle } from '../src/storage/database.ts';
 
 function fixture() {
@@ -72,6 +72,101 @@ for (const version of [1, 2]) {
     } finally { f.close(); }
   });
 }
+
+test('legacy migration rolls back on journal failure, preserves terminal goals and repairs overages once', () => {
+  const f = fixture();
+  try {
+    const seed = (id: string) => f.store.create({
+      sessionId: id, goalId: id, objective: 'Migration', sourceRequest: 'Test', maxRounds: 2,
+    });
+    const terminal = seed('a-complete');
+    const finished = f.store.update({
+      sessionId: terminal.sessionId, goalId: terminal.goalId, expectedRevision: terminal.revision,
+      action: { kind: 'complete', summary: 'Done', evidence: [{ kind: 'test', summary: 'Checked' }] },
+    });
+    const interrupted = seed('b-blocked');
+    const blocked = f.store.update({
+      sessionId: interrupted.sessionId, goalId: interrupted.goalId, expectedRevision: interrupted.revision,
+      action: { kind: 'blocked', reason: 'Review before proceeding.' },
+    });
+    const abandoned = seed('c-cancelled');
+    const cancelled = f.store.update({
+      sessionId: abandoned.sessionId, goalId: abandoned.goalId, expectedRevision: abandoned.revision,
+      action: { kind: 'cancel', reason: 'Abandoned.' },
+    });
+    const used = seed('d-paid');
+    const paid = f.store.recordRound({ sessionId: used.sessionId, goalId: used.goalId, expectedRevision: used.revision });
+    f.store.close();
+    const path = join(f.directory, GOALS_DATABASE_FILE);
+    const db = createDatabaseHandle(path);
+    try {
+      db.exec('ALTER TABLE goals DROP COLUMN pending_request_id');
+      db.pragma('user_version = 2');
+    } finally { db.close(); }
+
+    let fail = true;
+    const legacyRunJournal = {
+      *automationRequestIds(sessionId: string, prefix: string, label: string) {
+        assert.equal(label, '继续目标');
+        if (sessionId === blocked.sessionId) {
+          if (fail) throw new Error('Unavailable journal');
+          for (let epoch = 1; epoch <= MAX_GOAL_ROUNDS + 1; epoch += 1) yield prefix + '1:e' + String(epoch);
+        } else if (sessionId === finished.sessionId) {
+          // The third round establishes the second slot even if its
+          // originating event is missing. Both first-round runs still count.
+          yield prefix + '3:e4';
+          yield prefix + '1:e2';
+          yield prefix + '1:e3';
+        } else if (sessionId === cancelled.sessionId) {
+          yield prefix + '1:e1';
+        } else {
+          yield prefix + '01:e1';
+          yield prefix + '8:e1:other';
+          yield prefix + '2:invalid';
+        }
+      },
+    };
+    const options = { dataDir: f.directory, legacyRunJournal };
+    assert.throws(() => GoalStore.open(options), { code: 'GOAL_STORE_FAILURE' });
+    const rolledBack = createDatabaseHandle(path);
+    try {
+      assert.equal(rolledBack.pragma('user_version', { simple: true }), 2);
+      assert.deepEqual(rolledBack.prepare('SELECT rounds_used FROM goals WHERE goal_id = ?').get(terminal.goalId),
+        { rounds_used: 0 });
+      rolledBack.exec('CREATE TRIGGER skip_repair BEFORE UPDATE OF rounds_used ON goals BEGIN SELECT RAISE(IGNORE); END');
+    } finally { rolledBack.close(); }
+    fail = false;
+    assert.throws(() => GoalStore.open(options), { code: 'GOAL_STORE_FAILURE' });
+    const skipped = createDatabaseHandle(path);
+    try {
+      assert.equal(skipped.pragma('user_version', { simple: true }), 2);
+      skipped.exec('DROP TRIGGER skip_repair');
+    } finally { skipped.close(); }
+    const repaired = GoalStore.open(options);
+    let persisted;
+    try {
+      const complete = repaired.get(finished.sessionId, finished.goalId);
+      assert.equal(complete?.status, 'complete');
+      assert.equal(complete.roundsUsed, 4);
+      assert.deepEqual(complete.evidence, finished.evidence);
+      const cancelledAfter = repaired.get(cancelled.sessionId, cancelled.goalId);
+      assert.equal(cancelledAfter?.status, 'cancelled');
+      assert.equal(cancelledAfter.roundsUsed, 1);
+      assert.equal(cancelledAfter.blockedReason, cancelled.blockedReason);
+      assert.deepEqual(repaired.get(used.sessionId, used.goalId), paid);
+      persisted = repaired.get(blocked.sessionId, blocked.goalId);
+      assert.equal(persisted?.status, 'blocked');
+      assert.equal(persisted.blockedReason, blocked.blockedReason);
+      assert.equal(persisted.maxRounds, 2);
+      assert.equal(persisted.roundsUsed, MAX_GOAL_ROUNDS + 1);
+      assert.equal(persisted.revision, blocked.revision + 1);
+    } finally { repaired.close(); }
+    fail = true;
+    const again = GoalStore.open(options);
+    try { assert.deepEqual(again.get(blocked.sessionId, blocked.goalId), persisted); }
+    finally { again.close(); }
+  } finally { f.close(); }
+});
 
 test('only a matching busy response can release a reservation and a finished round keeps its debit', () => {
   const f = fixture();

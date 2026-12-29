@@ -189,7 +189,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
     linkJournal(diagnostics, recovered, {}, true);
   }
-  const goals = GoalStore.open({ dataDir: options.dataDir });
+  const goals = GoalStore.open({ dataDir: options.dataDir, legacyRunJournal: store });
   const profiles = new WorkflowProfiles(join(options.dataDir, 'workflow-profiles'));
   const worktrees = new ManagedWorktrees({ root: options.worktreeRoot ?? resolve(options.dataDir) + '-worktrees' });
   let goalDriver: GoalDriver;
