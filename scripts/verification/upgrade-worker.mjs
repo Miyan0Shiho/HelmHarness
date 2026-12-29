@@ -167,6 +167,50 @@ async function checkGoals(ids) {
   return saved;
 }
 
+// The old driver admitted a run before debiting its goal. Abort just that SQLite
+// update, retaining the real accepted run and its original automation metadata.
+async function seedUnrecordedRound(sessionId) {
+  const created = await service.createGoal({ sessionId, objective: '仅执行一轮', maxRounds: 1 });
+  const ref = { sessionId, goalId: created.goal.goalId };
+  await service.controlGoal({ ...ref, action: 'pause' }); // Exercise a non-initial dispatch epoch.
+  const ledger = new Sqlite(join(dataDir, 'goals.sqlite'), { fileMustExist: true });
+  try {
+    assert.equal(ledger.pragma('user_version', { simple: true }), 2);
+    ledger.exec("CREATE TRIGGER reject_debit BEFORE UPDATE OF rounds_used ON goals "
+      + "WHEN NEW.rounds_used > OLD.rounds_used BEGIN SELECT RAISE(ABORT, 'fixture debit failure'); END");
+    steps.push(answer('首轮已执行。'));
+    const expectedRevision = (await goal(sessionId)).goal.revision;
+    await service.controlGoal({ ...ref, action: 'resume', expectedRevision });
+    await until(sessionId, async view => view.activity.kind === 'idle' &&
+      (await goal(sessionId)).driver.lastAction === 'failed');
+    const admitted = runs().filter(row => row.session_id === sessionId);
+    assert.equal(admitted.length, 1);
+    assert.equal(admitted[0].status, 'completed');
+    const { goal: missingDebit } = await goal(sessionId);
+    assert.deepEqual([missingDebit.status, missingDebit.roundsUsed], ['active', 0]);
+    return missingDebit.revision;
+  } finally {
+    try { ledger.exec('DROP TRIGGER IF EXISTS reject_debit'); }
+    finally { ledger.close(); }
+  }
+}
+
+async function checkReconciledRound(before) {
+  const sessionId = before.ids.unrecorded;
+  const { goal: recovered, driver } = await goal(sessionId);
+  assert.deepEqual([recovered.status, recovered.roundsUsed, recovered.maxRounds, driver.armed], ['blocked', 1, 1, false]);
+  const control = { sessionId, goalId: recovered.goalId, action: 'resume' };
+  await assert.rejects(service.controlGoal({ ...control, expectedRevision: before.oldRevision }),
+    { code: 'GOAL_REVISION_CONFLICT' });
+  const result = await service.controlGoal({ ...control, expectedRevision: recovered.revision });
+  assert.deepEqual(result.goal, recovered);
+  assert.equal(result.driver.lastAction, 'budget-exhausted');
+  assert.equal(result.driver.armed, false);
+  assert.equal(report.providerCalls, 0);
+  assert.equal(runs().filter(row => row.session_id === sessionId).length, 1);
+  report.reconciled = { debited: recovered.roundsUsed, maxRounds: recovered.maxRounds, armed: result.driver.armed };
+}
+
 async function seed() {
   writeFileSync(output, original, { flag: 'wx' });
   const sessionId = await create('Source conversation');
@@ -227,11 +271,13 @@ async function seed() {
   await service.controlGoal({ sessionId: ids.cancelled, goalId: cancelled.goal.goalId, action: 'cancel' });
   ids.dormant = await create('Dormant');
   await service.createGoal({ sessionId: ids.dormant, objective: '等待确认', maxRounds: 4 });
+  ids.unrecorded = await create('Unrecorded debit');
+  const oldRevision = await seedUnrecordedRound(ids.unrecorded);
   const checkpoints = stages(sessionId);
   assert.equal(checkpoints.length, 1);
   assert.deepEqual(checkpoints[0].files.map(f => [f.relPath, f.beforeSha256, f.afterSha256]),
     [['document.txt', hash(original), hash(revision)]]);
-  save('before', { ids, requests, checks: await checkGoals(ids), checkpoints, approvals: approvals(),
+  save('before', { ids, requests, oldRevision, checks: await checkGoals(ids), checkpoints, approvals: approvals(),
     runs: runs(), state: await snapshot(ids) });
 }
 
@@ -320,6 +366,7 @@ async function run() {
   if (phase === 'pending') return interrupt(before);
   const flight = read('interruption');
   await checkInterruption(flight, before);
+  await checkReconciledRound(before);
   if (phase === 'upgrade') await upgrade(before, flight);
   else {
     assert.equal(phase, 'reopen');

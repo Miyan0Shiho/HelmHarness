@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { parseUpgradeArgs, upgradeEnvironment, verifyCompiledPackage } from './upgrade.mjs';
 
@@ -16,6 +17,16 @@ test('upgrade requires a local worktree and pins the legacy revision by default'
     ['--from', 'old', '--from-sha', 'fa01abc'], ['--from', 'old', '--output', 'elsewhere']]) {
     assert.throws(() => parseUpgradeArgs(args));
   }
+});
+
+test('failed upgrade preflight does not echo the supplied local path or environment', () => {
+  const file = fileURLToPath(new URL('./upgrade.mjs', import.meta.url));
+  const path = join(tmpdir(), 'private-fixture-' + process.pid, 'missing');
+  const child = spawnSync(process.execPath, [file, '--from', path], {
+    encoding: 'utf8', windowsHide: true, env: { ...process.env, HELMHARNESS_DATA_DIR: path },
+  });
+  assert.equal(child.status, 1);
+  assert.ok(!child.stdout && /^Cannot verify both local worktrees\.[A-Za-z, .]+\r?\n$/.test(child.stderr));
 });
 
 test('upgrade checks the compiled bytes, not only file names or modification times', t => {
