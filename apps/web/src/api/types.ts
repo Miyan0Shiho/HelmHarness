@@ -261,6 +261,14 @@ export type SessionActivity =
   | { readonly kind: 'run'; readonly run: RunRecord }
   | { readonly kind: 'compaction'; readonly compactionId: string };
 
+/** The latest unresolved outcome, without provider payloads or raw diagnostics. */
+export interface ProviderWarning {
+  readonly runId: string | null;
+  readonly compactionId: string | null;
+  readonly seq: number;
+  readonly reason?: 'cancelled' | 'interrupted';
+}
+
 export interface SessionView {
   readonly session: SessionRecord;
   readonly lastSeq: number;
@@ -268,6 +276,7 @@ export interface SessionView {
   readonly messageRunIds?: readonly (string | null)[];
   /** Journal deltas from the active run after the last committed message, through lastSeq. */
   readonly partialAssistant?: { readonly runId: string; readonly content: string; readonly reasoning: string };
+  readonly providerWarning?: ProviderWarning;
   readonly checkpoint: CompactionCheckpoint | null;
   readonly approvals: readonly ApprovalRequest[];
   readonly activity: SessionActivity;
