@@ -10,8 +10,12 @@ const label = /第\s*([0-9]{1,8}(?:\.[0-9]{1,8}){0,3})\s*版|(?:版本(?:号)?|(
 const columnVersion = /^v?([0-9]{1,8}(?:\.[0-9]{1,8}){0,3})$/i;
 const versionToken = /^(?:v|version|rev|revision)\d+(?:\.\d+)*$/i;
 const token = /[\p{L}\p{M}\p{N}_]+(?:[.:/+-][\p{L}\p{M}\p{N}_]+)*/gu;
+// A version in a withdrawn or provisional sentence is unsafe to present
+// as the chosen one. Other formats remain available in the raw lines.
+const disputed = /作废|废弃|不(?:再|是|用|采|选|适|确|应)|取消|弃用|仅供|撤回|撤销|待(?:核|定|确|查|审|复)|暂定|未(?:核|定|确|审)|存疑|第\s*[零〇一二三四五六七八九十百千两]+\s*版|\b(?:not|withdrawn|rejected|obsolete|unconfirmed|pending|uncertain|deprecated)\b/iu;
+const codeField = /核验码\s*[:：=]?\s*[a-z0-9_-]+(?=$|[\s，。；,.;])/gi;
 
-function versionsOnLine(line: string, column: number, key: string, tokens: string[]): string[] {
+function versionsOnLine(line: string, column: number, key: string): string[] {
   if (column > 0) {
     const field = line.split('\t', column)[column - 1]?.trim();
     if (field === key) return [];
@@ -20,11 +24,24 @@ function versionsOnLine(line: string, column: number, key: string, tokens: strin
   }
   // Never assign another record's version to this key. Keep the original
   // line visible for review even when its association is ambiguous.
-  if (tokens.some(t => t !== key && /[a-z]/i.test(t) && /\d/.test(t) && !versionToken.test(t))) return [];
+  if (disputed.test(line)) return [];
+  const body = line.replace(codeField, ' ');
+  const tokens = body.replace(/\p{Script=Han}/gu, s => ' '.repeat(s.length)).matchAll(token);
+  let keyEnd = -1;
+  for (const { index, 0: t } of tokens) {
+    if (t === key) {
+      if (keyEnd >= 0) return [];
+      keyEnd = index + t.length;
+    } else if (/[a-z]/i.test(t) && /\d/.test(t) && !versionToken.test(t)) return [];
+  }
+  if (keyEnd < 0) return [];
   const versions = new Set<string>();
-  for (const match of line.matchAll(label)) {
+  const remainder = body.slice(keyEnd);
+  const boundary = remainder.search(/[。；;！!?？]/);
+  for (const match of remainder.matchAll(label)) {
     const end = match.index! + match[0].length;
-    const suffix = line.slice(end, end + 32);
+    const suffix = remainder.slice(end, end + 32);
+    if (boundary >= 0 && match.index > boundary) return [];
     if (/^\s*(?:[-–—~～/至到或]|or\b)\s*(?:[vV第]?\s*\d)/.test(suffix)
       || /^(?!\p{Script=Han})[\p{L}\p{N}\p{M}]/u.test(suffix)) return [];
     const version = match[1] ?? match[2]!;
@@ -46,12 +63,12 @@ function linesFor(text: string, key: string, column = 0): ReferenceLine[] {
     const tokens = line.replace(/\p{Script=Han}/gu, ' ').match(token);
     if (!tokens?.includes(key)) {
       // A colon can introduce a version, or be part of a different key.
-      if (tokens?.some(t => t.startsWith(key + ':') && versionToken.test(t.slice(key.length + 1)))) {
+      if (tokens?.some(t => t.startsWith(key + ':') && /^(?:v|version|rev|revision)\d/i.test(t.slice(key.length + 1)))) {
         rows.push({ number: index + 1, text: line, versions: [] });
       }
       continue;
     }
-    rows.push({ number: index + 1, text: line, versions: versionsOnLine(line, column, key, tokens) });
+    rows.push({ number: index + 1, text: line, versions: versionsOnLine(line, column, key) });
   }
   return rows;
 }

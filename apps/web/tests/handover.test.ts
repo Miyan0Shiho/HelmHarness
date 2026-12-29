@@ -46,3 +46,21 @@ test('a version beside another ID, inside an ID or path, or in a range is inconc
     assert.equal(compareHandover('RV35 第4版', text, 'RV35').target.length, 0, text);
   }
 });
+
+test('compare delivered notes with code fields, but leave disputed or incomplete labels for review', () => {
+  const original = 'GT17\tHarbour\t07:40\t4\tTopaz92';
+  const note = (version: string, code: string) =>
+    'GT17 的录音交接采用第 ' + version + ' 版，核验码 ' + code + '。来源 input.tsv 第 8 行。';
+  const compare = (text: string) => compareHandover(original, text, 'GT17', 4);
+  assert.equal(compare(note('4', 'Topaz92')).status, 'same');
+  assert.equal(compare(note('1', 'Juniper51')).status, 'different');
+  for (const text of [
+    'GT17 第4版已作废，实际采用第一版。', 'GT17：待核实。附件第4版。',
+    'GT17 v4\nGT17:v1-rc1', 'GT17 v4\nGT17:version1-rc1',
+    'GT17 v4，暂定', 'GT17 不采用第4版', 'GT17 有待确认；附件第4版',
+    'GT17 v4 withdrawn', 'GT17 v4 or v5', 'GT17 v4 not confirmed',
+    'GT17 第4版，核验码 Topaz92，别项 NZ11 第4版', 'GT17 v4。附件v4',
+    'GT17 第4版，版本未定', 'GT17 第4版 → 第一版',
+  ]) assert.equal(compare(text).status, 'unknown', text);
+  assert.equal(compare('GT17 v4\nGT17:v1-rc1').target.length, 2);
+});
