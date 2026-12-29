@@ -83,6 +83,12 @@ beforeEach(t => {
     Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   }
   install('EventSource', TestSource);
+  const tab = new Map<string, string>();
+  install('sessionStorage', {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, value: string) => tab.set(key, value),
+    removeItem: (key: string) => tab.delete(key),
+  });
   install('requestAnimationFrame', (fn: FrameRequestCallback) => {
     frames.set(1, fn);
     return 1;
@@ -323,6 +329,66 @@ for (const change of ['retype', 'skills', 'attachments'] as const) {
     assert.equal(requests.filter(p => p === promptPath).length, 2);
   });
 }
+
+function reloadDraft() {
+  // The draft text and sessionStorage survive a page reload. Neither the
+  // selected file chips nor the in-memory request and revision maps do.
+  const key = 'helmharness.v2.prompt.A';
+  const saved = sessionStorage.getItem(key);
+  forgetRequest(key);
+  if (saved) sessionStorage.setItem(key, saved);
+  useUiStore.setState({ draftRevisionBySession: {} });
+}
+
+test('a reload without the original attachment can only look up admission, even in steering mode', async () => {
+  await state().selectSession('A');
+  useUiStore.getState().setDraft('A', 'summarize this');
+  overrides.set(promptPath, () => { throw new Error('offline'); });
+  const options = { attachments: ['file-a'] };
+  await assert.rejects(state().sendPrompt('summarize this', options), /尚未确认/);
+  reloadDraft();
+  overrides.set(receiptPath(), () => receipt(null));
+  await assert.rejects(state().sendPrompt('summarize this'), /尚未确认.*附件/);
+  overrides.set(receiptPath(), () => receipt(run.runId));
+  await assert.rejects(state().sendPrompt('summarize this'), /已接收.*附件/);
+  sources.at(-1)!.record(1, { type: 'run.status', status: 'running' });
+  await assert.rejects(state().sendSteer('summarize this'), /已接收.*附件/);
+  assert.deepEqual(requests.filter(p => p.startsWith('POST ')), [promptPath]);
+  assert.equal(requests.filter(p => p === receiptPath()).length, 4);
+  assert.equal(useUiStore.getState().draftBySession.A, 'summarize this');
+});
+
+test('deliberately retyping a pending prompt before reload still creates a new intent', async () => {
+  await state().selectSession('A');
+  const ui = useUiStore.getState;
+  ui().setDraft('A', 'same words');
+  overrides.set(promptPath, () => { throw new Error('offline'); });
+  await assert.rejects(state().sendPrompt('same words'), /尚未确认/);
+  const first = postedRun().requestId;
+  overrides.set(receiptPath(), () => receipt(run.runId));
+  ui().setDraft('A', '');
+  ui().setDraft('A', 'same words');
+  reloadDraft();
+  overrides.set(promptPath, () => json({ run: postedRun(), duplicate: false }));
+  await state().sendPrompt('same words');
+  assert.notEqual(postedRun().requestId, first);
+  assert.equal(requests.filter(p => p === promptPath).length, 2);
+});
+
+test('editing while looking up a pending message cannot turn the original click into a steer', async () => {
+  await state().selectSession('A');
+  const ui = useUiStore.getState;
+  ui().setDraft('A', 'original');
+  overrides.set(promptPath, () => { throw new Error('offline'); });
+  await assert.rejects(state().sendPrompt('original'), /尚未确认/);
+  overrides.set(receiptPath(), () => receipt(run.runId));
+  sources.at(-1)!.record(1, { type: 'run.status', status: 'running' });
+  const checking = state().sendSteer('original');
+  ui().setDraft('A', 'next draft');
+  await checking;
+  assert.deepEqual(requests.filter(p => p.startsWith('POST ')), [promptPath]);
+  assert.equal(ui().draftBySession.A, 'next draft');
+});
 
 test('a delayed prompt acknowledgement cannot revive a finished run', async () => {
   await state().selectSession('A');
