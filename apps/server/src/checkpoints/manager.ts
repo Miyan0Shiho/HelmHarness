@@ -409,6 +409,8 @@ export class CheckpointManager implements CheckpointManagementApi {
     return snapshots;
   }
 
+  /** Return the exact name used here only for a single confirmed publication.
+   * Looking it up again after commit could resolve a different directory entry. */
   recordAfter(input: {
     readonly sessionId: string;
     readonly cwd?: string;
@@ -418,9 +420,10 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly snapshots: readonly PreEditSnapshot[];
     readonly published?: ReadonlyMap<string, Buffer | null>;
     readonly reservation?: NonRecoverableOpEntry;
-  }): void {
+  }): string | undefined {
     if (input.snapshots.length === 0 || input.published?.size === 0) {
-      return this.#commitFiles([], 'direct', input.reservation);
+      this.#commitFiles([], 'direct', input.reservation);
+      return;
     }
     const now = Date.now();
     const stage = input.reservation ?? this.#store.ensureStage({
@@ -432,6 +435,7 @@ export class CheckpointManager implements CheckpointManagementApi {
 
     const guard = input.cwd && !input.published ? this.#guard(input.cwd) : null;
     const pending: PendingFile[] = [];
+    let publishedPath: string | undefined;
     for (const original of input.snapshots) {
       if (input.published && !input.published.has(original.canonicalPath)) continue;
       const snap = publishedName(original);
@@ -446,6 +450,7 @@ export class CheckpointManager implements CheckpointManagementApi {
         afterData = readFileSync(snap.canonicalPath);
       }
       const afterExists = afterData !== null;
+      if (input.snapshots.length === 1 && input.published?.size === 1 && afterExists) publishedPath = snap.relPath;
       const afterSha256 = afterData === null ? null : this.#store.saveBlob(afterData);
       // Skip if file neither existed nor changed
       if (snap.exists === afterExists && snap.sha256 === afterSha256) {
@@ -481,6 +486,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       pending.push(this.#pendingFile(entry, afterData, afterExists ? snap.missingParents : []));
     }
     this.#commitFiles(pending, 'direct', input.reservation);
+    return publishedPath;
   }
 
   recordNonRecoverable(input: {

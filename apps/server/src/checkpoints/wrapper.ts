@@ -123,14 +123,16 @@ export function wrapToolsWithCheckpoints(
       }
       const checkpoint = (external: string | null) => {
         try {
+          let publishedPath: string | undefined;
           if (reservation && useShadow) {
             manager.recordShadowAfter({ ...scope, cwd: options.cwd, beforeTree, reservation, external });
           } else if (reservation) {
-            manager.recordAfter({ ...scope, cwd: options.cwd, snapshots, reservation,
+            publishedPath = manager.recordAfter({ ...scope, cwd: options.cwd, snapshots, reservation,
               ...(mutation ? { published: mutation.published } : {}) });
           } else if (external !== null) {
             manager.recordNonRecoverable({ ...scope, summary: external });
           }
+          return publishedPath;
         } catch {
           manager.captureEvidence(context, tool, 'checkpoint_error', snapshots, beforeTree);
           const summary = '文件检查点记录失败。工具已经执行，部分或全部文件可能已修改。请先核对工作区，不要直接重试。';
@@ -152,8 +154,13 @@ export function wrapToolsWithCheckpoints(
         try { checkpoint(null); } catch { /* the original failure has precedence */ }
         throw error;
       }
-      checkpoint(result.isError ? null : nonRecoverableSummary(tool, prepared.input));
-
+      const workspaceRelPath = checkpoint(result.isError ? null : nonRecoverableSummary(tool, prepared.input));
+      // A later edit in the same stage replaces the checkpoint's call ID.
+      // Preserve the original text and carry the confirmed spelling with this receipt.
+      if ((tool === 'write_file' || tool === 'edit') && result.isError === false && result.structuredContent === undefined
+          && workspaceRelPath !== undefined && isRecord(prepared.input) && prepared.input['path'] !== workspaceRelPath) {
+        return { ...result, structuredContent: { workspaceRelPath } };
+      }
       return result;
     },
   };
