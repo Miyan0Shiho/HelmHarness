@@ -164,18 +164,23 @@ export class CheckpointStore {
     this.#db.transaction(apply).immediate();
   }
 
-  ensureStage(input: { readonly checkpointId: string; readonly sessionId: string; readonly runId: string; readonly now: number }): StageCheckpointRecord {
+  ensureStage(input: {
+    readonly checkpointId: string; readonly sessionId: string; readonly runId: string; readonly now: number;
+    readonly preserveExisting?: boolean;
+  }): StageCheckpointRecord {
     const existing = this.#db.prepare(
       'SELECT * FROM stage_checkpoints WHERE session_id = ? AND run_id = ?',
     ).get(input.sessionId, input.runId) as Record<string, unknown> | undefined;
     if (existing !== undefined) {
+      if (input.preserveExisting) return mapStageRow(existing);
       this.#db.prepare('UPDATE stage_checkpoints SET updated_at = ? WHERE checkpoint_id = ?')
         .run(input.now, String(existing['checkpoint_id']));
       return mapStageRow({ ...existing, updated_at: input.now });
     }
-    this.#db.prepare(
+    const inserted = this.#db.prepare(
       'INSERT INTO stage_checkpoints (checkpoint_id, session_id, run_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
     ).run(input.checkpointId, input.sessionId, input.runId, input.now, input.now);
+    if (inserted.changes !== 1) throw new Error('Checkpoint stage was not created.');
     return {
       checkpointId: input.checkpointId,
       sessionId: input.sessionId,
@@ -209,13 +214,52 @@ export class CheckpointStore {
     this.upsertFileEntries([entry]);
   }
 
+  /** Persist the barrier before the tool can run. Never keep a transaction
+   * open across execution, filesystem access or Git operations. */
+  reserveCapture(input: Omit<NonRecoverableOpEntry, 'checkpointId'>): NonRecoverableOpEntry {
+    return this.#db.transaction(() => {
+      const stage = this.ensureStage({
+        checkpointId: randomUUID(), sessionId: input.sessionId, runId: input.runId,
+        now: input.at, preserveExisting: true,
+      });
+      const reservation = { ...input, checkpointId: stage.checkpointId };
+      this.recordNonRecoverableOp(reservation, true);
+      return reservation;
+    }).immediate();
+  }
+
   /** Keep each tool's file, warning and tracking rows together. File reads,
    * Git and blob preparation are deliberately outside the SQLite write lock. */
-  upsertFileEntries(entries: readonly FileCheckpointEntry[]): void {
-    if (!entries.length) return;
+  upsertFileEntries(
+    entries: readonly FileCheckpointEntry[], reservation?: NonRecoverableOpEntry, summary?: string,
+  ): void {
+    if (!entries.length && !reservation) return;
     this.#db.transaction(() => {
       for (const entry of entries) this.#upsertFileEntry(entry);
+      if (reservation) this.#finishCapture(reservation, entries.length > 0, summary);
     }).immediate();
+  }
+
+  #finishCapture({ opId, checkpointId }: NonRecoverableOpEntry, changed: boolean, summary?: string): void {
+    // The provider can reuse a tool call ID. Only clear this execution's UUID.
+    const now = Date.now();
+    const result = summary
+      ? this.#db.prepare(`UPDATE non_recoverable_ops SET capture_failed = 0, summary = ?, at = ?
+          WHERE op_id = ? AND checkpoint_id = ? AND capture_failed = 1`).run(summary, now, opId, checkpointId)
+      : this.#db.prepare(`DELETE FROM non_recoverable_ops
+          WHERE op_id = ? AND checkpoint_id = ? AND capture_failed = 1`).run(opId, checkpointId);
+    if (result.changes !== 1) throw new Error('Checkpoint reservation was not finalized.');
+    if (changed || summary) {
+      const update = this.#db.prepare('UPDATE stage_checkpoints SET updated_at = ? WHERE checkpoint_id = ?')
+        .run(now, checkpointId);
+      if (update.changes !== 1) throw new Error('Checkpoint stage was not updated.');
+    } else {
+      this.#db.prepare(`
+        DELETE FROM stage_checkpoints WHERE checkpoint_id = ?
+          AND NOT EXISTS (SELECT 1 FROM file_checkpoints WHERE checkpoint_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM non_recoverable_ops WHERE checkpoint_id = ?)
+      `).run(checkpointId, checkpointId, checkpointId);
+    }
   }
 
   #upsertFileEntry(entry: FileCheckpointEntry): void {
@@ -236,8 +280,9 @@ export class CheckpointStore {
         summary: '检测到外部保存。' + entry.relPath + ' 在本阶段只能回退到最近一次外部保存。恢复更早的版本可能覆盖该改动。',
       });
     }
+    let affected: number;
     if (!prior) {
-      this.#db.prepare(`
+      affected = this.#db.prepare(`
         INSERT INTO file_checkpoints (
           entry_id, checkpoint_id, session_id, run_id, tool_call_id, tool_name, rel_path,
           before_exists, before_sha256, before_mode, after_exists, after_sha256, external_base, diff_preview, updated_at
@@ -251,11 +296,11 @@ export class CheckpointStore {
         beforeExists: entry.beforeExists ? 1 : 0,
         afterExists: entry.afterExists ? 1 : 0,
         externalBase: externalSave ? 1 : 0,
-      });
+      }).changes;
     } else {
       // Keep the earliest continuous before-image, never an image preceding a user save.
       const baseline = externalSave ? entry : prior;
-      this.#db.prepare(`
+      affected = this.#db.prepare(`
         UPDATE file_checkpoints
         SET tool_call_id = @toolCallId,
             tool_name = @toolName,
@@ -281,15 +326,17 @@ export class CheckpointStore {
         afterSha256: entry.afterSha256,
         diffPreview: entry.diffPreview,
         updatedAt: entry.updatedAt,
-      });
+      }).changes;
     }
+    if (affected !== 1) throw new Error('File checkpoint was not recorded.');
     this.recordTrackedHash(entry.sessionId, entry.relPath, entry.afterSha256, entry.updatedAt);
   }
 
   recordTrackedHash(sessionId: string, relPath: string, sha256: string | null, at: number): void {
-    this.#db.prepare(
+    const inserted = this.#db.prepare(
       'INSERT INTO tracked_hashes (session_id, rel_path, sha256, recorded_at) VALUES (?, ?, ?, ?)',
     ).run(sessionId, storedPath(relPath), sha256, at);
+    if (inserted.changes !== 1) throw new Error('Checkpoint version was not recorded.');
   }
 
   latestTrackedHash(sessionId: string, relPath: string): { readonly found: boolean; readonly sha256: string | null } {
@@ -333,13 +380,14 @@ export class CheckpointStore {
   }
 
   recordNonRecoverableOp(entry: NonRecoverableOpEntry, captureFailed = false): void {
-    this.#db.prepare(`
+    const inserted = this.#db.prepare(`
       INSERT INTO non_recoverable_ops (
         op_id, checkpoint_id, session_id, run_id, tool_call_id, tool_name, summary, capture_failed, at
       ) VALUES (
         @opId, @checkpointId, @sessionId, @runId, @toolCallId, @toolName, @summary, @captureFailed, @at
       )
     `).run({ ...entry, captureFailed: captureFailed ? 1 : 0 });
+    if (inserted.changes !== 1) throw new Error('Checkpoint warning was not recorded.');
   }
 
   hasCaptureFailureSince(sessionId: string, checkpointId: string): boolean {

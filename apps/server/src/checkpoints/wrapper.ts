@@ -10,7 +10,7 @@ import type {
 import type { CheckpointManager } from './manager.ts';
 import { preparedMutation } from '../tools/workspace-mutation.ts';
 import { patchTargets } from '../tools/patch-apply.ts';
-import { CheckpointError } from './types.ts';
+import { CheckpointError, type NonRecoverableOpEntry } from './types.ts';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -111,27 +111,34 @@ export function wrapToolsWithCheckpoints(
       if (targetPaths !== null || useShadow) {
         manager.captureEvidence(context, tool, snapshots.length || beforeTree ? 'before' : 'uncaptured', snapshots, beforeTree);
       }
-      let incompleteShadow = useShadow && beforeTree === null;
+      let reservation: NonRecoverableOpEntry | undefined;
+      if (snapshots.length || useShadow) {
+        try {
+          reservation = manager.reserveCapture(scope);
+        } catch {
+          manager.captureEvidence(context, tool, 'checkpoint_error', snapshots, beforeTree);
+          throw new CheckpointError('CHECKPOINT_RESERVATION_FAILED',
+            '无法保存文件检查点预留记录。工具未执行，请检查存储空间和数据库写入权限。', 500);
+        }
+      }
       const checkpoint = (external: string | null) => {
         try {
-          if (snapshots.length) manager.recordAfter({ ...scope, cwd: options.cwd, snapshots,
-            ...(mutation ? { published: mutation.published } : {}) });
-          else if (beforeTree !== null) {
-            incompleteShadow = !manager.recordShadowAfter({ ...scope, cwd: options.cwd, beforeTree });
-          }
-          if (external !== null || incompleteShadow) {
-            const warning = incompleteShadow ? '工作区影子快照不完整。恢复前请单独核对未记录的改动。' : '';
-            manager.recordNonRecoverable({ ...scope, summary: (external ?? '') + warning });
+          if (reservation && useShadow) {
+            manager.recordShadowAfter({ ...scope, cwd: options.cwd, beforeTree, reservation, external });
+          } else if (reservation) {
+            manager.recordAfter({ ...scope, cwd: options.cwd, snapshots, reservation,
+              ...(mutation ? { published: mutation.published } : {}) });
+          } else if (external !== null) {
+            manager.recordNonRecoverable({ ...scope, summary: external });
           }
         } catch {
           manager.captureEvidence(context, tool, 'checkpoint_error', snapshots, beforeTree);
           const summary = '文件检查点记录失败。工具已经执行，部分或全部文件可能已修改。请先核对工作区，不要直接重试。';
-          try {
-            // Independent of the rolled back file batch. A complete stage
-            // restore must stay blocked even after restarting the service.
-            manager.recordNonRecoverable({ ...scope, summary, captureFailed: true });
-          } catch {
-            throw new CheckpointError('CHECKPOINT_CAPTURE_FAILED', summary + '警示也未能保存。', 500);
+          // A failed file transaction leaves its pre-execution warning intact,
+          // including when the database can no longer accept another write.
+          if (!reservation) {
+            try { manager.recordNonRecoverable({ ...scope, summary, captureFailed: true }); }
+            catch { throw new CheckpointError('CHECKPOINT_CAPTURE_FAILED', summary + '警示也未能保存。', 500); }
           }
           throw new CheckpointError('CHECKPOINT_CAPTURE_FAILED', summary, 500);
         }

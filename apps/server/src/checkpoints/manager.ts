@@ -168,8 +168,17 @@ export class CheckpointManager implements CheckpointManagementApi {
     };
   }
 
-  #commitFiles(changes: readonly PendingFile[], source: 'shadow' | 'direct'): void {
-    this.#store.upsertFileEntries(changes.map(change => change.entry));
+  reserveCapture(scope: Pick<NonRecoverableOpEntry, 'sessionId' | 'runId' | 'toolCallId' | 'toolName'>): NonRecoverableOpEntry {
+    return this.#store.reserveCapture({
+      ...scope, opId: randomUUID(), at: Date.now(),
+      summary: '文件检查点未完成。工具可能正在执行、已中断或记录失败。文件变更尚未确认，请核对工作区，不要直接重试。',
+    });
+  }
+
+  #commitFiles(
+    changes: readonly PendingFile[], source: 'shadow' | 'direct', reservation?: NonRecoverableOpEntry, summary?: string,
+  ): void {
+    this.#store.upsertFileEntries(changes.map(change => change.entry), reservation, summary);
     // Never advertise a partial transaction to traces or directory cleanup.
     for (const { entry, parents, bytes, observed } of changes) {
       if (parents.length) this.#observeParents(entry, parents);
@@ -183,6 +192,7 @@ export class CheckpointManager implements CheckpointManagementApi {
         ...(observed ? { observed: e.text('artifact', observed.toString('utf8')) } : {}),
       }));
     }
+    if (reservation && summary) this.#observeWarning(reservation);
   }
 
   captureShadowBefore(sessionId: string, cwd: string): ShadowTree | null {
@@ -195,19 +205,27 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly runId: string;
     readonly toolCallId: string;
     readonly toolName: string;
-    readonly beforeTree: ShadowTree;
+    readonly beforeTree: ShadowTree | null;
+    readonly reservation?: NonRecoverableOpEntry;
+    readonly external?: string | null;
   }): boolean {
+    const finish = (complete: boolean, files: readonly PendingFile[] = []) => {
+      const warning = complete ? '' : '工作区影子快照不完整。恢复前请单独核对未记录的改动。';
+      this.#commitFiles(files, 'shadow', input.reservation, (input.external ?? '') + warning);
+      return complete;
+    };
+    const before = input.beforeTree;
+    if (!before) return finish(false);
     const unavailable = (issue: 'after_tree_unavailable' | 'diff_unavailable' | 'before_blob_unavailable' | 'after_blob_unavailable' | 'unsafe_path' | 'already_present', path?: string) => {
       observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
         stage: 'checkpoint_error', source: 'shadow', issue, call: e.ref(input.toolCallId),
-        tool: e.tool(input.toolName), shadow: e.ref(input.beforeTree.sha),
+        tool: e.tool(input.toolName), shadow: e.ref(before.sha),
         ...(path === undefined ? {} : { path: e.text('path', path) }),
       }));
       return false;
     };
     const afterTree = this.#shadow.captureTree(input.sessionId, input.cwd);
-    if (afterTree === null) return unavailable('after_tree_unavailable');
-    const before = input.beforeTree;
+    if (afterTree === null) return finish(unavailable('after_tree_unavailable'));
     let complete = true;
     for (const path of afterTree.links) {
       if (!before.links.has(path)) complete = unavailable('unsafe_path', path);
@@ -215,14 +233,14 @@ export class CheckpointManager implements CheckpointManagementApi {
     for (const path of before.links) {
       if (!afterTree.links.has(path)) complete = unavailable('unsafe_path', path);
     }
-    if (afterTree.sha === before.sha) return complete;
+    if (afterTree.sha === before.sha) return finish(complete);
     const changes = this.#shadow.diffTrees(input.sessionId, input.cwd, before.sha, afterTree.sha);
-    if (changes === null) return unavailable('diff_unavailable');
-    if (changes.length === 0) return complete;
+    if (changes === null) return finish(unavailable('diff_unavailable'));
+    if (changes.length === 0) return finish(complete);
 
     const guard = this.#guard(input.cwd);
     const now = Date.now();
-    const stage = this.#store.ensureStage({
+    const stage = input.reservation ?? this.#store.ensureStage({
       checkpointId: randomUUID(),
       sessionId: input.sessionId,
       runId: input.runId,
@@ -294,8 +312,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       pending.push(this.#pendingFile(entry, afterData, !beforeExists && afterExists
         ? missingParents(guard, canonical, dir => before.mayHaveExisted(guard.relativePath(dir))) : []));
     }
-    this.#commitFiles(pending, 'shadow');
-    return complete;
+    return finish(complete, pending);
   }
 
   deleteSession(sessionId: string): void {
@@ -400,10 +417,13 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly toolName: string;
     readonly snapshots: readonly PreEditSnapshot[];
     readonly published?: ReadonlyMap<string, Buffer | null>;
+    readonly reservation?: NonRecoverableOpEntry;
   }): void {
-    if (input.snapshots.length === 0 || input.published?.size === 0) return;
+    if (input.snapshots.length === 0 || input.published?.size === 0) {
+      return this.#commitFiles([], 'direct', input.reservation);
+    }
     const now = Date.now();
-    const stage = this.#store.ensureStage({
+    const stage = input.reservation ?? this.#store.ensureStage({
       checkpointId: randomUUID(),
       sessionId: input.sessionId,
       runId: input.runId,
@@ -460,7 +480,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       };
       pending.push(this.#pendingFile(entry, afterData, afterExists ? snap.missingParents : []));
     }
-    this.#commitFiles(pending, 'direct');
+    this.#commitFiles(pending, 'direct', input.reservation);
   }
 
   recordNonRecoverable(input: {
@@ -479,7 +499,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       now,
     });
     const opId = randomUUID();
-    this.#store.recordNonRecoverableOp({
+    const warning = {
       opId,
       checkpointId: stage.checkpointId,
       sessionId: input.sessionId,
@@ -488,9 +508,14 @@ export class CheckpointManager implements CheckpointManagementApi {
       toolName: input.toolName,
       summary: input.summary,
       at: now,
-    }, input.captureFailed);
+    };
+    this.#store.recordNonRecoverableOp(warning, input.captureFailed);
+    this.#observeWarning(warning);
+  }
+
+  #observeWarning(input: NonRecoverableOpEntry): void {
     observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
-      stage: 'not_recoverable', operation: e.ref(opId), checkpoint: e.ref(stage.checkpointId),
+      stage: 'not_recoverable', operation: e.ref(input.opId), checkpoint: e.ref(input.checkpointId),
       call: e.ref(input.toolCallId), tool: e.tool(input.toolName), externalEffect: 'unknown',
     }));
   }
@@ -572,7 +597,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     }
     if (input.scope === 'stage' && this.#store.hasCaptureFailureSince(input.sessionId, input.checkpointId)) {
       throw new CheckpointError('CHECKPOINT_INCOMPLETE',
-        '本次恢复范围包含记录失败的文件操作。请先核对工作区，只恢复已记录的单个文件。', 409);
+        '本次恢复范围包含检查点未完成或记录失败的文件操作。请先核对工作区，只恢复已记录的单个文件。', 409);
     }
     const allStages = this.#store.listStages(input.sessionId);
     const stageIdx = allStages.findIndex(s => s.checkpointId === stage.checkpointId);
