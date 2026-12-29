@@ -143,7 +143,7 @@ function Comparison({ sessionId, source, revision, disabled, close }: Props & { 
               onChange={event => { reset(); setColumn(event.target.value); }} />
           </label>
         </div>
-        <p className="text-[12px] text-[var(--hh-text-secondary)]">识别同一行的“第 4 版”“版本 4”“v4”等标注。多项共用一行时请人工核对归属。交接文件需为预览完整的文本，最多 256 KiB。</p>
+        <p className="text-[12px] text-[var(--hh-text-secondary)]">识别同一行的“第 4 版”“版本 4”“v4”等标注。指定版本列时，编号须单独占一格且只出现一次。交接文件需为预览完整的文本，最多 256 KiB。</p>
         {(!valid && (query || column)) && <p role="alert">请用 2 至 64 位英文、数字或带连接符的编号，列号留空或填 1 至 64。</p>}
         <Button disabled={!valid || !choice || working || disabled} type="submit" size="sm" variant="primary">
           {working ? '正在读取…' : '比对版本'}
@@ -156,6 +156,7 @@ function Comparison({ sessionId, source, revision, disabled, close }: Props & { 
           <p role="status" className={result.status === 'different'
             ? 'rounded-md border border-[var(--hh-warn-border)] bg-[var(--hh-warn-bg)] px-3 py-2 font-medium text-[var(--hh-warn)]'
             : 'font-medium'}>{verdict[result.status]}</p>
+          <p className="text-[12px] text-[var(--hh-text-secondary)]">核验码和引用行均未验证。手动比对无法证明模型采信了原件。</p>
           <div className="grid gap-3 sm:grid-cols-2">
             <Lines title={source.path} rows={result.source} />
             <Lines title={choice.label} rows={result.target} />

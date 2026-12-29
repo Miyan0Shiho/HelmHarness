@@ -16,7 +16,7 @@ const unavailable = {
   unauthenticated: '请先为本地服务启用身份验证。',
   host: '当前服务由宿主管理原件策略，未开放手动授权。',
 };
-const labels = { waiting: '待完整读取', ready: '可补回原文', stale: '已失效' };
+const labels = { waiting: '待完整读取', ready: '已完整读取，可供检索', stale: '已失效' };
 const limits = '撤回仅停止后续补回，无法收回已发请求、删除历史或禁止普通文件读取。';
 
 function changeError(error: unknown, action: EvidenceMutation['action']) {
@@ -173,6 +173,9 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
         {view?.reason && <p>{unavailable[view.reason]}</p>}
         {view?.enabled && <>
           <p>允许在压缩后将已读原文片段再次发给模型。授权仅限本会话，不锁定文件或授予写权限。重启服务或更改模型服务地址后需重新授权。</p>
+          {sources.length > 0 && (
+            <p>系统按匹配情况和上下文预算补入原文行，有时只提供位置或不补入。检索记录无法证明模型采信了原件。</p>
+          )}
           {sources.length > 0 && (
             <ul className="space-y-2">
               {sources.map(source => (

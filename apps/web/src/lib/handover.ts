@@ -16,15 +16,18 @@ const disputed = /作废|废弃|不(?:再|是|用|采|选|适|确|应)|取消|�
 const codeField = /核验码\s*[:：=]?\s*[a-z0-9_-]+(?=$|[\s，。；,.;])/gi;
 
 function versionsOnLine(line: string, column: number, key: string): string[] {
+  if (disputed.test(line)) return [];
   if (column > 0) {
-    const field = line.split('\t', column)[column - 1]?.trim();
-    if (field === key) return [];
+    // A prose reference inside another record is not its identifier. Other
+    // complete cells can be verification codes, not competing identifiers.
+    const fields = line.split('\t');
+    const field = fields[column - 1]?.trim();
+    if (field === key || !fields.some(value => value.trim() === key)) return [];
     const version = field && columnVersion.exec(field)?.[1];
     return version ? [version] : [];
   }
   // Never assign another record's version to this key. Keep the original
   // line visible for review even when its association is ambiguous.
-  if (disputed.test(line)) return [];
   const body = line.replace(codeField, ' ');
   const tokens = body.replace(/\p{Script=Han}/gu, s => ' '.repeat(s.length)).matchAll(token);
   let keyEnd = -1;
@@ -58,7 +61,9 @@ function linesFor(text: string, key: string, column = 0): ReferenceLine[] {
   const rows: ReferenceLine[] = [];
   // Chinese prose often has no spaces around an ID. A separator *inside*
   // another identifier is not a boundary, so RV35 cannot match X-RV35.2.
-  for (const [index, line] of text.split(/\r\n?|\n/).entries()) {
+  // Match read_file positions. Only LF advances the line number.
+  for (const [index, raw] of text.split('\n').entries()) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
     if (!line.includes(key)) continue;
     const tokens = line.replace(/\p{Script=Han}/gu, ' ').match(token);
     if (!tokens?.includes(key)) {
@@ -68,7 +73,8 @@ function linesFor(text: string, key: string, column = 0): ReferenceLine[] {
       }
       continue;
     }
-    rows.push({ number: index + 1, text: line, versions: versionsOnLine(line, column, key) });
+    const repeatedKey = column > 0 && tokens.indexOf(key) !== tokens.lastIndexOf(key);
+    rows.push({ number: index + 1, text: line, versions: repeatedKey ? [] : versionsOnLine(line, column, key) });
   }
   return rows;
 }

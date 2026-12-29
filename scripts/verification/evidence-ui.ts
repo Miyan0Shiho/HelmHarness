@@ -167,7 +167,8 @@ try {
         assert.ok(Date.now() < deadline, 'expected write approval');
         await new Promise(resolve => setTimeout(resolve, 40));
       }
-      await item.getByText('可补回原文').waitFor();
+      await item.getByText('已完整读取，可供检索', { exact: true }).waitFor();
+      await panel.getByText(/匹配情况和上下文预算/).waitFor();
       assert.equal(calls, 2);
 
       await item.getByRole('button', { name: '核对交接' }).click();
@@ -186,6 +187,7 @@ try {
       await page.getByRole('menuitemradio', { name: 'delivery.txt' }).click();
       await compare.click();
       await comparison.getByText(/版本标注相同/).waitFor();
+      await comparison.getByText(/核验码和引用行均未验证。手动比对无法证明模型采信/).waitFor();
       await comparison.getByText(/仅核对工作区文件/).waitFor();
       await comparison.getByText('J83 version 4', { exact: true }).waitFor();
       writeFileSync(target, '新版');
