@@ -1,18 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import type { Provider, ToolCall } from '@helmharness/runtime';
 import { createApplication } from '../apps/server/src/application.ts';
+import { createShowcaseDirectory } from './demo-showcase-directory.ts';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const webRoot = join(projectRoot, 'apps', 'web');
-const showcaseRoot = join(projectRoot, 'output', 'demo-v2-showcase');
-const dataDir = join(showcaseRoot, 'data');
-const wsApp = join(showcaseRoot, 'showcase-app');
-const wsPaper = join(showcaseRoot, 'paper-revision');
 
 // Tiny valid 160x96 PNG banner (generated procedurally without external deps via raw zlib)
 import { deflateSync } from 'node:zlib';
@@ -69,8 +66,7 @@ function makeSamplePng(width = 320, height = 180): Buffer {
   return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
 }
 
-function setupWorkspaces(): void {
-  rmSync(showcaseRoot, { recursive: true, force: true });
+function setupWorkspaces(wsApp: string, wsPaper: string): void {
   mkdirSync(join(wsApp, 'src', 'engine'), { recursive: true });
   mkdirSync(join(wsApp, 'docs'), { recursive: true });
   mkdirSync(join(wsApp, 'assets'), { recursive: true });
@@ -741,7 +737,7 @@ async function waitIdle(address: string, headers: Record<string, string>, sessio
   }
 }
 
-async function seedShowcase(address: string): Promise<void> {
+async function seedShowcase(address: string, wsApp: string, wsPaper: string): Promise<void> {
   const host = new URL(address).host;
   const headers = { host, 'content-type': 'application/json' };
   const getHeaders = { host };
@@ -944,17 +940,21 @@ async function seedShowcase(address: string): Promise<void> {
 }
 
 async function main() {
-  setupWorkspaces();
+  const showcaseRoot = createShowcaseDirectory(join(projectRoot, 'output'));
+  console.log(`本次演示的工作区和会话数据保存在 ${showcaseRoot}`);
+  const wsApp = join(showcaseRoot, 'showcase-app');
+  const wsPaper = join(showcaseRoot, 'paper-revision');
+  setupWorkspaces(wsApp, wsPaper);
   const port = Number(process.env.HELMHARNESS_PORT ?? 4319);
   const app = await createApplication({
-    dataDir,
+    dataDir: join(showcaseRoot, 'data'),
     workspace: wsApp,
     webRoot,
     demo: true,
     providerFactory: () => makeShowcaseProvider(),
   });
   const url = await app.listen(port);
-  await seedShowcase(url);
+  await seedShowcase(url, wsApp, wsPaper);
   console.log(`HelmHarness v0.5.0 Interactive Showcase ready at: ${url}`);
   console.log('Seeded 8 sessions across 2 workspaces, MCP servers, Skills/AGENTS, Hooks, Shadow-Git Checkpoints, Artifacts & Memory.');
   const stop = async () => {
