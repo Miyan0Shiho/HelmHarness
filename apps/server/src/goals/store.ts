@@ -59,6 +59,10 @@ export interface GoalStoreOptions {
   /** Test/advanced override. Defaults to <dataDir>/goals.sqlite. */
   readonly filePath?: string;
   readonly now?: () => number;
+  /** Read only during v1/v2 migration, while the service owns both stores. */
+  readonly legacyRunJournal?: {
+    automationRequestIds(sessionId: string, prefix: string, label: string): Iterable<string>;
+  };
 }
 
 interface GoalRow {
@@ -232,7 +236,62 @@ function tableCount(db: DatabaseHandle): number {
   return typeof count === 'number' ? count : 0;
 }
 
-function migrate(db: DatabaseHandle, filePath: string): void {
+function legacyRoundFloor(requests: Iterable<string>, prefix: string): number {
+  // An old driver chose n after n-1 debits. A missing event cannot erase
+  // that lower bound. A second run at n under another epoch is additional
+  // work even if the journal has a gap between n and the highest ordinal.
+  const seen = new Set<number>();
+  let highest = 0;
+  let repeated = 0;
+  for (const request of requests) {
+    if (!request.startsWith(prefix)) continue;
+    const parts = /^([1-9]\d*):e[1-9]\d*$/u.exec(request.slice(prefix.length));
+    if (!parts) continue;
+    const ordinal = Number(parts[1]);
+    if (ordinal > MAX_GOAL_ROUNDS) continue;
+    if (seen.has(ordinal)) repeated += 1;
+    seen.add(ordinal);
+    highest = Math.max(highest, ordinal);
+  }
+  return highest + repeated;
+}
+
+function reconcileLegacyRounds(db: DatabaseHandle, options: GoalStoreOptions): void {
+  const journal = options.legacyRunJournal;
+  if (!journal) return;
+  const batch = db.prepare<[string], Pick<GoalRow, 'goal_id' | 'session_id' | 'rounds_used'>>(
+    'SELECT goal_id, session_id, rounds_used FROM goals WHERE goal_id > ? ORDER BY goal_id LIMIT 128');
+  const read = db.prepare<[string], GoalRow>('SELECT * FROM goals WHERE goal_id = ?');
+  const repair = db.prepare(`
+    UPDATE goals SET rounds_used = ?, revision = revision + 1, updated_at = MAX(updated_at, ?),
+      status = ?, blocked_reason = ?, blockers_json = ? WHERE goal_id = ?
+  `);
+  let cursor = '';
+  for (;;) {
+    const rows = batch.all(cursor);
+    if (!rows.length) return;
+    for (const row of rows) {
+      cursor = row.goal_id;
+      const prefix = 'goal:' + row.goal_id + ':r';
+      const requests = journal.automationRequestIds(row.session_id, prefix, '继续目标');
+      const minimum = legacyRoundFloor(requests, prefix);
+      if (minimum <= row.rounds_used) continue;
+      const goal = read.get(row.goal_id)!;
+      const terminal = goal.status === 'complete' || goal.status === 'cancelled';
+      const notice = 'Recovered at least ' + String(minimum) + ' autonomous rounds from the previous version. ' +
+        'Check the runs, side effects and usage before resuming.';
+      const result = repair.run(minimum, (options.now ?? Date.now)(), terminal ? goal.status : 'blocked',
+        terminal ? goal.blocked_reason : goal.blocked_reason ?? notice,
+        terminal ? goal.blockers_json : JSON.stringify(limit([...parseBlockers(goal.blockers_json), notice], MAX_BLOCKERS)),
+        row.goal_id);
+      if (result.changes !== 1) {
+        throw new GoalStoreError('GOAL_STORE_FAILURE', 'The legacy round adjustment was not persisted.');
+      }
+    }
+  }
+}
+
+function migrate(db: DatabaseHandle, filePath: string, options: GoalStoreOptions): void {
   const version: unknown = db.pragma('user_version', { simple: true });
   if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
     throw new GoalStoreError('GOAL_STORE_FAILURE', 'Could not read the goal SQLite schema version.');
@@ -250,6 +309,7 @@ function migrate(db: DatabaseHandle, filePath: string): void {
     db.transaction(() => {
       db.exec(`ALTER TABLE goals ADD COLUMN pending_request_id TEXT
         CHECK (pending_request_id IS NULL OR (status = 'active' AND rounds_used > 0))`);
+      reconcileLegacyRounds(db, options);
       db.pragma('user_version = ' + String(GOAL_SCHEMA_VERSION));
     })();
     return;
@@ -274,6 +334,7 @@ function migrate(db: DatabaseHandle, filePath: string): void {
         FROM goals_v1_backup;
       `);
       db.exec('DROP TABLE goals_v1_backup;');
+      reconcileLegacyRounds(db, options);
       db.pragma('user_version = ' + String(GOAL_SCHEMA_VERSION));
     })();
     return;
@@ -318,7 +379,7 @@ export class GoalStore {
       db.pragma('journal_mode = WAL');
       db.pragma('synchronous = FULL');
       db.pragma('foreign_keys = ON');
-      migrate(db, filePath);
+      migrate(db, filePath, options);
     } catch (error) {
       try { db.close(); } catch { /* Preserve the open/migration error. */ }
       if (error instanceof GoalStoreError) throw error;

@@ -801,6 +801,32 @@ export class SqliteStore implements Store {
     return active === undefined ? null : storedRun(active);
   }
 
+  /** Read only the first user event of matching runs. A later correction
+   * can reuse a request ID and cannot establish the origin of that run. */
+  *automationRequestIds(sessionId: string, prefix: string, label: string): Iterable<string> {
+    this.#assertOpen();
+    const rows = this.#db.prepare<[string, string, string], {
+      request_id: string; run_id: string; event_id: string; payload_json: string;
+    }>(`
+      SELECT r.request_id, r.run_id, e.event_id, e.payload_json
+      FROM runs r JOIN events e ON e.event_id = (
+        SELECT u.event_id FROM events u INDEXED BY events_run_id
+        WHERE u.run_id = r.run_id AND u.session_id = r.session_id AND u.type = 'message.user'
+        ORDER BY u.seq LIMIT 1
+      )
+      WHERE r.session_id = ? AND r.request_id >= ? AND r.request_id < ?
+    `).iterate(sessionId, prefix, prefix + '\uffff');
+    for (const row of rows) {
+      const first = storedEvent(row.payload_json);
+      if (first.type !== 'message.user' || first.id !== row.event_id ||
+          first.sessionId !== sessionId || first.runId !== row.run_id) {
+        throw new RuntimeError('STORE_FAILURE', 'Automation journal identity mismatch.');
+      }
+      if (first.requestId === row.request_id && first.message.origin?.kind === 'automation' &&
+          first.message.origin.label === label) yield row.request_id;
+    }
+  }
+
   async reserveRun(input: ReserveRunInput): Promise<ReserveRunResult> {
     const parsed = parseInput(ReserveRunSchema, 'reserveRun', input);
     try {
