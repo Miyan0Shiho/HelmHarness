@@ -58,6 +58,8 @@ try {
   const errors: string[] = [];
   let external = 0;
   let posts = 0;
+  const compactIds: string[] = [];
+  const correctionIds: string[] = [];
   const context = '后续任务需要核对这里的原始记录。'.repeat(80);
   try {
     for (const phase of ['initial', 'restart']) {
@@ -74,10 +76,19 @@ try {
         try {
           page.on('pageerror', error => errors.push(error.message));
           page.on('response', res => { if (res.status() >= 500) errors.push(res.url()); });
-          await page.route('**/*', route => {
+          await page.route('**/*', async route => {
             const req = route.request();
             if (new URL(req.url()).origin !== origin) { external++; return route.abort(); }
-            if (req.method() === 'POST' && /\/(?:messages|compact|rewind)$/.test(req.url())) posts++;
+            if (req.method() === 'POST' && /\/(?:messages|compact|rewind|steer)$/.test(req.url())) posts++;
+            if (req.method() === 'POST' && /\/(?:compact|steer)$/.test(req.url())) {
+              const ids = req.url().endsWith('/compact') ? compactIds : correctionIds;
+              ids.push(req.postDataJSON().requestId);
+              if (ids.length % 2 === 1) {
+                const accepted = await route.fetch();
+                if (!accepted.ok()) return route.fulfill({ response: accepted });
+                return route.abort();
+              }
+            }
             return route.continue();
           });
           await page.goto(origin);
@@ -115,29 +126,60 @@ try {
             await page.getByText('收到新请求', { exact: true }).first().waitFor();
             assert.equal(await warning.count(), 0);
             await page.locator('[data-composer-compact]').click();
+            const missingSummary = page.locator('[data-unconfirmed-action="compact"]');
+            await missingSummary.waitFor();
             await check(/压缩请求/);
             await page.reload();
+            await missingSummary.waitFor();
             await check(/压缩请求/);
+            await page.locator('[data-composer-compact]').click();
+            await page.locator('[data-steer-notice]').filter({ hasText: '没有重复启动' }).waitFor();
+            await missingSummary.waitFor({ state: 'hidden' });
+            await check(/压缩请求/);
+            assert.equal(compactIds.length, 2);
+            assert.ok(compactIds[0] && compactIds[0] === compactIds[1]);
             assert.deepEqual(calls, ['write', 'after-write', 'continue', 'summary']);
             await submit('等待中止');
             await page.getByText('正在等待中止信号').first().waitFor();
+            const missingCorrection = page.locator('[data-unconfirmed-action="steer"]');
+            const send = page.locator('[data-composer-send]');
+            await submit('请改用第二行');
+            await missingCorrection.waitFor();
+            assert.equal(await composer.textContent(), '请改用第二行');
+            await send.click();
+            await page.locator('[data-steer-notice]').filter({ hasText: '没有重复提交' }).waitFor();
+            assert.equal(correctionIds.length, 2);
+            assert.ok(correctionIds[0] && correctionIds[0] === correctionIds[1]);
+            await submit('这条纠正不应变成另一轮');
+            await missingCorrection.waitFor();
+            assert.notEqual(correctionIds[2], correctionIds[0]);
             await page.locator('[data-composer-stop]').click();
             const stopped = page.locator('[data-provider-warning="cancelled"]');
             await stopped.waitFor();
             await page.reload();
             await stopped.waitFor();
+            await missingCorrection.waitFor();
+            assert.ok(await send.isDisabled());
+            assert.equal(await composer.textContent(), '这条纠正不应变成另一轮');
+            await missingCorrection.getByRole('button').click();
+            await missingCorrection.waitFor({ state: 'hidden' });
+            assert.ok(await send.isEnabled());
             assert.match(await stopped.innerText(), /如果请求已发出.*可能计费.*不会自动撤销/);
             assert.equal(await warning.count(), 0);
+            const [session] = await app.service.listSessions();
+            const events = await app.service.events({ sessionId: session!.sessionId });
+            assert.equal(events.filter(row => row.event.type === 'steering.queued').length, 2);
           }
         } finally { await page.close(); }
       } finally { await app.close(); }
     }
-    assert.equal(posts, 4);
+    assert.equal(posts, 8);
     assert.deepEqual(calls, ['write', 'after-write', 'continue', 'summary', 'stop']);
     assert.deepEqual(errors, []);
     assert.equal(external, 0);
     console.log(JSON.stringify({ mode: 'controlled_browser', status: 'passed', chrome: browser.version(),
-      calls, posts, restart: true, manualSummary: true, cancelled: true, external, realModelCalls: 0 }));
+      calls, posts, restart: true, manualSummary: true, cancelled: true, lostLocalReceipts: 3,
+      explicitRetries: 2, external, realModelCalls: 0 }));
   } finally { await browser.close(); }
 } finally {
   if (dirname(temp) === base && realpathSync(temp) === temp) {

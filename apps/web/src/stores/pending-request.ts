@@ -19,6 +19,7 @@ function read(key: string): SavedRequest | undefined {
 }
 
 export const hasPendingRequest = (key: string) => read(key) !== undefined;
+export const pendingRequestId = (key: string) => read(key)?.requestId ?? null;
 
 export function forgetRequest(key: string) {
   pending.delete(key);
@@ -31,9 +32,19 @@ export async function identifyRequest(key: string, fields: readonly unknown[], r
   const restored = previous && !pending.has(key) && revision === undefined;
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(fields)));
   const digest = Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2, '0')).join('');
+  return intentFor(key, digest, previous, revision, restored);
+}
+
+// The session key is the entire payload of a manual compaction. Reserve it
+// synchronously before another click or a stream record can overtake the POST.
+export function identifyCompaction(key: string) {
+  return intentFor(key, 'compact', read(key));
+}
+
+function intentFor(key: string, digest: string, previous?: SavedRequest, revision?: number, restored = false) {
   const retry = previous?.digest === digest && previous.revision === revision;
   // RAM-only options can disappear on reload without a user edit.
-  const unmatchedAfterReload = !retry && restored ? previous.requestId : undefined;
+  const unmatchedAfterReload = !retry && restored ? previous?.requestId : undefined;
   const requestId = retry ? previous.requestId : crypto.randomUUID();
   return {
     requestId, retry, unmatchedAfterReload,

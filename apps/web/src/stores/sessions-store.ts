@@ -3,9 +3,9 @@ import { useUiStore } from './ui-store.ts';
 import { clearWorkspaceEdits } from './workspace-drafts.ts';
 import { submitRewind } from './rewind-request.ts';
 import { checkBeforeSteering, hasPendingPrompt, submitPrompt } from './prompt-request.ts';
+import { checkPendingCorrection, submitCompaction, submitCorrection } from './action-request.ts';
 import {
   cancelSession,
-  compactSession,
   controlGoal,
   createGoal,
   createSession,
@@ -25,7 +25,6 @@ import {
   renameSession,
   resolveApproval,
   resolveQuestionPrompt,
-  steerSession,
   updateSessionPermissions,
 } from '../api/endpoints.ts';
 import { ApiError, describeError } from '../api/client.ts';
@@ -1095,6 +1094,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const trimmed = text.trim();
       const hasAttachments = Boolean(options?.attachments && options.attachments.length > 0);
       if (!trimmed && !hasAttachments) return;
+      checkPendingCorrection(id);
       const effectiveText = trimmed || '请查看并分析我附加的文件/图片。';
       const current = watchSelection(id);
       const { lastSeq } = get();
@@ -1124,17 +1124,24 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const trimmed = text.trim();
       if (!trimmed) return;
       const current = watchSelection(id);
+      const revision = useUiStore.getState().draftRevisionBySession[id];
       if (hasPendingPrompt(id)) {
-        const revision = useUiStore.getState().draftRevisionBySession[id];
         if (await checkBeforeSteering(id, trimmed, skills, revision)) {
           if (current() && state.activity === get().activity) set({ steerNotice: '已核对上一条消息，未重复提交纠正。' });
           return;
         }
         if (!current() || state.activity !== get().activity) throw new Error('运行已变化，请核对后再纠正。');
       }
-      await steerSession(id, state.activity.run.runId, crypto.randomUUID(), trimmed, skills);
+      const runId = state.activity.run.runId;
+      const result = await submitCorrection(id, { runId, text: trimmed, skills: [...(skills ?? [])], revision }, () => {
+        const activity = get().activity;
+        return current() && activity.kind === 'run' && activity.run.runId === runId
+          && useUiStore.getState().draftRevisionBySession[id] === revision;
+      });
       if (!current() || state.lastSeq !== get().lastSeq || state.activity !== get().activity) return;
-      set({ steerNotice: '已接收纠正要求，当前步骤完成后立即应用。' });
+      set({ steerNotice: result.duplicate
+        ? '服务已接收原纠正，本次没有重复提交。'
+        : '已接收纠正要求，当前步骤完成后立即应用。' });
     },
 
     async stopActive(id, rendered) {
@@ -1154,14 +1161,18 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const { activeSessionId: id, lastSeq } = get();
       if (!id) return;
       const generation = loadGeneration;
-      const res = await compactSession(id, crypto.randomUUID());
+      const res = await submitCompaction(id, () => generation === loadGeneration
+        && get().activeSessionId === id && get().activity.kind === 'idle' && get().lastSeq === lastSeq);
       // The event stream can finish before this POST resolves. A late acknowledgement
       // must not revive a finished operation, even if the banner has been dismissed.
       const current = get();
       if (generation !== loadGeneration || current.activeSessionId !== id
         || current.lastSeq !== lastSeq || current.activity.kind !== 'idle') return;
       // A replay acknowledges the original identity, not a new running job.
-      if (res.duplicate) return current.refreshActiveSession();
+      if (res.duplicate) {
+        set({ steerNotice: '服务已接收原压缩请求，本次没有重复启动。' });
+        return current.refreshActiveSession();
+      }
       expectedCompactionId = res.compactionId;
       set({
         activity: { kind: 'compaction', compactionId: res.compactionId },
