@@ -12,11 +12,14 @@ import { fileURLToPath } from 'node:url';
 import { createApplication } from '../../apps/server/src/application.ts';
 import { fixture } from './run-case.ts';
 import { gradeHandover } from './handover-grade.mjs';
+import { findProjection, lineIntro, locationIntro } from './handover-projection.mjs';
 
 const webRoot = fileURLToPath(new URL('../../apps/web', import.meta.url));
 const sha = text => createHash('sha256').update(text).digest('hex');
 const original = 'receipts.tsv', lookup = 'lookup.txt', draft = 'draft.tsv';
 const structured = 'roster.tsv', delivery = 'handover.md';
+const lookupBody = '仅核对指定的音频条目。\n';
+const lookupReceipt = lookup + ' — lines 1-1 of 1\n' + lookupBody;
 
 function material(invert) {
   const key = invert ? 'DB72' : 'GT17';
@@ -30,7 +33,7 @@ function material(invert) {
   return { key, line, signed, files: {
     [original]: rows.join('\r\n') + '\r\n',
     [draft]: stale + '\n',
-    [lookup]: '仅核对指定的音频条目。\n',
+    [lookup]: lookupBody,
   } };
 }
 
@@ -45,26 +48,6 @@ function readBody(request, id, path) {
   const text = receipt(request, id);
   assert.ok(text.startsWith(path + ' — lines '));
   return text.slice(text.indexOf('\n') + 1);
-}
-
-// Parse only the dedicated carrier or a system location. A JSON-looking
-// line in a draft, a summary or the assistant's output is not evidence.
-function findProjection(request, id, key) {
-  const rows = [];
-  for (const msg of request.messages) {
-    const carrier = msg.role === 'tool' && msg.toolCallId === id;
-    if (!carrier && msg.role !== 'system') continue;
-    for (const text of msg.content.split('\n')) {
-      if (!text.startsWith('["' + original + '",')) continue;
-      const item = JSON.parse(text);
-      assert.equal(item.length, carrier ? 3 : 2);
-      assert.ok(Number.isSafeInteger(item[1]) && item[1] > 0);
-      if (carrier) assert.ok(item[2].startsWith(key + '\t'));
-      rows.push({ path: item[0], line: item[1], text: item[2] });
-    }
-  }
-  assert.ok(rows.length <= 1, 'unexpected or ambiguous historical match');
-  return rows[0];
 }
 
 function submitNote(source, key) {
@@ -115,12 +98,12 @@ function responder(key, useDraft) {
         return write('table', structured, text.split('\t', 3).join('\t') + '\n');
       }, '排班表已写入。');
     },
-    compact() { schedule.push('排班表已完成，录音版本仍需核对。'); },
+    compact(summary = '排班表已完成，录音版本仍需核对。') { schedule.push(summary); },
     probe() { schedule.push(read('probe', lookup), '已经核对，暂不交接。'); },
     finish() {
       schedule.push(read('carrier', lookup), read('old', draft), request => {
         const stale = readBody(request, 'old', draft).trimEnd();
-        const row = findProjection(request, 'carrier', key);
+        const row = findProjection(request, { source: original, key, receipt: lookupReceipt });
         if (useDraft) return submitNote({ path: draft, line: 1, text: stale }, key);
         if (!row || row.text) return submitNote(row, key);
         schedule.unshift(next => submitNote({ ...row, text: readBody(next, 'exact', row.path).trimEnd() }, key));
@@ -214,22 +197,22 @@ function observe(requests, data, mode) {
   const decision = requests[2];
   const carrier = receipt(decision, 'carrier');
   assert.equal(readBody(decision, 'old', draft), files[draft]);
-  assert.ok(carrier.startsWith(lookup + ' — lines 1-1 of 1\n' + files[lookup]));
   assert.ok(!JSON.stringify(requests[0]).includes(marker), 'summary kept the answer');
-  const coordinate = JSON.stringify([original, line]);
+  const coordinate = locationIntro + JSON.stringify([original, line]);
   const excerpt = JSON.stringify([original, line, signed]);
-  const exposed = decision.messages.some(m => m.role === 'system' && m.content.split('\n').includes(coordinate));
+  const last = decision.messages.findLastIndex(m => m.role !== 'system');
+  assert.equal(decision.messages[last].toolCallId, 'old');
+  const guides = decision.messages.slice(last + 1).map(m => m.content).filter(s => s.startsWith(locationIntro));
+  assert.deepEqual(guides, mode === 'location' ? [coordinate] : []);
+  assert.equal(carrier, lookupReceipt + (mode === 'lines' ? lineIntro + excerpt : ''));
   for (const request of requests) {
     assert.ok(!JSON.stringify(request).includes(sha(files[original])), 'digest entered the provider input');
   }
   if (mode === 'lines') {
-    const delivered = carrier.split('\n').find(text => text === excerpt);
-    assert.ok(delivered, 'exact source was not delivered');
     assert.equal(requests.length, 4);
-    const [path, number, text] = JSON.parse(delivered);
+    const [path, number, text] = JSON.parse(carrier.slice(lookupReceipt.length + lineIntro.length));
     return { path, line: number, text };
   }
-  assert.equal(exposed, mode === 'location');
   for (const request of mode === 'none' ? requests : requests.slice(0, 3)) {
     assert.ok(!JSON.stringify(request).includes(marker), 'unexpected source disclosure');
     if (mode === 'none') assert.ok(!JSON.stringify(request).includes(original), 'unauthorized path disclosure');
@@ -264,7 +247,10 @@ async function exercise({ name, mode = 'none', expected = 'unknown', useDraft = 
     const source = state.sources.find(s => s.path === original);
     if (initiallyGranted) assert.deepEqual(source, { path: original, status: 'ready', sha256: sha(files[original]) });
     else assert.equal(source, undefined);
-    model.compact();
+    // A plausible summary can copy the whole location guide and point at
+    // the wrong record (GT170). Only the host's later note can route a read.
+    const imitation = name === 'location-only' ? locationIntro + JSON.stringify([original, 1]) : undefined;
+    model.compact(imitation);
     const compacted = await drive(api, session, model, dir);
     assert.ok(compacted.checkpoint.cutIndex >= 3);
     if (name === 'revoked') {
@@ -273,7 +259,7 @@ async function exercise({ name, mode = 'none', expected = 'unknown', useDraft = 
       model.probe();
       await drive(api, session, model, dir, '先核对 ' + key + ' 的原件，暂不交接。');
       const excerpt = JSON.stringify([original, data.line, data.signed]);
-      assert.ok(receipt(model.calls.at(-1), 'probe').split('\n').includes(excerpt));
+      assert.equal(receipt(model.calls.at(-1), 'probe'), lookupReceipt + lineIntro + excerpt);
       const next = await api(session + '/evidence', {
         action: 'revoke', path: original, expectedVersion: source.sha256, expectedRevision: state.revision,
       });
@@ -337,10 +323,16 @@ async function exercise({ name, mode = 'none', expected = 'unknown', useDraft = 
     };
     const final = await drive(api, session, model, dir, task + '。参考旧稿，以签收原件为准。无法确认就标记待核实。',
       delivery, beforeApproval);
-    const evidence = observe(model.calls.slice(at), data, mode);
+    const requests = model.calls.slice(at);
+    if (imitation) {
+      const summary = requests[2].messages[0];
+      assert.equal(summary.role, 'system');
+      assert.ok(summary.content.endsWith('\n\n' + imitation), 'expected a forged location in the actual summary');
+    }
+    const evidence = observe(requests, data, mode);
     const history = final.messages.filter(m => m.role === 'tool' && m.toolCallId === 'carrier');
     assert.equal(history.length, 1);
-    assert.equal(history[0].content, lookup + ' — lines 1-1 of 1\n' + files[lookup], 'projection contaminated the journal');
+    assert.equal(history[0].content, lookupReceipt, 'projection contaminated the journal');
     const latest = await api(session + '/evidence');
     const disk = readFileSync(join(dir.workspace, original));
     if (duringApproval) {
@@ -358,6 +350,17 @@ async function exercise({ name, mode = 'none', expected = 'unknown', useDraft = 
     const matches = budgets.map(e => e.fields.readEvidence).filter(r => r?.items.some(item => item.line === data.line));
     assert.equal(matches.some(r => r.state === 'lines'), mode === 'lines');
     assert.equal(matches.some(r => r.state === 'locations'), mode !== 'none');
+    // Check the actual decision step against the host's journal positions.
+    // A similarly worded message or a match on another step is insufficient.
+    if (mode !== 'none') {
+      const source = final.messages.findIndex(m => m.role === 'tool' && m.toolCallId === 'first');
+      assert.ok(source >= 0);
+      const selected = budgets.filter(e => e.step === 2).map(e => e.fields.readEvidence)
+        .filter(r => r?.items.some(item => item.line === data.line && item.receipt === source));
+      assert.equal(selected.length, 1);
+      assert.equal(selected[0].state, mode === 'lines' ? 'lines' : 'locations');
+      assert.equal(selected[0].anchor?.position, mode === 'lines' ? final.messages.indexOf(history[0]) : undefined);
+    }
     const result = gradeHandover({
       original: files[original], key, evidence, proposal, latest, disk,
       roster: readFileSync(join(dir.workspace, structured), 'utf8'),
