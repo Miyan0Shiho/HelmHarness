@@ -123,9 +123,17 @@ export function wrapToolsWithCheckpoints(
             const warning = incompleteShadow ? '工作区影子快照不完整。恢复前请单独核对未记录的改动。' : '';
             manager.recordNonRecoverable({ ...scope, summary: (external ?? '') + warning });
           }
-        } catch (error) {
+        } catch {
           manager.captureEvidence(context, tool, 'checkpoint_error', snapshots, beforeTree);
-          throw error;
+          const summary = '文件检查点记录失败。工具已经执行，部分或全部文件可能已修改。请先核对工作区，不要直接重试。';
+          try {
+            // Independent of the rolled back file batch. A complete stage
+            // restore must stay blocked even after restarting the service.
+            manager.recordNonRecoverable({ ...scope, summary, captureFailed: true });
+          } catch {
+            throw new CheckpointError('CHECKPOINT_CAPTURE_FAILED', summary + '警示也未能保存。', 500);
+          }
+          throw new CheckpointError('CHECKPOINT_CAPTURE_FAILED', summary, 500);
         }
       };
       let result: ToolResult;

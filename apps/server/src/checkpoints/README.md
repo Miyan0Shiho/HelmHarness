@@ -20,6 +20,10 @@ Git 在受保护的临时目录中处理补丁。只复制计划中的文件，�
 
 旧检查点库在事务中为 `file_checkpoints` 补充 `external_base` 列。相邻阶段的写后、写前摘要不一致时按外部改动保护，原摘要和快照不变。旧版无法区分这种差异是否来自主动回退，升级后可能需要额外确认。旧版已合并到同一行且丢失的阶段内版本无法重建。测试见[跨轮保存保护](../../tests/checkpoint-saves.test.ts)。
 
+## 记录失败时
+
+一次工具调用涉及的所有文件、追踪摘要和外部保存标记在同一笔 SQLite 事务中提交。批量记录失败会撤回这一批数据库变更，已经写入工作区的文件仍会保留。遇到 `CHECKPOINT_CAPTURE_FAILED`，先核对磁盘内容，避免直接重试。服务会尝试独立保存故障警示。警示一旦写入，跨过这次故障的整阶段恢复会返回 `409 CHECKPOINT_INCOMPLETE`，强制恢复同样受限。仍可逐个恢复有完整记录的文件。若连警示也无法保存，错误中会明确说明，重启后不能依赖故障标记。见[批量记录故障测试](../../tests/checkpoint-batch.test.ts)。
+
 发布和恢复都无法把文件系统与 SQLite 合并成一次防断电事务。Node 不提供按摘要条件替换或删除的系统调用，最后一次核验与文件名操作之间仍有竞态。执行期间避免同时写同一文件。
 
 用 `node --test --test-concurrency=1 apps/server/tests/checkpoint-mutations.test.ts apps/server/tests/checkpoint-publication.test.ts apps/server/tests/tools-patch.test.ts` 在临时工作区复验。测试使用本地 Git 与 SQLite，不需要模型密钥。

@@ -69,6 +69,7 @@ export class CheckpointStore {
         tool_call_id TEXT NOT NULL,
         tool_name TEXT NOT NULL,
         summary TEXT NOT NULL,
+        capture_failed INTEGER NOT NULL DEFAULT 0,
         at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_non_rec_cp ON non_recoverable_ops(checkpoint_id, at ASC);
@@ -82,7 +83,11 @@ export class CheckpointStore {
       CREATE INDEX IF NOT EXISTS idx_tracked_hashes ON tracked_hashes(session_id, rel_path);
     `);
     try {
-      this.#db.transaction(() => this.#upgradeExternalBases()).immediate();
+      this.#db.transaction(() => {
+        this.#upgradeExternalBases();
+        const capture = this.#db.prepare("SELECT 1 FROM pragma_table_info('non_recoverable_ops') WHERE name = 'capture_failed'").get();
+        if (!capture) this.#db.exec('ALTER TABLE non_recoverable_ops ADD COLUMN capture_failed INTEGER NOT NULL DEFAULT 0');
+      }).immediate();
     } catch (error) {
       this.#db.close();
       throw error;
@@ -194,7 +199,16 @@ export class CheckpointStore {
   }
 
   upsertFileEntry(entry: FileCheckpointEntry): void {
-    this.#db.transaction(() => this.#upsertFileEntry(entry)).immediate();
+    this.upsertFileEntries([entry]);
+  }
+
+  /** Keep each tool's file, warning and tracking rows together. File reads,
+   * Git and blob preparation are deliberately outside the SQLite write lock. */
+  upsertFileEntries(entries: readonly FileCheckpointEntry[]): void {
+    if (!entries.length) return;
+    this.#db.transaction(() => {
+      for (const entry of entries) this.#upsertFileEntry(entry);
+    }).immediate();
   }
 
   #upsertFileEntry(entry: FileCheckpointEntry): void {
@@ -293,14 +307,23 @@ export class CheckpointStore {
     return row === undefined ? null : mapFileRow(row);
   }
 
-  recordNonRecoverableOp(entry: NonRecoverableOpEntry): void {
+  recordNonRecoverableOp(entry: NonRecoverableOpEntry, captureFailed = false): void {
     this.#db.prepare(`
       INSERT INTO non_recoverable_ops (
-        op_id, checkpoint_id, session_id, run_id, tool_call_id, tool_name, summary, at
+        op_id, checkpoint_id, session_id, run_id, tool_call_id, tool_name, summary, capture_failed, at
       ) VALUES (
-        @opId, @checkpointId, @sessionId, @runId, @toolCallId, @toolName, @summary, @at
+        @opId, @checkpointId, @sessionId, @runId, @toolCallId, @toolName, @summary, @captureFailed, @at
       )
-    `).run(entry);
+    `).run({ ...entry, captureFailed: captureFailed ? 1 : 0 });
+  }
+
+  hasCaptureFailureSince(sessionId: string, checkpointId: string): boolean {
+    return this.#db.prepare(`
+      SELECT 1 FROM non_recoverable_ops o JOIN stage_checkpoints s ON s.checkpoint_id = o.checkpoint_id
+      WHERE o.session_id = ? AND o.capture_failed = 1 AND s.rowid >= (
+        SELECT rowid FROM stage_checkpoints WHERE checkpoint_id = ?
+      ) LIMIT 1
+    `).get(sessionId, checkpointId) !== undefined;
   }
 
   listNonRecoverableOps(checkpointId: string): NonRecoverableOpEntry[] {

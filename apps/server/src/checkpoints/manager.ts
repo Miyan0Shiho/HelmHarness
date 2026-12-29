@@ -33,6 +33,13 @@ export interface PreEditSnapshot {
   readonly missingParents?: readonly string[];
 }
 
+interface PendingFile {
+  readonly entry: FileCheckpointEntry;
+  readonly parents: readonly string[];
+  readonly bytes: number | null;
+  readonly observed: Buffer | null;
+}
+
 function hashBuffer(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex');
 }
@@ -155,18 +162,28 @@ export class CheckpointManager implements CheckpointManagementApi {
     }));
   }
 
-  #fileEvidence(entry: FileCheckpointEntry, effectiveEntryId: string, source: 'shadow' | 'direct', data: Buffer | null) {
-    observe(this.#diagnostics, { sessionId: entry.sessionId, runId: entry.runId }, 'tool.effect', e => ({
-      stage: 'changed', source, call: e.ref(entry.toolCallId), tool: e.tool(entry.toolName),
-      checkpoint: e.ref(entry.checkpointId), entry: e.ref(effectiveEntryId),
-      path: e.text('path', entry.relPath.replaceAll('\\', '/')),
-      beforeExists: entry.beforeExists, afterExists: entry.afterExists,
-      beforeVersion: entry.beforeSha256 ? e.ref(entry.beforeSha256) : null,
-      afterVersion: entry.afterSha256 ? e.ref(entry.afterSha256) : null,
-      bytes: data?.length ?? null,
-      ...(data && data.length <= 262144 && !looksBinary(data)
-        ? { observed: e.text('artifact', data.toString('utf8')) } : {}),
-    }));
+  #pendingFile(entry: FileCheckpointEntry, data: Buffer | null, parents: readonly string[] = []): PendingFile {
+    return {
+      entry, parents, bytes: data?.length ?? null,
+      observed: this.#diagnostics && data && data.length <= 262144 && !looksBinary(data) ? data : null,
+    };
+  }
+
+  #commitFiles(changes: readonly PendingFile[], source: 'shadow' | 'direct'): void {
+    this.#store.upsertFileEntries(changes.map(change => change.entry));
+    // Never advertise a partial transaction to traces or directory cleanup.
+    for (const { entry, parents, bytes, observed } of changes) {
+      if (parents.length) this.#observeParents(entry, parents);
+      observe(this.#diagnostics, { sessionId: entry.sessionId, runId: entry.runId }, 'tool.effect', e => ({
+        stage: 'changed', source, call: e.ref(entry.toolCallId), tool: e.tool(entry.toolName),
+        checkpoint: e.ref(entry.checkpointId), entry: e.ref(entry.entryId),
+        path: e.text('path', entry.relPath.replaceAll('\\', '/')),
+        beforeExists: entry.beforeExists, afterExists: entry.afterExists,
+        beforeVersion: entry.beforeSha256 ? e.ref(entry.beforeSha256) : null,
+        afterVersion: entry.afterSha256 ? e.ref(entry.afterSha256) : null, bytes,
+        ...(observed ? { observed: e.text('artifact', observed.toString('utf8')) } : {}),
+      }));
+    }
   }
 
   captureShadowBefore(sessionId: string, cwd: string): ShadowTree | null {
@@ -213,6 +230,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       now,
     });
 
+    const pending: PendingFile[] = [];
     for (const change of changes) {
       // Removing a gitignore rule can make a pre-existing file look new.
       if (change.status === 'A' && before.mayHaveExisted(change.path)) {
@@ -261,7 +279,7 @@ export class CheckpointManager implements CheckpointManagementApi {
         : beforeData;
 
       const entry: FileCheckpointEntry = {
-        entryId: randomUUID(),
+        entryId: existingEntry?.entryId ?? randomUUID(),
         checkpointId: stage.checkpointId,
         sessionId: input.sessionId,
         runId: input.runId,
@@ -276,12 +294,10 @@ export class CheckpointManager implements CheckpointManagementApi {
         diffPreview: buildDiffPreview(relPath, effectiveBeforeData, afterData),
         updatedAt: now,
       };
-      this.#store.upsertFileEntry(entry);
-      if (!beforeExists && afterExists) {
-        this.#observeParents(entry, missingParents(guard, canonical, dir => before.mayHaveExisted(guard.relativePath(dir))));
-      }
-      this.#fileEvidence(entry, existingEntry?.entryId ?? entry.entryId, 'shadow', afterData);
+      pending.push(this.#pendingFile(entry, afterData, !beforeExists && afterExists
+        ? missingParents(guard, canonical, dir => before.mayHaveExisted(guard.relativePath(dir))) : []));
     }
+    this.#commitFiles(pending, 'shadow');
     return complete;
   }
 
@@ -395,6 +411,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     });
 
     const guard = input.cwd && !input.published ? this.#guard(input.cwd) : null;
+    const pending: PendingFile[] = [];
     for (const snap of input.snapshots) {
       if (input.published && !input.published.has(snap.canonicalPath)) continue;
       if (guard && guard.resolve(snap.relPath) !== snap.canonicalPath) {
@@ -425,7 +442,7 @@ export class CheckpointManager implements CheckpointManagementApi {
         : snap.data;
 
       const entry: FileCheckpointEntry = {
-        entryId: randomUUID(),
+        entryId: existingEntry?.entryId ?? randomUUID(),
         checkpointId: stage.checkpointId,
         sessionId: input.sessionId,
         runId: input.runId,
@@ -440,10 +457,9 @@ export class CheckpointManager implements CheckpointManagementApi {
         diffPreview: buildDiffPreview(snap.relPath, effectiveBeforeData, afterData),
         updatedAt: now,
       };
-      this.#store.upsertFileEntry(entry);
-      if (afterExists && snap.missingParents) this.#observeParents(entry, snap.missingParents);
-      this.#fileEvidence(entry, existingEntry?.entryId ?? entry.entryId, 'direct', afterData);
+      pending.push(this.#pendingFile(entry, afterData, afterExists ? snap.missingParents : []));
     }
+    this.#commitFiles(pending, 'direct');
   }
 
   recordNonRecoverable(input: {
@@ -452,6 +468,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly toolCallId: string;
     readonly toolName: string;
     readonly summary: string;
+    readonly captureFailed?: boolean;
   }): void {
     const now = Date.now();
     const stage = this.#store.ensureStage({
@@ -470,7 +487,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       toolName: input.toolName,
       summary: input.summary,
       at: now,
-    });
+    }, input.captureFailed);
     observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({
       stage: 'not_recoverable', operation: e.ref(opId), checkpoint: e.ref(stage.checkpointId),
       call: e.ref(input.toolCallId), tool: e.tool(input.toolName), externalEffect: 'unknown',
@@ -546,6 +563,10 @@ export class CheckpointManager implements CheckpointManagementApi {
     const stage = this.#store.getStage(input.sessionId, input.checkpointId);
     if (stage === null) {
       throw new CheckpointError('CHECKPOINT_NOT_FOUND', 'Checkpoint does not exist in this session.', 404);
+    }
+    if (input.scope === 'stage' && this.#store.hasCaptureFailureSince(input.sessionId, input.checkpointId)) {
+      throw new CheckpointError('CHECKPOINT_INCOMPLETE',
+        '本次恢复范围包含记录失败的文件操作。请先核对工作区，只恢复已记录的单个文件。', 409);
     }
     const allStages = this.#store.listStages(input.sessionId);
     const stageIdx = allStages.findIndex(s => s.checkpointId === stage.checkpointId);

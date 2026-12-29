@@ -24,6 +24,7 @@ function fixture(t: TestContext) {
       const db = new Database(join(dataDir, 'checkpoints.sqlite'));
       try {
         db.exec('ALTER TABLE file_checkpoints DROP COLUMN external_base');
+        db.exec('ALTER TABLE non_recoverable_ops DROP COLUMN capture_failed');
         db.exec('DELETE FROM non_recoverable_ops');
       } finally { db.close(); }
     }
