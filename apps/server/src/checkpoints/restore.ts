@@ -1,9 +1,11 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
-  chmodSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
-  readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
+  chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, linkSync, lstatSync,
+  mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
+  type BigIntStats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { windowsPrivateLeaf, windowsStagedFile } from '../private-path.ts';
 import type { CheckpointStore } from './store.ts';
 import { CheckpointError, type FileCheckpointEntry } from './types.ts';
 
@@ -19,7 +21,43 @@ interface Prepared extends RestoreTarget {
   readonly dir: string;
   readonly backup: string;
   readonly replacement: string;
+  readonly windowsSource?: BigIntStats;
   preserve: boolean;
+}
+
+function restoreDirectory(parent: string): string {
+  if (process.platform !== 'win32') return mkdtempSync(join(parent, '.helm-restore-'));
+  // Fallback copies of the live file must not inherit a shared directory's access.
+  const dir = join(parent, '.helm-restore-' + randomUUID());
+  windowsPrivateLeaf(dir, 'directory');
+  return dir;
+}
+
+function sameFile(stat: BigIntStats | undefined, expected: BigIntStats): boolean {
+  return !!stat && stat.isFile() && stat.dev === expected.dev && stat.ino === expected.ino;
+}
+
+function writeWindowsReplacement(file: Prepared, bytes: Buffer): void {
+  // Windows chmod controls the read-only bit only. Copy an existing destination's
+  // DACL before writing, or create a private file if the original is absent.
+  // The DACL helper requires siblings. Move the empty leaf inside the private
+  // staging directory before writing any snapshot bytes.
+  const sibling = file.dir + '.tmp';
+  const owned = windowsStagedFile(sibling, file.windowsSource ? file.path : undefined);
+  try {
+    renameSync(sibling, file.replacement);
+  } catch (error) {
+    if (sameFile(lstatSync(sibling, { bigint: true, throwIfNoEntry: false }), owned)) unlinkSync(sibling);
+    throw error;
+  }
+  const fd = openSync(file.replacement, constants.O_WRONLY);
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!sameFile(stat, owned) || stat.nlink !== 1n || stat.size !== 0n) {
+      throw new CheckpointError('CHECKPOINT_CONFLICT', 'Restore staging file changed.', 409);
+    }
+    writeFileSync(fd, bytes);
+  } finally { closeSync(fd); }
 }
 
 function checkDisk(file: Pick<Prepared, 'resolve' | 'path' | 'entry'>, expected: string | null): void {
@@ -39,12 +77,19 @@ function prepareBytes(store: CheckpointStore, file: Prepared): void {
   if (bytes === null) {
     throw new CheckpointError('CHECKPOINT_BLOB_MISSING', 'Snapshot blob missing for ' + relPath, 500);
   }
-  writeFileSync(file.replacement, bytes, { flag: 'wx', mode: 0o600 });
+  if (process.platform === 'win32') writeWindowsReplacement(file, bytes);
+  else writeFileSync(file.replacement, bytes, { flag: 'wx', mode: 0o600 });
   if (beforeMode !== null) chmodSync(file.replacement, beforeMode & 0o777);
 }
 
 function apply(file: Prepared): void {
   checkDisk(file, file.current);
+  if (file.windowsSource) {
+    const current = lstatSync(file.path, { bigint: true });
+    if (!sameFile(current, file.windowsSource) || current.ctimeNs !== file.windowsSource.ctimeNs) {
+      throw new CheckpointError('CHECKPOINT_CONFLICT', 'File metadata changed during restore: ' + file.entry.relPath, 409);
+    }
+  }
   if (!file.entry.beforeExists) {
     if (file.current !== null) renameSync(file.path, file.backup);
     return;
@@ -90,8 +135,10 @@ export function restoreFiles(store: CheckpointStore, targets: readonly RestoreTa
           if (dir === created || dir === dirname(dir)) break;
         }
       }
-      const dir = mkdtempSync(join(parent, '.helm-restore-'));
-      const file = { ...target, path, dir, backup: join(dir, 'original'), replacement: join(dir, 'new'), preserve: false };
+      const source = process.platform === 'win32' && target.current !== null && target.entry.beforeExists
+        ? { windowsSource: lstatSync(path, { bigint: true }) } : {};
+      const dir = restoreDirectory(parent);
+      const file = { ...target, path, dir, ...source, backup: join(dir, 'original'), replacement: join(dir, 'new'), preserve: false };
       prepared.push(file);
       prepareBytes(store, file);
     }
