@@ -1105,6 +1105,119 @@ test('global reconnect recovers domain changes made while disconnected', async t
   assert.equal(state().pendingQuestions[0]?.questionId, 'lost');
 });
 
+function sessionMissing(status = 404, code = 'SESSION_NOT_FOUND') {
+  return Response.json({ error: { code, message: 'fixture' } }, { status });
+}
+
+test('reconnect retires a session deleted while offline and cannot replay its approval or old diagnostics', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await state().loadSessions(false);
+  await state().selectSession('A');
+  const first = sources.at(-1)!;
+  first.onopen?.();
+  first.record(1, { type: 'run.status', status: 'running' });
+  first.record(2, { type: 'message.user', message: { role: 'user', content: 'old message' } });
+  first.record(3, { type: 'approval.requested', approvalId: 'gone', toolCallId: 'one', toolName: 'write_file' });
+  assert.equal(state().approvals[0]?.approvalId, 'gone');
+  const ui = useUiStore.getState;
+  ui().setDraft('A', 'retired draft');
+  ui().setDraft('B', 'keep this');
+  t.after(() => ui().setDraft('B', ''));
+  stopSync = state().startGlobalSync();
+  const bus = sources.at(-1)!;
+  bus.onopen?.();
+  bus.onerror?.();
+  first.onerror?.();
+  t.mock.timers.tick(2_000);
+  const resumed = sources.findLast(s => s.url === '/api/stream')!;
+  const orphan = sources.findLast(s => s.url.includes('/sessions/A/stream'))!;
+  assert.notEqual(resumed, bus);
+  assert.notEqual(orphan, first);
+  const staleList = hold('GET /api/sessions');
+  const staleView = hold(observationPath);
+  const missing = hold('GET /api/sessions/A');
+  resumed.onopen?.();
+  // Another client stopped and deleted A while this tab was offline.
+  overrides.set('GET /api/sessions', () => json([snapshot('B').session]));
+  missing(sessionMissing());
+  await new Promise<void>(resolve => setImmediate(resolve));
+  staleList(json([snapshot('A').session, snapshot('B').session]));
+  staleView(observed(10, [withBudget(2, 123)]));
+  orphan.record(4, { type: 'approval.requested', approvalId: 'late', toolCallId: 'extra', toolName: 'write_file' });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(orphan.closed, true);
+  assert.equal(state().activeSessionId, 'B');
+  assert.deepEqual(state().sessions.map(s => s.sessionId), ['B']);
+  assert.deepEqual(state().messages, []);
+  assert.deepEqual(state().approvals, []);
+  assert.equal(state().activity.kind, 'idle');
+  assert.equal(state().sessionObservability?.sessionId, 'B');
+  assert.equal(state().lastBudget, null);
+  assert.equal(ui().draftBySession.A, undefined);
+  assert.equal(ui().draftBySession.B, 'keep this');
+  await assert.rejects(state().decideApproval('gone', 'approve'), /审批/);
+  assert.ok(!requests.some(key => key.startsWith('POST ')));
+});
+
+test('a missing primary snapshot on selection clears the last deleted session', async () => {
+  overrides.set('GET /api/sessions', () => json([snapshot('A').session]));
+  await state().loadSessions(false);
+  overrides.set('GET /api/sessions/A', () => sessionMissing());
+  await state().selectSession('A');
+  assert.equal(state().activeSessionId, null);
+  assert.deepEqual(state().sessions, []);
+  assert.equal(state().loadingSession, false);
+  assert.equal(state().streamStatus, 'idle');
+});
+
+test('optional reads, uncertain HTTP failures and stale missing snapshots cannot discard a current draft', async () => {
+  const path = 'GET /api/sessions/A';
+  await state().loadSessions(false);
+  await state().selectSession('A');
+  const ui = useUiStore.getState;
+  ui().setDraft('A', 'keep');
+  const verify = () => {
+    assert.equal(state().activeSessionId, 'A');
+    assert.equal(state().activeSession?.sessionId, 'A');
+    assert.ok(state().sessions.some(s => s.sessionId === 'A'));
+    assert.equal(ui().draftBySession.A, 'keep');
+  };
+  overrides.set(observationPath, () => sessionMissing());
+  overrides.set('GET /api/sessions/A/files', () => sessionMissing());
+  await state().refreshActiveSession();
+  verify();
+  overrides.set('GET /api/sessions', () => json([snapshot('B').session]));
+  await state().loadSessions(false);
+  assert.equal(state().activeSessionId, 'A');
+  assert.equal(ui().draftBySession.A, 'keep');
+  overrides.delete('GET /api/sessions');
+  await state().loadSessions(false);
+  for (const error of [sessionMissing(404, 'ROUTE_NOT_FOUND'), sessionMissing(403), sessionMissing(503)]) {
+    overrides.set(path, () => error);
+    await state().refreshActiveSession();
+    verify();
+  }
+  for (const reselect of [false, true]) {
+    const stale = hold(path);
+    const pending = state().refreshActiveSession();
+    if (reselect) {
+      await state().selectSession('B');
+      await state().selectSession('A');
+    } else {
+      await state().refreshActiveSession();
+    }
+    stale(sessionMissing());
+    await pending;
+    verify();
+  }
+  const stale = hold(path);
+  const pending = state().selectSession('A');
+  await state().selectSession('A');
+  stale(sessionMissing());
+  await pending;
+  verify();
+});
+
 test('a late permissions change from a past visit cannot overwrite the current policy', async () => {
   await state().selectSession('A');
   const reply = hold('PUT /api/sessions/A/permissions');
