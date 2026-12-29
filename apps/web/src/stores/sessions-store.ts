@@ -562,7 +562,10 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
             requests.delete('pendingQuestions');
             next.pendingQuestions = [];
             next.workbenchRevision = prev.workbenchRevision + 1;
-            if (event.status === 'interrupted' || event.status === 'cancelled') {
+            if (event.reason === 'fork_history_snapshot' || event.runId === null) {
+              // Copied history is not another request from this session.
+              next.lastRunError = null;
+            } else if (event.status === 'interrupted' || event.status === 'cancelled') {
               next.providerWarning = { runId: event.runId, compactionId: null, seq: record.seq, reason: event.status };
               next.lastRunError = null;
             } else if (event.status === 'failed' && event.error?.details?.providerOutcome === 'unknown') {
@@ -632,7 +635,10 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           if (prev.activity.kind === 'compaction') next.activity = { kind: 'idle' };
           if (expectedCompactionId === null || expectedCompactionId === event.compactionId) {
             if (event.error.details?.providerOutcome === 'unknown') {
-              next.providerWarning = { runId: event.runId, compactionId: event.compactionId, seq: record.seq };
+              next.providerWarning = {
+                runId: null, compactionId: event.compactionId, seq: record.seq,
+                ...(event.error.code === 'interrupted' ? { reason: 'interrupted' } : {}),
+              };
               next.compactionBanner = null;
             } else {
               next.compactionBanner = {
@@ -650,7 +656,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           if (prev.activity.kind === 'compaction') next.activity = { kind: 'idle' };
           if (expectedCompactionId === null || expectedCompactionId === event.compactionId) {
             next.providerWarning = {
-              runId: event.runId, compactionId: event.compactionId, seq: record.seq, reason: 'cancelled',
+              runId: null, compactionId: event.compactionId, seq: record.seq, reason: 'cancelled',
             };
             next.compactionBanner = {
               compactionId: event.compactionId,
@@ -952,10 +958,16 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           const cursor = Math.max(prev.lastSeq, pendingDeltaSessionId === id ? pendingDeltaSeq : 0);
           if (view.lastSeq !== cursor || prev.activity !== before.activity || prev.approvals !== before.approvals) return prev;
           const warning = snapshotWarning(view, id);
+          // After a service restart an unfinished compaction.started can itself
+          // be the last journal row. Release only that interrupted operation.
+          const interrupted = warning?.reason === 'interrupted' && prev.activeCompactionId !== null
+            && warning.compactionId === prev.activeCompactionId;
+          if (interrupted && expectedCompactionId === prev.activeCompactionId) expectedCompactionId = null;
           return {
             activeSession: view.session,
             messages: [...view.messages],
             messageRunIds: snapshotRunIds(view),
+            ...(interrupted ? { activeCompactionId: null, compactionBanner: null } : {}),
             // A response without this optional field cannot invalidate an observed SSE warning.
             providerWarning: warning && warning.seq > (prev.providerWarning?.seq ?? 0) ? warning : prev.providerWarning,
             checkpoint: view.checkpoint,

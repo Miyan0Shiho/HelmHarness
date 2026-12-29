@@ -465,6 +465,51 @@ test('automatic compaction and its terminal error yield one owned warning withou
   assert.equal(state().lastRunError, null);
 });
 
+test('a restarted service can end a stranded compaction without advancing the journal cursor', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  const scope = { runId: null, compactionId: 'stranded' };
+  stream.record(1, { type: 'compaction.started', ...scope, durableMessages: 5, estimatedTokens: 400 });
+  assert.equal(state().activeCompactionId, scope.compactionId);
+  const warning = { ...scope, seq: 1, reason: 'interrupted' };
+  overrides.set('GET /api/sessions/A', () => json({ ...snapshot('A', 1), providerWarning: warning }));
+  await state().refreshActiveSession();
+  assert.deepEqual(state().providerWarning, warning);
+  assert.equal(state().activity.kind, 'idle');
+  assert.equal(state().activeCompactionId, null);
+  assert.equal(state().compactionBanner, null);
+  stream.record(2, { type: 'compaction.skipped', runId: null, compactionId: 'second', reason: 'no_history' });
+  assert.equal(state().compactionBanner?.compactionId, 'second');
+  assert.deepEqual(state().providerWarning, warning);
+});
+
+test('replayed interruptions match the snapshot and a copied branch run does not warn about a new charge', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'run.status', status: 'interrupted', reason: 'fork_history_snapshot' });
+  assert.equal(state().providerWarning, null);
+  const scope = { runId: null, compactionId: 'summary' };
+  stream.record(2, { type: 'compaction.started', ...scope, durableMessages: 5, estimatedTokens: 400 });
+  stream.record(3, { type: 'compaction.failed', ...scope, error: { ...uncertainError, code: 'interrupted' } });
+  assert.deepEqual(state().providerWarning, { ...scope, seq: 3, reason: 'interrupted' });
+  assert.equal(state().compactionBanner, null);
+});
+
+test('warnings must belong to a single operation in the visible session through its current cursor', async () => {
+  for (const view of [
+    { providerWarning: { ...uncertainRun, seq: 3 } },
+    { providerWarning: { ...uncertainRun, seq: 0 } },
+    { providerWarning: { ...uncertainRun, compactionId: 'ambiguous' } },
+    { providerWarning: { ...uncertainRun, runId: null } },
+    { providerWarning: uncertainRun, activity: { kind: 'run', run } },
+    { providerWarning: uncertainRun, session: snapshot('B').session },
+  ]) {
+    overrides.set('GET /api/sessions/A', () => json({ ...snapshot('A', 2), ...view }));
+    await state().selectSession('A');
+    assert.equal(state().providerWarning, null);
+  }
+});
+
 for (const reason of ['cancelled', 'interrupted'] as const) {
   test(reason + ' runs retain a distinct caution without claiming dispatch or confirmed charges', async () => {
     await state().selectSession('A');
