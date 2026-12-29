@@ -193,13 +193,19 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 模型填写的 `userRequest` 是对请求的转述，不能作为授权凭据。进展、阻塞、完成说明和依据存入 `goals.sqlite`。完成条件检查结构和是否提供依据，未独立核验模型所说的测试或产物。暂停会保留目标位置，停止会暂停自动续行。服务重启后保留记录并等待显式恢复。
 
-正式服务的自主轮遇到无法证明尚未派发的运行失败时会阻塞，保留已使用轮次。先检查用量和外部副作用，再决定是否恢复。中断或取消也不会自动重开。
+正式服务在派发前将自主轮次与请求编号一起写入目标库。写入失败时不派发。宿主明确在接纳前返回会话忙或压缩忙时，归还对应预留轮次。无法确认派发结果时保留已用轮次并阻塞。先检查用量和外部副作用，再决定是否恢复。中断或取消也不会自动重开。
+
+`GET /api/sessions/:id/goal` 读取当前目标，无未完成目标时可返回最近的终态记录。读取不会启动执行。`POST /api/sessions/:id/goal/control` 接受 `goalId` 和动作 `action`。暂停、停止和取消分别使用 `pause`、`stop`、`cancel`。恢复用 `resume`，调整轮数上限用 `budget` 和 `maxRounds`。这两项都要携带界面上已核对的 `expectedRevision`。恢复未完成目标时缺少版本或版本过期返回 `409 GOAL_REVISION_CONFLICT`。请刷新后重新核对目标、进度和阻塞原因，避免自动套用新版本重试。已取消与已完成的目标不能恢复或修改预算，服务返回 `409 GOAL_TRANSITION_INVALID`。详见[目标生命周期](../apps/server/src/goals/README.md)。
+
+### 升级与请求恢复
+
+升级前关闭服务，备份整个数据目录和另行保管的工作区。首次打开 v1、v2 的 `goals.sqlite` 时会在事务中升至 v3，保留已有目标和计数。若需退回旧程序，先停服，保留现状副本，再恢复升级前同一时点的完整备份。旧备份不含升级后的新消息、审批和目标进度。程序版本回滚不会撤销工具对工作区或外部系统的影响。
 
 普通对话、压缩和自主轮默认均不重发模型请求。DeepSeek 适配器禁止 HTTP 重定向，请直接填写服务的最终地址。断连、超时、网关故障或异常响应流可能发生在上游已经接收请求之后。此时 `run.status` 或 `compaction.failed` 的 `error.details.providerOutcome` 为 `unknown`，自动压缩还会保留 `summaryCode`。同一会话重复提交相同的对话 `requestId` 可查询原运行结果，新请求可能再次计费。接入自定义 Provider、显式开启 SDK 重试或替换 fetch 时需单独核查传输行为。构建运行时后，执行 `node --test apps/server/tests/dispatch-policy.test.ts` 可使用模拟传输和本机回环服务验证。
 
 空闲会话的 `GET /api/sessions/:id` 在最近一次运行或压缩结果未确认时返回可选 `providerWarning`。其中 `seq` 与历史游标来自同一事务，`runId` 和 `compactionId` 中只有对应的一个有值。取消或中断时另有 `reason` 字段，值为 `cancelled` 或 `interrupted`。该提示无法证明实际派发或扣费。新一轮运行或开始压缩会替换此前提示，压缩前因历史不足而跳过会保留原提示。会话分支的历史快照不会产生新的派发提示。
 
-`GET /api/sessions/:id/goal` 读取当前目标，无未完成目标时可返回最近的终态记录。读取不会启动执行。`POST /api/sessions/:id/goal/control` 接受 `goalId` 与 `resume`、`pause`、`stop` 或 `cancel` 动作。调整上限传入 `action: "budget"`、`expectedRevision` 和 `maxRounds`，旧版本返回 409。已取消与已完成的目标不能恢复或修改预算，服务返回 `409 GOAL_TRANSITION_INVALID`。目标展示与接口测试见[审查记录](work/strict-audit.md)。
+手动压缩在执行 Hook 和摘要请求前保存请求编号。相同会话再次提交相同编号，只返回原 `compactionId` 和 `duplicate: true`。应刷新当前活动，避免把旧编号绑定到新任务的停止按钮。若服务重启时预留记录没有终态，会补记中断。旧事件缺少编号时无法追溯去重。自定义 Store 未实现持久化接口时只在同一个 Runtime 实例中去重。详见[手动压缩请求](../packages/runtime/README.md#手动压缩请求)。
 
 ### v0.2.0 MCP、浏览器与桌面
 
