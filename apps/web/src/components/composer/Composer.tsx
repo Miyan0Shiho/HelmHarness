@@ -34,7 +34,10 @@ import type {
   WorkflowView,
 } from '../../api/types.ts';
 import { EMPTY_DRAFT, useComposerDrafts } from '../../stores/composer-drafts.ts';
-import { useSessionsStore } from '../../stores/sessions-store.ts';
+import { useSessionsStore, watchSelection } from '../../stores/sessions-store.ts';
+import {
+  acknowledgeAction, checkPendingCorrection, UnconfirmedAction, useCompactionPending, useUnresolvedAction,
+} from '../../stores/action-request.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { inputUsagePercent } from '../../lib/context-budget.ts';
@@ -133,6 +136,26 @@ function HighlightedSkillName({
   );
 }
 
+function ActionNotice({ id, action, requestId }: { id: string; action: 'steer' | 'compact'; requestId: string }) {
+  const current = watchSelection(id);
+  return (
+    <div data-unconfirmed-action={action} role="alert" className="px-3.5 pb-1.5 text-[12px] text-[var(--hh-warn)]">
+      {action === 'steer'
+        ? '上次纠正缺少提交回执。仅能在原任务中重试原稿。请核对任务记录后再另发消息。'
+        : '上次压缩缺少提交回执。重试会沿用原编号，若服务尚未接收，本次将提交压缩。'}
+      <button
+        type="button"
+        aria-label={action === 'steer' ? '已核对纠正，允许另发' : '已核对压缩，允许另发'}
+        className="underline cursor-pointer"
+        onClick={() => { if (current()) acknowledgeAction(id, action, requestId); }}
+        title="解除原编号保护，不会立即发送。下次提交将使用新编号，可能产生额外费用。"
+      >
+        已核对，允许另发
+      </button>
+    </div>
+  );
+}
+
 export function Composer({
   sessionId,
   activity,
@@ -170,6 +193,10 @@ export function Composer({
   const storedText = useUiStore(s => sessionId ? s.draftBySession[sessionId] ?? '' : '');
   const draft = useComposerDrafts(s => sessionId ? s.bySession[sessionId] ?? EMPTY_DRAFT : EMPTY_DRAFT);
   const { files: uploadedAttachments, failures, sendError } = draft;
+  const pendingCorrection = useUnresolvedAction(sessionId, 'steer');
+  const pendingCompact = useUnresolvedAction(sessionId, 'compact');
+  const submittingCompact = useCompactionPending(sessionId);
+  const [blockedCorrection, setBlockedCorrection] = useState<string | null>(null);
   const busy = draft.submitting !== null;
   const uploading = draft.uploading > 0;
   const setStoredDraft = useUiStore(s => s.setDraft);
@@ -270,6 +297,8 @@ export function Composer({
   }, [sessionId]);
 
   useEffect(() => {
+    setError(null);
+    setBlockedCorrection(null);
     setInlineSkills([]);
     setSlashTrigger(null);
     setMentionQuery(null);
@@ -498,6 +527,16 @@ export function Composer({
     return res;
   };
 
+  const selectionCurrent = watchSelection(sessionId);
+  const handleCompact = async () => {
+    if (!sessionId || isActive || submittingCompact || !selectionCurrent()) return;
+    setError(null);
+    try { await onCompact(); }
+    catch (error) {
+      if (selectionCurrent() && !(error instanceof UnconfirmedAction)) setError(describeError(error));
+    }
+  };
+
   const handleSelectSlash = (item: PaletteEntry) => {
     if (item.kind === 'builtin') {
       if (item.id === 'skill_mode') {
@@ -516,7 +555,7 @@ export function Composer({
       replaceSlashTrigger(item.id === 'goal' ? '/goal ' : '');
       slashNodeRef.current = null;
       setSlashTrigger(null);
-      if (item.id === 'compact') void onCompact().catch(err => setError(describeError(err)));
+      if (item.id === 'compact') void handleCompact();
       if (item.id === 'fork') onForkQuick();
       if (item.id === 'review') onReviewQuick();
       return;
@@ -556,7 +595,7 @@ export function Composer({
 
   const handleSubmit = async () => {
     const current = useSessionsStore.getState();
-    if (!sessionId || busy || uploading || isCompacting || current.activeSessionId !== sessionId
+    if (!sessionId || busy || uploading || isCompacting || !selectionCurrent()
       || current.activity.kind !== activity.kind
       || (activity.kind === 'run' && current.activity.kind === 'run' && activity.run.runId !== current.activity.run.runId)) return;
     const el = editorRef.current;
@@ -578,8 +617,10 @@ export function Composer({
     const submittedRevision = draftRevision.current;
     const storedRevision = useUiStore.getState().draftRevisionBySession[sessionId];
     setError(null);
+    setBlockedCorrection(null);
     try {
       if (goal) {
+        checkPendingCorrection(sessionId);
         await createSessionGoal(goal, 8);
       } else if (isRunning) {
         await onSteer(trimmed, allSkills.length > 0 ? allSkills : undefined);
@@ -590,7 +631,10 @@ export function Composer({
         });
       }
     } catch (err) {
-      complete(describeError(err));
+      if (selectionCurrent() && err instanceof UnconfirmedAction && !err.cause) setBlockedCorrection(pendingCorrection);
+      // Non-null retains the draft and attachments. ActionNotice owns the
+      // durable message until the original intent is resolved or released.
+      complete(err instanceof UnconfirmedAction ? '' : describeError(err));
       return;
     }
     complete(null);
@@ -735,6 +779,7 @@ export function Composer({
     : null;
   const canSubmit = Boolean(
     sessionId && !busy && !uploading && !isCompacting && !attachmentHint && !failures.length
+      && (isRunning || !pendingCorrection)
       && (!isEditorEmpty || uploadedAttachments.length > 0),
   );
   const currentPermMode: PermissionMode = sessionPermissions?.mode ?? 'ask';
@@ -1103,6 +1148,13 @@ export function Composer({
               </button>
             </div>
           )}
+          {pendingCorrection && pendingCorrection === blockedCorrection && (
+            <div role="alert" className="px-3.5 text-[12px] text-[var(--hh-err)]">
+              本次没有发送。原任务或草稿已变化。
+            </div>
+          )}
+          {sessionId && pendingCorrection && <ActionNotice id={sessionId} action="steer" requestId={pendingCorrection} />}
+          {sessionId && pendingCompact && <ActionNotice id={sessionId} action="compact" requestId={pendingCompact} />}
           {(error || sendError) && (
             <div role="alert" className="px-3.5 pb-1.5 text-[12px] text-[var(--hh-err)]">
               {error || sendError}
@@ -1292,9 +1344,10 @@ export function Composer({
               {/* Context Compact Action */}
               <button
                 type="button"
-                disabled={!sessionId || isActive}
-                onClick={() => { void onCompact().catch(err => setError(describeError(err))); }}
+                disabled={!sessionId || isActive || submittingCompact}
+                onClick={() => { void handleCompact(); }}
                 data-composer-compact
+                aria-label={pendingCompact ? '沿用原编号重试压缩' : '压缩上下文'}
                 title={
                   lastBudget
                     ? `上下文已用 ${formatTokens(lastBudget.inputTokens)} / ${formatTokens(lastBudget.availableInputTokens)} · 点击压缩`
@@ -1303,7 +1356,7 @@ export function Composer({
                 className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] text-[var(--hh-text-secondary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] disabled:opacity-40 cursor-pointer shrink-0 transition-colors"
               >
                 <Layers className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden @[380px]:inline">{isCompacting ? '压缩中…' : '压缩'}</span>
+                <span className="hidden @[380px]:inline">{isCompacting || submittingCompact ? '压缩中…' : pendingCompact ? '重试压缩' : '压缩'}</span>
                 {utilizationPct !== null && (
                   <span className="tabular-nums text-[11px] text-[var(--hh-text-tertiary)]">
                     {utilizationPct}%

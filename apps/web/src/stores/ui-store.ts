@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { useComposerDrafts } from './composer-drafts.ts';
 import { forgetRequest, promptRequestKey } from './pending-request.ts';
+import { forgetActions } from './action-request.ts';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export type MainView = 'chat' | 'extensions' | 'settings';
@@ -217,6 +218,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   forgetSession(sessionId) {
+    forgetActions(sessionId);
     useComposerDrafts.getState().forgetSession(sessionId);
     get().clearWorkspacePreview(sessionId);
     get().queueComposerInsert(sessionId, null);

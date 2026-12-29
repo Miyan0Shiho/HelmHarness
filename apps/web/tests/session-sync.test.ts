@@ -5,6 +5,7 @@ import { useSessionsStore } from '../src/stores/sessions-store.ts';
 import { groupMessagesIntoTurns } from '../src/lib/turns.ts';
 import { useUiStore } from '../src/stores/ui-store.ts';
 import { forgetRequest } from '../src/stores/pending-request.ts';
+import { acknowledgeAction, forgetActions, unresolvedAction } from '../src/stores/action-request.ts';
 import { beginRestore, reviewRestore, submitRestore } from '../src/stores/checkpoint-restore.ts';
 
 const state = useSessionsStore.getState;
@@ -131,6 +132,7 @@ afterEach(async () => {
   stopSync = undefined;
   await state().selectSession(null);
   forgetRequest('helmharness.v2.prompt.A');
+  forgetActions('A');
   useUiStore.getState().setDraft('A', '');
   requests.length = sources.length = observationSignals.length = 0;
   frames.clear();
@@ -517,6 +519,129 @@ for (const returnToA of [false, true]) {
     assert.equal(state().activity.kind, 'idle');
   });
 }
+
+const steerPath = 'POST /api/sessions/A/steer';
+const compactPath = 'POST /api/sessions/A/compact';
+const lost = () => { throw new TypeError('Failed to fetch'); };
+
+function reloadAction(action: 'steer' | 'compact') {
+  const key = 'helmharness.v2.' + action + '.A';
+  const saved = sessionStorage.getItem(key);
+  assert.ok(saved);
+  assert.doesNotMatch(saved, /original correction|private-skill|run-a/);
+  forgetRequest(key);
+  sessionStorage.setItem(key, saved);
+  useUiStore.setState({ draftRevisionBySession: {} });
+}
+
+test('a lost correction response needs an explicit retry and retains the original run, options and id across reload', async () => {
+  await state().selectSession('A');
+  sources.at(-1)!.record(1, { type: 'run.status', status: 'running' });
+  useUiStore.getState().setDraft('A', 'original correction');
+  overrides.set(steerPath, lost);
+  const send = () => state().sendSteer('original correction', ['private-skill']);
+  await assert.rejects(send(), /未确认纠正/);
+  const initial = payloads.get(steerPath) as { requestId: string };
+  assert.equal(initial.requestId, unresolvedAction('A', 'steer'));
+  assert.equal(requests.filter(key => key === steerPath).length, 1);
+  reloadAction('steer');
+  overrides.set('GET /api/sessions/A', () => json({ ...snapshot('A', 1), activity: { kind: 'run', run } }));
+  await state().selectSession('A');
+  await assert.rejects(state().sendSteer('original correction'), /未发送新请求/);
+  await assert.rejects(state().sendSteer('replacement', ['private-skill']), /未发送新请求/);
+  assert.equal(requests.filter(key => key === steerPath).length, 1);
+  overrides.set(steerPath, () => json({ runId: run.runId, duplicate: true }));
+  await send();
+  assert.deepEqual(payloads.get(steerPath), initial);
+  assert.equal(unresolvedAction('A', 'steer'), null);
+  assert.match(state().steerNotice ?? '', /没有重复提交/);
+});
+
+test('unconfirmed corrections cannot become new prompts or reach a different run, even after 409', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  stream.record(1, { type: 'run.status', status: 'running' });
+  overrides.set(steerPath, lost);
+  const send = () => state().sendSteer('original correction');
+  await assert.rejects(send(), /未确认纠正/);
+  const original = unresolvedAction('A', 'steer')!;
+  overrides.set(steerPath, () => Response.json({ error: { code: 'RUN_ALREADY_FINISHED' } }, { status: 409 }));
+  await assert.rejects(send(), /未确认纠正/);
+  assert.equal(unresolvedAction('A', 'steer'), original);
+  stream.record(2, { type: 'run.status', status: 'completed' });
+  await assert.rejects(state().sendPrompt('original correction'), /未发送新请求/);
+  assert.ok(!requests.includes(promptPath));
+  stream.record(3, { type: 'run.status', status: 'running', runId: 'run-b' });
+  await assert.rejects(send(), /未发送新请求/);
+  assert.equal(requests.filter(key => key === steerPath).length, 2);
+  acknowledgeAction('B', 'steer', original);
+  acknowledgeAction('A', 'steer', 'wrong-request');
+  assert.equal(unresolvedAction('A', 'steer'), original);
+  acknowledgeAction('A', 'steer', original);
+  assert.equal(requests.filter(key => key === steerPath).length, 2, 'release sends nothing');
+  overrides.set(steerPath, () => json({ runId: 'run-b', duplicate: false }));
+  await state().sendSteer('new instruction');
+  const fresh = payloads.get(steerPath) as { requestId: string; runId: string };
+  assert.equal(fresh.runId, 'run-b');
+  assert.notEqual(fresh.requestId, original);
+});
+
+test('an unacknowledged compaction retries only its original id after reload and preserves the provider warning', async () => {
+  await state().selectSession('A');
+  overrides.set(compactPath, lost);
+  await assert.rejects(state().triggerCompaction(), /未确认压缩/);
+  const initial = payloads.get(compactPath) as { requestId: string };
+  assert.equal(initial.requestId, unresolvedAction('A', 'compact'));
+  assert.equal(requests.filter(key => key === compactPath).length, 1);
+  reloadAction('compact');
+  const warning = { runId: null, compactionId: 'c1', seq: 2 };
+  overrides.set('GET /api/sessions/A', () => json({ ...snapshot('A', 2), providerWarning: warning }));
+  await state().selectSession('A');
+  overrides.set(compactPath, () => json({ compactionId: 'c1', duplicate: true }));
+  await state().triggerCompaction();
+  assert.deepEqual(payloads.get(compactPath), initial);
+  assert.equal(unresolvedAction('A', 'compact'), null);
+  assert.equal(state().activity.kind, 'idle');
+  assert.deepEqual(state().providerWarning, warning);
+  assert.match(state().steerNotice ?? '', /没有重复启动/);
+  overrides.set(compactPath, () => json({ compactionId: 'c2' }));
+  await state().triggerCompaction();
+  assert.notDeepEqual(payloads.get(compactPath), initial);
+});
+
+test('overlapping compact clicks do not post twice or revive stale activity after leaving and returning', async () => {
+  await state().selectSession('A');
+  const reply = hold(compactPath);
+  const pending = state().triggerCompaction();
+  await assert.rejects(state().triggerCompaction(), /重复点击/);
+  await state().selectSession('B');
+  assert.equal(unresolvedAction('B', 'compact'), null);
+  await state().selectSession('A');
+  reply(json({ compactionId: 'earlier' }));
+  await pending;
+  assert.equal(state().activity.kind, 'idle');
+  assert.equal(requests.filter(key => key === compactPath).length, 1);
+});
+
+test('an old correction response cannot change a replacement selection or authorize a stale release', async () => {
+  await state().selectSession('A');
+  sources.at(-1)!.record(1, { type: 'run.status', status: 'running' });
+  const sent = Promise.withResolvers<void>();
+  const reply = hold(steerPath, sent.resolve);
+  const pending = state().sendSteer('first');
+  await Promise.race([sent.promise, pending]);
+  const old = payloads.get(steerPath) as { requestId: string };
+  await assert.rejects(state().sendSteer('first'), /重复点击/);
+  await state().selectSession('B');
+  reply(json({ runId: 'wrong', duplicate: true }));
+  await assert.rejects(pending, /未确认纠正/);
+  assert.equal(state().activeSessionId, 'B');
+  assert.equal(state().steerNotice, null);
+  assert.equal(unresolvedAction('B', 'steer'), null);
+  assert.equal(unresolvedAction('A', 'steer'), old.requestId);
+  useUiStore.getState().forgetSession('A');
+  assert.equal(unresolvedAction('A', 'steer'), null);
+});
 
 test('an applied steer cannot reappear as pending after a delayed acknowledgement', async () => {
   await state().selectSession('A');
