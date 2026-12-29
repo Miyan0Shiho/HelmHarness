@@ -82,7 +82,9 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 来源面板从成功回执中的适配器字段提取文件和网址。文本读取只识别内置工具的首行格式，无法辨认的目标会提示未确认。网页搜索只用返回的结果条目，网页抓取只列目标网址，均不推断页面中的其他链接已被访问。恢复点记录的路径单列为「有变更记录」，也包括工具失败前留下的改动。当前文件仍可能已被编辑或恢复。
 
-本地 `write_file` 和 `edit` 的请求路径与服务端确认发布的路径不同时，来源与工具详情使用回执中的 `structuredContent.workspaceRelPath`。缺少此字段的旧回执仍使用原有规则。两个不同拼写可能对应独立文件，页面不会按大小写猜测并合并，旧会话可能保留同一文件的多个拼写。详见[检查点与并发保存](../apps/server/src/checkpoints/README.md)。
+本地 `write_file`、`edit`、`doc_generate`、`doc_edit` 和 `latex_compile` 回执中的路径与服务端确认发布的路径不同时，来源与工具详情优先使用 `structuredContent.workspaceRelPath`。缺少此字段的旧回执仍使用原有规则。两个不同拼写可能对应独立文件，页面不会按大小写猜测并合并，旧会话可能保留同一文件的多个拼写。详见[检查点与并发保存](../apps/server/src/checkpoints/README.md)。
+
+构建 contracts 和 runtime 后，运行 `node --test scripts/verification/document-receipts.test.mjs`。测试在临时目录用文档工具生成 XLSX，核对两次写入间的独立保存、重开检查点后的来源和恢复内容。Windows 不区分大小写的目录验证不同拼写对应同一份文件，区分大小写的目录验证两个独立文件。
 
 运行 `node --test apps/web/tests/tool-receipts.test.ts apps/web/tests/turns.test.ts` 核对回执分组和来源。构建后用 `pnpm verify:v040` 在临时工作区验证拒绝写入、钩子改写读取路径及刷新后的显示。脚本用受控模型驱动 Chrome 和本地工具。
 
