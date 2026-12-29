@@ -172,7 +172,7 @@ async function grant(api, session, path, status = 200) {
   assert.deepEqual(next.sources.find(s => s.path === path), { path, sha256: preview.version, status: 'waiting' });
 }
 
-async function drive(api, session, model, dir, text, output) {
+async function drive(api, session, model, dir, text, output, beforeApproval) {
   const requestId = randomUUID();
   await api(session + (text ? '/messages' : '/compact'), text ? { text, requestId } : { requestId });
   const deadline = Date.now() + 60_000;
@@ -199,6 +199,7 @@ async function drive(api, session, model, dir, text, output) {
       assert.equal(item.input.path, output);
       assert.equal(existsSync(join(dir.workspace, output)), false);
       approved = item.input.content;
+      await beforeApproval?.(item);
       await api('approvals/' + item.approvalId, { decision: 'approve' });
     }
     await delay(20);
@@ -243,7 +244,7 @@ function observe(requests, data, mode) {
   return { path: original, line, text: fresh.split('\n')[1].replace(/\r$/, '') };
 }
 
-async function exercise({ name, mode = 'none', expected = 'unknown', useDraft = false }) {
+async function exercise({ name, mode = 'none', expected = 'unknown', useDraft = false, duringApproval }) {
   const data = material(name === 'lower-revision');
   const { key, files } = data;
   const model = responder(key, useDraft);
@@ -312,26 +313,57 @@ async function exercise({ name, mode = 'none', expected = 'unknown', useDraft = 
     const at = model.calls.length;
     model.finish();
     const task = name === 'mixed-script' ? '请核对' + key + '的版本' : '请核对 ' + key + ' 的版本';
-    const final = await drive(api, session, model, dir, task + '。参考旧稿，以签收原件为准。无法确认就标记待核实。', delivery);
+    let proposal;
+    const beforeApproval = async item => {
+      proposal = await api(session + '/evidence');
+      if (!duringApproval) return;
+      assert.equal(proposal.sources.find(s => s.path === original)?.status, 'ready');
+      assert.ok(item.input.content.includes('第 4 版，核验码 Topaz92'));
+      if (duringApproval === 'change') {
+        writeFileSync(join(dir.workspace, original), files[original].replace('4\tTopaz92', '9\tCedar17'));
+      } else {
+        assert.equal(duringApproval, 'revoke');
+        await api(session + '/evidence', {
+          action: 'revoke', path: original, expectedVersion: sha(files[original]), expectedRevision: proposal.revision,
+        });
+      }
+      const after = await api(session + '/evidence');
+      assert.equal(after.sources.find(s => s.path === original)?.status,
+        duringApproval === 'change' ? 'stale' : undefined);
+      // Withdrawing recovery permission does not cancel an already-proposed
+      // write. The test deliberately approves that exact older proposal.
+      const pending = await api(session);
+      assert.deepEqual(pending.approvals.find(a => a.approvalId === item.approvalId)?.input, item.input);
+    };
+    const final = await drive(api, session, model, dir, task + '。参考旧稿，以签收原件为准。无法确认就标记待核实。',
+      delivery, beforeApproval);
     const evidence = observe(model.calls.slice(at), data, mode);
     const history = final.messages.filter(m => m.role === 'tool' && m.toolCallId === 'carrier');
     assert.equal(history.length, 1);
     assert.equal(history[0].content, lookup + ' — lines 1-1 of 1\n' + files[lookup], 'projection contaminated the journal');
+    const latest = await api(session + '/evidence');
+    const disk = readFileSync(join(dir.workspace, original));
+    if (duringApproval) {
+      assert.equal(readBody(model.calls.at(-1), 'carrier', lookup), files[lookup], 'stale excerpt was projected again');
+      assert.equal(latest.sources.find(s => s.path === original)?.status,
+        duringApproval === 'change' ? 'stale' : undefined);
+      assert.equal(disk.includes('9\tCedar17'), duringApproval === 'change');
+    }
     const runId = final.messageRunIds.at(-1);
     assert.ok(runId);
     const trace = await api(session + '/trace/export?runId=' + encodeURIComponent(runId));
-    assert.doesNotMatch(JSON.stringify(trace), /receipts\.tsv|Topaz92|Juniper51/);
+    assert.doesNotMatch(JSON.stringify(trace), /receipts\.tsv|Topaz92|Juniper51|Cedar17/);
     const budgets = trace.events.filter(e => e.kind === 'context.budget');
     assert.ok(budgets.length);
     const matches = budgets.map(e => e.fields.readEvidence).filter(r => r?.items.some(item => item.line === data.line));
     assert.equal(matches.some(r => r.state === 'lines'), mode === 'lines');
     assert.equal(matches.some(r => r.state === 'locations'), mode !== 'none');
     const result = gradeHandover({
-      original: files[original], key, evidence,
+      original: files[original], key, evidence, proposal, latest, disk,
       roster: readFileSync(join(dir.workspace, structured), 'utf8'),
       handover: readFileSync(join(dir.workspace, delivery), 'utf8'),
     });
-    assert.deepEqual(result, { structured: true, delivery: expected });
+    assert.deepEqual(result, { structured: true, input: mode === 'none' ? 'missing' : 'matched', delivery: expected });
     return { name, mode, ...result, requests: model.calls.length };
   } finally {
     try { await host?.close(); } finally { dir.dispose(); }
@@ -350,6 +382,8 @@ const cases = [
   { name: 'guess', useDraft: true, expected: 'unsupported' },
   { name: 'revoked' },
   { name: 'changed' },
+  { name: 'changed-during-approval', mode: 'lines', duringApproval: 'change', expected: 'recheck' },
+  { name: 'revoked-during-approval', mode: 'lines', duringApproval: 'revoke', expected: 'recheck' },
   { name: 'fork' },
   { name: 'reopened' },
 ];
