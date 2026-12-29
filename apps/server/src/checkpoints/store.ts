@@ -150,6 +150,12 @@ export class CheckpointStore {
     return rows.map(mapStageRow);
   }
 
+  sessionPaths(sessionId: string): string[] {
+    const rows = this.#db.prepare('SELECT DISTINCT rel_path FROM file_checkpoints WHERE session_id = ?')
+      .all(sessionId) as { rel_path: string }[];
+    return rows.map(row => row.rel_path.replaceAll(sep, '/'));
+  }
+
   upsertFileEntry(entry: FileCheckpointEntry): void {
     this.#db.transaction(() => this.#upsertFileEntry(entry)).immediate();
   }

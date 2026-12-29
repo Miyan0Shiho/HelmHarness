@@ -19,3 +19,11 @@ Git 在受保护的临时目录中处理补丁。只复制计划中的文件，�
 发布和恢复都无法把文件系统与 SQLite 合并成一次防断电事务。Node 不提供按摘要条件替换或删除的系统调用，最后一次核验与文件名操作之间仍有竞态。执行期间避免同时写同一文件。
 
 用 `node --test --test-concurrency=1 apps/server/tests/checkpoint-mutations.test.ts apps/server/tests/checkpoint-publication.test.ts apps/server/tests/tools-patch.test.ts` 在临时工作区复验。测试使用本地 Git 与 SQLite，不需要模型密钥。
+
+## Windows 文件权限与名称
+
+恢复已有文件时，临时替换文件沿用当前目标的访问控制列表（DACL）。恢复已删除的文件时，重新创建的文件采用私有权限。检查点未保存历史 DACL，删除前的共享权限需要单独核对。若准备期间原文件被同内容的新文件替换，恢复会因身份变化而中止。
+
+直接写文件的工具按磁盘上的实际拼写记录路径。再次编辑或删除后重建时，只有文件系统证实不同大小写的名称指向同一个目录项，才沿用会话已有的路径。授权检查和写入回执仍使用工具准备时确认的路径。旧记录中已经存在多个大小写冲突的条目时，系统保留原记录，恢复前需核对冲突。
+
+在 Windows 上运行 `node --test --test-concurrency=1 apps/server/tests/checkpoint-permissions.test.ts apps/server/tests/checkpoint-names.test.ts`，检查回退前后的实际文件权限、重开后的恢复范围和外部保存冲突。

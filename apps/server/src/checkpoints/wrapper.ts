@@ -92,7 +92,7 @@ export function wrapToolsWithCheckpoints(
       let snapshots;
       try {
         snapshots = targetPaths?.length
-          ? manager.captureBefore({ cwd: options.cwd, paths: targetPaths,
+          ? manager.captureBefore({ cwd: options.cwd, sessionId: options.sessionId, paths: targetPaths,
             ...(mutation ? { targets: mutation.targets } : {}) })
           : [];
       } catch (error) {
