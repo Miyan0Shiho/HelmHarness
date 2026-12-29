@@ -9,6 +9,7 @@ import { formatBytes } from '../../lib/format.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
 import { Badge, Button, Input, ModalDialog } from '../ui/primitives.tsx';
+import { HandoverCheck } from './HandoverCheck.tsx';
 
 const unavailable = {
   demo: '演示模式下无法授权原件。',
@@ -164,6 +165,10 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
                       <summary className="cursor-pointer">版本 <code>{source.sha256.slice(0, 12)}</code></summary>
                       <code className="text-[11px] break-all select-all">SHA-256 {source.sha256}</code>
                     </details>
+                    {idle && source.status !== 'stale' && (
+                      <HandoverCheck key={view.revision} sessionId={sessionId}
+                        source={source} revision={view.revision} disabled={busy} />
+                    )}
                   </div>
                   <Button size="xs" disabled={busy} aria-label={`撤回 ${source.path}`}
                     onClick={() => void apply({ action: 'revoke', path: source.path,
