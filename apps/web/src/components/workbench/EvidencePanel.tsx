@@ -159,7 +159,7 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
                       <code className="text-[11px] break-all select-all">SHA-256 {source.sha256}</code>
                     </details>
                     {idle && source.status !== 'stale' && (
-                      <HandoverCheck key={view.revision} sessionId={sessionId}
+                      <HandoverCheck key={view.revision + ':' + revision} sessionId={sessionId}
                         source={source} revision={view.revision} disabled={busy} />
                     )}
                   </div>

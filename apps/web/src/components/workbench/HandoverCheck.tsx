@@ -51,6 +51,7 @@ function Lines({ title, rows }: { title: string; rows: readonly ReferenceLine[] 
 function Comparison({ sessionId, source, revision, disabled, close }: Props & { close: () => void }) {
   const id = useId();
   const stages = useSessionsStore(s => s.sessionCheckpoints);
+  const workspace = useSessionsStore(s => s.workbenchRevision);
   const last = useSessionsStore(s => s.messages.at(-1));
   const reply = last?.role === 'assistant' && last.finishReason === 'stop' && last.toolCalls.length === 0
     ? last.content : '';
@@ -67,7 +68,13 @@ function Comparison({ sessionId, source, revision, disabled, close }: Props & { 
   const [column, setColumn] = useState('');
   const [working, setWorking] = useState(false);
   const [error, setError] = useState(false);
-  const [result, setResult] = useState<ReturnType<typeof compareHandover> | null>(null);
+  const [snapshot, setResult] = useState<{
+    comparison: ReturnType<typeof compareHandover>;
+    last: typeof last;
+    version: string | null;
+    external: boolean;
+  } | null>(null);
+  const result = snapshot?.last === last ? snapshot?.comparison : null;
   const current = useRef(0);
   const choice = options.find(item => item.value === target);
   const key = query.trim();
@@ -83,20 +90,30 @@ function Comparison({ sessionId, source, revision, disabled, close }: Props & { 
       const preview = await previewEvidence(sessionId, source.path, revision);
       if (preview.change.expectedVersion !== source.sha256) throw new Error();
       let text = reply;
+      let version: string | null = null;
+      let external = false;
       if (target !== '@reply') {
         const file = await fetchWorkspaceFile(sessionId, choice.label, AbortSignal.timeout(15_000));
         if (file.relPath !== choice.label || file.kind !== 'text' || file.truncated !== false ||
-            typeof file.content !== 'string' || file.sizeBytes > 256 * 1024) throw new Error();
+            typeof file.content !== 'string' || file.sizeBytes > 256 * 1024 || !file.version) throw new Error();
+        const entries = stages.flatMap(s => s.files).filter(f => f.relPath === file.relPath);
+        if (!entries.length || entries.some(f => f.currentSha256 !== file.version)) throw new Error();
+        version = file.version;
+        external = entries.some(f => f.externallyModified);
         text = file.content;
       }
       const latest = await fetchEvidence(sessionId, AbortSignal.timeout(15_000));
       const session = useSessionsStore.getState();
       if (!latest.enabled || latest.revision !== revision || session.activeSessionId !== sessionId ||
-          session.activity.kind !== 'idle' || session.messages.at(-1) !== last ||
+          session.activity.kind !== 'idle' || session.messages.at(-1) !== last || session.workbenchRevision !== workspace ||
           !latest.sources.some(s => s.path === source.path && s.sha256 === source.sha256 && s.status !== 'stale')) {
         throw new Error();
       }
-      if (current.current === attempt) setResult(compareHandover(preview.content, text, key, Number(column)));
+      if (version && !session.sessionCheckpoints.some(s =>
+        s.files.some(f => f.relPath === choice.label && f.currentSha256 === version))) throw new Error();
+      if (current.current === attempt) {
+        setResult({ comparison: compareHandover(preview.content, text, key, Number(column)), last, version, external });
+      }
     } catch {
       if (current.current === attempt) setError(true);
     } finally {
@@ -132,7 +149,10 @@ function Comparison({ sessionId, source, revision, disabled, close }: Props & { 
           {working ? '正在读取…' : '比对版本'}
         </Button>
         {error && <p role="alert">未能取得完整内容或确认授权版本。请刷新原件列表，检查会话和文件后重新比对。</p>}
-        {result && choice && <div className="space-y-3">
+        {result && choice && snapshot && <div className="space-y-3">
+          <p className="text-[12px] text-[var(--hh-text-secondary)]">{snapshot.version
+            ? <>仅核对工作区文件 <code>{snapshot.version.slice(0, 12)}</code>。{snapshot.external && '检测到外部修改，请确认文件来源。'}</>
+            : '仅核对会话回复，未检查交接文件。'}</p>
           <p role="status" className={result.status === 'different'
             ? 'rounded-md border border-[var(--hh-warn-border)] bg-[var(--hh-warn-bg)] px-3 py-2 font-medium text-[var(--hh-warn)]'
             : 'font-medium'}>{verdict[result.status]}</p>
