@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import {
-  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync,
+  closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, read, readSync, realpathSync,
   writeSync, type BigIntStats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
+import { promisify } from 'node:util';
 import { windowsPrivateLeaf } from '../private-path.ts';
 import { assertWindowsPath, PathGuard } from '../tools/path-guard.ts';
 import type { FilesStore, ManagedDirectory } from './store.ts';
@@ -11,6 +13,10 @@ import { FileProcessingError, type SessionArtifactRecord, type SessionFileRecord
 
 export type ArtifactContent = 'download' | 'pdf' | number;
 export interface OpenContent { readonly size: number; readonly stream: Readable }
+
+export function artifactUsesWorkspace(record: SessionArtifactRecord, part: ArtifactContent): boolean {
+  return part === 'download' || (part === 'pdf' && record.previewPdfPath === record.filePath);
+}
 
 function forbidden(): never {
   throw new FileProcessingError('PATH_FORBIDDEN', 'The file location is no longer permitted for this session.', 403);
@@ -35,6 +41,12 @@ export function contentFile(path: string, limit = Number.MAX_SAFE_INTEGER): BigI
     throw new FileProcessingError('FILE_TOO_LARGE', 'The file exceeds the ' + String(limit) + ' byte limit.', 413);
   }
   return file;
+}
+
+export function sameFile(before: BigIntStats | undefined, after: BigIntStats | undefined): boolean {
+  if (!before || !after) return before === after;
+  return before.dev === after.dev && before.ino === after.ino && before.size === after.size &&
+    before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs && before.mode === after.mode;
 }
 
 function openReadHandle(resolvePath: () => string, limit?: number) {
@@ -69,27 +81,98 @@ export function openContent(resolvePath: () => string, limit?: number): OpenCont
   }
 }
 
-/** Copy only bytes from the authorized descriptor. Never reopen an output
- * supplied by an external renderer and never allocate its full size. */
-export function copyContent(resolvePath: () => string, destination: number): void {
+const readAt = promisify(read);
+const VERIFY_BLOCK_BYTES = 1024 * 1024;
+
+function staleArtifact(): never {
+  throw new FileProcessingError('FILE_CHANGED', 'The file no longer matches this artifact. Review and publish its current version.', 409);
+}
+
+/** Verify before HTTP headers are sent. Larger downloads keep one digest
+ * per block instead of buffering the entire artifact. Verify each block on
+ * the same handle before yielding it, including after a slow client pauses. */
+export async function openRegisteredContent(resolvePath: () => string, record: SessionArtifactRecord): Promise<OpenContent> {
+  const { fd, file, path, size } = openReadHandle(resolvePath);
+  let streamOwnsFile = false;
+  async function block(offset: number): Promise<Buffer> {
+    const data = Buffer.allocUnsafe(Math.min(VERIFY_BLOCK_BYTES, size - offset));
+    let used = 0;
+    while (used < data.length) {
+      const { bytesRead } = await readAt(fd, data, used, data.length - used, offset + used);
+      if (bytesRead === 0) staleArtifact();
+      used += bytesRead;
+    }
+    return data;
+  }
+  try {
+    if (record.sizeBytes !== size) staleArtifact();
+    const digest = createHash('sha256');
+    const blocks: Buffer[] = [];
+    let single: Buffer | undefined;
+    for (let offset = 0; offset < size; offset += VERIFY_BLOCK_BYTES) {
+      const data = await block(offset);
+      digest.update(data);
+      if (size <= VERIFY_BLOCK_BYTES) single = data;
+      else blocks.push(createHash('sha256').update(data).digest());
+    }
+    if (resolvePath() !== path || !sameFile(file, contentFile(path)) || digest.digest('hex') !== record.sha256) staleArtifact();
+    if (size <= VERIFY_BLOCK_BYTES) return { size, stream: Readable.from(single ? [single] : []) };
+    async function* verifiedBlocks() {
+      for (const [index, expected] of blocks.entries()) {
+        const data = await block(index * VERIFY_BLOCK_BYTES);
+        if (!createHash('sha256').update(data).digest().equals(expected)) staleArtifact();
+        yield data;
+      }
+    }
+    const stream = Readable.from(verifiedBlocks(), { objectMode: false });
+    stream.once('close', () => closeSync(fd));
+    streamOwnsFile = true;
+    return { size, stream };
+  } finally {
+    if (!streamOwnsFile) closeSync(fd);
+  }
+}
+
+/** A fingerprint is useful only if it still describes the authorized name
+ * after the descriptor has been consumed. A same-size rename is a change. */
+export async function contentVersion(resolvePath: () => string) {
+  const path = resolvePath();
+  const file = contentFile(path);
+  const opened = openContent(resolvePath);
+  const hash = createHash('sha256');
+  let bytes = 0;
+  for await (const chunk of opened.stream) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  if (bytes !== opened.size || resolvePath() !== path || !sameFile(file, contentFile(path))) {
+    throw new FileProcessingError('FILE_CHANGED', 'Document changed while reading.', 409);
+  }
+  return { file, bytes, sha256: hash.digest('hex') };
+}
+
+/** Copy only bytes from the authorized descriptor. A checkpoint may keep
+ * those exact bytes, independent of any later save to the destination. */
+export function copyContent(resolvePath: () => string, destination: number, staged: BigIntStats, receipt?: Buffer): void {
   const { file, fd, size } = openReadHandle(resolvePath);
   try {
-    const chunk = Buffer.allocUnsafe(64 * 1024);
+    if (!sameFile(staged, file) || (receipt && receipt.length !== size)) forbidden();
+    const data = receipt ?? Buffer.allocUnsafe(64 * 1024);
     let remaining = size;
     while (remaining > 0) {
-      const count = readSync(fd, chunk, 0, Math.min(chunk.length, remaining), null);
+      const offset = receipt ? size - remaining : 0;
+      const count = readSync(fd, data, offset, Math.min(64 * 1024, remaining), null);
       if (count === 0) forbidden();
       let start = 0;
       while (start < count) {
-        const written = writeSync(destination, chunk, start, count - start);
+        const written = writeSync(destination, data, offset + start, count - start);
         if (written === 0) throw new Error('Could not publish document output.');
         start += written;
       }
       remaining -= count;
     }
     const after = contentFile(resolvePath());
-    if (file.dev !== after.dev || file.ino !== after.ino || file.size !== after.size ||
-        file.mtimeNs !== after.mtimeNs || file.ctimeNs !== after.ctimeNs) forbidden();
+    if (!sameFile(file, after)) forbidden();
   } finally { closeSync(fd); }
 }
 
@@ -179,10 +262,10 @@ export class StoredFilePaths {
   }
 
   artifact(cwd: string, record: SessionArtifactRecord, part: ArtifactContent): string {
-    if (part === 'download' || (part === 'pdf' && record.previewPdfPath === record.filePath)) {
+    if (artifactUsesWorkspace(record, part)) {
       return this.reference(cwd, record.filePath, record.workspaceRelPath);
     }
-    const path = part === 'pdf' ? record.previewPdfPath : record.previewPages[part - 1];
+    const path = typeof part === 'number' ? record.previewPages[part - 1] : record.previewPdfPath;
     if (!path) missing();
     safeName(basename(path));
     if (dirname(path) !== this.managed('preview', record.artifactId, record.sessionId)) forbidden();

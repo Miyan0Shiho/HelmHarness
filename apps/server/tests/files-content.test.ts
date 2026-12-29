@@ -44,7 +44,7 @@ test('registered references must still belong to the current workspace and pass 
   }
 });
 
-test('session downloads, PDF previews and model attachments reject links substituted after registration', async () => {
+test('session downloads and previews reject stale versions, and attachments reject substituted links', async () => {
   const { root, workspace: cwd, protectedDir: dataDir } = createTestWorkspace();
   const image = join(cwd, 'image.png');
   const pdf = join(cwd, 'example.pdf');
@@ -101,6 +101,22 @@ test('session downloads, PDF previews and model attachments reject links substit
     assert.equal((await get(content)).body, 'original image');
     assert.equal((await get(published + '/download')).body, '%PDF-1.7');
     assert.equal((await get(published + '/preview/pdf')).body, '%PDF-1.7');
+    for (const value of ['%PDF-2.0', 'a later unrelated save']) {
+      writeFileSync(pdf, value);
+      for (const route of ['/download', '/preview/pdf']) {
+        const response = await get(published + route);
+        assert.equal(response.statusCode, 409, route);
+        assert.equal(response.json().error.code, 'FILE_CHANGED');
+        assert.equal(response.headers['content-disposition'], undefined);
+        assert.ok(!response.body.includes(value));
+      }
+      const view = (await get(published + '/preview')).json();
+      assert.equal(view.hasPdf, false);
+      assert.equal(view.pdfUrl, null);
+    }
+    // Restoring precisely the registered bytes makes that artifact valid again.
+    writeFileSync(pdf, '%PDF-1.7');
+    assert.equal((await get(published + '/download')).body, '%PDF-1.7');
     for (const file of [image, pdf]) {
       unlinkSync(file);
       symlinkSync(outside, file);
@@ -119,6 +135,52 @@ test('session downloads, PDF previews and model attachments reject links substit
     await service.close();
     db.close();
   }
+});
+
+test('an in-place save between verification and streaming never becomes a previous artifact', async () => {
+  const { workspace: cwd, protectedDir: dataDir } = createTestWorkspace();
+  const manager = new FileArtifactManager({ dataDir });
+  const sessionId = 's1';
+  const path = 'deliverable.bin';
+  const target = join(cwd, path);
+  try {
+    const original = Buffer.alloc(2 * 1024 * 1024 + 17, 0x74);
+    writeFileSync(target, original);
+    const artifact = await manager.registerArtifact({ sessionId, cwd, path, renderPreview: false });
+    const normal = await manager.openArtifactContent(cwd, artifact, 'download');
+    assert.deepEqual(await buffer(normal.stream), original);
+    const tail = await manager.openArtifactContent(cwd, artifact, 'download');
+    const newer = Buffer.from(original);
+    newer[newer.length - 1] = 0x6e;
+    writeFileSync(target, newer);
+    const sent: Buffer[] = [];
+    await assert.rejects(async () => {
+      for await (const chunk of tail.stream) sent.push(chunk);
+    }, { code: 'FILE_CHANGED' });
+    const prefix = Buffer.concat(sent);
+    assert.ok(prefix.length < original.length);
+    assert.deepEqual(prefix, original.subarray(0, prefix.length));
+    writeFileSync(target, original);
+    const pending = await manager.openArtifactContent(cwd, artifact, 'download');
+    writeFileSync(target, Buffer.alloc(original.length, 0x6e));
+    await assert.rejects(buffer(pending.stream), { code: 'FILE_CHANGED' });
+    const current = await manager.registerArtifact({ sessionId, cwd, path, renderPreview: false });
+    assert.notEqual(current.sha256, artifact.sha256);
+    const replacement = await manager.openArtifactContent(cwd, current, 'download');
+    assert.equal((await buffer(replacement.stream))[0], 0x6e);
+    for (const bytes of [Buffer.alloc(0), Buffer.from('current'), Buffer.alloc(1024 * 1024, 1)]) {
+      writeFileSync(target, bytes);
+      const small = await manager.registerArtifact({ sessionId, cwd, path, renderPreview: false });
+      const verified = await manager.openArtifactContent(cwd, small, 'download');
+      writeFileSync(target, 'later');
+      assert.deepEqual(await buffer(verified.stream), bytes);
+      await assert.rejects(manager.openArtifactContent(cwd, small, 'download'), { code: 'FILE_CHANGED' });
+    }
+    writeFileSync(target, original);
+    const opening = manager.openArtifactContent(cwd, artifact, 'download');
+    manager.deleteSession(sessionId);
+    await assert.rejects(opening, { code: 'SESSION_NOT_FOUND' });
+  } finally { manager.close(); }
 });
 
 test('managed file paths reject aliases, substituted directories, hard links and traversal', async () => {
@@ -163,11 +225,12 @@ test('a preview page must be an ordinary file inside its own artifact directory'
     writeFileSync(page, 'preview');
     writeFileSync(outside, 'other');
     const preview = { ...record, previewPages: [page] };
-    assert.equal((await buffer(manager.openArtifactContent(cwd, preview, 1).stream)).toString(), 'preview');
-    assert.throws(() => manager.openArtifactContent(cwd, { ...record, previewPages: [outside] }, 1), { code: 'PATH_FORBIDDEN' });
+    const pageContent = await manager.openArtifactContent(cwd, preview, 1);
+    assert.equal((await buffer(pageContent.stream)).toString(), 'preview');
+    await assert.rejects(manager.openArtifactContent(cwd, { ...record, previewPages: [outside] }, 1), { code: 'PATH_FORBIDDEN' });
     unlinkSync(page);
     symlinkSync(outside, page);
-    assert.throws(() => manager.openArtifactContent(cwd, preview, 1), { code: 'PATH_FORBIDDEN' });
+    await assert.rejects(manager.openArtifactContent(cwd, preview, 1), { code: 'PATH_FORBIDDEN' });
   } finally {
     manager.close();
   }

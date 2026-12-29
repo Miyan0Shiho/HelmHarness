@@ -167,7 +167,7 @@ export function registerFileRoutes(
     if (artifact === null) {
       throw new FileProcessingError('FILE_NOT_FOUND', 'Artifact file not found.', 404);
     }
-    const { stream, size } = options.manager.openArtifactContent(cwd, artifact, 'download');
+    const { stream, size } = await options.manager.openArtifactContent(cwd, artifact, 'download');
     reply.header('content-type', artifact.mimeType);
     reply.header('content-length', String(size));
     reply.header('content-disposition', contentDisposition('attachment', artifact.fileName));
@@ -180,7 +180,7 @@ export function registerFileRoutes(
     const cwd = await requireCwd(id);
     const artifact = options.manager.getArtifact(id, artifactId);
     if (artifact === null) throw new FileProcessingError('FILE_NOT_FOUND', 'Artifact not found.', 404);
-    const hasPdf = options.manager.hasPdfPreview(cwd, artifact);
+    const hasPdf = await options.manager.hasPdfPreview(cwd, artifact);
     const view = publicArtifact(artifact);
     return {
       artifactId: artifact.artifactId,
@@ -200,7 +200,7 @@ export function registerFileRoutes(
     if (artifact === null || artifact.previewPdfPath === null) {
       throw new FileProcessingError('FILE_NOT_FOUND', 'PDF preview is not available for this artifact.', 404);
     }
-    const { stream, size } = options.manager.openArtifactContent(cwd, artifact, 'pdf');
+    const { stream, size } = await options.manager.openArtifactContent(cwd, artifact, 'pdf');
     reply.header('content-type', 'application/pdf');
     reply.header('content-length', String(size));
     reply.header('content-disposition', contentDisposition('inline', `${artifact.fileName}.pdf`));
@@ -222,7 +222,7 @@ export function registerFileRoutes(
       : ext === '.webp' ? 'image/webp'
       : ext === '.gif' ? 'image/gif'
       : 'image/png';
-    const { stream, size } = options.manager.openArtifactContent(cwd, artifact, page);
+    const { stream, size } = await options.manager.openArtifactContent(cwd, artifact, page);
     reply.header('content-type', mime);
     reply.header('content-length', String(size));
     reply.header('x-content-type-options', 'nosniff');

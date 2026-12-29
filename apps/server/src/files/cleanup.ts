@@ -2,7 +2,7 @@ import { lstatSync, readdirSync, rmdirSync, unlinkSync, type BigIntStats } from 
 import { basename, dirname, join } from 'node:path';
 import { contentFile, type StoredFilePaths } from './content.ts';
 import type { FilesStore, ManagedDirectory } from './store.ts';
-import { FileProcessingError } from './types.ts';
+import { FileProcessingError, type SessionArtifactRecord } from './types.ts';
 
 interface Candidate {
   readonly kind: ManagedDirectory['kind'];
@@ -18,6 +18,19 @@ function checkIdentity(path: string, before: BigIntStats): void {
   const after = lstatSync(path, { bigint: true });
   if (before.dev !== after.dev || before.ino !== after.ino ||
       (before.isDirectory() ? !after.isDirectory() : !after.isFile() || after.nlink !== 1n)) changed();
+}
+
+/** A failed publication has no artifact record for later cleanup. Only
+ * discard renderer-reported files in its own managed preview directory. */
+export function discardUnregisteredPreview(paths: StoredFilePaths, cwd: string, record: SessionArtifactRecord): void {
+  const parts: (number | 'pdf')[] = record.previewPages.map((_, index) => index + 1);
+  if (record.previewPdfPath && record.previewPdfPath !== record.filePath) parts.push('pdf');
+  for (const part of parts) {
+    const path = paths.artifact(cwd, record, part);
+    const before = contentFile(path);
+    checkIdentity(paths.artifact(cwd, record, part), before);
+    unlinkSync(path);
+  }
 }
 
 /** Never recursively remove a path supplied by a caller or read from the
