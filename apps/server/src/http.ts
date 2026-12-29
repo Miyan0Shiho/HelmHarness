@@ -14,6 +14,7 @@ import { EventStreams, GlobalEventBus, SlowEventConsumerError } from './event-st
 import { createLocalRequestPolicy, verifyRequestAuthToken } from './request-policy.ts';
 import { KeychainWriteError, ModelNotConfiguredError, SettingsChangedError } from './settings.ts';
 import { ServiceFailure, type HarnessService } from './service-contract.ts';
+import { EvidenceReviewRequired } from './evidence-approvals.ts';
 import { GoalStoreError } from './goals/index.ts';
 import { registerMcpManagementRoutes } from './mcp-management/index.ts';
 import { registerMemoryRoutes } from './memory/index.ts';
@@ -301,7 +302,10 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       return reply.code(409).send({ error: { code: error.code, message: error.message } });
     }
     if (error instanceof KeychainWriteError) return reply.code(503).send({ error: { code: error.code, message: error.message } });
-    if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
+    if (error instanceof ServiceFailure) return reply.code(error.status).send({ error: {
+      code: error.code, message: error.message,
+      ...(error instanceof EvidenceReviewRequired ? { detail: error.detail } : {}),
+    } });
     if (error instanceof FileProcessingError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.detail ? { detail: error.detail } : {}) } });
     if (error instanceof CheckpointError) return reply.code(error.status).send({ error: { code: error.code, message: error.message, ...(error.conflicts.length > 0 ? { conflicts: error.conflicts } : {}) } });
     if (error instanceof QuestionError) return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
@@ -565,6 +569,7 @@ export function createHttpServer({ service, frontend, authToken, blobs, globalBu
       decision: body.decision,
       ...(body.reason === undefined ? {} : { reason: body.reason }),
       ...(body.rulePattern === undefined ? {} : { rulePattern: body.rulePattern }),
+      ...(body.evidenceReview === undefined ? {} : { evidenceReview: body.evidenceReview }),
     });
     return { ok: true };
   });

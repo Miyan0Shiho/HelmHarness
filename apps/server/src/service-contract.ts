@@ -300,6 +300,7 @@ export interface HarnessService {
     readonly decision: ApprovalResolutionAction;
     readonly reason?: string;
     readonly rulePattern?: string;
+    readonly evidenceReview?: string;
   }): Promise<void>;
   compact(input: { readonly sessionId: string; readonly requestId: string }): Promise<{
     readonly compactionId: string;

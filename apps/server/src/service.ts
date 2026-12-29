@@ -43,6 +43,7 @@ import { GoalDriver, GoalStore, createDriverGoalControl, createGoalTools, create
 import { AgentsResolver, SkillLibrary, createInstructionSource, createSkillToolRegistry } from './instructions/index.ts';
 import { attachmentGuide, sessionBase, restoreSessionSkills } from './session-instructions.ts';
 import { SessionEvidence } from './session-evidence.ts';
+import { EvidenceApprovals, checkEvidenceReview } from './evidence-approvals.ts';
 import { canonicalJson, type SqliteStore, type SessionRecord } from './storage/index.ts';
 import { CONTEXT_SAFETY_MARGIN_TOKENS, SettingsStore, type ProviderSettings } from './settings.ts';
 import { probeModelConnection } from './model-connection.ts';
@@ -53,6 +54,7 @@ import {
 interface RuntimeEntry {
   readonly runtime: AgentRuntime;
   readonly readIndex: ReadEvidence['index'] | undefined;
+  readonly reviews: EvidenceApprovals | undefined;
   readonly skills: SkillLibrary;
   readonly revision: number;
   readonly unsubscribe: () => void;
@@ -632,10 +634,13 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on',
       toolsRestricted: !commandSandbox || !!grants || allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
     }));
+    const reviews = local && evidence === local
+      ? new EvidenceApprovals(local, () => notify({ kind: 'evidence-changed', sessionId: id })) : undefined;
     const entry: RuntimeEntry = {
-      runtime, skills: extensions.skills, revision, readIndex: evidence?.index, compaction: null,
+      runtime, skills: extensions.skills, revision, readIndex: evidence?.index, reviews, compaction: null,
       unsubscribe: runtime.subscribe(runtimeRecord => {
         const event = runtimeRecord.event;
+        reviews?.observe(event);
         if (event.type === 'message.assistant' && event.message.content.trim() !== '') {
           memory.onAssistantMessage({
             sessionId: event.sessionId,
@@ -1438,6 +1443,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           scope: input.decision === 'approve_rule' ? 'persistent' : 'session',
         })
         : null;
+      checkEvidenceReview(entry.reviews, approval, input);
       diagnostics?.record({ sessionId: approval.sessionId, runId: approval.runId }, 'control.changed', e => ({
         control: 'approval', stage: 'submitted', action: input.decision,
         approval: e.ref(approvalId), call: e.ref(approval.toolCallId), ruleRequested: rule !== null,
