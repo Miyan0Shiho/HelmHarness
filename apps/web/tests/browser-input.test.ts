@@ -20,6 +20,17 @@ test('initial GET and delayed HTTP responses cannot replace newer SSE state', ()
   assert.ok(!acceptsBrowserView('session', null, { ...base, sessionId: 'other' }));
 });
 
+test('a new stream can establish a lower baseline while disconnected controls stay inert', () => {
+  const rebooted = { ...base, revision: 0, status: 'stopped' as const, pageId: null };
+  const chain = acknowledgedGesture(null, 'typing', base, next);
+  assert.ok(!acceptsBrowserView('session', next, rebooted));
+  assert.ok(acceptsBrowserView('session', null, rebooted));
+  assert.ok(!mayDispatch(null, null, undefined, null));
+  assert.ok(!mayDispatch(next, null, 'typing', chain));
+  assert.ok(!mayDispatch(null, rebooted, undefined, null));
+  assert.ok(!mayDispatch(next, rebooted, undefined, null));
+});
+
 test('only matching, acknowledged, contiguous input can continue on a newer frame', () => {
   for (const gesture of ['typing', 'scroll'] as const) {
     const chain = acknowledgedGesture(null, gesture, base, next);

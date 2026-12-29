@@ -46,14 +46,16 @@ try {
         window.EventSource = new Proxy(Original, {
           construct(target, args) {
             if (new URL(String(args[0]), location.href).href !== stream) return Reflect.construct(target, args);
-            const source = new EventTarget();
+            const source = Object.assign(new EventTarget(), { closed: false });
             Object.assign(window, { panelStream: source });
-            return Object.assign(source, { close() {} });
+            return Object.assign(source, { close() { source.closed = true; } });
           },
         });
       }, root + '/stream');
       const actions: BrowserAction[] = [];
       const holdSelect = Promise.withResolvers<void>();
+      const holdOldReply = Promise.withResolvers<void>();
+      const oldActionStarted = Promise.withResolvers<void>();
       const holdGet = Promise.withResolvers<void>();
       const startGet = Promise.withResolvers<void>();
       let viewport = { width: 640, height: 480 };
@@ -64,12 +66,27 @@ try {
           title: pageId, url: 'about:blank#' + pageId, tabs, viewport, error: null, updatedAt: revision * 10,
         };
       }
-      const emit = async (type: string, data: unknown) => page.evaluate(({ type, data }) => {
-        const stream = Reflect.get(window, 'panelStream') as EventTarget;
+      const emit = async (type: string, data: unknown, retired = false) => page.evaluate(({ type, data, retired }) => {
+        const stream = Reflect.get(window, retired ? 'retiredStream' : 'panelStream') as EventTarget;
         stream.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
-      }, { type, data });
+      }, { type, data, retired });
+      const disconnect = async () => {
+        await page.evaluate(() => {
+          const source = Reflect.get(window, 'panelStream') as EventTarget & { closed: boolean };
+          Object.assign(window, { retiredStream: source });
+          source.dispatchEvent(new Event('error'));
+          if (!source.closed) throw new Error('Failed browser stream is still active');
+        });
+        await tab.getByText('等待服务确认浏览器状态…').waitFor();
+        assert.ok(await tab.getByRole('button', { name: '启动浏览器' }).isDisabled());
+        assert.equal(await tab.getByTitle('关闭浏览器').count(), 0);
+        assert.equal(await sink.count(), 0);
+        assert.equal(await img.count(), 0);
+      };
+      const reconnected = () => page.waitForFunction(() =>
+        Reflect.get(window, 'panelStream') !== Reflect.get(window, 'retiredStream'));
       let clock = 1000;
-      const frame = async (view: BrowserView) => {
+      const frame = async (view: BrowserView, retired = false) => {
         const data = await page.evaluate(({ width, height }) => {
           const canvas = document.createElement('canvas');
           canvas.width = width;
@@ -78,7 +95,7 @@ try {
         }, view.viewport);
         await emit('frame', {
           pageId: view.pageId, revision: view.revision, ...view.viewport, capturedAt: ++clock, mimeType: 'image/png', data,
-        });
+        }, retired);
       };
       let active = state('A', 2);
       const seenSelect = Promise.withResolvers<void>();
@@ -97,6 +114,12 @@ try {
         const action: unknown = route.request().postDataJSON();
         if (!isBrowserAction(action)) { errors.push('invalid action'); return route.abort(); }
         actions.push(action);
+        if (action.kind === 'type' && action.text === 'hold-response') {
+          const reply = state('A', active.revision + 100);
+          oldActionStarted.resolve();
+          await holdOldReply.promise;
+          return route.fulfill({ json: { accepted: true, requestId: action.requestId, view: reply } });
+        }
         if (action.kind === 'select-tab') {
           seenSelect.resolve();
           await holdSelect.promise;
@@ -252,6 +275,65 @@ try {
       await paint();
       assert.equal(inputActions().length, 7);
       checks.push('composition-bound-at-start');
+
+      // A transient interruption can resume at the identical page and revision.
+      // The old HTTP request, queued paste and in-progress IME must stay retired.
+      const oldReply = waitAction('type', 'hold-response');
+      await paste('hold-response');
+      await waitFor(oldActionStarted.promise, 'old request');
+      try {
+        await paste('queued-before-disconnect');
+        await compose('compositionstart');
+        const oldBridge = await sink.elementHandle();
+        await disconnect();
+        await reconnected();
+        await emit('state', active);
+        await frame(active, true);
+        await paint();
+        assert.equal(await img.count(), 0);
+        await frame(active);
+        await ready('B');
+        await oldBridge.evaluate(el => {
+          (el as HTMLTextAreaElement).value = '迟到的输入';
+          el.dispatchEvent(new InputEvent('input', { bubbles: true }));
+        });
+        await oldBridge.dispose();
+        await compose('compositionend', '断流前的输入');
+        const resumed = waitAction('type', 'fresh-input');
+        await paste('fresh-input');
+        await resumed;
+        await ready('B');
+      } finally { holdOldReply.resolve(); }
+      await oldReply;
+      await paint();
+      assert.equal(await img.getAttribute('alt'), 'B');
+      assert.deepEqual(inputActions().slice(7).map(a => a.kind === 'type' ? a.text : a.kind),
+        ['hold-response', 'fresh-input']);
+      checks.push('same-revision-reconnect-retires-input-and-late-http');
+
+      // After a service restart the first valid state starts again at zero.
+      await disconnect();
+      await reconnected();
+      await emit('state', { ...active, sessionId: 'wrong' });
+      await emit('state', { ...active, status: 'invalid' });
+      await frame(active);
+      await paint();
+      assert.equal(await img.count(), 0);
+      assert.ok(await tab.getByRole('button', { name: '启动浏览器' }).isDisabled());
+      await emit('state', { ...active, pageId: null, title: '', url: '', tabs: [],
+        status: 'stopped', control: 'agent', revision: 0 });
+      await emit('state', active, true);
+      await emit('error', null, true);
+      await paint();
+      const startButton = tab.getByRole('button', { name: '启动浏览器' });
+      assert.ok(await startButton.isEnabled());
+      active = state('A', 0);
+      const started = waitAction('start');
+      await startButton.click();
+      await started;
+      await ready('A');
+      assert.equal(actions.filter(a => a.kind === 'start').length, 1);
+      checks.push('restart-accepts-zero-revision-without-old-events');
       assert.deepEqual(errors, []);
       assert.equal(modelCalls, 0);
       console.log(JSON.stringify({ status: 'passed', chrome: browser.version(), checks, modelCalls }));

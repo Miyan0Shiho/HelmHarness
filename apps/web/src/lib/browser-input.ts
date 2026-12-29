@@ -41,8 +41,10 @@ export function mayDispatch(
   captured: BrowserView | null, current: BrowserView | null,
   gesture: Gesture | undefined, chain: Continuation | null,
 ): boolean {
+  // No operation (including start/close) may target a disconnected panel.
+  if (!captured || !current) return false;
   if (sameBrowserTarget(captured, current)) return true;
-  return !!(captured && current && chain && gesture === chain.gesture && sameBrowserPage(captured, current)
+  return !!(chain && gesture === chain.gesture && sameBrowserPage(captured, current)
     && captured.revision >= chain.from && captured.revision < current.revision
     && sameBrowserTarget(chain.through, current));
 }
