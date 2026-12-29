@@ -11,6 +11,7 @@ import { createHttpServer } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
+import { competeAtPublication } from './concurrent-create.ts';
 import { windowsDacl } from './file-permissions.ts';
 
 const version = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
@@ -50,6 +51,23 @@ async function setup() {
     }
   } };
 }
+
+test('a user creation after the final stat conflicts with a new workspace save without firing change events', async t => {
+  const f = await setup();
+  try {
+    const target = join(f.dir, 'new.txt');
+    const result = await competeAtPublication(t, target, () => f.put('new.txt', 'agent'));
+    assert.equal(readFileSync(target, 'utf8'), 'concurrent save');
+    assert.equal(result.statusCode, 409);
+    assert.equal(result.json().error.code, 'WORKSPACE_FILE_CONFLICT');
+    assert.deepEqual(f.changes, []);
+    assert.deepEqual(readdirSync(f.dir), ['new.txt']);
+    // A later unconditional request to an existing file keeps the legacy overwrite contract.
+    assert.equal((await f.put('new.txt', 'explicit replacement')).statusCode, 200);
+    assert.equal(readFileSync(target, 'utf8'), 'explicit replacement');
+    assert.deepEqual(f.changes, [f.first.sessionId]);
+  } finally { await f.close(); }
+});
 
 test('conditional save checks the exact preview bytes, preserves mode and reports only committed changes', async () => {
   const f = await setup();

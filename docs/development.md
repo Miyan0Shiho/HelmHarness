@@ -31,6 +31,7 @@ v0.5.0 新增核心服务端接口：
   - 默认记住授权时，文件编辑和 Web 工具按整个工具放行。简单命令按程序名或程序与子命令的完整词前缀匹配，后续参数可以不同。复杂命令无法明确划定范围时仅支持单次决定。手工添加的路径允许规则按规范化路径匹配，`*` 和 `?` 不跨目录，`**` 可跨目录。旧版拒绝前缀仍有效。
 - **Shadow-Git、DAG 与 Worktrees**：`GET /api/sessions/:id/branches`、`POST /api/sessions/:id/rewind`、`POST .../checkpoints/:cpId/restore` 支持 `force` 与 `rewindConversation`；`GET /api/worktrees`、`GET /api/worktrees/:id/diff`、`DELETE /api/worktrees/:id`。
 - **IDE 工作区与终端任务**：`PUT /api/sessions/:id/workspace/file`、`GET /api/sessions/:id/workspace/{grep,git}`；`GET /api/sessions/:id/tasks`、`GET .../tasks/:taskId/output`（支持 `mode=tail` 与 `stripAnsi`）、`POST .../tasks/:taskId/{input,stop}`。
+  - 保存已预览的文本时请传入 `expectedVersion`，版本不符返回 `409 WORKSPACE_FILE_CONFLICT`。省略版本时仍可直接覆盖已有文件。若首次检查时文件不存在，服务会独占创建，遇到同名并发创建时返回冲突，保留对方的文件。用 `node --test apps/server/tests/workspace-save.test.ts` 复验。
 - **扩展与目标**：`POST /api/hooks/test`（钩子试运行）、`POST /api/sessions/:id/goal`（直接创建目标）与 `cancel` 动作、`GET /api/memory/{scopes,search}`。
 
 ## v0.4.0 自研前端与验证入口（历史记录）
@@ -53,7 +54,7 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 - **M2 Hooks 生命周期**：用户级规则存放在 `<dataDir>/hooks-config.json`（0600 原子写），项目级配置位于 `<projectRoot>/.helmharness/hooks.json`（须在“设置 → Hooks 生命周期”或 `POST /api/hooks/trust` 显式信任当前 SHA-256 指纹后才执行），执行日志持久化在 `<dataDir>/hooks.sqlite` 并通过 `GET /api/hooks/logs` 与 M5 观测面板查看。
 - **M3 文件处理与成果交付**：会话顶部“文件与成果”支持拖拽、多文件上传、剪贴板粘贴图片与工作区路径引用（单文件上限 25 MiB），REST 入口为 `/api/sessions/:id/files`、`/api/sessions/:id/artifacts` 与 `/api/files/capabilities`；Agent 通过 `doc_inspect`/`doc_read`/`doc_generate`/`doc_edit`/`latex_compile`/`artifact_publish` 处理 PDF/DOCX/XLSX/PPTX/图片/Markdown/CSV/JSON/LaTeX 并自动渲染持久化预览。缺少外部依赖（如 `soffice`/`tesseract`/`pdflatex`）时返回结构化 `MISSING_DEPENDENCY`。
-  - `doc_generate`、`doc_edit`、`latex_compile` 在审批前记录输入文件的路径与文件属性、输出目标的版本。等待审批或渲染期间若检测到变化，请核对文件并重新发起操作。文件可能已经写入但成果登记失败，此时应先检查工作区和恢复点。检查点使用工具实际发布的字节，之后用户另存的内容按外部修改处理。最终检查和替换之间仍存在操作系统并发写入窗口。用 `node --test apps/server/tests/document-approval.test.ts` 复验。
+  - `doc_generate`、`doc_edit`、`latex_compile` 在审批前记录输入文件的路径与文件属性、输出目标的版本。等待审批或渲染期间若检测到变化，请核对文件并重新发起操作。新建文档时如有其他进程抢先创建同名文件，工具会保留该文件，不将其登记为成果或纳入回退。替换已有文档时，最终检查和替换之间仍有并发写入窗口。若文件已写入但成果登记失败，请先检查工作区和恢复点。检查点使用工具实际发布的字节，之后用户另存的内容按外部修改处理。用 `node --test apps/server/tests/document-approval.test.ts` 复验。
   - 工具在审批前、文件管理器在启动渲染前都会核对输入和输出扩展名以及解析后的实际路径。固定格式的扩展名必须匹配，大小写不限。`.tex` 和 `.latex` 只能编译到独立的 `.pdf`。图片支持 PNG、JPEG（含 JPG）、GIF、WebP，Markdown 转换支持 HTML、DOCX、PDF 等[已列出的目标](../apps/server/src/files/document-formats.ts)。文档编辑和图片处理要原地保存时，请显式传入完全相同的 `sourcePath` 和 `outputPath`。使用文件 ID 或路径别名时请选择独立输出。
   - 替换工作区文件前、登记成果时和下载登记版本时，对 PDF、Office 文档和图片检查二进制格式特征。检测到内容与扩展名不符时返回 `422 FILE_CORRUPTED`，普通文本仍可按原扩展名发布。这个检查不能保证文档可完整解析或渲染。用 `node --test apps/server/tests/document-format.test.ts` 复验。
   - 成果下载和直接使用原文件的 PDF 预览按登记时的大小与 SHA-256 核对。文件被覆盖、回退到其他版本时返回 `409 FILE_CHANGED`。请重新发布当前文件或恢复登记版本后再下载。超过 1 MiB 的文件先完整核验，发送时在同一文件句柄上逐块复核，传输中若发现内容变化会中断。独立渲染的预览副本仍可查看，工作区引用附件仍读取当前内容。用 `node --test apps/server/tests/files-content.test.ts` 复验。
