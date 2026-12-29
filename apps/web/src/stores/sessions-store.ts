@@ -30,13 +30,13 @@ import {
 } from '../api/endpoints.ts';
 import { ApiError, describeError } from '../api/client.ts';
 import { openGlobalStream, openSessionStream, type SessionStreamHandle } from '../api/stream.ts';
+import { hydrateBudget } from '../lib/context-budget.ts';
 import { latestContext } from '../lib/usage-summary.ts';
 import type {
   ApprovalOptions,
   ApprovalRequest,
   ApprovalResolutionAction,
   CompactionCheckpoint,
-  ContextBreakdownTrace,
   ContextBudgetSnapshot,
   GlobalDomainEvent,
   GoalView,
@@ -167,21 +167,6 @@ function maybeNotifyBackground(title: string, body: string): void {
       new Notification(title, { body });
     }
   } catch { /* ignore */ }
-}
-
-function hydrateBudget(cb: ContextBreakdownTrace): ContextBudgetSnapshot {
-  return {
-    projectionTokens: cb.historyTokens,
-    instructionTokens: cb.instructionTokens + cb.memoryTokens,
-    baseSystemTokens: cb.baseSystemTokens,
-    additionalInstructionTokens: cb.memoryTokens,
-    toolTokens: cb.toolTokens,
-    inputTokens: cb.totalInputTokens,
-    availableInputTokens: cb.availableInputTokens,
-    contextWindowTokens: cb.contextWindowTokens,
-    reservedOutputTokens: cb.reservedOutputTokens,
-    safetyMarginTokens: cb.safetyMarginTokens,
-  };
 }
 
 function sessionUnavailable(error: unknown): boolean {
