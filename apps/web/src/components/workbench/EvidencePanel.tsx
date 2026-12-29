@@ -24,7 +24,7 @@ function changeError(error: unknown, action: EvidenceMutation['action']) {
       case 'EVIDENCE_CONFLICT': return '文件版本或授权列表已变化，请核对最新列表后重试。';
       case 'EVIDENCE_DENIED': return '此文件不能授权。请选取可直接读取的公开原件，避开链接、受保护文件和任务产物。';
       case 'EVIDENCE_DISABLED': return '当前服务未开放原件授权。';
-      case 'EVIDENCE_LIMIT': return '授权数量已达上限。请先撤回不再需要的原件。';
+      case 'EVIDENCE_LIMIT': return '原件数量或读取回执总长度已达上限，请先撤回不再需要的原件。';
       case 'SESSION_BUSY': return '请等当前任务结束后重新核对原件。';
     }
   }
@@ -46,8 +46,11 @@ export function EvidencePanel(props: Props) {
 
 function SessionEvidence({ sessionId, suggestions }: Props) {
   const id = useId();
-  const idle = useSessionsStore(s => s.activity.kind === 'idle');
-  const revision = useSessionsStore(s => s.workbenchRevision);
+  // A tool-heavy run changes workbenchRevision on every receipt. Rechecking
+  // history for each one can keep revocation disabled for the whole run.
+  const revision = useSessionsStore(s => s.activity.kind === 'idle' ? s.workbenchRevision : null);
+  const idle = revision !== null;
+  const permissions = useSessionsStore(s => s.sessionPermissions);
   const session = useSessionsStore(s => s.activeSession);
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<EvidenceView | null>(null);
@@ -60,7 +63,11 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const onFocus = () => setRefresh(n => n + 1);
+    const onFocus = () => {
+      setView(null);
+      setLoading(true);
+      setRefresh(n => n + 1);
+    };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, []);
@@ -74,7 +81,7 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
       .catch(() => { if (!abort.signal.aborted) setView(null); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [sessionId, changing, idle, revision, refresh]);
+  }, [sessionId, changing, permissions, revision, refresh]);
 
   const sources = view?.sources ?? [];
   const full = sources.length >= EVIDENCE_LIMITS.files;
@@ -143,7 +150,7 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
       <div id={id} hidden={!open} className="pt-2 pb-1 space-y-3 leading-relaxed">
         {view?.reason && <p>{unavailable[view.reason]}</p>}
         {view?.enabled && <>
-          <p>会话压缩后，允许将指定版本的原文片段再次发给模型。授权仅在本会话生效，服务重启后失效。</p>
+          <p>允许在压缩后将已读原文片段再次发给模型。授权仅限本会话，不锁定文件或授予写权限。重启服务或更改模型服务地址后需重新授权。</p>
           {sources.length > 0 && (
             <ul className="space-y-2">
               {sources.map(source => (
@@ -169,7 +176,7 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
           )}
           {sources.length > 0 && <p>{limits}</p>}
           {full ? <p>已达 {EVIDENCE_LIMITS.files} 份上限，请先撤回旧授权。</p>
-            : !idle ? <p>任务进行中，可撤回已有授权。请在任务结束后添加原件。</p>
+            : !idle ? <p>任务进行中，可撤回已有授权。可手动刷新状态，任务结束后自动核对。</p>
               : <form onSubmit={event => { event.preventDefault(); void inspect(); }} className="space-y-1.5">
                   <label htmlFor={id + '-path'}>公开原件的工作区相对路径</label>
                   <div className="flex gap-2 items-center">
@@ -197,7 +204,7 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
           <div className="font-medium">{preview.change.path} · {formatBytes(preview.size)}</div>
           <div className="font-mono text-[12px]">SHA-256 <code className="select-all">{preview.change.expectedVersion}</code></div>
           <pre tabIndex={0} aria-label="原件全文" className="max-h-[32vh] overflow-auto p-3 rounded-md bg-[var(--hh-bg-subtle)] whitespace-pre-wrap text-[12px]">{preview.content}</pre>
-          <p>请确认全文可公开。文件变更后授权失效。{limits}</p>
+          <p>请确认全文可公开。文件变更或更换模型服务地址后授权失效。{limits}</p>
           {outdated && <p role="alert">授权状态已变化，请返回并重新核对原件。</p>}
           {!idle && <p role="status">任务进行中，请等待会话空闲。</p>}
         </div>}
