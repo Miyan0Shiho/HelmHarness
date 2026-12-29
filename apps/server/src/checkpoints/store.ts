@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { writeAtomicFile } from '../atomic-file.ts';
 import { openAuxiliaryDatabase, type DatabaseHandle } from '../storage/database.ts';
 import { CheckpointError } from './types.ts';
@@ -300,14 +300,22 @@ export class CheckpointStore {
     return { found: true, sha256: row.sha256 };
   }
 
-  hasFileChanges(path: string, inWorkspace: (id: string) => boolean): boolean {
-    // Resolve the workspace only for matching relative paths. A fork may share
-    // a directory with its parent without owning any checkpoint rows itself.
+  hasFileChanges(file: string, inWorkspace: (id: string, root: string) => boolean): boolean {
+    // Each ancestor is a possible session root. Look up only the corresponding
+    // relative path and verify the owner used that exact root. This also covers
+    // a sibling session opened directly inside a parent's output directory.
     const owners = this.#db.prepare<[string], { session_id: string }>(
       'SELECT DISTINCT session_id FROM file_checkpoints WHERE rel_path = ? COLLATE NOCASE',
-    ).iterate(storedPath(path));
-    for (const row of owners) if (inWorkspace(row.session_id)) return true;
-    return false;
+    );
+    let root = dirname(file);
+    for (;;) {
+      for (const row of owners.iterate(relative(root, file))) {
+        if (inWorkspace(row.session_id, root)) return true;
+      }
+      const parent = dirname(root);
+      if (parent === root) return false;
+      root = parent;
+    }
   }
 
   listFileEntries(checkpointId: string): FileCheckpointEntry[] {

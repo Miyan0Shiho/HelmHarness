@@ -22,7 +22,7 @@ interface EvidencePolicy {
   readonly reason: EvidenceView['reason'];
   readonly protectedPaths: readonly string[];
   readonly canRead: (path: string) => boolean;
-  readonly wasEdited: (path: string) => boolean;
+  readonly wasEdited: (absolutePath: string) => boolean;
 }
 
 function denied(): never {
@@ -66,11 +66,12 @@ export class SessionEvidence implements ReadEvidence {
     let current;
     let stamp;
     try {
-      if (!this.#policy.canRead(path) || this.#policy.wasEdited(path)) denied();
+      if (!this.#policy.canRead(path)) denied();
       const guard = new PathGuard(this.#cwd, this.#policy.protectedPaths);
       if (guard.workspace !== this.#cwd) denied();
       const files = new FileGrantPolicy({ read: [path], write: [] });
       const file = files.resolve(guard, 'read_file', path);
+      if (this.#policy.wasEdited(file)) denied();
       stamp = identity(file);
       current = readFileSnapshot(file, EVIDENCE_LIMITS.bytes);
       if (files.resolve(guard, 'read_file', path) !== file || identity(file) !== stamp) denied();
