@@ -108,7 +108,7 @@ try {
       await page.route(root, async route => {
         startGet.resolve();
         await holdGet.promise;
-        await route.fulfill({ json: state('B', 1) });
+        await route.fulfill({ json: state('B', 999) });
       });
       await page.route(root + '/actions', async route => {
         const action: unknown = route.request().postDataJSON();
@@ -334,6 +334,20 @@ try {
       await ready('A');
       assert.equal(actions.filter(a => a.kind === 'start').length, 1);
       checks.push('restart-accepts-zero-revision-without-old-events');
+
+      // A restart can also fall between an early REST response and the
+      // first stream, with no error event available to retire the GET.
+      const earlyGet = page.waitForResponse(root);
+      await page.reload();
+      await (await earlyGet).finished();
+      await paint();
+      assert.equal(await tab.getByTitle('关闭浏览器').count(), 0);
+      assert.ok(await startButton.isDisabled());
+      await emit('state', { ...active, pageId: null, title: '', url: '', tabs: [],
+        status: 'stopped', control: 'agent', revision: 0 });
+      await paint();
+      assert.ok(await startButton.isEnabled());
+      checks.push('early-rest-view-cannot-establish-stream-identity');
       assert.deepEqual(errors, []);
       assert.equal(modelCalls, 0);
       console.log(JSON.stringify({ status: 'passed', chrome: browser.version(), checks, modelCalls }));

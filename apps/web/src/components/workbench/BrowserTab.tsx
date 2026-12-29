@@ -139,10 +139,10 @@ export function BrowserTab({ sessionId }: { readonly sessionId: string }) {
       setBusy(false);
     };
     const initialGeneration = generation.current;
+    // REST can report a specific connection error, but its snapshot may
+    // already belong to a previous service when the first stream opens.
+    // Only the stream's own initial state can establish a usable target.
     void fetchBrowser(sessionId, abort.signal)
-      .then(v => {
-        if (generation.current === initialGeneration && !viewRef.current) observe(v);
-      })
       .catch(err => {
         if (generation.current === initialGeneration && !viewRef.current) setError(describeError(err));
       });
