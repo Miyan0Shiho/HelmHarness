@@ -7,7 +7,7 @@ import type {
 import type {
   ApprovalRequest, CompactionCheckpoint, HistoryMessage, RunRecord, StoredRuntimeEvent, SubmitInput,
 } from '@helmharness/runtime';
-import type { SessionRecord } from './storage/index.ts';
+import type { ProviderWarning, SessionRecord } from './storage/index.ts';
 import type { SettingsStore } from './settings.ts';
 import type { GoalDriverReport, GoalRecord } from './goals/index.ts';
 import type { McpManagementApi } from './mcp-management/http.ts';
@@ -63,6 +63,8 @@ export interface SessionView {
   readonly messageRunIds: readonly (string | null)[];
   /** Journal deltas from the active run after the last committed message, through lastSeq. */
   readonly partialAssistant?: { readonly runId: string; readonly content: string; readonly reasoning: string };
+  /** Only while idle. Omission of reason means an unconfirmed provider outcome. */
+  readonly providerWarning?: ProviderWarning;
   readonly checkpoint: CompactionCheckpoint | null;
   readonly approvals: readonly ApprovalRequest[];
   readonly activity: SessionActivity;

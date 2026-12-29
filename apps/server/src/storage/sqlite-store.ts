@@ -44,6 +44,14 @@ export interface SessionRecord {
   readonly updatedAt: number;
 }
 
+/** A journal reference only. Never copy provider diagnostics or upstream text into the session view. */
+export interface ProviderWarning {
+  readonly seq: number;
+  readonly runId: string | null;
+  readonly compactionId: string | null;
+  readonly reason?: 'cancelled' | 'interrupted';
+}
+
 export interface CreateSessionInput {
   readonly sessionId?: string;
   readonly cwd: string;
@@ -633,15 +641,47 @@ export class SqliteStore implements Store {
       const partialAssistant = snapshot.activeRun && after !== null
         ? this.#assistantPrefix(id, snapshot.activeRun.runId, after ?? 0)
         : undefined;
+      const providerWarning = snapshot.activeRun ? undefined : this.#providerWarning(id);
       return {
         session: sessionRecord(session),
         lastSeq: this.#lastEventSeq(id),
         snapshot,
         ...(partialAssistant ? { partialAssistant } : {}),
+        ...(providerWarning ? { providerWarning } : {}),
         messageRunIds: rows.map(row => row.run_id),
         approvals: this.#pendingApprovals(id),
       };
     });
+  }
+
+  #providerWarning(sessionId: string): ProviderWarning | undefined {
+    // Read with the projection cursor. A skip before compaction.started (no
+    // history, hook refusal, etc.) did not replace an uncertain model call.
+    const row = this.#db.prepare<[string], EventRow>(
+      `SELECT * FROM events WHERE session_id = ? AND (
+          type IN ('run.status', 'compaction.started', 'compaction.completed', 'compaction.failed', 'compaction.cancelled')
+          OR (type = 'compaction.skipped' AND json_extract(payload_json, '$.reason') IN ('empty_summary', 'no_shrink'))
+       ) ORDER BY seq DESC LIMIT 1`,
+    ).get(sessionId);
+    if (!row || row.type === 'compaction.completed' || row.type === 'compaction.skipped') return;
+    const event = storedEvent(row.payload_json);
+    if (event.sessionId !== sessionId || event.runId !== row.run_id || event.id !== row.event_id || event.type !== row.type) {
+      throw new RuntimeError('STORE_FAILURE', 'Provider warning journal identity mismatch.');
+    }
+    if (event.type === 'run.status') {
+      if (event.reason === 'fork_history_snapshot' || event.runId === null) return;
+      const link = { seq: row.seq, runId: event.runId, compactionId: null };
+      if (event.status === 'cancelled' || event.status === 'interrupted') return { ...link, reason: event.status };
+      if (event.status === 'failed' && event.error?.details?.['providerOutcome'] === 'unknown') return link;
+    } else if (event.type === 'compaction.failed' && event.error.details?.['providerOutcome'] === 'unknown') {
+      const link = { seq: row.seq, runId: null, compactionId: event.compactionId };
+      return event.error.code === 'interrupted' ? { ...link, reason: 'interrupted' } : link;
+    } else if (event.type === 'compaction.cancelled' || event.type === 'compaction.started') {
+      // An unfinished start is only exposed when the service has no live
+      // compaction. A restart cannot prove that no request reached the model.
+      return { seq: row.seq, runId: null, compactionId: event.compactionId,
+        reason: event.type === 'compaction.cancelled' ? 'cancelled' : 'interrupted' };
+    }
   }
 
   #assistantPrefix(sessionId: string, runId: string, afterSeq: number) {

@@ -937,6 +937,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       return {
         session: record, lastSeq, messages: snapshot.messages, messageRunIds, checkpoint: snapshot.checkpoint, approvals,
         ...(projection.partialAssistant ? { partialAssistant: projection.partialAssistant } : {}),
+        ...(compaction == null && projection.providerWarning ? { providerWarning: projection.providerWarning } : {}),
         activity: snapshot.activeRun !== null ? { kind: 'run', run: snapshot.activeRun }
           : compaction != null ? { kind: 'compaction', compactionId: compaction.compactionId }
           : { kind: 'idle' },
