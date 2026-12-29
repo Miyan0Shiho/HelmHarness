@@ -14,11 +14,11 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { ApprovalRequest, ApprovalResolutionAction } from '../../api/types.ts';
+import type { ApprovalOptions, ApprovalRequest, ApprovalResolutionAction } from '../../api/types.ts';
 import { canHandlePromptShortcut, describeToolCall, formatElapsed, isImeComposing, prettyJson } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
-import { describeError } from '../../api/client.ts';
-import { Button } from '../ui/primitives.tsx';
+import { ApiError, describeError } from '../../api/client.ts';
+import { Button, ModalDialog } from '../ui/primitives.tsx';
 import { DiffView } from '../ui/DiffView.tsx';
 import { FileRefChip, fileExtension } from '../ui/InlineRefChip.tsx';
 import { CodeBlock } from './MarkdownView.tsx';
@@ -66,12 +66,32 @@ function ApprovalToolIcon({ toolName }: { readonly toolName: string }) {
   return <ShieldAlert className="w-3.5 h-3.5 text-[var(--hh-warn)] shrink-0" />;
 }
 
+type ApprovalGrant = Exclude<ApprovalResolutionAction, 'deny'>;
+interface PendingReview {
+  readonly decision: ApprovalGrant;
+  readonly reviewId: string;
+}
+
+const confirmation: Record<ApprovalGrant, string> = {
+  approve: '仍允许这一次',
+  approve_session: '仍允许并保存本会话规则',
+  approve_rule: '仍允许并保存跨会话规则',
+};
+
+function pendingReview(error: unknown, decision: ApprovalResolutionAction): PendingReview | null {
+  if (decision === 'deny' || !(error instanceof ApiError) || error.status !== 409
+    || error.code !== 'EVIDENCE_REVIEW_REQUIRED') return null;
+  const reviewId = (error.detail as { reviewId?: unknown } | undefined)?.reviewId;
+  return typeof reviewId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(reviewId)
+    ? { decision, reviewId } : null;
+}
+
 interface ApprovalBarProps {
   readonly approvals: readonly ApprovalRequest[];
   readonly onDecide: (
     approvalId: string,
     decision: ApprovalResolutionAction,
-    options?: { reason?: string; rulePattern?: string },
+    options?: ApprovalOptions,
   ) => Promise<void>;
   readonly onOpenFile?: (relPath: string) => void;
 }
@@ -101,26 +121,31 @@ function ApprovalItem({ approvals, current, clampedIdx, select, onDecide, onOpen
   const [denyNote, setDenyNote] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [review, setReview] = useState<PendingReview | null>(null);
 
   const waitingMs = useElapsedMs(current.createdAt, true);
   const submitting = useRef(false);
 
-  const act = useCallback(async (decision: ApprovalResolutionAction, reason?: string) => {
-    if (submitting.current) return;
+  const act = useCallback(async (decision: ApprovalResolutionAction, reason?: string, explicit?: PendingReview) => {
+    if (submitting.current || (review && explicit !== review) || (explicit && explicit.decision !== decision)) return;
     submitting.current = true;
     setBusyId(current.approvalId);
     setError(null);
     try {
-      await onDecide(current.approvalId, decision, reason ? { reason } : undefined);
+      await onDecide(current.approvalId, decision,
+        explicit ? { reviewId: explicit.reviewId } : reason ? { reason } : undefined);
+      setReview(null);
       setShowDenyNote(false);
       setDenyNote('');
     } catch (err) {
-      setError(describeError(err));
+      const next = pendingReview(err, decision);
+      setReview(next);
+      if (!next) setError(describeError(err));
     } finally {
       submitting.current = false;
       setBusyId(null);
     }
-  }, [current, onDecide]);
+  }, [current, onDecide, review]);
 
   // Do not treat sending a message, an IME confirmation or an unrelated
   // focused button as permission to execute the pending tool.
@@ -321,6 +346,46 @@ function ApprovalItem({ approvals, current, clampedIdx, select, onDecide, onOpen
             <div role="alert" className="text-[12px] text-[var(--hh-err)]">
               {error}
             </div>
+          )}
+
+          {review && (
+            <ModalDialog
+              key={review.reviewId}
+              open
+              title="原件状态已变化，请重新核对"
+              description="原件可能已修改、撤回授权或无法核实。这次审批仍在等待，尚未执行。"
+              onOpenChange={open => { if (!open && !submitting.current) setReview(null); }}
+              footer={<div className="flex flex-wrap justify-end gap-2">
+                <Button variant="outline" disabled={busyId !== null} onClick={() => setReview(null)}>
+                  返回核对
+                </Button>
+                <Button
+                  data-approval-review-confirm
+                  variant="danger"
+                  disabled={busyId !== null}
+                  onKeyDown={event => {
+                    if ((event.key === 'Enter' || event.key === ' ')
+                      && (event.repeat || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing)) {
+                      event.preventDefault();
+                    }
+                  }}
+                  onClick={() => { void act(review.decision, undefined, review); }}
+                >
+                  {confirmation[review.decision]}
+                </Button>
+              </div>}
+            >
+              <p className="m-0 text-[13px] leading-relaxed break-words">
+                <code>{current.toolName}</code>{info.filePath && <> · <code>{info.filePath}</code></>} 将按原提案执行。
+                若交付依赖这份原件，可返回后选择「拒绝并说明」，让 Agent 重新核对。
+              </p>
+              {review.decision !== 'approve' && (
+                <p className="mt-2 text-[13px] leading-relaxed text-[var(--hh-warn)]">
+                  {review.decision === 'approve_rule' ? '跨会话规则会应用于所有会话和工作区，重启后仍生效。' : '本会话规则在当前会话中生效。'}
+                  后续匹配的操作将自动获准。
+                </p>
+              )}
+            </ModalDialog>
           )}
 
           {/* Footer: Waiting Timer + Crisp Decision Buttons */}

@@ -214,6 +214,13 @@ export interface CompactionCheckpoint {
   readonly estimatedTokensAfter: number;
 }
 
+export interface ApprovalOptions {
+  readonly reason?: string;
+  readonly rulePattern?: string;
+  /** Kept only for the lifetime of an explicit, pending review dialog. */
+  readonly reviewId?: string;
+}
+
 export interface ApprovalRequest {
   readonly approvalId: string;
   readonly runId: string;

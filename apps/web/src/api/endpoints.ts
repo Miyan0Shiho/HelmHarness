@@ -1,6 +1,7 @@
 import type { GoalControlInput, TraceBundle, TracePage, TraceQuery, TraceOverview } from '@helmharness/contracts';
 import { apiRequest } from './client.ts';
 import type {
+  ApprovalOptions,
   ApprovalResolutionAction,
   AvailableModelsView,
   BrowserView,
@@ -137,9 +138,10 @@ export const compactSession = (sessionId: string, requestId: string) =>
 export const resolveApproval = (
   approvalId: string,
   decision: ApprovalResolutionAction,
-  options?: { reason?: string; rulePattern?: string },
+  options?: ApprovalOptions,
 ) => {
   const body: Record<string, unknown> = { decision };
+  if (decision !== 'deny') body.evidenceReview = options?.reviewId ?? 'check';
   if (options?.reason && options.reason.trim()) body.reason = options.reason.trim();
   if (options?.rulePattern && options.rulePattern.trim()) body.rulePattern = options.rulePattern.trim();
   return apiRequest<{ ok: boolean }>(`/api/approvals/${enc(approvalId)}`, {

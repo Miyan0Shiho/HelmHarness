@@ -31,6 +31,7 @@ import {
 import { describeError } from '../api/client.ts';
 import { openGlobalStream, openSessionStream, type SessionStreamHandle } from '../api/stream.ts';
 import type {
+  ApprovalOptions,
   ApprovalRequest,
   ApprovalResolutionAction,
   CompactionCheckpoint,
@@ -254,7 +255,7 @@ interface SessionsState {
   decideApproval: (
     approvalId: string,
     decision: ApprovalResolutionAction,
-    options?: { reason?: string; rulePattern?: string },
+    options?: ApprovalOptions,
   ) => Promise<void>;
   answerQuestion: (
     questionId: string,
