@@ -13,8 +13,9 @@
 | `node scripts/verification/goal-ui.ts` | 自主执行的审批、暂停、轮数和过期操作 |
 | `node scripts/verification/provider-warning-ui.ts` | 服务收到请求后中断，重新打开时保留结果未确认的提醒 |
 | `node scripts/verification/evidence-ui.ts` | 原件预览、授权、撤回及核对交接时的回复、文件版本和过期提示 |
+| `node scripts/verification/approval-evidence-ui.ts` | 无授权、原件未变、审批时变更或撤权，快捷键与两种允许规则的复核 |
 
-这三组与无密钥试用均纳入 `pnpm verify:web`。原件预览和交接比对不得增加模型调用。
+这些检查与无密钥试用均纳入 `pnpm verify:web`。原件预览、审批复核和交接比对不得增加模型调用。
 
 `pnpm --filter helmharness-web test` 随 `pnpm test` 运行，检查延迟确认、事件丢失与重连、会话切换和辅助请求乱序。通过手动控制模型事件、网络回包、定时器和绘制顺序复现竞态。
 

@@ -352,8 +352,8 @@ function ApprovalItem({ approvals, current, clampedIdx, select, onDecide, onOpen
             <ModalDialog
               key={review.reviewId}
               open
-              title="原件状态已变化，请重新核对"
-              description="原件可能已修改、撤回授权或无法核实。这次审批仍在等待，尚未执行。"
+              title="请重新核对原件"
+              description="原件有变动或无法核实。提案尚未执行。"
               onOpenChange={open => { if (!open && !submitting.current) setReview(null); }}
               footer={<div className="flex flex-wrap justify-end gap-2">
                 <Button variant="outline" disabled={busyId !== null} onClick={() => setReview(null)}>
@@ -376,7 +376,7 @@ function ApprovalItem({ approvals, current, clampedIdx, select, onDecide, onOpen
               </div>}
             >
               <p className="m-0 text-[13px] leading-relaxed break-words">
-                <code>{current.toolName}</code>{info.filePath && <> · <code>{info.filePath}</code></>} 将按原提案执行。
+                继续后将按原提案{info.filePath ? <>{info.verb} <code>{info.filePath}</code></> : <>执行 <code>{current.toolName}</code></>}。
                 若交付依赖这份原件，可返回后选择「拒绝并说明」，让 Agent 重新核对。
               </p>
               {review.decision !== 'approve' && (
