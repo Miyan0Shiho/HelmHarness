@@ -11,6 +11,7 @@ import type {
 } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
 import { createCompositeTools } from '../src/tools/composite.ts';
+import { bindMutation, preparedMutation } from '../src/tools/workspace-mutation.ts';
 
 class FakeRegistry implements ToolRegistry {
   readonly label: string;
@@ -95,6 +96,27 @@ test('composite preserves host write path semantics without changing the approve
     return assert.fail('do not inspect optional accessors');
   } });
   assert.equal((await nested.prepare(call('w2', 'write_file'), name)).backslashSeparates, undefined);
+});
+
+test('nested composites forward private file receipts only to the exact preparation', async () => {
+  const files = new FakeRegistry('files', ['write_file'], true);
+  files.prepare = async (call, input) => {
+    const prepared = { call, input };
+    bindMutation(prepared, [{ canonical: '/private/file', digest: null, mode: null }]);
+    return prepared;
+  };
+  files.execute = async prepared => {
+    preparedMutation(prepared)!.published.set('/private/file', Buffer.from('published'));
+    return { content: 'OK', isError: false };
+  };
+  const tools = createCompositeTools([createCompositeTools([files])]);
+  const first = await tools.prepare(call('same', 'write_file'), {});
+  const second = await tools.prepare(call('same', 'write_file'), {});
+  await tools.execute(first, context('same'));
+  assert.equal(preparedMutation(first)?.published.get('/private/file')?.toString(), 'published');
+  assert.equal(preparedMutation(second)?.published.size, 0);
+  assert.equal(preparedMutation({ ...first }), undefined);
+  assert.equal(JSON.stringify(first), JSON.stringify({ call: first.call, input: {} }));
 });
 
 test('composite rejects forged prepared values and values from another composite', async () => {
