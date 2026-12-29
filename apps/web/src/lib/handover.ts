@@ -12,7 +12,7 @@ const versionToken = /^(?:v|version|rev|revision)\d+(?:\.\d+)*$/i;
 const token = /[\p{L}\p{M}\p{N}_]+(?:[.:/+-][\p{L}\p{M}\p{N}_]+)*/gu;
 // A version in a withdrawn or provisional sentence is unsafe to present
 // as the chosen one. Other formats remain available in the raw lines.
-const disputed = /作废|废弃|失效|不(?:再|是|用|采|选|适|确|应)|取消|弃用|仅供|撤回|撤销|待(?:核|定|确|查|审|复)|暂定|未(?:核|定|确|审)|存疑|第\s*[零〇一二三四五六七八九十百千两]+\s*版|\b(?:not|withdrawn|rejected|obsolete|unconfirmed|pending|uncertain|deprecated)\b/iu;
+const disputed = /作废|废弃|失效|不(?:再|是|用|采|选|适|确|应|予)|取消|弃用|停用|仅供|撤回|撤销|待(?:核|定|确|查|审|复)|暂定|未(?:核|定|确|审|采|选|用|启用|通过)|存疑|第\s*[零〇一二三四五六七八九十百千两]+\s*版|\b(?:not|withdrawn|rejected|obsolete|unconfirmed|pending|uncertain|deprecated)\b/iu;
 const codeField = /核验码\s*[:：=]?\s*[a-z0-9_-]+(?=$|[\s，。；,.;])/gi;
 
 function versionsOnLine(line: string, key: string, field?: string): string[] {
@@ -34,6 +34,9 @@ function versionsOnLine(line: string, key: string, field?: string): string[] {
     } else if (/[a-z]/i.test(t) && /\d/.test(t) && !versionToken.test(t)) return [];
   }
   if (keyEnd < 0) return [];
+  // A choice before the identifier can conflict with a later source
+  // citation. Never silently discard that first label in prose.
+  if (body.slice(0, keyEnd - key.length).search(label) >= 0) return [];
   const versions = new Set<string>();
   const remainder = body.slice(keyEnd);
   const boundary = remainder.search(/[。；;！!?？]/);

@@ -61,8 +61,11 @@ test('compare delivered notes with code fields, but leave disputed or incomplete
     'GT17 v4 withdrawn', 'GT17 v4 or v5', 'GT17 v4 not confirmed',
     'GT17 第4版，核验码 Topaz92，别项 NZ11 第4版', 'GT17 v4。附件v4',
     'GT17 第4版，版本未定', 'GT17 第4版 → 第一版', 'GT17 与 8361 第4版', 'GT17 第4版已失效',
+    '最终采用第1版（GT17），原件标注第4版。', 'v1 (GT17), source v4', '版本 1，GT17 第4版',
+    'GT17 第4版未采用', 'GT17 第4版不予采纳', 'GT17 第4版已停用',
   ]) assert.equal(compare(text).status, 'unknown', text);
   assert.equal(compare('GT17 v4\nGT17:v1-rc1').target.length, 2);
+  assert.equal(compare('GT17 第4版').status, 'same');
 });
 
 test('a TSV version belongs to one whole key cell on an undisputed row', () => {
