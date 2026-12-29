@@ -69,8 +69,20 @@ The Web client sends `action: "resume"`, `goalId` and the displayed goal's
 stale revision on an unfinished goal returns `409 GOAL_REVISION_CONFLICT`.
 Refresh with `GET /api/sessions/:id/goal` and review the objective, progress
 and any blocker before deciding again. Do not automatically retry with a
-new revision. Terminal goals still reject resume with `GOAL_TRANSITION_INVALID`.
-Pause, stop and cancel still take the goal ID alone.
+new revision. Pause, stop and cancel take the goal ID alone. The driver
+checks ownership before caching state, including the first request after a
+restart. A different session receives `GOAL_NOT_FOUND`. Completed and
+cancelled goals reject resume, pause, stop and cancel with
+`GOAL_TRANSITION_INVALID`. Stale goal controls cannot interrupt a completed
+goal's final answer while it is still streaming.
+Every explicit pause or stop advances the revision, even on a paused goal.
+This invalidates pending `update_goal` resume approvals and stale resume
+buttons without cancelling an unrelated user turn.
+If SQLite refuses a pause, stop or cancellation, the driver disarms locally
+and requests cancellation of its own pending run. The API returns
+`500 GOAL_STORE_FAILURE` and the driver reports `failed`. Check the run and
+the persisted goal before retrying the control. A failed write cannot
+invalidate a pending approval, so reject stale proposals.
 
 Before calling `submit`, the driver commits a round debit and its request ID
 together in `goals.sqlite`. The reservation increments the goal revision.

@@ -307,13 +307,13 @@ export class GoalDriver {
   /** Start autonomous continuation for an active goal. Idempotent while running. */
   async arm(ref: GoalRef): Promise<GoalDriverReport> {
     this.#ensureOpen();
-    const state = this.#stateFor(ref);
     const goal = this.#requireGoal(ref);
     if (goal.status !== 'active') {
       throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'Only an active goal can be armed.', {
         goalId: goal.goalId, status: goal.status,
       });
     }
+    const state = this.#stateFor(goal);
     if (state.armed && state.pumping) return this.report(ref);
     // A prior attempt to save an uncertain outcome may itself have failed.
     // Show the blocker before accepting a new decision to continue.
@@ -342,26 +342,21 @@ export class GoalDriver {
     state.lastAction = 'armed';
     state.lastEventAt = this.#clock();
     this.#emit({ type: 'armed', goalId: goal.goalId, sessionId: goal.sessionId, at: this.#clock() });
-    void this.#pump(ref, state.epoch);
+    void this.#pump(ref, state);
     return this.report(ref);
   }
 
   /** Resume only the goal revision the caller reviewed, including a disarmed active goal. */
   async resume(ref: GoalRef & { readonly expectedRevision: number | null }): Promise<GoalDriverReport> {
     this.#ensureOpen();
-    const latest = this.#requireGoal(ref);
-    if (latest.status === 'complete' || latest.status === 'cancelled') {
-      throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'A terminal goal cannot be resumed.', {
-        goalId: latest.goalId, status: latest.status,
-      });
-    }
+    const latest = this.#requireOpenGoal(ref);
     if (ref.expectedRevision !== latest.revision) {
       throw new GoalStoreError('GOAL_REVISION_CONFLICT',
         'The goal changed or expectedRevision is missing. Refresh the goal and review it before resuming.',
         { goalId: latest.goalId, currentRevision: latest.revision });
     }
     if (latest.status === 'blocked' && latest.roundsUsed >= latest.maxRounds) {
-      this.#stateFor(ref).lastAction = 'budget-exhausted';
+      this.#stateFor(latest).lastAction = 'budget-exhausted';
       return this.report(ref);
     }
     if (latest.status !== 'active') {
@@ -386,60 +381,24 @@ export class GoalDriver {
 
   /** Permanently cancel/abandon the goal so a new goal can be created in the same session. */
   async cancel(ref: GoalRef, reason?: string): Promise<GoalDriverReport> {
-    this.#ensureOpen();
-    const state = this.#stateFor(ref);
-    state.epoch += 1;
-    state.armed = false;
-    state.controller?.abort();
-    state.controller = null;
-    const pending = state.pendingRunId;
-    state.pendingRunId = null;
-    state.lastAction = 'stopped';
-    state.lastEventAt = this.#clock();
-
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const goal = this.#requireGoal(ref);
-      if (goal.status === 'complete' || goal.status === 'cancelled') break;
-      try {
-        this.#store.update({
-          sessionId: ref.sessionId,
-          goalId: ref.goalId,
-          expectedRevision: goal.revision,
-          action: { kind: 'cancel', ...(reason ? { reason } : {}) },
-        });
-        break;
-      } catch (error) {
-        if (error instanceof GoalStoreError && error.code === 'GOAL_REVISION_CONFLICT' && attempt < 2) {
-          continue;
-        }
-        state.lastError = messageOf(error);
-        break;
-      }
-    }
-    this.#emit({ type: 'stopped', goalId: ref.goalId, sessionId: ref.sessionId, at: this.#clock() });
-    if (pending !== null) {
-      try {
-        await this.#host.cancel({ sessionId: ref.sessionId, runId: pending });
-      } catch { /* ignore */ }
-    }
-    return this.report(ref);
+    return this.#stopInternal(ref, 'cancelled', reason);
   }
 
   /** Adjust the visible continuation budget without changing the objective. */
   async setBudget(input: GoalRef & { readonly expectedRevision: number; readonly maxRounds: number }): Promise<GoalDriverReport> {
     this.#ensureOpen();
-    const state = this.#stateFor(input);
-    this.#store.setBudget({
+    const goal = this.#store.setBudget({
       sessionId: input.sessionId, goalId: input.goalId,
       expectedRevision: input.expectedRevision, maxRounds: input.maxRounds,
     });
+    const state = this.#stateFor(goal);
     if (state.lastAction === 'budget-exhausted') state.lastAction = 'idle';
     return this.report(input);
   }
 
   async report(ref: GoalRef): Promise<GoalDriverReport> {
-    const state = this.#stateFor(ref);
     const goal = this.#requireGoal(ref);
+    const state = this.#stateFor(goal);
     return {
       goalId: goal.goalId,
       sessionId: goal.sessionId,
@@ -490,39 +449,46 @@ export class GoalDriver {
     await Promise.all(pending);
   }
 
-  async #stopInternal(ref: GoalRef, action: 'paused' | 'stopped'): Promise<GoalDriverReport> {
+  async #stopInternal(ref: GoalRef, action: 'paused' | 'stopped' | 'cancelled', reason?: string): Promise<GoalDriverReport> {
     this.#ensureOpen();
-    const state = this.#stateFor(ref);
+    const current = this.#requireOpenGoal(ref);
+    const state = this.#stateFor(current);
+    const event = action === 'paused' ? 'paused' : 'stopped';
+    // Fence the pump even if the database refuses the transition. In that
+    // case the caller must learn that only the local driver was disarmed.
     state.epoch += 1;
     state.armed = false;
     state.controller?.abort();
     state.controller = null;
     const pending = state.pendingRunId;
     state.pendingRunId = null;
-    state.lastAction = action;
+    state.lastAction = event;
     state.lastEventAt = this.#clock();
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const goal = this.#requireGoal(ref);
-      if (goal.status === 'complete' || goal.status === 'paused') break;
+      // A fresh pause or stop supersedes any pending resume approval, even
+      // when the durable status is already paused. Advance its revision.
       try {
+        const goal = attempt === 0 ? current : this.#requireOpenGoal(ref);
         this.#store.update({
           sessionId: ref.sessionId, goalId: ref.goalId, expectedRevision: goal.revision,
-          action: { kind: 'pause' },
+          action: action === 'cancelled' ? { kind: 'cancel', ...(reason ? { reason } : {}) } : { kind: 'pause' },
         });
         break;
       } catch (error) {
         if (error instanceof GoalStoreError && error.code === 'GOAL_REVISION_CONFLICT' && attempt < 2) {
           continue;
         }
-        state.lastError = messageOf(error);
-        break;
+        const failure = error instanceof GoalStoreError ? error : new GoalStoreError('GOAL_STORE_FAILURE',
+          'Continuation was disarmed locally but the goal change could not be saved. Check the run and retry.',
+          { goalId: ref.goalId });
+        this.#fail(state, failure.message);
+        if (pending !== null) await this.#cancelQuiet(ref, pending);
+        throw failure;
       }
     }
-    this.#emit({
-      type: action === 'paused' ? 'paused' : 'stopped',
-      goalId: ref.goalId, sessionId: ref.sessionId, at: this.#clock(),
-    });
+    state.lastError = null;
+    this.#emit({ type: event, goalId: ref.goalId, sessionId: ref.sessionId, at: this.#clock() });
     if (pending !== null) {
       try {
         await this.#host.cancel({ sessionId: ref.sessionId, runId: pending });
@@ -537,8 +503,8 @@ export class GoalDriver {
     return this.report(ref);
   }
 
-  async #pump(ref: GoalRef, epoch: number): Promise<void> {
-    const state = this.#stateFor(ref);
+  async #pump(ref: GoalRef, state: DriverState): Promise<void> {
+    const epoch = state.epoch;
     // A new epoch may supersede a pump that is still awaiting a cancelled
     // run. The token makes the old pump exit without clearing the new one.
     const token = state.pumpToken + 1;
@@ -836,7 +802,9 @@ export class GoalDriver {
     return state.armed && state.epoch === epoch && state.pumpToken === token && !this.#disposed;
   }
 
-  #stateFor(ref: GoalRef): DriverState {
+  // Cache ownership only from a row already verified by the store. After a
+  // restart the first caller might be a different session with a stale ID.
+  #stateFor(ref: GoalRecord): DriverState {
     const existing = this.#states.get(ref.goalId);
     if (existing !== undefined) {
       if (existing.sessionId !== ref.sessionId) {
@@ -870,6 +838,18 @@ export class GoalDriver {
     if (goal === null) {
       throw new GoalStoreError('GOAL_NOT_FOUND', 'Goal not found in this session.', {
         goalId: ref.goalId,
+      });
+    }
+    return goal;
+  }
+
+  #requireOpenGoal(ref: GoalRef): GoalRecord {
+    const goal = this.#requireGoal(ref);
+    // A completed goal can still have an accepted run streaming its answer.
+    // Old controls must not clear its pending ID or cancel that run.
+    if (goal.status === 'complete' || goal.status === 'cancelled') {
+      throw new GoalStoreError('GOAL_TRANSITION_INVALID', 'A terminal goal cannot be changed.', {
+        goalId: goal.goalId, status: goal.status,
       });
     }
     return goal;
