@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, renameSync,
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync, renameSync,
   unlinkSync, writeFileSync, type BigIntStats,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -19,7 +19,7 @@ function sameFile(expected: BigIntStats, actual: BigIntStats | undefined): boole
 export function writeAtomicFile(
   target: string,
   contents: string | Buffer | ((fd: number) => void),
-  options: { preserveMode?: number; validateCurrent?: () => void } = {},
+  options: { preserveMode?: number; validateCurrent?: () => void; createOnly?: boolean } = {},
 ): void {
   const path = resolve(target);
   const directory = dirname(path);
@@ -27,13 +27,14 @@ export function writeAtomicFile(
   const temporary = join(directory, '.helmharness-' + randomUUID() + '.tmp');
   const changed = new Error('Temporary file changed while writing.');
   const expected = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (options.createOnly && expected) throw new FileChangedDuringWriteError('File changed after preparation.');
   if (!parent.isDirectory() || (expected && !expected.isFile())) throw new Error('Invalid file or directory.');
-  if (options.preserveMode !== undefined && !expected) throw new FileChangedDuringWriteError('File disappeared while writing.');
+  if (options.preserveMode !== undefined && !options.createOnly && !expected) throw new FileChangedDuringWriteError('File disappeared while writing.');
   let owned: BigIntStats | undefined;
   let fd: number | undefined;
   try {
     if (process.platform === 'win32') {
-      owned = windowsStagedFile(temporary, options.preserveMode === undefined ? undefined : path);
+      owned = windowsStagedFile(temporary, options.createOnly || options.preserveMode === undefined ? undefined : path);
       // Do not truncate by path. Check the actual handle before writing.
       fd = openSync(temporary, constants.O_WRONLY);
       if (!sameFile(owned, fstatSync(fd, { bigint: true }))) throw changed;
@@ -58,7 +59,14 @@ export function writeAtomicFile(
         current?.ctimeNs !== expected?.ctimeNs || current?.mtimeNs !== expected?.mtimeNs) {
       throw new FileChangedDuringWriteError('Target file changed while writing.');
     }
-    renameSync(temporary, path);
+    if (options.createOnly) {
+      // An ordinary rename could replace a concurrent creation even after
+      // the final stat. Linking publishes the entire file or fails with EEXIST.
+      linkSync(temporary, path);
+      try { unlinkSync(temporary); } catch { /* The complete file has already been published. */ }
+    } else {
+      renameSync(temporary, path);
+    }
   } catch (error) {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* Preserve the first error. */ }

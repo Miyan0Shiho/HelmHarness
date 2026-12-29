@@ -8,6 +8,7 @@ import type {
   ToolResult,
 } from '@helmharness/runtime';
 import { ToolInputError } from '@helmharness/runtime';
+import { forwardMutation } from './workspace-mutation.ts';
 
 /**
  * A registry composed from independent tool providers (filesystem, process,
@@ -74,6 +75,7 @@ export class CompositeToolRegistry implements ToolRegistry {
       configurable: false,
       writable: false,
     });
+    forwardMutation(inner, prepared);
     return prepared;
   }
 

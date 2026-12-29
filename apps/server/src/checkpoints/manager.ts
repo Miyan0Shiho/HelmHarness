@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, rmdirSync, statSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
+import type { FileTarget } from '../tools/workspace-mutation.ts';
+import { readFileSnapshot } from '../tools/file-snapshot.ts';
 import { ShadowGitStore, type ShadowTree } from './shadow-git.ts';
 import { CheckpointStore } from './store.ts';
 import { restoreFiles, type RestoreTarget } from './restore.ts';
@@ -323,27 +325,47 @@ export class CheckpointManager implements CheckpointManagementApi {
   captureBefore(input: {
     readonly cwd: string;
     readonly paths: readonly string[];
+    readonly targets?: readonly FileTarget[];
   }): PreEditSnapshot[] {
     const guard = this.#guard(input.cwd);
     const seen = new Set<string>();
     const snapshots: PreEditSnapshot[] = [];
 
-    for (const raw of input.paths) {
+    for (const [index, raw] of input.paths.entries()) {
+      const target = input.targets?.[index];
       let canonical: string;
       try {
         canonical = guard.resolve(raw);
       } catch {
+        if (target) throw new CheckpointError('CHECKPOINT_CONFLICT', 'File path changed after preparation.', 409);
         continue;
       }
       const relPath = guard.relativePath(canonical);
+      if (target) {
+        // Snapshot only the version authorized for replacement. A save after
+        // approval may belong to the user, even if it uses the same path.
+        if (canonical !== target.canonical || seen.has(relPath)) {
+          throw new CheckpointError('CHECKPOINT_CONFLICT', 'File path changed or repeated after preparation.', 409);
+        }
+      }
       if (seen.has(relPath)) continue;
       seen.add(relPath);
 
-      if (existsSync(canonical) && statSync(canonical).isFile()) {
-        const stat = statSync(canonical);
-        const data = readFileSync(canonical);
-        const sha256 = this.#store.saveBlob(data);
-        snapshots.push({ relPath, canonicalPath: canonical, exists: true, sha256, mode: stat.mode, data });
+      let file;
+      try {
+        const info = lstatSync(canonical, { throwIfNoEntry: false });
+        if (info && target && (target.digest === null || !info.isFile())) throw new Error('Unexpected target.');
+        file = info?.isFile() ? readFileSnapshot(canonical, target?.size ?? Number.MAX_SAFE_INTEGER) : null;
+      } catch (error) {
+        if (!target) throw error;
+        throw new CheckpointError('CHECKPOINT_CONFLICT', 'File changed or became unreadable after preparation.', 409);
+      }
+      if (target && ((file?.digest ?? null) !== target.digest || (file?.mode ?? null) !== target.mode)) {
+        throw new CheckpointError('CHECKPOINT_CONFLICT', 'File changed after preparation. Re-read it before retrying.', 409);
+      }
+      if (file) {
+        const sha256 = this.#store.saveBlob(file.content);
+        snapshots.push({ relPath, canonicalPath: canonical, exists: true, sha256, mode: file.mode, data: file.content });
       } else {
         snapshots.push({
           relPath, canonicalPath: canonical, exists: false, sha256: null, mode: null, data: null,
@@ -361,8 +383,9 @@ export class CheckpointManager implements CheckpointManagementApi {
     readonly toolCallId: string;
     readonly toolName: string;
     readonly snapshots: readonly PreEditSnapshot[];
+    readonly published?: ReadonlyMap<string, Buffer | null>;
   }): void {
-    if (input.snapshots.length === 0) return;
+    if (input.snapshots.length === 0 || input.published?.size === 0) return;
     const now = Date.now();
     const stage = this.#store.ensureStage({
       checkpointId: randomUUID(),
@@ -371,19 +394,21 @@ export class CheckpointManager implements CheckpointManagementApi {
       now,
     });
 
-    const guard = input.cwd ? this.#guard(input.cwd) : null;
+    const guard = input.cwd && !input.published ? this.#guard(input.cwd) : null;
     for (const snap of input.snapshots) {
+      if (input.published && !input.published.has(snap.canonicalPath)) continue;
       if (guard && guard.resolve(snap.relPath) !== snap.canonicalPath) {
         throw new CheckpointError('CHECKPOINT_CONFLICT', 'Path changed while the tool was running.', 409);
       }
-      let afterExists = false;
-      let afterSha256: string | null = null;
       let afterData: Buffer | null = null;
-      if (existsSync(snap.canonicalPath) && statSync(snap.canonicalPath).isFile()) {
-        afterExists = true;
+      // The disk can already contain an unrelated save by the time execute()
+      // resolves. Track precisely the bytes published by local file tools.
+      if (input.published) afterData = input.published.get(snap.canonicalPath) ?? null;
+      else if (existsSync(snap.canonicalPath) && statSync(snap.canonicalPath).isFile()) {
         afterData = readFileSync(snap.canonicalPath);
-        afterSha256 = this.#store.saveBlob(afterData);
       }
+      const afterExists = afterData !== null;
+      const afterSha256 = afterData === null ? null : this.#store.saveBlob(afterData);
       // Skip if file neither existed nor changed
       if (snap.exists === afterExists && snap.sha256 === afterSha256) {
         observe(this.#diagnostics, { sessionId: input.sessionId, runId: input.runId }, 'tool.effect', e => ({

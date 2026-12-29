@@ -8,36 +8,12 @@ import type {
   ToolResult,
 } from '@helmharness/runtime';
 import type { CheckpointManager } from './manager.ts';
+import { preparedMutation } from '../tools/workspace-mutation.ts';
+import { patchTargets } from '../tools/patch-apply.ts';
+import { CheckpointError } from './types.ts';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** Parse standard unified diff headers (stripping optional `\t<timestamp>` and ignoring hunk body lines). */
-function extractPatchPaths(patch: string): string[] {
-  const paths = new Set<string>();
-  let inHunk = false;
-  for (const rawLine of patch.split('\n')) {
-    const line = rawLine.replace(/\r$/, '');
-    if (line.startsWith('diff --git ')) {
-      inHunk = false;
-      continue;
-    }
-    if (line.startsWith('@@ ')) {
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk) {
-      if (line.startsWith('--- a/')) {
-        const cleaned = line.slice(6).split('\t', 1)[0]?.trim() ?? '';
-        if (cleaned) paths.add(cleaned);
-      } else if (line.startsWith('+++ b/')) {
-        const cleaned = line.slice(6).split('\t', 1)[0]?.trim() ?? '';
-        if (cleaned) paths.add(cleaned);
-      }
-    }
-  }
-  return [...paths].filter(p => p !== '' && p !== '/dev/null');
 }
 
 function targetPathsForTool(toolName: string, input: JsonValue): string[] | null {
@@ -52,14 +28,14 @@ function targetPathsForTool(toolName: string, input: JsonValue): string[] | null
     return out.length > 0 ? out : null;
   }
   if (toolName === 'apply_patch') {
-    return typeof input['patch'] === 'string' ? extractPatchPaths(input['patch']) : null;
+    return typeof input['patch'] === 'string' ? patchTargets(input['patch']).map(target => target.rel) : null;
   }
   if (toolName === 'doc_generate' || toolName === 'doc_edit') {
     return typeof input['outputPath'] === 'string' ? [input['outputPath']] : null;
   }
   if (toolName === 'latex_compile') {
     if (typeof input['outputPdfPath'] === 'string') return [input['outputPdfPath']];
-    if (typeof input['texPath'] === 'string') return [input['texPath'].replace(/\.tex$/i, '.pdf')];
+    if (typeof input['texPath'] === 'string') return [input['texPath'].replace(/\.(?:tex|latex)$/i, '.pdf')];
   }
   return null;
 }
@@ -95,6 +71,7 @@ export function wrapToolsWithCheckpoints(
   manager: CheckpointManager,
   options: { readonly sessionId: string; readonly cwd: string },
 ): ToolRegistry {
+  const used = new WeakSet<PreparedToolCall>();
   return {
     list() {
       return inner.list();
@@ -103,10 +80,27 @@ export function wrapToolsWithCheckpoints(
       return inner.prepare(call, input);
     },
     async execute(prepared: PreparedToolCall, context: ToolExecutionContext): Promise<ToolResult> {
-      const targetPaths = targetPathsForTool(prepared.call.name, prepared.input);
-      const snapshots = targetPaths !== null && targetPaths.length > 0
-        ? manager.captureBefore({ cwd: options.cwd, paths: targetPaths })
-        : [];
+      const mutation = preparedMutation(prepared);
+      if (mutation) {
+        // A reused preparation must never publish stale file receipts twice.
+        if (used.has(prepared)) throw new Error('File operation already attempted. Prepare a new operation.');
+        used.add(prepared);
+      }
+      const targetPaths = mutation
+        ? mutation.targets.map(target => target.canonical)
+        : targetPathsForTool(prepared.call.name, prepared.input);
+      let snapshots;
+      try {
+        snapshots = targetPaths?.length
+          ? manager.captureBefore({ cwd: options.cwd, paths: targetPaths,
+            ...(mutation ? { targets: mutation.targets } : {}) })
+          : [];
+      } catch (error) {
+        if (mutation && error instanceof CheckpointError && error.code === 'CHECKPOINT_CONFLICT') {
+          return { isError: true, content: error.message };
+        }
+        throw error;
+      }
       const useShadow = snapshots.length === 0 && shouldUseShadowGit(prepared.call.name);
       const beforeTree = useShadow
         ? manager.captureShadowBefore(options.sessionId, options.cwd)
@@ -120,7 +114,8 @@ export function wrapToolsWithCheckpoints(
       let incompleteShadow = useShadow && beforeTree === null;
       const checkpoint = (external: string | null) => {
         try {
-          if (snapshots.length) manager.recordAfter({ ...scope, cwd: options.cwd, snapshots });
+          if (snapshots.length) manager.recordAfter({ ...scope, cwd: options.cwd, snapshots,
+            ...(mutation ? { published: mutation.published } : {}) });
           else if (beforeTree !== null) {
             incompleteShadow = !manager.recordShadowAfter({ ...scope, cwd: options.cwd, beforeTree });
           }

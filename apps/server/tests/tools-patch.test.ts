@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import childProcess, { type SpawnOptions } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { afterEach, test } from 'node:test';
+import { afterEach, mock, test } from 'node:test';
 import { ToolInputError } from '@helmharness/runtime';
 import { createLocalTools } from '../src/tools/local-tools.ts';
 import { hostGit } from '../src/execution/host-process.ts';
@@ -9,17 +11,25 @@ import {
   callTool, cleanupTestWorkspaces, context, createTestWorkspace, prepare, waitUntil, waitUntilDead,
 } from './tool-harness.ts';
 
-afterEach(() => cleanupTestWorkspaces());
+afterEach(() => {
+  mock.restoreAll();
+  syncBuiltinESMExports();
+  cleanupTestWorkspaces();
+});
 
 function lines(...values: string[]): string {
   return values.join('\n') + '\n';
 }
 
-// The host-only gitPath override receives "apply" as its first argument.
-// Run a real Node child with that script name so its PID and cancellation
-// semantics are native on every platform, without a shebang or cmd shim.
+// Substitute just the absolute script name. The child still runs in the
+// real isolated stage with native PID, cancellation and descendant handling.
 function fixtureGit(workspace: string, script: string): string {
-  writeFileSync(join(workspace, 'apply'), script);
+  const path = join(workspace, 'apply.cjs');
+  writeFileSync(path, script);
+  const spawn = childProcess.spawn;
+  mock.method(childProcess, 'spawn', (command: string, args: string[], options: SpawnOptions) =>
+    spawn(command, command === process.execPath && args[0] === 'apply' ? [path, ...args.slice(1)] : args, options));
+  syncBuiltinESMExports();
   return process.execPath;
 }
 
@@ -174,12 +184,13 @@ test('apply_patch cancellation during git --check waits for the killed process a
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
 });
 
-test('apply_patch cancellation after git apply starts reports unverified disk state', async () => {
+test('apply_patch cancellation after git apply starts discards even a partial staged write', async () => {
   const { root, workspace } = createTestWorkspace();
   writeFileSync(join(workspace, 'a.txt'), 'one\n');
   const pidFile = join(root, 'git-pid');
   const script = fixtureGit(workspace, lines(
     'if (process.argv.includes("--check")) process.exit(0);',
+    'require("node:fs").writeFileSync("a.txt", "partial");',
     'require("node:fs").writeFileSync(process.env.FAKE_GIT_PID, String(process.pid));',
     'setTimeout(() => {}, 30000);',
   ));
@@ -197,7 +208,7 @@ test('apply_patch cancellation after git apply starts reports unverified disk st
   const result = await pending;
   assert.equal(result.isError, true);
   assert.match(result.content, /after git apply started/i);
-  assert.match(result.content, /unverified and may be partial/i);
+  assert.match(result.content, /no workspace files were published/i);
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.equal(await waitUntilDead(pid), true, 'cancelled apply process should be dead');
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
@@ -208,6 +219,7 @@ test('a failed git apply does not claim a rollback it cannot prove', async () =>
   writeFileSync(join(workspace, 'a.txt'), 'one\n');
   const script = fixtureGit(workspace, lines(
     'if (process.argv.includes("--check")) process.exit(0);',
+    'require("node:fs").writeFileSync("a.txt", "partial");',
     'console.error("simulated apply failure");',
     'process.exit(1);',
   ));
@@ -216,7 +228,7 @@ test('a failed git apply does not claim a rollback it cannot prove', async () =>
   const result = await callTool(registry, 'apply_patch', { patch });
   assert.equal(result.isError, true);
   assert.match(result.content, /git apply reported failure/i);
-  assert.match(result.content, /unverified and may be partial/i);
+  assert.match(result.content, /no workspace files were published/i);
   assert.doesNotMatch(result.content, /rolled back|no files were changed/i);
   assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'one\n');
 });
