@@ -36,6 +36,7 @@ import type {
 } from '../../api/types.ts';
 import { useSessionsStore, type CompactionBanner, type LiveToolEntry } from '../../stores/sessions-store.ts';
 import { useUiStore } from '../../stores/ui-store.ts';
+import { useSystemStore } from '../../stores/system-store.ts';
 import { toast } from '../../stores/toast-store.ts';
 import {
   formatBytes,
@@ -998,6 +999,12 @@ const QUICK_STARTERS = [
   { label: '规划修改方案', prompt: '先阅读相关代码，提出最小可行修改方案，待我确认后再修改。' },
 ] as const;
 
+const DEMO_STARTERS = [
+  { label: '列出文件', prompt: 'LIST' },
+  { label: '写入示例文件', prompt: 'WRITE helm-demo.txt\n这是我的第一次工具调用。' },
+  { label: '试试中途停止', prompt: 'SLOW' },
+] as const;
+
 function StreamingTurnLeaf({
   activity,
   hasPendingQuestion,
@@ -1106,6 +1113,8 @@ export function MessageList({
   readonly onNewSession?: () => void;
 }) {
   const density = useUiStore(s => s.density);
+  const info = useSystemStore(s => s.info);
+  const statusError = useSystemStore(s => s.error);
   const summaryOpen = useUiStore(s => s.compactionSummaryOpen);
   const setSummaryOpen = useUiStore(s => s.setCompactionSummaryOpen);
   const openWorkspaceFile = useUiStore(s => s.openWorkspaceFile);
@@ -1283,11 +1292,17 @@ export function MessageList({
               <h2 className="text-[18px] font-semibold text-[var(--hh-text-primary)] m-0 tracking-tight">
                 {workspaceLabel}
               </h2>
-              <p className="text-[13px] text-[var(--hh-text-tertiary)] mt-1.5 mb-0">
-                准备就绪，输入任务即可开始
+              <p className="text-[13px] text-[var(--hh-text-tertiary)] mt-1.5 mb-0 max-w-[420px]">
+                {!info ? (statusError ? '无法获取服务状态，请检查本地服务并刷新。' : '正在获取服务状态…') : info.demo
+                  ? '本地演示使用固定指令。示例会填入输入框，发送后可修改真实文件，请在空测试目录中试用。'
+                  : info.configured ? '输入任务即可开始'
+                  : '请先配置模型密钥。如需免密钥试用，请停止当前服务并运行 pnpm demo。'}
               </p>
               <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-                {QUICK_STARTERS.map(item => (
+                {info && !info.demo && !info.configured && (
+                  <Button size="sm" variant="outline" onClick={() => openView('settings', 'model')}>配置模型与密钥</Button>
+                )}
+                {(info?.demo ? DEMO_STARTERS : info?.configured ? QUICK_STARTERS : []).map(item => (
                   <button
                     key={item.label}
                     type="button"

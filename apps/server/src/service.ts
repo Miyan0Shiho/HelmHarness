@@ -19,7 +19,7 @@ import { createLspTools } from './lsp/index.ts';
 import { createCodeModeTools } from './code-mode/index.ts';
 import { ManagedWorktrees, collectReview, reviewInstructions, readonlyReviewTools } from './workflows/index.ts';
 import { WorkflowProfiles } from './workflow-profile.ts';
-import type { ExecutionPolicy } from './execution/index.ts';
+import { sandboxAvailable, type ExecutionPolicy } from './execution/index.ts';
 import { createWebTools } from './web/index.ts';
 import { McpConfigStore, McpManagement, McpManagementError } from './mcp-management/index.ts';
 import {
@@ -158,7 +158,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
   const { store, settings } = options;
   const grants = options.fileGrants === undefined ? null : new FileGrantPolicy(options.fileGrants);
   const allowed = options.toolAllowlist === undefined ? null : new Set(options.toolAllowlist);
+  // Every service session protects at least the data directory. Even full-access
+  // therefore requires an OS sandbox. The launcher still rechecks at execution.
+  const commandSandbox = sandboxAvailable();
   const permitted = (name: string) => (!grants || grants.hasTool(name)) && (!allowed || allowed.has(name)) &&
+    (commandSandbox || (name !== 'shell' && !name.startsWith('task_'))) &&
     (!options.toolAvailable || options.toolAvailable(name) === true);
   const checkTool = (name: string, input: unknown) => {
     if (!permitted(name)) throw new Error('Tool unavailable in this session.');
@@ -167,7 +171,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     }
   };
   const defaultWorkspace = workspacePath(options.defaultWorkspace);
-  const permissions = new PermissionManager(options.dataDir);
+  const permissions = new PermissionManager(options.dataDir, { sandboxAvailable: commandSandbox });
   const entries = new Map<string, RuntimeEntry>();
   const localSources = new Map<string, SessionEvidence>();
   // Session extensions outlive a provider/configuration replacement. In
@@ -407,7 +411,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             list() {
               if (!grants) mcp.publishReadyTurn(id);
               const tools = selected.list();
-              return allowed === null && !options.toolAvailable ? tools : tools.filter(tool => permitted(tool.name));
+              return commandSandbox && allowed === null && !options.toolAvailable ? tools : tools.filter(tool => permitted(tool.name));
             },
             async prepare(call, input) {
               checkTool(call.name, input);
@@ -622,7 +626,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       effort: view.provider.reasoningEffort, window: view.provider.contextWindow,
       maxOutput: view.provider.maxOutputTokens, customProvider: !!options.providerFactory,
       mode: options.executionPolicy?.mode ?? 'full-access', network: options.executionPolicy?.network ?? 'on',
-      toolsRestricted: !!grants || allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
+      toolsRestricted: !commandSandbox || !!grants || allowed !== null || !!options.toolInputAllowed || !!options.toolAvailable, profile: isReview ? 'review' : 'standard',
     }));
     const entry: RuntimeEntry = {
       runtime, skills: extensions.skills, revision, readIndex: evidence?.index, compaction: null,
@@ -773,6 +777,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     },
     info: () => ({
       demo: options.demo ?? false, configured: (options.demo ?? false) || settings.view().hasApiKey,
+      sandboxAvailable: commandSandbox,
       model: settings.view().provider.model, defaultWorkspace,
     }),
     settings: () => settings.view(),
@@ -1037,6 +1042,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     async updatePermissions({ sessionId, ...changes }) {
       return locked(sessionId, async () => {
         await session(sessionId);
+        if (changes.mode === 'sandbox-auto' && !commandSandbox) {
+          throw new ServiceFailure('SANDBOX_UNAVAILABLE', '当前主机缺少 macOS 命令沙箱，无法启用「沙箱全自动」。', 409);
+        }
         const policy = permissions.update(sessionId, changes);
         diagnostics?.record({ sessionId }, 'control.changed', e => ({
           control: 'permission', version: e.ref(JSON.stringify(policy)),

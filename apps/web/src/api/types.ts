@@ -129,6 +129,8 @@ export interface SettingsView {
 export interface ServiceInfo {
   readonly demo: boolean;
   readonly configured: boolean;
+  /** Omitted by older hosts. Never assume protected commands can run. */
+  readonly sandboxAvailable?: boolean;
   readonly model: string;
   readonly defaultWorkspace: string;
 }

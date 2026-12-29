@@ -54,6 +54,7 @@ import { formatMemoryKind, formatTokenWindowHint, isImeComposing } from '../../l
 import { Badge, Button, Input, ModalDialog, SelectField, Switch, Textarea } from '../ui/primitives.tsx';
 import { MarkdownView } from '../chat/MarkdownView.tsx';
 import { FreshSessionDialog } from './FreshSessionDialog.tsx';
+import { commandRestriction } from '../../lib/command-sandbox.ts';
 
 function ThemeThumbnail({ mode }: { readonly mode: ThemePreference }) {
   if (mode === 'system') {
@@ -223,14 +224,18 @@ export function GeneralSection() {
           </div>
           <div className="px-4 py-3 flex items-center justify-between gap-4">
             <span className="text-[var(--hh-text-secondary)]">当前模型</span>
-            <span className="font-mono text-[var(--hh-text-primary)]">{info.model}</span>
+            <span className="font-mono text-[var(--hh-text-primary)]">{info.demo ? '本地演示回复' : info.model}</span>
           </div>
           <div className="px-4 py-3 flex items-center justify-between gap-4">
             <span className="text-[var(--hh-text-secondary)]">运行状态</span>
             <div className="flex items-center gap-2">
               <Badge tone={info.demo ? 'warn' : 'ok'}>{info.demo ? '演示模式' : '本地服务'}</Badge>
-              <Badge tone={info.configured ? 'ok' : 'neutral'}>{info.configured ? '密钥就绪' : '未配置密钥'}</Badge>
+              <Badge tone="neutral">{info.demo ? '无需密钥' : info.configured ? '已配置密钥' : '未配置密钥'}</Badge>
             </div>
+          </div>
+          <div className="px-4 py-3 flex items-center justify-between gap-4">
+            <span className="text-[var(--hh-text-secondary)] shrink-0">命令执行</span>
+            <span className="text-right">{commandRestriction(info.sandboxAvailable) ?? '已检测到 macOS 命令沙箱'}</span>
           </div>
         </section>
       )}
@@ -488,7 +493,7 @@ export function ModelSection() {
       <div>
         <h2 className="text-[18px] font-semibold m-0 tracking-tight">DeepSeek 模型与密钥</h2>
         <p className="text-[13px] text-[var(--hh-text-secondary)] mt-1 m-0">
-          {info?.demo ? '演示模式使用本地回复，连接测试已停用。请使用测试数据。' : '保存后，下次运行使用新配置。正在进行的任务继续使用原配置。'}
+          {info?.demo ? '演示模式只使用本地回复，连接测试已停用。请勿填写真实密钥。连接模型请退出演示并运行 pnpm start。' : '保存后，下次运行使用新配置。正在进行的任务继续使用原配置。'}
         </p>
       </div>
 
@@ -513,7 +518,7 @@ export function ModelSection() {
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {info?.demo && <Badge tone="warn">演示模式</Badge>}
-          <Badge tone={settings.hasApiKey ? 'ok' : 'warn'}>{credLabel}</Badge>
+          <Badge tone={info?.demo ? 'neutral' : settings.hasApiKey ? 'ok' : 'warn'}>{info?.demo && !settings.hasApiKey ? '无需密钥' : credLabel}</Badge>
         </div>
       </div>
 

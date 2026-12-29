@@ -65,10 +65,12 @@ export function isDestructiveShellCommand(command: string): boolean {
  */
 export class PermissionManager {
   readonly #path: string;
+  readonly #sandboxAvailable: boolean;
   readonly #sessionRules = new Map<string, PermissionRule[]>();
   #state: StoredPermissions;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options: { readonly sandboxAvailable?: boolean } = {}) {
+    this.#sandboxAvailable = options.sandboxAvailable ?? true;
     this.#path = join(dataDir, 'permissions-v1.json');
     this.#state = { version: 1, defaultMode: 'ask', sessionModes: {}, persistentRules: [] };
     try {
@@ -89,8 +91,11 @@ export class PermissionManager {
 
   getPolicy(sessionId: string): SessionPermissionPolicy {
     const { sessionModes, defaultMode, persistentRules } = this.#state;
+    const saved = Object.hasOwn(sessionModes, sessionId) ? sessionModes[sessionId]! : defaultMode;
     return {
-      mode: Object.hasOwn(sessionModes, sessionId) ? sessionModes[sessionId]! : defaultMode,
+      // Keep saved preferences and explicit rules intact when moving between
+      // hosts. A missing sandbox must not auto-approve browser or file changes.
+      mode: saved === 'sandbox-auto' && !this.#sandboxAvailable ? 'ask' : saved,
       sessionRules: (this.#sessionRules.get(sessionId) ?? []).map(rule => ({ ...rule })),
       persistentRules: persistentRules.map(rule => ({ ...rule })),
     };
@@ -184,7 +189,7 @@ export class PermissionManager {
       if (meta.readOnly) return decide({ kind: 'ask' }, 'plan_read');
       return decide({
         kind: 'deny',
-        reason: `当前会话处于「只读规划 (Plan)」模式，已阻止变更操作 ${input.toolName}。请切换到「询问」「自动编辑」或「沙箱全自动」模式后再执行写入。`,
+        reason: `当前会话处于「只读规划」模式，已阻止变更操作 ${input.toolName}。请切换到「逐项确认」或「自动编辑」后再执行写入。`,
       }, 'plan_block');
     }
 

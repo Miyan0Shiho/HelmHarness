@@ -74,7 +74,10 @@ export interface SessionView {
 
 export interface ServiceInfo {
   readonly demo: boolean;
+  /** True when a provider is configured or the local demonstration is selected. */
   readonly configured: boolean;
+  /** Host support for the OS sandbox required by service shell and task tools. */
+  readonly sandboxAvailable: boolean;
   readonly model: string;
   readonly defaultWorkspace: string;
 }

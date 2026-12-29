@@ -11,6 +11,7 @@ import { openHarnessStore } from '../src/storage/index.ts';
 import { BlobStore } from '../src/storage/blob-store.ts';
 import { GlobalEventBus } from '../src/event-stream.ts';
 import { GoalStore } from '../src/goals/index.ts';
+import { sandboxAvailable } from '../src/execution/index.ts';
 
 async function fixture(frontend?: FrontendTransport, overrides: Partial<CreateServiceOptions> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'helmharness-http-'));
@@ -25,6 +26,36 @@ async function fixture(frontend?: FrontendTransport, overrides: Partial<CreateSe
     await app.close(); await service.close(); db.close(); rmSync(directory, { recursive: true, force: true });
   } };
 }
+
+test('REST reports the host command sandbox and rejects unsupported mode changes atomically', async () => {
+  const f = await fixture();
+  try {
+    const info = (await f.app.inject({ url: '/api/info' })).json();
+    assert.equal(info.demo, true);
+    assert.equal(info.configured, true);
+    assert.equal(f.service.settings().hasApiKey, false);
+    assert.equal(info.sandboxAvailable, sandboxAvailable());
+    const { sessionId } = await f.service.createSession({});
+    const url = '/api/sessions/' + sessionId + '/permissions';
+    const before = (await f.app.inject({ url })).json();
+    const response = await f.app.inject({ method: 'PUT', url, payload: {
+      mode: 'sandbox-auto', addRule: { tool: 'write_file', effect: 'allow', scope: 'persistent' },
+    } });
+    const after = (await f.app.inject({ url })).json();
+    if (sandboxAvailable()) {
+      assert.equal(response.statusCode, 200);
+      assert.equal(after.mode, 'sandbox-auto');
+      assert.equal(after.persistentRules.length, 1);
+    } else {
+      assert.equal(response.statusCode, 409);
+      assert.equal(response.json().error.code, 'SANDBOX_UNAVAILABLE');
+      assert.deepEqual(after, before);
+    }
+    const edit = await f.app.inject({ method: 'PUT', url, payload: { mode: 'auto-edit' } });
+    assert.equal(edit.statusCode, 200);
+    assert.equal(edit.json().mode, 'auto-edit');
+  } finally { await f.close(); }
+});
 
 test('capability REST stays available without a model and reads never launch tools or fall through to DSH', async t => {
   let forwarded = 0;
