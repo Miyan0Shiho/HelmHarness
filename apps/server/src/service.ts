@@ -742,6 +742,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       '分支已创建，后续操作未确认。请先检查分支 ' + branchId + ' 的记录和实际改动，再决定是否重新发送。', 409);
   }
 
+  function incompleteMessage() {
+    return new ServiceFailure('MESSAGE_INCOMPLETE',
+      '请求编号已保留，但未确认消息正文已保存。请先核对会话记录，确需重新发送时请先编辑原稿。', 409);
+  }
+
 /** Only idempotent, session-scoped local maintenance belongs here. Never
    * rerun a hook, remove a checkout or dispatch a tool on startup. */
   function finishSessionCleanup(id: string): void {
@@ -1132,6 +1137,13 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
           text: submitText,
           ...(blocks.length > 0 ? { contentBlocks: blocks } : {}),
         }, stageSkills(input.sessionId, entry.skills, skills));
+        // Wait only for the initial journal append, never for the model. A
+        // failed acknowledgement can still mean the transaction committed.
+        const acknowledged = await handle.initialPrompt;
+        if (handle.duplicate || !acknowledged) {
+          const receipt = store.messageReceipt(input.sessionId, input.requestId);
+          if (!receipt?.recorded || receipt.runId !== handle.runId) throw incompleteMessage();
+        }
         const run = await store.getRun(handle.runId);
         if (run === null) throw new ServiceFailure('RUN_NOT_FOUND', 'Reserved run was not persisted.', 500);
         if (handle.duplicate) noteBoundary(input.sessionId, 'duplicate');
@@ -1143,7 +1155,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       // a runtime, loading credentials or changing the session in any way.
       return locked(sessionId, async () => {
         await session(sessionId);
-        return store.messageRunId(sessionId, requestId);
+        const receipt = store.messageReceipt(sessionId, requestId);
+        if (receipt && !receipt.recorded) throw incompleteMessage();
+        return receipt?.runId ?? null;
       });
     },
     async steer(input) {
@@ -1272,7 +1286,10 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
             if (!previous.session) {
               throw new ServiceFailure('REWIND_BRANCH_REMOVED', '先前创建的分支已移除，本次未重新执行。', 409);
             }
-            if (!previous.admitted || (prompt !== undefined && !previous.run)) throw incompleteRewind(previous.session.sessionId);
+            if (!previous.admitted || (prompt !== undefined && (!previous.run ||
+              !store.messageReceipt(previous.session.sessionId, receipt.requestId)?.recorded))) {
+              throw incompleteRewind(previous.session.sessionId);
+            }
             return { session: previous.session, ...(prompt !== undefined && previous.run ? { run: previous.run } : {}) };
           }
         }
