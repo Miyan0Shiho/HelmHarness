@@ -33,6 +33,11 @@ test('failed, redirected and superseded renders never replace the current docume
       return { path, sizeBytes: 1_000 };
     }), { code: 'FILE_CHANGED' });
     await assert.rejects(render(async path => {
+      writeFileSync(path, 'incorrect bytes');
+      return { path };
+    }), { code: 'FILE_CORRUPTED' });
+    assert.equal(readFileSync(target.absolutePath, 'utf8'), 'existing');
+    await assert.rejects(render(async path => {
       symlinkSync(outside, path);
       return { path };
     }), { code: 'PATH_FORBIDDEN' });

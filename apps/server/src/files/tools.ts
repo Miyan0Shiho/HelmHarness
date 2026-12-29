@@ -13,6 +13,7 @@ import {
   type ToolResult,
 } from '@helmharness/runtime';
 import type { FileArtifactManager } from './manager.ts';
+import type { DocumentWrite } from './document-formats.ts';
 import { latexOutputPath, prepareDocumentOutput, type DocumentApproval } from './output.ts';
 import { publicArtifact, publicDocument } from './public.ts';
 import { FileProcessingError } from './types.ts';
@@ -247,9 +248,7 @@ export function createFileTools(options: {
     async prepare(call: ToolCall, input: JsonValue): Promise<PreparedToolCall> {
       if (!names.has(call.name)) throw new ToolInputError(`Unknown file tool "${call.name}".`, ['name']);
       const prepared = { call, input };
-      let outputPath: string | undefined;
-      let sourcePath: string | undefined;
-      let fileId: string | undefined;
+      let request: DocumentWrite | undefined;
       try {
         switch (call.name) {
           case 'list_session_files': ListFilesSchema.parse(input); break;
@@ -258,15 +257,12 @@ export function createFileTools(options: {
           case 'doc_generate':
           case 'doc_edit': {
             const args = call.name === 'doc_generate' ? GenerateSchema.parse(input) : EditSchema.parse(input);
-            outputPath = args.outputPath;
-            sourcePath = args.sourcePath;
-            fileId = args.sourceFileId;
+            request = { ...args, edit: call.name === 'doc_edit' };
             break;
           }
           case 'latex_compile': {
             const args = CompileLatexSchema.parse(input);
-            outputPath = latexOutputPath(args);
-            sourcePath = args.texPath;
+            request = { format: 'latex_compile', outputPath: latexOutputPath(args), sourcePath: args.texPath };
             break;
           }
           case 'artifact_publish': PublishArtifactSchema.parse(input); break;
@@ -274,17 +270,17 @@ export function createFileTools(options: {
       } catch (err) {
         throw new ToolInputError(err instanceof Error ? err.message : 'Invalid file tool arguments.', ['input']);
       }
-      if (outputPath !== undefined) {
-        const destination = outputPath;
-        const resolveSource = sourcePath || fileId ? () => options.manager.resolveReadableTarget({
-          sessionId: options.sessionId, cwd: options.cwd,
-          ...(fileId ? { fileId } : {}), ...(sourcePath ? { path: sourcePath } : {}),
-        }).absolutePath : undefined;
+      if (request) {
+        const document = request;
+        const resolve = () => options.manager.resolveDocumentWrite(options.sessionId, options.cwd, document);
+        const resolveSource = document.sourcePath || document.sourceFileId ? () => resolve().src!.absolutePath : undefined;
         try {
-          approvals.set(prepared, await prepareDocumentOutput(prepared,
-            () => options.manager.resolveWritableTarget(options.cwd, destination).absolutePath, resolveSource));
+          approvals.set(prepared, await prepareDocumentOutput(prepared, () => resolve().out.absolutePath, resolveSource));
         } catch (error) {
           if (error instanceof ToolInputError) throw error;
+          if (error instanceof FileProcessingError && error.code === 'INVALID_INPUT') {
+            throw new ToolInputError(error.message, ['input']);
+          }
           throw new ToolInputError('Document input or output is unavailable or changed. Review the paths.', ['input']);
         }
       }
