@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { useUiStore } from './ui-store.ts';
 import { clearWorkspaceEdits } from './workspace-drafts.ts';
+import { submitRewind } from './rewind-request.ts';
 import {
   cancelSession,
   compactSession,
@@ -23,7 +24,6 @@ import {
   renameSession,
   resolveApproval,
   resolveQuestionPrompt,
-  rewindSession,
   steerSession,
   submitMessage,
   updateSessionPermissions,
@@ -1105,10 +1105,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         throw new Error('会话或历史已变化，请重新确认分支位置。');
       }
       const current = watchSelection(id);
-      const res = await rewindSession(id, input);
+      const session = await submitRewind(id, input, () =>
+        current() && get().lastSeq === input.expectedLastSeq && get().activity.kind === 'idle');
       await get().loadSessions(false);
-      if (current()) await get().selectSession(res.session.sessionId);
-      return res.session;
+      if (current()) await get().selectSession(session.sessionId);
+      return session;
     },
 
     clearCompactionBanner() {

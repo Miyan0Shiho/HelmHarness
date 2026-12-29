@@ -291,11 +291,17 @@ try {
       const rewindPath = url + '/rewind';
       const paused = deferred(), resume = deferred();
       const initial = await app.service.getSession({ sessionId: a.sessionId });
-      const bodies: { messageCount: number; newPrompt: string; expectedLastSeq: number }[] = [];
+      const bodies: { messageCount: number; newPrompt: string; expectedLastSeq: number; requestId: string }[] = [];
       await page.route(rewindPath, async route => {
         bodies.push(route.request().postDataJSON());
         paused.resolve();
         await resume.promise;
+        if (bodies.length === 2) {
+          // The server receives this branch request but the tab loses its response.
+          const accepted = await route.fetch();
+          if (!accepted.ok()) return route.fulfill({ response: accepted });
+          return route.abort();
+        }
         return route.continue();
       });
       const conflict = page.waitForResponse(response => response.url() === rewindPath);
@@ -303,7 +309,9 @@ try {
         await resend.click();
         await paused.wait('Edit');
         assert.ok(await edit.isDisabled());
-        assert.deepEqual(bodies[0], { messageCount: 0, newPrompt: '核对过的文字', expectedLastSeq: initial.lastSeq });
+        const { requestId, ...body } = bodies[0]!;
+        assert.match(requestId, /^[a-f0-9-]{36}$/);
+        assert.deepEqual(body, { messageCount: 0, newPrompt: '核对过的文字', expectedLastSeq: initial.lastSeq });
         await app.service.submit({ sessionId: a.sessionId, text: 'another client', requestId: 'external-edit' });
         await page.getByText('已接收消息 4', { exact: true }).waitFor();
         await idle.waitFor();
@@ -316,14 +324,30 @@ try {
       assert.equal((await app.service.listSessions()).length, 2);
       checks.push('stale-resend-keeps-edit');
 
+      const lost = page.waitForEvent('requestfailed', request => request.url() === rewindPath);
       await resend.click();
-      await page.getByText('已接收消息 5', { exact: true }).waitFor();
-      assert.equal(prompts[4], '核对过的文字');
+      await lost;
+      await turn.locator('[data-edit-resend-input]:enabled').waitFor();
       assert.equal(bodies.length, 2);
       assert.ok(bodies[1]!.expectedLastSeq > bodies[0]!.expectedLastSeq);
+      assert.notEqual(bodies[1]!.requestId, bodies[0]!.requestId);
+      const receiptKey = 'helmharness.v2.rewind.' + a.sessionId;
+      const saved = await page.evaluate(key => sessionStorage.getItem(key), receiptKey);
+      assert.ok(saved && saved.includes(bodies[1]!.requestId));
+      assert.ok(!saved.includes('核对过的文字'));
+      await page.reload();
+      await select(a);
+      await turn.locator('[data-turn-regenerate]').click();
+      await edit.fill('核对过的文字');
+      await resend.click();
+      await page.getByText('已接收消息 5', { exact: true }).waitFor();
+      assert.deepEqual(bodies[2], bodies[1]);
+      assert.equal(await page.evaluate(key => sessionStorage.getItem(key), receiptKey), null);
+      assert.equal(prompts[4], '核对过的文字');
+      assert.equal(prompts.length, 5);
       assert.equal((await app.service.listSessions()).length, 3);
       assert.equal(getId('alpha.txt'), firstId);
-      checks.push('explicit-text-only-branch');
+      checks.push('explicit-text-only-branch', 'lost-branch-receipt-reload');
 
       assert.ok(requests.every(r => r.path === '/api/sessions/' + a.sessionId + '/messages'));
       assert.deepEqual(deletes, [url + '/files/' + staleId]);

@@ -48,10 +48,11 @@ const overrides = new Map<string, () => Response | Promise<Response>>();
 const requests: string[] = [];
 const payloads = new Map<string, unknown>();
 
-function hold(key: string) {
+function hold(key: string, onRequest?: () => void) {
   const gate = Promise.withResolvers<Response>();
   overrides.set(key, () => {
     overrides.delete(key);
+    onRequest?.();
     return gate.promise;
   });
   return gate.resolve;
@@ -532,13 +533,71 @@ test('a completed branch operation cannot steal navigation from a later user cho
   await assert.rejects(state().rewindToTurn({ ...input, expectedLastSeq: input.expectedLastSeq + 1 }), /历史/);
   const path = 'POST /api/sessions/A/rewind';
   assert.ok(!requests.includes(path));
-  const reply = hold(path);
+  const sent = Promise.withResolvers<void>();
+  const reply = hold(path, sent.resolve);
   const pending = state().rewindToTurn(input);
-  assert.deepEqual(payloads.get(path), { messageCount: 0, expectedLastSeq: input.expectedLastSeq });
+  await Promise.race([sent.promise, pending]);
+  const { requestId, ...body } = payloads.get(path) as { requestId: string };
+  assert.match(requestId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(body, { messageCount: 0, expectedLastSeq: input.expectedLastSeq });
+  await assert.rejects(state().rewindToTurn(input), /重复提交/);
+  assert.equal(requests.filter(r => r === path).length, 1);
   await state().selectSession('B');
   reply(json({ session: snapshot('branch').session }));
   await pending;
   assert.equal(state().activeSessionId, 'B');
+});
+
+test('a lost branch response keeps its intent through explicit retry and checks the branch receipt', async () => {
+  const path = 'POST /api/sessions/A/rewind';
+  const body = () => payloads.get(path) as { requestId: string };
+  const input = { sessionId: 'A', expectedLastSeq: 0, messageCount: 0, newPrompt: 'corrected' };
+  await state().selectSession('A');
+  overrides.set(path, () => { throw new Error('response lost'); });
+  await assert.rejects(state().rewindToTurn(input), /结果未确认/);
+  const first = body().requestId;
+  assert.match(first, /^[a-f0-9-]{36}$/);
+  assert.equal(requests.filter(r => r === path).length, 1);
+  await state().selectSession('B');
+  await state().selectSession('A');
+  overrides.set(path, () => json({ session: snapshot('branch').session, run: { ...run, requestId: first } }));
+  await assert.rejects(state().rewindToTurn(input), /结果未确认/);
+  assert.equal(state().activeSessionId, 'A');
+  assert.equal(body().requestId, first);
+  overrides.set(path, () => json({
+    session: snapshot('branch').session, run: { ...run, requestId: body().requestId, sessionId: 'branch' },
+  }));
+  await state().rewindToTurn(input);
+  assert.equal(body().requestId, first);
+  assert.equal(state().activeSessionId, 'branch');
+  await state().selectSession('A');
+  await state().rewindToTurn(input);
+  assert.notEqual(body().requestId, first, 'a confirmed request is no longer pending');
+});
+
+test('editing the branch prompt creates another intent and navigating during preparation cancels before POST', async () => {
+  const path = 'POST /api/sessions/A/rewind';
+  const input = { sessionId: 'A', expectedLastSeq: 0, messageCount: 0, newPrompt: 'first' };
+  await state().selectSession('A');
+  const pending = state().rewindToTurn(input);
+  const leaving = state().selectSession('B');
+  await assert.rejects(pending, /会话或历史/);
+  await leaving;
+  assert.equal(requests.includes(path), false);
+
+  await state().selectSession('A');
+  overrides.set(path, () => new Response('', { status: 503 }));
+  await assert.rejects(state().rewindToTurn(input), /结果未确认/);
+  const first = (payloads.get(path) as { requestId: string }).requestId;
+  const other = { ...input, newPrompt: 'different' };
+  overrides.set(path, () => json({
+    session: snapshot('branch').session, run: {
+      ...run, sessionId: 'branch', requestId: (payloads.get(path) as { requestId: string }).requestId,
+    },
+  }));
+  await state().rewindToTurn(other);
+  assert.notEqual((payloads.get(path) as { requestId: string }).requestId, first);
+  assert.equal(state().activeSessionId, 'branch');
 });
 
 test('the stop action only names the rendered activity and does not change session after navigation', async () => {
