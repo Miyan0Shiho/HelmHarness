@@ -158,7 +158,7 @@ test('goal REST validates scope, revisions and local origin without implicitly a
   } finally { await f.close(); }
 });
 
-test('goal REST rejects budget and resume requests for a cancelled goal without changing its record or driver', async () => {
+test('goal REST rejects controls for a cancelled goal without changing its record or driver', async () => {
   const f = await fixture();
   try {
     const { sessionId } = await f.service.createSession({});
@@ -173,6 +173,9 @@ test('goal REST rejects budget and resume requests for a cancelled goal without 
     assert.equal(cancelled.goal.status, 'cancelled');
     assert.equal(cancelled.driver.armed, false);
     for (const payload of [
+      { action: 'stop', goalId },
+      { action: 'pause', goalId },
+      { action: 'cancel', goalId },
       { action: 'resume', goalId },
       { action: 'resume', goalId, expectedRevision: cancelled.goal.revision },
       { action: 'budget', goalId, expectedRevision: cancelled.goal.revision, maxRounds: 7 },

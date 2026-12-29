@@ -105,6 +105,81 @@ async function fixture(providerOverride?: Provider) {
   };
 }
 
+test('stale controls on a terminal goal cannot cancel its streaming final answer', async () => {
+  const f = await fixture();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const { goal } = await f.service.createGoal({ sessionId, objective: 'Verify the result', maxRounds: 2 });
+    assert.ok(goal);
+    const ref = { sessionId, goalId: goal.goalId };
+    f.provider.steps.push(toolResponse('', [{
+      id: 'complete-goal', name: 'update_goal', argumentsJson: JSON.stringify({
+        goalId: goal.goalId, expectedRevision: goal.revision + 1, action: 'complete',
+        summary: 'Verified.', evidence: [{ kind: 'test', summary: 'Controlled check passed.' }],
+      }),
+    }]), async function* (request, signal) {
+      signal.addEventListener('abort', release, { once: true });
+      for await (const event of response('Final answer.')(request, signal)) {
+        if (event.type === 'turn') await gate;
+        yield event;
+      }
+    });
+    await f.service.controlGoal({ ...ref, action: 'resume', expectedRevision: goal.revision });
+    await waitFor(() => f.provider.requests.length === 2);
+    const streaming = await f.service.getGoal({ sessionId });
+    assert.equal(streaming.goal?.status, 'complete');
+    assert.equal(streaming.goal?.revision, 3);
+    assert.equal(streaming.driver?.lastAction, 'completed');
+    assert.ok(streaming.driver?.pendingRunId);
+    const runId = streaming.driver.pendingRunId;
+    for (const action of ['stop', 'pause', 'cancel'] as const) {
+      await assert.rejects(f.service.controlGoal({ ...ref, action }), { code: 'GOAL_TRANSITION_INVALID' });
+      assert.deepEqual(await f.service.getGoal({ sessionId }), streaming);
+      assert.equal((await f.db.store.getRun(runId))?.status, 'running');
+    }
+    release();
+    await waitFor(async () => (await f.service.getGoal({ sessionId })).driver?.pendingRunId === null);
+    assert.equal((await f.db.store.getRun(runId))?.status, 'completed');
+    assert.equal((await f.service.getGoal({ sessionId })).driver?.lastAction, 'completed');
+    assert.equal((await f.service.getSession({ sessionId })).messages.at(-1)?.content, 'Final answer.');
+    assert.equal(f.provider.requests.length, 2);
+  } finally { release(); await f.close(); }
+});
+
+test('a foreign goal control after restart cannot block the owner from reading or resuming', async () => {
+  const f = await fixture();
+  let restarted: typeof f.service | undefined;
+  let reopened: typeof f.db | undefined;
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const other = await f.service.createSession({});
+    const { goal } = await f.service.createGoal({ sessionId, objective: 'Continue after restart', maxRounds: 1 });
+    assert.ok(goal);
+    f.host.dispose();
+    f.goals.close();
+    await f.service.close();
+    f.db.close();
+    reopened = await openHarnessStore({ dataDir: f.dataDir });
+    restarted = createHarnessService({
+      store: reopened.store, settings: new SettingsStore({ dataDir: f.dataDir, environment: {} }),
+      dataDir: f.dataDir, defaultWorkspace: f.directory, providerFactory: () => f.provider,
+    });
+    await assert.rejects(restarted.controlGoal({
+      sessionId: other.sessionId, goalId: goal.goalId, action: 'pause',
+    }), { code: 'GOAL_NOT_FOUND' });
+    const restored = await restarted.getGoal({ sessionId });
+    assert.deepEqual(restored.goal, goal);
+    assert.equal(restored.driver?.lastAction, 'idle');
+    assert.equal(f.provider.requests.length, 0);
+    f.provider.steps.push(response('Owner resumed.'));
+    await restarted.controlGoal({ sessionId, goalId: goal.goalId, action: 'resume', expectedRevision: goal.revision });
+    await waitFor(async () => (await restarted!.getGoal({ sessionId })).driver?.lastAction === 'budget-exhausted');
+    assert.equal(f.provider.requests.length, 1);
+  } finally { await restarted?.close(); reopened?.close(); await f.close(); }
+});
+
 test('real runtime bridge: driver performs multiple autonomous rounds and stops on evidenced completion', async () => {
   const f = await fixture();
   let driver: GoalDriver | undefined;
