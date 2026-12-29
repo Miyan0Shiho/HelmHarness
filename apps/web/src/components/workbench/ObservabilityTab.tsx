@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { callTokens, summarizeUsage } from '../../lib/usage-summary.ts';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { callTokens, latestContext, summarizeUsage } from '../../lib/usage-summary.ts';
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { clsx } from 'clsx';
-import { fetchObservability } from '../../api/endpoints.ts';
-import { describeError } from '../../api/client.ts';
-import type { ContextBreakdownTrace, SessionObservabilityView } from '../../api/types.ts';
+import type { ContextBreakdownTrace } from '../../api/types.ts';
 import { TracePanel } from './TracePanel.tsx';
 import { formatDuration, formatRunStatus, formatTokens } from '../../lib/format.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
@@ -65,64 +63,38 @@ function ContextCapacitySection({ breakdown }: { readonly breakdown: ContextBrea
 export function ObservabilityTab({
   sessionId,
   revision,
+  active,
 }: {
   readonly sessionId: string;
   readonly revision: number;
+  readonly active: boolean;
 }) {
-  const storeObs = useSessionsStore(s => (s.activeSessionId === sessionId ? s.sessionObservability : null));
-  const [current, setData] = useState<SessionObservabilityView | null>(storeObs);
-  const data = current?.sessionId === sessionId ? current : null;
+  const data = useSessionsStore(s => s.activeSessionId === sessionId ? s.sessionObservability : null);
+  const loading = useSessionsStore(s => s.activeSessionId === sessionId && s.observabilityLoading);
+  const error = useSessionsStore(s => s.activeSessionId === sessionId ? s.observabilityError : null);
+  const refresh = useSessionsStore(s => s.refreshObservability);
   const usage = useMemo(() => summarizeUsage(data?.runs ?? []), [data]);
-  const [loading, setLoading] = useState(storeObs === null);
-  const [error, setError] = useState<string | null>(null);
+  const visibleSession = useRef<string | null>(null);
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    if (storeObs) {
-      setData(storeObs);
-      setLoading(false);
+    if (!active) {
+      visibleSession.current = null;
+      return;
     }
-  }, [storeObs]);
+    const reason = visibleSession.current === sessionId ? 'revision' : 'view';
+    visibleSession.current = sessionId;
+    void refresh(sessionId, reason);
+  }, [active, sessionId, revision, refresh]);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    try {
-      const view = await fetchObservability(sessionId, signal);
-      if (signal?.aborted) return;
-      setData(view);
-      setError(null);
-    } catch (err) {
-      if (signal?.aborted) return;
-      setError(describeError(err));
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }, [sessionId]);
-
-  useEffect(() => {
-    const abort = new AbortController();
-    void load(abort.signal);
-    return () => abort.abort();
-  }, [sessionId, revision, load]);
-
-  const latestBreakdown = (() => {
-    if (!data) return null;
-    for (let i = data.runs.length - 1; i >= 0; i -= 1) {
-      if (data.runs[i]!.inherited) continue;
-      const calls = data.runs[i]!.modelCalls;
-      for (let j = calls.length - 1; j >= 0; j -= 1) {
-        if (calls[j]!.contextBreakdown) return calls[j]!.contextBreakdown;
-      }
-    }
-    return null;
-  })();
+  const latestBreakdown = useMemo(() => data && latestContext(data.runs)?.breakdown, [data]);
 
   const totalMemoryActivity = data
     ? data.memory.searchHits + data.memory.injectionCount + data.memory.citationCount
     : 0;
 
   return (
-    <div className="h-full overflow-y-auto" data-observability-tab>
+    <div className="h-full overflow-y-auto" data-observability-tab aria-busy={loading}>
       {/* Quiet Header */}
       <div className="px-4 py-3 border-b border-[var(--hh-border)] flex items-center justify-between">
         <span className="text-[12px] font-semibold text-[var(--hh-text-primary)]">
@@ -130,15 +102,19 @@ export function ObservabilityTab({
         </span>
         <button
           type="button"
-          onClick={() => { void load(); }}
+          onClick={() => { void refresh(sessionId, 'manual'); }}
           title="刷新"
           className="p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer transition-colors"
         >
-          <RefreshCw className="w-3.5 h-3.5" />
+          <RefreshCw className={clsx('w-3.5 h-3.5', loading && 'motion-safe:animate-spin')} />
         </button>
       </div>
 
-      {error && <div role="alert" className="px-4 py-2.5 text-[12px] text-[var(--hh-err)]">{error}</div>}
+      {error && (
+        <div role="alert" className="px-4 py-2.5 text-[12px] text-[var(--hh-err)]">
+          {data && '更新失败，仍显示上次结果。'}{error}
+        </div>
+      )}
       {loading && !data && (
         <div className="p-4 space-y-5" aria-busy="true">
           <div className="space-y-2.5">

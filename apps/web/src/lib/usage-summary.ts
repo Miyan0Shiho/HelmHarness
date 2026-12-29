@@ -1,8 +1,21 @@
-import type { ModelCallTrace } from '../api/types.ts';
+import type { ModelCallTrace, RunObservabilityTrace } from '../api/types.ts';
 
 type UsageCall = Pick<ModelCallTrace, 'usageSource' | 'estimatedInputTokens' | 'estimatedOutputTokens'> & {
   readonly providerUsage: { readonly totalTokens: number } | null;
 };
+
+/** The collector uses the same message.assistant sequence as the session stream. */
+export function latestContext(runs: readonly RunObservabilityTrace[]) {
+  for (let i = runs.length - 1; i >= 0; i -= 1) {
+    const run = runs[i]!;
+    if (run.inherited) continue;
+    for (let j = run.modelCalls.length - 1; j >= 0; j -= 1) {
+      const call = run.modelCalls[j]!;
+      if (call.contextBreakdown) return { seq: call.seq, breakdown: call.contextBreakdown };
+    }
+  }
+  return null;
+}
 
 export function callTokens(call: UsageCall): number | null {
   if (call.usageSource === 'provider') return call.providerUsage?.totalTokens ?? null;

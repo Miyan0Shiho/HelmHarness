@@ -213,7 +213,8 @@ export function RightWorkbench({
         )}
         {mountedTabs.observability && (
           <div className={clsx('h-full w-full', workbench.tab !== 'observability' && 'hidden')}>
-            <ObservabilityTab sessionId={sessionId} revision={revision} />
+            <ObservabilityTab sessionId={sessionId} revision={revision}
+              active={isObservability && workbench.open && renderedWidth !== 0} />
           </div>
         )}
       </div>

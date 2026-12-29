@@ -50,6 +50,12 @@ const json = (data: unknown) => Response.json(data);
 const overrides = new Map<string, () => Response | Promise<Response>>();
 const requests: string[] = [];
 const payloads = new Map<string, unknown>();
+const observationPath = 'GET /api/sessions/A/observability';
+const observationSignals: AbortSignal[] = [];
+const observed = (generatedAt: number, runs: object[] = []) => json({ sessionId: 'A', generatedAt, runs });
+const withBudget = (seq: number, totalInputTokens: number, inherited = false) => ({
+  runId: run.runId, inherited, tools: [], modelCalls: [{ seq, contextBreakdown: { totalInputTokens } }],
+});
 const promptPath = 'POST /api/sessions/A/messages';
 function postedRun() {
   const { requestId } = payloads.get(promptPath) as { requestId: string };
@@ -98,12 +104,14 @@ beforeEach(t => {
   install('fetch', async (path: string, init: RequestInit) => {
     const key = init.method + ' ' + path;
     requests.push(key);
+    if (key === observationPath && init.signal) observationSignals.push(init.signal);
     if (typeof init.body === 'string') payloads.set(key, JSON.parse(init.body));
     const override = overrides.get(key);
     if (override) return override();
     if (path === '/api/sessions') return json([snapshot('A').session, snapshot('B').session]);
     const parts = path.split('/');
     if (parts.length === 4) return json(snapshot(parts[3]));
+    if (parts[4] === 'observability') return json({ sessionId: parts[3], generatedAt: 0, runs: [] });
     return json({ files: [], checkpoints: [], artifacts: [], questions: [], skills: [], branches: [], runs: [] });
   });
   t.after(() => {
@@ -120,7 +128,7 @@ afterEach(async () => {
   await state().selectSession(null);
   forgetRequest('helmharness.v2.prompt.A');
   useUiStore.getState().setDraft('A', '');
-  requests.length = sources.length = 0;
+  requests.length = sources.length = observationSignals.length = 0;
   frames.clear();
   overrides.clear();
   payloads.clear();
@@ -815,7 +823,7 @@ test('an old refresh cannot publish after the same session is reselected', async
 });
 
 test('a slow peripheral tab does not delay the initial stream or hide the next approval', async () => {
-  const reply = hold('GET /api/sessions/A/observability');
+  const reply = hold(observationPath);
   const pending = state().selectSession('A');
   await new Promise<void>(resolve => setImmediate(resolve));
   const stream = sources.at(-1)!;
@@ -823,9 +831,180 @@ test('a slow peripheral tab does not delay the initial stream or hide the next a
   stream.record(1, { type: 'run.status', status: 'running' });
   stream.record(2, { type: 'approval.requested', approvalId: 'p', toolCallId: 'one', toolName: 'write_file' });
   assert.equal(state().approvals[0]?.approvalId, 'p');
-  reply(json({ runs: [] }));
+  const tab = state().refreshObservability('A', 'view');
+  assert.equal(requests.filter(key => key === observationPath).length, 1);
+  reply(observed(1));
+  await tab;
   await pending;
   assert.equal(state().approvals[0]?.approvalId, 'p');
+});
+
+test('the transcript and visible workbench share one terminal read and re-open still refreshes', async () => {
+  const reads = () => requests.filter(key => key === observationPath).length;
+  await state().selectSession('A');
+  assert.equal(reads(), 1);
+  const stream = sources.at(-1)!;
+  const reply = hold(observationPath);
+  stream.record(1, { type: 'run.status', status: 'completed' });
+  const tab = state().refreshObservability('A', 'revision');
+  assert.equal(reads(), 2);
+  assert.equal(state().observabilityLoading, true);
+  reply(observed(2));
+  await tab;
+  await state().refreshObservability('A', 'revision');
+  assert.equal(reads(), 2, 'late revision effect must join the settled terminal read');
+  assert.equal(state().sessionObservability?.generatedAt, 2);
+  assert.equal(state().observabilityLoading, false);
+  stream.record(2, { type: 'tool.finished', toolName: 'read_file', message: {
+    role: 'tool', toolCallId: 't', content: 'ok', isError: false,
+  } });
+  await state().refreshObservability('A', 'revision');
+  assert.equal(reads(), 3, 'a later visible revision still requests fresh data');
+  await state().refreshObservability('A', 'view');
+  assert.equal(reads(), 4, 'diagnostic changes need not advance a workbench revision');
+});
+
+test('a terminal refresh updates both turns and only the correct nested receipt without an open tab', async () => {
+  const messages = ['first', 'second'].flatMap(content => [
+    { role: 'user', content },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'p', name: 'run_code', argumentsJson: '{}' }] },
+    { role: 'tool', toolCallId: 'p', content: 'handled', isError: false },
+  ]);
+  overrides.set('GET /api/sessions/A', () => json({
+    ...snapshot('A', 6), messages, messageRunIds: ['first', 'first', 'first', 'second', 'second', 'second'],
+  }));
+  await state().selectSession('A');
+  const outer = { toolCallId: 'p', parentToolCallId: null, toolName: 'run_code', isError: false,
+    finishedAt: 20, execution: 'returned' };
+  const child = { ...outer, toolCallId: 'nested', parentToolCallId: 'p', toolName: 'write_file',
+    isError: true, execution: 'denied' };
+  overrides.set(observationPath, () => observed(2, [
+    { runId: 'first', durationMs: 10, finishedAt: 10, tools: [outer], modelCalls: [] },
+    { runId: 'second', durationMs: 20, finishedAt: 30, tools: [outer, child], modelCalls: [] },
+  ]));
+  sources.at(-1)!.record(7, { type: 'run.status', status: 'completed', runId: 'second' });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const { messageRunIds, liveTools, sessionObservability } = state();
+  const turns = groupMessagesIntoTurns({
+    messages: state().messages, messageRunIds, liveTools, cutIndex: 0, checkpoints: [], observability: sessionObservability,
+  }).activeTurns;
+  assert.deepEqual(turns.map(turn => [turn.durationMs, turn.stats.subcallCount, turn.stats.errorCount]),
+    [[10, 0, 0], [20, 1, 1]]);
+  assert.equal(requests.filter(key => key === observationPath).length, 2);
+});
+
+test('manual refresh supersedes old work, including late successes and access errors after abort', async () => {
+  await state().selectSession('A');
+  const first = hold(observationPath);
+  const slowSuccess = state().refreshObservability('A', 'manual');
+  const second = hold(observationPath);
+  const slowError = state().refreshObservability('A', 'manual');
+  const third = hold(observationPath);
+  const latest = state().refreshObservability('A', 'manual');
+  assert.ok(observationSignals.at(-2)?.aborted);
+  assert.equal(observationSignals.at(-1)?.aborted, false);
+  first(observed(1));
+  await slowSuccess;
+  assert.equal(state().observabilityLoading, true);
+  assert.equal(state().sessionObservability?.generatedAt, 0);
+  third(observed(3));
+  await latest;
+  second(new Response('', { status: 403 }));
+  await slowError;
+  assert.equal(state().observabilityError, null);
+  assert.equal(state().sessionObservability?.generatedAt, 3);
+
+  const stale = hold(observationPath);
+  const old = state().refreshObservability('A', 'manual');
+  overrides.set(observationPath, () => new Response('', { status: 503 }));
+  await state().refreshObservability('A', 'manual');
+  stale(observed(4));
+  await old;
+  assert.match(state().observabilityError!, /503/);
+  assert.equal(state().sessionObservability?.generatedAt, 3);
+  assert.equal(state().observabilityLoading, false);
+  overrides.set(observationPath, () => observed(5));
+  await state().refreshObservability('A', 'manual');
+  assert.equal(state().observabilityError, null);
+  assert.equal(state().sessionObservability?.generatedAt, 5);
+});
+
+test('observability cannot cross A → B → A, mismatched responses or deletion', async () => {
+  await state().selectSession('A');
+  const reply = hold(observationPath);
+  const pending = state().refreshObservability('A', 'manual');
+  const switching = state().selectSession('B');
+  assert.equal(state().sessionObservability, null);
+  assert.ok(observationSignals.at(-1)?.aborted);
+  await switching;
+  await state().refreshObservability('A', 'view');
+  assert.equal(state().sessionObservability?.sessionId, 'B');
+  await state().selectSession('A');
+  reply(observed(2));
+  await pending;
+  assert.equal(state().sessionObservability?.generatedAt, 0);
+  overrides.set(observationPath, () => json({ sessionId: 'B', runs: [] }));
+  await state().refreshObservability('A', 'manual');
+  assert.match(state().observabilityError!, /不匹配/);
+  assert.equal(state().sessionObservability?.sessionId, 'A');
+  const late = hold(observationPath);
+  const update = state().refreshObservability('A', 'manual');
+  stopSync = state().startGlobalSync();
+  sources.at(-1)!.domain({ type: 'session.deleted', sessionId: 'A', at: 10 });
+  late(observed(3, [withBudget(1, 50)]));
+  await update;
+  assert.notEqual(state().activeSessionId, 'A');
+  assert.notEqual(state().sessionObservability?.sessionId, 'A');
+  assert.equal(state().lastBudget, null);
+});
+
+test('access loss clears observations and budget, including parallel session refreshes', async () => {
+  for (const status of [401, 403, 404, 410]) {
+    overrides.set(observationPath, () => observed(1, [withBudget(1, 10)]));
+    await state().selectSession('A');
+    assert.equal(state().lastBudget?.inputTokens, 10);
+    overrides.set(observationPath, () => new Response('', { status }));
+    await state().refreshObservability('A', 'manual');
+    assert.equal(state().sessionObservability, null);
+    assert.equal(state().lastBudget, null);
+    assert.ok(state().observabilityError?.includes(String(status)));
+  }
+  const reply = hold(observationPath);
+  overrides.set('GET /api/sessions/A', () => new Response('', { status: 404 }));
+  const pending = state().refreshActiveSession();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(observationSignals.at(-1)?.aborted);
+  reply(observed(2, [withBudget(2, 20)]));
+  await pending;
+  const reads = requests.filter(key => key === observationPath).length;
+  await state().refreshObservability('A', 'revision');
+  assert.equal(requests.filter(key => key === observationPath).length, reads);
+  assert.equal(state().sessionObservability, null);
+  assert.equal(state().lastBudget, null);
+  assert.match(state().observabilityError!, /404/);
+});
+
+test('reconnect refreshes budgets without regressing newer stream data or counting inherited calls', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  overrides.set(observationPath, () => observed(1, [withBudget(1, 10), withBudget(2, 99, true)]));
+  overrides.set('GET /api/sessions/A', () => json(snapshot('A', 2)));
+  await state().selectSession('A');
+  assert.equal(state().lastBudget?.inputTokens, 10);
+  const stream = sources.at(-1)!;
+  stream.onopen?.();
+  const reply = hold(observationPath);
+  const tab = state().refreshObservability('A', 'view');
+  stream.record(3, { type: 'message.assistant', message: { role: 'assistant', toolCalls: [] }, budget: { inputTokens: 30 } });
+  reply(observed(2, [withBudget(1, 10)]));
+  await tab;
+  assert.equal(state().lastBudget?.inputTokens, 30);
+  stream.onerror?.();
+  t.mock.timers.tick(1_000);
+  overrides.set(observationPath, () => observed(3, [withBudget(5, 50)]));
+  sources.at(-1)!.onopen?.();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(state().lastBudget?.inputTokens, 50);
+  assert.equal(requests.filter(key => key === observationPath).length, 3);
 });
 
 test('reconnect resumes after buffered but unpainted deltas, ignores duplicates and late abandoned streams', async t => {
