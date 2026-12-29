@@ -130,6 +130,7 @@ try {
       await fresh.page.getByRole('button', { name: '调整轮次上限' }).click();
       assert.equal((await other).status(), 200);
       await stale.page.locator('[data-header-goal]').filter({ hasText: '2/4' }).waitFor();
+      await stale.page.getByText(/自动续行请求 2 次/).first().waitFor();
       assert.equal(await cap.inputValue(), '8');
       if (await save.isEnabled()) {
         const outdated = stale.page.waitForResponse(controlUrl);

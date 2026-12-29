@@ -192,7 +192,10 @@ function computeStats(
 
   if (subcallCount > 0) parts.push(`含 ${subcallCount} 项子调用`);
   if (incompleteChildren) parts.push('子调用记录不全');
-  if (automationRounds > 0) parts.push(`历经 ${automationRounds + 1} 轮推进`);
+  // A journaled continuation records a request. The initial user turn can
+  // be absent, and a continuation may have ended without a reply.
+  const continuations = `自动续行请求 ${automationRounds} 次`;
+  if (toolCallCount > 0 && automationRounds > 0) parts.push(continuations);
   if (readCount > 0) parts.push(`查阅 ${readCount} 次`);
   // A successful write can leave identical bytes or touch several files.
   if (writeCount > 0) parts.push(`写操作成功 ${writeCount} 次`);
@@ -206,7 +209,7 @@ function computeStats(
     toolCallCount > 0
       ? `工具请求 ${toolCallCount + subcallCount} 项`
       : automationRounds > 0
-        ? `已完成 ${automationRounds + 1} 轮持续工作`
+        ? continuations
         : `已完成 ${pureAssistantSteps} 段中间分析`;
 
   const durationPart = durationMs !== null && durationMs >= 100 ? `用时 ${formatDuration(durationMs)}` : null;

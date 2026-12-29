@@ -232,6 +232,8 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 Web 调整目标轮次上限时沿用开始填写时的目标版本。其他窗口已更新目标时，旧草稿不能直接保存。请核对最新轮次和文件变化，点「使用最新上限」后重新填写。提高上限不会自动恢复受阻目标，仍需明确选择「继续执行」。轮次与实际模型调用、账单金额分别核对。
 
+对话折叠区的「自动续行请求」只统计当前这段记录里的自动输入。首条人工消息不计入，丢失回复的请求仍算一次。这个数字不能说明有几轮执行成功，目标总进度以顶部面板为准。
+
 普通对话、压缩和自主轮默认均不重发模型请求。DeepSeek 适配器禁止 HTTP 重定向，请直接填写服务的最终地址。断连、超时、网关故障或异常响应流可能发生在上游已经接收请求之后。此时 `run.status` 或 `compaction.failed` 的 `error.details.providerOutcome` 为 `unknown`，自动压缩还会保留 `summaryCode`。同一会话重复提交相同的对话 `requestId` 可查询原运行结果，新请求可能再次计费。接入自定义 Provider、显式开启 SDK 重试或替换 fetch 时需单独核查传输行为。构建运行时后，执行 `node --test apps/server/tests/dispatch-policy.test.ts` 可使用模拟传输和本机回环服务验证。
 
 空闲会话的 `GET /api/sessions/:id` 在最近一次运行或压缩结果未确认时返回可选 `providerWarning`。其中 `seq` 与历史游标来自同一事务，`runId` 和 `compactionId` 中只有对应的一个有值。取消或中断时另有 `reason` 字段，值为 `cancelled` 或 `interrupted`。该提示无法证明实际派发或扣费。新一轮运行或开始压缩会替换此前提示，压缩前因历史不足而跳过会保留原提示。会话分支的历史快照不会产生新的派发提示。
