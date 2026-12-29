@@ -12,18 +12,14 @@ const versionToken = /^(?:v|version|rev|revision)\d+(?:\.\d+)*$/i;
 const token = /[\p{L}\p{M}\p{N}_]+(?:[.:/+-][\p{L}\p{M}\p{N}_]+)*/gu;
 // A version in a withdrawn or provisional sentence is unsafe to present
 // as the chosen one. Other formats remain available in the raw lines.
-const disputed = /作废|废弃|不(?:再|是|用|采|选|适|确|应)|取消|弃用|仅供|撤回|撤销|待(?:核|定|确|查|审|复)|暂定|未(?:核|定|确|审)|存疑|第\s*[零〇一二三四五六七八九十百千两]+\s*版|\b(?:not|withdrawn|rejected|obsolete|unconfirmed|pending|uncertain|deprecated)\b/iu;
+const disputed = /作废|废弃|失效|不(?:再|是|用|采|选|适|确|应)|取消|弃用|仅供|撤回|撤销|待(?:核|定|确|查|审|复)|暂定|未(?:核|定|确|审)|存疑|第\s*[零〇一二三四五六七八九十百千两]+\s*版|\b(?:not|withdrawn|rejected|obsolete|unconfirmed|pending|uncertain|deprecated)\b/iu;
 const codeField = /核验码\s*[:：=]?\s*[a-z0-9_-]+(?=$|[\s，。；,.;])/gi;
 
-function versionsOnLine(line: string, column: number, key: string): string[] {
+function versionsOnLine(line: string, key: string, field?: string): string[] {
   if (disputed.test(line)) return [];
-  if (column > 0) {
-    // A prose reference inside another record is not its identifier. Other
-    // complete cells can be verification codes, not competing identifiers.
-    const fields = line.split('\t');
-    const field = fields[column - 1]?.trim();
-    if (field === key || !fields.some(value => value.trim() === key)) return [];
-    const version = field && columnVersion.exec(field)?.[1];
+  if (field !== undefined) {
+    if (field === key) return [];
+    const version = columnVersion.exec(field)?.[1];
     return version ? [version] : [];
   }
   // Never assign another record's version to this key. Keep the original
@@ -41,10 +37,14 @@ function versionsOnLine(line: string, column: number, key: string): string[] {
   const versions = new Set<string>();
   const remainder = body.slice(keyEnd);
   const boundary = remainder.search(/[。；;！!?？]/);
+  let previousEnd = 0;
   for (const match of remainder.matchAll(label)) {
     const end = match.index! + match[0].length;
     const suffix = remainder.slice(end, end + 32);
     if (boundary >= 0 && match.index > boundary) return [];
+    // A bare number between the key and a label could be a second ID.
+    if (/\d{2}/.test(remainder.slice(previousEnd, match.index))) return [];
+    previousEnd = end;
     if (/^\s*(?:[-–—~～/至到或]|or\b)\s*(?:[vV第]?\s*\d)/.test(suffix)
       || /^(?!\p{Script=Han})[\p{L}\p{N}\p{M}]/u.test(suffix)) return [];
     const version = match[1] ?? match[2]!;
@@ -57,14 +57,27 @@ export function isHandoverKey(value: string): boolean {
   return value.length >= 2 && value.length <= 64 && /^[a-z0-9][a-z0-9_]*(?:[.:/+-][a-z0-9_]+)*$/i.test(value);
 }
 
-function linesFor(text: string, key: string, column = 0): ReferenceLine[] {
+export function isHandoverColumnPair(version: number, identifier: number): boolean {
+  return version !== identifier && [version, identifier].every(n => Number.isInteger(n) && n >= 1 && n <= 64);
+}
+
+function linesFor(text: string, key: string, versionColumn?: number, keyColumn = 1): ReferenceLine[] {
   const rows: ReferenceLine[] = [];
+  if (versionColumn !== undefined && !isHandoverColumnPair(versionColumn, keyColumn)) return rows;
   // Chinese prose often has no spaces around an ID. A separator *inside*
   // another identifier is not a boundary, so RV35 cannot match X-RV35.2.
   // Match read_file positions. Only LF advances the line number.
   for (const [index, raw] of text.split('\n').entries()) {
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
     if (!line.includes(key)) continue;
+    let field: string | undefined;
+    if (versionColumn !== undefined) {
+      // Ignore matching verification codes and cross-references in other
+      // records. A missing version cell must never fall back to prose.
+      const cells = line.split('\t', Math.max(versionColumn, keyColumn));
+      if (cells[keyColumn - 1]?.trim() !== key) continue;
+      field = cells[versionColumn - 1]?.trim() ?? '';
+    }
     const tokens = line.replace(/\p{Script=Han}/gu, ' ').match(token);
     if (!tokens?.includes(key)) {
       // A colon can introduce a version, or be part of a different key.
@@ -73,8 +86,8 @@ function linesFor(text: string, key: string, column = 0): ReferenceLine[] {
       }
       continue;
     }
-    const repeatedKey = column > 0 && tokens.indexOf(key) !== tokens.lastIndexOf(key);
-    rows.push({ number: index + 1, text: line, versions: repeatedKey ? [] : versionsOnLine(line, column, key) });
+    const repeatedKey = field !== undefined && tokens.indexOf(key) !== tokens.lastIndexOf(key);
+    rows.push({ number: index + 1, text: line, versions: repeatedKey ? [] : versionsOnLine(line, key, field) });
   }
   return rows;
 }
@@ -85,9 +98,9 @@ function singleVersion(lines: readonly ReferenceLine[]): string | null {
   return lines.every(row => row.versions[0] === first) ? first : null;
 }
 
-export function compareHandover(original: string, delivered: string, id: string, sourceColumn = 0) {
+export function compareHandover(original: string, delivered: string, id: string, versionColumn?: number, keyColumn = 1) {
   if (!isHandoverKey(id)) throw new Error('请输入完整编号。');
-  const source = linesFor(original, id, sourceColumn);
+  const source = linesFor(original, id, versionColumn, keyColumn);
   const target = linesFor(delivered, id);
   const left = singleVersion(source);
   const right = singleVersion(target);

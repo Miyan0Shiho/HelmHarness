@@ -12,7 +12,9 @@ const base = realpathSync(tmpdir());
 const temp = mkdtempSync(join(base, 'helm-evidence-ui-'));
 const workspace = join(temp, 'files');
 const path = 'record.tsv';
-const original = '<em>第 4 版</em>\r\nJ83\t公开原件\t4\r\n';
+const original = '<em>第 4 版</em>\r\nJ83\t公开原件\t4\r\n'
+  + 'NX99\tPier\t06:00\t4\tGT17\r\nHarbour\tSP52\t07:40\t4\tTopaz92\r\n';
+const delivery = 'J83 version 4\nGT17 第4版\nSP52 第4版';
 const digest = (body: string) => createHash('sha256').update(body).digest('hex');
 const hold = Promise.withResolvers<void>();
 let calls = 0;
@@ -28,7 +30,7 @@ const provider: Provider = {
     yield { type: 'turn', usage: null, message: {
       role: 'assistant', content, reasoning: '', finishReason: tool ? 'tool_calls' : 'stop',
       toolCalls: tool ? [
-        { id: 'draft', name: 'write_file', argumentsJson: JSON.stringify({ path: 'delivery.txt', content: 'J83 version 4' }) },
+        { id: 'draft', name: 'write_file', argumentsJson: JSON.stringify({ path: 'delivery.txt', content: delivery }) },
         { id: 'record-read', name: 'read_file', argumentsJson: JSON.stringify({ path }) },
       ] : [],
     } };
@@ -174,10 +176,22 @@ try {
       await item.getByRole('button', { name: '核对交接' }).click();
       const comparison = page.getByRole('dialog', { name: '核对交接版本' });
       const compare = comparison.getByRole('button', { name: '比对版本' });
-      await comparison.getByLabel('完整编号', { exact: false }).fill('J83');
+      const query = comparison.getByLabel('完整编号', { exact: false });
+      const column = comparison.getByLabel('原件的版本列', { exact: false });
+      const keyColumn = comparison.getByLabel('原件的编号列');
+      await query.fill('J83');
+      assert.ok(await keyColumn.isDisabled());
       await compare.click();
       await comparison.getByText(/无法确定唯一版本/).waitFor();
-      await comparison.getByLabel('原件的版本列', { exact: false }).fill('3');
+      assert.equal(await keyColumn.inputValue(), '1');
+      for (const [version, identifier] of [['0', '1'], ['65', '1'], ['3', '3'], ['3', '0'], ['3', '65'], ['3', '']] as const) {
+        await column.fill(version);
+        await keyColumn.fill(identifier);
+        await comparison.getByRole('alert').filter({ hasText: '1 至 64 的不同整数' }).waitFor();
+        assert.ok(await compare.isDisabled());
+      }
+      await column.fill('3');
+      await keyColumn.fill('1');
       await compare.click();
       await comparison.getByText(/出现了不同版本/).waitFor();
       await comparison.getByText(/未检查交接文件/).waitFor();
@@ -190,6 +204,19 @@ try {
       await comparison.getByText(/核验码和引用行均未验证。手动比对无法证明模型采信/).waitFor();
       await comparison.getByText(/仅核对工作区文件/).waitFor();
       await comparison.getByText('J83 version 4', { exact: true }).waitFor();
+      await query.fill('GT17');
+      await column.fill('4');
+      await compare.click();
+      await comparison.getByText(/无法确定唯一版本/).waitFor();
+      await comparison.getByText('record.tsv · 0 行').waitFor();
+      await query.fill('SP52');
+      await keyColumn.fill('2');
+      await compare.click();
+      await comparison.getByText(/版本标注相同/).waitFor();
+      await comparison.getByText('第 4 行 · 版本 4').waitFor();
+      await keyColumn.fill('1');
+      assert.equal(await comparison.getByText(/版本标注相同/).count(), 0);
+      await keyColumn.fill('2');
       writeFileSync(target, '新版');
       await compare.click();
       await comparison.getByText(/未能取得完整内容/).waitFor();
@@ -241,8 +268,9 @@ try {
       await otherClient('grant');
       await item.getByText('待完整读取').waitFor();
       await item.getByRole('button', { name: '核对交接' }).click();
-      await comparison.getByLabel('完整编号', { exact: false }).fill('J83');
-      await comparison.getByLabel('原件的版本列', { exact: false }).fill('3');
+      await query.fill('J83');
+      await column.fill('3');
+      assert.equal(await keyColumn.inputValue(), '1');
       await comparison.getByLabel('交接内容', { exact: true }).click();
       await page.getByRole('menuitemradio', { name: 'delivery.txt' }).click();
       await compare.click();
@@ -258,7 +286,7 @@ try {
         status: 'passed', chrome: browser.version(), external, realModelCalls: 0, calls, mutations: posts.length, otherClientMutations: 2,
         checks: ['explicit-preview', 'version-drift', 'session-isolation', 'reload', 'receipt', 'stale',
           'mismatched-list', 'busy-revocation', 'lost-acknowledgement', 'reply-conflict', 'file-version', 'stale-comparison',
-          'other-client-revocation'],
+          'invalid-columns', 'code-is-not-identifier', 'custom-identifier-column', 'other-client-revocation'],
       }));
     } finally {
       release.resolve();

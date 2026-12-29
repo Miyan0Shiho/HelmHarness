@@ -3,7 +3,7 @@ import { Columns2 } from 'lucide-react';
 import type { EvidenceSourceView } from '@helmharness/contracts/evidence';
 import { fetchWorkspaceFile } from '../../api/endpoints.ts';
 import { fetchEvidence, previewEvidence } from '../../api/evidence.ts';
-import { compareHandover, isHandoverKey, type ReferenceLine } from '../../lib/handover.ts';
+import { compareHandover, isHandoverColumnPair, isHandoverKey, type ReferenceLine } from '../../lib/handover.ts';
 import { useSessionsStore } from '../../stores/sessions-store.ts';
 import { Button, Input, ModalDialog, SelectField } from '../ui/primitives.tsx';
 
@@ -66,6 +66,7 @@ function Comparison({ sessionId, source, revision, disabled, close }: Props & { 
   const [target, setTarget] = useState(options[0]?.value ?? '');
   const [query, setQuery] = useState('');
   const [column, setColumn] = useState('');
+  const [keyColumn, setKeyColumn] = useState('1');
   const [working, setWorking] = useState(false);
   const [error, setError] = useState(false);
   const [snapshot, setResult] = useState<{
@@ -78,7 +79,10 @@ function Comparison({ sessionId, source, revision, disabled, close }: Props & { 
   const current = useRef(0);
   const choice = options.find(item => item.value === target);
   const key = query.trim();
-  const valid = isHandoverKey(key) && (column === '' || (/^[1-9]\d?$/.test(column) && Number(column) <= 64));
+  const validKey = isHandoverKey(key);
+  const validColumns = column === '' || (/^[1-9]\d?$/.test(column) && /^[1-9]\d?$/.test(keyColumn)
+    && isHandoverColumnPair(Number(column), Number(keyColumn)));
+  const valid = validKey && validColumns;
   const reset = () => { current.current++; setResult(null); setError(false); setWorking(false); };
 
   async function compare() {
@@ -112,7 +116,9 @@ function Comparison({ sessionId, source, revision, disabled, close }: Props & { 
       if (version && !session.sessionCheckpoints.some(s =>
         s.files.some(f => f.relPath === choice.label && f.currentSha256 === version))) throw new Error();
       if (current.current === attempt) {
-        setResult({ comparison: compareHandover(preview.content, text, key, Number(column)), last, version, external });
+        const comparison = column === '' ? compareHandover(preview.content, text, key)
+          : compareHandover(preview.content, text, key, Number(column), Number(keyColumn));
+        setResult({ comparison, last, version, external });
       }
     } catch {
       if (current.current === attempt) setError(true);
@@ -133,18 +139,25 @@ function Comparison({ sessionId, source, revision, disabled, close }: Props & { 
           <SelectField id={id} value={target} options={options}
             onValueChange={v => { reset(); setTarget(v); }} />
         </div>
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-3 sm:grid-cols-3">
           <label>完整编号（区分大小写）
             <Input autoFocus value={query} maxLength={64} placeholder="例如 RV35"
               onChange={event => { reset(); setQuery(event.target.value); }} />
           </label>
           <label>原件的版本列（可选）
-            <Input value={column} inputMode="numeric" placeholder="制表符分列，从 1 开始"
+            <Input value={column} inputMode="numeric" placeholder="留空按文字标注比对"
+              aria-invalid={!validColumns} aria-describedby={validColumns ? undefined : id + '-columns'}
               onChange={event => { reset(); setColumn(event.target.value); }} />
           </label>
+          <label>原件的编号列
+            <Input value={keyColumn} inputMode="numeric" disabled={column === ''}
+              aria-invalid={!validColumns} aria-describedby={validColumns ? undefined : id + '-columns'}
+              onChange={event => { reset(); setKeyColumn(event.target.value); }} />
+          </label>
         </div>
-        <p className="text-[12px] text-[var(--hh-text-secondary)]">识别同一行的“第 4 版”“版本 4”“v4”等标注。指定版本列时，编号须单独占一格且只出现一次。交接文件需为预览完整的文本，最多 256 KiB。</p>
-        {(!valid && (query || column)) && <p role="alert">请用 2 至 64 位英文、数字或带连接符的编号，列号留空或填 1 至 64。</p>}
+        <p className="text-[12px] text-[var(--hh-text-secondary)]">默认识别同一行的“第 4 版”“版本 4”“v4”等标注。制表符分隔的原件可指定版本列，编号列默认为第 1 列。编号须独占一格且在该行只出现一次。交接文件需为预览完整的文本，最多 256 KiB。</p>
+        {query && !validKey && <p role="alert">请用 2 至 64 位英文、数字或带连接符的编号。</p>}
+        {!validColumns && <p id={id + '-columns'} role="alert">版本列和编号列须为 1 至 64 的不同整数。</p>}
         <Button disabled={!valid || !choice || working || disabled} type="submit" size="sm" variant="primary">
           {working ? '正在读取…' : '比对版本'}
         </Button>
