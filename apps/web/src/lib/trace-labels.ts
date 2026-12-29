@@ -50,7 +50,8 @@ function evidenceSummary(value: unknown) {
   switch ((value as { state?: unknown }).state) {
     case 'lines': return '本次组装含原文行';
     case 'locations': return '本次检索仅加入原文位置';
-    case 'no_room': return '本次检索余量不足';
+    // no_room can also indicate term or group limits with tokens to spare.
+    case 'no_room': return '本次未补回原文';
     default: return '';
   }
 }

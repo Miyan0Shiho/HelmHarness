@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { compareHandover, isHandoverKey } from '../src/lib/handover.ts';
+import { compareHandover, isHandoverColumnPair, isHandoverKey } from '../src/lib/handover.ts';
 
 test('the signed version need not be the larger number or the last occurrence', () => {
   const a = '概览\r\nRV35\t录音\t2026\t4\t23K\r\nRV350\t录音\t2026\t1\t22A';
@@ -60,7 +60,7 @@ test('compare delivered notes with code fields, but leave disputed or incomplete
     'GT17 v4，暂定', 'GT17 不采用第4版', 'GT17 有待确认；附件第4版',
     'GT17 v4 withdrawn', 'GT17 v4 or v5', 'GT17 v4 not confirmed',
     'GT17 第4版，核验码 Topaz92，别项 NZ11 第4版', 'GT17 v4。附件v4',
-    'GT17 第4版，版本未定', 'GT17 第4版 → 第一版',
+    'GT17 第4版，版本未定', 'GT17 第4版 → 第一版', 'GT17 与 8361 第4版', 'GT17 第4版已失效',
   ]) assert.equal(compare(text).status, 'unknown', text);
   assert.equal(compare('GT17 v4\nGT17:v1-rc1').target.length, 2);
 });
@@ -70,17 +70,47 @@ test('a TSV version belongs to one whole key cell on an undisputed row', () => {
   for (const row of [
     'GT17\t已作废\t06:00\t4\tOld11',
     'GT17\t待核实\t06:00\t4\tOld11',
-    'NX99\t前任GT17\t06:00\t4\tOld11',
     'GT17\tGT17\t06:00\t4\tOld11',
     'GT17\t备注GT17\t06:00\t4\tOld11',
     'GT17\tHarbour\t07:40\t4\tTopaz92\twithdrawn',
+    'GT17\t第4版',
   ]) {
     const result = compare(row);
     assert.equal(result.status, 'unknown', row);
     assert.deepEqual(result.source, [{ number: 1, text: row, versions: [] }]);
   }
   assert.equal(compare('GT17\tHarbour\t07:40\t4\tTopaz92').status, 'same');
-  assert.equal(compare('Harbour\t GT17 \t07:40\t1\tTopaz92').status, 'different');
+});
+
+test('only the specified TSV identifier column can select a version, even when a code matches exactly', () => {
+  const compare = (text: string, keyColumn?: number) => compareHandover(text, 'GT17 第4版', 'GT17', 4, keyColumn);
+  const unrelated = '编号\t地点\t时间\t版次\t核验码\nNX99\tPier\t06:00\t4\tGT17';
+  const custom = 'Harbour\t GT17 \t07:40\t1\tTopaz92';
+  for (const text of [unrelated, custom, 'NX99\t前任GT17\t06:00\t4\tOld11']) {
+    assert.equal(compare(text).status, 'unknown', text);
+    assert.deepEqual(compare(text).source, []);
+  }
+  const matching = 'GT17\tHarbour\t07:40\t1\tTopaz92';
+  const result = compare(unrelated + '\n' + matching);
+  assert.equal(result.status, 'different');
+  assert.deepEqual(result.source, [{ number: 3, text: matching, versions: ['1'] }]);
+  assert.equal(compare(custom, 2).status, 'different');
+  assert.equal(compareHandover('4\tGT17', 'GT17 第4版', 'GT17', 1, 2).status, 'same');
+});
+
+test('TSV identifier and version columns must be distinct integers from 1 through 64', () => {
+  const compare = (version: number, id: number) => compareHandover('GT17\t4\t第4版', 'GT17 v4', 'GT17', version, id);
+  for (const n of [-1, 0, 1.5, 65, NaN, Infinity]) {
+    assert.equal(isHandoverColumnPair(n, 1), false);
+    assert.equal(isHandoverColumnPair(2, n), false);
+    assert.equal(compare(n, 1).status, 'unknown');
+    assert.equal(compare(2, n).status, 'unknown');
+  }
+  assert.equal(isHandoverColumnPair(1, 1), false);
+  assert.equal(compare(2, 2).status, 'unknown');
+  const gap = '\t'.repeat(63);
+  assert.equal(compareHandover('GT17' + gap + '4', 'GT17 v4', 'GT17', 64).status, 'same');
+  assert.equal(compareHandover('4' + gap + 'GT17', 'GT17 v4', 'GT17', 1, 64).status, 'same');
 });
 
 test('handover line numbers follow LF positions, preserving embedded CR and removing CRLF endings', () => {
