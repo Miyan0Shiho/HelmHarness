@@ -8,6 +8,8 @@ import {
 } from '../../api/endpoints.ts';
 import { describeError } from '../../api/client.ts';
 import type { ProcessTaskView } from '../../api/types.ts';
+import { commandRestriction } from '../../lib/command-sandbox.ts';
+import { useSystemStore } from '../../stores/system-store.ts';
 import { formatBytes, formatDateTime, isImeComposing } from '../../lib/format.ts';
 import { toast } from '../../stores/toast-store.ts';
 import { Badge, Button } from '../ui/primitives.tsx';
@@ -20,6 +22,7 @@ export function TasksTab({
   readonly revision: number;
 }) {
   const [tasks, setTasks] = useState<ProcessTaskView[]>([]);
+  const restriction = commandRestriction(useSystemStore(s => s.info?.sandboxAvailable));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [output, setOutput] = useState('');
   const [drafts, setDrafts] = useState<Record<string, { text: string }>>({});
@@ -162,8 +165,8 @@ export function TasksTab({
       {tasks.length === 0 ? (
         <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-[12px] text-[var(--hh-text-tertiary)]">
           <Terminal className="w-6 h-6 mb-2 opacity-40" />
-          <p className="m-0">当前会话暂无后台进程</p>
-          <p className="mt-1 text-[11px] opacity-75">Agent 启动开发服务器、监听构建或长跑测试时会显示在此处</p>
+          <p className="m-0">{restriction ?? '当前会话暂无后台进程'}</p>
+          {!restriction && <p className="mt-1 text-[11px] opacity-75">Agent 启动开发服务器、监听构建或长跑测试时会显示在此处</p>}
         </div>
       ) : (
         <div className="flex-1 min-h-0 flex flex-col">

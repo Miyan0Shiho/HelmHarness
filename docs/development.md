@@ -93,6 +93,10 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 生产入口默认命令沙箱为 workspace-write、network off；部署配置用 `HELMHARNESS_EXECUTION_MODE=read-only|workspace-write|full-access` 和 `HELMHARNESS_EXECUTION_NETWORK=off|on`，启动时确定，工具参数不能升级它。限制模式当前仅支持 macOS，无法建立 OS 限制时拒绝执行。文件、MCP、浏览器与桌面继续使用各自已有边界；命令沙箱不代表所有工具均由 OS 隔离。实现和反例见[执行模块](../apps/server/src/execution/README.md)。
 
+`GET /api/info` 的 `sandboxAvailable` 表示服务启动时是否检测到可执行的 macOS 命令沙箱。服务会话始终保护数据目录，即使设置为 `full-access` 也需要该后端。缺少后端时，模型工具列表移除 `shell` 和 `task_*`，强行提出命令也不会触发审批。设置 `sandbox-auto` 返回 409 `SANDBOX_UNAVAILABLE`，同一请求内的规则变更均不保存。已有的「沙箱全自动」在此主机按「逐项确认」执行，保留原设置和显式授权规则。其他权限模式、文件工具、单独注入的测试工具及启动器的最终检查不变。
+
+同一接口的 `configured` 在演示模式下为真。客户端须先检查 `demo`，演示使用本地固定回复。普通模式下已配置密钥只表示存在绑定，连通性由用户在「设置 → 模型与密钥」单独测试。
+
 `run_code` 提供无状态 JavaScript 异步函数体，子调用仍需原有审批；不是宿主 Node REPL，也没有跨轮变量持久化，见[代码编排模块](../apps/server/src/code-mode/README.md)。会话顶部的“工作流”可在运行中纠正方向，空闲时分叉或开始审查。DSH 的 session/prompt 使用 steer 模式时必须提交 runId，缺失时返回 gateway/bad-request。
 
 先 `pnpm build`，再用 `pnpm verify:v050` 和 `node scripts/verification/session-ui.ts` 在本机 Chrome 检查交互。受控测试使用临时工作区和随机端口。运行 `node --test apps/server/tests/workflows-*.test.ts apps/server/tests/worktree-session.test.ts` 检查分叉、受管工作树、只读审查和纠正指令。常规 `pnpm check` 不启动浏览器。

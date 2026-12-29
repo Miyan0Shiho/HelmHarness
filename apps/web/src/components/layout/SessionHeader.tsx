@@ -39,6 +39,7 @@ import type {
 } from '../../api/types.ts';
 import { useSessionsStore, watchSelection } from '../../stores/sessions-store.ts';
 import { useSystemStore } from '../../stores/system-store.ts';
+import { commandRestriction } from '../../lib/command-sandbox.ts';
 import { formatElapsed, isImeComposing, pathBasename } from '../../lib/format.ts';
 import { describeGoal } from '../../lib/goal-presentation.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
@@ -486,9 +487,9 @@ export function SessionHeader({
   const activeBranchIdx = sessionBranches.findIndex(b => b.isCurrent);
   const branchCount = sessionBranches.length;
 
-  const sandboxSummary = workflow?.execution
+  const sandboxSummary = commandRestriction(info?.sandboxAvailable) ?? (workflow?.execution
     ? `${workflow.execution.mode === 'workspace-write' ? '工作区可写' : workflow.execution.mode === 'read-only' ? '只读沙箱' : '完全访问'} · ${workflow.execution.network === 'off' ? '离线' : '联网'}`
-    : null;
+    : null);
 
   return (
     <header
@@ -701,7 +702,7 @@ export function SessionHeader({
                   <>
                     <DropdownMenu.Separator className="h-px bg-[var(--hh-border)] my-1" />
                     <div className="px-2.5 py-1.5 text-[11px] text-[var(--hh-text-tertiary)]">
-                      执行环境：{sandboxSummary}
+                      命令执行 · {sandboxSummary}
                     </div>
                   </>
                 )}

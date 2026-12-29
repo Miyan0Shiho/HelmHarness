@@ -7,7 +7,7 @@ import { runChecks } from '../check-all.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 // Only controlled local fixtures are eligible. Never discover/launch scripts by glob.
 export const browserChecks = Object.freeze([
-  'v040', 'v050', 'session', 'sse', 'composer', 'workspace', 'model-settings',
+  'first-run', 'v040', 'v050', 'session', 'sse', 'composer', 'workspace', 'model-settings',
   'web-loading', 'browser', 'tasks', 'compaction', 'memory-session', 'trace',
 ]);
 

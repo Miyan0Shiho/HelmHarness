@@ -190,9 +190,28 @@ try {
       assert.ok(!existsSync(join(workspace, 'blocked.txt')));
       checks.push('stale-stop-and-current-approval');
 
-      // Inspect both built-in shell rule shapes without executing the commands.
+      // Inspect both rule shapes without executing a command. Where the host
+      // does not offer shell, substitute only the browser's preview of a
+      // pending fixture write. Neither a command nor a grant reaches the server.
+      const liveShell = app.service.info().sandboxAvailable;
       for (const prompt of ['show-shell', 'compound-shell']) {
-        await submit(prompt);
+        if (liveShell) {
+          await submit(prompt);
+        } else {
+          await submit('pending');
+          await approval.waitFor();
+          await select(b);
+          await page.route(origin + '/api/sessions/' + a.sessionId, async route => {
+            const response = await route.fetch();
+            const view = await response.json();
+            assert.equal(view.approvals.length, 1);
+            assert.equal(view.approvals[0].toolName, 'write_file');
+            view.approvals[0].toolName = 'shell';
+            view.approvals[0].input = { command: prompt === 'show-shell' ? 'git status --short' : 'git status && git diff' };
+            await route.fulfill({ response, json: view });
+          }, { times: 1 });
+          await select(a);
+        }
         await approval.waitFor();
         if (prompt === 'show-shell') {
           await approveSession.click();
@@ -209,7 +228,8 @@ try {
         await idle.waitFor();
       }
       assert.equal((await app.service.getPermissions({ sessionId: a.sessionId })).sessionRules.length, 0);
-      checks.push('shell-scope-and-composite-command');
+      assert.ok(!existsSync(join(workspace, 'blocked.txt')));
+      checks.push(liveShell ? 'shell-scope-and-composite-command' : 'shell-scope-and-composite-command-ui-fixture');
 
       await submit('question');
       const option = page.locator('[data-question-option="scope:0"]');

@@ -15,6 +15,26 @@ function fixture(t: TestContext) {
 const deny = { effect: 'deny', tool: 'write_file', scope: 'persistent' } as const;
 const allow = { effect: 'allow', tool: 'edit', scope: 'session' } as const;
 
+test('stored sandbox-auto falls back to ask on hosts without the sandbox, preserving explicit rules and preferences', t => {
+  const { file, dir, manager } = fixture(t);
+  manager.setMode('abc', 'sandbox-auto');
+  manager.setMode('other', 'auto-edit');
+  manager.addRule('abc', deny);
+  const original = readFileSync(file, 'utf8');
+  const limited = new PermissionManager(dir, { sandboxAvailable: false });
+  const equipped = new PermissionManager(dir, { sandboxAvailable: true });
+  const action = { sessionId: 'abc', toolName: 'edit', input: {}, definitionRequiresApproval: true };
+  assert.equal(limited.getPolicy('abc').mode, 'ask');
+  assert.equal(limited.getPolicy('other').mode, 'auto-edit');
+  assert.equal(limited.evaluate(action).kind, 'ask');
+  assert.equal(limited.evaluate({ ...action, toolName: 'browser_open' }).kind, 'ask');
+  assert.equal(limited.evaluate({ ...action, toolName: 'write_file' }).kind, 'deny');
+  assert.equal(equipped.getPolicy('abc').mode, 'sandbox-auto');
+  assert.equal(equipped.evaluate(action).kind, 'allow');
+  assert.equal(equipped.evaluate({ ...action, toolName: 'write_file' }).kind, 'deny');
+  assert.equal(readFileSync(file, 'utf8'), original);
+});
+
 test('failed publication cannot grant a lasting permission in memory or leave a policy export', t => {
   const { dir, file, manager } = fixture(t);
   const before = manager.getPolicy('abc');

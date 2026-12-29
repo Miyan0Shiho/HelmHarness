@@ -34,6 +34,7 @@ async function waitForIdle(
   while (Date.now() < deadline) {
     const view = await service.getSession({ sessionId });
     for (const req of view.approvals) {
+      if (!sandboxAvailable()) assert.notEqual(req.toolName, 'shell', 'never ask to execute an unavailable command');
       if (!approved.has(req.approvalId)) {
         approved.add(req.approvalId);
         await service.approve({ approvalId: req.approvalId, decision: 'approve' });
@@ -191,7 +192,7 @@ test('M4 acceptance: restores uncommitted edits across 2 rounds, records only ad
       assert.match(shell.content, /side-effect/u);
     } else {
       assert.equal(shell.isError, true);
-      assert.match(shell.content, /OS sandbox unavailable.*Execution refused/u);
+      assert.match(shell.content, /rejected before execution: unknown tool "shell"/u);
     }
 
     // Round 2

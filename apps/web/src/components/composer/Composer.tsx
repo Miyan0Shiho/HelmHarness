@@ -55,6 +55,7 @@ import {
 } from '../../lib/fuzzy-skills.ts';
 import { Button, HelmMark } from '../ui/primitives.tsx';
 import { PermissionRulesDialog } from './PermissionRulesDialog.tsx';
+import { commandRestriction } from '../../lib/command-sandbox.ts';
 import { FileTypeIcon } from '../ui/InlineRefChip.tsx';
 import {
   getActiveCaretText,
@@ -89,10 +90,10 @@ const EFFORT_ITEMS: readonly { readonly id: ReasoningEffort; readonly label: str
 ];
 
 const PERMISSION_MODES: readonly { readonly id: PermissionMode; readonly label: string; readonly shortLabel: string; readonly desc: string }[] = [
-  { id: 'plan', label: '只读规划', shortLabel: '规划', desc: '仅允许读取与检索，禁止修改文件或运行危险命令' },
-  { id: 'ask', label: '逐项确认', shortLabel: '确认', desc: '只读操作自动放行，修改和命令需您审批' },
-  { id: 'auto-edit', label: '自动编辑', shortLabel: '自动改', desc: '文件读写自动放行，Shell 与外部操作仍需确认' },
-  { id: 'sandbox-auto', label: '沙箱全自动', shortLabel: '全自动', desc: '沙箱内自动放行常规操作，高危命令仍强制拦截' },
+  { id: 'plan', label: '只读规划', shortLabel: '规划', desc: '允许只读操作，禁止修改文件' },
+  { id: 'ask', label: '逐项确认', shortLabel: '确认', desc: '修改文件等操作默认需审批，已授权规则仍生效' },
+  { id: 'auto-edit', label: '自动编辑', shortLabel: '自动改', desc: '自动允许工作区编辑和部分只读操作' },
+  { id: 'sandbox-auto', label: '沙箱全自动', shortLabel: '全自动', desc: '自动允许常规命令、工作区编辑和浏览器操作，部分高风险命令仍需确认' },
 ];
 
 const SOURCE_FILTERS: readonly { readonly id: SkillSourceFilter; readonly label: string }[] = [
@@ -739,6 +740,7 @@ export function Composer({
   );
   const currentPermMode: PermissionMode = sessionPermissions?.mode ?? 'ask';
   const currentPermMeta = PERMISSION_MODES.find(m => m.id === currentPermMode) ?? PERMISSION_MODES[1]!;
+  const restriction = commandRestriction(info?.sandboxAvailable);
   const showSlashPopover = slashTrigger !== null && (paletteData.flat.length > 0 || slashTrigger.mode === 'skill_only');
 
   return (
@@ -1211,7 +1213,7 @@ export function Composer({
                 </Popover.Root>
               )}
 
-              {/* 4-Tier Permission Mode Switcher */}
+              {/* Permission Mode Switcher */}
               {sessionId && (
                 <Popover.Root open={permPopoverOpen} onOpenChange={setPermPopoverOpen}>
                   <Popover.Trigger asChild>
@@ -1240,29 +1242,32 @@ export function Composer({
                       className="z-50 w-[264px] rounded-[10px] border border-[var(--hh-border-strong)] bg-[var(--hh-bg-elevated)] p-2 shadow-[var(--hh-shadow-md)] space-y-1"
                     >
                       <div className="px-2 py-1 text-[11px] font-medium text-[var(--hh-text-tertiary)]">
-                        会话权限模式（4 档）
+                        会话权限模式
                       </div>
                       {PERMISSION_MODES.map(m => {
                         const active = currentPermMode === m.id;
+                        const unavailable = m.id === 'sandbox-auto' ? restriction : null;
                         return (
                           <button
                             key={m.id}
                             type="button"
                             data-permission-option={m.id}
+                            disabled={unavailable !== null}
                             onClick={() => {
                               setPermPopoverOpen(false);
                               void setPermissionMode(m.id, sessionId).catch(err => setError(describeError(err)));
                             }}
                             className={clsx(
-                              'w-full text-left px-2 py-1.5 rounded-[6px] cursor-pointer transition-colors flex items-start justify-between gap-2',
+                              'w-full text-left px-2 py-1.5 rounded-[6px] cursor-pointer disabled:cursor-not-allowed transition-colors flex items-start justify-between gap-2',
+                              unavailable && 'bg-[var(--hh-bg-subtle)]',
                               active
                                 ? 'bg-[var(--hh-bg-active)] text-[var(--hh-text-primary)]'
                                 : 'text-[var(--hh-text-secondary)] hover:bg-[var(--hh-bg-hover)] hover:text-[var(--hh-text-primary)]',
                             )}
                           >
                             <div className="min-w-0">
-                              <div className="text-[12px] font-medium">{m.label}</div>
-                              <div className="text-[11px] text-[var(--hh-text-tertiary)] leading-snug">{m.desc}</div>
+                              <div className="text-[12px] font-medium">{m.label}{unavailable && ' · 不可用'}</div>
+                              <div className="text-[11px] text-[var(--hh-text-tertiary)] leading-snug">{unavailable ?? m.desc}</div>
                             </div>
                             {active && <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--hh-accent)]" />}
                           </button>

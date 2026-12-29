@@ -271,8 +271,14 @@ async function main() {
     await page.locator('[data-create-session-submit]').click();
     await page.locator('[data-composer-input]').waitFor();
 
-    // 5. 4-tier Permission Mode Switcher + 4-button ApprovalBar (`approve_session`)
+    // 5. Host capabilities and permission modes + ApprovalBar (`approve_session`)
+    const admitted = sandboxAvailable();
+    assert.equal(app.service.info().sandboxAvailable, admitted);
     await page.locator('[data-permission-mode-switcher]').click();
+    const sandboxMode = page.locator('[data-permission-option="sandbox-auto"]');
+    await sandboxMode.waitFor();
+    assert.equal(await sandboxMode.isEnabled(), admitted);
+    if (!admitted) assert.match(await sandboxMode.innerText(), /无法运行 Shell 命令或启动后台进程/u);
     await page.locator('[data-permission-option="auto-edit"]').click();
     await page.locator('[data-permission-mode="auto-edit"]').waitFor();
     // Switch back to ask so write_file prompts with 4-tier buttons
@@ -304,13 +310,15 @@ async function main() {
     await promptReady.waitFor();
     assert.equal(await page.locator('[data-approval-bar]').count(), 0, 'Session allow rule should auto-approve second write_file');
     assert.equal(readFileSync(join(workspace, 'second.txt'), 'utf8'), 'second-content\n');
-    checks.fourTierPermissionsAndSessionAllow = true;
+    checks.hostPermissionModesAndSessionAllow = true;
 
     // 6. Shadow-Git Checkpoint captures `shell` file mutation + 409 Force Override Restore
     await page.locator('[data-composer-input]').fill('SHELL_MUTATE');
     await page.locator('[data-composer-send]').click();
-    await page.locator('[data-approval-bar]').waitFor();
-    await page.locator('[data-approval-approve]').click();
+    if (admitted) {
+      await page.locator('[data-approval-bar]').waitFor();
+      await page.locator('[data-approval-approve]').click();
+    }
     await page.locator('[data-final-report]').nth(2).waitFor({ timeout: 15_000 });
     await promptReady.waitFor();
     const session = (await app.service.listSessions()).find(s => s.title === 'v0.5.0 全链路验证会话');
@@ -318,13 +326,14 @@ async function main() {
     const view = await app.service.getSession({ sessionId: session.sessionId });
     const shell = view.messages.find(m => m.role === 'tool' && m.toolCallId === 'call_sh1');
     assert.ok(shell?.role === 'tool');
-    const admitted = sandboxAvailable();
     if (admitted) {
       assert.equal(shell.isError, false);
       assert.equal(readFileSync(join(workspace, 'README.md'), 'utf8'), 'mutated-by-shell\n');
     } else {
       assert.equal(shell.isError, true);
-      assert.match(shell.content, /OS sandbox unavailable.*Execution refused/u);
+      assert.match(shell.content, /rejected before execution: unknown tool "shell"/u);
+      assert.equal(view.approvals.length, 0);
+      assert.equal(await page.locator('[data-approval-bar]').count(), 0);
       assert.equal(readFileSync(join(workspace, 'README.md'), 'utf8'), 'original-readme-v050\n');
       assert.equal(await page.locator('[data-conversation-turn]').nth(2).locator('[data-turn-rewind]').count(), 0);
       checks.protectedShellRefusedWithoutSideEffects = true;

@@ -557,9 +557,12 @@ test('protected service tasks respect OS admission, survive provider replacement
     const command = admitted ? 'sleep 30' : 'echo unexpected > denied-marker';
     f.provider.steps.push(response('', [{ id: 'background-start', name: 'task_start', argumentsJson: JSON.stringify({ command }) }]), response('Checked.'));
     await f.service.submit({ sessionId, requestId: 'start-background', text: 'Start the background task.' });
-    const pending = await until(f.service, sessionId, view => view.approvals.length === 1);
-    const approval = pending.approvals[0]; assert.ok(approval);
-    await f.service.approve({ approvalId: approval.approvalId, decision: 'approve' });
+    const first = await until(f.service, sessionId, view => view.approvals.length > 0 || view.activity.kind === 'idle');
+    assert.equal(first.approvals.length, admitted ? 1 : 0);
+    if (admitted) {
+      const approval = first.approvals[0]; assert.ok(approval);
+      await f.service.approve({ approvalId: approval.approvalId, decision: 'approve' });
+    }
     const started = await until(f.service, sessionId, view => view.activity.kind === 'idle');
     const result = started.messages.find(message => message.role === 'tool' && message.toolCallId === 'background-start');
     assert.ok(result?.role === 'tool');
@@ -571,7 +574,7 @@ test('protected service tasks respect OS admission, survive provider replacement
       assert.doesNotThrow(() => process.kill(Number(pidMatch[1]), 0));
     } else {
       assert.equal(result.isError, true);
-      assert.match(result.content, /OS sandbox unavailable.*Execution refused/u);
+      assert.match(result.content, /rejected before execution: unknown tool "task_start"/u);
       assert.equal(pidMatch, null);
       assert.equal(taskMatch, null);
       assert.equal(existsSync(join(f.directory, 'denied-marker')), false);
@@ -584,11 +587,20 @@ test('protected service tasks respect OS admission, survive provider replacement
     const listed = await until(f.service, sessionId, view => view.activity.kind === 'idle');
     const listResult = listed.messages.find(message => message.role === 'tool' && message.toolCallId === 'background-list');
     assert.equal(f.provider.requests.at(-1)?.model, 'changed-task-provider');
-    assert.ok(listResult?.role === 'tool' && !listResult.isError);
+    assert.ok(listResult?.role === 'tool');
+    for (const request of f.provider.requests) {
+      const offered = new Set(request.tools.map(tool => tool.name));
+      assert.ok(offered.has('write_file') && offered.has('read_file'));
+      for (const name of ['shell', 'task_start', 'task_wait', 'task_read', 'task_input', 'task_resize', 'task_list', 'task_stop']) {
+        assert.equal(offered.has(name), admitted, name);
+      }
+    }
     if (admitted) {
+      assert.equal(listResult.isError, false);
       assert.ok(taskMatch && listResult.content.includes(taskMatch[0]));
     } else {
-      assert.match(listResult.content, /No background tasks/u);
+      assert.equal(listResult.isError, true);
+      assert.match(listResult.content, /rejected before execution: unknown tool "task_list"/u);
       assert.deepEqual(await f.service.listSessionTasks({ sessionId }), []);
     }
     await f.service.close();
