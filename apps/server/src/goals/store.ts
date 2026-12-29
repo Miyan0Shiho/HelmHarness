@@ -427,6 +427,10 @@ export class GoalStore {
           status = 'paused';
           break;
         case 'resume':
+          // The tool and direct driver share this transaction. A blocker is
+          // still actionable when no round is available: preserve it and its
+          // revision until a budget increase and a fresh resume.
+          if (status === 'blocked' && row.rounds_used >= row.max_rounds) return goalRecord(row);
           status = 'active';
           blockedReason = null;
           break;
@@ -458,7 +462,7 @@ export class GoalStore {
       });
       return goalRecord(this.#readRow(parsed.sessionId, parsed.goalId));
     })();
-    this.#emit(record);
+    if (record.revision !== parsed.expectedRevision) this.#emit(record);
     return record;
   }
 

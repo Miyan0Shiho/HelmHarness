@@ -120,7 +120,7 @@ export interface GoalControlOutcome {
 export interface GoalToolControl {
   /** Called after create_goal persisted an active goal. Return the real arm result. */
   readonly onCreated?: (goal: GoalRecord) => Promise<GoalControlOutcome> | GoalControlOutcome;
-  /** Called after update_goal action=resume persisted active state. Return the real resume+arm result. */
+  /** Return the actual resume result. An exhausted blocker stays blocked and must remain disarmed. */
   readonly onResumed?: (goal: GoalRecord) => Promise<GoalControlOutcome> | GoalControlOutcome;
 }
 
@@ -260,7 +260,8 @@ export class GoalToolRegistry implements ToolRegistry {
         control: 'goal_tool', call: e.ref(context.toolCallId), goal: id ? e.ref(id) : null,
         action: input?.action ?? 'read', expected: input?.expectedRevision ?? null,
         revision: typeof revision === 'number' && Number.isSafeInteger(revision) ? revision : null,
-        outcome: failure !== undefined ? 'rejected' : result === null ? 'empty' : input ? 'stored' : 'read',
+        outcome: failure !== undefined ? 'rejected' : result === null ? 'empty'
+          : input && result.revision !== input.expectedRevision ? 'stored' : 'read',
         code: failure !== undefined ? error?.code ?? 'GOAL_STORE_FAILURE' : null,
       }));
     } catch { /* Never let an optional observer change the tool outcome. */ }

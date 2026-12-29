@@ -84,6 +84,12 @@ and requests cancellation of its own pending run. The API returns
 the persisted goal before retrying the control. A failed write cannot
 invalidate a pending approval, so reject stale proposals.
 
+For a blocked goal with no remaining rounds, both a direct resume and an
+approved `update_goal` resume keep the blocker and revision intact. The
+production controller reports `budget-exhausted` and remains disarmed.
+Custom `onResumed` hooks must also leave blocked goals disarmed. Increase
+the budget and review the new revision before resuming.
+
 Before calling `submit`, the driver commits a round debit and its request ID
 together in `goals.sqlite`. The reservation increments the goal revision.
 A failed debit prevents submission. The prompt carries no writable revision.
