@@ -355,16 +355,16 @@ export class GoalDriver {
         'The goal changed or expectedRevision is missing. Refresh the goal and review it before resuming.',
         { goalId: latest.goalId, currentRevision: latest.revision });
     }
-    if (latest.status === 'blocked' && latest.roundsUsed >= latest.maxRounds) {
-      this.#stateFor(latest).lastAction = 'budget-exhausted';
-      return this.report(ref);
-    }
     if (latest.status !== 'active') {
       // A retry with a fresher revision would approve a different objective or blocker.
-      this.#store.update({
+      const updated = this.#store.update({
         sessionId: ref.sessionId, goalId: ref.goalId, expectedRevision: ref.expectedRevision,
         action: { kind: 'resume' },
       });
+      if (updated.status === 'blocked') {
+        this.#stateFor(updated).lastAction = 'budget-exhausted';
+        return this.report(ref);
+      }
     }
     return this.arm(ref);
   }

@@ -115,7 +115,7 @@ async function proposeResume(f: Awaited<ReturnType<typeof fixture>>, goal: GoalR
   f.provider.steps.push(toolResponse('', [{
     id: 'propose-resume', name: 'update_goal',
     argumentsJson: JSON.stringify({ goalId, expectedRevision: revision, action: 'resume' }),
-  }]), response('Reviewed the result.'), response('Unexpected autonomous round.'));
+  }]), response('Reviewed the result.'), response('Autonomous round.'));
   await f.service.submit({ sessionId, requestId: 'ask-resume', text: 'Propose resuming this goal.' });
   await waitFor(async () => (await f.service.getSession({ sessionId })).approvals.length === 1);
   const [approval] = (await f.service.getSession({ sessionId })).approvals;
@@ -151,6 +151,40 @@ test('stopping an already paused goal invalidates an outstanding resume approval
     assert.equal(stopped.driver?.lastAction, 'stopped');
     assert.deepEqual(await f.service.getGoal({ sessionId }), stopped);
     assert.equal(f.provider.requests.length, 2);
+  } finally { await f.close(); }
+});
+
+test('approved tool resume preserves an exhausted blocker exactly like direct control', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(async function* () { throw new Error('Lost the provider response.'); });
+    await f.service.createGoal({ sessionId, objective: 'Review the failed round', maxRounds: 1, arm: true });
+    await waitFor(async () => (await f.service.getGoal({ sessionId })).goal?.status === 'blocked');
+    const { goal } = await f.service.getGoal({ sessionId });
+    assert.ok(goal?.blockedReason);
+    assert.equal(goal.roundsUsed, goal.maxRounds);
+    const approve = await proposeResume(f, goal);
+    const result = await approve();
+    assert.deepEqual(result.goal, goal);
+    assert.equal(result.continuation?.armed, false);
+    assert.match(result.continuation?.detail ?? '', /budget-exhausted/u);
+    const afterTool = await f.service.getGoal({ sessionId });
+    assert.deepEqual(afterTool.goal, goal);
+    assert.equal(afterTool.driver?.lastAction, 'budget-exhausted');
+    const ref = { sessionId, goalId: goal.goalId };
+    const direct = await f.service.controlGoal({ ...ref, action: 'resume', expectedRevision: goal.revision });
+    assert.deepEqual(direct, afterTool);
+    assert.equal(f.provider.requests.length, 3);
+
+    const { goal: raised } = await f.service.controlGoal({
+      ...ref, action: 'budget', maxRounds: 2, expectedRevision: goal.revision,
+    });
+    assert.ok(raised);
+    assert.equal(raised.blockedReason, goal.blockedReason);
+    await f.service.controlGoal({ ...ref, action: 'resume', expectedRevision: raised.revision });
+    await waitFor(async () => (await f.service.getGoal({ sessionId })).driver?.lastAction === 'budget-exhausted');
+    assert.equal(f.provider.requests.length, 4);
   } finally { await f.close(); }
 });
 
