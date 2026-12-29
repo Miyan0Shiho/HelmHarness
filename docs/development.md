@@ -200,7 +200,7 @@ macOS 桌面 helper 首次使用先运行 `node scripts/desktop/build-helper.mjs
 
 ### 先核对文档处理环境
 
-`pnpm check:documents` 单独启动文档处理进程，输出实际 Python 版本和各项缺少的依赖。缺少必需项会返回非零。探测只确认可发现性，不能代替真实文件、预览和重启验收。它与仓库文档链接检查 `pnpm check:docs` 用途不同。
+`pnpm check:documents` 单独启动文档处理进程。探测完成后，标准输出的 JSON 给出实际 Python 版本、解释器选择方式 `pythonSelection`（`auto` 或 `HELMHARNESS_PYTHON`）、是否使用 `-I` 隔离模式（`pythonIsolated`）和各项缺少的依赖。探测本身失败时，标准错误的 JSON 用 `error.code` 区分启动失败、超时、取消和无效响应，此时没有可用的依赖清单。缺少必需项或探测失败均返回非零。探测只确认可发现性，不能代替真实文件、预览和重启验收。它与仓库文档链接检查 `pnpm check:docs` 用途不同。
 
 - DOCX、XLSX、PPTX 转预览需要 LibreOffice 和 Poppler 的 `pdftoppm`。正文处理使用 python-docx、lxml 和 python-pptx。
 - PDF 生成、读取、识别和图片处理涉及 ReportLab、PyMuPDF、Tesseract 和 Pillow。Markdown 转换需要 Pandoc，LaTeX 验收使用 `pdflatex`。
