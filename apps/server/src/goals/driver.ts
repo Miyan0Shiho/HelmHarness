@@ -381,43 +381,7 @@ export class GoalDriver {
 
   /** Permanently cancel/abandon the goal so a new goal can be created in the same session. */
   async cancel(ref: GoalRef, reason?: string): Promise<GoalDriverReport> {
-    this.#ensureOpen();
-    const current = this.#requireOpenGoal(ref);
-    const state = this.#stateFor(current);
-    state.epoch += 1;
-    state.armed = false;
-    state.controller?.abort();
-    state.controller = null;
-    const pending = state.pendingRunId;
-    state.pendingRunId = null;
-    state.lastAction = 'stopped';
-    state.lastEventAt = this.#clock();
-
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const goal = attempt === 0 ? current : this.#requireOpenGoal(ref);
-      try {
-        this.#store.update({
-          sessionId: ref.sessionId,
-          goalId: ref.goalId,
-          expectedRevision: goal.revision,
-          action: { kind: 'cancel', ...(reason ? { reason } : {}) },
-        });
-        break;
-      } catch (error) {
-        if (error instanceof GoalStoreError && error.code === 'GOAL_REVISION_CONFLICT' && attempt < 2) {
-          continue;
-        }
-        state.lastError = messageOf(error);
-        break;
-      }
-    }
-    this.#emit({ type: 'stopped', goalId: ref.goalId, sessionId: ref.sessionId, at: this.#clock() });
-    if (pending !== null) {
-      try {
-        await this.#host.cancel({ sessionId: ref.sessionId, runId: pending });
-      } catch { /* ignore */ }
-    }
-    return this.report(ref);
+    return this.#stopInternal(ref, 'cancelled', reason);
   }
 
   /** Adjust the visible continuation budget without changing the objective. */
@@ -485,41 +449,46 @@ export class GoalDriver {
     await Promise.all(pending);
   }
 
-  async #stopInternal(ref: GoalRef, action: 'paused' | 'stopped'): Promise<GoalDriverReport> {
+  async #stopInternal(ref: GoalRef, action: 'paused' | 'stopped' | 'cancelled', reason?: string): Promise<GoalDriverReport> {
     this.#ensureOpen();
     const current = this.#requireOpenGoal(ref);
     const state = this.#stateFor(current);
+    const event = action === 'paused' ? 'paused' : 'stopped';
+    // Fence the pump even if the database refuses the transition. In that
+    // case the caller must learn that only the local driver was disarmed.
     state.epoch += 1;
     state.armed = false;
     state.controller?.abort();
     state.controller = null;
     const pending = state.pendingRunId;
     state.pendingRunId = null;
-    state.lastAction = action;
+    state.lastAction = event;
     state.lastEventAt = this.#clock();
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const goal = attempt === 0 ? current : this.#requireOpenGoal(ref);
       // A fresh pause or stop supersedes any pending resume approval, even
       // when the durable status is already paused. Advance its revision.
       try {
+        const goal = attempt === 0 ? current : this.#requireOpenGoal(ref);
         this.#store.update({
           sessionId: ref.sessionId, goalId: ref.goalId, expectedRevision: goal.revision,
-          action: { kind: 'pause' },
+          action: action === 'cancelled' ? { kind: 'cancel', ...(reason ? { reason } : {}) } : { kind: 'pause' },
         });
         break;
       } catch (error) {
         if (error instanceof GoalStoreError && error.code === 'GOAL_REVISION_CONFLICT' && attempt < 2) {
           continue;
         }
-        state.lastError = messageOf(error);
-        break;
+        const failure = error instanceof GoalStoreError ? error : new GoalStoreError('GOAL_STORE_FAILURE',
+          'Continuation was disarmed locally but the goal change could not be saved. Check the run and retry.',
+          { goalId: ref.goalId });
+        this.#fail(state, failure.message);
+        if (pending !== null) await this.#cancelQuiet(ref, pending);
+        throw failure;
       }
     }
-    this.#emit({
-      type: action === 'paused' ? 'paused' : 'stopped',
-      goalId: ref.goalId, sessionId: ref.sessionId, at: this.#clock(),
-    });
+    state.lastError = null;
+    this.#emit({ type: event, goalId: ref.goalId, sessionId: ref.sessionId, at: this.#clock() });
     if (pending !== null) {
       try {
         await this.#host.cancel({ sessionId: ref.sessionId, runId: pending });

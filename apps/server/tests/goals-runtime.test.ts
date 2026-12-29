@@ -13,11 +13,14 @@ import {
   type ProviderRequest,
   type ToolCall,
 } from '@helmharness/runtime';
+import { createHttpServer } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
+import { createDatabaseHandle } from '../src/storage/database.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
 import { createCompositeTools, createLocalTools } from '../src/tools/index.ts';
 import {
+  GOALS_DATABASE_FILE,
   GoalDriver,
   GoalStore,
   type GoalRecord,
@@ -149,6 +152,51 @@ test('stopping an already paused goal invalidates an outstanding resume approval
     assert.deepEqual(await f.service.getGoal({ sessionId }), stopped);
     assert.equal(f.provider.requests.length, 2);
   } finally { await f.close(); }
+});
+
+test('goal REST reports refused SQLite writes and still cancels the pending autonomous run', async () => {
+  const f = await fixture();
+  const app = createHttpServer({ service: f.service });
+  const db = createDatabaseHandle(join(f.dataDir, GOALS_DATABASE_FILE));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const { sessionId } = await f.service.createSession({});
+    f.provider.steps.push(async function* (request, signal) {
+      signal.addEventListener('abort', release, { once: true });
+      yield* gatedResponse(gate)(request, signal);
+    });
+    await f.service.createGoal({ sessionId, objective: 'Stop despite a storage error', maxRounds: 2, arm: true });
+    await waitFor(() => f.provider.requests.length === 1);
+    const running = await f.service.getGoal({ sessionId });
+    assert.ok(running.goal && running.driver?.pendingRunId);
+    const { goalId } = running.goal;
+    const runId = running.driver.pendingRunId;
+    db.exec(`
+      CREATE TRIGGER refuse_stop BEFORE UPDATE OF status ON goals
+      WHEN NEW.status IN ('paused', 'cancelled')
+      BEGIN SELECT RAISE(ABORT, 'private-trigger-detail'); END;
+    `);
+    const url = '/api/sessions/' + sessionId + '/goal/control';
+    for (const action of ['pause', 'stop', 'cancel']) {
+      const denied = await app.inject({ method: 'POST', url, payload: { action, goalId } });
+      assert.equal(denied.statusCode, 500);
+      assert.equal(denied.json().error.code, 'GOAL_STORE_FAILURE');
+      assert.doesNotMatch(denied.body, /private-trigger-detail/u);
+      const failed = await f.service.getGoal({ sessionId });
+      assert.deepEqual(failed.goal, running.goal);
+      assert.equal(failed.driver?.armed, false);
+      assert.equal(failed.driver?.lastAction, 'failed');
+      assert.doesNotMatch(failed.driver?.lastError ?? '', /private-trigger-detail/u);
+    }
+    await waitFor(async () => (await f.db.store.getRun(runId))?.status === 'cancelled');
+    assert.equal(f.provider.requests.length, 1);
+    db.exec('DROP TRIGGER refuse_stop');
+    const retried = await app.inject({ method: 'POST', url, payload: { action: 'cancel', goalId } });
+    assert.equal(retried.statusCode, 200);
+    assert.equal(retried.json().goal.status, 'cancelled');
+    assert.equal(retried.json().driver.lastError, null);
+  } finally { release(); db.close(); await app.close(); await f.close(); }
 });
 
 test('stale controls on a terminal goal cannot cancel its streaming final answer', async () => {

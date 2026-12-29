@@ -78,6 +78,11 @@ goal's final answer while it is still streaming.
 Every explicit pause or stop advances the revision, even on a paused goal.
 This invalidates pending `update_goal` resume approvals and stale resume
 buttons without cancelling an unrelated user turn.
+If SQLite refuses a pause, stop or cancellation, the driver disarms locally
+and requests cancellation of its own pending run. The API returns
+`500 GOAL_STORE_FAILURE` and the driver reports `failed`. Check the run and
+the persisted goal before retrying the control. A failed write cannot
+invalidate a pending approval, so reject stale proposals.
 
 Before calling `submit`, the driver commits a round debit and its request ID
 together in `goals.sqlite`. The reservation increments the goal revision.
