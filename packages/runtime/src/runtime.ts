@@ -184,6 +184,8 @@ export interface CompactInput {
 export interface CompactionHandle {
   readonly compactionId: string;
   readonly sessionId: string;
+  /** A replay never acquires control over a different active compaction. */
+  readonly duplicate?: true;
   readonly done: Promise<CompactionOutcome>;
 }
 
@@ -696,7 +698,7 @@ export class AgentRuntime {
       this.assertOpen();
       const key = requestKey(sessionId, requestId);
       const existing = this.compactionByRequest.get(key);
-      if (existing !== undefined) return existing;
+      if (existing !== undefined) return { ...existing, duplicate: true };
 
       if (this.activeBySession.has(sessionId)) {
         throw new RuntimeError(
@@ -722,6 +724,27 @@ export class AgentRuntime {
       }
 
       const compactionId = this.ids.compactionId();
+      if (this.store.reserveCompaction) {
+        let reservation;
+        try {
+          reservation = await this.store.reserveCompaction({
+            sessionId, requestId, compactionId, at: this.clock.now(),
+          });
+        } catch (error) {
+          if (error instanceof RuntimeError) throw error;
+          throw new RuntimeError('STORE_FAILURE', 'Could not reserve manual compaction.');
+        }
+        if (reservation.kind === 'busy') {
+          throw new RuntimeError('COMPACTION_BUSY', 'Manual compaction has no recorded outcome yet.',
+            { compactionId: reservation.compactionId });
+        }
+        if (reservation.kind === 'existing') {
+          return {
+            sessionId, compactionId: reservation.outcome.compactionId,
+            duplicate: true, done: Promise.resolve(reservation.outcome),
+          };
+        }
+      }
       const abort = new AbortController();
       const deferred = createDeferred<CompactionOutcome>();
       const state: CompactionState = {
@@ -744,6 +767,11 @@ export class AgentRuntime {
       };
       this.compactionByRequest.set(key, handle);
 
+      // close() may have started while the reservation was committing.
+      if (this.closed) {
+        await this.finishCompactionCancelled(state);
+        return handle;
+      }
       void this.executeCompaction(state, snapshot).catch(() => {
         // executeCompaction resolves its completion in all normal paths; this
         // guards only against an unexpected throw after resolution.

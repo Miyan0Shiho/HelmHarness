@@ -353,6 +353,40 @@ describe('manual compaction cancellation', () => {
 });
 
 describe('shutdown admission', () => {
+  it('cancels a manual reservation crossing shutdown before any summary hook or provider call', async () => {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const store = Object.assign(new MemoryStore(), {
+      async reserveCompaction() {
+        entered.resolve();
+        await release.promise;
+        return { kind: 'created' as const };
+      },
+    });
+    store.seed('s', [
+      { role: 'user', content: 'Long notes. '.repeat(900) },
+      { role: 'assistant', content: 'noted', toolCalls: [], reasoning: '', finishReason: 'stop' },
+    ]);
+    const provider = new ScriptedProvider();
+    let hooks = 0;
+    const runtime = createRuntime({
+      store, provider, tools: new ScriptedTools(),
+      config: { compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 0 } },
+      hooks: { async beforeCompact() { hooks++; return { decision: 'allow' }; } },
+    });
+    try {
+      const request = runtime.compact(input);
+      await bounded(entered.promise);
+      const closing = runtime.close();
+      release.resolve();
+      await bounded(closing);
+      expect((await (await request).done).status).toBe('cancelled');
+      expect(store.eventsOfType('compaction.cancelled')).toHaveLength(1);
+      expect(provider.requests).toHaveLength(0);
+      expect(hooks).toBe(0);
+    } finally { release.resolve(); await runtime.close(); }
+  });
+
   it.each(['reserve', 'terminal'] as const)('waits for a %s write and never starts new work after close', async phase => {
     const store = new MemoryStore();
     const provider = new ScriptedProvider();

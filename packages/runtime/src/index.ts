@@ -78,7 +78,9 @@ export {
   toRuntimeError,
 } from './domain/errors.js';
 
-export type { SessionSnapshot, ReserveRunInput, ReserveRunResult, Store } from './ports/store.js';
+export type {
+  SessionSnapshot, ReserveRunInput, ReserveRunResult, ReserveCompactionInput, ReserveCompactionResult, Store,
+} from './ports/store.js';
 export type {
   ToolConcurrencyMode,
   ToolDefinition,
