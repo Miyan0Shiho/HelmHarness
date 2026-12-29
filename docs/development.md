@@ -103,6 +103,8 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 游标只表示已持久化的事件位置。仍在运行时，快照可包含 `partialAssistant`，只保留同一运行最后一条正式消息之后、快照游标以内的正文和推理片段。客户端按 `runId` 恢复显示，继续消费游标后的事件，收到正式消息后替换临时前缀。前缀不写回模型历史。见[套接字测试](../apps/server/tests/http.test.ts)与[浏览器断线复测](../scripts/verification/sse-ui.ts)。
 
+全局事件不回放。若断网期间另一页删除了会话，重连时当前会话最新主快照返回 `404 SESSION_NOT_FOUND` 后，客户端按删除事件处理，关闭旧事件流，清除该会话的审批和草稿，切到列表中的下一项或清空选择。列表缺项、局部接口报错、无明确错误码的 404 和旧请求的迟到响应都不会触发清理。见[会话同步测试](../apps/web/tests/session-sync.test.ts)。
+
 `POST /api/sessions/:id/rewind` 从指定消息边界建立新分支。客户端可附上显示历史时的 `expectedLastSeq`，建立新分支时若游标已过期，返回 `409 CHECKPOINT_HISTORY_CHANGED`。请重新加载并核对范围。文件回退还可附上 `expectedFiles`，见上文恢复点约定。
 
 编辑重发、重新生成与单独分叉时，为每次意图生成新的 `requestId`。响应丢失后先检查分支列表，需要核对原请求时保持相同的源会话、编号和请求体。服务将请求体摘要和分支标识与分支一起写入主库。已确认接纳的请求即使重启或源会话新增消息，也只返回原分支及对应运行的当前状态。省略编号的旧客户端每次调用都会独立建分支。相同编号改动请求体会返回 `409 REWIND_REQUEST_CONFLICT`，分支已删除时返回 `409 REWIND_BRANCH_REMOVED`。源会话删除后清除相关回执。

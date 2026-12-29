@@ -770,6 +770,21 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
 
   const invalidateEvidence = () => set(prev => ({ evidenceRevision: prev.evidenceRevision + 1 }));
 
+  // Only a current primary snapshot can substitute for a missed deletion
+  // event. A missing diagnostic route or a filtered list proves nothing.
+  const missingSession = (error: unknown) =>
+    error instanceof ApiError && error.status === 404 && error.code === 'SESSION_NOT_FOUND';
+
+  const retireSession = (id: string, reloadList = false) => {
+    useUiStore.getState().forgetSession(id);
+    clearWorkspaceEdits(id);
+    if (reloadList || get().sessionsLoading) void get().loadSessions(false);
+    else listRevision++;
+    const remaining = get().sessions.filter(s => s.sessionId !== id);
+    set({ sessions: remaining });
+    if (get().activeSessionId === id) return get().selectSession(remaining[0]?.sessionId ?? null);
+  };
+
   const handleGlobalEvent = (ev: GlobalDomainEvent) => {
     const activeId = get().activeSessionId;
     switch (ev.type) {
@@ -779,17 +794,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         if (activeId) void get().refreshBranches();
         break;
       case 'session.deleted':
-        useUiStore.getState().forgetSession(ev.sessionId);
-        clearWorkspaceEdits(ev.sessionId);
-        if (get().sessionsLoading) void get().loadSessions(false);
-        else listRevision++;
-        set(state => ({
-          sessions: state.sessions.filter(s => s.sessionId !== ev.sessionId),
-        }));
-        if (activeId === ev.sessionId) {
-          const nextId = get().sessions[0]?.sessionId ?? null;
-          void get().selectSession(nextId);
-        }
+        void retireSession(ev.sessionId);
         break;
       case 'question.asked':
         if (ev.sessionId === activeId) {
@@ -1013,6 +1018,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         await extras;
       } catch (err) {
         if (abort.signal.aborted || gen !== loadGeneration) return;
+        if (missingSession(err)) return retireSession(sessionId);
         abort.abort();
         resetObservability();
         requests.clear();
@@ -1060,9 +1066,9 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       }).catch(error => {
         // A missing or forbidden session invalidates the parallel diagnostic
         // read, even if its response arrived first. Keep transient failures local.
-        if (current() && revision === viewRevision && sessionUnavailable(error)) {
-          revokeObservability(error);
-        }
+        if (!current() || revision !== viewRevision) return;
+        if (missingSession(error)) return retireSession(id, true);
+        if (sessionUnavailable(error)) revokeObservability(error);
       });
       await Promise.all([primary, refreshResources(id)]);
     },
@@ -1095,15 +1101,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
 
     async deleteTargetSession(sessionId) {
       await deleteSession(sessionId);
-      useUiStore.getState().forgetSession(sessionId);
-      clearWorkspaceEdits(sessionId);
-      listRevision++;
-      const wasActive = get().activeSessionId === sessionId;
-      const remaining = get().sessions.filter(s => s.sessionId !== sessionId);
-      set({ sessions: remaining });
-      if (wasActive) {
-        await get().selectSession(remaining[0]?.sessionId ?? null);
-      }
+      await retireSession(sessionId);
     },
 
     async sendPrompt(text, options) {
