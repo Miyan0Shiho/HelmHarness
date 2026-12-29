@@ -8,6 +8,7 @@ import type {
 } from '../api/types.ts';
 import type { LiveSubcall, LiveToolEntry } from '../stores/sessions-store.ts';
 import { formatDuration } from './format.ts';
+import { batchReceipts, FILE_READ_TOOLS, FILE_WRITE_TOOLS } from './tool-receipts.ts';
 
 type Receipt = Extract<HistoryMessage, { role: 'tool' }>;
 type Assistant = Extract<HistoryMessage, { role: 'assistant' }>;
@@ -58,6 +59,7 @@ export interface WorkProcessStats {
   readonly toolCallCount: number;
   readonly subcallCount: number;
   readonly errorCount: number;
+  readonly unconfirmedCount: number;
   readonly automationRounds: number;
   readonly summaryLabel: string;
 }
@@ -87,39 +89,21 @@ export interface ConversationTurn {
 }
 
 const READ_TOOLS = new Set([
-  'read_file',
+  ...FILE_READ_TOOLS,
+  'list',
+  'glob',
+  'grep',
   'list_dir',
   'search_files',
   'grep_search',
-  'read_image',
-  'doc_inspect',
-  'doc_read',
-  'lsp_definition',
-  'lsp_references',
-  'lsp_implementation',
-  'lsp_hover',
+  'lsp_workspace_symbols',
+  'list_session_files',
   'memory_read',
   'memory_search',
 ]);
 
-const WRITE_TOOLS = new Set([
-  'write_file',
-  'edit_file',
-  'apply_patch',
-  'doc_generate',
-  'doc_edit',
-  'latex_compile',
-]);
-
-const COMMAND_TOOLS = new Set([
-  'run_shell',
-  'shell',
-  'task_start',
-  'task_wait',
-  'task_read',
-  'task_input',
-  'task_stop',
-]);
+const COMMAND_TOOLS = new Set(['run_shell', 'shell', 'task_start']);
+const PROCESS_TOOLS = new Set(['task_wait', 'task_read', 'task_status', 'task_list', 'task_input', 'task_stop', 'task_resize']);
 
 const WEB_TOOLS = new Set(['web_search', 'web_fetch']);
 
@@ -130,10 +114,12 @@ function computeStats(
   let toolCallCount = 0;
   let subcallCount = 0;
   let errorCount = 0;
+  let unconfirmedCount = 0;
   let automationRounds = 0;
   let readCount = 0;
   let writeCount = 0;
   let commandCount = 0;
+  let processCount = 0;
   let webCount = 0;
   let codeModeCount = 0;
   let otherToolCount = 0;
@@ -151,13 +137,17 @@ function computeStats(
     }
     for (const call of calls) {
       toolCallCount += 1;
-      if (call.status === 'error') errorCount += 1;
       subcallCount += call.subcalls.length;
-      if (call.status !== 'done') continue;
+      if (call.status !== 'done') {
+        if (call.status === 'error') errorCount += 1;
+        else unconfirmedCount += 1;
+        continue;
+      }
 
       if (READ_TOOLS.has(call.name)) readCount += 1;
-      else if (WRITE_TOOLS.has(call.name)) writeCount += 1;
+      else if (FILE_WRITE_TOOLS.has(call.name)) writeCount += 1;
       else if (COMMAND_TOOLS.has(call.name)) commandCount += 1;
+      else if (PROCESS_TOOLS.has(call.name)) processCount += 1;
       else if (WEB_TOOLS.has(call.name) || call.name.startsWith('browser_')) webCount += 1;
       else if (call.name === 'run_code') codeModeCount += 1;
       else otherToolCount += 1;
@@ -169,15 +159,17 @@ function computeStats(
 
   if (automationRounds > 0) parts.push(`历经 ${automationRounds + 1} 轮推进`);
   if (readCount > 0) parts.push(`查阅 ${readCount} 次`);
-  if (writeCount > 0) parts.push(`修改 ${writeCount} 处`);
+  // A successful write can leave identical bytes or touch several files.
+  if (writeCount > 0) parts.push(`写操作成功 ${writeCount} 次`);
   if (commandCount > 0) parts.push(`运行 ${commandCount} 次命令`);
+  if (processCount > 0) parts.push(`进程交互 ${processCount} 次`);
   if (codeModeCount > 0) parts.push(`编排 ${codeModeCount} 次代码`);
   if (webCount > 0) parts.push(`网页操作 ${webCount} 次`);
-  if (otherToolCount > 0 && parts.length < 3) parts.push(`其他操作 ${otherToolCount} 次`);
+  if (otherToolCount > 0) parts.push(`其他操作 ${otherToolCount} 次`);
 
   const headline =
     toolCallCount > 0
-      ? `共 ${toolCallCount} 步操作`
+      ? `工具请求 ${toolCallCount} 项`
       : automationRounds > 0
         ? `已完成 ${automationRounds + 1} 轮持续工作`
         : `已完成 ${pureAssistantSteps} 段中间分析`;
@@ -185,7 +177,7 @@ function computeStats(
   const durationPart = durationMs !== null && durationMs >= 100 ? `用时 ${formatDuration(durationMs)}` : null;
   const detailParts = [
     ...(durationPart ? [durationPart] : []),
-    ...parts.slice(0, 3),
+    ...parts,
   ];
   const summaryLabel = detailParts.length > 0 ? `${headline} · ${detailParts.join(' · ')}` : headline;
 
@@ -194,6 +186,7 @@ function computeStats(
     toolCallCount,
     subcallCount,
     errorCount,
+    unconfirmedCount,
     automationRounds,
     summaryLabel,
   };
@@ -263,8 +256,6 @@ interface RawTurn {
   unknownRun: boolean;
 }
 
-// Receipts belong to the immediately preceding assistant batch. Even a
-// duplicate id rejected by the runtime can leave its own durable receipt.
 function toolsForStep(
   { messages, liveTools }: ConversationInput,
   ids: readonly (string | null)[],
@@ -275,23 +266,18 @@ function toolsForStep(
 ): ToolTimelineNode[] {
   if (!message.toolCalls.length) return [];
   const runId = ids[index] ?? null;
-  const receipts = new Map<string, Receipt[]>();
-  for (let i = index + 1; i < messages.length; i++) {
-    const receipt = messages[i]!;
-    if (receipt.role !== 'tool' || (ids[i] ?? null) !== runId) break;
-    const list = receipts.get(receipt.toolCallId);
-    if (list) list.push(receipt);
-    else receipts.set(receipt.toolCallId, [receipt]);
-  }
-  for (const list of receipts.values()) list.reverse();
-  return message.toolCalls.map(call => {
+  const receipts = batchReceipts(messages, ids, index, message);
+  return message.toolCalls.map((call, slot) => {
     const unique = run?.calls.get(call.id) === 1;
     const trace = unique ? run.tools.get(call.id) : null;
     const entry = Object.hasOwn(liveTools, call.id) ? liveTools[call.id] : undefined;
-    const matching = runId && entry?.runId === runId && entry.toolName === call.name;
+    const matching = runId && entry?.runId === runId && entry.toolCallId === call.id && entry.toolName === call.name;
     if (matching) attachedToolIds.add(call.id);
-    const live = unique && matching ? entry : undefined;
-    const result = receipts.get(call.id)?.pop() ?? live?.message;
+    // tool.finished appends the receipt to messages in the same store update.
+    // A stale live entry alone must never turn a missing receipt into success.
+    const result = receipts[slot];
+    const live = unique && matching && (result ? entry.message === result : entry.status === 'running')
+      ? entry : undefined;
     const elapsed = live && live.startedAt !== null && live.finishedAt !== null
       ? Math.max(0, live.finishedAt - live.startedAt) : null;
     return {
@@ -300,7 +286,7 @@ function toolsForStep(
       input: live?.input,
       // Keep large arguments unparsed until the timeline is expanded.
       argumentsJson: call.argumentsJson,
-      status: result ? (result.isError ? 'error' : 'done') : live?.status ?? 'pending',
+      status: result ? (result.isError ? 'error' : 'done') : live?.status === 'running' ? 'running' : 'pending',
       startedAt: live?.startedAt,
       durationMs: (trace?.toolName === call.name ? trace.durationMs : null) ?? elapsed,
       result,

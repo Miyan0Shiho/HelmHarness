@@ -11,6 +11,7 @@ import {
 import { clsx } from 'clsx';
 import type { ToolContentBlock } from '../../api/types.ts';
 import type { ToolTimelineNode } from '../../lib/turns.ts';
+import { FILE_READ_TOOLS, FILE_WRITE_TOOLS, receiptFilePath, receiptUrl } from '../../lib/tool-receipts.ts';
 import { describeToolCall, formatDuration, formatElapsed, prettyJson } from '../../lib/format.ts';
 import { useElapsedMs } from '../../lib/use-elapsed.ts';
 import { HelmMark, ModalDialog } from '../ui/primitives.tsx';
@@ -80,6 +81,13 @@ function ToolRow({
   const liveElapsedMs = useElapsedMs(node.startedAt ?? null, node.status === 'running');
   const input = toolInput(node);
   const info = describeToolCall(node.name, input);
+  const proposed = node.input === undefined && node.argumentsJson !== undefined;
+  const filePath = receiptFilePath(node.name, node.result);
+  const receiptTarget = filePath ?? receiptUrl(node.name, node.result);
+  const expectsTarget = FILE_READ_TOOLS.has(node.name) || FILE_WRITE_TOOLS.has(node.name)
+    || node.name === 'web_fetch' || node.name === 'browser_navigate';
+  const target = receiptTarget ?? (node.status === 'done' && expectsTarget
+    ? '具体路径或网址未确认' : proposed && info.target ? '原提议 · ' + info.target : info.target);
   const images = node.result?.contentBlocks?.filter(b => b.type === 'image') ?? [];
   const hasSemanticPreview = info.previewKind !== 'none' && info.contentPreview;
 
@@ -103,6 +111,8 @@ function ToolRow({
           type="button"
           onClick={() => setOpen(v => !v)}
           data-tool-row={node.name}
+          data-tool-status={node.status}
+          aria-expanded={open}
           className={clsx(
             'flex-1 min-w-0 flex items-center gap-1.5 py-1 px-1.5 rounded-[6px] text-left text-[13px] cursor-pointer',
             'hover:bg-[var(--hh-bg-hover)] transition-colors duration-[var(--hh-dur-fast)]',
@@ -117,12 +127,18 @@ function ToolRow({
           <span className="font-medium text-[var(--hh-text-primary)] shrink-0">
             {info.verb}
           </span>
-          {info.target && (
-            <span className="font-mono text-[12px] text-[var(--hh-text-secondary)] truncate flex-1 min-w-0">
-              {info.target}
+          {target && (
+            <span title={target} className="font-mono text-[12px] text-[var(--hh-text-secondary)] truncate flex-1 min-w-0">
+              {target}
             </span>
           )}
-          {!info.target && <span className="flex-1" />}
+          {!target && <span className="flex-1" />}
+          {node.status === 'error' && (
+            <span className="text-[11px] text-[var(--hh-err)] shrink-0">未成功</span>
+          )}
+          {node.status === 'pending' && (
+            <span className="text-[11px] text-[var(--hh-text-tertiary)] shrink-0">结果未确认</span>
+          )}
           {images.length > 0 && (
             <span className="inline-flex items-center gap-0.5 text-[11px] text-[var(--hh-text-tertiary)] shrink-0">
               <ImageIcon className="w-3 h-3" />
@@ -140,11 +156,11 @@ function ToolRow({
           ) : null}
         </button>
 
-        {info.filePath && onOpenFile && (
+        {filePath && onOpenFile && (
           <button
             type="button"
-            onClick={() => onOpenFile(info.filePath!)}
-            title={`在工作区打开 ${info.filePath}`}
+            onClick={() => onOpenFile(filePath)}
+            title={`在工作区打开 ${filePath}`}
             className="p-1 rounded-[5px] text-[var(--hh-text-tertiary)] hover:text-[var(--hh-text-primary)] hover:bg-[var(--hh-bg-hover)] cursor-pointer shrink-0"
           >
             <ArrowUpRight className="w-3.5 h-3.5" />
@@ -162,6 +178,11 @@ function ToolRow({
       {/* Semantic Expanded Detail — zero duplicate border-l rail, human-readable first */}
       {open && (
         <div className="mt-1 mb-2.5 ml-1.5 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] overflow-hidden text-[12px] hh-animate-in">
+          {proposed && (
+            <p className="m-0 px-3 py-2 text-[var(--hh-text-secondary)] border-b border-[var(--hh-border)]">
+              以下是模型提议的参数。工具实际执行时可能使用了不同的参数。
+            </p>
+          )}
           {hasSemanticPreview && (
             <div className="border-b border-[var(--hh-border)]">
               <div className="flex items-center justify-between px-3 py-1.5 bg-[var(--hh-code-header)] text-[11px] text-[var(--hh-text-tertiary)]">
@@ -197,7 +218,7 @@ function ToolRow({
           {(!hasSemanticPreview || showRawJson) && (
             <div className={clsx(node.result && 'border-b border-[var(--hh-border)]')}>
               <div className="flex items-center justify-between px-3 py-1.5 bg-[var(--hh-code-header)] text-[11px] text-[var(--hh-text-tertiary)]">
-                <span>参数</span>
+                <span>{proposed ? '提议参数' : '执行参数'}</span>
                 <span className="font-mono">{node.name}</span>
               </div>
               <pre className="m-0 px-3 py-2.5 overflow-x-auto max-h-48 text-[12px] leading-relaxed font-mono text-[var(--hh-text-secondary)] whitespace-pre-wrap break-all">
@@ -292,7 +313,7 @@ export function ToolTimeline({
         >
           <ChevronRight className="w-3 h-3 text-[var(--hh-text-tertiary)]" />
           <Check className="w-3 h-3 text-[var(--hh-text-tertiary)]" strokeWidth={2.2} />
-          <span>已完成 {nodes.length} 项操作</span>
+          <span>工具请求成功 {nodes.length} 项</span>
         </button>
       </div>
     );

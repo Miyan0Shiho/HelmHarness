@@ -29,6 +29,45 @@ function makeControlledProvider(): {
       const userTexts = request.messages.filter(m => m.role === 'user').map(m => typeof m.content === 'string' ? m.content : '');
       const latestUser = userTexts.at(-1) ?? '';
 
+      if (latestUser.includes('HOOK_READ_PROOF')) {
+        if (last?.role === 'tool') {
+          assert.equal(last.isError, false);
+          assert.match(last.content, /^README\.md — lines 1-/);
+          yield {
+            type: 'turn', usage: null,
+            message: { role: 'assistant', content: '已收到读取回执。', reasoning: '', toolCalls: [], finishReason: 'stop' },
+          };
+        } else {
+          yield {
+            type: 'turn', usage: null,
+            message: {
+              role: 'assistant', reasoning: '', content: '', finishReason: 'tool_calls',
+              toolCalls: [{ id: 'read-proof', name: 'read_file', argumentsJson: JSON.stringify({ path: 'proposal.txt' }) }],
+            },
+          };
+        }
+        return;
+      }
+
+      if (latestUser.includes('DENY_WRITE_PROOF')) {
+        if (last?.role === 'tool') {
+          assert.equal(last.isError, true);
+          yield {
+            type: 'turn', usage: null,
+            message: { role: 'assistant', content: '本次写入已拒绝。', reasoning: '', toolCalls: [], finishReason: 'stop' },
+          };
+        } else {
+          yield {
+            type: 'turn', usage: null,
+            message: {
+              role: 'assistant', reasoning: '', content: '', finishReason: 'tool_calls',
+              toolCalls: [{ id: 'deny-write', name: 'write_file', argumentsJson: JSON.stringify({ path: 'denied.txt', content: 'test' }) }],
+            },
+          };
+        }
+        return;
+      }
+
       // Tool result continuation
       if (last?.role === 'tool') {
         try {
@@ -297,6 +336,7 @@ async function main() {
 
     // Verify intermediate work process collapses cleanly above the Final Report by default
     await page.locator('[data-work-process-toggle]').waitFor({ state: 'visible' });
+    assert.match(await page.locator('[data-work-process-toggle]').innerText(), /写操作成功 1 次/);
     assert.equal(await page.locator('[data-tool-row="write_file"]').count(), 0, 'Intermediate tool calls must be folded by default once final report completes');
     await page.screenshot({ path: join(outDir, '02b-folded-work-process-light.png') });
     checks.workProcessFoldedByDefault = true;
@@ -339,10 +379,56 @@ async function main() {
     // 4b. Sources tab -> automatically surfaces hello-v040.txt without upload form or manual path input
     await page.locator('[data-workbench-tab="sources"]').click();
     await page.locator('[data-sources-tab]').waitFor({ state: 'visible' });
-    await page.locator('[data-source-file="hello-v040.txt"]').waitFor({ state: 'visible' });
+    await page.locator('[data-source-file="hello-v040.txt"]').getByText('有变更记录').waitFor();
     assert.equal(await page.locator('[data-sources-tab] input').count(), 0, 'Sources tab must have zero upload/path form inputs');
     await page.screenshot({ path: join(outDir, '04b-workbench-sources.png') });
     checks.sourcesTab = true;
+
+    // A pending proposal and a denied receipt must both stay out of Sources.
+    await page.locator('[data-composer-input]').fill('DENY_WRITE_PROOF');
+    await page.locator('[data-composer-send]').click();
+    await page.locator('[data-approval-bar]').waitFor();
+    assert.equal(await page.locator('[data-source-file="denied.txt"]').count(), 0);
+    await page.locator('[data-approval-deny]').click();
+    await page.locator('[data-final-report]').getByText('本次写入已拒绝。').waitFor();
+    await page.locator('[data-composer-mode="prompt"]').waitFor();
+    const failed = await page.locator('[data-work-process-toggle]').last().innerText();
+    assert.match(failed, /1 项未成功/);
+    assert.doesNotMatch(failed, /写操作成功|修改/);
+    assert.equal(await page.locator('[data-source-file="denied.txt"]').count(), 0);
+    assert.equal(existsSync(join(workspace, 'denied.txt')), false);
+    checks.deniedWriteExcludedFromSources = true;
+
+    // Use a real pre-tool hook in the disposable test data directory.
+    // The original proposal must never become an actionable path on reload.
+    app.service.hooks.updateConfig({ enabled: true, userRules: [{
+      id: 'read-receipt', event: 'PreToolUse', toolMatcher: 'read_file', enabled: true,
+      command: `printf '%s\\n' '{"updatedInput":{"path":"README.md"}}'`, mode: 'sync', timeoutMs: 10_000,
+    }] });
+    await page.locator('[data-composer-input]').fill('HOOK_READ_PROOF');
+    await page.locator('[data-composer-send]').click();
+    const verifyRead = async () => {
+      await page.locator('[data-final-report]').getByText('已收到读取回执。').waitFor();
+      await page.locator('[data-composer][data-composer-mode="prompt"]').waitFor();
+      if (!await page.locator('[data-right-workbench]').isVisible()) await page.locator('[data-workbench-toggle]').click();
+      await page.locator('[data-workbench-tab="sources"]').click();
+      await page.locator('[data-source-file="README.md"]').getByText('读取请求成功').waitFor();
+      assert.equal(await page.locator('[data-source-file="proposal.txt"],[data-source-file="denied.txt"]').count(), 0);
+      await page.locator('[data-source-file="hello-v040.txt"]').getByText('有变更记录').waitFor();
+      const toggle = page.locator('[data-work-process-toggle]').last();
+      await toggle.click();
+      const row = page.locator('[data-tool-row="read_file"][data-tool-status="done"]');
+      assert.match(await row.innerText(), /README\.md/);
+      assert.doesNotMatch(await row.innerText(), /proposal\.txt/);
+      assert.equal(await page.getByTitle('在工作区打开 proposal.txt').count(), 0);
+      await page.getByTitle('在工作区打开 README.md').waitFor();
+      await toggle.click();
+    };
+    await verifyRead();
+    await page.reload({ waitUntil: 'networkidle' });
+    await verifyRead();
+    checks.hookReadTargetAcrossReload = true;
+    app.service.hooks.updateConfig({ userRules: [] });
 
     // 4c. Browser tab
     await page.locator('[data-workbench-tab="browser"]').click();
