@@ -166,6 +166,47 @@ test('the parent may succeed while child denials, failures and missing outcomes 
   }
 });
 
+test('run_code reports caught errors even when only the parent survives, without inventing individual results', () => {
+  const outer = { ...trace('p', 20), toolName: 'run_code', execution: 'returned' as const };
+  const ok = { ...trace('read', 3, 'p'), execution: 'returned' as const };
+  const denied = { ...trace('stop', 4, 'p'), isError: true, execution: 'denied' as const };
+  const view = (children: ToolCallTrace[] | null, counts: unknown = { calls: 2, failedCalls: 1 }, isError = false) => {
+    const receipt = { role: 'tool' as const, toolCallId: 'p', isError, content: 'handled', structuredContent: counts };
+    return groupMessagesIntoTurns({
+      ...defaults, messages: [assistant(call('p', 'run_code')), receipt], messageRunIds: ['r', 'r'],
+      observability: children ? observations(run('r', 30, [outer, ...children])) : null,
+    }).activeTurns[0]!;
+  };
+  for (const details of [null, [], [ok], [denied], [ok, denied]]) {
+    const turn = view(details);
+    assert.equal(turn.stats.subcallCount, 2);
+    assert.equal(turn.stats.errorCount, 1);
+    assert.equal(turn.stats.subcallErrorCount, 1);
+    assert.equal(turn.stats.unconfirmedCount, details?.includes(ok) ? 0 : 1);
+    assert.equal(turn.stats.incompleteChildren, details?.length !== 2);
+    const parent = tools(turn)[0]!;
+    assert.equal(parent.status, 'done');
+    assert.equal(parent.subcalls.length, details?.length ?? 0);
+    assert.deepEqual(parent.reportedSubcalls, { calls: 2, failedCalls: 1 });
+    assert.ok(parent.subcalls.every(child => !child.message && !child.input));
+  }
+  const failure = view(null, { calls: 2, failedCalls: 2 }, true);
+  assert.equal(failure.stats.subcallErrorCount, 2);
+  assert.equal(failure.stats.errorCount, 3);
+  assert.equal(failure.stats.incompleteChildren, true);
+  assert.equal(view(null, { calls: 0, failedCalls: 0 }).stats.incompleteChildren, false);
+  // Never overwrite a recorded denial, or turn contradictory counts into new results.
+  for (const malformed of [
+    { calls: 1, failedCalls: 0 }, { calls: '2', failedCalls: 1 }, { calls: -2, failedCalls: 0 },
+    { calls: 1, failedCalls: 2 }, { calls: 2, failedCalls: 0.5 }, { calls: 2 }, { calls: 2, failedCalls: -1 },
+  ]) {
+    const turn = view([denied], malformed);
+    assert.equal(turn.stats.incompleteChildren, true);
+    assert.equal(turn.stats.subcallCount, 1);
+    assert.equal(turn.stats.errorCount, 1);
+  }
+});
+
 test('mid-run reconnection preserves journal order without copying observed children ahead of the parent receipt', () => {
   const parent = { ...trace('outer', 60), toolName: 'run_code', execution: 'returned' as const };
   const observationsOfChildren = [

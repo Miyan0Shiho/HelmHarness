@@ -281,7 +281,8 @@ function ToolRow({
       {/* Nested Code Mode Subcalls */}
       {node.incompleteChildren && (
         <p className="m-0 pl-2 text-[11px] text-[var(--hh-text-secondary)]">
-          编排工具已返回，但没有足够的记录核对子调用。
+          {node.reportedSubcalls && <>编排回执记录 {node.reportedSubcalls.calls} 项子调用请求，其中 {node.reportedSubcalls.failedCalls} 项报错。</>}
+          子调用明细不全或与回执不符，无法逐项核对。
         </p>
       )}
       {node.subcalls.length > 0 && (
