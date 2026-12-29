@@ -341,6 +341,77 @@ describe('per-attempt trace contract', () => {
     } finally { await runtime.close(); }
   });
 
+  it.each(['recorded', 'disconnect', 'lost-ack', 'preflight'])(
+    'preserves the automatic summary outcome across failure journal and replay (%s)', async mode => {
+      const local = mode === 'preflight';
+      const transport = vi.fn(async () => { throw new TypeError('PRIVATE-TRANSPORT'); });
+      const provider = fake(transport, local ? { maxRequestBytes: 1 } : {});
+      const cap = capture();
+      const store = new MemoryStore();
+      store.seed('s', [
+        { role: 'user', content: 'old '.repeat(740) },
+        { role: 'assistant', content: 'prior', reasoning: '', toolCalls: [], finishReason: 'stop' },
+      ]);
+      const append = store.appendEvent.bind(store);
+      let writes = 0;
+      store.appendEvent = async event => {
+        if (event.type !== 'compaction.failed') return append(event);
+        writes++;
+        if (mode === 'recorded') return append(event);
+        if (mode === 'lost-ack') await append(event);
+        throw new Error('PRIVATE-DATABASE');
+      };
+      const open = () => createRuntime({
+        store, provider, tools: new ScriptedTools(), diagnostics: cap.port,
+        config: {
+          model: 'fake', maxProviderRetries: 2, systemPrompt: 'answer',
+          contextWindowTokens: 512, reservedOutputTokens: 64, contextSafetyMarginTokens: 16,
+          compaction: { minPrefixTokens: 1, targetRecentTokens: 0, minRecentMessages: 0, summaryInstructions: 'summarize' },
+        },
+      });
+      const input = { sessionId: 's', requestId: 'r', text: 'continue' };
+      const runtime = open();
+      const result = await runtime.submit(input).then(handle => handle.done).finally(() => runtime.close());
+      const [start] = store.eventsOfType('compaction.started');
+      expect(start?.trigger).toBe('auto_budget');
+      expect(result).toMatchObject({
+        status: 'failed',
+        error: {
+          code: mode === 'recorded' ? 'CONTEXT_BUDGET_EXCEEDED' : 'STORE_FAILURE',
+          details: {
+            compactionId: start!.compactionId, summaryCode: local ? 'provider_bad_request' : 'provider_network',
+          },
+        },
+      });
+      expect(result.error?.details?.['providerOutcome']).toBe(local ? undefined : 'unknown');
+      if (local) expect(result.error?.message).not.toMatch(/费用|手动重试/);
+      else expect(result.error?.message).toMatch(/核对.*手动/);
+      expect(JSON.stringify([store.events, cap.rows])).not.toContain('PRIVATE-');
+      const events = store.events.map(row => row.event.type);
+      expect(events.slice(events.indexOf('compaction.started'))).toEqual([
+        'compaction.started',
+        ...(mode === 'recorded' || mode === 'lost-ack' ? ['compaction.failed'] : []),
+        'run.status',
+      ]);
+      expect(store.events.at(-1)?.event).toMatchObject({ status: 'failed', error: result.error });
+      expect(store.eventsOfType('provider.retrying')).toHaveLength(0);
+      expect(store.eventsOfType('message.assistant')).toHaveLength(0);
+      expect(store.checkpointOf('s')).toBeNull();
+
+      const count = store.events.length;
+      const restarted = open();
+      try {
+        const replay = await restarted.submit(input);
+        expect(replay.duplicate).toBe(true);
+        expect(await replay.done).toMatchObject({ runId: result.runId, status: 'failed', error: result.error });
+        expect(store.events).toHaveLength(count);
+      } finally { await restarted.close(); }
+      expect(writes).toBe(1);
+      expect(cap.select('provider.attempted').map(row => row.scope.purpose)).toEqual(['summary']);
+      expect(transport).toHaveBeenCalledTimes(local ? 0 : 1);
+    },
+  );
+
   it('keeps explicit retry opt-in for an actual rate-limit rejection', async () => {
     let attempts = 0;
     const provider = fake(async () => ++attempts === 1
