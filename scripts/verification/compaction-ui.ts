@@ -115,14 +115,17 @@ try {
       const before = await view();
       // Deliver the SSE failure before the POST acknowledgement, deterministically.
       const banner = page.locator('[data-compaction-banner="failed"]');
-      await page.route(origin + '/api/sessions/*/compact', async route => {
+      const sessionUrl = origin + '/api/sessions/' + encodeURIComponent(session.sessionId);
+      const compactUrl = sessionUrl + '/compact';
+      await page.route(compactUrl, async route => {
         const response = await route.fetch();
         await banner.waitFor();
         await route.fulfill({ response });
-      });
-      const confirmation = page.waitForResponse(res => res.url().endsWith('/compact') && res.request().method() === 'POST');
+      }, { times: 1 });
+      const confirmation = page.waitForResponse(compactUrl);
       await page.locator('[data-composer-compact]').click();
-      await (await confirmation).finished();
+      const original = await confirmation;
+      await original.finished();
       await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
       assert.equal(await page.locator('[data-compaction-banner]').getAttribute('data-compaction-banner'), 'failed');
       assert.equal(await page.locator('[data-composer-compact]').isEnabled(), true);
@@ -130,6 +133,25 @@ try {
       const after = await view();
       assert.deepEqual(after.checkpoint, first.checkpoint);
       assert.deepEqual(after.messages, before.messages);
+
+      // Replay the same request through the real server and return that
+      // acknowledgement while the browser has no newer SSE record to save it.
+      const body = original.request().postData();
+      const { compactionId } = await original.json() as { compactionId: string };
+      assert.ok(body && compactionId);
+      await page.route(compactUrl, route => route.continue({ postData: body }), { times: 1 });
+      const [replayed, refreshed] = await Promise.all([
+        page.waitForResponse(compactUrl), page.waitForResponse(sessionUrl),
+        page.locator('[data-composer-compact]').click(),
+      ]);
+      assert.deepEqual(await replayed.json(), { compactionId, duplicate: true });
+      await refreshed.finished();
+      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      assert.equal((await view()).lastSeq, after.lastSeq);
+      assert.equal((await view()).activity.kind, 'idle');
+      assert.equal(await page.locator('[data-composer-compact]').isEnabled(), true);
+      assert.equal(await page.locator('[data-composer-stop]').count(), 0);
+      assert.ok(await banner.isVisible());
       await send('只给出之前交接的编号。', ticket);
       assert.equal(summaries, 2);
       assert.equal(turns, 4);
@@ -157,7 +179,7 @@ try {
       assert.equal(external, 0);
       console.log(JSON.stringify({ mode: 'controlled_browser', status: 'passed', chrome: browser.version(),
         reads, summaries, turns, originalHistory: after.messages.length, covered: first.checkpoint.cutIndex,
-        preservedAfterFailure: true, failedBeforeAcknowledgement: true, continuedFromSummary: true,
+        preservedAfterFailure: true, failedBeforeAcknowledgement: true, duplicateStayedIdle: true, continuedFromSummary: true,
         incompleteRuns: failed.length, warningsAfterReload: await limited.count(),
         errors, external, realModelCalls: 0 }));
     } finally { await browser.close(); }
