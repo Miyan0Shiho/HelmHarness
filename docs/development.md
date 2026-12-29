@@ -201,6 +201,8 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 `GET /api/sessions/:id/goal` 读取当前目标，无未完成目标时可返回最近的终态记录。读取不会启动执行。`POST /api/sessions/:id/goal/control` 接受 `goalId` 和动作 `action`。暂停、停止和取消分别使用 `pause`、`stop`、`cancel`。恢复用 `resume`，调整轮数上限用 `budget` 和 `maxRounds`。这两项都要携带界面上已核对的 `expectedRevision`。恢复未完成目标时缺少版本或版本过期返回 `409 GOAL_REVISION_CONFLICT`。请刷新后重新核对目标、进度和阻塞原因，避免自动套用新版本重试。已取消与已完成的目标不能恢复或修改预算，服务返回 `409 GOAL_TRANSITION_INVALID`。详见[目标生命周期](../apps/server/src/goals/README.md)。
 
+`POST /api/sessions/:id/cancel` 停止当前会话活动。传入 `target` 指定界面显示的运行或手动压缩，编号已过期时返回 `409 SESSION_ACTIVITY_CHANGED`，不会暂停新目标。旧客户端省略 `target` 时，服务只取消首次取得会话锁时的活动。若暂停目标写入失败，服务仍会尝试停止该活动，等待取消结果后返回 `500 GOAL_STORE_FAILURE`。请分别刷新会话活动与目标记录，核对状态后再操作。可运行 `node --test apps/server/tests/cancel-target.test.ts` 在临时库复验。
+
 ### 升级与请求恢复
 
 升级前关闭服务，备份整个数据目录和另行保管的工作区。首次打开 v1、v2 的 `goals.sqlite` 时会在事务中升至 v3，保留已有目标和计数。若需退回旧程序，先停服，保留现状副本，再恢复升级前同一时点的完整备份。旧备份不含升级后的新消息、审批和目标进度。程序版本回滚不会撤销工具对工作区或外部系统的影响。

@@ -1373,48 +1373,37 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       return { session: record.review, run: result.run };
     },
     async cancel({ sessionId, runId, target }) {
-      const expectedRunId = target?.kind === 'run' ? target.runId : runId;
-      if (runId === undefined) {
-        // Check the rendered activity before pausing a goal. The driver disarms
-        // synchronously, then re-enters cancel(runId) through the same lock.
-        // Return its promise inside an object so the lock is released first.
-        const { stopping } = await locked(sessionId, async () => {
-          await session(sessionId);
-          if (target) {
-            const run = target.kind === 'run' ? await store.getRun(target.runId) : null;
-            const matches = target.kind === 'run'
-              ? run !== null && run.sessionId === sessionId && !isTerminalStatus(run.status)
-              : entries.get(sessionId)?.compaction?.compactionId === target.compactionId;
-            if (!matches) {
-              throw new ServiceFailure('SESSION_ACTIVITY_CHANGED', '目标已结束或更换，请核对当前任务后再停止。', 409);
-            }
-          }
-          const goal = goals.getOpen(sessionId);
-          return { stopping: goal === null ? null : goalDriver.stop({ sessionId, goalId: goal.goalId }) };
-        });
-        await stopping;
-      }
-      await locked(sessionId, async () => {
-        await session(sessionId);
+      const { stopping } = await locked(sessionId, async () => {
+        // Take one snapshot, including for legacy requests with no target. A
+        // second lookup after stopping a goal could select someone else's run.
+        const { activeRun } = statusFor(sessionId);
         const entry = entries.get(sessionId);
-        // Activity may have changed again while the driver stopped its own
-        // continuation. Never fall through from a finished compaction to a run.
-        if (target?.kind === 'compaction') {
-          if (entry?.compaction?.compactionId === target.compactionId) {
-            await entry.runtime.cancelCompaction(target.compactionId);
+        const compaction = entry?.compaction;
+        if ((target?.kind === 'run' && activeRun?.runId !== target.runId)
+          || (target?.kind === 'compaction' && compaction?.compactionId !== target.compactionId)) {
+          throw new ServiceFailure('SESSION_ACTIVITY_CHANGED', '目标已结束或更换，请核对当前任务后再停止。', 409);
+        }
+        async function stopGoal() {
+          if (runId !== undefined) return; // Driver callback for its own run.
+          const goal = goals.getOpen(sessionId);
+          if (goal !== null) await goalDriver.stop({ sessionId, goalId: goal.goalId });
+        }
+        async function stopActivity() {
+          if (runId !== undefined && activeRun?.runId !== runId) return;
+          if (target?.kind !== 'compaction' && activeRun !== null) {
+            if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'Run needs recovery after restart.', 409);
+            await entry.runtime.cancel(activeRun.runId);
+          } else if (entry && compaction) {
+            await entry.runtime.cancelCompaction(compaction.compactionId);
           }
-          return;
         }
-        if (expectedRunId === undefined && entry?.compaction != null) {
-          await entry.runtime.cancelCompaction(entry.compaction.compactionId);
-          return;
-        }
-        const run = expectedRunId === undefined
-          ? statusFor(sessionId).activeRun : await store.getRun(expectedRunId);
-        if (run === null || run.sessionId !== sessionId || isTerminalStatus(run.status)) return;
-        if (entry === undefined) throw new ServiceFailure('RUN_NOT_OWNED', 'Run needs recovery after restart.', 409);
-        await entry.runtime.cancel(run.runId);
+        // Disarm first and request cancellation even on a goal write failure.
+        // The driver may re-enter this lock, so only wait after releasing it.
+        return { stopping: Promise.allSettled([stopGoal(), stopActivity()]) };
       });
+      for (const result of await stopping) {
+        if (result.status === 'rejected') throw result.reason;
+      }
     },
     async approve({ approvalId, ...raw }) {
       ensureOpen();
