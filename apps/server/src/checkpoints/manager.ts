@@ -484,8 +484,8 @@ export class CheckpointManager implements CheckpointManagementApi {
   }
 
   /** Do not read any checkpoint blobs or other workspace files for a single source check. */
-  hasFileChanges(sessionId: string, path: string): boolean {
-    return this.#store.hasFileChanges(sessionId, path);
+  hasFileChanges(path: string, inWorkspace: (id: string) => boolean): boolean {
+    return this.#store.hasFileChanges(path, inWorkspace);
   }
 
   listCheckpoints(sessionId: string, cwd: string): StageCheckpointView[] {

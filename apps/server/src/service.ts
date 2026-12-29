@@ -4,7 +4,7 @@ import { isNativeError } from 'node:util/types';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   ApprovalResolutionBodySchema, DEEPSEEK_MODELS, EvidenceMutationSchema, UpdateSessionPermissionBodySchema,
-  findDeepSeekModelSpec, getApprovalRuleScope, type TraceBundle, type TraceQuery,
+  findDeepSeekModelSpec, getApprovalRuleScope, type EvidenceMutation, type TraceBundle, type TraceQuery,
 } from '@helmharness/contracts';
 import {
   TOOL_CONTENT_LIMITS, createDeepSeekProvider, createRuntime, isTerminalStatus, isToolImageMediaType,
@@ -534,11 +534,26 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       reason: options.demo ? 'demo' : managed ? 'host' : !options.localEvidence ? 'unauthenticated' : null,
       protectedPaths: [...serviceProtectedPaths, ...(options.executionPolicy?.protectedPaths ?? [])],
       canRead: path => canReuseEvidence(id, path),
-      wasEdited: path => checkpoints.hasFileChanges(id, path)
-        || files.listArtifacts(id).some(item => item.workspaceRelPath?.toLowerCase() === path.toLowerCase()),
+      wasEdited: path => checkpoints.hasFileChanges(path, owner => owner === id || store.sessionUsesWorkspace(owner, record.cwd))
+        || files.hasWorkspaceArtifact(resolve(record.cwd, path)),
     });
     localSources.set(id, state);
     return state;
+  }
+
+  function sessionEvidence(id: string, change?: EvidenceMutation) {
+    return locked(id, async () => {
+      const state = sourceGrants(statusFor(id).session);
+      const granting = change?.action === 'grant';
+      // Validate history before changing any grant. Without history, still
+      // list and revoke existing permissions, but never attest to a receipt.
+      const snapshot = state.active || granting ? await store.loadSession(id).catch(error => {
+        if (granting) throw error;
+        return null;
+      }) : null;
+      if (change) state.mutate(change, statusFor(id).activeRun !== null || entries.get(id)?.compaction != null);
+      return state.view(snapshot?.messages ?? []);
+    });
   }
 
   async function runtimeFor(id: string): Promise<RuntimeEntry> {
@@ -755,7 +770,7 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
     settings: () => settings.view(),
     updateSettings(input) {
       ensureOpen();
-      const previous = settings.view().provider.baseUrl;
+      const previous = localSources.size ? settings.view().provider.baseUrl : undefined;
       const next = settings.update(input);
       if (next.provider.baseUrl !== previous) for (const state of localSources.values()) state.invalidate();
       revision += 1;
@@ -960,26 +975,8 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ensureOpen();
       return session(sessionId);
     },
-    async getEvidence({ sessionId }) {
-      return locked(sessionId, async () => {
-        const state = sourceGrants(statusFor(sessionId).session);
-        return state.view(state.active ? (await store.loadSession(sessionId)).messages : []);
-      });
-    },
-    async updateEvidence({ sessionId, change }) {
-      return locked(sessionId, async () => {
-        const input = EvidenceMutationSchema.parse(change);
-        const state = sourceGrants(statusFor(sessionId).session);
-        // Finish fallible reads before granting. If history is unreadable,
-        // revocation still works and other receipts cannot be marked ready.
-        const snapshot = state.active ? await store.loadSession(sessionId).catch(error => {
-          if (input.action === 'grant') throw error;
-          return null;
-        }) : null;
-        state.mutate(input, statusFor(sessionId).activeRun !== null || entries.get(sessionId)?.compaction != null);
-        return state.view(snapshot?.messages ?? []);
-      });
-    },
+    getEvidence: ({ sessionId }) => sessionEvidence(sessionId),
+    updateEvidence: ({ sessionId, change }) => sessionEvidence(sessionId, EvidenceMutationSchema.parse(change)),
     async getSession({ sessionId }): Promise<SessionView> {
       ensureOpen();
       const projection = store.sessionProjection(sessionId);

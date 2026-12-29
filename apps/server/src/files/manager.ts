@@ -603,6 +603,10 @@ export class FileArtifactManager implements FileArtifactManagementApi {
     return { result, artifact };
   }
 
+  hasWorkspaceArtifact(absolutePath: string): boolean {
+    return this.#store.hasWorkspaceArtifact(absolutePath);
+  }
+
   listArtifacts(sessionId: string): SessionArtifactRecord[] {
     return this.#store.listArtifacts(sessionId);
   }

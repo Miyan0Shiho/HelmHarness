@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type { EvidenceMutation, EvidenceView } from '@helmharness/contracts';
 import { ReadIndex, type Provider, type ProviderRequest } from '@helmharness/runtime';
 import { createApplication } from '../src/application.ts';
+import { SqliteStore } from '../src/storage/index.ts';
 
 const webRoot = fileURLToPath(new URL('../../web', import.meta.url));
 const digest = (body: string) => createHash('sha256').update(body).digest('hex');
@@ -53,7 +54,10 @@ async function fixture(t: TestContext, mode: 'local' | 'demo' | 'host' | 'unauth
     ...(mode === 'unauthenticated' ? {} : { authToken: 'local-test' }),
     ...(mode === 'host' ? { readEvidence: { index: new ReadIndex(sessionId), authorize: () => false } } : {}),
   });
-  let app = await open();
+  let app = await open().catch(error => {
+    rmSync(directory, { recursive: true, force: true });
+    throw error;
+  });
   t.after(async () => {
     await app.close();
     rmSync(directory, { recursive: true, force: true });
@@ -185,6 +189,169 @@ test('the actual dispatch rechecks the source before the user refreshes the list
   absent(await f.run('Verify J83.', [{ path: lookup }, null]));
   rmSync(join(f.workspace, source));
   assert.equal((await f.change(mutation(view, 'revoke'))).sources.length, 1);
+});
+
+test('only one authenticated confirmation of the reviewed version can win, even across windows', async t => {
+  const f = await fixture(t);
+  const empty = await f.list();
+  const grant = mutation(empty);
+  await f.request('/evidence', grant, 401, sessionId, { authorization: '' });
+  await f.request('/evidence', grant, 403, sessionId, { origin: 'https://different.invalid' });
+  await f.request('/evidence', { ...grant, authorize: true }, 400);
+  await f.request('/evidence', { ...grant, expectedVersion: digest('other version') }, 409);
+  assert.deepEqual(await f.list(), empty);
+  const attempts = await Promise.allSettled([grant, { ...grant, path: lookup, expectedVersion: digest(query) }]
+    .map(change => f.service.updateEvidence({ sessionId, change })));
+  assert.equal(attempts.filter(a => a.status === 'fulfilled').length, 1);
+  const failure = attempts.find(a => a.status === 'rejected');
+  assert.equal(failure?.reason.code, 'EVIDENCE_CONFLICT');
+  const approved = await f.list();
+  assert.equal(approved.sources.length, 1);
+  const selected = approved.sources[0]!;
+  await f.request('/evidence', {
+    action: 'revoke', path: selected.path, expectedRevision: approved.revision, expectedVersion: digest('old'),
+  }, 409);
+  assert.deepEqual(await f.list(), approved);
+  assert.equal(f.calls.length, 0);
+});
+
+test('an in-flight request cannot block revocation or restore the source on the next provider step', async t => {
+  const f = await fixture(t);
+  await f.grant(source);
+  await f.grant(lookup);
+  await f.run('Read.', [{ path: source }, null]);
+  await f.run(null, [null]);
+  let signal!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { signal = resolve; });
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  const pending = f.run('Verify J83.', [{ path: lookup, wait: () => {
+    signal();
+    return paused;
+  } }, null]);
+  try {
+    await Promise.race([started, pending.then(() => assert.fail('Did not reach the paused request.'))]);
+    const current = await f.list();
+    const refusal = await f.request<{ error: { code: string } }>('/evidence', {
+      ...mutation(current), path: 'unrelated.txt',
+    }, 409);
+    assert.equal(refusal.error.code, 'SESSION_BUSY');
+    const result = await f.change(mutation(current, 'revoke'));
+    assert.equal(result.sources.length, 1);
+  } finally { release(); }
+  const steps = await pending;
+  assert.ok(steps[0]!.includes(source), 'the earlier request had already been dispatched');
+  absent(steps.slice(1));
+});
+
+test('permission denial and a change of provider both invalidate historical recovery', async t => {
+  const f = await fixture(t);
+  await f.grant(source);
+  await f.grant(lookup);
+  await f.run('Read.', [{ path: source }, null]);
+  await f.run(null, [null]);
+  await f.service.updatePermissions({ sessionId, addRule: {
+    effect: 'deny', scope: 'session', tool: 'read_file', pattern: source,
+  } });
+  absent(await f.run('Verify J83.', [{ path: lookup }, null]));
+  const partial = await f.list();
+  assert.deepEqual(partial.sources.map(s => s.status), ['stale', 'ready']);
+  await f.change(mutation(partial, 'revoke'));
+  const single = await f.list();
+  await f.request('/evidence', mutation(single), 403);
+  f.service.updateSettings({ provider: { baseUrl: 'https://different.invalid/v1' } });
+  const after = await f.list();
+  assert.notEqual(after.revision, single.revision);
+  assert.equal(after.sources[0]!.status, 'stale');
+  await f.request('/evidence', mutation(single), 409);
+});
+
+test('file custody and complete UTF-8 requirements also apply to direct API callers', async t => {
+  const f = await fixture(t);
+  const grant = mutation(await f.list());
+  const invalid = new Map<string, string | Buffer>([
+    ['.env', original], ['secret.txt', original], ['NUL.txt', original], ['empty.txt', ''],
+    ['raw.txt', Buffer.from([0xc3, 0x28])], ['binary.txt', 'x\0y'],
+    ['huge.txt', 'x'.repeat(65537)], ['clipped.txt', 'x\n'.repeat(2000)],
+  ]);
+  for (const [name, content] of invalid) {
+    if (name !== 'NUL.txt') writeFileSync(join(f.workspace, name), content);
+  }
+  mkdirSync(join(f.workspace, 'dir'));
+  writeFileSync(join(f.workspace, 'dir', source), original);
+  symlinkSync(join(f.workspace, 'dir'), join(f.workspace, 'alias'), 'junction');
+  linkSync(join(f.workspace, source), join(f.workspace, 'hardlink.txt'));
+  for (const path of [...invalid.keys(), 'alias/' + source, 'hardlink.txt', source, '../outside', 'C:/file', 'dir\\original.tsv']) {
+    const expectedVersion = createHash('sha256').update(invalid.get(path) ?? original).digest('hex');
+    const denial = await f.request<{ error: { code: string } }>('/evidence', { ...grant, path, expectedVersion }, 403);
+    assert.equal(denial.error.code, 'EVIDENCE_DENIED');
+    assert.ok(!JSON.stringify(denial).includes(path));
+  }
+  assert.deepEqual((await f.list()).sources, []);
+  assert.equal(f.calls.length, 0);
+});
+
+test('forking or opening a sibling cannot promote a known workspace product to an original', async t => {
+  const f = await fixture(t);
+  await f.service.updatePermissions({ sessionId, mode: 'auto-edit' });
+  const path = 'draft.txt';
+  await f.run('Write a draft.', [{ path, content: original }, null]);
+  assert.equal(readFileSync(join(f.workspace, path), 'utf8'), original);
+  await f.service.files.registerArtifact({ sessionId, cwd: f.workspace, path: source, renderPreview: false });
+  const { sessionId: branch } = await f.request<{ sessionId: string }>('/fork', {});
+  const { sessionId: sibling } = await f.service.createSession({});
+  for (const id of [sessionId, branch, sibling]) {
+    for (const candidate of [path, source]) {
+      const denied = await f.request<{ error: { code: string } }>('/evidence',
+        { ...mutation(await f.list(id)), path: candidate }, 403, id);
+      assert.equal(denied.error.code, 'EVIDENCE_DENIED');
+      assert.ok(!JSON.stringify(denied).includes(sessionId));
+    }
+    assert.deepEqual((await f.list(id)).sources, []);
+  }
+  const other = join(f.workspace, 'other');
+  mkdirSync(other);
+  for (const candidate of [path, source]) writeFileSync(join(other, candidate), original);
+  const independent = await f.service.createSession({ cwd: other });
+  await f.grant(path, independent.sessionId);
+  assert.equal((await f.grant(source, independent.sessionId)).sources.length, 2);
+});
+
+test('a full eighth file cannot exhaust the index, and a smaller eighth file is accepted', async t => {
+  const f = await fixture(t);
+  const large = 'x'.repeat(65536);
+  for (let i = 0; i < 7; i++) {
+    const path = 'sample' + i + '.txt';
+    writeFileSync(join(f.workspace, path), large);
+    await f.grant(path);
+  }
+  const before = await f.list();
+  writeFileSync(join(f.workspace, 'last.txt'), large);
+  const refusal = await f.request<{ error: { code: string } }>('/evidence', {
+    ...mutation(before), path: 'last.txt', expectedVersion: digest(large),
+  }, 409);
+  assert.equal(refusal.error.code, 'EVIDENCE_LIMIT');
+  assert.deepEqual(before, await f.list());
+  const small = await f.grant(source);
+  assert.equal(small.sources.length, 8);
+  await f.request('/evidence', { ...mutation(small), path: lookup, expectedVersion: digest(query) }, 409);
+});
+
+test('history failure cannot hide a revocable grant, certify a read or half-commit another grant', async t => {
+  const f = await fixture(t);
+  await f.grant(source);
+  await f.run('Read.', [{ path: source }, null]);
+  const ready = await f.list();
+  assert.equal(ready.sources[0]!.status, 'ready');
+  const broken = t.mock.method(SqliteStore.prototype, 'loadSession', async () => { throw new Error('unavailable'); });
+  try {
+    const waiting = await f.list();
+    assert.equal(waiting.sources[0]!.status, 'waiting');
+    await f.request('/evidence', { ...mutation(waiting), path: lookup, expectedVersion: digest(query) }, 500);
+    assert.deepEqual(await f.list(), waiting);
+    assert.deepEqual((await f.change(mutation(waiting, 'revoke'))).sources, []);
+    await f.request('/evidence', mutation(await f.list()), 500);
+  } finally { broken.mock.restore(); }
+  assert.deepEqual((await f.list()).sources, []);
 });
 
 for (const mode of ['host', 'demo', 'unauthenticated'] as const) {
