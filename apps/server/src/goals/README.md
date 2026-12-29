@@ -75,6 +75,9 @@ restart. A different session receives `GOAL_NOT_FOUND`. Completed and
 cancelled goals reject resume, pause, stop and cancel with
 `GOAL_TRANSITION_INVALID`. Stale goal controls cannot interrupt a completed
 goal's final answer while it is still streaming.
+Every explicit pause or stop advances the revision, even on a paused goal.
+This invalidates pending `update_goal` resume approvals and stale resume
+buttons without cancelling an unrelated user turn.
 
 Before calling `submit`, the driver commits a round debit and its request ID
 together in `goals.sqlite`. The reservation increments the goal revision.

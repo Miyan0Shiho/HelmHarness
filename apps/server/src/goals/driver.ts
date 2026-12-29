@@ -500,7 +500,8 @@ export class GoalDriver {
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const goal = attempt === 0 ? current : this.#requireOpenGoal(ref);
-      if (goal.status === 'paused') break;
+      // A fresh pause or stop supersedes any pending resume approval, even
+      // when the durable status is already paused. Advance its revision.
       try {
         this.#store.update({
           sessionId: ref.sessionId, goalId: ref.goalId, expectedRevision: goal.revision,

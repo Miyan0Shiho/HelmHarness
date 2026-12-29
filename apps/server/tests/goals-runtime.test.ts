@@ -20,6 +20,7 @@ import { createCompositeTools, createLocalTools } from '../src/tools/index.ts';
 import {
   GoalDriver,
   GoalStore,
+  type GoalRecord,
   createDriverGoalControl,
   createGoalTools,
   createServiceGoalHost,
@@ -104,6 +105,51 @@ async function fixture(providerOverride?: Provider) {
     },
   };
 }
+
+async function proposeResume(f: Awaited<ReturnType<typeof fixture>>, goal: GoalRecord) {
+  const { sessionId, goalId, revision } = goal;
+  const resultIndex = f.provider.requests.length + 1;
+  f.provider.steps.push(toolResponse('', [{
+    id: 'propose-resume', name: 'update_goal',
+    argumentsJson: JSON.stringify({ goalId, expectedRevision: revision, action: 'resume' }),
+  }]), response('Reviewed the result.'), response('Unexpected autonomous round.'));
+  await f.service.submit({ sessionId, requestId: 'ask-resume', text: 'Propose resuming this goal.' });
+  await waitFor(async () => (await f.service.getSession({ sessionId })).approvals.length === 1);
+  const [approval] = (await f.service.getSession({ sessionId })).approvals;
+  assert.ok(approval);
+  assert.equal(approval.toolName, 'update_goal');
+  return async () => {
+    await f.service.approve({ approvalId: approval.approvalId, decision: 'approve' });
+    await waitFor(async () => (await f.service.getSession({ sessionId })).activity.kind === 'idle');
+    const result = f.provider.requests[resultIndex]?.messages.findLast(message =>
+      message.role === 'tool' && message.toolCallId === 'propose-resume');
+    assert.ok(result?.role === 'tool');
+    return JSON.parse(result.content) as {
+      goal?: GoalRecord; continuation?: { armed: boolean; detail?: string }; error?: { code: string };
+    };
+  };
+}
+
+test('stopping an already paused goal invalidates an outstanding resume approval', async () => {
+  const f = await fixture();
+  try {
+    const { sessionId } = await f.service.createSession({});
+    const { goal } = await f.service.createGoal({ sessionId, objective: 'Stay paused', maxRounds: 1 });
+    assert.ok(goal);
+    const ref = { sessionId, goalId: goal.goalId };
+    const { goal: paused } = await f.service.controlGoal({ ...ref, action: 'pause' });
+    assert.ok(paused);
+    const approve = await proposeResume(f, paused);
+    const stopped = await f.service.controlGoal({ ...ref, action: 'stop' });
+    const result = await approve();
+    assert.equal(result.error?.code, 'GOAL_REVISION_CONFLICT');
+    assert.equal(stopped.goal?.revision, paused.revision + 1);
+    assert.equal(stopped.goal?.status, 'paused');
+    assert.equal(stopped.driver?.lastAction, 'stopped');
+    assert.deepEqual(await f.service.getGoal({ sessionId }), stopped);
+    assert.equal(f.provider.requests.length, 2);
+  } finally { await f.close(); }
+});
 
 test('stale controls on a terminal goal cannot cancel its streaming final answer', async () => {
   const f = await fixture();
