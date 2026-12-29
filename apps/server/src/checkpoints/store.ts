@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { writeAtomicFile } from '../atomic-file.ts';
@@ -54,6 +54,7 @@ export class CheckpointStore {
         before_mode INTEGER,
         after_exists INTEGER NOT NULL,
         after_sha256 TEXT,
+        external_base INTEGER NOT NULL DEFAULT 0,
         diff_preview TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
         UNIQUE(checkpoint_id, rel_path)
@@ -80,6 +81,48 @@ export class CheckpointStore {
       );
       CREATE INDEX IF NOT EXISTS idx_tracked_hashes ON tracked_hashes(session_id, rel_path);
     `);
+    try {
+      this.#db.transaction(() => this.#upgradeExternalBases()).immediate();
+    } catch (error) {
+      this.#db.close();
+      throw error;
+    }
+  }
+
+  #upgradeExternalBases(): void {
+    const found = this.#db.prepare("SELECT 1 FROM pragma_table_info('file_checkpoints') WHERE name = 'external_base'").get();
+    if (found) return;
+    // Legacy databases lack provenance for a gap between two stages. Protect
+    // every discontinuity conservatively. No original bytes or hashes change.
+    this.#db.exec(`
+      ALTER TABLE file_checkpoints ADD COLUMN external_base INTEGER NOT NULL DEFAULT 0;
+      WITH versions AS (
+        SELECT f.entry_id, f.before_sha256,
+          ROW_NUMBER() OVER history AS ordinal, LAG(f.after_sha256) OVER history AS previous
+        FROM file_checkpoints f JOIN stage_checkpoints s ON s.checkpoint_id = f.checkpoint_id
+        WINDOW history AS (PARTITION BY f.session_id, f.rel_path ORDER BY s.rowid)
+      )
+      UPDATE file_checkpoints SET external_base = 1 WHERE entry_id IN (
+        SELECT entry_id FROM versions WHERE ordinal > 1 AND previous IS NOT before_sha256
+      );
+    `);
+  }
+
+  /** Restoring any earlier entry on that path would cross an external save,
+   * even if the latest agent output still matches the file on disk. */
+  entriesBeforeExternalSave(sessionId: string): Set<string> {
+    const rows = this.#db.prepare(`
+      WITH boundaries AS (
+        SELECT f.rel_path, MAX(s.rowid) AS cutoff
+        FROM file_checkpoints f JOIN stage_checkpoints s ON s.checkpoint_id = f.checkpoint_id
+        WHERE f.session_id = ? AND f.external_base = 1 GROUP BY f.rel_path
+      )
+      SELECT f.entry_id FROM file_checkpoints f
+      JOIN stage_checkpoints s ON s.checkpoint_id = f.checkpoint_id
+      JOIN boundaries b ON b.rel_path = f.rel_path
+      WHERE f.session_id = ? AND s.rowid < b.cutoff
+    `).pluck().all(sessionId, sessionId) as string[];
+    return new Set(rows);
   }
 
   saveBlob(data: Buffer): string {
@@ -160,27 +203,45 @@ export class CheckpointStore {
       'SELECT * FROM file_checkpoints WHERE checkpoint_id = ? AND rel_path = ?',
     ).get(entry.checkpointId, relPath) as Record<string, unknown> | undefined;
 
-    if (existing === undefined) {
+    const prior = existing === undefined ? null : mapFileRow(existing);
+    const tracked = prior === null
+      ? this.latestTrackedHash(entry.sessionId, entry.relPath)
+      : { found: true, sha256: prior.afterSha256 };
+    const externalSave = tracked.found && tracked.sha256 !== entry.beforeSha256;
+    if (externalSave) {
+      this.recordNonRecoverableOp({
+        opId: randomUUID(), sessionId: entry.sessionId, checkpointId: entry.checkpointId,
+        runId: entry.runId, toolCallId: entry.toolCallId, toolName: entry.toolName, at: entry.updatedAt,
+        summary: '检测到外部保存。' + entry.relPath + ' 在本阶段只能回退到最近一次外部保存。恢复更早的版本可能覆盖该改动。',
+      });
+    }
+    if (!prior) {
       this.#db.prepare(`
         INSERT INTO file_checkpoints (
           entry_id, checkpoint_id, session_id, run_id, tool_call_id, tool_name, rel_path,
-          before_exists, before_sha256, before_mode, after_exists, after_sha256, diff_preview, updated_at
+          before_exists, before_sha256, before_mode, after_exists, after_sha256, external_base, diff_preview, updated_at
         ) VALUES (
           @entryId, @checkpointId, @sessionId, @runId, @toolCallId, @toolName, @relPath,
-          @beforeExists, @beforeSha256, @beforeMode, @afterExists, @afterSha256, @diffPreview, @updatedAt
+          @beforeExists, @beforeSha256, @beforeMode, @afterExists, @afterSha256, @externalBase, @diffPreview, @updatedAt
         )
       `).run({
         ...entry,
         relPath,
         beforeExists: entry.beforeExists ? 1 : 0,
         afterExists: entry.afterExists ? 1 : 0,
+        externalBase: externalSave ? 1 : 0,
       });
     } else {
-      // Preserve the earliest pre-stage `before_*` snapshot for this file in this stage!
+      // Keep the earliest continuous before-image, never an image preceding a user save.
+      const baseline = externalSave ? entry : prior;
       this.#db.prepare(`
         UPDATE file_checkpoints
         SET tool_call_id = @toolCallId,
             tool_name = @toolName,
+            before_exists = @beforeExists,
+            before_sha256 = @beforeSha256,
+            before_mode = @beforeMode,
+            external_base = MAX(external_base, @externalBase),
             after_exists = @afterExists,
             after_sha256 = @afterSha256,
             diff_preview = @diffPreview,
@@ -191,6 +252,10 @@ export class CheckpointStore {
         relPath,
         toolCallId: entry.toolCallId,
         toolName: entry.toolName,
+        beforeExists: baseline.beforeExists ? 1 : 0,
+        beforeSha256: baseline.beforeSha256,
+        beforeMode: baseline.beforeMode,
+        externalBase: externalSave ? 1 : 0,
         afterExists: entry.afterExists ? 1 : 0,
         afterSha256: entry.afterSha256,
         diffPreview: entry.diffPreview,

@@ -256,7 +256,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       if (beforeExists === afterExists && beforeSha256 === afterSha256) continue;
 
       const existingEntry = this.#store.getFileEntry(stage.checkpointId, relPath);
-      const effectiveBeforeData = existingEntry !== null
+      const effectiveBeforeData = existingEntry !== null && existingEntry.afterSha256 === beforeSha256
         ? (existingEntry.beforeSha256 === null ? null : this.#store.readBlob(existingEntry.beforeSha256))
         : beforeData;
 
@@ -420,7 +420,7 @@ export class CheckpointManager implements CheckpointManagementApi {
       }
 
       const existingEntry = this.#store.getFileEntry(stage.checkpointId, snap.relPath);
-      const effectiveBeforeData = existingEntry !== null
+      const effectiveBeforeData = existingEntry !== null && existingEntry.afterSha256 === snap.sha256
         ? (existingEntry.beforeSha256 === null ? null : this.#store.readBlob(existingEntry.beforeSha256))
         : snap.data;
 
@@ -511,6 +511,7 @@ export class CheckpointManager implements CheckpointManagementApi {
   listCheckpoints(sessionId: string, cwd: string): StageCheckpointView[] {
     const guard = this.#guard(cwd);
     const stages = this.#store.listStages(sessionId);
+    const protectedEntries = this.#store.entriesBeforeExternalSave(sessionId);
     const hashes = new Map<string, string | null>();
     const tracking = new Map<string, ReturnType<CheckpointStore['latestTrackedHash']>>();
     return stages.map(stage => {
@@ -522,7 +523,8 @@ export class CheckpointManager implements CheckpointManagementApi {
           latest = this.#store.latestTrackedHash(sessionId, entry.relPath);
           tracking.set(entry.relPath, latest);
         }
-        const externallyModified = disk.unsafe || disk.sha256 !== (latest.found ? latest.sha256 : entry.afterSha256);
+        const externallyModified = disk.unsafe || protectedEntries.has(entry.entryId)
+          || disk.sha256 !== (latest.found ? latest.sha256 : entry.afterSha256);
         return {
           ...entry,
           externallyModified,
@@ -587,6 +589,7 @@ export class CheckpointManager implements CheckpointManagementApi {
     }
 
     const conflicts: RestoreConflict[] = [];
+    const protectedEntries = this.#store.entriesBeforeExternalSave(input.sessionId);
     const batch: RestoreTarget[] = [];
     for (const entry of targets) {
       const disk = this.#inspectDisk(guard, entry);
@@ -594,14 +597,17 @@ export class CheckpointManager implements CheckpointManagementApi {
       const latest = this.#store.latestTrackedHash(input.sessionId, entry.relPath);
       const expected = latest.found ? latest.sha256 : entry.afterSha256;
       batch.push({ entry, current: disk.sha256, resolve: () => this.#restoreTarget(guard, entry) });
-      if (disk.unsafe || (!input.force && disk.sha256 !== expected)) {
+      const crossesSave = protectedEntries.has(entry.entryId);
+      if (disk.unsafe || (!input.force && disk.sha256 !== expected) || (crossesSave && (!input.force || !reviewed))) {
         conflicts.push({
           relPath: entry.relPath,
           expectedSha256: expected,
           actualSha256: disk.sha256,
           reason: disk.unsafe
             ? 'Path changed identity, type or accessibility. Force cannot redirect a restore.'
-            : 'File was modified externally since the last checkpoint; refusing to silently overwrite user edits.',
+            : crossesSave
+              ? 'Restore crosses a saved user edit. Review the latest preview before forcing this restore.'
+              : 'File was modified externally since the last checkpoint; refusing to silently overwrite user edits.',
         });
       }
     }
