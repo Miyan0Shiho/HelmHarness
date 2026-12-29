@@ -60,6 +60,26 @@ test('a list from another session or a damaged reply never looks like a valid em
   }
 });
 
+test('an invalidated list cannot return an old ready file even if the transport ignores abort', async t => {
+  const late = Promise.withResolvers<Response>();
+  const sent = Promise.withResolvers<void>();
+  const first = new AbortController();
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (!first.signal.aborted) {
+      sent.resolve();
+      return late.promise;
+    }
+    return Response.json({ ...view, sources: [], revision: 'revoked' });
+  });
+  const previous = fetchEvidence('A', first.signal);
+  await sent.promise;
+  first.abort();
+  const fresh = await fetchEvidence('A', new AbortController().signal);
+  assert.deepEqual(fresh.sources, []);
+  late.resolve(Response.json({ ...view, sources: [{ ...view.sources[0], status: 'ready' }] }));
+  await assert.rejects(previous, { name: 'AbortError' });
+});
+
 test('a reopened panel waits for an ambiguous POST then reads the list, without resending the grant', async t => {
   const pending = Promise.withResolvers<Response>();
   const calls: string[] = [];

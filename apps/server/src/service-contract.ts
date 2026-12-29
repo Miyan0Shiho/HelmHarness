@@ -111,6 +111,7 @@ export type ServiceNotification =
   | { readonly kind: 'session-created'; readonly session: SessionRecord }
   | { readonly kind: 'session-updated'; readonly session: SessionRecord }
   | { readonly kind: 'session-deleted'; readonly sessionId: string }
+  | { readonly kind: 'evidence-changed'; readonly sessionId: string }
   | { readonly kind: 'settings-changed'; readonly settings: SettingsView };
 
 export interface ModelTestResult {

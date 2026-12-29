@@ -37,6 +37,11 @@ interface Props {
   readonly suggestions: readonly string[];
 }
 
+function current(sessionId: string, evidenceRevision: number) {
+  const state = useSessionsStore.getState();
+  return state.activeSessionId === sessionId && state.evidenceRevision === evidenceRevision;
+}
+
 // RightWorkbench hides visited tabs with CSS. Discard the full file preview
 // on exit and always ask the service again when the user returns.
 export function EvidencePanel(props: Props) {
@@ -52,21 +57,31 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
   const revision = useSessionsStore(s => s.activity.kind === 'idle' ? s.workbenchRevision : null);
   const idle = revision !== null;
   const permissions = useSessionsStore(s => s.sessionPermissions);
+  const evidenceRevision = useSessionsStore(s => s.evidenceRevision);
   const session = useSessionsStore(s => s.activeSession);
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState<EvidenceView | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [snapshot, setSnapshot] = useState<{ epoch: number; view: EvidenceView | null } | null>(null);
+  const [loadingList, setLoadingList] = useState(true);
   const [refresh, setRefresh] = useState(0);
   const [path, setPath] = useState('');
-  const [checking, setChecking] = useState(false);
-  const [preview, setPreview] = useState<Awaited<ReturnType<typeof previewEvidence>> | null>(null);
+  const [inspection, setInspection] = useState<{
+    epoch: number; file?: Awaited<ReturnType<typeof previewEvidence>>;
+  } | null>(null);
   const [changing, setChanging] = useState<EvidenceMutation['action'] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Hide stale files and unmount comparisons in the same render as the SSE
+  // notification, without waiting for an effect or a replacement response.
+  const view = snapshot?.epoch === evidenceRevision ? snapshot.view : null;
+  const loading = loadingList || snapshot?.epoch !== evidenceRevision;
+  const checking = inspection?.epoch === evidenceRevision && !inspection.file;
+  const preview = inspection?.epoch === evidenceRevision ? inspection.file ?? null : null;
+
+  useEffect(() => { setInspection(null); }, [evidenceRevision]);
+
   useEffect(() => {
     const onFocus = () => {
-      setView(null);
-      setLoading(true);
+      setSnapshot(null);
       setRefresh(n => n + 1);
     };
     window.addEventListener('focus', onFocus);
@@ -76,13 +91,16 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
   useEffect(() => {
     if (changing) return;
     const abort = new AbortController();
-    setLoading(true);
+    setLoadingList(true);
+    const accept = (data: EvidenceView | null) => {
+      if (abort.signal.aborted || !current(sessionId, evidenceRevision)) return;
+      setSnapshot({ epoch: evidenceRevision, view: data });
+      setLoadingList(false);
+    };
     void fetchEvidence(sessionId, AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]))
-      .then(data => { if (!abort.signal.aborted) setView(data); })
-      .catch(() => { if (!abort.signal.aborted) setView(null); })
-      .finally(() => { if (!abort.signal.aborted) setLoading(false); });
+      .then(accept, () => accept(null));
     return () => abort.abort();
-  }, [sessionId, changing, permissions, revision, refresh]);
+  }, [sessionId, changing, permissions, revision, refresh, evidenceRevision]);
 
   const sources = view?.sources ?? [];
   const full = sources.length >= EVIDENCE_LIMITS.files;
@@ -91,39 +109,42 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
   const outdated = preview && !loading && preview.change.expectedRevision !== view?.revision;
 
   async function inspect() {
-    if (!canInspect || !view || useSessionsStore.getState().activeSessionId !== sessionId) return;
+    if (!canInspect || !view || !current(sessionId, evidenceRevision)) return;
     if (sources.some(file => file.path.toLowerCase() === path.toLowerCase())) {
       setError('该路径已有授权记录，请先撤回旧版本。');
       return;
     }
-    setChecking(true);
+    setInspection({ epoch: evidenceRevision });
     setError(null);
     try {
-      setPreview(await previewEvidence(sessionId, path, view.revision));
+      const file = await previewEvidence(sessionId, path, view.revision);
+      if (current(sessionId, evidenceRevision)) setInspection({ epoch: evidenceRevision, file });
     } catch (err) {
+      if (!current(sessionId, evidenceRevision)) return;
+      setInspection(null);
       setError(err instanceof Error && !(err instanceof ApiError) && !(err instanceof TypeError)
         ? err.message : '无法预览原件，请核对相对路径和读取权限。');
-    } finally {
-      setChecking(false);
     }
   }
 
   async function apply(change: EvidenceMutation) {
-    const current = useSessionsStore.getState();
-    if (busy || !view?.enabled || current.activeSessionId !== sessionId
+    if (busy || !view?.enabled || !current(sessionId, evidenceRevision)
       || change.expectedRevision !== view.revision
-      || (change.action === 'grant' && current.activity.kind !== 'idle')) return;
-    setPreview(null);
+      || (change.action === 'grant' && useSessionsStore.getState().activity.kind !== 'idle')) return;
+    setInspection(null);
+    setSnapshot(null);
     setChanging(change.action);
     setError(null);
     try {
-      setView(await changeEvidence(sessionId, change));
+      // A newer action in another window may already have won. Read the
+      // authoritative list after settling instead of publishing the POST body.
+      await changeEvidence(sessionId, change);
       if (change.action === 'grant') setPath('');
     } catch (err) {
-      setView(null);
       setError(changeError(err, change.action));
     } finally {
       setChanging(null);
+      setRefresh(n => n + 1);
     }
   }
 
@@ -197,10 +218,10 @@ function SessionEvidence({ sessionId, suggestions }: Props) {
                 </form>}
         </>}
       </div>
-      <ModalDialog open={preview !== null} onOpenChange={value => { if (!value) setPreview(null); }}
+      <ModalDialog open={preview !== null} onOpenChange={value => { if (!value) setInspection(null); }}
         title="核对原件与版本" description="确认后，Agent 仍须完整读取此版本，才能在压缩后将相关原文再次发送给模型。"
         footer={<>
-          <Button onClick={() => setPreview(null)}>取消</Button>
+          <Button onClick={() => setInspection(null)}>取消</Button>
           <Button variant="primary" disabled={!canInspect || !!outdated}
             onClick={() => { if (preview) void apply(preview.change); }}>仅授权此版本</Button>
         </>}>

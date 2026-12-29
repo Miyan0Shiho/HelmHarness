@@ -555,7 +555,11 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
         if (granting) throw error;
         return null;
       }) : null;
-      if (change) state.mutate(change, statusFor(id).activeRun !== null || entries.get(id)?.compaction != null);
+      if (change) {
+        state.mutate(change, statusFor(id).activeRun !== null || entries.get(id)?.compaction != null);
+        // Other tabs need invalidation even if the mutating client loses its response.
+        notify({ kind: 'evidence-changed', sessionId: id });
+      }
       return state.view(snapshot?.messages ?? []);
     });
   }
