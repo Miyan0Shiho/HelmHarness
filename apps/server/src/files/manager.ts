@@ -4,7 +4,7 @@ import { basename, extname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { writeAtomicFile } from '../atomic-file.ts';
 import { PathGuard } from '../tools/path-guard.ts';
-import { deleteSessionFiles, discardUnregisteredPreview } from './cleanup.ts';
+import { deleteSessionFile, deleteSessionFiles, discardUnregisteredPreview } from './cleanup.ts';
 import {
   StoredFilePaths, artifactUsesWorkspace, contentFile, contentVersion, openContent, openRegisteredContent, sameFile,
   type ArtifactContent, type OpenContent,
@@ -227,18 +227,7 @@ export class FileArtifactManager implements FileArtifactManagementApi {
   }
 
   deleteFile(sessionId: string, fileId: string): boolean {
-    const existing = this.#store.getFile(sessionId, fileId);
-    if (existing === null) return false;
-    if (existing.source !== 'workspace_ref') {
-      try {
-        const target = this.#paths.upload(existing);
-        contentFile(target);
-        unlinkSync(target);
-      } catch (error) {
-        if (!(error instanceof FileProcessingError && error.code === 'FILE_NOT_FOUND')) throw error;
-      }
-    }
-    return this.#store.deleteFile(sessionId, fileId);
+    return deleteSessionFile(this.#store, this.#paths, sessionId, fileId, MAX_UPLOAD_BYTES);
   }
 
   deleteSession(sessionId: string): void {

@@ -121,11 +121,19 @@ export class FilesStore {
     return row === undefined ? null : mapFileRow(row);
   }
 
-  deleteFile(sessionId: string, fileId: string): boolean {
-    const res = this.#db.prepare(
-      'DELETE FROM session_files WHERE session_id = ? AND file_id = ?',
-    ).run(sessionId, fileId);
-    return res.changes > 0;
+  deleteFile(sessionId: string, fileId: string, beforeCommit?: (file: SessionFileRecord) => void): boolean {
+    return this.#db.transaction(() => {
+      const file = this.getFile(sessionId, fileId);
+      if (!file) return false;
+      const res = this.#db.prepare(
+        'DELETE FROM session_files WHERE session_id = ? AND file_id = ?',
+      ).run(sessionId, fileId);
+      if (res.changes !== 1) throw new Error('Attachment metadata was not deleted.');
+      // Acquire the writer lock and check the DELETE before touching any bytes.
+      // A filesystem error here rolls the metadata back as well.
+      beforeCommit?.(file);
+      return true;
+    }).immediate();
   }
 
   insertArtifact(record: SessionArtifactRecord): void {
