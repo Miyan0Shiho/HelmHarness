@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { ToolCall, ToolExecutionContext } from '@helmharness/runtime';
-import { GoalStore, GoalStoreError, createGoalTools } from '../src/goals/index.ts';
+import { GOALS_DATABASE_FILE, GOAL_SCHEMA_VERSION, GoalStore, GoalStoreError, createGoalTools } from '../src/goals/index.ts';
+import { createDatabaseHandle } from '../src/storage/database.ts';
 
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'helmharness-goals-'));
@@ -35,6 +36,68 @@ function context(sessionId: string): ToolExecutionContext {
 function call(name: string, args: unknown): ToolCall {
   return { id: 'call-1', name, argumentsJson: JSON.stringify(args) };
 }
+
+for (const version of [1, 2]) {
+  test('goal schema v' + String(version) + ' preserves progress and budget without inventing pending work', () => {
+    const f = fixture();
+    try {
+      const goal = create(f.store);
+      const ref = { sessionId: goal.sessionId, goalId: goal.goalId };
+      const used = f.store.recordRound({ ...ref, expectedRevision: goal.revision });
+      const old = f.store.update({
+        ...ref, expectedRevision: used.revision, action: { kind: 'progress', note: 'Historical progress' },
+      });
+      f.store.close();
+      const db = createDatabaseHandle(join(f.directory, GOALS_DATABASE_FILE));
+      try {
+        // Both historic layouts lack a pending request. v1 additionally
+        // requires the table rebuild that introduces the cancelled status.
+        db.exec('ALTER TABLE goals DROP COLUMN pending_request_id');
+        db.pragma('user_version = ' + String(version));
+      } finally { db.close(); }
+      const reopened = GoalStore.open({ dataDir: f.directory });
+      try {
+        reopened.recoverPendingRounds();
+        assert.deepEqual(reopened.getOpen(goal.sessionId), old);
+        const next = reopened.recordRound({ ...ref, expectedRevision: old.revision, requestId: 'next' });
+        assert.equal(next.roundsUsed, 2);
+        reopened.settleRound(ref.sessionId, ref.goalId, 'next', 'finished');
+        reopened.recoverPendingRounds();
+        assert.deepEqual(reopened.getOpen(goal.sessionId), next);
+      } finally { reopened.close(); }
+      const check = createDatabaseHandle(join(f.directory, GOALS_DATABASE_FILE));
+      try {
+        assert.equal(check.pragma('user_version', { simple: true }), GOAL_SCHEMA_VERSION);
+      } finally { check.close(); }
+    } finally { f.close(); }
+  });
+}
+
+test('only a matching busy response can release a reservation and a finished round keeps its debit', () => {
+  const f = fixture();
+  try {
+    const goal = create(f.store);
+    const ref = { sessionId: goal.sessionId, goalId: goal.goalId };
+    const first = f.store.recordRound({ ...ref, expectedRevision: goal.revision, requestId: 'attempt-1' });
+    assert.throws(() => f.store.recordRound({ ...ref, expectedRevision: first.revision, requestId: 'attempt-2' }),
+      { code: 'GOAL_TRANSITION_INVALID' });
+    f.store.settleRound(ref.sessionId, ref.goalId, 'attempt-1', 'busy');
+    const refunded = f.store.getOpen(ref.sessionId)!;
+    assert.equal(refunded.roundsUsed, 0);
+    assert.equal(refunded.revision, first.revision + 1);
+    const second = f.store.recordRound({ ...ref, expectedRevision: refunded.revision, requestId: 'attempt-2' });
+    for (const [session, request] of [['other', 'attempt-2'], [ref.sessionId, 'attempt-1']] as const) {
+      assert.throws(() => f.store.settleRound(session, ref.goalId, request, 'busy'),
+        { code: 'GOAL_TRANSITION_INVALID' });
+    }
+    assert.deepEqual(f.store.getOpen(ref.sessionId), second);
+    f.store.settleRound(ref.sessionId, ref.goalId, 'attempt-2', 'finished');
+    assert.throws(() => f.store.settleRound(ref.sessionId, ref.goalId, 'attempt-2', 'busy'),
+      { code: 'GOAL_TRANSITION_INVALID' });
+    assert.deepEqual(f.store.getOpen(ref.sessionId), second);
+    assert.equal(second.roundsUsed, 1);
+  } finally { f.close(); }
+});
 
 test('goal store persists goal state, enforces one unfinished goal per session and session ownership', () => {
   const f = fixture();

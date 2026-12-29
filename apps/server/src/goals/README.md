@@ -64,8 +64,9 @@ reports `continuation.armed = false`; no autonomous round is implied.
 
 ## Lifecycle
 
-An accepted continuation consumes a round and increments the goal revision.
-The prompt is constructed before submission, so it carries no writable revision.
+Before calling `submit`, the driver commits a round debit and its request ID
+together in `goals.sqlite`. The reservation increments the goal revision.
+A failed debit prevents submission. The prompt carries no writable revision.
 Read the current goal with `get_goal` before `update_goal`. On a conflict,
 check the latest objective and progress before updating. Do not repeat work
 solely because its progress record was rejected. A completed run may leave the
@@ -82,7 +83,10 @@ goal active with no rounds remaining.
 - `armed` is process-local. Every process starts disarmed; `arm`/`resume`
   activates continuation again. Pause/stop increment an epoch before
   cancelling, so a late terminal event cannot restart a round.
-- A busy rejection before admission backs off without consuming a round.
+- The host must only return `SESSION_BUSY` or `COMPACTION_BUSY` for a
+  rejection before admission. A matching busy rejection returns the reserved
+  round, advances the revision and backs off. A late response cannot release
+  another reservation.
   A trusted adapter may mark a failed round `retryableBeforeDispatch: true`
   only when it knows there was no provider dispatch or other effect. Such
   retries use bounded backoff and each admitted round consumes budget.
@@ -95,6 +99,27 @@ goal active with no rounds remaining.
   A custom provider's internal retry behavior remains its own responsibility.
 - Budget exhaustion disarms and reports `budget-exhausted` while leaving the
   goal `active`; it is not completion.
+
+### Recovery and upgrades
+
+Only one driver owns the goal store under the application instance lock.
+Each successful terminal response clears its pending request ID without
+changing the visible goal revision. An explicit pause, block, cancellation or
+completion also closes the reservation while retaining the debit. If submission
+fails ambiguously or the driver restarts with an unresolved reservation, it
+keeps the round and blocks the goal. Check the request, tool effects and usage
+before resuming. The next round uses a new number. A reservation alone cannot
+prove that the provider received a request or charged for it.
+
+If SQLite cannot persist the blocker either, the reservation remains. The
+driver reconciles it on startup or when next armed, before it permits further
+work. The user may need to raise an exhausted budget and then resume.
+
+Schema v3 adds a nullable pending request ID. Opening v1 or v2 upgrades it
+transactionally, preserving previous counts and records. Older databases
+cannot identify a previously unrecorded submission. Before upgrading, stop
+the service and back up the data directory. To run an older version, restore
+that consistent backup first.
 
 ## Tests
 
