@@ -9,6 +9,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./evidence": {
+      "types": "./dist/evidence.d.ts",
+      "import": "./dist/evidence.js"
+    },
     "./goal-consent": {
       "types": "./dist/goal-consent.d.ts",
       "import": "./dist/goal-consent.js"
