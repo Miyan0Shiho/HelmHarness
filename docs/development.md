@@ -77,6 +77,8 @@ v0.4.0 新增服务端接口：`GET /api/sessions/:id/workspace/{tree,file,searc
 
 运行 `node --test apps/web/tests/tool-receipts.test.ts apps/web/tests/turns.test.ts` 核对回执分组和来源。构建后用 `pnpm verify:v040` 在临时工作区验证拒绝写入、钩子改写读取路径及刷新后的显示。脚本用受控模型驱动 Chrome 和本地工具。
 
+`run_code` 可以捕获子调用错误并正常返回。摘要分别计入父请求和子调用，包括在启动前就被用户拒绝的子调用。断线续接后，可在当前运行的工具详情中点「原始回执」查看完整 JSON。子调用回执不插入模型消息。重新打开会话时只显示与运行、父调用和子调用唯一匹配的观测状态，不从父工具的输出推算子调用结果。观测缺失或无法匹配时提示记录不全。构建后运行 `node scripts/verification/sse-ui.ts`，核对真实断线前后的工具回执、磁盘内容和重新加载后的状态。
+
 ### 会话快照与事件续接
 
 `GET /api/sessions/:id` 在同一次读取中返回 `messages`、与其逐项对齐的 `messageRunIds`、检查点、待审批列表、当前运行和 `lastSeq`。缺少可核对运行的历史行保留原位置，对应 ID 为 `null`。分叉后使用新分支自己的运行 ID。按运行选择恢复点时，不能只靠工具调用 ID 猜测。单独检查会话是否存在或取得工作目录时，服务只读取会话元数据。

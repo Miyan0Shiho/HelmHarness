@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 import type { RunRecord, SessionView } from '../src/api/types.ts';
 import { useSessionsStore } from '../src/stores/sessions-store.ts';
+import { groupMessagesIntoTurns } from '../src/lib/turns.ts';
 import { beginRestore, reviewRestore, submitRestore } from '../src/stores/checkpoint-restore.ts';
 
 const state = useSessionsStore.getState;
@@ -144,6 +145,57 @@ test('an unmatched finish cannot claim an earlier run input, timing or nested to
   assert.equal(entry?.input, undefined);
   assert.equal(entry?.startedAt, null);
   assert.deepEqual(entry?.subcalls, []);
+});
+
+test('a replayed denied child has no start, but its exact receipt survives a same-cursor refresh', async () => {
+  const parent = { role: 'assistant', content: '', reasoning: '', finishReason: 'tool_calls',
+    toolCalls: [{ id: 'p', name: 'run_code', argumentsJson: '{"code":"test"}' }] };
+  const denied = { role: 'tool', toolCallId: 'child', isError: true, content: 'denied by user',
+    structuredContent: { code: 'rejected' } };
+  const done = { role: 'tool', toolCallId: 'p', isError: false, content: 'handled' };
+  overrides.set('GET /api/sessions/A', () => json({
+    ...snapshot('A', 2), messages: [parent], messageRunIds: ['run-a'], activity: { kind: 'run', run },
+  }));
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  assert.ok(stream.url.endsWith('?after=2'));
+  stream.record(3, { type: 'tool.subcall.finished', parentToolCallId: 'p', toolName: 'write_file', message: denied });
+  stream.record(4, { type: 'tool.finished', toolName: 'run_code', message: done });
+  function children() {
+    const { messages, messageRunIds, liveTools } = state();
+    const turn = groupMessagesIntoTurns({ messages, messageRunIds, liveTools,
+      cutIndex: 0, checkpoints: [], observability: null }).activeTurns[0]!;
+    return turn.processSteps.flatMap(step => step.kind === 'assistant_step' ? step.tools.flatMap(t => t.subcalls) : []);
+  }
+  assert.equal(children().length, 1);
+  assert.deepEqual(children()[0]?.message, denied);
+  assert.equal(children()[0]?.startedAt, null);
+  assert.equal(children()[0]?.input, undefined);
+  const fresh = { ...snapshot('A', 4), messages: [parent, done], messageRunIds: ['run-a', 'run-a'] };
+  overrides.set('GET /api/sessions/A', () => json(fresh));
+  await state().refreshActiveSession();
+  assert.deepEqual(children()[0]?.message, denied);
+  assert.deepEqual(state().messages, [parent, done], 'subcalls must remain outside model history');
+  overrides.set('GET /api/sessions/A', () => json({ ...fresh, messages: [parent, { ...done, content: 'changed' }] }));
+  await state().refreshActiveSession();
+  assert.deepEqual(children(), [], 'never join children to a replaced parent receipt');
+});
+
+test('an unknown child cannot invent a parent or keep parameters from a different tool', async () => {
+  await state().selectSession('A');
+  const stream = sources.at(-1)!;
+  const nested = { type: 'tool.subcall.started', toolCallId: 'n', parentToolCallId: 'p',
+    toolName: 'read_file', input: { path: 'not-the-writer' } };
+  stream.record(1, nested);
+  assert.equal(state().liveTools.p, undefined);
+  stream.record(2, { type: 'tool.started', toolCallId: 'p', toolName: 'run_code', input: { code: 'fixture' } });
+  stream.record(3, nested);
+  stream.record(4, { type: 'tool.subcall.finished', parentToolCallId: 'p', toolName: 'write_file',
+    message: { role: 'tool', toolCallId: 'n', isError: true, content: 'denied' } });
+  const child = state().liveTools.p?.subcalls[0];
+  assert.equal(child?.toolName, 'write_file');
+  assert.equal(child?.input, undefined);
+  assert.equal(child?.startedAt, null);
 });
 
 const restoreTarget = { scope: 'stage', checkpointId: 'cp-1', runId: 'run-a' } as const;

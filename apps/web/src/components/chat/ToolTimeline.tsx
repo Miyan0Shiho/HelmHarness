@@ -78,6 +78,7 @@ function ToolRow({
 }) {
   const [open, setOpen] = useState(false);
   const [showRawJson, setShowRawJson] = useState(false);
+  const [showReceipt, setShowReceipt] = useState(false);
   const liveElapsedMs = useElapsedMs(node.startedAt ?? null, node.status === 'running');
   const input = toolInput(node);
   const info = describeToolCall(node.name, input);
@@ -86,7 +87,7 @@ function ToolRow({
   const receiptTarget = filePath ?? receiptUrl(node.name, node.result);
   const expectsTarget = FILE_READ_TOOLS.has(node.name) || FILE_WRITE_TOOLS.has(node.name)
     || node.name === 'web_fetch' || node.name === 'browser_navigate';
-  const target = receiptTarget ?? (node.status === 'done' && expectsTarget
+  const target = node.recordedOnly ? '仅观测记录' : receiptTarget ?? (node.status === 'done' && expectsTarget
     ? '具体路径或网址未确认' : proposed && info.target ? '原提议 · ' + info.target : info.target);
   const images = node.result?.contentBlocks?.filter(b => b.type === 'image') ?? [];
   const hasSemanticPreview = info.previewKind !== 'none' && info.contentPreview;
@@ -111,6 +112,7 @@ function ToolRow({
           type="button"
           onClick={() => setOpen(v => !v)}
           data-tool-row={node.name}
+          data-tool-id={node.id}
           data-tool-status={node.status}
           aria-expanded={open}
           className={clsx(
@@ -134,7 +136,10 @@ function ToolRow({
           )}
           {!target && <span className="flex-1" />}
           {node.status === 'error' && (
-            <span className="text-[11px] text-[var(--hh-err)] shrink-0">未成功</span>
+            <span className="text-[11px] text-[var(--hh-err)] shrink-0">{node.reason ?? '未成功'}</span>
+          )}
+          {node.recordedOnly && node.status === 'done' && (
+            <span className="text-[11px] text-[var(--hh-text-secondary)] shrink-0">已返回</span>
           )}
           {node.status === 'pending' && (
             <span className="text-[11px] text-[var(--hh-text-tertiary)] shrink-0">结果未确认</span>
@@ -178,6 +183,11 @@ function ToolRow({
       {/* Semantic Expanded Detail — zero duplicate border-l rail, human-readable first */}
       {open && (
         <div className="mt-1 mb-2.5 ml-1.5 rounded-[8px] border border-[var(--hh-border)] bg-[var(--hh-code-bg)] overflow-hidden text-[12px] hh-animate-in">
+          {node.recordedOnly && (
+            <p data-trace-only className="m-0 px-3 py-2 text-[var(--hh-text-secondary)]">
+              这里只能核对运行状态。当前快照没有这次子调用的原始参数和回执。
+            </p>
+          )}
           {proposed && (
             <p className="m-0 px-3 py-2 text-[var(--hh-text-secondary)] border-b border-[var(--hh-border)]">
               以下是模型提议的参数。工具实际执行时可能使用了不同的参数。
@@ -215,7 +225,7 @@ function ToolRow({
             </div>
           )}
 
-          {(!hasSemanticPreview || showRawJson) && (
+          {input !== undefined && (!hasSemanticPreview || showRawJson) && (
             <div className={clsx(node.result && 'border-b border-[var(--hh-border)]')}>
               <div className="flex items-center justify-between px-3 py-1.5 bg-[var(--hh-code-header)] text-[11px] text-[var(--hh-text-tertiary)]">
                 <span>{proposed ? '提议参数' : '执行参数'}</span>
@@ -233,11 +243,22 @@ function ToolRow({
                 <span className={node.result.isError ? 'text-[var(--hh-err)] font-medium' : 'text-[var(--hh-text-tertiary)]'}>
                   {node.result.isError ? '错误输出' : '输出结果'}
                 </span>
-                <span className="text-[var(--hh-text-tertiary)] tabular-nums">
-                  {node.result.content.length.toLocaleString()} 字符
+                <span className="inline-flex items-center gap-2 text-[var(--hh-text-tertiary)] tabular-nums">
+                  正文 {node.result.content.length.toLocaleString()} 字符
+                  <button
+                    type="button"
+                    data-tool-raw-receipt
+                    aria-pressed={showReceipt}
+                    onClick={() => setShowReceipt(value => !value)}
+                    className="inline-flex items-center gap-1 hover:text-[var(--hh-text-primary)] cursor-pointer"
+                  >
+                    <Code2 className="w-3 h-3" />
+                    {showReceipt ? '返回正文' : '原始回执'}
+                  </button>
                 </span>
               </div>
               <pre
+                data-tool-output
                 className={clsx(
                   'm-0 px-3 py-2.5 overflow-x-auto max-h-60 text-[12px] leading-relaxed font-mono whitespace-pre-wrap break-words',
                   node.result.isError
@@ -245,7 +266,7 @@ function ToolRow({
                     : 'text-[var(--hh-text-primary)]',
                 )}
               >
-                {node.result.content || '(无输出)'}
+                {showReceipt ? prettyJson(node.result) : node.result.content || '(无输出)'}
               </pre>
               {node.result.contentBlocks && images.length > 0 && (
                 <div className="px-3 pb-2.5">
@@ -258,8 +279,13 @@ function ToolRow({
       )}
 
       {/* Nested Code Mode Subcalls */}
+      {node.incompleteChildren && (
+        <p className="m-0 pl-2 text-[11px] text-[var(--hh-text-secondary)]">
+          编排工具已返回，但没有足够的记录核对子调用。
+        </p>
+      )}
       {node.subcalls.length > 0 && (
-        <div className="ml-2 mt-1 pl-3 border-l border-[var(--hh-border-strong)] space-y-0.5">
+        <div data-tool-subcalls className="ml-2 mt-1 pl-3 border-l border-[var(--hh-border-strong)] space-y-0.5">
           <div className="flex items-center gap-1 text-[11px] text-[var(--hh-text-tertiary)] py-0.5">
             <GitBranch className="w-3 h-3" />
             <span>子调用 · {node.subcalls.length}</span>
@@ -273,8 +299,11 @@ function ToolRow({
                 name: sub.toolName,
                 input: sub.input,
                 status: sub.status,
+                recordedOnly: sub.recordedOnly,
+                reason: sub.reason,
                 startedAt: sub.startedAt,
-                durationMs: sub.finishedAt !== null ? sub.finishedAt - sub.startedAt : null,
+                durationMs: sub.durationMs !== undefined ? sub.durationMs
+                  : sub.finishedAt !== null && sub.startedAt !== null ? Math.max(0, sub.finishedAt - sub.startedAt) : null,
                 result: sub.message,
                 subcalls: [],
               }}
@@ -298,7 +327,8 @@ export function ToolTimeline({
   const canAutoCollapse =
     !disableAutoCollapse &&
     nodes.length >= 4 &&
-    nodes.every(n => n.status === 'done' && !(n.result?.contentBlocks?.some(b => b.type === 'image')));
+    nodes.every(n => n.status === 'done' && !n.subcalls.length && !n.incompleteChildren
+      && !(n.result?.contentBlocks?.some(b => b.type === 'image')));
   const [groupExpanded, setGroupExpanded] = useState(!canAutoCollapse);
 
   if (nodes.length === 0) return null;

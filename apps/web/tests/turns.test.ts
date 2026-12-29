@@ -130,6 +130,71 @@ test('nested writes, goal continuations and skewed stage clocks use journal orde
   assert.equal(activeTurns[0]?.finalReport?.messageIndex, 5);
 });
 
+test('the parent may succeed while child denials, failures and missing outcomes remain visible after reload', () => {
+  const messages = [prompt('start'), assistant(call('p', 'run_code')), result('p', 'handled')];
+  const outer = { ...trace('p', 20), toolName: 'run_code', execution: 'returned' as const };
+  const children = [
+    { ...trace('ok', 3, 'p'), execution: 'returned' as const },
+    { ...trace('denied', 4, 'p'), startedAt: null, isError: true, execution: 'denied' as const },
+    { ...trace('failure', 5, 'p'), isError: true, execution: 'execution_error' as const },
+    { ...trace('unknown', 6, 'p'), finishedAt: null, execution: 'pending' as const },
+  ];
+  const view = (traces: ToolCallTrace[]) => groupMessagesIntoTurns({
+    ...defaults, messages, messageRunIds: messages.map(() => 'r'),
+    observability: observations(run('elsewhere', 10, [outer, ...children]), run('r', 20, traces)),
+  }).activeTurns[0]!;
+  const turn = view([outer, ...children]);
+  const parent = tools(turn)[0]!;
+  assert.equal(parent.status, 'done');
+  assert.deepEqual(parent.subcalls.map(s => [s.toolCallId, s.status, s.reason]), [
+    ['ok', 'done', undefined], ['denied', 'error', '已拒绝'], ['failure', 'error', '执行失败'],
+    ['unknown', 'pending', undefined],
+  ]);
+  assert.ok(parent.subcalls.every(s => s.recordedOnly && !s.message && !s.input));
+  assert.equal(turn.stats.errorCount, 2);
+  assert.equal(turn.stats.unconfirmedCount, 1);
+  assert.equal(turn.stats.incompleteChildren, false);
+  assert.match(turn.stats.summaryLabel, /4 项子调用/);
+  for (const ambiguous of [
+    children, [outer, outer, ...children], [{ ...outer, toolName: 'write_file' }, ...children],
+    [outer, children[0]!, children[0]!], [{ ...outer, execution: 'inherited' as const }, ...children],
+  ]) {
+    const missing = view(ambiguous);
+    assert.deepEqual(tools(missing)[0]?.subcalls, []);
+    assert.equal(missing.stats.incompleteChildren, true);
+    assert.match(missing.stats.summaryLabel, /子调用记录不全/);
+  }
+});
+
+test('mid-run reconnection preserves journal order without copying observed children ahead of the parent receipt', () => {
+  const parent = { ...trace('outer', 60), toolName: 'run_code', execution: 'returned' as const };
+  const observationsOfChildren = [
+    { ...trace('early', 3, 'outer'), execution: 'returned' as const },
+    { ...trace('late', 4, 'outer'), execution: 'denied' as const, isError: true },
+  ];
+  const done = { role: 'tool' as const, toolCallId: 'outer', content: 'handled', isError: false };
+  const denied = { role: 'tool' as const, toolCallId: 'late', content: 'denied', isError: true };
+  const start = [prompt('start'), assistant(call('outer', 'run_code'))];
+  const data = { ...defaults, observability: observations(run('r', 123, [parent, ...observationsOfChildren])) };
+  const ahead = groupMessagesIntoTurns({ ...data, messages: start, messageRunIds: ['r', 'r'] });
+  assert.deepEqual(tools(ahead.activeTurns[0]!)[0]?.subcalls, []);
+  const resumed = groupMessagesIntoTurns({
+    ...data, messages: [...start, done], messageRunIds: ['r', 'r', 'r'],
+    liveTools: { outer: {
+      runId: 'r', toolCallId: 'outer', toolName: 'run_code', input: undefined, startedAt: null,
+      finishedAt: 25, status: 'done', message: done, subcalls: [{
+        toolCallId: 'late', toolName: 'write_file', status: 'error', input: undefined, message: denied,
+        startedAt: null, finishedAt: 23,
+      }],
+    } },
+  });
+  const [earlier, later] = tools(resumed.activeTurns[0]!)[0]!.subcalls;
+  assert.equal(earlier?.toolCallId, 'early');
+  assert.ok(earlier?.recordedOnly);
+  assert.equal(later?.message, denied);
+  assert.equal(later?.reason, '已拒绝');
+});
+
 test('steering or compaction splitting one run disables unsafe per-fragment restore and timing', () => {
   const start = [prompt('start'), assistant(call('same')), result('same', 'created')];
   for (const cutIndex of [0, 3]) {

@@ -459,7 +459,7 @@ function WorkProcessSection({
             expanded && 'rotate-90',
           )}
         />
-        {turn.stats.errorCount > 0 || turn.stats.unconfirmedCount > 0 ? (
+        {turn.stats.errorCount > 0 || turn.stats.unconfirmedCount > 0 || turn.stats.incompleteChildren ? (
           <AlertCircle className={clsx('w-3.5 h-3.5 shrink-0', turn.stats.errorCount > 0 && 'text-[var(--hh-err)]')} />
         ) : (
           <Check className="w-3 h-3 shrink-0 text-[var(--hh-text-tertiary)]" strokeWidth={2.2} />
@@ -468,7 +468,9 @@ function WorkProcessSection({
           {turn.stats.summaryLabel}
         </span>
         {turn.stats.errorCount > 0 && (
-          <span className="text-[var(--hh-err)] shrink-0">· {turn.stats.errorCount} 项未成功</span>
+          <span className="text-[var(--hh-err)] shrink-0">
+            · {turn.stats.errorCount} 项{turn.stats.errorCount === turn.stats.subcallErrorCount ? '子调用' : ''}未成功
+          </span>
         )}
         {turn.stats.unconfirmedCount > 0 && (
           <span className="shrink-0">· {turn.stats.unconfirmedCount} 项结果未确认</span>

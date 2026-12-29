@@ -28,6 +28,13 @@ export function branchPrompt(message: Extract<HistoryMessage, { role: 'user' }>)
   };
 }
 
+interface DisplaySubcall extends Omit<LiveSubcall, 'status'> {
+  readonly status: LiveSubcall['status'] | 'pending';
+  readonly recordedOnly?: boolean;
+  readonly reason?: string;
+  readonly durationMs?: number | null;
+}
+
 export interface ToolTimelineNode {
   readonly id: string;
   readonly name: string;
@@ -37,7 +44,10 @@ export interface ToolTimelineNode {
   readonly startedAt?: number | null;
   readonly durationMs: number | null;
   readonly result?: Receipt;
-  readonly subcalls: readonly LiveSubcall[];
+  readonly subcalls: readonly DisplaySubcall[];
+  readonly incompleteChildren?: boolean;
+  readonly reason?: string;
+  readonly recordedOnly?: boolean;
 }
 
 export type ProcessStep =
@@ -59,6 +69,8 @@ export interface WorkProcessStats {
   readonly toolCallCount: number;
   readonly subcallCount: number;
   readonly errorCount: number;
+  readonly subcallErrorCount: number;
+  readonly incompleteChildren: boolean;
   readonly unconfirmedCount: number;
   readonly automationRounds: number;
   readonly summaryLabel: string;
@@ -114,6 +126,8 @@ function computeStats(
   let toolCallCount = 0;
   let subcallCount = 0;
   let errorCount = 0;
+  let subcallErrorCount = 0;
+  let incompleteChildren = false;
   let unconfirmedCount = 0;
   let automationRounds = 0;
   let readCount = 0;
@@ -138,6 +152,11 @@ function computeStats(
     for (const call of calls) {
       toolCallCount += 1;
       subcallCount += call.subcalls.length;
+      incompleteChildren ||= Boolean(call.incompleteChildren);
+      for (const child of call.subcalls) {
+        if (child.status === 'error') subcallErrorCount += 1;
+        else if (child.status !== 'done') unconfirmedCount += 1;
+      }
       if (call.status !== 'done') {
         if (call.status === 'error') errorCount += 1;
         else unconfirmedCount += 1;
@@ -154,9 +173,11 @@ function computeStats(
     }
   }
 
-  const totalActions = toolCallCount + pureAssistantSteps;
+  const totalActions = toolCallCount + subcallCount + pureAssistantSteps;
   const parts: string[] = [];
 
+  if (subcallCount > 0) parts.push(`含 ${subcallCount} 项子调用`);
+  if (incompleteChildren) parts.push('子调用记录不全');
   if (automationRounds > 0) parts.push(`历经 ${automationRounds + 1} 轮推进`);
   if (readCount > 0) parts.push(`查阅 ${readCount} 次`);
   // A successful write can leave identical bytes or touch several files.
@@ -169,7 +190,7 @@ function computeStats(
 
   const headline =
     toolCallCount > 0
-      ? `工具请求 ${toolCallCount} 项`
+      ? `工具请求 ${toolCallCount + subcallCount} 项`
       : automationRounds > 0
         ? `已完成 ${automationRounds + 1} 轮持续工作`
         : `已完成 ${pureAssistantSteps} 段中间分析`;
@@ -185,7 +206,9 @@ function computeStats(
     totalActions,
     toolCallCount,
     subcallCount,
-    errorCount,
+    errorCount: errorCount + subcallErrorCount,
+    subcallErrorCount,
+    incompleteChildren,
     unconfirmedCount,
     automationRounds,
     summaryLabel,
@@ -197,6 +220,7 @@ interface RunIndex {
   last: number;
   readonly calls: Map<string, number>;
   readonly tools: Map<string, ToolCallTrace | null>;
+  readonly children: Map<string, Map<string, ToolCallTrace | null>>;
   trace?: RunObservabilityTrace;
   stageIndex?: number;
 }
@@ -222,7 +246,7 @@ function indexRuns(
     if (!id) return;
     let run = runs.get(id);
     if (!run) {
-      run = { first: index, last: index, calls: new Map(), tools: new Map() };
+      run = { first: index, last: index, calls: new Map(), tools: new Map(), children: new Map() };
       runs.set(id, run);
     }
     run.last = index;
@@ -241,8 +265,12 @@ function indexRuns(
     if (!run) continue;
     run.trace = trace;
     for (const tool of trace.tools) {
-      if (tool.parentToolCallId !== null) continue;
-      run.tools.set(tool.toolCallId, run.tools.has(tool.toolCallId) ? null : tool);
+      let index = run.tools;
+      if (tool.parentToolCallId !== null) {
+        index = run.children.get(tool.parentToolCallId) ?? new Map();
+        run.children.set(tool.parentToolCallId, index);
+      }
+      index.set(tool.toolCallId, index.has(tool.toolCallId) ? null : tool);
     }
   }
   return runs;
@@ -254,6 +282,49 @@ interface RawTurn {
   readonly steps: ProcessStep[];
   readonly runs: Set<RunIndex>;
   unknownRun: boolean;
+}
+
+function failureReason(trace: ToolCallTrace | undefined) {
+  if (!trace?.isError || trace.finishedAt === null) return;
+  switch (trace.execution) {
+    case 'denied': return '已拒绝';
+    case 'cancelled': return '已取消';
+    case 'not_started': return '未执行';
+    case 'execution_error': return '执行失败';
+    case 'unknown': return '错误回执，执行情况未知';
+  }
+}
+
+// Child output is intentionally absent from model history. On reload a
+// uniquely identified observation can explain status, never recreate output.
+function displayChildren(
+  live: readonly LiveSubcall[],
+  observed?: ReadonlyMap<string, ToolCallTrace | null>,
+): readonly DisplaySubcall[] {
+  if (!observed?.size) return live;
+  // A client may join mid-run. Keep journal order even if only the last
+  // children have full event details in this tab.
+  const received = new Map(live.map(child => [child.toolCallId, child]));
+  const children: DisplaySubcall[] = [];
+  for (const [id, trace] of observed) {
+    const child = received.get(id);
+    if (child) {
+      received.delete(id);
+      children.push(trace && trace.finishedAt !== null && trace.toolName === child.toolName
+        && child.message?.isError === trace.isError
+        ? { ...child, reason: failureReason(trace), durationMs: trace.durationMs } : child);
+      continue;
+    }
+    if (!trace || trace.execution === 'inherited') continue;
+    const status = trace.finishedAt === null ? 'pending'
+      : trace.isError ? 'error' : trace.execution === 'returned' ? 'done' : 'pending';
+    children.push({
+      toolCallId: id, toolName: trace.toolName, status, reason: failureReason(trace), recordedOnly: true,
+      startedAt: trace.startedAt, finishedAt: trace.finishedAt, durationMs: trace.durationMs, input: undefined,
+    });
+  }
+  children.push(...received.values());
+  return children;
 }
 
 function toolsForStep(
@@ -276,8 +347,14 @@ function toolsForStep(
     // tool.finished appends the receipt to messages in the same store update.
     // A stale live entry alone must never turn a missing receipt into success.
     const result = receipts[slot];
+    const observed = trace?.toolName === call.name && !run?.trace?.inherited && trace.execution !== 'inherited'
+      && (!result || trace.isError === result.isError) ? trace : undefined;
     const live = unique && matching && (result ? entry.message === result : entry.status === 'running')
       ? entry : undefined;
+    const children = observed && result ? run?.children.get(call.id) : undefined;
+    const completeTrace = observed?.execution === 'returned' && observed.finishedAt !== null
+      && (!children || [...children.values()].every(child => child && child.execution !== 'inherited'));
+    const completeLive = live && live.startedAt !== null && live.finishedAt !== null;
     const elapsed = live && live.startedAt !== null && live.finishedAt !== null
       ? Math.max(0, live.finishedAt - live.startedAt) : null;
     return {
@@ -287,10 +364,12 @@ function toolsForStep(
       // Keep large arguments unparsed until the timeline is expanded.
       argumentsJson: call.argumentsJson,
       status: result ? (result.isError ? 'error' : 'done') : live?.status === 'running' ? 'running' : 'pending',
+      reason: result?.isError ? failureReason(observed) : undefined,
       startedAt: live?.startedAt,
       durationMs: (trace?.toolName === call.name ? trace.durationMs : null) ?? elapsed,
       result,
-      subcalls: live?.subcalls ?? [],
+      subcalls: displayChildren(live?.subcalls ?? [], children),
+      incompleteChildren: call.name === 'run_code' && result?.isError === false && !completeTrace && !completeLive,
     };
   });
 }

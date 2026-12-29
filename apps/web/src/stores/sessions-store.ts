@@ -60,7 +60,7 @@ export interface LiveSubcall {
   readonly toolName: string;
   readonly input: unknown;
   readonly status: 'running' | 'done' | 'error';
-  readonly startedAt: number;
+  readonly startedAt: number | null;
   readonly finishedAt: number | null;
   readonly message?: Extract<HistoryMessage, { role: 'tool' }>;
 }
@@ -99,6 +99,38 @@ function runningTool(
 ): LiveToolEntry | undefined {
   const tool = Object.hasOwn(tools, id) ? tools[id] : undefined;
   return tool && tool.runId === runId && tool.status === 'running' ? tool : undefined;
+}
+
+// A reconnect can start with a child receipt, including a denied child that
+// never emitted a start. Only an open, same-run proposal can supply the parent.
+function openParent(state: SessionsState, id: string, runId: string | null): LiveToolEntry | undefined {
+  if (!runId) return;
+  const running = runningTool(state.liveTools, id, runId);
+  if (running) return running;
+  const index = state.messages.findLastIndex(message => message.role !== 'tool');
+  const batch = state.messages[index];
+  if (batch?.role !== 'assistant' || state.messageRunIds[index] !== runId) return;
+  const calls = batch.toolCalls.filter(call => call.id === id);
+  if (calls.length !== 1 || state.messages.slice(index + 1).some(m => m.role === 'tool' && m.toolCallId === id)) return;
+  return {
+    runId, toolCallId: id, toolName: calls[0]!.name, input: undefined,
+    status: 'running', startedAt: null, finishedAt: null, subcalls: [],
+  };
+}
+
+// Same-cursor HTTP refreshes deserialize the parent receipts again. Preserve
+// the identity used to attach live details only for identical, same-slot data.
+function refreshedMessages(state: SessionsState, view: SessionView, ids: readonly (string | null)[]) {
+  return view.messages.map((message, index) => {
+    if (message.role !== 'tool' || !ids[index] || ids[index] !== state.messageRunIds[index]) return message;
+    const old = state.messages[index];
+    if (old?.role !== 'tool' || !Object.hasOwn(state.liveTools, message.toolCallId)
+        || state.liveTools[message.toolCallId]?.message !== old) return message;
+    return old.toolCallId === message.toolCallId && old.isError === message.isError && old.content === message.content
+      && JSON.stringify(old.contentBlocks) === JSON.stringify(message.contentBlocks)
+      && JSON.stringify(old.structuredContent) === JSON.stringify(message.structuredContent)
+      ? old : message;
+  });
 }
 
 const ACTIVE_SESSION_KEY = 'helmharness.v2.activeSessionId';
@@ -425,7 +457,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
               status: 'running',
               startedAt: event.at,
               finishedAt: null,
-              subcalls: existing?.subcalls ?? [],
+              subcalls: existing?.toolName === event.toolName ? existing.subcalls : [],
             },
           };
           break;
@@ -433,7 +465,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         case 'tool.finished': {
           next.messages = [...prev.messages, event.message];
           next.messageRunIds = [...prev.messageRunIds, event.runId ?? null];
-          const existing = runningTool(prev.liveTools, event.message.toolCallId, event.runId);
+          const candidate = runningTool(prev.liveTools, event.message.toolCallId, event.runId);
+          const existing = candidate?.toolName === event.toolName ? candidate : undefined;
           next.liveTools = {
             ...prev.liveTools,
             [event.message.toolCallId]: {
@@ -451,49 +484,26 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           next.workbenchRevision = prev.workbenchRevision + 1;
           break;
         }
-        case 'tool.subcall.started': {
-          const parent = runningTool(prev.liveTools, event.parentToolCallId, event.runId);
-          const sub: LiveSubcall = {
-            toolCallId: event.toolCallId,
-            toolName: event.toolName,
-            input: event.input,
-            status: 'running',
-            startedAt: event.at,
-            finishedAt: null,
-          };
-          const parentEntry: LiveToolEntry = parent
-            ? { ...parent, subcalls: [...parent.subcalls.filter(s => s.toolCallId !== event.toolCallId), sub] }
-            : {
-              runId: event.runId,
-              toolCallId: event.parentToolCallId,
-              toolName: 'run_code',
-              input: undefined,
-              status: 'running',
-              startedAt: null,
-              finishedAt: null,
-              subcalls: [sub],
-            };
-          next.liveTools = { ...prev.liveTools, [event.parentToolCallId]: parentEntry };
-          break;
-        }
+        case 'tool.subcall.started':
         case 'tool.subcall.finished': {
-          const parent = runningTool(prev.liveTools, event.parentToolCallId, event.runId);
-          if (parent) {
-            const updatedSubs = parent.subcalls.map(s =>
-              s.toolCallId === event.message.toolCallId
-                ? {
-                  ...s,
-                  status: (event.message.isError ? 'error' : 'done') as 'done' | 'error',
-                  finishedAt: event.at,
-                  message: event.message,
-                }
-                : s,
-            );
-            next.liveTools = {
-              ...prev.liveTools,
-              [event.parentToolCallId]: { ...parent, subcalls: updatedSubs },
+          const parent = openParent(prev, event.parentToolCallId, event.runId);
+          if (!parent) break;
+          const toolCallId = event.type === 'tool.subcall.started' ? event.toolCallId : event.message.toolCallId;
+          const toolName = event.toolName;
+          const subs = [...parent.subcalls];
+          const index = subs.findIndex(sub => sub.toolCallId === toolCallId);
+          const prior = subs[index];
+          if (prior && prior.status !== 'running') break;
+          const start = prior?.toolName === toolName ? prior : undefined;
+          const sub: LiveSubcall = event.type === 'tool.subcall.started'
+            ? { toolCallId, toolName, input: event.input, status: 'running', startedAt: event.at, finishedAt: null }
+            : {
+              toolCallId, toolName, input: start?.input, startedAt: start?.startedAt ?? null,
+              status: event.message.isError ? 'error' : 'done', finishedAt: event.at, message: event.message,
             };
-          }
+          if (index < 0) subs.push(sub);
+          else subs[index] = sub;
+          next.liveTools = { ...prev.liveTools, [event.parentToolCallId]: { ...parent, subcalls: subs } };
           break;
         }
         case 'approval.requested': {
@@ -919,10 +929,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           // terminal error banners. Never advance past unconsumed SSE records.
           const cursor = Math.max(prev.lastSeq, pendingDeltaSessionId === id ? pendingDeltaSeq : 0);
           if (view.lastSeq !== cursor || prev.activity !== before.activity || prev.approvals !== before.approvals) return prev;
+          const ids = snapshotRunIds(view);
           return {
             activeSession: view.session,
-            messages: [...view.messages],
-            messageRunIds: snapshotRunIds(view),
+            messages: refreshedMessages(prev, view, ids),
+            messageRunIds: ids,
             checkpoint: view.checkpoint,
             approvals: [...view.approvals],
             activity: view.activity,
