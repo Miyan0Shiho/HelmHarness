@@ -5,6 +5,7 @@ import {
 import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { FileArtifactManager, FilesStore } from '../src/files/index.ts';
+import { blankPdf } from './pdf-fixture.ts';
 import { cleanupTestWorkspaces, createTestWorkspace } from './tool-harness.ts';
 
 afterEach(cleanupTestWorkspaces);
@@ -14,7 +15,7 @@ const item = { kind: 'upload', name: 'note.txt', dataBase64: Buffer.from('owned'
 test('session deletion after restart only removes its own uploads, preview copies and metadata', async () => {
   const { workspace: cwd, protectedDir: dataDir } = createTestWorkspace();
   const original = join(cwd, 'paper.pdf');
-  writeFileSync(original, '%PDF-1.7');
+  writeFileSync(original, blankPdf());
   const first = new FileArtifactManager({ dataDir });
   const sessionId = 's1';
   const other = 's2';
@@ -51,7 +52,7 @@ test('session deletion after restart only removes its own uploads, preview copie
     assert.deepEqual(reopened.listArtifacts(sessionId), []);
     assert.equal(existsSync(dirname(owned.storedPath)), false);
     assert.equal(existsSync(dir), false);
-    assert.equal(readFileSync(original, 'utf8'), '%PDF-1.7');
+    assert.equal(readFileSync(original, 'utf8'), blankPdf());
     assert.equal(readFileSync(retained.storedPath, 'utf8'), 'owned');
     assert.deepEqual(reopened.getArtifact(other, shared.artifactId), shared);
     assert.deepEqual(reopened.getFile(other, retained.fileId), retained);
@@ -151,16 +152,17 @@ test('a failed render still has an owned preview directory which session cleanup
   const manager = new FileArtifactManager({ dataDir });
   try {
     const path = 'doc.docx';
-    writeFileSync(join(cwd, path), 'controlled input');
-    const artifact = await manager.registerArtifact({
-      cwd, sessionId, path, workerOptions: { disableDeps: ['soffice', 'libreoffice'] },
+    const { artifact } = await manager.generateDocument({
+      cwd, sessionId, format: 'docx', outputPath: path, spec: { paragraphs: ['controlled input'] },
+      workerOptions: { disableDeps: ['soffice', 'libreoffice'] },
     });
+    const original = readFileSync(join(cwd, path));
     assert.deepEqual(artifact.previewPages, []);
     const dir = join(dataDir, 'artifacts', 'files', artifact.artifactId);
     assert.equal(existsSync(dir), true);
     manager.deleteSession(sessionId);
     assert.equal(existsSync(dir), false);
-    assert.equal(readFileSync(join(cwd, path), 'utf8'), 'controlled input');
+    assert.deepEqual(readFileSync(join(cwd, path)), original);
   } finally {
     manager.close();
   }

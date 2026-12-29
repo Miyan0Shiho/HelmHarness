@@ -8,6 +8,7 @@ import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { windowsPrivateLeaf } from '../private-path.ts';
 import { assertWindowsPath, PathGuard } from '../tools/path-guard.ts';
+import { artifactSignature } from './document-formats.ts';
 import type { FilesStore, ManagedDirectory } from './store.ts';
 import { FileProcessingError, type SessionArtifactRecord, type SessionFileRecord } from './types.ts';
 
@@ -106,16 +107,19 @@ export async function openRegisteredContent(resolvePath: () => string, record: S
   }
   try {
     if (record.sizeBytes !== size) staleArtifact();
+    const signature = artifactSignature(path);
     const digest = createHash('sha256');
     const blocks: Buffer[] = [];
     let single: Buffer | undefined;
     for (let offset = 0; offset < size; offset += VERIFY_BLOCK_BYTES) {
       const data = await block(offset);
+      signature?.add(data);
       digest.update(data);
       if (size <= VERIFY_BLOCK_BYTES) single = data;
       else blocks.push(createHash('sha256').update(data).digest());
     }
     if (resolvePath() !== path || !sameFile(file, contentFile(path)) || digest.digest('hex') !== record.sha256) staleArtifact();
+    signature?.check();
     if (size <= VERIFY_BLOCK_BYTES) return { size, stream: Readable.from(single ? [single] : []) };
     async function* verifiedBlocks() {
       for (const [index, expected] of blocks.entries()) {
@@ -135,13 +139,14 @@ export async function openRegisteredContent(resolvePath: () => string, record: S
 
 /** A fingerprint is useful only if it still describes the authorized name
  * after the descriptor has been consumed. A same-size rename is a change. */
-export async function contentVersion(resolvePath: () => string) {
+export async function contentVersion(resolvePath: () => string, signature?: ReturnType<typeof artifactSignature>) {
   const path = resolvePath();
   const file = contentFile(path);
   const opened = openContent(resolvePath);
   const hash = createHash('sha256');
   let bytes = 0;
   for await (const chunk of opened.stream) {
+    signature?.add(chunk);
     hash.update(chunk);
     bytes += chunk.length;
   }
@@ -154,15 +159,17 @@ export async function contentVersion(resolvePath: () => string) {
 /** Copy only bytes from the authorized descriptor. A checkpoint may keep
  * those exact bytes, independent of any later save to the destination. */
 export function copyContent(resolvePath: () => string, destination: number, staged: BigIntStats, receipt?: Buffer): void {
-  const { file, fd, size } = openReadHandle(resolvePath);
+  const { file, fd, path, size } = openReadHandle(resolvePath);
   try {
     if (!sameFile(staged, file) || (receipt && receipt.length !== size)) forbidden();
+    const signature = artifactSignature(path);
     const data = receipt ?? Buffer.allocUnsafe(64 * 1024);
     let remaining = size;
     while (remaining > 0) {
       const offset = receipt ? size - remaining : 0;
       const count = readSync(fd, data, offset, Math.min(64 * 1024, remaining), null);
       if (count === 0) forbidden();
+      signature?.add(data.subarray(offset, offset + count));
       let start = 0;
       while (start < count) {
         const written = writeSync(destination, data, offset + start, count - start);
@@ -173,6 +180,7 @@ export function copyContent(resolvePath: () => string, destination: number, stag
     }
     const after = contentFile(resolvePath());
     if (!sameFile(file, after)) forbidden();
+    signature?.check();
   } finally { closeSync(fd); }
 }
 

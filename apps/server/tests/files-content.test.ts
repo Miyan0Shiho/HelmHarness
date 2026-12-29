@@ -9,6 +9,7 @@ import { createHttpServer } from '../src/http.ts';
 import { createHarnessService } from '../src/service.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { openHarnessStore } from '../src/storage/index.ts';
+import { blankPdf } from './pdf-fixture.ts';
 import { cleanupTestWorkspaces, context, createTestWorkspace } from './tool-harness.ts';
 
 afterEach(cleanupTestWorkspaces);
@@ -50,7 +51,7 @@ test('session downloads and previews reject stale versions, and attachments reje
   const pdf = join(cwd, 'example.pdf');
   const outside = join(root, 'outside.txt');
   writeFileSync(image, 'original image');
-  writeFileSync(pdf, '%PDF-1.7');
+  writeFileSync(pdf, blankPdf());
   writeFileSync(outside, 'must stay outside');
   const db = await openHarnessStore({ dataDir });
   let dispatched = 0;
@@ -98,10 +99,15 @@ test('session downloads and previews reject stale versions, and attachments reje
     const created = await post('artifacts', { path: 'example.pdf', renderPreview: false });
     assert.equal(created.statusCode, 200);
     assert.deepEqual(Object.keys(created.json().artifact).sort(), Object.keys(artifacts[0]).sort());
+    writeFileSync(join(cwd, 'placeholder.pdf'), 'agent placeholder');
+    const invalid = await post('artifacts', { path: 'placeholder.pdf' });
+    assert.equal(invalid.statusCode, 422);
+    assert.equal(invalid.json().error.code, 'FILE_CORRUPTED');
+    assert.equal((await get('artifacts')).json().artifacts.length, 2);
     assert.equal((await get(content)).body, 'original image');
-    assert.equal((await get(published + '/download')).body, '%PDF-1.7');
-    assert.equal((await get(published + '/preview/pdf')).body, '%PDF-1.7');
-    for (const value of ['%PDF-2.0', 'a later unrelated save']) {
+    assert.equal((await get(published + '/download')).body, blankPdf());
+    assert.equal((await get(published + '/preview/pdf')).body, blankPdf());
+    for (const value of [blankPdf('1.6'), 'a later unrelated save']) {
       writeFileSync(pdf, value);
       for (const route of ['/download', '/preview/pdf']) {
         const response = await get(published + route);
@@ -115,8 +121,8 @@ test('session downloads and previews reject stale versions, and attachments reje
       assert.equal(view.pdfUrl, null);
     }
     // Restoring precisely the registered bytes makes that artifact valid again.
-    writeFileSync(pdf, '%PDF-1.7');
-    assert.equal((await get(published + '/download')).body, '%PDF-1.7');
+    writeFileSync(pdf, blankPdf());
+    assert.equal((await get(published + '/download')).body, blankPdf());
     for (const file of [image, pdf]) {
       unlinkSync(file);
       symlinkSync(outside, file);
