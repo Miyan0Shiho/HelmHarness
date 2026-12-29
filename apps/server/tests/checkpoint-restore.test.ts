@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync,
+import fs, {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import Database from 'better-sqlite3';
-import { CheckpointManager, CheckpointStore } from '../src/checkpoints/index.ts';
+import { CheckpointError, CheckpointManager, CheckpointStore } from '../src/checkpoints/index.ts';
 
 function scenario(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'hh-stage-fault-'));
@@ -46,6 +47,99 @@ function scenario(t: TestContext) {
   });
   return { db, cwd, blob, restore, state, list, edit, manager };
 }
+
+/** Inject a real exclusive creation between the last check and the kernel
+ * operation. Exercise the same boundary for rename and exclusive publication. */
+function concurrentCreation(t: TestContext, target: string, restore: () => unknown): CheckpointError {
+  const rename = fs.renameSync;
+  const link = fs.linkSync;
+  let attempts = 0;
+  const compete = (destination: fs.PathLike) => {
+    if (destination !== target) return;
+    attempts++;
+    writeFileSync(target, 'independent user creation', { flag: 'wx' });
+  };
+  const moveHook = t.mock.method(fs, 'renameSync', (source: fs.PathLike, destination: fs.PathLike) => {
+    compete(destination);
+    rename(source, destination);
+  });
+  const linkHook = t.mock.method(fs, 'linkSync', (source: fs.PathLike, destination: fs.PathLike) => {
+    compete(destination);
+    link(source, destination);
+  });
+  syncBuiltinESMExports();
+  let error: unknown;
+  try { restore(); } catch (cause) { error = cause; }
+  finally {
+    moveHook.mock.restore();
+    linkHook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(attempts, 1);
+  assert.equal(readFileSync(target, 'utf8'), 'independent user creation');
+  assert.ok(error instanceof CheckpointError);
+  return error;
+}
+
+test('a file created at the last instant wins over a forced restore and the rest of the stage rolls back', t => {
+  const { cwd, state, restore } = scenario(t);
+  const before = state();
+  const target = join(realpathSync(cwd), 'deleted');
+  const error = concurrentCreation(t, target, () => restore(true));
+  assert.equal(error.code, 'CHECKPOINT_CONFLICT');
+  assert.equal(error.status, 409);
+  assert.deepEqual(state().entries, [
+    ['created', 'new file'], ['deleted', 'independent user creation'], ['edited', 'modified'],
+  ]);
+  assert.deepEqual(state().history, before.history);
+});
+
+test('a concurrent creation during compensation keeps both the user file and recoverable backup', t => {
+  const { cwd, db, state, restore } = scenario(t);
+  const before = state();
+  db.exec(`CREATE TRIGGER fail_restore BEFORE INSERT ON tracked_hashes
+    BEGIN SELECT RAISE(ABORT, 'tracking failure'); END`);
+  const target = join(realpathSync(cwd), 'created');
+  const error = concurrentCreation(t, target, restore);
+  assert.equal(error.code, 'CHECKPOINT_ROLLBACK_FAILED');
+  assert.equal(error.status, 500);
+  const dirs = readdirSync(cwd).filter(name => name.startsWith('.helm-restore-'));
+  assert.equal(dirs.length, 1);
+  assert.ok(error.message.includes('created (' + dirs[0]! + ')'));
+  assert.equal(readFileSync(join(cwd, dirs[0]!, 'original'), 'utf8'), 'new file');
+  assert.equal(readFileSync(join(cwd, 'edited'), 'utf8'), 'modified');
+  assert.equal(existsSync(join(cwd, 'deleted')), false);
+  assert.deepEqual(db.prepare('SELECT * FROM tracked_hashes ORDER BY rowid').all(), before.history);
+});
+
+test('recreating a missing read-only file preserves its mode and removes the staging link', t => {
+  const { cwd, edit, manager, list } = scenario(t);
+  const target = join(cwd, 'readonly');
+  writeFileSync(target, 'read-only snapshot');
+  fs.chmodSync(target, 0o500);
+  const mode = fs.statSync(target).mode;
+  edit('r4', 'readonly', null);
+  manager.restore({ sessionId: 'one', cwd, checkpointId: list().at(-1)!.checkpointId, scope: 'stage' });
+  assert.equal(readFileSync(target, 'utf8'), 'read-only snapshot');
+  assert.equal(fs.statSync(target).mode, mode);
+  assert.equal(fs.statSync(target).nlink, 1);
+  assert.deepEqual(readdirSync(cwd).sort(), ['created', 'edited', 'readonly']);
+});
+
+test('lack of hard links cannot strand earlier files in an uncompensatable restore', t => {
+  const { state, restore } = scenario(t);
+  const original = state();
+  const hook = t.mock.method(fs, 'linkSync', () => {
+    throw Object.assign(new Error('hard links not supported'), { code: 'EOPNOTSUPP' });
+  });
+  syncBuiltinESMExports();
+  try { assert.throws(restore, { code: 'EOPNOTSUPP' }); }
+  finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(state(), original);
+});
 
 for (const fault of ['missing', 'corrupt', 'no reference'] as const) {
   test('stage restore rejects snapshot fault (' + fault + ') before changing earlier files, even with force', t => {

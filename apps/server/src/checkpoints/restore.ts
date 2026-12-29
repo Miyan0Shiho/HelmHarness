@@ -72,7 +72,15 @@ function prepareBytes(store: CheckpointStore, file: Prepared): void {
   if (beforeExists !== (beforeSha256 !== null)) {
     throw new CheckpointError('CHECKPOINT_BLOB_INVALID', 'Inconsistent snapshot reference for ' + relPath, 500);
   }
-  if (beforeSha256 === null) return;
+  if (beforeSha256 === null) {
+    // Undoing this removal would need an exclusive create. Probe on the
+    // destination filesystem before moving any user files out of the way.
+    writeFileSync(file.replacement, '', { flag: 'wx', mode: 0o600 });
+    linkSync(file.replacement, file.backup);
+    unlinkSync(file.backup);
+    unlinkSync(file.replacement);
+    return;
+  }
   const bytes = store.readBlob(beforeSha256);
   if (bytes === null) {
     throw new CheckpointError('CHECKPOINT_BLOB_MISSING', 'Snapshot blob missing for ' + relPath, 500);
@@ -80,6 +88,16 @@ function prepareBytes(store: CheckpointStore, file: Prepared): void {
   if (process.platform === 'win32') writeWindowsReplacement(file, bytes);
   else writeFileSync(file.replacement, bytes, { flag: 'wx', mode: 0o600 });
   if (beforeMode !== null) chmodSync(file.replacement, beforeMode & 0o777);
+}
+
+/** A rename can overwrite a creation after checkDisk. Link the complete
+ * staged file exclusively and let the normal cleanup remove its private name. */
+function publishMissing(file: Prepared, source: string): void {
+  try { linkSync(source, file.path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST' && !existsSync(file.path)) throw error;
+    throw new CheckpointError('CHECKPOINT_CONFLICT', 'File created during restore: ' + file.entry.relPath, 409);
+  }
 }
 
 function apply(file: Prepared): void {
@@ -94,17 +112,17 @@ function apply(file: Prepared): void {
     if (file.current !== null) renameSync(file.path, file.backup);
     return;
   }
-  if (file.current !== null) {
-    // Retain the original inode where possible, without first removing the live name.
-    try { linkSync(file.path, file.backup); }
-    catch { copyFileSync(file.path, file.backup, constants.COPYFILE_EXCL); }
-  }
+  if (file.current === null) return publishMissing(file, file.replacement);
+  // Retain the original inode where possible, without first removing the live name.
+  try { linkSync(file.path, file.backup); }
+  catch { copyFileSync(file.path, file.backup, constants.COPYFILE_EXCL); }
   renameSync(file.replacement, file.path);
 }
 
 function undo(file: Prepared): void {
   checkDisk(file, file.entry.beforeSha256);
-  if (file.current !== null) renameSync(file.backup, file.path);
+  if (file.current !== null && !file.entry.beforeExists) publishMissing(file, file.backup);
+  else if (file.current !== null) renameSync(file.backup, file.path);
   else if (file.entry.beforeExists) unlinkSync(file.path);
 }
 
