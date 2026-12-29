@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CheckpointManager, wrapToolsWithCheckpoints } from '../src/checkpoints/index.ts';
 import { checkpointNames } from '../src/checkpoints/names.ts';
+import { HistoryMessageSchema } from '../src/storage/schemas.ts';
 import { createLocalTools } from '../src/tools/local-tools.ts';
 import { PathGuard } from '../src/tools/path-guard.ts';
 import { cleanupTestWorkspaces, context, createTestWorkspace } from './tool-harness.ts';
@@ -28,11 +29,34 @@ function fixture(t: TestContext) {
     const prepared = await tools.prepare({ name, id, argumentsJson: JSON.stringify(input) }, input);
     const result = await tools.execute(prepared, { ...context(id), runId });
     assert.equal(result.isError, false, result.content);
+    return result;
   };
   return { cwd, steps, restore, reopen, execute };
 }
 
 if (process.platform === 'win32') {
+  test('Windows receipts retain the registered path across external saves and replacement of the stage call ID', async t => {
+    const { cwd, steps, execute, reopen } = fixture(t);
+    const original = join(cwd, 'Report.pdf');
+    writeFileSync(original, 'source');
+    const first = await execute('write_file', { path: 'report.pdf', content: 'draft' });
+    assert.equal(first.content, 'Wrote 5 bytes to report.pdf');
+    assert.deepEqual(first.structuredContent, { workspaceRelPath: 'Report.pdf' });
+    const history = { role: 'tool', toolCallId: 'call_1', ...first };
+    assert.deepEqual(HistoryMessageSchema.parse(JSON.parse(JSON.stringify(history))), history);
+    writeFileSync(original, 'external');
+    reopen();
+    const next = await execute('edit', { path: 'REPORT.pdf', oldText: 'external', newText: 'final' });
+    assert.equal(next.content, 'Edited REPORT.pdf (1 replacement, 5 bytes).');
+    assert.deepEqual(next.structuredContent, first.structuredContent);
+    const unchanged = await execute('write_file', { path: 'REPORT.pdf', content: 'final' });
+    assert.deepEqual(unchanged.structuredContent, first.structuredContent);
+    reopen();
+    assert.deepEqual(steps()[0]!.files.map(f => [f.relPath, f.toolCallId]), [['Report.pdf', 'call_2']]);
+    assert.equal(readdirSync(cwd).length, 1);
+    assert.equal(readFileSync(original, 'utf8'), 'final');
+  });
+
   test('Windows repeated edits use one stage key even when atomic replacements change filename case', async t => {
     const { cwd, steps, execute, reopen, restore } = fixture(t);
     await execute('write_file', { path: 'Name.txt', content: 'draft' });
@@ -55,7 +79,8 @@ if (process.platform === 'win32') {
     await execute('apply_patch', { patch: '--- a/shared/report.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-source\n' });
     assert.equal(existsSync(original), false);
     reopen();
-    await execute('write_file', { path: 'SHARED/REPORT.txt', content: 'recreated' }, 'next');
+    const recreated = await execute('write_file', { path: 'SHARED/REPORT.txt', content: 'recreated' }, 'next');
+    assert.deepEqual(recreated.structuredContent, { workspaceRelPath: 'Shared/Report.TXT' });
     assert.deepEqual(steps().map(s => s.files.map(f => [f.relPath, f.externallyModified])),
       [[['Shared/Report.TXT', false]], [['Shared/Report.TXT', false]]]);
     writeFileSync(original, 'user edit');

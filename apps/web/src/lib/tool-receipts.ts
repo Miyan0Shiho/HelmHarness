@@ -32,6 +32,10 @@ export function workspacePath(value: unknown): string | undefined {
 export function receiptFilePath(name: string, result: Receipt | undefined): string | undefined {
   if (result?.isError !== false) return;
   const { content, structuredContent } = result;
+  if (name === 'write_file' || name === 'edit') {
+    const metadata = asRecord(structuredContent);
+    if (metadata && 'workspaceRelPath' in metadata) return workspacePath(metadata.workspaceRelPath);
+  }
   switch (name) {
     case 'read_file': {
       const header = /^([^\r\n]{1,4096}) — (?:lines \d+-\d+ of \d+|EOF \(\d+ lines?\))\n/.exec(content);

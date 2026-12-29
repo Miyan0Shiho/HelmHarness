@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { HistoryMessage, SessionFileRecord, StageCheckpointView, ToolCall } from '../src/api/types.ts';
 import { extractSources, sourceTag } from '../src/lib/sources.ts';
+import { receiptFilePath } from '../src/lib/tool-receipts.ts';
 import { groupMessagesIntoTurns } from '../src/lib/turns.ts';
 import type { LiveToolEntry } from '../src/stores/sessions-store.ts';
 
@@ -111,6 +112,41 @@ test('only explicit tool receipts or checkpoint records can identify a write tar
   });
   assert.deepEqual(files(extractSources(patch)), [['a.txt', '有变更记录'], ['b.txt', '有变更记录']]);
   assert.match(turn(patch).stats.summaryLabel, /写操作成功 1 次/);
+});
+
+test('a confirmed publication keeps the same source after a later call replaces the stage entry', () => {
+  const identity = { workspaceRelPath: 'Report.pdf' };
+  const write = receipt('Wrote 5 bytes to report.pdf', false, 'first', identity);
+  const edit = receipt('Edited REPORT.pdf (1 replacement, 5 bytes).', false, 'x', identity);
+  const data = input([
+    ask(proposal('write_file', 'first')), write, ask(proposal('edit')), edit,
+  ], { checkpoints: [stage('r', 'edit', 'Report.pdf')] });
+  assert.equal(receiptFilePath('write_file', write), 'Report.pdf');
+  assert.equal(receiptFilePath('edit', edit), 'Report.pdf');
+  for (const view of [data, JSON.parse(JSON.stringify(data))]) {
+    assert.deepEqual(files(extractSources(view)), [['Report.pdf', '有变更记录']]);
+  }
+  // Without a confirmed alias the spellings may be distinct files.
+  const distinct = input([
+    ask(proposal('write_file', 'first')), { ...write, structuredContent: undefined },
+    ask(proposal('edit')), edit,
+  ], { checkpoints: data.checkpoints });
+  assert.deepEqual(files(extractSources(distinct)), [['Report.pdf', '有变更记录'], ['report.pdf', '写入请求成功']]);
+  assert.deepEqual(files(extractSources({ ...data, checkpoints: [stage('r', 'edit', 'Report.pdf', 'report.pdf')] })),
+    [['Report.pdf', '有变更记录'], ['report.pdf', '有变更记录']]);
+});
+
+test('invalid, rejected and unrelated receipts never promote a published name to a successful file', () => {
+  for (const workspaceRelPath of ['../outside', 'C:/private', '', null]) {
+    const write = receipt('Wrote 5 bytes to proposed.txt', false, 'x', { workspaceRelPath });
+    const result = extractSources(input([ask(proposal('write_file')), write]));
+    assert.deepEqual(result.workspaceSources, []);
+    assert.equal(result.unconfirmedTargets, 1);
+  }
+  const name = { workspaceRelPath: 'unconfirmed.txt' };
+  assert.equal(receiptFilePath('write_file', receipt('failed', true, 'x', name)), undefined);
+  assert.equal(receiptFilePath('read_file', receipt('ok', false, 'x', name)), undefined);
+  assert.equal(receiptFilePath('apply_patch', receipt('ok', false, 'x', name)), undefined);
 });
 
 test('a failed request can leave a recorded change, without becoming a successful write', () => {
