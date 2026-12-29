@@ -164,7 +164,9 @@ HELMHARNESS_INSTRUCTION_FILES='["/absolute/path/to/AGENTS.md"]' pnpm start
 
 模型填写的 `userRequest` 是对请求的转述，不能作为授权凭据。进展、阻塞、完成说明和依据存入 `goals.sqlite`。完成条件检查结构和是否提供依据，未独立核验模型所说的测试或产物。暂停会保留目标位置，停止会暂停自动续行。服务重启后保留记录并等待显式恢复。
 
-正式服务的自主轮遇到无法证明尚未派发的运行失败时会阻塞，保留已使用轮次。先检查用量和外部副作用，再决定是否恢复。中断或取消也不会自动重开。自主轮的 Runtime 与正式 SDK 不自动重试请求。普通对话有单独的重试策略，接入自定义 Provider 时还需核查其内部行为。
+正式服务的自主轮遇到无法证明尚未派发的运行失败时会阻塞，保留已使用轮次。先检查用量和外部副作用，再决定是否恢复。中断或取消也不会自动重开。
+
+普通对话、压缩和自主轮默认均不重发模型请求。DeepSeek 适配器禁止 HTTP 重定向，请直接填写服务的最终地址。断连、超时、网关故障或异常响应流可能发生在上游已经接收请求之后。此时 `run.status` 或 `compaction.failed` 的 `error.details.providerOutcome` 为 `unknown`，自动压缩还会保留 `summaryCode`。同一会话重复提交相同的对话 `requestId` 可查询原运行结果，新请求可能再次计费。接入自定义 Provider、显式开启 SDK 重试或替换 fetch 时需单独核查传输行为。构建运行时后，执行 `node --test apps/server/tests/dispatch-policy.test.ts` 可使用模拟传输和本机回环服务验证。
 
 `GET /api/sessions/:id/goal` 读取当前目标，无未完成目标时可返回最近的终态记录。读取不会启动执行。`POST /api/sessions/:id/goal/control` 接受 `goalId` 与 `resume`、`pause`、`stop` 或 `cancel` 动作。调整上限传入 `action: "budget"`、`expectedRevision` 和 `maxRounds`，旧版本返回 409。已取消与已完成的目标不能恢复或修改预算，服务返回 `409 GOAL_TRANSITION_INVALID`。目标展示与接口测试见[审查记录](work/strict-audit.md)。
 

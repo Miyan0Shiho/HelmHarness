@@ -84,7 +84,7 @@ export interface RuntimeConfig {
   readonly compactionModel?: string | undefined;
   readonly systemPrompt: string;
   readonly maxSteps: number;
-  /** Automatic retry attempts for transient retriable provider errors (429/5xx/network). */
+  /** Extra attempts when the adapter explicitly allows automatic replay. Defaults to zero. */
   readonly maxProviderRetries: number;
   /** Cancel waits this long for in-flight tools, then finalizes anyway. */
   readonly cancelTimeoutMs: number;
@@ -1369,6 +1369,7 @@ export class AgentRuntime {
         compactionId,
         summaryCode: serialized.code,
         summaryMessage: serialized.message,
+        ...(serialized.details?.['providerOutcome'] === 'unknown' ? { providerOutcome: 'unknown' } : {}),
       });
     }
 
@@ -1463,9 +1464,12 @@ export class AgentRuntime {
     budget: ContextBudget,
     extra: JsonObject,
   ): RuntimeError {
+    // The terminal run error may be all the user sees after reconnecting.
+    const message = extra['providerOutcome'] === 'unknown' && typeof extra['summaryMessage'] === 'string'
+      ? '自动压缩失败，已保留原上下文。' + extra['summaryMessage']
+      : `Context budget exceeded and automatic compaction did not produce a sendable projection (${reason})`;
     return new RuntimeError(
-      'CONTEXT_BUDGET_EXCEEDED',
-      `Context budget exceeded and automatic compaction did not produce a sendable projection (${reason})`,
+      'CONTEXT_BUDGET_EXCEEDED', message,
       {
         reason,
         contextWindowTokens: budget.contextWindowTokens,

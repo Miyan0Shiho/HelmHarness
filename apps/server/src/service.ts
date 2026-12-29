@@ -558,7 +558,9 @@ export function createHarnessService(options: CreateServiceOptions): HarnessServ
       ...(isReview ? {} : { hooks: hooks.createRuntimeHooks({ sessionId: id, cwd: record.cwd }) }),
       permissions: permissions.createRuntimeGate(id, diagnostics),
       config: {
-        maxProviderRetries: options.demo ? 0 : 2,
+        // No event from the model does not prove a request was never sent.
+        // Keep retries opt-in for controlled hosts, including for ordinary chat.
+        maxProviderRetries: 0,
         ...(view.provider.fastModel ? { compactionModel: view.provider.fastModel } : {}),
         ...options.runtimeConfig,
         model: view.provider.model,
