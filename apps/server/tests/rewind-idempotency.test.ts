@@ -117,6 +117,41 @@ test('POST waits for the user message, then reconciles a lost acknowledgement af
   assert.equal(f.calls, 0);
 });
 
+test('a rejected user write keeps database details out of live events and reopened history', async t => {
+  const f = await fixture(t);
+  const { sessionId } = f;
+  const live: string[] = [];
+  const off = f.service.subscribe(note => {
+    if (note.kind === 'event') live.push(JSON.stringify(note.record));
+  });
+  const db = createDatabaseHandle(f.db.filePath);
+  try {
+    db.exec(`CREATE TRIGGER fail_prompt BEFORE INSERT ON messages WHEN NEW.role = 'user'
+      BEGIN SELECT RAISE(ABORT, 'private-marker /secret/folder SELECT token'); END`);
+    const failed = await f.message('rejected');
+    assert.equal(failed.statusCode, 409, failed.body);
+    assert.equal(failed.json().error.code, 'MESSAGE_INCOMPLETE');
+    assert.doesNotMatch(failed.body, /private-marker/);
+    await idle(f.service, sessionId);
+    db.exec('DROP TRIGGER fail_prompt');
+  } finally { off(); db.close(); }
+
+  const published = live.join('\n');
+  assert.doesNotMatch(published, /private-marker|secret\/folder|SELECT token/);
+  assert.match(published, /STORE_FAILURE/);
+  assert.match(published, /核对会话记录/);
+  await f.restart();
+  const events = await f.service.events({ sessionId });
+  const failed = events.find(r => r.event.type === 'run.status' && r.event.status === 'failed');
+  assert.ok(failed?.event.runId);
+  const run = await f.db.store.getRun(failed.event.runId);
+  assert.equal(run?.error?.code, 'STORE_FAILURE');
+  assert.match(run.error.message, /核对会话记录/);
+  assert.doesNotMatch(JSON.stringify({ events, run }), /private-marker|secret\/folder|SELECT token/);
+  assert.equal((await f.receipt(sessionId, 'rejected')).statusCode, 409);
+  assert.equal(f.calls, 0);
+});
+
 test('message receipts reject a failed initial journal write in ordinary and rewind submissions', async t => {
   const f = await fixture(t);
   const db = createDatabaseHandle(f.db.filePath);

@@ -258,8 +258,34 @@ function sqliteCode(error: unknown): string | null {
 
 function storeFailure(error: unknown): RuntimeError {
   if (error instanceof RuntimeError) return error;
-  if (error instanceof Error) return new RuntimeError('STORE_FAILURE', error.message);
-  return new RuntimeError('STORE_FAILURE', String(error));
+  // This message can become a durable run event. Never forward driver text,
+  // SQL, paths or trigger output. Use only the primary SQLite result code.
+  let hint: string;
+  switch (sqliteCode(error)?.split('_', 2).join('_')) {
+    case 'SQLITE_FULL':
+      hint = '本地存储空间不足，请检查可用磁盘空间。';
+      break;
+    case 'SQLITE_BUSY':
+    case 'SQLITE_LOCKED':
+      hint = '本地数据库正忙，请检查是否有其他进程占用。';
+      break;
+    case 'SQLITE_READONLY':
+    case 'SQLITE_PERM':
+    case 'SQLITE_AUTH':
+      hint = '本地数据库访问受限，请检查数据目录和文件的读写权限。';
+      break;
+    case 'SQLITE_CORRUPT':
+    case 'SQLITE_NOTADB':
+      hint = '本地数据库可能损坏，请保留原文件并检查备份。';
+      break;
+    case 'SQLITE_IOERR':
+    case 'SQLITE_CANTOPEN':
+      hint = '本地数据库读写异常，请检查磁盘及数据目录是否可用。';
+      break;
+    default:
+      hint = '本地存储操作失败，请检查磁盘空间和数据目录权限。';
+  }
+  return new RuntimeError('STORE_FAILURE', hint + '操作结果尚未确认，请先核对会话记录和实际改动。');
 }
 
 function compactionOutcome(sessionId: string, compactionId: string, eventId: string, row?: EventRow): CompactionOutcome {
