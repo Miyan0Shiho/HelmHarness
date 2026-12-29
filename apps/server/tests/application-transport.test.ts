@@ -23,6 +23,10 @@ test('default HTTP transport streams an approved write and preserves a lost repl
     env: {
       HOME: root, USERPROFILE: root, LOCALAPPDATA: root, APPDATA: root, TMPDIR: root, TMP: root, TEMP: root,
       ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : {}),
+      // Synthetic SDK defaults from a different account must never reach the configured provider.
+      OPENAI_ORG_ID: 'ambient-org', OPENAI_PROJECT_ID: 'ambient-project', OPENAI_API_KEY: 'ambient-key',
+      OPENAI_ADMIN_KEY: 'ambient-admin', OPENAI_WEBHOOK_SECRET: 'ambient-hook',
+      OPENAI_CUSTOM_HEADERS: 'X-Ambient-Fixture: private\nAuthorization: Bearer ambient-override\nApi-Key: ambient-secondary',
     },
   });
   assert.deepEqual(JSON.parse(stdout), { requests: 3, writes: 1, outcome: 'unknown', reopened: true });

@@ -37,7 +37,11 @@ const upstream = createServer((req, res) => {
     assert.ok(req.complete);
     assert.equal(req.method, 'POST');
     assert.equal(req.url, '/v1/chat/completions');
+    for (const name of ['openai-organization', 'openai-project', 'x-ambient-fixture', 'api-key']) {
+      assert.ok(req.headers[name] === undefined, 'unrelated SDK header sent: ' + name);
+    }
     assert.ok(req.headers.authorization === 'Bearer ' + key);
+    assert.equal(req.headers['content-type'], 'application/json');
     const request: Completion = JSON.parse(body);
     requests.push(request);
     assert.equal(request.stream, true);
