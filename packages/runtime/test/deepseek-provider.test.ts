@@ -104,6 +104,22 @@ async function collect(
 }
 
 describe('DeepSeek Chat Completions adapter', () => {
+  it.each([false, true])('sends only explicit Chat Completions headers to injected fetch (traced: %s)', async traced => {
+    const sent: Headers[] = [];
+    const instance = providerWith({ fetch: async (input, init) => {
+      sent.push(new Headers(init?.headers));
+      return fetch(input, init);
+    } });
+    fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
+    const observer = { dispatch() {}, headers() {}, failed() {}, frame() {}, finish() {}, issue() {} };
+    const stream = instance.stream(request(), { signal: AbortSignal.timeout(5_000), ...(traced ? { observer } : {}) });
+    for await (const _event of stream) { /* drain the SSE response */ }
+    expect(sent).toHaveLength(1);
+    expect([...sent[0]!.keys()].sort()).toEqual(['accept', 'authorization', 'content-type']);
+    expect(sent[0]!.get('authorization') === 'Bearer fixture-key').toBe(true);
+    expect(sent[0]!.get('content-type')).toBe('application/json');
+  });
+
   it('sends full automation content without projecting its display metadata into the model wire', async () => {
     fixture.enqueue({ chunks: [contentChunk('ok'), finishChunk('stop')] });
     await collect(provider(), request({ messages: [{ role: 'user', content: 'CANARY_RETAIN_FULL_PROMPT',

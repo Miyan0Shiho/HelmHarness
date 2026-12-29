@@ -178,16 +178,35 @@ function validating<T>(observer: TransportObserver | undefined, issue: ProtocolI
   }
 }
 
+// The SDK merges arbitrary OPENAI_CUSTOM_HEADERS even when defaultHeaders is
+// supplied. Forward only our JSON Chat Completions headers on every dispatch,
+// including traced requests, without changing the process environment.
+function chatTransport(apiKey: string, send = globalThis.fetch): typeof globalThis.fetch {
+  return (input, init) => send(input, {
+    ...init,
+    headers: new Headers({
+      authorization: 'Bearer ' + apiKey,
+      accept: 'application/json',
+      'content-type': 'application/json',
+    }),
+  });
+}
+
 export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider {
   const parsedConfig = ConfigSchema.parse(config);
   const client = new OpenAI({
     apiKey: parsedConfig.apiKey,
     baseURL: parsedConfig.baseURL,
+    adminAPIKey: null,
+    organization: null,
+    project: null,
+    webhookSecret: null,
+    logLevel: 'off',
     maxRetries: parsedConfig.maxRetries ?? 0,
     // 307/308 could otherwise replay a POST inside fetch, even with SDK
     // retries disabled, without a second observable dispatch.
     fetchOptions: { redirect: 'error' },
-    ...(parsedConfig.fetch ? { fetch: parsedConfig.fetch } : {}),
+    fetch: chatTransport(parsedConfig.apiKey, parsedConfig.fetch),
     timeout: parsedConfig.timeoutMs ?? 120_000,
   });
   // Snapshot the caller's settings at construction so a later global change
@@ -221,7 +240,7 @@ export function createDeepSeekProvider(config: DeepSeekProviderConfig): Provider
       try {
         // A scoped fetch sees SDK resends as separate dispatches. Never inspect
         // auth headers, URLs, transport error text or response bodies here.
-        const transport = parsedConfig.fetch ?? globalThis.fetch;
+        const transport = chatTransport(parsedConfig.apiKey, parsedConfig.fetch);
         const scopedClient = !observer ? client : client.withOptions({
           fetch: async (input, init) => {
             const official = /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/iu.test(parsedConfig.baseURL);

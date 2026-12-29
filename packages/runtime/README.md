@@ -68,6 +68,7 @@ await compaction.done;
 - **会话互斥**：`submit` 会检查本会话的活跃 compaction 与 `loadSession().activeRun`；压缩中提交返回 `COMPACTION_BUSY`，其他 owner 的活跃 run 返回 `SESSION_BUSY`（同 requestId 返回 `owned:false` 的既有身份）。`compact` 也拒绝活跃 run。
 - **终态持久化**：`finish` 的终态事件 append 失败时，不发布事件、立即释放内存归属，并以 `failed` + `STORE_FAILURE` 返回；未完成 run 留在 Store 等适配器恢复，不宣布已完成。
 - **Provider**：`stream` 输出 `content` / `reasoning` / `usage` 增量，并以唯一 `turn` 终态携带完整 assistant `content`、`reasoning`、`toolCalls`。DeepSeek 适配要求 `finish_reason` 与完整 JSON 工具参数，否则报 `provider_protocol`。
+- **请求头隔离**　DeepSeek 适配器只向传输层传递显式 API Key 的 Bearer 认证和 JSON 所需的 `Accept`、`Content-Type`。启用诊断时也不会转发宿主的 `OPENAI_ORG_ID`、`OPENAI_PROJECT_ID` 或 `OPENAI_CUSTOM_HEADERS`。若自定义部署需要附加请求头，可信宿主可显式注入 `fetch`。
 - **流结束与重试**　DeepSeek 每次只请求一个候选。每帧的 `choices` 只能为空或含唯一的第 0 项，防止把不同候选的工具和参数拼在一起。协议层允许在线路的 `finish_reason` 后补报用量，适配器须将这些帧处理完再发 `turn`。主答、摘要和记忆都拒绝 `turn` 后的事件。Runtime 与 DeepSeek SDK 默认都不重试，原生 fetch 禁止重定向。网络断开、HTTP 408、5xx 或响应流异常会留下 `error.details.providerOutcome = 'unknown'`，先核对费用和副作用。即便宿主明确提高 `maxProviderRetries`，DeepSeek 适配器也只将收到的 429 拒绝标为可重试。Runtime 收到任何事件后不重发。等待重试时收到用户纠正，会用下一步预算重新构造请求。
 - **累计用量**　同一次尝试中的用量是累计快照。适配器、运行时和诊断各自核对整次尝试的快照，兼容的缓存和推理明细可以互补。任意两帧矛盾、总量或分项不合理时，保留合法答复，助手消息的 `usage` 置空，不校准下一步预算。诊断单列冲突。`checkedTokenUsage` 也可用来检查历史单帧。若同一线路帧的两个缓存命中字段互相矛盾，适配器无法给出唯一值，直接按协议错误终止。独立评测的付费保护仍可在看到不一致报告时提前停止。
 - **普通回答的结束条件**　无工具调用时，只有 `stop` 进入完成分支。遇到 `length`、`content_filter` 或 `unknown` 时保留消息、用量和结束原因，以 `failed` 和 `INCOMPLETE_RESPONSE` 结束，避免自动重发。支持 `RunRecord.finishReason` 的 Store 还能在跨进程重放同一请求时返回原结束原因。
