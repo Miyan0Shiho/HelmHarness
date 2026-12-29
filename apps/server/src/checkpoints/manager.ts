@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, rmdirSync, statSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { PathGuard } from '../tools/path-guard.ts';
+import { checkpointNames, publishedName, type SnapshotName } from './names.ts';
 import type { FileTarget } from '../tools/workspace-mutation.ts';
 import { readFileSnapshot } from '../tools/file-snapshot.ts';
 import { ShadowGitStore, type ShadowTree } from './shadow-git.ts';
@@ -23,9 +24,7 @@ const MAX_DIFF_PREVIEW_CHARS = 8_000;
 const SCOPE_NOTICE =
   '恢复只覆盖检查点中已记录的文件改动。数据库、网络请求、远程服务等外部副作用无法撤销。';
 
-export interface PreEditSnapshot {
-  readonly relPath: string;
-  readonly canonicalPath: string;
+export interface PreEditSnapshot extends SnapshotName {
   readonly exists: boolean;
   readonly sha256: string | null;
   readonly mode: number | null;
@@ -340,23 +339,26 @@ export class CheckpointManager implements CheckpointManagementApi {
 
   captureBefore(input: {
     readonly cwd: string;
+    readonly sessionId?: string;
     readonly paths: readonly string[];
     readonly targets?: readonly FileTarget[];
   }): PreEditSnapshot[] {
     const guard = this.#guard(input.cwd);
     const seen = new Set<string>();
     const snapshots: PreEditSnapshot[] = [];
+    const identify = checkpointNames(guard, process.platform === 'win32' && input.sessionId
+      ? this.#store.sessionPaths(input.sessionId) : []);
 
     for (const [index, raw] of input.paths.entries()) {
       const target = input.targets?.[index];
-      let canonical: string;
+      let name: SnapshotName;
       try {
-        canonical = guard.resolve(raw);
+        name = identify(guard.resolve(raw));
       } catch {
         if (target) throw new CheckpointError('CHECKPOINT_CONFLICT', 'File path changed after preparation.', 409);
         continue;
       }
-      const relPath = guard.relativePath(canonical);
+      const { canonicalPath: canonical, relPath } = name;
       if (target) {
         // Snapshot only the version authorized for replacement. A save after
         // approval may belong to the user, even if it uses the same path.
@@ -381,11 +383,11 @@ export class CheckpointManager implements CheckpointManagementApi {
       }
       if (file) {
         const sha256 = this.#store.saveBlob(file.content);
-        snapshots.push({ relPath, canonicalPath: canonical, exists: true, sha256, mode: file.mode, data: file.content });
+        snapshots.push({ ...name, exists: true, sha256, mode: file.mode, data: file.content });
       } else {
         snapshots.push({
-          relPath, canonicalPath: canonical, exists: false, sha256: null, mode: null, data: null,
-          missingParents: missingParents(guard, canonical, existsSync),
+          ...name, exists: false, sha256: null, mode: null, data: null,
+          missingParents: missingParents(guard, resolve(guard.workspace, relPath), existsSync),
         });
       }
     }
@@ -412,9 +414,10 @@ export class CheckpointManager implements CheckpointManagementApi {
 
     const guard = input.cwd && !input.published ? this.#guard(input.cwd) : null;
     const pending: PendingFile[] = [];
-    for (const snap of input.snapshots) {
-      if (input.published && !input.published.has(snap.canonicalPath)) continue;
-      if (guard && guard.resolve(snap.relPath) !== snap.canonicalPath) {
+    for (const original of input.snapshots) {
+      if (input.published && !input.published.has(original.canonicalPath)) continue;
+      const snap = publishedName(original);
+      if (guard && guard.resolve(original.requestedName ?? original.relPath) !== original.canonicalPath) {
         throw new CheckpointError('CHECKPOINT_CONFLICT', 'Path changed while the tool was running.', 409);
       }
       let afterData: Buffer | null = null;
